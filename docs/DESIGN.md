@@ -169,6 +169,7 @@ The non-content fields are the record's **ranking and lifecycle metadata** — e
 | `episode` | what happened ("bumped tokio, CI broke, fixed by…") | commit SHAs, CI run ids, transcript refs | 30d TTL to compaction | synthesize distills episode clusters into insight/procedure, then originals retire |
 | `source` | undistilled corpus material (a chunked document) | origin URL/path | inherits its origin's staleness | seed-tier; refined by seed rounds; always flagged raw in results |
 | `skill` | how an *agent* should perform a task — an executable playbook (steps, tool calls, judgment guidance) | successful-run refs (transcript/job ids); sandbox-verified commands | none — superseded on improvement | lives in toolbox regions (§10); `feedback` ranks competing playbooks; re-ground re-runs its commands; dream corrects it from observed failures; promotable project → global |
+| `persona` | a role an agent assumes — mandate, constraints, focus, quality bar (§10.2) | outcome refs: runs performed under this persona (transcript/job ids) | none — superseded on refinement | lives in the personas region (§10.2); utility correlates personas with task outcomes; composable via `part_of`/`requires` links; promotable project → global |
 
 A `learn` that violates its kind's evidence contract isn't rejected — it lands at reduced confidence with a `needs_evidence` flag, and re-ground/deepen queue it for grounding. Skills do the classification (§10); the server enforces the consequences.
 
@@ -318,6 +319,7 @@ Each turn of the loop generates the raw material for the background half of the 
 | Generalizable insight born in a project | high-utility learned records matching a global region's manifest | promote job (§12.7) — global regions compound from project work |
 | The day's session transcripts | dream-cycle replay (§12.6) | missed insights expanded into records, the day's learns ground-truth validated, touched regions defragmented |
 | Skill playbooks that worked or failed | `feedback` on `skill` records; failures visible in dream replay | utility ranks competing playbooks; dream queues `relearn` corrections — the toolbox improves itself (§10) |
+| Which persona ran which work, and how it went | plan-brain episodes + `feedback` on `persona` records | utility encodes persona-task fit; plan decomposition and mid-task re-personas get sharper (§10.2) |
 | A topic outgrowing its region | region manifests | `suggest_brains` routing; humans see it in `/brains status` |
 
 **Region manifests.** Each brain maintains a small self-description: a synthesized "what this region knows" summary, its top taxonomy topics (§3.3), and centroid embeddings per topic. Refreshed by the synthesize job, stored in `brain.toml` + export manifests, and embedded so `suggest_brains` can rank regions against a query cheaply (centroid similarity — no full search). Manifests are also the human catalog: `/brains list` shows what each region is for, and exports carry the manifest so a brain imported on a new host is immediately routable.
@@ -505,6 +507,7 @@ What each playbook adds beyond the raw tool:
 | `/brains [attach\|detach\|status\|list] …` | Attachment management + human-readable status. `/brains attach auto` = §8.2 discovery. |
 | `/brain-export`, `/brain-import` | Wrappers over export/import with sensible defaults (export both, into the repo's `.braind/exports/` for project brains so knowledge rides along in git). |
 | `/seed <brain> [--notebook <id> \| --sources <urls…> \| --repo <path>]` | Runs the seeding protocol (§12.5): research flow builds/interrogates a NotebookLM corpus, codebase flow runs architecture archaeology over a repo. Ends with the seed report and manifest refresh so the region is routable immediately. |
+| `/persona <task \| name>` | Searches the personas region (§10.2) for the best-fitting role(s) for the task at hand, composes base + overlays, and adopts the result (mandate/constraints/quality bar into working context). Re-invoked mid-task to swap or stack when the work shifts; reports persona `feedback` at completion. |
 
 Stub frontmatter marks `learn`/`relearn`/`forget` as requiring the brains MCP server, and each stub documents the session-inheritance env var so subagent-spawning flows keep working. Playbook *content* changes never require a plugin update — only new entry points or hook changes do. The daemon stays agent-agnostic throughout: any MCP client gets the tools — and the toolbox — without the Claude Code stubs; the stubs are convenience, the toolbox is the source of truth.
 
@@ -514,13 +517,31 @@ Skills rely on someone invoking them; hooks make the flywheel run without being 
 
 | Hook | Fires | Does |
 |---|---|---|
-| **SessionStart** | new session in a repo | `attach_brains { auto: true }` (§8.2) — every session starts attached, with auto-create (§8.5) covering repos that have no brain yet. Attachment stops being a step anyone can forget |
+| **SessionStart** | new session in a repo | `attach_brains { auto: true }` (§8.2) — every session starts attached, with auto-create (§8.5) covering repos that have no brain yet — and adopts the default persona for the context (§10.2), completing the purpose/knowledge/role triad. Initialization stops being a step anyone can forget |
 | **Stop / SessionEnd** | session concludes | Enqueue a **harvest** of this session (below): durable insights not yet written → `learn`; corrections to records that proved wrong → `relearn`; `feedback` for records used but never credited |
 | **PreCompact** | context about to be summarized | Enqueue a harvest of the session so far — anything load-bearing gets written to the brain *before* compaction can lose it. The brain, not the context window, is where knowledge survives |
 
 Harvest hooks are deliberately **thin**: they post a harvest request to braind (session id + transcript path) and exit immediately. A short-lived headless harvest agent (same runner machinery as §12.2) processes the transcript within minutes. This keeps session end fast, keeps PreCompact from competing for the very context window that's already full — the harvester reads the *transcript*, not the live context — and makes harvest crash-safe: a dropped request costs nothing, because the dream cycle (§12.6) re-reads all of the day's transcripts as the nightly backstop.
 
 Hooks are the client-side complement to the server-side `observe` job (§12.3): `observe` captures what happened in the repo (commits, PRs, CI); hooks capture what happened in the *conversation* — decisions made, dead ends hit, insights reasoned out — which never lands in git history. Both feed the same brains; between them, knowledge is retained whether or not anyone thinks to ask for it. Hooks are necessarily best-effort and in-the-moment; the nightly dream cycle (§12.6) re-reads the day's transcripts with hindsight and catches what they missed.
+
+### 10.2 Personas — composable roles as knowledge
+
+The toolbox answers *how* to do a task; **personas** answer *who the agent is while doing it*. A persona is a `kind: persona` record (§3.3) in a dedicated `personas` region, searchable over the same MCP surface as everything else. Its body has a fixed shape:
+
+- **Mandate** — what this role is for ("implement the planned change; nothing else").
+- **Constraints** — what it must not do: scope limits ("don't refactor beyond the task"), tool discipline, budget hints. Constraints are the point — a persona exists to keep an agent *constrained and focused*, not to flatter it.
+- **Focus & priorities** — what to optimize when goals tension (correctness over speed, reproduction before fix).
+- **Quality bar** — exit criteria: what "done" means for this role.
+- **Links** — `requires` edges to the toolbox skills this role runs on (a reviewer persona requires the review playbook), and `part_of` edges for composition.
+
+**Composition.** Personas compose like brains attach: a **base role** (`dev/implementer`, `dev/reviewer`, `dev/debugger`, `research/analyst`) plus **overlays** (`domain/rust-perf`, `project/braind-conventions`) stack into one effective persona. The composition rule keeps stacking safe: *overlays may narrow the mandate and add constraints; they can never widen what the base role allows.* And persona constraints layer on top of security (§7.3) — a persona is focus, never an escalation path.
+
+**The attach-time triad.** Personas are handed out *alongside brain attachment*, and together they are what it means to initialize an agent: **purpose** (the plan/work item it's spawned for), **knowledge** (the attached regions, §8), and **role** (the composed persona). One handshake, three dimensions — an agent starts knowing what it's for, what it knows, and who it is. The SessionStart hook (§10.1) delivers all three for interactive sessions; plan decomposition delivers them per-subagent.
+
+**Plan decomposition.** When a plan is created, the planning agent decomposes it into roles: each work item gets persona ids pinned in the plan brain alongside the work — and the regions that work needs. Spawning a subagent hands it the full triad with the inherited session (§8.3) — the subagent starts constrained to exactly its slice, attached to exactly the knowledge that slice needs. The plan brain's episodes record which personas ran which work, which is what makes selection *learnable*.
+
+**Dynamic re-personas.** The agent itself searches the region mid-task: when the work shifts ("this stopped being implementation and became debugging"), a `think` over `kind: persona` with the current task description returns better-fitting roles, and the agent swaps or stacks an overlay on the fly — the `/persona` stub makes it one call. Persona changes are reported via `feedback` on the persona record, so the flywheel closes: utility comes to encode *"this persona produces good outcomes on this kind of task"*, dream's replay correlates persona choices with how sessions actually went, and selection gets sharper with use. Personas are seeded like skills (starter set in `personas/`, imported at install) and improve in place from there.
 
 ## 11. Journal, export, import, and cross-host portability
 
@@ -726,6 +747,7 @@ braind/
 │   └── brainctl/              # CLI: start/stop/status, brain CRUD, export/import, journal tools
 ├── skills/                    # toolbox seed corpus + thin slash-command stubs (§10) —
 │                              #   playbooks live in the toolbox brain at runtime, not here
+├── personas/                  # starter persona set: base roles + overlays, seeds the personas region (§10.2)
 ├── hooks/                     # plugin hook configs: SessionStart attach, Stop/PreCompact harvest (§10.1)
 ├── .claude-plugin/plugin.json
 └── docs/DESIGN.md             # this document
@@ -750,7 +772,7 @@ Key dependencies: `lancedb`, `arrow`, `candle-core`/`candle-transformers`/`token
 | **M1** | brain-embed: bge-m3 dense on candle, ANN search; braind MCP server with learn/think/attach/list; result envelopes + budget_tokens + cursor paging (§5.6) | two concurrent Claude Code sessions share one brain with read-after-write; a think over an oversized corpus stays under its token budget and pages stably |
 | **M2** | ColBERT write-time token vectors + MaxSim rerank; relearn/forget; `expand` + `within` scoped search (§5.6); toolbox region seeded from `skills/` + stub plugin + hooks (§10, §10.1; attach via explicit config until M3) | rerank measurably beats dense-only on a small eval set (`evals/` checked in); a session with zero manual skill invocations still attaches on start and enqueues a harvest on stop; a stub fetches its playbook from the toolbox and falls back to its embedded copy when the daemon is down |
 | **M3** | Export/import (jsonl + markdown), merge semantics, project-brain auto-discovery, `.braind/` repo config | export on host A → import on host B → identical `think` results; SessionStart hook auto-discovers and attaches the project brain with no per-repo config |
-| **M4** | Scheduler + all seven maintenance jobs with `claude -p` runner; feedback/suggest_brains + region manifests; registry expansion + auto-create (§8.5); reports; seeding protocol (§12.5: NotebookLM research flow + codebase archaeology flow, `/seed` skill, `import_corpus` + auto-seed rounds); dream cycle (§12.6); tiers + promotion (§12.7) | a week of runs on a real project brain: observe keeps it current, prune/dedupe/synthesize journal entries are sensible, and `/think` measurably improves on week-old questions (flywheel evidence); a region seeded from a NotebookLM corpus and a repo seeded via archaeology both answer `/think` queries with cited evidence on day one; a project insight passes the promotion rubric and lands in a global region; a dream report shows transcript-mined records the hooks missed, grounded on entry |
+| **M4** | Scheduler + all seven maintenance jobs with `claude -p` runner; feedback/suggest_brains + region manifests; registry expansion + auto-create (§8.5); reports; seeding protocol (§12.5: NotebookLM research flow + codebase archaeology flow, `/seed` skill, `import_corpus` + auto-seed rounds); dream cycle (§12.6); tiers + promotion (§12.7); personas region + `/persona` + plan decomposition into roles (§10.2) | a week of runs on a real project brain: observe keeps it current, prune/dedupe/synthesize journal entries are sensible, and `/think` measurably improves on week-old questions (flywheel evidence); a region seeded from a NotebookLM corpus and a repo seeded via archaeology both answer `/think` queries with cited evidence on day one; a project insight passes the promotion rubric and lands in a global region; a dream report shows transcript-mined records the hooks missed, grounded on entry |
 | **M5** | Hardening: degraded modes, metrics, scoped tokens, docs; (stretch) `braind sync` peering | — |
 
 ## 14. Eval-gated decisions

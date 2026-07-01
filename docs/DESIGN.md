@@ -310,6 +310,15 @@ Mechanics — all downstream of the single-owner rule (§2):
 - Readers take the read lock only long enough to clone the current dataset version handle, then search lock-free against that immutable snapshot. Lance MVCC means an in-progress write never disturbs them. Because the writer bumps the cached version before releasing the write lock, any read that starts after a write is acknowledged sees it → read-after-write.
 - Access-count bumps and other read-side telemetry go through the writer queue asynchronously; they are allowed to lag (they're statistics, not knowledge).
 
+**Durability across restarts.** Everything above survives a daemon restart or host reboot by construction: Lance datasets (records, vectors, ANN and scalar indexes) are disk files with mmap'd reads — no in-memory database, no post-boot index rebuild — and the fsync'd journal repairs any crash between journal append and Lance commit on startup. Runtime state is persisted deliberately in `~/.braind/state/` rather than lost:
+
+- **Scheduler last-run timestamps** — cadence jobs resume where they left off instead of re-running or silently skipping a period.
+- **Harvest queue** — hook enqueues (§10.1) are appended to disk before the hook gets its ack; anything genuinely in flight at crash time is covered by the dream cycle's nightly transcript re-read.
+- **Query-miss log** — on disk with its 30-day window (§11.1); deepen's research queue survives.
+- **Session registry** — attach sets are checkpointed on change. After a restart, a client presenting a known `X-Braind-Session` id resumes seamlessly; an unknown/expired id returns a `session_expired` error that the skill layer answers by re-running `attach_brains { auto: true }`. Worst case, a reboot costs each live session one cheap re-attach — never data.
+
+The only state lost by design is in-flight read-side telemetry (the async access-count bumps above) — statistics, allowed to lag, explicitly not knowledge.
+
 ## 7. MCP server
 
 ### 7.1 Topology

@@ -5,6 +5,10 @@
 
 **braind** is a per-host daemon, written in Rust, that manages a set of embedded knowledge bases ("brains") for coding agents. Agents interact with brains over MCP (streamable HTTP) using four core verbs — **learn**, **think**, **relearn**, **forget** — plus attachment, export/import, and maintenance tools. Storage is LanceDB, retrieval is two-stage (dense ANN → ColBERT late-interaction reranking), embeddings run in-process via HuggingFace models on Candle, and every mutation is journaled to auditable, portable files.
 
+## Vision
+
+Agentic search that self-learns over time: braind keeps abreast of your projects on its own, forms a grounded and self-improving knowledge base of **federated brain regions**, and composes those regions at attach time so an agent instantly gets domain expertise through agentic search. Every design decision below traces back to one of those four properties — agentic search (§5.5), self-learning (§5.5 flywheel, §12), groundedness (evidence + re-ground, §3.2/§12.3), and composable federation (regions, manifests, attachment — §3.1/§5.5/§8).
+
 The point is not storage — it is **agentic search that compounds**. Brains are federated regions of expertise (perf, build/test, prod metrics, per-project, per-plan) that compose at attach time: attach a set of regions and an agent instantly inherits grounded domain expertise it can search multi-hop (§5.5). Every use makes the system better: searches report back which records actually helped (reinforcement), missed queries become research assignments (deepen), project activity is continuously observed into episodic memory (observe), evidence is re-verified on cadence (re-ground), and old episodes are distilled into durable insight (synthesize). §5.5 describes this self-improvement flywheel end-to-end; §12 runs it in the background.
 
 ## 1. Goals and requirements traceability

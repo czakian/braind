@@ -7,7 +7,7 @@
 
 ## Vision
 
-Agentic search that self-learns over time: braind keeps abreast of your projects on its own, forms a grounded and self-improving knowledge base of **federated brain regions**, and composes those regions at attach time so an agent instantly gets domain expertise through agentic search. Every design decision below traces back to one of those four properties — agentic search (§5.5), self-learning (§5.5 flywheel, §12), groundedness (evidence + re-ground, §3.2/§12.3), and composable federation (regions, manifests, attachment — §3.1/§5.5/§8).
+Agentic search that self-learns over time: braind keeps abreast of your projects on its own, forms a grounded and self-improving knowledge base of **federated brain regions**, and composes those regions at attach time so an agent instantly gets domain expertise through agentic search. Every design decision below traces back to one of those four properties — agentic search (§5.5), self-learning (§5.5 flywheel, §12), groundedness (evidence + re-ground, §3.2/§12.3), and composable federation (regions, manifests, attachment — §3.1/§5.5/§8, bootstrapped by the seeding protocol, §12.5).
 
 The point is not storage — it is **agentic search that compounds**. Brains are federated regions of expertise (perf, build/test, prod metrics, per-project, per-plan) that compose at attach time: attach a set of regions and an agent instantly inherits grounded domain expertise it can search multi-hop (§5.5). Every use makes the system better: searches report back which records actually helped (reinforcement), missed queries become research assignments (deepen), project activity is continuously observed into episodic memory (observe), evidence is re-verified on cadence (re-ground), and old episodes are distilled into durable insight (synthesize). §5.5 describes this self-improvement flywheel end-to-end; §12 runs it in the background.
 
@@ -96,7 +96,8 @@ The unit of knowledge. Stored as one Lance row + one journal entry per mutation.
   "evidence": [                            // what grounds this record (used by re-ground jobs, §12)
     {"type": "file",   "ref": "bench/fanin.rs@9f3c2e1", "note": "benchmark source"},
     {"type": "command","ref": "cargo bench --bench fanin", "expect": "mpsc ≥ 1.4x"},
-    {"type": "url",    "ref": "https://…"}
+    {"type": "url",    "ref": "https://…"},
+    {"type": "notebook","ref": "notebooklm://<notebook>/<source>", "note": "grounded corpus source (§12.5)"}
   ],
   "confidence": 0.9,                       // 0..1, decays and is restored by verification
   "created_at": "2026-07-01T12:00:00Z",
@@ -241,6 +242,8 @@ Each turn of the loop generates the raw material for the background half of the 
 
 **Region manifests.** Each brain maintains a small self-description: a synthesized "what this region knows" summary, top topic tags, and a set of centroid embeddings over its topic clusters. Refreshed by the synthesize job, stored in `brain.toml` + export manifests, and embedded so `suggest_brains` can rank regions against a query cheaply (centroid similarity — no full search). Manifests are also the human catalog: `/brains list` shows what each region is for, and exports carry the manifest so a brain imported on a new host is immediately routable.
 
+Composition assumes regions are already rich — a freshly created region has nothing to compose. The seeding protocol (§12.5) is the bootstrap path: build a grounded corpus (NotebookLM for research, archaeology for codebases) and distill it into the region before its first attach.
+
 ## 6. Consistency model
 
 Guarantees, in order of strength:
@@ -357,6 +360,7 @@ Skills are thin, judgment-bearing wrappers over the tools. They live in the brai
 | `/forget <id \| description>` | Locate, confirm with the user when matched by description rather than id (destructive-ish), tombstone by default, explain that journal history is retained. |
 | `/brains [attach\|detach\|status\|list] …` | Attachment management + human-readable status. `/brains attach auto` = §8.2 discovery. |
 | `/brain-export`, `/brain-import` | Wrappers over export/import with sensible defaults (export both, into the repo's `.braind/exports/` for project brains so knowledge rides along in git). |
+| `/seed <brain> [--notebook <id> \| --sources <urls…> \| --repo <path>]` | Runs the seeding protocol (§12.5): research flow builds/interrogates a NotebookLM corpus, codebase flow runs architecture archaeology over a repo. Ends with the seed report and manifest refresh so the region is routable immediately. |
 
 Skill frontmatter marks `learn`/`relearn`/`forget` as requiring the brains MCP server, and each SKILL.md documents the session-inheritance env var so subagent-spawning flows keep working.
 
@@ -447,6 +451,36 @@ Confidence decays passively (e.g. half-life 90 days for `fact`/`insight`, none f
 
 Each job run journals a summary entry and emits a Markdown report to `~/.braind/brains/<name>/reports/`, so `/brains status` can show "what maintenance did last night" and the human can audit (and revert via journal) anything a background agent decided.
 
+### 12.5 Seeding protocol (bootstrapping new regions)
+
+Cold start is the gap between "attach a region" and "instant domain expertise": `observe` and `deepen` grow brains from use, but a brand-new region needs a corpus before its first search. Seeding closes that gap. It is an **on-demand** agentic workflow (triggered by `/seed` or `brainctl seed`, run through the same runner machinery as §12.2, journaled as `actor.job = "seed:<flow>"`) with the same division of labor as §12.1 — mechanics are cheap and scripted, judgment is the agent's.
+
+**Common protocol** (both flows):
+
+1. **Target** — `create_brain` (or attach an existing thin one) and declare the seed scope: a topic outline for a domain region, or a repo root for a project brain.
+2. **Assemble corpus** — flow-specific, below.
+3. **Distill** — the seeding agent converts corpus units into atomic records: proper titles, kind classification, tags, and evidence with stable refs. Seeded records enter at moderate confidence (0.6–0.8) — they earn full confidence through re-ground, not by assertion. `learn`'s near-duplicate gate (§9) keeps a big corpus from ballooning into redundant records.
+4. **Refresh the manifest** — synthesize the region manifest immediately (not waiting for the weekly job) so `suggest_brains` can route to the new region from day one.
+5. **Report for audit** — a seed report (§12.4 format) lists record counts by kind and topic; the Markdown export view makes the whole seeded brain human-diff-able before it's trusted.
+6. **Schedule first verification** — a one-shot re-ground pass runs shortly after seeding so weakly-grounded seeds surface early instead of lurking at 0.7 confidence for a week.
+
+**Flow A — research seeding (NotebookLM MCP).** For domain regions (`gpu-perf`, `lancedb`, `rust-async`) or the research side of a project. The seeding agent drives a NotebookLM MCP server as its corpus tool:
+
+1. Create a notebook named after the region.
+2. Build the corpus: add sources — official docs, papers, blog posts, internal documents. NotebookLM handles ingestion and grounding.
+3. Interrogate: generate a topic outline from the notebook, then ask grounded questions topic by topic; every answer comes back with source citations.
+4. Distill each grounded answer into records. Evidence carries `{"type": "url"}` for the underlying sources plus `{"type": "notebook", "ref": "notebooklm://<notebook>/<source>"}` so re-ground can re-query the notebook (or fall back to the URL).
+5. The notebook persists as the region's **research companion**: the `deepen` job (§12.3) can push new gap-questions into it and pull grounded answers back. The notebook is the corpus; braind is the memory.
+
+NotebookLM MCP is a dependency of the *seeding agent* (client-side), never of braind — the daemon stays agent- and tool-agnostic, and any corpus tool with grounded citations can fill the same role.
+
+**Flow B — codebase seeding (architecture archaeology).** For project brains over existing repos — a dedicated agent role that reads the codebase and seeds its architecture and flow into searchable knowledge:
+
+1. **Inventory (mechanics):** build a repo map — workspace/module layout, dependency graph, entry points, public APIs, build/test/CI commands, git hot spots (churn × recency), notable PRs and ADRs.
+2. **Explore (judgment):** the agent reads entry points and hot modules, traces the main data and control flows, extracts invariants and conventions, and mines git/PR history for the *why* behind major decisions.
+3. **Seed by kind:** `decision` (architecture choices and their rationale), `procedure` (build/test/release/debug), `fact` (module responsibilities, data flow), `insight` (invariants, gotchas, perf cliffs) — every record evidenced with file refs pinned at the seeding commit SHA, so re-ground has something concrete to verify against future HEADs.
+4. **Wire the flywheel:** register the repo as an active project so `observe` keeps the seeded picture current, and record the topics the agent found thin as initial query-miss entries so `deepen` starts where the archaeology ran out.
+
 ## 13. Implementation plan
 
 ### 13.1 Workspace layout (Rust)
@@ -484,7 +518,7 @@ Key dependencies: `lancedb`, `arrow`, `candle-core`/`candle-transformers`/`token
 | **M1** | brain-embed: bge-m3 dense on candle, ANN search; braind MCP server with learn/think/attach/list | two concurrent Claude Code sessions share one brain with read-after-write |
 | **M2** | ColBERT write-time token vectors + MaxSim rerank; relearn/forget; skills plugin | rerank measurably beats dense-only on a small eval set (`evals/` checked in) |
 | **M3** | Export/import (jsonl + markdown), merge semantics, project-brain auto-discovery, `.braind/` repo config | export on host A → import on host B → identical `think` results |
-| **M4** | Scheduler + all six maintenance jobs with `claude -p` runner; feedback/suggest_brains + region manifests; reports | a week of runs on a real project brain: observe keeps it current, prune/dedupe/synthesize journal entries are sensible, and `/think` measurably improves on week-old questions (flywheel evidence) |
+| **M4** | Scheduler + all six maintenance jobs with `claude -p` runner; feedback/suggest_brains + region manifests; reports; seeding protocol (§12.5: NotebookLM research flow + codebase archaeology flow, `/seed` skill) | a week of runs on a real project brain: observe keeps it current, prune/dedupe/synthesize journal entries are sensible, and `/think` measurably improves on week-old questions (flywheel evidence); a region seeded from a NotebookLM corpus and a repo seeded via archaeology both answer `/think` queries with cited evidence on day one |
 | **M5** | Hardening: degraded modes, metrics, scoped tokens, docs; (stretch) `braind sync` peering | — |
 
 ## 14. Open questions
@@ -494,6 +528,7 @@ Key dependencies: `lancedb`, `arrow`, `candle-core`/`candle-transformers`/`token
 3. **Query-miss log retention for the deepen job** — how much query telemetry to keep, and does it need the same audit treatment as knowledge (leaning: no, 30-day rolling window, not exported).
 4. **Plan-brain end-of-life** — when a plan completes, auto-synthesize its brain into the project brain and archive? (Leaning yes: a plan-complete maintenance task in v1.1.)
 5. **Cross-encoder final stage** — enabled in the `gpu` profile (§5.4) since the 5090 makes it nearly free; the M2 evals decide whether it earns its latency in the `cpu` profile too.
+6. **Seed-source lifecycle** — does re-ground re-query the NotebookLM notebook, the underlying URL, or both? Do notebooks stay permanently linked to their regions as research companions, or get archived once the region is self-sustaining? And how much of a seeded corpus should land as records vs. stay in the notebook to be pulled on demand by `deepen`?
 
 ## Appendix A — example flows
 

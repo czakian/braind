@@ -115,6 +115,9 @@ The unit of knowledge. Stored as one Lance row + one journal entry per mutation.
   "last_verified_at": "2026-07-01T12:00:00Z",  // last re-ground pass that confirmed the evidence
   "last_accessed_at": "2026-07-01T12:00:00Z",  // last think() hit
   "access_count": 3,                       // total think() hits; full per-access history in the access log (§11.1)
+  "links": [                               // typed dependency edges to other fragments, cross-brain (§3.3)
+    {"rel": "requires", "to": "perfetto:01J9X2…", "note": "the trace config that enables these tables"}
+  ],
   "supersedes": null,                      // relearn chains: new record points at old
   "superseded_by": null,
   "tombstone": false,                      // forget() sets true; purge removes the row (journal keeps it)
@@ -142,6 +145,7 @@ The non-content fields are the record's **ranking and lifecycle metadata** — e
 | `supersedes`/`superseded_by` | superseded records excluded from results (surfaced as leads) | supersede chains are how relearn/dedupe/synthesize retire records without losing history |
 | `kind` | per-kind result handling (metrics carry timestamps, sources flagged raw) | per-kind decay half-lives, evidence contracts, prune eligibility (§3.3) |
 | `topics` / `tags` | filtered retrieval; manifest centroids are built over topics | dream defrag curates: synonyms merged, recurring tags graduated into topics (§3.3) |
+| `links` | dependency closure surfaces prerequisites alongside hits; backlinks are leads | link targets are load-bearing (never pruned from under a live record); dangling edges queue dream repair (§3.3) |
 
 ### 3.3 Information typing and taxonomy
 
@@ -165,6 +169,20 @@ A `learn` that violates its kind's evidence contract isn't rejected — it lands
 - `tags` — free-form; any writer can attach anything. Tags are the *provisional* vocabulary: cheap at write time, no gatekeeping.
 
 The two are connected by **graduation**: the dream cycle's defrag phase (§12.6) curates the boundary — merging synonym tags, and when a free tag recurs across enough records, proposing it a place in the hierarchy and retagging its records (journaled `relearn` patches). The taxonomy is itself journaled, versioned, exported with every brain, and merged on import (term-by-term union; placement conflicts land in the dream queue to reconcile). Nobody hand-maintains it; it grows the same way the knowledge does — use first, curation on cadence.
+
+**Dependency edges: `links`.** Fragmentation without edges loses the structure of knowledge. Writing a SQL query over a Perfetto trace is three fragments in three domains — the SQL recipe (`procedure`), the trace config that enables the right data source (`fact`), and which config produces which tables (`fact`) — and retrieval that returns the recipe without its prerequisites returns something unusable. So records carry typed edges to other fragments, and edges cross brain boundaries (`brain:record_id` targets) — links are what stitch federated regions into one navigable body of knowledge:
+
+| `rel` | Meaning | Example |
+|---|---|---|
+| `requires` | using/understanding this fragment presupposes that one | SQL recipe → the trace config it assumes |
+| `produces` | this config/procedure yields that data/artifact | `track_event` config → the slice tables it populates |
+| `part_of` | composition into a larger unit | one recipe → the "trace analysis" playbook |
+| `see_also` | weak association worth a hop | alternative approach, related gotcha |
+| `contradicts` | open conflict, unresolved | queued for dream/re-ground to adjudicate — distinct from supersede, which is *resolved* conflict |
+
+The vocabulary is closed like `kind` (edges drive behavior, so they must mean the same thing everywhere). System-maintained provenance (`supersedes`, `synthesized-from`, `promoted-from`) stays in its own fields — `links` are *knowledge-level* edges, authored by whoever writes the record (the `/learn` skill extracts "this assumes X" dependencies; synthesize/dream add edges when distilling; dedupe unions them on merge).
+
+Edge semantics follow the consistency model: links are weak references, resolved at read time — never transactions across brains (§6). Three consequences, each turned into a feature: (1) an edge into an *unattached* brain comes back as an unresolved lead naming the brain — a precise routing signal that feeds the §8.5 expansion ladder (attach → import → the knowledge is already telling you where it lives); (2) a live record's link targets are **load-bearing** — prune never removes them from under it (§12.3); (3) a tombstoned or hard-forgotten target leaves a dangling edge, which queues dream repair (find the successor via the supersede chain, relink, or drop the edge with a journaled reason).
 
 ### 3.4 Session
 
@@ -274,7 +292,7 @@ Single-shot `think` (§5.3) is the retrieval primitive; **agentic search** is a 
 
 1. **Decompose** — the `/think` skill turns a task into several retrieval-friendly queries.
 2. **Search** — parallel `think` calls across all attached regions.
-3. **Hop** — every `think` response carries **leads**: the supersede chain around each hit, neighbors sharing evidence refs or tags, related-tag clusters, and per-brain coverage stats ("the plan brain had nothing above threshold for this"). Leads are what make search agentic rather than one-shot — the agent follows them like citations in a paper. Leads move *sideways* between records; `expand` and `within` (§5.6) move *vertically* into a document or topic when a hit says "the answer is in here."
+3. **Hop** — every `think` response carries **leads**: each hit's `links` (dependency edges out, backlinks in — including unresolved edges into unattached brains, §3.3), the supersede chain around it, neighbors sharing evidence refs or tags, related-tag clusters, and per-brain coverage stats ("the plan brain had nothing above threshold for this"). Leads are what make search agentic rather than one-shot — the agent follows them like citations in a paper. Leads move *sideways* between records; `expand` and `within` (§5.6) move *vertically* into a document or topic when a hit says "the answer is in here."
 4. **Widen** — if coverage is weak, `suggest_brains` ranks unattached regions by region-manifest similarity (below); the agent attaches the best candidates and re-searches. This is the "compose regions to get instant domain expertise" move, available mid-task. If *nothing* relevant exists, widening escalates to auto-create-seed-attach (§8.5) — the search space gets a brain of its own and the session learns into it as it works.
 5. **Synthesize** — answer from records, with citations, flagging stale/low-confidence sources. Non-obvious syntheses are optionally written back via `learn` (kind `insight`, evidence = `synthesized-from: [ids]`) so the next search on this topic starts warm instead of re-deriving.
 6. **Reinforce** — the agent calls `feedback` with the ids that actually contributed (and any that were misleading or stale). This is the signal §5.3's `utility` prior feeds on.
@@ -311,6 +329,7 @@ The scarcest resource in the search loop is not retrieval latency — it's the *
 - `expand { id, view: "outline" }` — the record's heading tree with per-section chunk counts: the map of the document.
 - `expand { id, section: "4.2" }` — the chunks of one section.
 - `expand { id, chunk: 14, dir: before|after|both, n: 2 }` — neighboring chunks around the hit, for when the answer straddles a chunk boundary.
+- `expand { id, view: "dependencies", depth: 1 }` — the hit's `requires`/`produces` closure as envelopes (§3.3): the Perfetto SQL recipe arrives *with* the trace config it presupposes, in one call, budget permitting. Unresolved cross-brain edges come back named, not silently dropped.
 
 Every expand response spends against the same `budget_tokens` discipline, so even "give me the section" can't blow the window.
 
@@ -436,9 +455,9 @@ Auto-created brains start **provisional**: named from the topic cluster, journal
 
 | Tool | Args (essentials) | Behavior |
 |---|---|---|
-| `learn` | `title`, `body`, `kind?`, `topics?`, `tags?`, `evidence?`, `brain?`, `confidence?` | Embed (dense + ColBERT), classify onto the taxonomy if `topics` omitted (§3.3 centroid similarity), journal, insert. Returns record id. Near-duplicate check first: if cosine ≥ 0.95 vs an existing record, returns `duplicate_of` instead of inserting (caller may force). |
+| `learn` | `title`, `body`, `kind?`, `topics?`, `tags?`, `links?`, `evidence?`, `brain?`, `confidence?` | Embed (dense + ColBERT), classify onto the taxonomy if `topics` omitted (§3.3 centroid similarity), journal, insert. Returns record id. Near-duplicate check first: if cosine ≥ 0.95 vs an existing record, returns `duplicate_of` instead of inserting (caller may force). |
 | `think` | `query`, `n?`, `brains?`, `filter?` (kind/topics/tags/min_confidence), `within?` (record/topic), `budget_tokens?`, `cursor?`, `include_stale?` | Two-stage retrieval (§5.3) across attached brains, returned as budget-capped **envelopes** with stable cursor paging (§5.6). Envelopes carry scores, brain attribution, evidence, staleness flags, and **leads** (§5.5: supersede chains, shared-evidence/tag neighbors, per-brain coverage) for agentic hopping. `within` scopes the search inside one record or topic subtree. |
-| `expand` | `id`, `view: outline` \| `section` \| (`chunk`, `dir`, `n`), `budget_tokens?` | Progressive disclosure into one record (§5.6): document outline, one section's chunks, or neighbors around a hit chunk — same budget discipline as `think`. |
+| `expand` | `id`, `view: outline` \| `section` \| (`chunk`, `dir`, `n`) \| (`view: dependencies`, `depth`), `budget_tokens?` | Progressive disclosure into one record (§5.6): document outline, one section's chunks, neighbors around a hit chunk, or the record's dependency closure (§3.3) — same budget discipline as `think`. |
 | `suggest_brains` | `query` \| `task` | Ranks unattached regions by manifest-centroid similarity (§5.5); returns brains with a `why`. The mid-task "widen" move. |
 | `feedback` | `ids`, `outcome: used\|misleading\|stale`, `note?` | Reinforcement from the searching agent (§5.5): updates `utility` EWMAs (§5.3); misleading/stale flags queue the record for re-ground. Journaled in the access log. |
 | `relearn` | `id`, `patch {title?/body?/tags?/evidence?/confidence?}` \| `supersede_with {new record}` | In-place patch (re-embeds if body changed) or supersede: insert new record with `supersedes: id`, mark old `superseded_by`, journal both. |
@@ -568,7 +587,7 @@ runner = ["claude", "-p", "{prompt}", "--permission-mode", "dontAsk"]
 | Job | Candidates (server) | Judgment + apply (agent) |
 |---|---|---|
 | **observe** | Project-activity deltas since last run: git commits, merged PRs, CI/build/test outcomes, dependency bumps (raw deltas gathered by configured collectors) | Agent distills activity into `episode` records — what happened and why it matters — with evidence (commit SHAs, CI run ids) and topic tags. This is how brains keep abreast of active projects without anyone calling `/learn`; synthesize later compacts these episodes into durable insight |
-| **prune** | `tier = learned` only — seed corpus is never pruned (§12.7). Score = f(age, access recency/count, utility, confidence, superseded, kind) below threshold; episodes older than TTL | Agent reviews the list, spares anything still load-bearing (e.g. referenced as evidence by other records), tombstones the rest with reasons |
+| **prune** | `tier = learned` only — seed corpus is never pruned (§12.7). Score = f(age, access recency/count, utility, confidence, superseded, kind) below threshold; episodes older than TTL | Agent reviews the list, spares anything still load-bearing (referenced as evidence by, or the `links` target of, live records — §3.3), tombstones the rest with reasons |
 | **dedupe** | Cosine-similarity clusters (≥ 0.92) among live records, per brain | Agent merges each cluster: best-of title/body, union of evidence/tags, `merge` op supersedes losers |
 | **re-ground** | Records with `last_verified_at` older than policy, ordered by access_count | Agent re-checks evidence: do the file refs still exist at those paths (at current HEAD)? do commands still produce expected output (inside the §13.2 evidence sandbox)? do URLs still say what we claimed? → refresh `last_verified_at` + restore confidence, or decay confidence / relearn with corrections |
 | **synthesize/compact** | Cohesive clusters of old episode/fact records (topic clusters with low recent access) | Agent writes one consolidated insight/procedure record superseding the members; originals tombstone; journal keeps everything |
@@ -668,7 +687,7 @@ criteria = [
 ]
 ```
 
-The server nominates candidates (high-utility `learned` records whose topic centroids score above `target_similarity` against a global region's manifest); the agent applies the rubric, rewrites the record to stand alone (stripping project context into the evidence trail), and `learn`s it into the target region with `promoted-from: [project:id]` evidence. The original stays in the project brain, linked — promotion copies, it doesn't move. Promoted records enter the target as `learned`: they still have to earn their keep there through use, or age out like anything else.
+The server nominates candidates (high-utility `learned` records whose topic centroids score above `target_similarity` against a global region's manifest); the agent applies the rubric, rewrites the record to stand alone (stripping project context into the evidence trail), and `learn`s it into the target region with `promoted-from: [project:id]` evidence. A candidate with `requires` edges promotes as a unit: either its prerequisites pass the rubric too (promote the closure), get rewritten away (the dependency generalizes into the body), or the promotion is rejected — a global record must never depend on a project-local one. The original stays in the project brain, linked — promotion copies, it doesn't move. Promoted records enter the target as `learned`: they still have to earn their keep there through use, or age out like anything else.
 
 **Plan-brain end-of-life (decided):** when a plan is marked complete, a one-shot `plan-complete` maintenance task runs synthesize over the plan brain with the *project brain* as the write target — durable insights, decisions, and procedures land in the project brain carrying `plan:<id>` provenance — then the plan brain is archived: read-only, dropped from auto-attach (§8.2), still in the registry and importable. Plans are working memory; the project brain is where their lessons live on.
 
@@ -708,7 +727,7 @@ Key dependencies: `lancedb`, `arrow`, `candle-core`/`candle-transformers`/`token
 
 | | Scope | Exit criteria |
 |---|---|---|
-| **M0** | Workspace scaffold, brain-core with typed record schema (§3.3 kinds + topics/tags), Lance store + journal + RwLock registry, brainctl create/list | round-trip a record via brainctl; journal replay rebuilds a brain |
+| **M0** | Workspace scaffold, brain-core with typed record schema (§3.3 kinds + topics/tags + links), Lance store + journal + RwLock registry, brainctl create/list | round-trip a record via brainctl; journal replay rebuilds a brain |
 | **M1** | brain-embed: bge-m3 dense on candle, ANN search; braind MCP server with learn/think/attach/list; result envelopes + budget_tokens + cursor paging (§5.6) | two concurrent Claude Code sessions share one brain with read-after-write; a think over an oversized corpus stays under its token budget and pages stably |
 | **M2** | ColBERT write-time token vectors + MaxSim rerank; relearn/forget; `expand` + `within` scoped search (§5.6); skills plugin + hooks (§10.1; attach via explicit config until M3) | rerank measurably beats dense-only on a small eval set (`evals/` checked in); a session with zero manual skill invocations still attaches on start and enqueues a harvest on stop |
 | **M3** | Export/import (jsonl + markdown), merge semantics, project-brain auto-discovery, `.braind/` repo config | export on host A → import on host B → identical `think` results; SessionStart hook auto-discovers and attaches the project brain with no per-repo config |
@@ -733,3 +752,5 @@ Every previously-open design question now has a decision in the body of this doc
 **Think** (same host, different session, immediately after): `/think "which channel impl for fan-in?"` → `think` → ANN top-100 across {P, perf} → MaxSim rerank → the record just learned ranks #1 (read-after-write, §6) → skill answers with `[project:01J9Z…]` citation and its evidence.
 
 **Nightly re-ground on perf**: scheduler → `claude -p` with scoped token → `maintenance {op: candidates, task: reground}` → agent re-runs `cargo bench --bench fanin` → 1.4x still holds → `maintenance {op: apply}` refreshes `last_verified_at`, restores confidence 0.9 → journal + report.
+
+**Dependency hop (cross-domain)**: `/think "SQL to sum slice durations per thread in this trace"` → hit in the `tracing` region: `procedure` "querying slice tables with PerfettoSQL" → its envelope carries `links: requires → perfetto:01J9X2… ("track_event config that populates slice tables")` → `expand {id, view: dependencies}` returns the config `fact` alongside — or, if the `perfetto` brain isn't attached, an unresolved lead naming it → agent attaches (§8.5 level 1) and re-expands → answer includes both the query *and* the config that makes its data exist, each cited.

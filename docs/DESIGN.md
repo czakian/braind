@@ -99,11 +99,14 @@ The unit of knowledge. Stored as one Lance row + one journal entry per mutation.
     {"type": "url",    "ref": "https://…"},
     {"type": "notebook","ref": "notebooklm://<notebook>/<source>", "note": "grounded corpus source (§12.5)"}
   ],
+  "tier": "learned",                       // seed | learned — seed corpus is never pruned; learned ages out (§12.6)
   "confidence": 0.9,                       // 0..1, decays and is restored by verification
-  "created_at": "2026-07-01T12:00:00Z",
+  "utility": 0.4,                          // 0..1, feedback-derived: did this record actually help? (§5.5)
+  "created_at": "2026-07-01T12:00:00Z",    // time discovered/learned
   "updated_at": "2026-07-01T12:00:00Z",
-  "last_verified_at": "2026-07-01T12:00:00Z",
-  "access_count": 3,                       // bumped by think() hits; drives prune/deepen
+  "last_verified_at": "2026-07-01T12:00:00Z",  // last re-ground pass that confirmed the evidence
+  "last_accessed_at": "2026-07-01T12:00:00Z",  // last think() hit
+  "access_count": 3,                       // total think() hits; full per-access history in the access log (§11.1)
   "supersedes": null,                      // relearn chains: new record points at old
   "superseded_by": null,
   "tombstone": false,                      // forget() sets true; purge removes the row (journal keeps it)
@@ -117,6 +120,18 @@ Plus two vector columns (not in the JSON export of the record, recomputable):
 - `token_vectors`: `List<FixedSizeList<f32, Dt>>` — ColBERT per-token embeddings for MaxSim reranking
 
 Long bodies are chunked (~512-token chunks with overlap) into child rows sharing a `record_id`; `think()` retrieves chunks but returns whole records.
+
+The non-content fields are the record's **ranking and lifecycle metadata** — every one of them has a defined consumer, so nothing is tracked for its own sake:
+
+| Metadata | Ranks (§5.3 blend) | Manages lifecycle (§12) |
+|---|---|---|
+| `evidence` | grounded records outrank bare assertions (via confidence restored by verification) | re-ground knows *what* to re-verify; promotion requires reproducible evidence |
+| `created_at` (time discovered) | recency decay term | episode TTL; age input to prune scoring |
+| `last_accessed_at` / `access_count` | recency of *use* feeds the decay term | unused knowledge becomes prune/compact candidates; high access drives re-ground priority and deepen |
+| `utility` (from `feedback`) | records that actually helped rank above records that merely match | zero-utility learned records age out faster; high utility nominates for promotion |
+| `confidence` + `last_verified_at` | stale/unverified knowledge sinks | re-ground candidate ordering; passive decay half-lives per kind |
+| `tier` | — | seed corpus exempt from prune; learned ages out (§12.6) |
+| `supersedes`/`superseded_by` | superseded records excluded from results (surfaced as leads) | supersede chains are how relearn/dedupe/synthesize retire records without losing history |
 
 ### 3.3 Session
 
@@ -238,6 +253,7 @@ Each turn of the loop generates the raw material for the background half of the 
 | Project activity (commits, PRs, CI results) | observe job → episode records | keeps project brains abreast without anyone calling `/learn` |
 | Aging evidence | staleness scan | re-ground job re-verifies |
 | Episodic sprawl | topic clusters | synthesize job distills into insights |
+| Generalizable insight born in a project | high-utility learned records matching a global region's manifest | promote job (§12.6) — global regions compound from project work |
 | A topic outgrowing its region | region manifests | `suggest_brains` routing; humans see it in `/brains status` |
 
 **Region manifests.** Each brain maintains a small self-description: a synthesized "what this region knows" summary, top topic tags, and a set of centroid embeddings over its topic clusters. Refreshed by the synthesize job, stored in `brain.toml` + export manifests, and embedded so `suggest_brains` can rank regions against a query cheaply (centroid similarity — no full search). Manifests are also the human catalog: `/brains list` shows what each region is for, and exports carry the manifest so a brain imported on a new host is immediately routable.
@@ -340,11 +356,12 @@ All knowledge tools implicitly operate on the session's attached brains: `think`
 | `attach_brains` | `brains?` \| `auto?`, `cwd?`, `plan?` | §8. Returns `session_id`, attach set, write target. |
 | `detach_brains` | `brains` | Remove from session attach set. |
 | `list_brains` | `scope?` | Registry listing with record counts, sizes, last activity, encoder, health. |
-| `create_brain` | `name`, `scope`, `parent?`, `encoder?` | Create + register. |
+| `create_brain` | `name`, `scope`, `parent?`, `encoder?`, `seed?` | Create + register. Unless `seed: false`, enqueues auto-seed research rounds (§12.5) so the brain hits the ground running. |
+| `import_corpus` | `brain`, `sources` (paths/urls/notebook), `distill?` | Bulk-ingest raw sources into the brain's Lance dataset: chunk (§3.2), embed, one record per source unit at `tier: seed`. `distill: true` additionally runs a seed round to refine raw chunks into atomic records (§12.5). |
 | `brain_status` | `brain` | Counts by kind, staleness histogram, dup-cluster estimate, index state, journal lag, last maintenance runs. |
-| `export_brain` | `brain`, `format: jsonl\|markdown\|both`, `since?` | §11.2. Returns export path + manifest hash. |
+| `export_brain` | `brain`, `format: jsonl\|markdown\|both`, `since?`, `tier?` | §11.2. Returns export path + manifest hash. `tier: seed` exports just the seed corpus as a portable unit. |
 | `import_brain` | `path`, `mode: merge\|replace`, `re_embed?` | §11.3. |
-| `maintenance` | `brain`, `op: candidates\|apply`, `task: prune\|dedupe\|reground\|synthesize\|deepen`, `payload?` | The mechanics half of lifecycle jobs (§12.3): server computes candidates; agents judge; server applies. |
+| `maintenance` | `brain`, `op: candidates\|apply`, `task: prune\|dedupe\|reground\|synthesize\|deepen\|promote`, `payload?` | The mechanics half of lifecycle jobs (§12.3): server computes candidates; agents judge; server applies. |
 
 All tools return structured JSON content; errors use MCP error codes with machine-readable `reason` fields so agent retries can be conditional.
 
@@ -432,18 +449,20 @@ runner = ["claude", "-p", "{prompt}", "--permission-mode", "dontAsk"]
 [maintenance.jobs.reground]   cadence = "weekly",  brains = "*"
 [maintenance.jobs.synthesize] cadence = "weekly",  brains = "*"
 [maintenance.jobs.deepen]     cadence = "daily",   brains = "active-projects"  # activity-gated
+[maintenance.jobs.promote]    cadence = "weekly",  brains = "active-projects"  # §12.6
 ```
 
-### 12.3 The six jobs
+### 12.3 The seven jobs
 
 | Job | Candidates (server) | Judgment + apply (agent) |
 |---|---|---|
 | **observe** | Project-activity deltas since last run: git commits, merged PRs, CI/build/test outcomes, dependency bumps (raw deltas gathered by configured collectors) | Agent distills activity into `episode` records — what happened and why it matters — with evidence (commit SHAs, CI run ids) and topic tags. This is how brains keep abreast of active projects without anyone calling `/learn`; synthesize later compacts these episodes into durable insight |
-| **prune** | Score = f(age, access_count, confidence, superseded, kind) below threshold; episodes older than TTL | Agent reviews the list, spares anything still load-bearing (e.g. referenced as evidence by other records), tombstones the rest with reasons |
+| **prune** | `tier = learned` only — seed corpus is never pruned (§12.6). Score = f(age, access recency/count, utility, confidence, superseded, kind) below threshold; episodes older than TTL | Agent reviews the list, spares anything still load-bearing (e.g. referenced as evidence by other records), tombstones the rest with reasons |
 | **dedupe** | Cosine-similarity clusters (≥ 0.92) among live records, per brain | Agent merges each cluster: best-of title/body, union of evidence/tags, `merge` op supersedes losers |
 | **re-ground** | Records with `last_verified_at` older than policy, ordered by access_count | Agent re-checks evidence: do the file refs still exist at those paths (at current HEAD)? do commands still produce expected output? do URLs still say what we claimed? → refresh `last_verified_at` + restore confidence, or decay confidence / relearn with corrections |
 | **synthesize/compact** | Cohesive clusters of old episode/fact records (topic clusters with low recent access) | Agent writes one consolidated insight/procedure record superseding the members; originals tombstone; journal keeps everything |
 | **deepen** | For active projects (commit/attach activity in last N days): high-access, low-coverage topics — frequent `think` queries whose top score was weak (server keeps a query-miss log) | Agent researches the gap (codebase + web), then `learn`s new well-evidenced records |
+| **promote** | High-utility `learned` records in project/plan brains whose topic centroids match a global region's manifest (similarity + access/utility thresholds) | Agent judges each candidate against the promotion rubric (§12.6); for those that pass, `learn`s a copy into the target region with `promoted-from` evidence linking back to the original. Both sides journaled |
 
 Confidence decays passively (e.g. half-life 90 days for `fact`/`insight`, none for `decision`) so unverified knowledge sinks in ranking (§5.3) even between re-ground runs — staleness degrades gracefully rather than lying confidently.
 
@@ -480,6 +499,41 @@ NotebookLM MCP is a dependency of the *seeding agent* (client-side), never of br
 2. **Explore (judgment):** the agent reads entry points and hot modules, traces the main data and control flows, extracts invariants and conventions, and mines git/PR history for the *why* behind major decisions.
 3. **Seed by kind:** `decision` (architecture choices and their rationale), `procedure` (build/test/release/debug), `fact` (module responsibilities, data flow), `insight` (invariants, gotchas, perf cliffs) — every record evidenced with file refs pinned at the seeding commit SHA, so re-ground has something concrete to verify against future HEADs.
 4. **Wire the flywheel:** register the repo as an active project so `observe` keeps the seeded picture current, and record the topics the agent found thin as initial query-miss entries so `deepen` starts where the archaeology ran out.
+
+**Corpus utilities.** Raw corpus moves in and out of Lance directly, without an agent in the loop:
+
+- `import_corpus` (tool) / `brainctl corpus import <brain> <paths|urls…>` — bulk-ingest sources (markdown, text, extracted PDF, URL lists, a NotebookLM notebook's sources): chunk per §3.2, embed, insert one record per source unit at `tier: seed`. Purely mechanical — a follow-up seed round (`distill: true`) refines raw chunks into atomic records where it's worth it; until then the raw corpus is still searchable.
+- `export_brain { tier: seed }` / `brainctl corpus export` — the seed corpus as a portable unit (same §11.2 format, filtered), so a curated corpus can be replayed into a fresh brain on another host without re-collecting sources.
+
+**Auto-seed on creation.** `create_brain` enqueues seeding automatically (opt out with `seed: false`; defaults under `[seed]` in config, e.g. `rounds = 3`) so every new brain hits the ground running instead of waiting for use to grow it. Rounds are coverage-driven: each round interrogates where the previous one was thin — after distill + manifest refresh, the server reports topic clusters with few records and dry-run query misses against the seed outline, and those gaps become the next round's questions. Rounds stop early when new-record yield falls below threshold (diminishing returns), and the final seed report shows per-round yield so a human can see how saturated the region is.
+
+### 12.6 Tiers, aging, and cross-region promotion
+
+Records live in one of two tiers (`tier` field, §3.2):
+
+| Tier | Written by | Lifecycle |
+|---|---|---|
+| `seed` | `import_corpus`, seeding protocol (§12.5) | **Never pruned.** Still deduped, re-grounded, and supersedable — permanence of *presence*, not of truth: a seed record's confidence can decay to near-zero if re-ground keeps failing, sinking it in ranking, but it stays in the corpus as the region's foundation |
+| `learned` | `learn`, `observe`, `synthesize`, `deepen`, `promote` | Ages out: records that aren't accessed or used lose ranking weight (recency decay + zero utility, §5.3) and eventually become prune candidates. Cohesive clusters get compacted by `synthesize` (knowledge distilled, originals tombstoned); stragglers get pruned outright |
+
+Aging is driven by the use-metadata every record carries (§3.2): access recency and count, feedback-derived utility, confidence, and verification age. Nothing is deleted silently — prune and compact are journaled agent decisions over server-computed candidates, and tombstones keep the audit trail.
+
+**Promotion** is how a generalizable insight born inside one project becomes shared expertise. It's LLM judgment over server mechanics, configured as a prompt plus explicit criteria:
+
+```toml
+[maintenance.jobs.promote]
+cadence = "weekly"
+brains  = "active-projects"
+target_similarity = 0.55        # manifest-centroid gate (server-side candidate filter)
+criteria = [
+  "Generalizes beyond this repository (no project-specific paths, names, or constraints)",
+  "Evidence is reproducible outside the project (public URL, standalone command, or general principle)",
+  "Not already covered in the target region (run think against it before writing)",
+  "Recently verified or confidence ≥ 0.7",
+]
+```
+
+The server nominates candidates (high-utility `learned` records whose topic centroids score above `target_similarity` against a global region's manifest); the agent applies the rubric, rewrites the record to stand alone (stripping project context into the evidence trail), and `learn`s it into the target region with `promoted-from: [project:id]` evidence. The original stays in the project brain, linked — promotion copies, it doesn't move. Promoted records enter the target as `learned`: they still have to earn their keep there through use, or age out like anything else.
 
 ## 13. Implementation plan
 
@@ -518,7 +572,7 @@ Key dependencies: `lancedb`, `arrow`, `candle-core`/`candle-transformers`/`token
 | **M1** | brain-embed: bge-m3 dense on candle, ANN search; braind MCP server with learn/think/attach/list | two concurrent Claude Code sessions share one brain with read-after-write |
 | **M2** | ColBERT write-time token vectors + MaxSim rerank; relearn/forget; skills plugin | rerank measurably beats dense-only on a small eval set (`evals/` checked in) |
 | **M3** | Export/import (jsonl + markdown), merge semantics, project-brain auto-discovery, `.braind/` repo config | export on host A → import on host B → identical `think` results |
-| **M4** | Scheduler + all six maintenance jobs with `claude -p` runner; feedback/suggest_brains + region manifests; reports; seeding protocol (§12.5: NotebookLM research flow + codebase archaeology flow, `/seed` skill) | a week of runs on a real project brain: observe keeps it current, prune/dedupe/synthesize journal entries are sensible, and `/think` measurably improves on week-old questions (flywheel evidence); a region seeded from a NotebookLM corpus and a repo seeded via archaeology both answer `/think` queries with cited evidence on day one |
+| **M4** | Scheduler + all seven maintenance jobs with `claude -p` runner; feedback/suggest_brains + region manifests; reports; seeding protocol (§12.5: NotebookLM research flow + codebase archaeology flow, `/seed` skill, `import_corpus` + auto-seed rounds); tiers + promotion (§12.6) | a week of runs on a real project brain: observe keeps it current, prune/dedupe/synthesize journal entries are sensible, and `/think` measurably improves on week-old questions (flywheel evidence); a region seeded from a NotebookLM corpus and a repo seeded via archaeology both answer `/think` queries with cited evidence on day one; a project insight passes the promotion rubric and lands in a global region |
 | **M5** | Hardening: degraded modes, metrics, scoped tokens, docs; (stretch) `braind sync` peering | — |
 
 ## 14. Open questions

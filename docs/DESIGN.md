@@ -96,11 +96,11 @@ The unit of knowledge. Stored as one Lance row + one journal entry per mutation.
   "id": "01J9Z6K8Q2W3E4R5T6Y7U8I9O0",     // ULID — sortable, host-unique
   "brain": "perf",
   "kind": "insight",                       // fact | procedure | insight | decision | metric | episode | source
-                                           //   source = undistilled corpus chunk (import_corpus, §12.5) —
-                                           //   flagged as raw in think() results until a seed round distills it
+                                           //   each kind is a behavioral contract — see the type table, §3.3
   "title": "tokio mpsc beats crossbeam for our fan-in shape",
   "body": "…markdown…",                    // the knowledge itself
-  "tags": ["tokio", "channels", "benchmarks"],
+  "topics": ["rust/async/channels", "perf/benchmarks"],  // controlled taxonomy paths (§3.3)
+  "tags": ["fan-in", "crossbeam-comparison"],             // free-form; recurring tags graduate into topics (§3.3)
   "evidence": [                            // what grounds this record (used by re-ground jobs, §12)
     {"type": "file",   "ref": "bench/fanin.rs@9f3c2e1", "note": "benchmark source"},
     {"type": "command","ref": "cargo bench --bench fanin", "expect": "mpsc ≥ 1.4x"},
@@ -140,8 +140,33 @@ The non-content fields are the record's **ranking and lifecycle metadata** — e
 | `confidence` + `last_verified_at` | stale/unverified knowledge sinks | re-ground candidate ordering; passive decay half-lives per kind |
 | `tier` | — | seed corpus exempt from prune; learned ages out (§12.7) |
 | `supersedes`/`superseded_by` | superseded records excluded from results (surfaced as leads) | supersede chains are how relearn/dedupe/synthesize retire records without losing history |
+| `kind` | per-kind result handling (metrics carry timestamps, sources flagged raw) | per-kind decay half-lives, evidence contracts, prune eligibility (§3.3) |
+| `topics` / `tags` | filtered retrieval; manifest centroids are built over topics | dream defrag curates: synonyms merged, recurring tags graduated into topics (§3.3) |
 
-### 3.3 Session
+### 3.3 Information typing and taxonomy
+
+**Kinds are contracts, not labels.** Each kind defines what the record asserts, what evidence it owes, how its confidence decays, and how the lifecycle jobs treat it. This is the table §5.3 (ranking), §12.3 (decay, prune), and the skills' classification step all read from:
+
+| Kind | Asserts | Evidence it owes | Confidence decay | Lifecycle treatment |
+|---|---|---|---|---|
+| `fact` | a verifiable property of the world or codebase ("module X owns retry logic") | file ref, URL, or command | half-life 90d | re-ground verifies; dedupe merges; prunable when unused |
+| `procedure` | how to do something, reproducibly ("release: run X, then Y") | command(s) with expected outcome | half-life 120d | re-ground re-runs the steps; superseded when the process changes |
+| `insight` | a non-obvious conclusion plus the reasoning ("mpsc beats crossbeam for our fan-in shape because…") | derivation: `synthesized-from` ids, benchmark, or URL | half-life 90d | primary promotion candidate; the output kind of synthesize |
+| `decision` | a choice made and why ("chose rmcp over rust-mcp-sdk because…") | ADR/PR/commit refs | **none** — decisions don't decay, they get superseded | never auto-pruned; retired only by a superseding decision |
+| `metric` | a measured quantity at a point in time ("fan-in p99 = 41ms @ 9f3c2e1") | command/dashboard ref + timestamp | n/a — timestamped, so never "stale," it ages into history | synthesize compacts metric series into trend insights |
+| `episode` | what happened ("bumped tokio, CI broke, fixed by…") | commit SHAs, CI run ids, transcript refs | 30d TTL to compaction | synthesize distills episode clusters into insight/procedure, then originals retire |
+| `source` | undistilled corpus material (a chunked document) | origin URL/path | inherits its origin's staleness | seed-tier; refined by seed rounds; always flagged raw in results |
+
+A `learn` that violates its kind's evidence contract isn't rejected — it lands at reduced confidence with a `needs_evidence` flag, and re-ground/deepen queue it for grounding. Skills do the classification (§10); the server enforces the consequences.
+
+**Taxonomy: `topics` vs `tags`.** Two vocabularies with different guarantees:
+
+- `topics` — controlled, hierarchical, slash-delimited paths (`rust/async/channels`, `infra/ci/github-actions`, `db/lancedb`). One host-level taxonomy (`~/.braind/taxonomy.toml`) shared by all brains — a topic means the same thing in every region, which is what makes cross-brain routing, coverage stats, and promotion targeting coherent. Terms carry embeddings (like region manifests), so classifying a new record onto the taxonomy is cheap centroid similarity, and `think` filters on topics use a scalar index.
+- `tags` — free-form; any writer can attach anything. Tags are the *provisional* vocabulary: cheap at write time, no gatekeeping.
+
+The two are connected by **graduation**: the dream cycle's defrag phase (§12.6) curates the boundary — merging synonym tags, and when a free tag recurs across enough records, proposing it a place in the hierarchy and retagging its records (journaled `relearn` patches). The taxonomy is itself journaled, versioned, exported with every brain, and merged on import (term-by-term union; placement conflicts land in the dream queue to reconcile). Nobody hand-maintains it; it grows the same way the knowledge does — use first, curation on cadence.
+
+### 3.4 Session
 
 A server-side context created by attach. It maps a session id → the set of attached brains + a default write target. All MCP calls carry the session id; subagents inherit it (§8.3).
 
@@ -166,7 +191,7 @@ Why Lance over the alternatives:
 - trivially portable brains (a brain directory is self-contained),
 - per-brain embedding-model pinning (a brain records which model/dim produced its vectors).
 
-Lance's atomic manifest-swap commits give crash safety; its versioning gives us cheap "as-of" reads for audit and safe concurrent reads during writes. Indexes: IVF_PQ (default) on `vector` once a brain exceeds ~10k rows; brute-force below that (exact and fast enough). Scalar indexes on `tags`, `kind`, `tombstone`, `updated_at` for filtered retrieval.
+Lance's atomic manifest-swap commits give crash safety; its versioning gives us cheap "as-of" reads for audit and safe concurrent reads during writes. Indexes: IVF_PQ (default) on `vector` once a brain exceeds ~10k rows; brute-force below that (exact and fast enough). Scalar indexes on `topics`, `tags`, `kind`, `tier`, `tombstone`, `updated_at` for filtered retrieval.
 
 ## 5. Retrieval pipeline
 
@@ -218,7 +243,7 @@ query ──► embed_query (bge-m3) ──► Lance ANN top-K (K=100, filtered:
 
 - Document token vectors are computed at write time and stored in the `token_vectors` column, so reranking is pure math (a batched matmul + rowmax + sum — implemented in candle, no model forward pass for documents at query time). Only the query is ColBERT-encoded per call.
 - If Lance's native multivector/MaxSim search is available in the Rust crate at build time we use it; otherwise MaxSim runs in-process over the K candidates. Either way the interface and scores are identical — this is an implementation detail behind `Reranker`.
-- Final score blends rerank score with record priors: `score' = maxsim_z * w1 + confidence * w2 + recency_decay * w3 + utility * w4` (weights in config; defaults 0.7/0.1/0.1/0.1). `utility` is the feedback-driven prior from §5.5 — records that repeatedly helped rank above records that merely match.
+- Final score blends rerank score with record priors: `score' = maxsim_z * w1 + confidence * w2 + recency_decay * w3 + utility * w4` (weights in config; defaults 0.7/0.1/0.1/0.1). `utility` is the feedback-driven prior from §5.5, maintained as an exponentially-weighted moving average over feedback outcomes (`used` = 1.0, `stale` = 0.25, `misleading` = 0.0; α and the neutral resting value in config) that decays toward neutral in the absence of feedback — records that repeatedly helped rank above records that merely match, but old credit fades and one bad outcome doesn't erase a helpful history. The recency term keeps brand-new records competitive against high-utility incumbents.
 - Cross-brain queries fan out per attached brain in parallel, then merge candidates before the rerank stage so ColBERT ranks one unified pool (per-brain score normalization via z-scores).
 - Every returned record gets `access_count += 1` and a journal access entry (async, off the read path — reads never take the write lock; see §6).
 
@@ -265,7 +290,7 @@ Each turn of the loop generates the raw material for the background half of the 
 | The day's session transcripts | dream-cycle replay (§12.6) | missed insights expanded into records, the day's learns ground-truth validated, touched regions defragmented |
 | A topic outgrowing its region | region manifests | `suggest_brains` routing; humans see it in `/brains status` |
 
-**Region manifests.** Each brain maintains a small self-description: a synthesized "what this region knows" summary, top topic tags, and a set of centroid embeddings over its topic clusters. Refreshed by the synthesize job, stored in `brain.toml` + export manifests, and embedded so `suggest_brains` can rank regions against a query cheaply (centroid similarity — no full search). Manifests are also the human catalog: `/brains list` shows what each region is for, and exports carry the manifest so a brain imported on a new host is immediately routable.
+**Region manifests.** Each brain maintains a small self-description: a synthesized "what this region knows" summary, its top taxonomy topics (§3.3), and centroid embeddings per topic. Refreshed by the synthesize job, stored in `brain.toml` + export manifests, and embedded so `suggest_brains` can rank regions against a query cheaply (centroid similarity — no full search). Manifests are also the human catalog: `/brains list` shows what each region is for, and exports carry the manifest so a brain imported on a new host is immediately routable.
 
 Composition assumes regions are already rich — a freshly created region has nothing to compose. The seeding protocol (§12.5) is the bootstrap path: build a grounded corpus (NotebookLM for research, archaeology for codebases) and distill it into the region before its first attach.
 
@@ -378,10 +403,10 @@ Auto-created brains start **provisional**: named from the topic cluster, journal
 
 | Tool | Args (essentials) | Behavior |
 |---|---|---|
-| `learn` | `title`, `body`, `kind?`, `tags?`, `evidence?`, `brain?`, `confidence?` | Embed (dense + ColBERT), journal, insert. Returns record id. Near-duplicate check first: if cosine ≥ 0.95 vs an existing record, returns `duplicate_of` instead of inserting (caller may force). |
-| `think` | `query`, `n?`, `brains?`, `filter?` (kind/tags/min_confidence), `include_stale?` | Two-stage retrieval (§5.3) across attached brains. Returns records with scores, brain attribution, evidence, staleness flags, and **leads** (§5.5: supersede chains, shared-evidence/tag neighbors, per-brain coverage) for agentic hopping. |
+| `learn` | `title`, `body`, `kind?`, `topics?`, `tags?`, `evidence?`, `brain?`, `confidence?` | Embed (dense + ColBERT), classify onto the taxonomy if `topics` omitted (§3.3 centroid similarity), journal, insert. Returns record id. Near-duplicate check first: if cosine ≥ 0.95 vs an existing record, returns `duplicate_of` instead of inserting (caller may force). |
+| `think` | `query`, `n?`, `brains?`, `filter?` (kind/topics/tags/min_confidence), `include_stale?` | Two-stage retrieval (§5.3) across attached brains. Returns records with scores, brain attribution, evidence, staleness flags, and **leads** (§5.5: supersede chains, shared-evidence/tag neighbors, per-brain coverage) for agentic hopping. |
 | `suggest_brains` | `query` \| `task` | Ranks unattached regions by manifest-centroid similarity (§5.5); returns brains with a `why`. The mid-task "widen" move. |
-| `feedback` | `ids`, `outcome: used\|misleading\|stale`, `note?` | Reinforcement from the searching agent (§5.5): adjusts `utility` priors; misleading/stale flags queue the record for re-ground. Journaled in the access log. |
+| `feedback` | `ids`, `outcome: used\|misleading\|stale`, `note?` | Reinforcement from the searching agent (§5.5): updates `utility` EWMAs (§5.3); misleading/stale flags queue the record for re-ground. Journaled in the access log. |
 | `relearn` | `id`, `patch {title?/body?/tags?/evidence?/confidence?}` \| `supersede_with {new record}` | In-place patch (re-embeds if body changed) or supersede: insert new record with `supersedes: id`, mark old `superseded_by`, journal both. |
 | `forget` | `id` \| `filter`, `hard?` | Tombstone (default) — excluded from `think`, retained in Lance + journal for audit. `hard: true` deletes the row; the journal entry (with full prior record) remains the audit trail. |
 | `attach_brains` | `brains?` \| `auto?`, `cwd?`, `plan?` | §8. Returns `session_id`, attach set, write target. |
@@ -402,7 +427,7 @@ Skills are thin, judgment-bearing wrappers over the tools. They live in the brai
 
 | Skill | What the skill layer adds beyond the raw tool |
 |---|---|
-| `/learn [brain] <insight>` | Distill the conversation into a durable record: proper title, atomic body, evidence extraction (file refs with commit SHAs, commands with expected output, URLs), kind classification, tag suggestion. Calls `think` first to detect "we already know this" → routes to `/relearn` instead. |
+| `/learn [brain] <insight>` | Distill the conversation into a durable record: proper title, atomic body, evidence extraction (file refs with commit SHAs, commands with expected output, URLs), kind classification against the §3.3 contracts, topic/tag suggestion. Calls `think` first to detect "we already know this" → routes to `/relearn` instead. |
 | `/think <question>` | Runs the agentic search loop (§5.5): decompose into queries, `think` across attached regions, hop on leads, widen via `suggest_brains` when coverage is weak, then synthesize an answer from the returned records with citations (`[perf:01J9Z…]`), flagging stale/low-confidence records instead of silently trusting them. Closes the loop with `feedback` on the records that mattered, and offers to `learn` non-obvious syntheses back. |
 | `/relearn <id \| description> <correction>` | Locate the target record (by id or via `think`), decide patch vs supersede (rule of thumb: meaning changed → supersede; wording/metadata → patch), update evidence, and note why in the journal `reason` field. |
 | `/forget <id \| description>` | Locate, confirm with the user when matched by description rather than id (destructive-ish), tombstone by default, explain that journal history is retained. |
@@ -442,6 +467,8 @@ Every mutation appends one entry to `~/.braind/brains/<name>/journal/YYYY-MM.jso
 
 `seq` is per-brain monotonic; the hash chain makes the audit log tamper-evident. `access` entries (read telemetry) go to a separate `access-YYYY-MM.jsonl` to keep the mutation log clean.
 
+**Telemetry retention (decided):** read-side telemetry is not knowledge and doesn't get the audit treatment — the access log and query-miss log keep a 30-day rolling window, after which access entries compact into the per-record aggregates (`access_count`, `last_accessed_at`, `utility`) and are dropped. Neither log is exported; the mutation journal alone is the portable history.
+
 ### 11.2 Export
 
 `export_brain` produces a self-contained directory:
@@ -453,7 +480,7 @@ exports/perf-2026-07-01T12-00-00Z/
 ├── records.jsonl      # every live record, full fidelity (no vectors — recomputable)
 ├── tombstones.jsonl   # tombstoned records (ids + final state), for merge correctness
 ├── journal/           # copied journal segments (complete history)
-└── markdown/          # human-auditable view, one file per tag-cluster:
+└── markdown/          # human-auditable view, one file per taxonomy topic (§3.3):
     ├── INDEX.md       # TOC with counts, staleness, confidence summaries
     └── tokio-channels.md   # records rendered as sections: title, body, evidence,
                             # confidence/verified badges, supersede-chain links
@@ -514,7 +541,7 @@ runner = ["claude", "-p", "{prompt}", "--permission-mode", "dontAsk"]
 | **deepen** | For active projects (commit/attach activity in last N days): high-access, low-coverage topics — frequent `think` queries whose top score was weak (server keeps a query-miss log) | Agent researches the gap (codebase + web), then `learn`s new well-evidenced records |
 | **promote** | High-utility `learned` records in project/plan brains whose topic centroids match a global region's manifest (similarity + access/utility thresholds) | Agent judges each candidate against the promotion rubric (§12.7); for those that pass, `learn`s a copy into the target region with `promoted-from` evidence linking back to the original. Both sides journaled |
 
-Confidence decays passively (e.g. half-life 90 days for `fact`/`insight`, none for `decision`) so unverified knowledge sinks in ranking (§5.3) even between re-ground runs — staleness degrades gracefully rather than lying confidently.
+Confidence decays passively per kind (half-lives defined in the §3.3 type table — 90d for `fact`/`insight`, 120d for `procedure`, none for `decision`) so unverified knowledge sinks in ranking (§5.3) even between re-ground runs — staleness degrades gracefully rather than lying confidently.
 
 ### 12.4 Reporting
 
@@ -528,7 +555,7 @@ Cold start is the gap between "attach a region" and "instant domain expertise": 
 
 1. **Target** — `create_brain` (or attach an existing thin one) and declare the seed scope: a topic outline for a domain region, or a repo root for a project brain.
 2. **Assemble corpus** — flow-specific, below.
-3. **Distill** — the seeding agent converts corpus units into atomic records: proper titles, kind classification, tags, and evidence with stable refs. Seeded records enter at moderate confidence (0.6–0.8) — they earn full confidence through re-ground, not by assertion. `learn`'s near-duplicate gate (§9) keeps a big corpus from ballooning into redundant records.
+3. **Distill** — the seeding agent converts corpus units into atomic records: proper titles, kind classification (§3.3), topics/tags, and evidence with stable refs. Seeded records enter at moderate confidence (0.6–0.8) — they earn full confidence through re-ground, not by assertion. `learn`'s near-duplicate gate (§9) keeps a big corpus from ballooning into redundant records.
 4. **Refresh the manifest** — synthesize the region manifest immediately (not waiting for the weekly job) so `suggest_brains` can route to the new region from day one.
 5. **Report for audit** — a seed report (§12.4 format) lists record counts by kind and topic; the Markdown export view makes the whole seeded brain human-diff-able before it's trusted.
 6. **Schedule first verification** — a one-shot re-ground pass runs shortly after seeding so weakly-grounded seeds surface early instead of lurking at 0.7 confidence for a week.
@@ -542,6 +569,8 @@ Cold start is the gap between "attach a region" and "instant domain expertise": 
 5. The notebook persists as the region's **research companion**: the `deepen` job (§12.3) can push new gap-questions into it and pull grounded answers back. The notebook is the corpus; braind is the memory.
 
 NotebookLM MCP is a dependency of the *seeding agent* (client-side), never of braind — the daemon stays agent- and tool-agnostic, and any corpus tool with grounded citations can fill the same role.
+
+**Seed-source lifecycle (decided):** re-ground verifies the *underlying URL first* and falls back to the notebook ref only when the URL is gone or paywalled — the web is the ground truth, the notebook is the curated copy. Notebooks stay linked to their region as research companions while `deepen` is still pulling from them; after a configurable quiet period (`[seed] notebook_idle = "60d"` with no deepen pulls) the link is marked dormant in the region manifest — kept for provenance, no longer consulted. And the corpus/record split: the notebook holds the *sources*, braind holds *distilled claims* — `import_corpus` is for sources that must be searchable offline, not a default.
 
 **Flow B — codebase seeding (architecture archaeology).** For project brains over existing repos — a dedicated agent role that reads the codebase and seeds its architecture and flow into searchable knowledge:
 
@@ -564,7 +593,7 @@ Hooks (§10.1) and `observe` (§12.3) capture knowledge as it happens; the **dre
 1. **Replay** — assemble the day's raw material: session transcripts from configured collector paths (e.g. Claude Code's local transcript store), the day's journal deltas, and the query-miss log. Diff what *happened* against what was *harvested*: decisions, dead ends, and insights that appear in transcripts but never became records form the expansion queue.
 2. **Expand** — mine the missed material into records (`episode`/`insight`/`decision`, with a transcript ref as provenance evidence), and chase the day's unanswered questions deepen-style while the context is warm enough for the research to land.
 3. **Ground** — ground-truth validation of the day's intake: every record learned today (hook-harvested or dream-expanded) gets its first re-ground pass — file refs checked at HEAD, commands run, URLs fetched — so knowledge enters *verified*, not just remembered. Transcript claims that contradict existing records queue `relearn` corrections.
-4. **Defragment** — hygiene over the day's touched regions: recategorize drifted tags, dedupe clusters formed today, synthesize episode sprawl into insights, re-score utility from the day's feedback, refresh region manifests. The corpus wakes up smaller, better organized, and more grounded than it went to sleep.
+4. **Defragment** — hygiene over the day's touched regions: curate the taxonomy boundary (§3.3 — merge synonym tags, graduate recurring free tags into topics, retag their records), dedupe clusters formed today, synthesize episode sprawl into insights, re-score utility from the day's feedback, refresh region manifests. The corpus wakes up smaller, better organized, and more grounded than it went to sleep.
 5. **Report** — the dream report (§12.4): what the day produced, what hooks missed and dream caught, what failed grounding, what was consolidated.
 
 ```toml
@@ -607,6 +636,8 @@ criteria = [
 
 The server nominates candidates (high-utility `learned` records whose topic centroids score above `target_similarity` against a global region's manifest); the agent applies the rubric, rewrites the record to stand alone (stripping project context into the evidence trail), and `learn`s it into the target region with `promoted-from: [project:id]` evidence. The original stays in the project brain, linked — promotion copies, it doesn't move. Promoted records enter the target as `learned`: they still have to earn their keep there through use, or age out like anything else.
 
+**Plan-brain end-of-life (decided):** when a plan is marked complete, a one-shot `plan-complete` maintenance task runs synthesize over the plan brain with the *project brain* as the write target — durable insights, decisions, and procedures land in the project brain carrying `plan:<id>` provenance — then the plan brain is archived: read-only, dropped from auto-attach (§8.2), still in the registry and importable. Plans are working memory; the project brain is where their lessons live on.
+
 ## 13. Implementation plan
 
 ### 13.1 Workspace layout (Rust)
@@ -643,22 +674,23 @@ Key dependencies: `lancedb`, `arrow`, `candle-core`/`candle-transformers`/`token
 
 | | Scope | Exit criteria |
 |---|---|---|
-| **M0** | Workspace scaffold, brain-core with Lance store + journal + RwLock registry, brainctl create/list | round-trip a record via brainctl; journal replay rebuilds a brain |
+| **M0** | Workspace scaffold, brain-core with typed record schema (§3.3 kinds + topics/tags), Lance store + journal + RwLock registry, brainctl create/list | round-trip a record via brainctl; journal replay rebuilds a brain |
 | **M1** | brain-embed: bge-m3 dense on candle, ANN search; braind MCP server with learn/think/attach/list | two concurrent Claude Code sessions share one brain with read-after-write |
 | **M2** | ColBERT write-time token vectors + MaxSim rerank; relearn/forget; skills plugin + hooks (§10.1; attach via explicit config until M3) | rerank measurably beats dense-only on a small eval set (`evals/` checked in); a session with zero manual skill invocations still attaches on start and enqueues a harvest on stop |
 | **M3** | Export/import (jsonl + markdown), merge semantics, project-brain auto-discovery, `.braind/` repo config | export on host A → import on host B → identical `think` results; SessionStart hook auto-discovers and attaches the project brain with no per-repo config |
 | **M4** | Scheduler + all seven maintenance jobs with `claude -p` runner; feedback/suggest_brains + region manifests; registry expansion + auto-create (§8.5); reports; seeding protocol (§12.5: NotebookLM research flow + codebase archaeology flow, `/seed` skill, `import_corpus` + auto-seed rounds); dream cycle (§12.6); tiers + promotion (§12.7) | a week of runs on a real project brain: observe keeps it current, prune/dedupe/synthesize journal entries are sensible, and `/think` measurably improves on week-old questions (flywheel evidence); a region seeded from a NotebookLM corpus and a repo seeded via archaeology both answer `/think` queries with cited evidence on day one; a project insight passes the promotion rubric and lands in a global region; a dream report shows transcript-mined records the hooks missed, grounded on entry |
 | **M5** | Hardening: degraded modes, metrics, scoped tokens, docs; (stretch) `braind sync` peering | — |
 
-## 14. Open questions
+## 14. Eval-gated decisions
 
-1. **Chunking policy** — fixed ~512-token chunks vs. structure-aware (markdown headings/code blocks). Start fixed; revisit after M2 evals.
-2. **Lance multivector maturity in the Rust crate** — native MaxSim vs. in-process kernel. The design works either way (§5.3); pick at M2 based on what the crate ships.
-3. **Query-miss log and access log retention** — how much read-side telemetry to keep, and does it need the same audit treatment as knowledge (leaning: no, 30-day rolling window, not exported; the access log compacts to per-record aggregates after the window).
-4. **Plan-brain end-of-life** — when a plan completes, auto-synthesize its brain into the project brain and archive? (Leaning yes: a plan-complete maintenance task in v1.1.)
-5. **Cross-encoder final stage** — enabled in the `gpu` profile (§5.4) since the 5090 makes it nearly free; the M2 evals decide whether it earns its latency in the `cpu` profile too.
-6. **Seed-source lifecycle** — does re-ground re-query the NotebookLM notebook, the underlying URL, or both? Do notebooks stay permanently linked to their regions as research companions, or get archived once the region is self-sustaining? And how much of a seeded corpus should land as records vs. stay in the notebook to be pulled on demand by `deepen`?
-7. **Utility update function** — how `feedback` outcomes map onto the 0..1 `utility` prior (leaning: exponentially-weighted moving average per record with slow decay toward neutral, so stale credit fades and one bad outcome doesn't erase a long helpful history). The §5.3 recency term already gives brand-new records a fighting chance against high-utility incumbents; whether that's enough exploration is an M4 eval question.
+Every previously-open design question now has a decision in the body of this document (telemetry retention → §11.1; plan-brain end-of-life → §12.7; seed-source lifecycle → §12.5; utility function → §5.3; typing and taxonomy → §3.3). What remains are decisions that *should not* be made on paper — each has a default that ships and an eval that can overturn it:
+
+| Decision | Default that ships | Eval that overturns it |
+|---|---|---|
+| Chunking policy | fixed ~512-token chunks with overlap | M2 retrieval evals: does structure-aware chunking (markdown headings / code blocks) measurably beat fixed on the checked-in eval set? |
+| MaxSim implementation | in-process kernel over top-K | M2 build-time check: if the Lance crate's native multivector search is stable and at parity, use it (identical interface behind `Reranker` either way) |
+| Cross-encoder in the `cpu` profile | off (on in `gpu`, §5.4) | M2 evals: does it earn its latency on CPU? |
+| Ranking exploration | recency term only (§5.3) | M4 flywheel evals: if new records systematically can't displace high-utility incumbents, add an explicit exploration bonus |
 
 ## Appendix A — example flows
 

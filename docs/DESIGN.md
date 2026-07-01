@@ -99,7 +99,7 @@ The unit of knowledge. Stored as one Lance row + one journal entry per mutation.
     {"type": "url",    "ref": "https://…"},
     {"type": "notebook","ref": "notebooklm://<notebook>/<source>", "note": "grounded corpus source (§12.5)"}
   ],
-  "tier": "learned",                       // seed | learned — seed corpus is never pruned; learned ages out (§12.6)
+  "tier": "learned",                       // seed | learned — seed corpus is never pruned; learned ages out (§12.7)
   "confidence": 0.9,                       // 0..1, decays and is restored by verification
   "utility": 0.4,                          // 0..1, feedback-derived: did this record actually help? (§5.5)
   "created_at": "2026-07-01T12:00:00Z",    // time discovered/learned
@@ -130,7 +130,7 @@ The non-content fields are the record's **ranking and lifecycle metadata** — e
 | `last_accessed_at` / `access_count` | recency of *use* feeds the decay term | unused knowledge becomes prune/compact candidates; high access drives re-ground priority and deepen |
 | `utility` (from `feedback`) | records that actually helped rank above records that merely match | zero-utility learned records age out faster; high utility nominates for promotion |
 | `confidence` + `last_verified_at` | stale/unverified knowledge sinks | re-ground candidate ordering; passive decay half-lives per kind |
-| `tier` | — | seed corpus exempt from prune; learned ages out (§12.6) |
+| `tier` | — | seed corpus exempt from prune; learned ages out (§12.7) |
 | `supersedes`/`superseded_by` | superseded records excluded from results (surfaced as leads) | supersede chains are how relearn/dedupe/synthesize retire records without losing history |
 
 ### 3.3 Session
@@ -253,7 +253,8 @@ Each turn of the loop generates the raw material for the background half of the 
 | Project activity (commits, PRs, CI results) | observe job → episode records | keeps project brains abreast without anyone calling `/learn` |
 | Aging evidence | staleness scan | re-ground job re-verifies |
 | Episodic sprawl | topic clusters | synthesize job distills into insights |
-| Generalizable insight born in a project | high-utility learned records matching a global region's manifest | promote job (§12.6) — global regions compound from project work |
+| Generalizable insight born in a project | high-utility learned records matching a global region's manifest | promote job (§12.7) — global regions compound from project work |
+| The day's session transcripts | dream-cycle replay (§12.6) | missed insights expanded into records, the day's learns ground-truth validated, touched regions defragmented |
 | A topic outgrowing its region | region manifests | `suggest_brains` routing; humans see it in `/brains status` |
 
 **Region manifests.** Each brain maintains a small self-description: a synthesized "what this region knows" summary, top topic tags, and a set of centroid embeddings over its topic clusters. Refreshed by the synthesize job, stored in `brain.toml` + export manifests, and embedded so `suggest_brains` can rank regions against a query cheaply (centroid similarity — no full search). Manifests are also the human catalog: `/brains list` shows what each region is for, and exports carry the manifest so a brain imported on a new host is immediately routable.
@@ -413,7 +414,7 @@ Skills rely on someone invoking them; hooks make the flywheel run without being 
 | **Stop / SessionEnd** | session concludes | **Harvest**: prompt one last pass over the conversation — durable insights not yet written → `/learn`; corrections to records that proved wrong → `/relearn`; `feedback` for records that were used but never credited. This is the client-side guarantee that new information is retained before the session's context evaporates |
 | **PreCompact** | context about to be summarized | Same harvest, mid-session — anything load-bearing gets written to the brain *before* compaction can lose it. The brain, not the context window, is where knowledge survives |
 
-Hooks are the client-side complement to the server-side `observe` job (§12.3): `observe` captures what happened in the repo (commits, PRs, CI); hooks capture what happened in the *conversation* — decisions made, dead ends hit, insights reasoned out — which never lands in git history. Both feed the same brains; between them, knowledge is retained whether or not anyone thinks to ask for it.
+Hooks are the client-side complement to the server-side `observe` job (§12.3): `observe` captures what happened in the repo (commits, PRs, CI); hooks capture what happened in the *conversation* — decisions made, dead ends hit, insights reasoned out — which never lands in git history. Both feed the same brains; between them, knowledge is retained whether or not anyone thinks to ask for it. Hooks are necessarily best-effort and in-the-moment; the nightly dream cycle (§12.6) re-reads the day's transcripts with hindsight and catches what they missed.
 
 ## 11. Journal, export, import, and cross-host portability
 
@@ -483,7 +484,8 @@ runner = ["claude", "-p", "{prompt}", "--permission-mode", "dontAsk"]
 [maintenance.jobs.reground]   cadence = "weekly",  brains = "*"
 [maintenance.jobs.synthesize] cadence = "weekly",  brains = "*"
 [maintenance.jobs.deepen]     cadence = "daily",   brains = "active-projects"  # activity-gated
-[maintenance.jobs.promote]    cadence = "weekly",  brains = "active-projects"  # §12.6
+[maintenance.jobs.promote]    cadence = "weekly",  brains = "active-projects"  # §12.7
+[maintenance.jobs.dream]      cadence = "nightly", brains = "touched-today"    # §12.6
 ```
 
 ### 12.3 The seven jobs
@@ -491,12 +493,12 @@ runner = ["claude", "-p", "{prompt}", "--permission-mode", "dontAsk"]
 | Job | Candidates (server) | Judgment + apply (agent) |
 |---|---|---|
 | **observe** | Project-activity deltas since last run: git commits, merged PRs, CI/build/test outcomes, dependency bumps (raw deltas gathered by configured collectors) | Agent distills activity into `episode` records — what happened and why it matters — with evidence (commit SHAs, CI run ids) and topic tags. This is how brains keep abreast of active projects without anyone calling `/learn`; synthesize later compacts these episodes into durable insight |
-| **prune** | `tier = learned` only — seed corpus is never pruned (§12.6). Score = f(age, access recency/count, utility, confidence, superseded, kind) below threshold; episodes older than TTL | Agent reviews the list, spares anything still load-bearing (e.g. referenced as evidence by other records), tombstones the rest with reasons |
+| **prune** | `tier = learned` only — seed corpus is never pruned (§12.7). Score = f(age, access recency/count, utility, confidence, superseded, kind) below threshold; episodes older than TTL | Agent reviews the list, spares anything still load-bearing (e.g. referenced as evidence by other records), tombstones the rest with reasons |
 | **dedupe** | Cosine-similarity clusters (≥ 0.92) among live records, per brain | Agent merges each cluster: best-of title/body, union of evidence/tags, `merge` op supersedes losers |
 | **re-ground** | Records with `last_verified_at` older than policy, ordered by access_count | Agent re-checks evidence: do the file refs still exist at those paths (at current HEAD)? do commands still produce expected output? do URLs still say what we claimed? → refresh `last_verified_at` + restore confidence, or decay confidence / relearn with corrections |
 | **synthesize/compact** | Cohesive clusters of old episode/fact records (topic clusters with low recent access) | Agent writes one consolidated insight/procedure record superseding the members; originals tombstone; journal keeps everything |
 | **deepen** | For active projects (commit/attach activity in last N days): high-access, low-coverage topics — frequent `think` queries whose top score was weak (server keeps a query-miss log) | Agent researches the gap (codebase + web), then `learn`s new well-evidenced records |
-| **promote** | High-utility `learned` records in project/plan brains whose topic centroids match a global region's manifest (similarity + access/utility thresholds) | Agent judges each candidate against the promotion rubric (§12.6); for those that pass, `learn`s a copy into the target region with `promoted-from` evidence linking back to the original. Both sides journaled |
+| **promote** | High-utility `learned` records in project/plan brains whose topic centroids match a global region's manifest (similarity + access/utility thresholds) | Agent judges each candidate against the promotion rubric (§12.7); for those that pass, `learn`s a copy into the target region with `promoted-from` evidence linking back to the original. Both sides journaled |
 
 Confidence decays passively (e.g. half-life 90 days for `fact`/`insight`, none for `decision`) so unverified knowledge sinks in ranking (§5.3) even between re-ground runs — staleness degrades gracefully rather than lying confidently.
 
@@ -541,14 +543,33 @@ NotebookLM MCP is a dependency of the *seeding agent* (client-side), never of br
 
 **Auto-seed on creation.** `create_brain` enqueues seeding automatically (opt out with `seed: false`; defaults under `[seed]` in config, e.g. `rounds = 3`) so every new brain hits the ground running instead of waiting for use to grow it. Rounds are coverage-driven: each round interrogates where the previous one was thin — after distill + manifest refresh, the server reports topic clusters with few records and dry-run query misses against the seed outline, and those gaps become the next round's questions. Rounds stop early when new-record yield falls below threshold (diminishing returns), and the final seed report shows per-round yield so a human can see how saturated the region is.
 
-### 12.6 Tiers, aging, and cross-region promotion
+### 12.6 The dream cycle (nightly consolidation)
+
+Hooks (§10.1) and `observe` (§12.3) capture knowledge as it happens; the **dream cycle** consolidates it with hindsight. Nightly, a dream job replays the day and does for the corpus what sleep does for memory — replay, expand, ground, defragment. One orchestrated run per touched brain-set, journaled as `actor.job = "dream"`, each phase reusing existing machinery:
+
+1. **Replay** — assemble the day's raw material: session transcripts from configured collector paths (e.g. Claude Code's local transcript store), the day's journal deltas, and the query-miss log. Diff what *happened* against what was *harvested*: decisions, dead ends, and insights that appear in transcripts but never became records form the expansion queue.
+2. **Expand** — mine the missed material into records (`episode`/`insight`/`decision`, with a transcript ref as provenance evidence), and chase the day's unanswered questions deepen-style while the context is warm enough for the research to land.
+3. **Ground** — ground-truth validation of the day's intake: every record learned today (hook-harvested or dream-expanded) gets its first re-ground pass — file refs checked at HEAD, commands run, URLs fetched — so knowledge enters *verified*, not just remembered. Transcript claims that contradict existing records queue `relearn` corrections.
+4. **Defragment** — hygiene over the day's touched regions: recategorize drifted tags, dedupe clusters formed today, synthesize episode sprawl into insights, re-score utility from the day's feedback, refresh region manifests. The corpus wakes up smaller, better organized, and more grounded than it went to sleep.
+5. **Report** — the dream report (§12.4): what the day produced, what hooks missed and dream caught, what failed grounding, what was consolidated.
+
+```toml
+[maintenance.jobs.dream]
+cadence     = "nightly"
+brains      = "touched-today"          # any brain with journal activity in the last 24h
+transcripts = ["~/.claude/projects"]   # collector paths; empty disables replay/expand
+```
+
+Transcripts are local files and dream runs locally like every job — nothing leaves the host. The §12.1 division of labor holds: the server assembles the day's materials as candidates, the agent judges what to keep, expand, or correct, the server applies. Dream doesn't replace the atomic jobs — prune and promote keep their own cadences — it's the nightly composition of harvest-completion, grounding, and defragmentation that keeps daily knowledge intake from accumulating as debt.
+
+### 12.7 Tiers, aging, and cross-region promotion
 
 Records live in one of two tiers (`tier` field, §3.2):
 
 | Tier | Written by | Lifecycle |
 |---|---|---|
 | `seed` | `import_corpus`, seeding protocol (§12.5) | **Never pruned.** Still deduped, re-grounded, and supersedable — permanence of *presence*, not of truth: a seed record's confidence can decay to near-zero if re-ground keeps failing, sinking it in ranking, but it stays in the corpus as the region's foundation |
-| `learned` | `learn`, `observe`, `synthesize`, `deepen`, `promote` | Ages out: records that aren't accessed or used lose ranking weight (recency decay + zero utility, §5.3) and eventually become prune candidates. Cohesive clusters get compacted by `synthesize` (knowledge distilled, originals tombstoned); stragglers get pruned outright |
+| `learned` | `learn`, `observe`, `synthesize`, `deepen`, `promote`, dream expansion (§12.6) | Ages out: records that aren't accessed or used lose ranking weight (recency decay + zero utility, §5.3) and eventually become prune candidates. Cohesive clusters get compacted by `synthesize` (knowledge distilled, originals tombstoned); stragglers get pruned outright |
 
 Aging is driven by the use-metadata every record carries (§3.2): access recency and count, feedback-derived utility, confidence, and verification age. Nothing is deleted silently — prune and compact are journaled agent decisions over server-computed candidates, and tombstones keep the audit trail.
 
@@ -606,7 +627,7 @@ Key dependencies: `lancedb`, `arrow`, `candle-core`/`candle-transformers`/`token
 | **M1** | brain-embed: bge-m3 dense on candle, ANN search; braind MCP server with learn/think/attach/list | two concurrent Claude Code sessions share one brain with read-after-write |
 | **M2** | ColBERT write-time token vectors + MaxSim rerank; relearn/forget; skills plugin + hooks (§10.1) | rerank measurably beats dense-only on a small eval set (`evals/` checked in); a session with zero manual skill invocations still attaches on start and harvests on stop |
 | **M3** | Export/import (jsonl + markdown), merge semantics, project-brain auto-discovery, `.braind/` repo config | export on host A → import on host B → identical `think` results |
-| **M4** | Scheduler + all seven maintenance jobs with `claude -p` runner; feedback/suggest_brains + region manifests; registry expansion + auto-create (§8.5); reports; seeding protocol (§12.5: NotebookLM research flow + codebase archaeology flow, `/seed` skill, `import_corpus` + auto-seed rounds); tiers + promotion (§12.6) | a week of runs on a real project brain: observe keeps it current, prune/dedupe/synthesize journal entries are sensible, and `/think` measurably improves on week-old questions (flywheel evidence); a region seeded from a NotebookLM corpus and a repo seeded via archaeology both answer `/think` queries with cited evidence on day one; a project insight passes the promotion rubric and lands in a global region |
+| **M4** | Scheduler + all seven maintenance jobs with `claude -p` runner; feedback/suggest_brains + region manifests; registry expansion + auto-create (§8.5); reports; seeding protocol (§12.5: NotebookLM research flow + codebase archaeology flow, `/seed` skill, `import_corpus` + auto-seed rounds); dream cycle (§12.6); tiers + promotion (§12.7) | a week of runs on a real project brain: observe keeps it current, prune/dedupe/synthesize journal entries are sensible, and `/think` measurably improves on week-old questions (flywheel evidence); a region seeded from a NotebookLM corpus and a repo seeded via archaeology both answer `/think` queries with cited evidence on day one; a project insight passes the promotion rubric and lands in a global region; a dream report shows transcript-mined records the hooks missed, grounded on entry |
 | **M5** | Hardening: degraded modes, metrics, scoped tokens, docs; (stretch) `braind sync` peering | — |
 
 ## 14. Open questions

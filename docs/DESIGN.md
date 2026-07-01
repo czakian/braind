@@ -240,7 +240,7 @@ Single-shot `think` (§5.3) is the retrieval primitive; **agentic search** is a 
 1. **Decompose** — the `/think` skill turns a task into several retrieval-friendly queries.
 2. **Search** — parallel `think` calls across all attached regions.
 3. **Hop** — every `think` response carries **leads**: the supersede chain around each hit, neighbors sharing evidence refs or tags, related-tag clusters, and per-brain coverage stats ("the plan brain had nothing above threshold for this"). Leads are what make search agentic rather than one-shot — the agent follows them like citations in a paper.
-4. **Widen** — if coverage is weak, `suggest_brains` ranks unattached regions by region-manifest similarity (below); the agent attaches the best candidates and re-searches. This is the "compose regions to get instant domain expertise" move, available mid-task.
+4. **Widen** — if coverage is weak, `suggest_brains` ranks unattached regions by region-manifest similarity (below); the agent attaches the best candidates and re-searches. This is the "compose regions to get instant domain expertise" move, available mid-task. If *nothing* relevant exists, widening escalates to auto-create-seed-attach (§8.5) — the search space gets a brain of its own and the session learns into it as it works.
 5. **Synthesize** — answer from records, with citations, flagging stale/low-confidence sources. Non-obvious syntheses are optionally written back via `learn` (kind `insight`, evidence = `synthesized-from: [ids]`) so the next search on this topic starts warm instead of re-deriving.
 6. **Reinforce** — the agent calls `feedback` with the ids that actually contributed (and any that were misleading or stale). This is the signal §5.3's `utility` prior feeds on.
 
@@ -343,6 +343,28 @@ Auto-discovery answers "what should this session attach by default"; `suggest_br
 
 All knowledge tools implicitly operate on the session's attached brains: `think` searches all of them (with per-brain result attribution), `learn` writes to the write target, `forget`/`relearn` address records by id (brain is derivable from the id via the registry).
 
+### 8.5 Registry, expansion, and auto-creation
+
+The brain registry is not just bookkeeping — it is the **expansion surface** for search. It catalogs every brain on the host (attached or not) with its region manifest (§5.5), record counts, tier breakdown, health, and last activity, plus any importable brains it knows about from configured export locations (a repo's `.braind/exports/`, a synced corpus directory). `list_brains` reads it; `suggest_brains` ranks across all of it. A session's attach set is a working set drawn from the registry, never a boundary on what knowledge is reachable.
+
+Expansion escalates through three levels, each triggered by the same signal — coverage is weak for what the agent is doing:
+
+1. **Attach** — `suggest_brains` finds a relevant existing region → attach it and re-search (the §5.5 widen move).
+2. **Import** — the registry knows of a relevant *importable* brain that isn't materialized locally → `import_brain` it, then attach.
+3. **Create** — nothing relevant exists for the project or the search space (or both): `suggest_brains`' best manifest similarity is below floor and query-misses are accumulating on a coherent topic cluster → **auto-create**: `create_brain` (which kicks off auto-seed rounds, §12.5), attach it, and keep working — the session `learn`s into it as it goes, so knowledge gained while working the gap is retained from minute one rather than lost to the void between regions.
+
+Auto-creation is governed by config so brain-space doesn't sprawl:
+
+```toml
+[registry]
+auto_create = true            # allow level-3 expansion without a human in the loop
+similarity_floor = 0.35       # below this, no existing region is "relevant"
+min_miss_cluster = 3          # distinct query-misses on one topic before creating
+provisional_ttl = "30d"       # auto-created brains start provisional
+```
+
+Auto-created brains start **provisional**: named from the topic cluster, journaled with the triggering queries as their reason, and flagged in `/brains status` for human review. A registry-review pass (piggybacking on the weekly synthesize cadence) either graduates a provisional brain that has accumulated real use, merges a thin one into its nearest neighbor region (import + tombstone), or archives it — so a bad auto-create costs nothing permanent.
+
 ## 9. MCP tool surface
 
 | Tool | Args (essentials) | Behavior |
@@ -380,6 +402,18 @@ Skills are thin, judgment-bearing wrappers over the tools. They live in the brai
 | `/seed <brain> [--notebook <id> \| --sources <urls…> \| --repo <path>]` | Runs the seeding protocol (§12.5): research flow builds/interrogates a NotebookLM corpus, codebase flow runs architecture archaeology over a repo. Ends with the seed report and manifest refresh so the region is routable immediately. |
 
 Skill frontmatter marks `learn`/`relearn`/`forget` as requiring the brains MCP server, and each SKILL.md documents the session-inheritance env var so subagent-spawning flows keep working.
+
+### 10.1 Hooks — making learning automatic
+
+Skills rely on someone invoking them; hooks make the flywheel run without being remembered. The plugin ships Claude Code hook configs alongside the skills:
+
+| Hook | Fires | Does |
+|---|---|---|
+| **SessionStart** | new session in a repo | `attach_brains { auto: true }` (§8.2) — every session starts attached, with auto-create (§8.5) covering repos that have no brain yet. Attachment stops being a step anyone can forget |
+| **Stop / SessionEnd** | session concludes | **Harvest**: prompt one last pass over the conversation — durable insights not yet written → `/learn`; corrections to records that proved wrong → `/relearn`; `feedback` for records that were used but never credited. This is the client-side guarantee that new information is retained before the session's context evaporates |
+| **PreCompact** | context about to be summarized | Same harvest, mid-session — anything load-bearing gets written to the brain *before* compaction can lose it. The brain, not the context window, is where knowledge survives |
+
+Hooks are the client-side complement to the server-side `observe` job (§12.3): `observe` captures what happened in the repo (commits, PRs, CI); hooks capture what happened in the *conversation* — decisions made, dead ends hit, insights reasoned out — which never lands in git history. Both feed the same brains; between them, knowledge is retained whether or not anyone thinks to ask for it.
 
 ## 11. Journal, export, import, and cross-host portability
 
@@ -570,9 +604,9 @@ Key dependencies: `lancedb`, `arrow`, `candle-core`/`candle-transformers`/`token
 |---|---|---|
 | **M0** | Workspace scaffold, brain-core with Lance store + journal + RwLock registry, brainctl create/list | round-trip a record via brainctl; journal replay rebuilds a brain |
 | **M1** | brain-embed: bge-m3 dense on candle, ANN search; braind MCP server with learn/think/attach/list | two concurrent Claude Code sessions share one brain with read-after-write |
-| **M2** | ColBERT write-time token vectors + MaxSim rerank; relearn/forget; skills plugin | rerank measurably beats dense-only on a small eval set (`evals/` checked in) |
+| **M2** | ColBERT write-time token vectors + MaxSim rerank; relearn/forget; skills plugin + hooks (§10.1) | rerank measurably beats dense-only on a small eval set (`evals/` checked in); a session with zero manual skill invocations still attaches on start and harvests on stop |
 | **M3** | Export/import (jsonl + markdown), merge semantics, project-brain auto-discovery, `.braind/` repo config | export on host A → import on host B → identical `think` results |
-| **M4** | Scheduler + all seven maintenance jobs with `claude -p` runner; feedback/suggest_brains + region manifests; reports; seeding protocol (§12.5: NotebookLM research flow + codebase archaeology flow, `/seed` skill, `import_corpus` + auto-seed rounds); tiers + promotion (§12.6) | a week of runs on a real project brain: observe keeps it current, prune/dedupe/synthesize journal entries are sensible, and `/think` measurably improves on week-old questions (flywheel evidence); a region seeded from a NotebookLM corpus and a repo seeded via archaeology both answer `/think` queries with cited evidence on day one; a project insight passes the promotion rubric and lands in a global region |
+| **M4** | Scheduler + all seven maintenance jobs with `claude -p` runner; feedback/suggest_brains + region manifests; registry expansion + auto-create (§8.5); reports; seeding protocol (§12.5: NotebookLM research flow + codebase archaeology flow, `/seed` skill, `import_corpus` + auto-seed rounds); tiers + promotion (§12.6) | a week of runs on a real project brain: observe keeps it current, prune/dedupe/synthesize journal entries are sensible, and `/think` measurably improves on week-old questions (flywheel evidence); a region seeded from a NotebookLM corpus and a repo seeded via archaeology both answer `/think` queries with cited evidence on day one; a project insight passes the promotion rubric and lands in a global region |
 | **M5** | Hardening: degraded modes, metrics, scoped tokens, docs; (stretch) `braind sync` peering | — |
 
 ## 14. Open questions

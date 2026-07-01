@@ -168,6 +168,7 @@ The non-content fields are the record's **ranking and lifecycle metadata** — e
 | `metric` | a measured quantity at a point in time ("fan-in p99 = 41ms @ 9f3c2e1") | command/dashboard ref + timestamp | n/a — timestamped, so never "stale," it ages into history | synthesize compacts metric series into trend insights |
 | `episode` | what happened ("bumped tokio, CI broke, fixed by…") | commit SHAs, CI run ids, transcript refs | 30d TTL to compaction | synthesize distills episode clusters into insight/procedure, then originals retire |
 | `source` | undistilled corpus material (a chunked document) | origin URL/path | inherits its origin's staleness | seed-tier; refined by seed rounds; always flagged raw in results |
+| `skill` | how an *agent* should perform a task — an executable playbook (steps, tool calls, judgment guidance) | successful-run refs (transcript/job ids); sandbox-verified commands | none — superseded on improvement | lives in toolbox regions (§10); `feedback` ranks competing playbooks; re-ground re-runs its commands; dream corrects it from observed failures; promotable project → global |
 
 A `learn` that violates its kind's evidence contract isn't rejected — it lands at reduced confidence with a `needs_evidence` flag, and re-ground/deepen queue it for grounding. Skills do the classification (§10); the server enforces the consequences.
 
@@ -316,6 +317,7 @@ Each turn of the loop generates the raw material for the background half of the 
 | Episodic sprawl | topic clusters | synthesize job distills into insights |
 | Generalizable insight born in a project | high-utility learned records matching a global region's manifest | promote job (§12.7) — global regions compound from project work |
 | The day's session transcripts | dream-cycle replay (§12.6) | missed insights expanded into records, the day's learns ground-truth validated, touched regions defragmented |
+| Skill playbooks that worked or failed | `feedback` on `skill` records; failures visible in dream replay | utility ranks competing playbooks; dream queues `relearn` corrections — the toolbox improves itself (§10) |
 | A topic outgrowing its region | region manifests | `suggest_brains` routing; humans see it in `/brains status` |
 
 **Region manifests.** Each brain maintains a small self-description: a synthesized "what this region knows" summary, its top taxonomy topics (§3.3), and centroid embeddings per topic. Refreshed by the synthesize job, stored in `brain.toml` + export manifests, and embedded so `suggest_brains` can rank regions against a query cheaply (centroid similarity — no full search). Manifests are also the human catalog: `/brains list` shows what each region is for, and exports carry the manifest so a brain imported on a new host is immediately routable.
@@ -484,7 +486,15 @@ All tools return structured JSON content; errors use MCP error codes with machin
 
 ## 10. Skills — /learn, /think, /relearn, /forget
 
-Skills are thin, judgment-bearing wrappers over the tools. They live in the braind repo under `skills/` and install as a Claude Code plugin (the daemon is agent-agnostic; any MCP client gets the tools without the skills).
+Skills are thin, judgment-bearing wrappers over the tools — and a skill playbook is itself knowledge, so it lives where knowledge lives: **in the database, not in static files**. Playbooks are `kind: skill` records (§3.3) in **toolbox regions** — a global `toolbox` brain for the universal verbs, plus per-domain toolboxes that attach like any other region and ride the same lifecycle. The Claude Code plugin shrinks to a bootstrap layer:
+
+- **Stubs** — stable slash-command entry points (`/learn`, `/think`, …). A stub's first act is fetching its current playbook from the toolbox (`think {filter: {kind: skill}}` scoped to the verb's topic, then `expand`) and following it. Each stub embeds a fallback copy of its playbook so an unreachable daemon degrades the skill, never kills it.
+- **Hooks** (§10.1) — necessarily stay client-side files: the client must know to fire them before any server is consulted.
+- **`skills/` in this repo is the seed corpus, not the runtime source** — installing the plugin seeds/updates the toolbox brain from it (`import_corpus` + distill). From then on the journal is the version history and the flywheel improves playbooks in place.
+
+Skills-as-records is what makes the toolbox **self-improving**: `feedback` on a skill record measures whether the playbook actually worked, and utility ranks competing playbooks for the same task; dream's replay (§12.6) sees a playbook fail in a transcript and queues the `relearn` that fixes it; re-ground re-runs a skill's embedded commands in the evidence sandbox so playbooks can't silently rot; promotion lifts a project-local playbook into the global toolbox once it generalizes. The same mechanism covers the **maintenance job prompts** (§12.2): each job's prompt is a toolbox record fetched at spawn time, so background jobs improve without redeploying braind.
+
+What each playbook adds beyond the raw tool:
 
 | Skill | What the skill layer adds beyond the raw tool |
 |---|---|
@@ -496,7 +506,7 @@ Skills are thin, judgment-bearing wrappers over the tools. They live in the brai
 | `/brain-export`, `/brain-import` | Wrappers over export/import with sensible defaults (export both, into the repo's `.braind/exports/` for project brains so knowledge rides along in git). |
 | `/seed <brain> [--notebook <id> \| --sources <urls…> \| --repo <path>]` | Runs the seeding protocol (§12.5): research flow builds/interrogates a NotebookLM corpus, codebase flow runs architecture archaeology over a repo. Ends with the seed report and manifest refresh so the region is routable immediately. |
 
-Skill frontmatter marks `learn`/`relearn`/`forget` as requiring the brains MCP server, and each SKILL.md documents the session-inheritance env var so subagent-spawning flows keep working.
+Stub frontmatter marks `learn`/`relearn`/`forget` as requiring the brains MCP server, and each stub documents the session-inheritance env var so subagent-spawning flows keep working. Playbook *content* changes never require a plugin update — only new entry points or hook changes do. The daemon stays agent-agnostic throughout: any MCP client gets the tools — and the toolbox — without the Claude Code stubs; the stubs are convenience, the toolbox is the source of truth.
 
 ### 10.1 Hooks — making learning automatic
 
@@ -571,7 +581,7 @@ Deciding whether two records are truly duplicates, whether an insight still hold
 
 ### 12.2 Scheduler
 
-A tokio-based cron in braind (`[maintenance]` section of config) that fast-spawns short-lived agent processes on a cadence (requirement 9) — default runner is `claude -p "<job prompt>" --mcp-config <braind endpoint>` in headless mode; the runner command is configurable per job so any agent CLI works. Guard rails: per-job wall-clock timeout, one concurrent job per brain (jobs take the same write path as everyone else, so MRSW is preserved), scoped auth tokens (§7.3), jitter to avoid thundering herds, and a `paused` flag per brain.
+A tokio-based cron in braind (`[maintenance]` section of config) that fast-spawns short-lived agent processes on a cadence (requirement 9) — default runner is `claude -p "<job prompt>" --mcp-config <braind endpoint>` in headless mode; the runner command is configurable per job so any agent CLI works. Each job's prompt is a `skill` record fetched from the toolbox at spawn time (§10) — built-in defaults ship as the toolbox seed corpus, and jobs improve through the flywheel without redeploying braind. Guard rails: per-job wall-clock timeout, one concurrent job per brain (jobs take the same write path as everyone else, so MRSW is preserved), scoped auth tokens (§7.3), jitter to avoid thundering herds, and a `paused` flag per brain.
 
 ```toml
 # ~/.braind/config.toml
@@ -714,7 +724,8 @@ braind/
 │   ├── braind/                # daemon binary: axum + rmcp streamable HTTP, session registry,
 │   │                          #   MCP tools, scheduler, auth, metrics
 │   └── brainctl/              # CLI: start/stop/status, brain CRUD, export/import, journal tools
-├── skills/                    # Claude Code plugin: learn/think/relearn/forget/brains/seed/…
+├── skills/                    # toolbox seed corpus + thin slash-command stubs (§10) —
+│                              #   playbooks live in the toolbox brain at runtime, not here
 ├── hooks/                     # plugin hook configs: SessionStart attach, Stop/PreCompact harvest (§10.1)
 ├── .claude-plugin/plugin.json
 └── docs/DESIGN.md             # this document
@@ -737,7 +748,7 @@ Key dependencies: `lancedb`, `arrow`, `candle-core`/`candle-transformers`/`token
 |---|---|---|
 | **M0** | Workspace scaffold, brain-core with typed record schema (§3.3 kinds + topics/tags + links), Lance store + journal + RwLock registry, brainctl create/list | round-trip a record via brainctl; journal replay rebuilds a brain |
 | **M1** | brain-embed: bge-m3 dense on candle, ANN search; braind MCP server with learn/think/attach/list; result envelopes + budget_tokens + cursor paging (§5.6) | two concurrent Claude Code sessions share one brain with read-after-write; a think over an oversized corpus stays under its token budget and pages stably |
-| **M2** | ColBERT write-time token vectors + MaxSim rerank; relearn/forget; `expand` + `within` scoped search (§5.6); skills plugin + hooks (§10.1; attach via explicit config until M3) | rerank measurably beats dense-only on a small eval set (`evals/` checked in); a session with zero manual skill invocations still attaches on start and enqueues a harvest on stop |
+| **M2** | ColBERT write-time token vectors + MaxSim rerank; relearn/forget; `expand` + `within` scoped search (§5.6); toolbox region seeded from `skills/` + stub plugin + hooks (§10, §10.1; attach via explicit config until M3) | rerank measurably beats dense-only on a small eval set (`evals/` checked in); a session with zero manual skill invocations still attaches on start and enqueues a harvest on stop; a stub fetches its playbook from the toolbox and falls back to its embedded copy when the daemon is down |
 | **M3** | Export/import (jsonl + markdown), merge semantics, project-brain auto-discovery, `.braind/` repo config | export on host A → import on host B → identical `think` results; SessionStart hook auto-discovers and attaches the project brain with no per-repo config |
 | **M4** | Scheduler + all seven maintenance jobs with `claude -p` runner; feedback/suggest_brains + region manifests; registry expansion + auto-create (§8.5); reports; seeding protocol (§12.5: NotebookLM research flow + codebase archaeology flow, `/seed` skill, `import_corpus` + auto-seed rounds); dream cycle (§12.6); tiers + promotion (§12.7) | a week of runs on a real project brain: observe keeps it current, prune/dedupe/synthesize journal entries are sensible, and `/think` measurably improves on week-old questions (flywheel evidence); a region seeded from a NotebookLM corpus and a repo seeded via archaeology both answer `/think` queries with cited evidence on day one; a project insight passes the promotion rubric and lands in a global region; a dream report shows transcript-mined records the hooks missed, grounded on entry |
 | **M5** | Hardening: degraded modes, metrics, scoped tokens, docs; (stretch) `braind sync` peering | — |

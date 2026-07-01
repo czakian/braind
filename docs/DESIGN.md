@@ -193,6 +193,8 @@ Why Lance over the alternatives:
 
 Lance's atomic manifest-swap commits give crash safety; its versioning gives us cheap "as-of" reads for audit and safe concurrent reads during writes. Indexes: IVF_PQ (default) on `vector` once a brain exceeds ~10k rows; brute-force below that (exact and fast enough). Scalar indexes on `topics`, `tags`, `kind`, `tier`, `tombstone`, `updated_at` for filtered retrieval.
 
+**Index freshness is part of read-after-write.** An ANN index only covers rows present at its last build, so vector search always runs as *combined search*: the IVF_PQ index over indexed fragments plus an exact brute-force scan over the unindexed tail (rows written since the last build), merged before ranking — Lance supports this natively. A record is therefore retrievable by `think` the moment `learn` acks, not the next time an index rebuilds. Index rebuilds are a background optimization (folded into the dream cycle's defrag phase once the unindexed tail crosses a threshold), never a visibility event — and per §6, none of this requires any client to reconnect or restart.
+
 ## 5. Retrieval pipeline
 
 ### 5.1 Models

@@ -127,7 +127,7 @@ Plus two vector columns (not in the JSON export of the record, recomputable):
 - `vector`: `FixedSizeList<f32, D>` — dense document embedding (D ≥ 768, §5.1)
 - `token_vectors`: `List<FixedSizeList<f32, Dt>>` — ColBERT per-token embeddings for MaxSim reranking
 
-Long bodies are chunked (~512-token chunks with overlap) into child rows sharing a `record_id`; `think()` retrieves chunks but returns whole records.
+Long bodies are chunked (~512-token chunks with overlap) into child rows sharing a `record_id`; each chunk carries its index and a **heading breadcrumb** (the section path it fell under — captured at import for markdown/HTML/PDF-extracted sources, cheap even with fixed-size chunking). Retrieval matches chunks; what gets *returned* is kind-dependent: atomic kinds return their whole (contractually small, §3.3) body, while `source` and other long records return the matched chunk in an envelope with expansion affordances — see §5.6.
 
 The non-content fields are the record's **ranking and lifecycle metadata** — every one of them has a defined consumer, so nothing is tracked for its own sake:
 
@@ -274,7 +274,7 @@ Single-shot `think` (§5.3) is the retrieval primitive; **agentic search** is a 
 
 1. **Decompose** — the `/think` skill turns a task into several retrieval-friendly queries.
 2. **Search** — parallel `think` calls across all attached regions.
-3. **Hop** — every `think` response carries **leads**: the supersede chain around each hit, neighbors sharing evidence refs or tags, related-tag clusters, and per-brain coverage stats ("the plan brain had nothing above threshold for this"). Leads are what make search agentic rather than one-shot — the agent follows them like citations in a paper.
+3. **Hop** — every `think` response carries **leads**: the supersede chain around each hit, neighbors sharing evidence refs or tags, related-tag clusters, and per-brain coverage stats ("the plan brain had nothing above threshold for this"). Leads are what make search agentic rather than one-shot — the agent follows them like citations in a paper. Leads move *sideways* between records; `expand` and `within` (§5.6) move *vertically* into a document or topic when a hit says "the answer is in here."
 4. **Widen** — if coverage is weak, `suggest_brains` ranks unattached regions by region-manifest similarity (below); the agent attaches the best candidates and re-searches. This is the "compose regions to get instant domain expertise" move, available mid-task. If *nothing* relevant exists, widening escalates to auto-create-seed-attach (§8.5) — the search space gets a brain of its own and the session learns into it as it works.
 5. **Synthesize** — answer from records, with citations, flagging stale/low-confidence sources. Non-obvious syntheses are optionally written back via `learn` (kind `insight`, evidence = `synthesized-from: [ids]`) so the next search on this topic starts warm instead of re-deriving.
 6. **Reinforce** — the agent calls `feedback` with the ids that actually contributed (and any that were misleading or stale). This is the signal §5.3's `utility` prior feeds on.
@@ -295,6 +295,28 @@ Each turn of the loop generates the raw material for the background half of the 
 **Region manifests.** Each brain maintains a small self-description: a synthesized "what this region knows" summary, its top taxonomy topics (§3.3), and centroid embeddings per topic. Refreshed by the synthesize job, stored in `brain.toml` + export manifests, and embedded so `suggest_brains` can rank regions against a query cheaply (centroid similarity — no full search). Manifests are also the human catalog: `/brains list` shows what each region is for, and exports carry the manifest so a brain imported on a new host is immediately routable.
 
 Composition assumes regions are already rich — a freshly created region has nothing to compose. The seeding protocol (§12.5) is the bootstrap path: build a grounded corpus (NotebookLM for research, archaeology for codebases) and distill it into the region before its first attach.
+
+### 5.6 Progressive disclosure — protecting the searcher's context
+
+The scarcest resource in the search loop is not retrieval latency — it's the *calling agent's context window*. A `think` over regions holding imported research corpora could trivially return more text than the agent has room to read. So the response contract is progressive disclosure: cheap envelopes first, expansion on demand, and the server never decides to dump a document into the conversation.
+
+**1. Result envelopes.** `think` returns envelopes, not documents: title, kind, topics, brain attribution, score, confidence/staleness flags, an evidence summary, leads — and an **excerpt**. For atomic kinds the excerpt *is* the body (their §3.3 contract requires atomic bodies, so they're inherently envelope-sized). For `source` and other chunked records it's the matched chunk with its heading breadcrumb (`"Qwen3 tech report › 4 Evaluation › 4.2 Long-context"`), which tells the agent where it landed inside the document without shipping the document.
+
+**2. Response budget.** `think` takes `budget_tokens` (default 4k, config). The server assembles results best-first until the budget is spent, then stops and says so: `truncated: true`, plus a cursor. An agent with a tight context asks for a smaller budget; nothing is silently dropped.
+
+**3. Paging.** The ranked candidate list for a query is computed once against a pinned Lance dataset version (an MVCC as-of read), and the returned `cursor` pages deeper into *that* list — page two is ranks 9–16 of the same ranking, stable even while writers land new records. Cursors are session-scoped and expire with the session's idle TTL (§8.3).
+
+**4. Expanding outward — the `expand` tool.** From any hit, the agent can widen its view of the enclosing document without a new search:
+
+- `expand { id, view: "outline" }` — the record's heading tree with per-section chunk counts: the map of the document.
+- `expand { id, section: "4.2" }` — the chunks of one section.
+- `expand { id, chunk: 14, dir: before|after|both, n: 2 }` — neighboring chunks around the hit, for when the answer straddles a chunk boundary.
+
+Every expand response spends against the same `budget_tokens` discipline, so even "give me the section" can't blow the window.
+
+**5. Going deeper — scoped re-search.** `think` takes `within: { record?: id, topic?: path }`: re-search *inside* one document or one taxonomy subtree (a filtered ANN query — record_id/topic are scalar-indexed, §4). The deep-dive flow is: broad `think` → envelope says the answer lives in this corpus doc → `expand outline` to see its shape → scoped `think within` the doc for the precise chunks → `expand` neighbors to read around them. Sideways movement (leads, §5.5) hops between records; `expand`/`within` move vertically into one.
+
+The division of labor stays honest: the server does truncation, paging, and scoping mechanically; the *agent* decides what deserves its remaining context — which is exactly the §12.1 principle applied to the read path.
 
 ## 6. Consistency model
 
@@ -415,7 +437,8 @@ Auto-created brains start **provisional**: named from the topic cluster, journal
 | Tool | Args (essentials) | Behavior |
 |---|---|---|
 | `learn` | `title`, `body`, `kind?`, `topics?`, `tags?`, `evidence?`, `brain?`, `confidence?` | Embed (dense + ColBERT), classify onto the taxonomy if `topics` omitted (§3.3 centroid similarity), journal, insert. Returns record id. Near-duplicate check first: if cosine ≥ 0.95 vs an existing record, returns `duplicate_of` instead of inserting (caller may force). |
-| `think` | `query`, `n?`, `brains?`, `filter?` (kind/topics/tags/min_confidence), `include_stale?` | Two-stage retrieval (§5.3) across attached brains. Returns records with scores, brain attribution, evidence, staleness flags, and **leads** (§5.5: supersede chains, shared-evidence/tag neighbors, per-brain coverage) for agentic hopping. |
+| `think` | `query`, `n?`, `brains?`, `filter?` (kind/topics/tags/min_confidence), `within?` (record/topic), `budget_tokens?`, `cursor?`, `include_stale?` | Two-stage retrieval (§5.3) across attached brains, returned as budget-capped **envelopes** with stable cursor paging (§5.6). Envelopes carry scores, brain attribution, evidence, staleness flags, and **leads** (§5.5: supersede chains, shared-evidence/tag neighbors, per-brain coverage) for agentic hopping. `within` scopes the search inside one record or topic subtree. |
+| `expand` | `id`, `view: outline` \| `section` \| (`chunk`, `dir`, `n`), `budget_tokens?` | Progressive disclosure into one record (§5.6): document outline, one section's chunks, or neighbors around a hit chunk — same budget discipline as `think`. |
 | `suggest_brains` | `query` \| `task` | Ranks unattached regions by manifest-centroid similarity (§5.5); returns brains with a `why`. The mid-task "widen" move. |
 | `feedback` | `ids`, `outcome: used\|misleading\|stale`, `note?` | Reinforcement from the searching agent (§5.5): updates `utility` EWMAs (§5.3); misleading/stale flags queue the record for re-ground. Journaled in the access log. |
 | `relearn` | `id`, `patch {title?/body?/tags?/evidence?/confidence?}` \| `supersede_with {new record}` | In-place patch (re-embeds if body changed) or supersede: insert new record with `supersedes: id`, mark old `superseded_by`, journal both. |
@@ -686,8 +709,8 @@ Key dependencies: `lancedb`, `arrow`, `candle-core`/`candle-transformers`/`token
 | | Scope | Exit criteria |
 |---|---|---|
 | **M0** | Workspace scaffold, brain-core with typed record schema (§3.3 kinds + topics/tags), Lance store + journal + RwLock registry, brainctl create/list | round-trip a record via brainctl; journal replay rebuilds a brain |
-| **M1** | brain-embed: bge-m3 dense on candle, ANN search; braind MCP server with learn/think/attach/list | two concurrent Claude Code sessions share one brain with read-after-write |
-| **M2** | ColBERT write-time token vectors + MaxSim rerank; relearn/forget; skills plugin + hooks (§10.1; attach via explicit config until M3) | rerank measurably beats dense-only on a small eval set (`evals/` checked in); a session with zero manual skill invocations still attaches on start and enqueues a harvest on stop |
+| **M1** | brain-embed: bge-m3 dense on candle, ANN search; braind MCP server with learn/think/attach/list; result envelopes + budget_tokens + cursor paging (§5.6) | two concurrent Claude Code sessions share one brain with read-after-write; a think over an oversized corpus stays under its token budget and pages stably |
+| **M2** | ColBERT write-time token vectors + MaxSim rerank; relearn/forget; `expand` + `within` scoped search (§5.6); skills plugin + hooks (§10.1; attach via explicit config until M3) | rerank measurably beats dense-only on a small eval set (`evals/` checked in); a session with zero manual skill invocations still attaches on start and enqueues a harvest on stop |
 | **M3** | Export/import (jsonl + markdown), merge semantics, project-brain auto-discovery, `.braind/` repo config | export on host A → import on host B → identical `think` results; SessionStart hook auto-discovers and attaches the project brain with no per-repo config |
 | **M4** | Scheduler + all seven maintenance jobs with `claude -p` runner; feedback/suggest_brains + region manifests; registry expansion + auto-create (§8.5); reports; seeding protocol (§12.5: NotebookLM research flow + codebase archaeology flow, `/seed` skill, `import_corpus` + auto-seed rounds); dream cycle (§12.6); tiers + promotion (§12.7) | a week of runs on a real project brain: observe keeps it current, prune/dedupe/synthesize journal entries are sensible, and `/think` measurably improves on week-old questions (flywheel evidence); a region seeded from a NotebookLM corpus and a repo seeded via archaeology both answer `/think` queries with cited evidence on day one; a project insight passes the promotion rubric and lands in a global region; a dream report shows transcript-mined records the hooks missed, grounded on entry |
 | **M5** | Hardening: degraded modes, metrics, scoped tokens, docs; (stretch) `braind sync` peering | — |

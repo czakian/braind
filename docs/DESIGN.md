@@ -24,6 +24,12 @@ The point is not storage — it is **agentic search that compounds**. Brains are
 | 7 | Rust MCP server over HTTP, HuggingFace transformers | §7 Server, §5.2 Embedding runtime |
 | 8 | One server per host; all agents attach to it over HTTP | §7.1 Topology |
 | 9 | Full lifecycle: prune, deepen, re-ground, dedupe, synthesize/compact via cadence-spawned background agents | §12 Lifecycle management |
+| 10 | Bootstrap: seed new regions from research corpora (NotebookLM) and codebase archaeology; corpus import/export; auto-seed on create | §12.5 Seeding, §9 tools |
+| 11 | Two-tier lifecycle: never-pruned seed corpus vs. aging learned knowledge; LLM-judged cross-region promotion | §12.7 Tiers & promotion |
+| 12 | Retention without asking: session hooks + nightly dream cycle over transcripts | §10.1 Hooks, §12.6 Dream |
+| 13 | Registry-driven expansion: attach → import → auto-create when no relevant brain exists | §8.5 Registry |
+
+Requirements 1–9 are the original statement; 10–13 were derived from the Vision during design fine-tuning.
 
 ### Non-goals (v1)
 
@@ -89,7 +95,9 @@ The unit of knowledge. Stored as one Lance row + one journal entry per mutation.
 {
   "id": "01J9Z6K8Q2W3E4R5T6Y7U8I9O0",     // ULID — sortable, host-unique
   "brain": "perf",
-  "kind": "insight",                       // fact | procedure | insight | decision | metric | episode
+  "kind": "insight",                       // fact | procedure | insight | decision | metric | episode | source
+                                           //   source = undistilled corpus chunk (import_corpus, §12.5) —
+                                           //   flagged as raw in think() results until a seed round distills it
   "title": "tokio mpsc beats crossbeam for our fan-in shape",
   "body": "…markdown…",                    // the knowledge itself
   "tags": ["tokio", "channels", "benchmarks"],
@@ -299,7 +307,7 @@ One clarification that holds regardless of crate: **transport-level MCP sessions
 
 ### 7.3 Auth
 
-Localhost-only bind by default. Clients present a bearer token from `~/.braind/token` (0600, generated on first start). This keeps other local users out on shared machines and is the hook for remote/TLS deployment later. Maintenance agents spawned by the scheduler get a scoped token (allowed brains + expiry) so a runaway background agent can't touch unrelated brains.
+Localhost-only bind by default. Clients present a bearer token from `~/.braind/token` (0600, generated on first start). This keeps other local users out on shared machines and is the hook for remote/TLS deployment later. Maintenance agents spawned by the scheduler get a scoped token (allowed brains + expiry) so a runaway background agent can't touch unrelated brains. Scopes follow the job's actual write surface: a promote job's token covers its source brain *plus* the candidate target regions the server nominated; a dream job's covers the brains active that day; only interactive sessions (full user token) can trigger auto-create (§8.5).
 
 ### 7.4 Client configuration (Claude Code and friends)
 
@@ -380,11 +388,11 @@ Auto-created brains start **provisional**: named from the topic cluster, journal
 | `detach_brains` | `brains` | Remove from session attach set. |
 | `list_brains` | `scope?` | Registry listing with record counts, sizes, last activity, encoder, health. |
 | `create_brain` | `name`, `scope`, `parent?`, `encoder?`, `seed?` | Create + register. Unless `seed: false`, enqueues auto-seed research rounds (§12.5) so the brain hits the ground running. |
-| `import_corpus` | `brain`, `sources` (paths/urls/notebook), `distill?` | Bulk-ingest raw sources into the brain's Lance dataset: chunk (§3.2), embed, one record per source unit at `tier: seed`. `distill: true` additionally runs a seed round to refine raw chunks into atomic records (§12.5). |
+| `import_corpus` | `brain`, `sources` (paths/urls/notebook), `distill?` | Bulk-ingest raw sources into the brain's Lance dataset: chunk (§3.2), embed, one record per source unit at `kind: source`, `tier: seed`. `distill: true` additionally runs a seed round to refine raw chunks into atomic records (§12.5). |
 | `brain_status` | `brain` | Counts by kind, staleness histogram, dup-cluster estimate, index state, journal lag, last maintenance runs. |
-| `export_brain` | `brain`, `format: jsonl\|markdown\|both`, `since?`, `tier?` | §11.2. Returns export path + manifest hash. `tier: seed` exports just the seed corpus as a portable unit. |
+| `export_brain` | `brain`, `format: jsonl\|markdown\|both`, `since?`, `tier?`, `audience?: host\|repo` | §11.2. Returns export path + manifest hash. `tier: seed` exports just the seed corpus as a portable unit; `audience: repo` (default for `.braind/exports/`) applies the privacy filter — transcript-derived records excluded unless marked shareable. |
 | `import_brain` | `path`, `mode: merge\|replace`, `re_embed?` | §11.3. |
-| `maintenance` | `brain`, `op: candidates\|apply`, `task: prune\|dedupe\|reground\|synthesize\|deepen\|promote`, `payload?` | The mechanics half of lifecycle jobs (§12.3): server computes candidates; agents judge; server applies. |
+| `maintenance` | `brain`, `op: candidates\|apply`, `task: observe\|prune\|dedupe\|reground\|synthesize\|deepen\|promote\|dream\|seed\|harvest`, `payload?` | The mechanics half of lifecycle jobs (§12.3–§12.6): server computes candidates (activity deltas for observe, the day's transcript paths + journal deltas + miss log for dream, repo inventory for seed); agents judge; server applies. |
 
 All tools return structured JSON content; errors use MCP error codes with machine-readable `reason` fields so agent retries can be conditional.
 
@@ -411,8 +419,10 @@ Skills rely on someone invoking them; hooks make the flywheel run without being 
 | Hook | Fires | Does |
 |---|---|---|
 | **SessionStart** | new session in a repo | `attach_brains { auto: true }` (§8.2) — every session starts attached, with auto-create (§8.5) covering repos that have no brain yet. Attachment stops being a step anyone can forget |
-| **Stop / SessionEnd** | session concludes | **Harvest**: prompt one last pass over the conversation — durable insights not yet written → `/learn`; corrections to records that proved wrong → `/relearn`; `feedback` for records that were used but never credited. This is the client-side guarantee that new information is retained before the session's context evaporates |
-| **PreCompact** | context about to be summarized | Same harvest, mid-session — anything load-bearing gets written to the brain *before* compaction can lose it. The brain, not the context window, is where knowledge survives |
+| **Stop / SessionEnd** | session concludes | Enqueue a **harvest** of this session (below): durable insights not yet written → `learn`; corrections to records that proved wrong → `relearn`; `feedback` for records used but never credited |
+| **PreCompact** | context about to be summarized | Enqueue a harvest of the session so far — anything load-bearing gets written to the brain *before* compaction can lose it. The brain, not the context window, is where knowledge survives |
+
+Harvest hooks are deliberately **thin**: they post a harvest request to braind (session id + transcript path) and exit immediately. A short-lived headless harvest agent (same runner machinery as §12.2) processes the transcript within minutes. This keeps session end fast, keeps PreCompact from competing for the very context window that's already full — the harvester reads the *transcript*, not the live context — and makes harvest crash-safe: a dropped request costs nothing, because the dream cycle (§12.6) re-reads all of the day's transcripts as the nightly backstop.
 
 Hooks are the client-side complement to the server-side `observe` job (§12.3): `observe` captures what happened in the repo (commits, PRs, CI); hooks capture what happened in the *conversation* — decisions made, dead ends hit, insights reasoned out — which never lands in git history. Both feed the same brains; between them, knowledge is retained whether or not anyone thinks to ask for it. Hooks are necessarily best-effort and in-the-moment; the nightly dream cycle (§12.6) re-reads the day's transcripts with hindsight and catches what they missed.
 
@@ -451,6 +461,8 @@ exports/perf-2026-07-01T12-00-00Z/
 
 JSONL is the machine round-trip format; Markdown is the human audit surface (diff-able in PRs when project brains export into the repo). Both are regenerable from the journal, so "auditable files" (requirement 5) never drift from the store.
 
+**Export policy (privacy boundary).** Hooks and the dream cycle mine *conversations* into records, and a repo-committed export is visible to everyone with repo access — a wider audience than the conversation had. So exports destined for a repo apply a policy filter: records whose evidence includes a transcript ref are **host-only by default** and excluded from `.braind/exports/` until a human (or the promotion rubric, which already requires project-independent evidence) marks them shareable. Full-fidelity exports of everything remain available for host-to-host transfer (`export_brain { audience: host }`); the repo just isn't the default audience for conversation-derived knowledge.
+
 ### 11.3 Import
 
 `import_brain { path, mode }`:
@@ -485,17 +497,19 @@ runner = ["claude", "-p", "{prompt}", "--permission-mode", "dontAsk"]
 [maintenance.jobs.synthesize] cadence = "weekly",  brains = "*"
 [maintenance.jobs.deepen]     cadence = "daily",   brains = "active-projects"  # activity-gated
 [maintenance.jobs.promote]    cadence = "weekly",  brains = "active-projects"  # §12.7
-[maintenance.jobs.dream]      cadence = "nightly", brains = "touched-today"    # §12.6
+[maintenance.jobs.dream]      cadence = "nightly", brains = "active-today"     # §12.6
 ```
 
-### 12.3 The seven jobs
+### 12.3 The seven atomic jobs
+
+(The dream cycle, §12.6, is the eighth scheduler entry but not an eighth atomic job — it composes the jobs below over the day's transcripts.)
 
 | Job | Candidates (server) | Judgment + apply (agent) |
 |---|---|---|
 | **observe** | Project-activity deltas since last run: git commits, merged PRs, CI/build/test outcomes, dependency bumps (raw deltas gathered by configured collectors) | Agent distills activity into `episode` records — what happened and why it matters — with evidence (commit SHAs, CI run ids) and topic tags. This is how brains keep abreast of active projects without anyone calling `/learn`; synthesize later compacts these episodes into durable insight |
 | **prune** | `tier = learned` only — seed corpus is never pruned (§12.7). Score = f(age, access recency/count, utility, confidence, superseded, kind) below threshold; episodes older than TTL | Agent reviews the list, spares anything still load-bearing (e.g. referenced as evidence by other records), tombstones the rest with reasons |
 | **dedupe** | Cosine-similarity clusters (≥ 0.92) among live records, per brain | Agent merges each cluster: best-of title/body, union of evidence/tags, `merge` op supersedes losers |
-| **re-ground** | Records with `last_verified_at` older than policy, ordered by access_count | Agent re-checks evidence: do the file refs still exist at those paths (at current HEAD)? do commands still produce expected output? do URLs still say what we claimed? → refresh `last_verified_at` + restore confidence, or decay confidence / relearn with corrections |
+| **re-ground** | Records with `last_verified_at` older than policy, ordered by access_count | Agent re-checks evidence: do the file refs still exist at those paths (at current HEAD)? do commands still produce expected output (inside the §13.2 evidence sandbox)? do URLs still say what we claimed? → refresh `last_verified_at` + restore confidence, or decay confidence / relearn with corrections |
 | **synthesize/compact** | Cohesive clusters of old episode/fact records (topic clusters with low recent access) | Agent writes one consolidated insight/procedure record superseding the members; originals tombstone; journal keeps everything |
 | **deepen** | For active projects (commit/attach activity in last N days): high-access, low-coverage topics — frequent `think` queries whose top score was weak (server keeps a query-miss log) | Agent researches the gap (codebase + web), then `learn`s new well-evidenced records |
 | **promote** | High-utility `learned` records in project/plan brains whose topic centroids match a global region's manifest (similarity + access/utility thresholds) | Agent judges each candidate against the promotion rubric (§12.7); for those that pass, `learn`s a copy into the target region with `promoted-from` evidence linking back to the original. Both sides journaled |
@@ -556,7 +570,8 @@ Hooks (§10.1) and `observe` (§12.3) capture knowledge as it happens; the **dre
 ```toml
 [maintenance.jobs.dream]
 cadence     = "nightly"
-brains      = "touched-today"          # any brain with journal activity in the last 24h
+brains      = "active-today"           # journal activity OR session attachment in the last 24h —
+                                       # a session that wrote nothing is exactly the one dream must read
 transcripts = ["~/.claude/projects"]   # collector paths; empty disables replay/expand
 ```
 
@@ -569,7 +584,9 @@ Records live in one of two tiers (`tier` field, §3.2):
 | Tier | Written by | Lifecycle |
 |---|---|---|
 | `seed` | `import_corpus`, seeding protocol (§12.5) | **Never pruned.** Still deduped, re-grounded, and supersedable — permanence of *presence*, not of truth: a seed record's confidence can decay to near-zero if re-ground keeps failing, sinking it in ranking, but it stays in the corpus as the region's foundation |
-| `learned` | `learn`, `observe`, `synthesize`, `deepen`, `promote`, dream expansion (§12.6) | Ages out: records that aren't accessed or used lose ranking weight (recency decay + zero utility, §5.3) and eventually become prune candidates. Cohesive clusters get compacted by `synthesize` (knowledge distilled, originals tombstoned); stragglers get pruned outright |
+| `learned` | `learn`, `observe`, `deepen`, `promote`, dream expansion (§12.6), merges/syntheses over learned inputs (see tier inheritance below) | Ages out: records that aren't accessed or used lose ranking weight (recency decay + zero utility, §5.3) and eventually become prune candidates. Cohesive clusters get compacted by `synthesize` (knowledge distilled, originals tombstoned); stragglers get pruned outright |
+
+**Tier inheritance:** merged and synthesized records inherit the *strongest* tier of their inputs — a dedupe or compaction over seed records produces a `seed`-tier result. Without this rule, hygiene would silently launder the seed corpus into prunable space: merge two seed records, the merged copy is `learned`, prune tombstones it later, and the "never pruned" guarantee is hollow. With it, hygiene can reorganize the seed corpus but never demote it.
 
 Aging is driven by the use-metadata every record carries (§3.2): access recency and count, feedback-derived utility, confidence, and verification age. Nothing is deleted silently — prune and compact are journaled agent decisions over server-computed candidates, and tombstones keep the audit trail.
 
@@ -605,7 +622,8 @@ braind/
 │   ├── braind/                # daemon binary: axum + rmcp streamable HTTP, session registry,
 │   │                          #   MCP tools, scheduler, auth, metrics
 │   └── brainctl/              # CLI: start/stop/status, brain CRUD, export/import, journal tools
-├── skills/                    # Claude Code plugin: learn/think/relearn/forget/brains/…
+├── skills/                    # Claude Code plugin: learn/think/relearn/forget/brains/seed/…
+├── hooks/                     # plugin hook configs: SessionStart attach, Stop/PreCompact harvest (§10.1)
 ├── .claude-plugin/plugin.json
 └── docs/DESIGN.md             # this document
 ```
@@ -618,6 +636,8 @@ Key dependencies: `lancedb`, `arrow`, `candle-core`/`candle-transformers`/`token
 - Model downloads honor the host proxy; models are pinned by revision hash in config (supply-chain hygiene) and verified against hf-hub etags.
 - `tracing` structured logs; Prometheus `/metrics`: per-tool latency, embed queue depth, per-brain sizes, maintenance outcomes.
 - Failure degradation: if models fail to load, braind still serves — `learn` queues records with `vector = null` for later backfill, `think` falls back to BM25-style full-text search over Lance (marked `degraded: true` in responses) — a broken GPU never blocks writing knowledge down.
+- **Evidence sandbox:** background jobs (re-ground, dream's ground phase) execute `command` evidence unattended in `dontAsk` mode — that must never become arbitrary code execution via a poisoned record. Commands run in a sandbox (fresh worktree, no network unless the evidence declares a URL check, CPU/time limits), and a **provenance gate** applies: a command is eligible for unattended re-runs only after it has succeeded at least once in an interactive session (recorded in the journal at learn/relearn time). New or edited command evidence that has never run interactively is verified passively (files/URLs only) and flagged in the job report for a human to bless.
+- Export privacy boundary per §11.2: transcript-derived records are host-only by default; repo-committed exports carry only records marked shareable.
 
 ### 13.3 Milestones
 
@@ -625,8 +645,8 @@ Key dependencies: `lancedb`, `arrow`, `candle-core`/`candle-transformers`/`token
 |---|---|---|
 | **M0** | Workspace scaffold, brain-core with Lance store + journal + RwLock registry, brainctl create/list | round-trip a record via brainctl; journal replay rebuilds a brain |
 | **M1** | brain-embed: bge-m3 dense on candle, ANN search; braind MCP server with learn/think/attach/list | two concurrent Claude Code sessions share one brain with read-after-write |
-| **M2** | ColBERT write-time token vectors + MaxSim rerank; relearn/forget; skills plugin + hooks (§10.1) | rerank measurably beats dense-only on a small eval set (`evals/` checked in); a session with zero manual skill invocations still attaches on start and harvests on stop |
-| **M3** | Export/import (jsonl + markdown), merge semantics, project-brain auto-discovery, `.braind/` repo config | export on host A → import on host B → identical `think` results |
+| **M2** | ColBERT write-time token vectors + MaxSim rerank; relearn/forget; skills plugin + hooks (§10.1; attach via explicit config until M3) | rerank measurably beats dense-only on a small eval set (`evals/` checked in); a session with zero manual skill invocations still attaches on start and enqueues a harvest on stop |
+| **M3** | Export/import (jsonl + markdown), merge semantics, project-brain auto-discovery, `.braind/` repo config | export on host A → import on host B → identical `think` results; SessionStart hook auto-discovers and attaches the project brain with no per-repo config |
 | **M4** | Scheduler + all seven maintenance jobs with `claude -p` runner; feedback/suggest_brains + region manifests; registry expansion + auto-create (§8.5); reports; seeding protocol (§12.5: NotebookLM research flow + codebase archaeology flow, `/seed` skill, `import_corpus` + auto-seed rounds); dream cycle (§12.6); tiers + promotion (§12.7) | a week of runs on a real project brain: observe keeps it current, prune/dedupe/synthesize journal entries are sensible, and `/think` measurably improves on week-old questions (flywheel evidence); a region seeded from a NotebookLM corpus and a repo seeded via archaeology both answer `/think` queries with cited evidence on day one; a project insight passes the promotion rubric and lands in a global region; a dream report shows transcript-mined records the hooks missed, grounded on entry |
 | **M5** | Hardening: degraded modes, metrics, scoped tokens, docs; (stretch) `braind sync` peering | — |
 
@@ -634,10 +654,11 @@ Key dependencies: `lancedb`, `arrow`, `candle-core`/`candle-transformers`/`token
 
 1. **Chunking policy** — fixed ~512-token chunks vs. structure-aware (markdown headings/code blocks). Start fixed; revisit after M2 evals.
 2. **Lance multivector maturity in the Rust crate** — native MaxSim vs. in-process kernel. The design works either way (§5.3); pick at M2 based on what the crate ships.
-3. **Query-miss log retention for the deepen job** — how much query telemetry to keep, and does it need the same audit treatment as knowledge (leaning: no, 30-day rolling window, not exported).
+3. **Query-miss log and access log retention** — how much read-side telemetry to keep, and does it need the same audit treatment as knowledge (leaning: no, 30-day rolling window, not exported; the access log compacts to per-record aggregates after the window).
 4. **Plan-brain end-of-life** — when a plan completes, auto-synthesize its brain into the project brain and archive? (Leaning yes: a plan-complete maintenance task in v1.1.)
 5. **Cross-encoder final stage** — enabled in the `gpu` profile (§5.4) since the 5090 makes it nearly free; the M2 evals decide whether it earns its latency in the `cpu` profile too.
 6. **Seed-source lifecycle** — does re-ground re-query the NotebookLM notebook, the underlying URL, or both? Do notebooks stay permanently linked to their regions as research companions, or get archived once the region is self-sustaining? And how much of a seeded corpus should land as records vs. stay in the notebook to be pulled on demand by `deepen`?
+7. **Utility update function** — how `feedback` outcomes map onto the 0..1 `utility` prior (leaning: exponentially-weighted moving average per record with slow decay toward neutral, so stale credit fades and one bad outcome doesn't erase a long helpful history). The §5.3 recency term already gives brand-new records a fighting chance against high-utility incumbents; whether that's enough exploration is an M4 eval question.
 
 ## Appendix A — example flows
 

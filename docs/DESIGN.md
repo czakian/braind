@@ -73,6 +73,14 @@ Requirements 1–9 are the original statement; 10–13 were derived from the Vis
 
 One braind process per host owns all brain data on that host. Everything else — interactive sessions, spawned subagents, background maintenance agents — is an MCP client of that one process. That single-owner rule is what makes the consistency story (§6) simple.
 
+**What this is, architecturally: a knowledge graph overlaid on vector storage, in a partitioned universe.** Three layers, each answering a different question:
+
+- **Geometry** (embeddings, §5) answers *"what is similar to this?"* — dense vectors and ColBERT token matrices give every fragment a position; search finds entry points by proximity.
+- **Structure** (the graph, §3.3) answers *"what does this connect to?"* — typed dependency edges, supersede chains, provenance, and backlinks give fragments their relationships; hops and closures navigate where similarity can't (a trace config is not *similar* to the SQL recipe that requires it).
+- **Organization** (partitions, §3.1/§3.3) answers *"where does this live and who needs it?"* — brains partition the universe into domains with independent lifecycles, and the shared taxonomy is the coordinate system that keeps topics meaning the same thing across partitions, so regions can be routed to, composed, and promoted between.
+
+Agentic search (§5.5) is the interplay: geometry to land, structure to navigate, organization to scope and widen. Deliberately, there is no graph database engine — edges are record fields plus a reverse index, and every traversal the design needs is shallow (leads, depth-1..2 closures). If deep multi-hop graph queries ever earn their keep, they slot in behind the same `links` schema; until then the graph is an overlay, not a second store to keep consistent.
+
 ## 3. Core concepts
 
 ### 3.1 Brain

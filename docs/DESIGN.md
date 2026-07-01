@@ -732,6 +732,8 @@ The server nominates candidates (high-utility `learned` records whose topic cent
 
 ## 13. Implementation plan
 
+The phased execution plan — including the lead-agent/subagent orchestration model (spine work vs. delegable tickets) — lives in [PLAN.md](PLAN.md); the milestones below are the contract it fulfills.
+
 ### 13.1 Workspace layout (Rust)
 
 ```text

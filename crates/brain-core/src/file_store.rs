@@ -264,6 +264,26 @@ mod tests {
         assert_eq!(store.snapshot().await.unwrap().scan().await.unwrap().len(), 2);
     }
 
+    /// Chaos: a crash between temp-file write and rename leaves *.tmp
+    /// litter but never a torn live file — reopen ignores it.
+    #[tokio::test]
+    async fn leftover_tmp_files_do_not_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = record("survives");
+        {
+            let store = FileStore::open(dir.path()).unwrap();
+            store.commit(vec![r.clone()]).await.unwrap();
+        }
+        // Simulate dying mid-persist: garbage temp files alongside live ones.
+        std::fs::write(dir.path().join("records.jsonl.tmp"), b"{torn").unwrap();
+        std::fs::write(dir.path().join("VERSION.tmp"), b"9999").unwrap();
+
+        let store = FileStore::open(dir.path()).unwrap();
+        assert_eq!(store.version().await, 1, "VERSION.tmp must be ignored");
+        let snap = store.snapshot().await.unwrap();
+        assert_eq!(snap.get(r.id).await.unwrap().unwrap().title, "survives");
+    }
+
     #[tokio::test]
     async fn remove_purges_rows() {
         let dir = tempfile::tempdir().unwrap();

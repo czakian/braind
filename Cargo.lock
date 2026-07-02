@@ -66,6 +66,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "brain-core",
+ "chrono",
  "serde",
  "thiserror",
  "tokio",

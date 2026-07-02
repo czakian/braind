@@ -13,8 +13,8 @@ use crate::brain::Brain;
 use crate::config::ModelPin;
 use crate::error::{BrainError, Result};
 use crate::journal::{Actor, Op};
-use crate::record::{Record, RecordId, Tier};
-use crate::store::{Snapshot, Store, Version};
+use crate::record::{Record, Tier};
+use crate::store::{Snapshot, Version};
 
 /// Who gets to read the export (§11.2 privacy boundary).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -257,7 +257,7 @@ pub async fn import_brain(
                 // Tombstones win over live (a forget anywhere is a forget
                 // everywhere); otherwise newer updated_at wins.
                 let incoming_wins = (r.tombstone && !local.tombstone)
-                    || (!(local.tombstone && !r.tombstone) && r.updated_at > local.updated_at);
+                    || ((r.tombstone || !local.tombstone) && r.updated_at > local.updated_at);
                 if incoming_wins && r != local {
                     report.updated += 1;
                     batch.push(r);

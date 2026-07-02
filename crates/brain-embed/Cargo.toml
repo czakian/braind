@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 async-trait.workspace = true
 brain-core.workspace = true
+chrono.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

@@ -7,6 +7,9 @@
 
 use async_trait::async_trait;
 
+pub mod hash_embed;
+pub mod retrieval;
+
 pub use brain_core::config::ModelPin as ModelId;
 
 pub type Result<T> = std::result::Result<T, EmbedError>;

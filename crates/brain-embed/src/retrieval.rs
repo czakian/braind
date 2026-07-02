@@ -1,0 +1,557 @@
+//! Two-stage retrieval (§5.3) + progressive disclosure (§5.6).
+//!
+//! Dense cosine top-K over chunks (exact brute force — design-conformant
+//! below ~10k rows, §4) → MaxSim rerank → §5.3 score blend → record-level
+//! envelopes under a token budget with cursor paging, leads, expand views,
+//! and the degraded (no-model) fallback.
+
+use std::collections::BTreeMap;
+
+use brain_core::chunk::{chunk, est_tokens, Chunk, ContentType, DEFAULT_MAX_TOKENS};
+use brain_core::record::{BrainId, Kind, Record, RecordId};
+use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
+
+use crate::{Embedder, LateInteractionEncoder, NaiveMaxSim, Reranker, Result, TokenMatrix};
+
+/// One embedded chunk in the search surface.
+pub struct IndexedChunk {
+    pub brain: BrainId,
+    pub record: RecordId,
+    pub chunk: Chunk,
+    pub dense: Vec<f32>,
+    pub tokens: TokenMatrix,
+}
+
+/// The in-memory search surface over a set of attached brains, built from
+/// store snapshots. Rebuilt when versions change (v0; Lance ANN later).
+pub struct Index {
+    pub chunks: Vec<IndexedChunk>,
+    pub records: BTreeMap<RecordId, Record>,
+}
+
+/// Atomic kinds carry contractually small bodies (§3.3) — one chunk, body
+/// as excerpt. Source/long bodies fragment per the research spec.
+fn content_type(r: &Record) -> ContentType {
+    if r.tags.iter().any(|t| t == "code") {
+        ContentType::Code
+    } else {
+        ContentType::Markdown
+    }
+}
+
+impl Index {
+    pub async fn build(
+        records: impl IntoIterator<Item = (BrainId, Record)>,
+        embedder: &dyn Embedder,
+        encoder: &dyn LateInteractionEncoder,
+    ) -> Result<Self> {
+        let mut chunks = Vec::new();
+        let mut map = BTreeMap::new();
+        for (brain, r) in records {
+            let pieces: Vec<Chunk> = if r.kind == Kind::Source || est_tokens(&r.body) > DEFAULT_MAX_TOKENS {
+                chunk(&r.body, content_type(&r), DEFAULT_MAX_TOKENS)
+            } else {
+                vec![Chunk {
+                    index: 0,
+                    breadcrumb: String::new(),
+                    text: r.body.clone(),
+                }]
+            };
+            for c in pieces {
+                let text = format!("{} {}", r.title, c.text);
+                let dense = embedder.embed_query(&text).await?;
+                let tokens = encoder.encode_doc(&text).await?;
+                chunks.push(IndexedChunk {
+                    brain: brain.clone(),
+                    record: r.id,
+                    chunk: c,
+                    dense,
+                    tokens,
+                });
+            }
+            map.insert(r.id, r);
+        }
+        Ok(Self {
+            chunks,
+            records: map,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    pub kind: Option<Kind>,
+    pub topics: Vec<String>,
+    pub tags: Vec<String>,
+    pub min_confidence: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ThinkArgs {
+    pub query: String,
+    /// Result cap (default 8, §5.3).
+    pub n: Option<usize>,
+    pub filter: Filter,
+    /// Scoped re-search (§5.6): inside one record or one topic subtree.
+    pub within_record: Option<RecordId>,
+    pub within_topic: Option<String>,
+    pub include_stale: bool,
+    /// Envelope budget (§5.6); default 4096.
+    pub budget_tokens: Option<usize>,
+    /// Rank offset for stable paging (cursor).
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Lead {
+    pub kind: &'static str,
+    /// `brain:record` when resolved; brain name for unresolved cross-brain
+    /// edges (§3.3: the knowledge routes you, §8.5).
+    pub target: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Envelope {
+    pub record: String,
+    pub brain: BrainId,
+    pub title: String,
+    pub kind: String,
+    pub topics: Vec<String>,
+    pub score: f32,
+    pub confidence: f32,
+    pub stale: bool,
+    pub raw: bool,
+    pub needs_evidence: bool,
+    pub excerpt: String,
+    pub breadcrumb: String,
+    pub chunk_index: usize,
+    pub leads: Vec<Lead>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ThinkResponse {
+    pub results: Vec<Envelope>,
+    pub truncated: bool,
+    /// Rank offset to pass back as `offset` for the next page.
+    pub next_offset: Option<usize>,
+    pub degraded: bool,
+    /// Per-brain coverage: best blended score per attached brain (§5.5 leads).
+    pub coverage: BTreeMap<BrainId, f32>,
+}
+
+const TOP_K: usize = 100;
+const DEFAULT_N: usize = 8;
+const DEFAULT_BUDGET: usize = 4096;
+// §5.3 blend weights.
+const W_MAXSIM: f32 = 0.7;
+const W_CONF: f32 = 0.1;
+const W_RECENCY: f32 = 0.1;
+const W_UTILITY: f32 = 0.1;
+
+fn record_visible(r: &Record, args: &ThinkArgs, now: DateTime<Utc>) -> bool {
+    if r.tombstone || (r.superseded_by.is_some() && !args.include_stale) {
+        return false;
+    }
+    if r.kind == Kind::Source && args.filter.kind.is_some_and(|k| k != Kind::Source) {
+        return false;
+    }
+    if let Some(k) = args.filter.kind {
+        if r.kind != k {
+            return false;
+        }
+    }
+    if !args.filter.topics.is_empty()
+        && !args
+            .filter
+            .topics
+            .iter()
+            .any(|t| r.topics.iter().any(|rt| rt == t || rt.starts_with(&format!("{t}/"))))
+    {
+        return false;
+    }
+    if !args.filter.tags.is_empty() && !args.filter.tags.iter().any(|t| r.tags.contains(t)) {
+        return false;
+    }
+    if let Some(min) = args.filter.min_confidence {
+        if r.effective_confidence(now) < min {
+            return false;
+        }
+    }
+    if let Some(id) = args.within_record {
+        if r.id != id {
+            return false;
+        }
+    }
+    if let Some(topic) = &args.within_topic {
+        if !r
+            .topics
+            .iter()
+            .any(|rt| rt == topic || rt.starts_with(&format!("{topic}/")))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn recency(r: &Record, now: DateTime<Utc>) -> f32 {
+    let age_days = now
+        .signed_duration_since(r.last_accessed_at.unwrap_or(r.updated_at))
+        .num_days()
+        .max(0) as f32;
+    // Half-life 30 days on use-recency.
+    0.5f32.powf(age_days / 30.0)
+}
+
+fn stale(r: &Record, now: DateTime<Utc>) -> bool {
+    match r.kind.semantics().decay_half_life {
+        Some(hl) => {
+            let anchor = r.last_verified_at.unwrap_or(r.updated_at);
+            now.signed_duration_since(anchor) > hl
+        }
+        None => false,
+    }
+}
+
+/// Two-stage think over the index (§5.3), returning §5.6 envelopes.
+pub async fn think(
+    index: &Index,
+    embedder: &dyn Embedder,
+    encoder: &dyn LateInteractionEncoder,
+    args: &ThinkArgs,
+) -> Result<ThinkResponse> {
+    let now = Utc::now();
+    let query_dense = embedder.embed_query(&args.query).await?;
+
+    // Stage 1: dense cosine top-K over visible chunks.
+    let mut candidates: Vec<(usize, f32)> = index
+        .chunks
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            index
+                .records
+                .get(&c.record)
+                .is_some_and(|r| record_visible(r, args, now))
+        })
+        .map(|(i, c)| (i, dot(&query_dense, &c.dense)))
+        .collect();
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+    candidates.truncate(TOP_K);
+
+    // Stage 2: MaxSim rerank of the unified pool.
+    let query_tokens = encoder.encode_query(&args.query).await?;
+    let mats: Vec<&TokenMatrix> = candidates.iter().map(|(i, _)| &index.chunks[*i].tokens).collect();
+    let owned: Vec<TokenMatrix> = mats.into_iter().cloned().collect();
+    let maxsim = NaiveMaxSim.maxsim(&query_tokens, &owned);
+    let (mean, sd) = mean_sd(&maxsim);
+
+    // §5.3 blend, best chunk per record.
+    let mut best: BTreeMap<RecordId, (usize, f32)> = BTreeMap::new();
+    for ((idx, _dense), ms) in candidates.iter().zip(&maxsim) {
+        let c = &index.chunks[*idx];
+        let r = &index.records[&c.record];
+        let z = if sd > 0.0 { (ms - mean) / sd } else { 0.0 };
+        let score = W_MAXSIM * z
+            + W_CONF * r.effective_confidence(now)
+            + W_RECENCY * recency(r, now)
+            + W_UTILITY * r.utility;
+        let entry = best.entry(c.record).or_insert((*idx, f32::NEG_INFINITY));
+        if score > entry.1 {
+            *entry = (*idx, score);
+        }
+    }
+    let mut ranked: Vec<(usize, f32)> = best.into_values().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    Ok(assemble(index, ranked, args, now, false))
+}
+
+/// Degraded think (§13.2): token-overlap scoring, no model. Same envelope
+/// contract, `degraded: true`.
+pub fn think_degraded(index: &Index, args: &ThinkArgs) -> ThinkResponse {
+    let now = Utc::now();
+    let q_tokens: Vec<String> = args
+        .query
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut ranked: BTreeMap<RecordId, (usize, f32)> = BTreeMap::new();
+    for (i, c) in index.chunks.iter().enumerate() {
+        let Some(r) = index.records.get(&c.record) else { continue };
+        if !record_visible(r, args, now) {
+            continue;
+        }
+        let text = format!("{} {}", r.title, c.chunk.text).to_lowercase();
+        let hits = q_tokens.iter().filter(|t| text.contains(*t as &str)).count();
+        let score = hits as f32 / q_tokens.len().max(1) as f32;
+        let entry = ranked.entry(c.record).or_insert((i, f32::NEG_INFINITY));
+        if score > entry.1 {
+            *entry = (i, score);
+        }
+    }
+    let mut ranked: Vec<(usize, f32)> = ranked.into_values().filter(|(_, s)| *s > 0.0).collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    assemble(index, ranked, args, now, true)
+}
+
+/// Envelope assembly under the token budget (§5.6): best-first until spent,
+/// truncation explicit, cursor = rank offset.
+fn assemble(
+    index: &Index,
+    ranked: Vec<(usize, f32)>,
+    args: &ThinkArgs,
+    now: DateTime<Utc>,
+    degraded: bool,
+) -> ThinkResponse {
+    let n = args.n.unwrap_or(DEFAULT_N);
+    let budget = args.budget_tokens.unwrap_or(DEFAULT_BUDGET);
+
+    let mut coverage: BTreeMap<BrainId, f32> = BTreeMap::new();
+    for (idx, score) in &ranked {
+        let brain = &index.chunks[*idx].brain;
+        let e = coverage.entry(brain.clone()).or_insert(f32::NEG_INFINITY);
+        if score > e {
+            *e = *score;
+        }
+    }
+
+    let mut results = Vec::new();
+    let mut spent = 0usize;
+    let mut truncated = false;
+    let mut next_offset = None;
+    for (rank, (idx, score)) in ranked.iter().enumerate().skip(args.offset) {
+        if results.len() >= n {
+            truncated = true;
+            next_offset = Some(rank);
+            break;
+        }
+        let c = &index.chunks[*idx];
+        let r = &index.records[&c.record];
+        let excerpt = c.chunk.text.clone();
+        let cost = est_tokens(&excerpt) + 60; // metadata overhead
+        if spent + cost > budget && !results.is_empty() {
+            truncated = true;
+            next_offset = Some(rank);
+            break;
+        }
+        spent += cost;
+        results.push(Envelope {
+            record: format!("{}:{}", c.brain, r.id),
+            brain: c.brain.clone(),
+            title: r.title.clone(),
+            kind: format!("{:?}", r.kind).to_lowercase(),
+            topics: r.topics.clone(),
+            score: *score,
+            confidence: r.effective_confidence(now),
+            stale: stale(r, now),
+            raw: r.kind.semantics().flagged_raw,
+            needs_evidence: r.needs_evidence,
+            excerpt,
+            breadcrumb: c.chunk.breadcrumb.clone(),
+            chunk_index: c.chunk.index,
+            leads: leads_for(index, r),
+        });
+    }
+
+    ThinkResponse {
+        results,
+        truncated,
+        next_offset,
+        degraded,
+        coverage,
+    }
+}
+
+/// Leads (§5.5): dependency edges out (resolved or naming an unattached
+/// brain), backlinks in, supersede chain, shared-topic neighbors.
+fn leads_for(index: &Index, r: &Record) -> Vec<Lead> {
+    let mut leads = Vec::new();
+    for link in &r.links {
+        let resolved = index.records.contains_key(&link.to.record);
+        leads.push(Lead {
+            kind: if resolved { "link" } else { "link-unresolved" },
+            target: if resolved {
+                link.to.to_string()
+            } else {
+                // Unresolved cross-brain edge: name the brain — the §8.5
+                // expansion signal.
+                link.to.brain.clone()
+            },
+            note: format!(
+                "{:?}{}",
+                link.rel,
+                link.note.as_deref().map(|n| format!(": {n}")).unwrap_or_default()
+            ),
+        });
+    }
+    // Backlinks.
+    for other in index.records.values() {
+        if other.links.iter().any(|l| l.to.record == r.id) {
+            leads.push(Lead {
+                kind: "backlink",
+                target: format!("{}:{}", other.brain, other.id),
+                note: other.title.clone(),
+            });
+        }
+    }
+    if let Some(s) = r.supersedes {
+        leads.push(Lead {
+            kind: "supersedes",
+            target: s.to_string(),
+            note: "older version of this knowledge".into(),
+        });
+    }
+    // Shared-topic neighbors (cap 3).
+    let mut n = 0;
+    for other in index.records.values() {
+        if other.id != r.id
+            && !other.tombstone
+            && other.topics.iter().any(|t| r.topics.contains(t))
+        {
+            leads.push(Lead {
+                kind: "topic-neighbor",
+                target: format!("{}:{}", other.brain, other.id),
+                note: other.title.clone(),
+            });
+            n += 1;
+            if n >= 3 {
+                break;
+            }
+        }
+    }
+    leads
+}
+
+/// `expand` (§5.6): progressive disclosure into one record.
+#[derive(Debug, Clone, Serialize)]
+pub enum ExpandView {
+    Outline(Vec<(String, usize)>),
+    Chunks(Vec<Chunk>),
+    Dependencies { resolved: Vec<Envelope>, unresolved: Vec<String> },
+}
+
+pub fn expand_outline(index: &Index, id: RecordId) -> ExpandView {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for c in index.chunks.iter().filter(|c| c.record == id) {
+        *counts.entry(c.chunk.breadcrumb.clone()).or_default() += 1;
+    }
+    ExpandView::Outline(counts.into_iter().collect())
+}
+
+pub fn expand_section(index: &Index, id: RecordId, section: &str, budget: usize) -> ExpandView {
+    let mut out = Vec::new();
+    let mut spent = 0;
+    for c in index.chunks.iter().filter(|c| c.record == id) {
+        if c.chunk.breadcrumb.contains(section) {
+            let cost = est_tokens(&c.chunk.text);
+            if spent + cost > budget && !out.is_empty() {
+                break;
+            }
+            spent += cost;
+            out.push(c.chunk.clone());
+        }
+    }
+    ExpandView::Chunks(out)
+}
+
+pub fn expand_neighbors(index: &Index, id: RecordId, chunk_index: usize, n: usize) -> ExpandView {
+    let lo = chunk_index.saturating_sub(n);
+    let hi = chunk_index + n;
+    let mut out: Vec<Chunk> = index
+        .chunks
+        .iter()
+        .filter(|c| c.record == id && c.chunk.index >= lo && c.chunk.index <= hi)
+        .map(|c| c.chunk.clone())
+        .collect();
+    out.sort_by_key(|c| c.index);
+    ExpandView::Chunks(out)
+}
+
+pub fn expand_dependencies(index: &Index, id: RecordId) -> ExpandView {
+    let now = Utc::now();
+    let mut resolved = Vec::new();
+    let mut unresolved = Vec::new();
+    if let Some(r) = index.records.get(&id) {
+        for link in &r.links {
+            match index.records.get(&link.to.record) {
+                Some(dep) => {
+                    let excerpt_chunk = index
+                        .chunks
+                        .iter()
+                        .find(|c| c.record == dep.id)
+                        .map(|c| (c.chunk.text.clone(), c.chunk.breadcrumb.clone(), c.chunk.index))
+                        .unwrap_or_default();
+                    resolved.push(Envelope {
+                        record: format!("{}:{}", dep.brain, dep.id),
+                        brain: dep.brain.clone(),
+                        title: dep.title.clone(),
+                        kind: format!("{:?}", dep.kind).to_lowercase(),
+                        topics: dep.topics.clone(),
+                        score: 0.0,
+                        confidence: dep.effective_confidence(now),
+                        stale: stale(dep, now),
+                        raw: dep.kind.semantics().flagged_raw,
+                        needs_evidence: dep.needs_evidence,
+                        excerpt: excerpt_chunk.0,
+                        breadcrumb: excerpt_chunk.1,
+                        chunk_index: excerpt_chunk.2,
+                        leads: Vec::new(),
+                    });
+                }
+                // Never silently dropped (§5.6): name the brain.
+                None => unresolved.push(link.to.brain.clone()),
+            }
+        }
+    }
+    ExpandView::Dependencies { resolved, unresolved }
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn mean_sd(xs: &[f32]) -> (f32, f32) {
+    if xs.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mean = xs.iter().sum::<f32>() / xs.len() as f32;
+    let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / xs.len() as f32;
+    (mean, var.sqrt())
+}
+
+/// Passive recency helper shared with tests.
+pub fn recency_for_tests(r: &Record, now: DateTime<Utc>) -> f32 {
+    recency(r, now)
+}
+
+/// Utility EWMA update (§5.3): used=1.0, stale=0.25, misleading=0.0.
+pub fn utility_update(current: f32, outcome: &str, alpha: f32) -> f32 {
+    let target = match outcome {
+        "used" => 1.0,
+        "stale" => 0.25,
+        _ => 0.0,
+    };
+    (1.0 - alpha) * current + alpha * target
+}
+
+/// Convenience for callers that want think with automatic degraded
+/// fallback when no embedder is available.
+pub async fn think_or_degraded(
+    index: &Index,
+    embedder: Option<&dyn Embedder>,
+    encoder: Option<&dyn LateInteractionEncoder>,
+    args: &ThinkArgs,
+) -> Result<ThinkResponse> {
+    match (embedder, encoder) {
+        (Some(e), Some(l)) => think(index, e, l, args).await,
+        _ => Ok(think_degraded(index, args)),
+    }
+}
+
+#[allow(unused)]
+fn _quiet(_: Duration) {}

@@ -5,6 +5,7 @@
 //! throughout as §N).
 
 pub mod brain;
+pub mod chunk;
 pub mod config;
 pub mod error;
 pub mod export;

@@ -43,14 +43,14 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn open(home: impl AsRef<Path>) -> Result<Arc<Self>> {
+    pub async fn open(home: impl AsRef<Path>) -> Result<Arc<Self>> {
         let home = home.as_ref().to_path_buf();
         fs::create_dir_all(home.join("state"))?;
         let config = match fs::read_to_string(home.join("config.toml")) {
             Ok(s) => Config::from_toml(&s)?,
             Err(_) => Config::default(),
         };
-        let registry = BrainRegistry::open(home.join("brains"))?;
+        let registry = BrainRegistry::open(home.join("brains")).await?;
         let token = load_or_create_token(&home)?;
         let sessions = load_sessions(&home)?;
         Ok(Arc::new(Self {

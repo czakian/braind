@@ -32,7 +32,7 @@ impl Brain {
     /// Open a brain directory, repairing the store from the journal if a
     /// crash landed between journal append and store commit (§6: the
     /// journal is the WAL and the source of truth).
-    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+    pub async fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         let config_path = dir.join("brain.toml");
         let config = BrainConfig::from_toml(&fs::read_to_string(&config_path)?)?;
@@ -41,9 +41,9 @@ impl Brain {
 
         // Crash repair: the journal's logical state must equal the store's.
         let truth = journal.rebuild()?;
-        if truth != store.sync_state() {
+        if truth != store.state().await {
             tracing::warn!(brain = %config.name, "store behind journal — replaying WAL state");
-            store.sync_replace_all(&truth)?;
+            store.replace_all(&truth).await?;
         }
 
         Ok(Self {
@@ -56,7 +56,7 @@ impl Brain {
     }
 
     /// Create a brand-new brain directory with its config.
-    pub fn create(dir: impl AsRef<Path>, config: BrainConfig) -> Result<Self> {
+    pub async fn create(dir: impl AsRef<Path>, config: BrainConfig) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         if dir.join("brain.toml").exists() {
             return Err(BrainError::InvalidConfig(format!(
@@ -68,7 +68,7 @@ impl Brain {
         let toml = toml::to_string_pretty(&config)
             .map_err(|e| BrainError::InvalidConfig(e.to_string()))?;
         fs::write(dir.join("brain.toml"), toml)?;
-        Self::open(dir)
+        Self::open(dir).await
     }
 
     /// The §6 write path. Journal-before-commit: once append returns, the
@@ -140,14 +140,14 @@ pub struct BrainRegistry {
 }
 
 impl BrainRegistry {
-    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+    pub async fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
         let mut brains = BTreeMap::new();
         for entry in fs::read_dir(&root)? {
             let dir = entry?.path();
             if dir.join("brain.toml").is_file() {
-                let brain = Brain::open(&dir)?;
+                let brain = Brain::open(&dir).await?;
                 brains.insert(brain.name.clone(), Arc::new(brain));
             }
         }
@@ -175,7 +175,7 @@ impl BrainRegistry {
                 "plan brains must declare a parent project brain (§3.1)".into(),
             ));
         }
-        let brain = Arc::new(Brain::create(self.root.join(name), config)?);
+        let brain = Arc::new(Brain::create(self.root.join(name), config).await?);
         brains.insert(name.to_string(), Arc::clone(&brain));
         Ok(brain)
     }
@@ -230,7 +230,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let r = record("perf", "one");
         {
-            let reg = BrainRegistry::open(root.path()).unwrap();
+            let reg = BrainRegistry::open(root.path()).await.unwrap();
             let brain = reg.create("perf", BrainScope::Global, None).await.unwrap();
             brain
                 .apply(Op::Learn, actor(), None, r.clone(), Utc::now())
@@ -239,7 +239,7 @@ mod tests {
             assert_eq!(brain.version().await, 1);
         }
         // Reopen the registry from disk: the brain and its record are there.
-        let reg = BrainRegistry::open(root.path()).unwrap();
+        let reg = BrainRegistry::open(root.path()).await.unwrap();
         assert_eq!(reg.list().await, vec!["perf".to_string()]);
         let brain = reg.get("perf").await.unwrap();
         assert_eq!(brain.get(r.id).await.unwrap().unwrap().title, "one");
@@ -250,7 +250,7 @@ mod tests {
     #[tokio::test]
     async fn crash_between_journal_and_commit_repairs_on_open() {
         let root = tempfile::tempdir().unwrap();
-        let reg = BrainRegistry::open(root.path()).unwrap();
+        let reg = BrainRegistry::open(root.path()).await.unwrap();
         let brain = reg.create("perf", BrainScope::Global, None).await.unwrap();
 
         let r1 = record("perf", "committed");
@@ -271,7 +271,7 @@ mod tests {
         drop(reg);
 
         // Reopen: repair replays the journal state over the store.
-        let reg = BrainRegistry::open(root.path()).unwrap();
+        let reg = BrainRegistry::open(root.path()).await.unwrap();
         let brain = reg.get("perf").await.unwrap();
         assert_eq!(brain.get(r1.id).await.unwrap().unwrap().title, "committed");
         assert_eq!(
@@ -284,7 +284,7 @@ mod tests {
     #[tokio::test]
     async fn plan_brain_requires_parent_in_registry_too() {
         let root = tempfile::tempdir().unwrap();
-        let reg = BrainRegistry::open(root.path()).unwrap();
+        let reg = BrainRegistry::open(root.path()).await.unwrap();
         assert!(reg.create("plan--x", BrainScope::Plan, None).await.is_err());
         assert!(reg
             .create("plan--x", BrainScope::Plan, Some("project--y".into()))

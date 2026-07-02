@@ -362,7 +362,7 @@ mod tests {
         let root_b = tempfile::tempdir().unwrap();
         let out = tempfile::tempdir().unwrap();
 
-        let reg_a = BrainRegistry::open(root_a.path()).unwrap();
+        let reg_a = BrainRegistry::open(root_a.path()).await.unwrap();
         let a = reg_a.create("perf", BrainScope::Global, None).await.unwrap();
         let r1 = record("perf", "one", &["rust/async"]);
         let mut r2 = record("perf", "two", &["db/lancedb"]);
@@ -377,7 +377,7 @@ mod tests {
         assert!(out.path().join("journal").is_dir());
 
         // Import on host B (M3 exit shape): state matches.
-        let reg_b = BrainRegistry::open(root_b.path()).unwrap();
+        let reg_b = BrainRegistry::open(root_b.path()).await.unwrap();
         let b = reg_b.create("perf", BrainScope::Global, None).await.unwrap();
         let rep = import_brain(&b, out.path(), ImportMode::Merge, actor()).await.unwrap();
         assert_eq!(rep.added, 2);
@@ -398,8 +398,8 @@ mod tests {
         let root_b = tempfile::tempdir().unwrap();
         let out = tempfile::tempdir().unwrap();
 
-        let reg_a = BrainRegistry::open(root_a.path()).unwrap();
-        let reg_b = BrainRegistry::open(root_b.path()).unwrap();
+        let reg_a = BrainRegistry::open(root_a.path()).await.unwrap();
+        let reg_b = BrainRegistry::open(root_b.path()).await.unwrap();
         let a = reg_a.create("perf", BrainScope::Global, None).await.unwrap();
         let b = reg_b.create("perf", BrainScope::Global, None).await.unwrap();
 
@@ -436,7 +436,7 @@ mod tests {
     async fn repo_audience_excludes_transcript_derived() {
         let root = tempfile::tempdir().unwrap();
         let out = tempfile::tempdir().unwrap();
-        let reg = BrainRegistry::open(root.path()).unwrap();
+        let reg = BrainRegistry::open(root.path()).await.unwrap();
         let brain = reg.create("proj", BrainScope::Global, None).await.unwrap();
 
         let public = record("proj", "public fact", &[]);
@@ -468,7 +468,7 @@ mod tests {
     async fn seed_tier_filter_exports_corpus_only() {
         let root = tempfile::tempdir().unwrap();
         let out = tempfile::tempdir().unwrap();
-        let reg = BrainRegistry::open(root.path()).unwrap();
+        let reg = BrainRegistry::open(root.path()).await.unwrap();
         let brain = reg.create("kb", BrainScope::Global, None).await.unwrap();
 
         let mut seed = record("kb", "seed doc", &[]);

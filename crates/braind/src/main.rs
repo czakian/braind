@@ -15,7 +15,7 @@ async fn main() {
                 .unwrap_or_else(|| std::path::PathBuf::from(".braind"))
         });
 
-    let state = match AppState::open(&home) {
+    let state = match AppState::open(&home).await {
         Ok(s) => s,
         Err(e) => {
             eprintln!("braind: failed to open {}: {e}", home.display());

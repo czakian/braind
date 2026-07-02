@@ -119,23 +119,16 @@ fn read_records(dir: &Path) -> Result<BTreeMap<RecordId, Record>> {
 }
 
 impl FileStore {
-    /// Open-time synchronous scan (crash-repair path, §6). Only valid while
-    /// the store is unshared — panics if the lock is contended.
-    pub fn sync_state(&self) -> BTreeMap<RecordId, Record> {
-        let st = self
-            .state
-            .try_read()
-            .expect("sync_state: store must be unshared at open time");
+    /// Full logical state (crash-repair comparison, §6).
+    pub async fn state(&self) -> BTreeMap<RecordId, Record> {
+        let st = self.state.read().await;
         (*st.records).clone()
     }
 
-    /// Open-time synchronous full replace (crash repair): persist `truth`
-    /// as the next version. Only valid while the store is unshared.
-    pub fn sync_replace_all(&self, truth: &BTreeMap<RecordId, Record>) -> Result<Version> {
-        let mut st = self
-            .state
-            .try_write()
-            .expect("sync_replace_all: store must be unshared at open time");
+    /// Full replace (crash repair): persist `truth` — including removals —
+    /// as the next version.
+    pub async fn replace_all(&self, truth: &BTreeMap<RecordId, Record>) -> Result<Version> {
+        let mut st = self.state.write().await;
         let version = st.version + 1;
         self.persist(version, truth)?;
         st.version = version;

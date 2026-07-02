@@ -19,7 +19,7 @@ async fn call(state: &std::sync::Arc<AppState>, session: Option<&str>, name: &st
 #[tokio::test]
 async fn full_session_flow_with_read_after_write() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
 
     // Protocol basics.
     let init = dispatch(&state, None, &json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}))
@@ -81,13 +81,13 @@ async fn full_session_flow_with_read_after_write() {
 async fn sessions_survive_daemon_restart() {
     let home = tempfile::tempdir().unwrap();
     let sid = {
-        let state = AppState::open(home.path()).unwrap();
+        let state = AppState::open(home.path()).await.unwrap();
         call(&state, None, "create_brain", json!({"name": "kb"})).await;
         let attach = call(&state, None, "attach_brains", json!({"brains": ["kb"]})).await;
         attach["session_id"].as_str().unwrap().to_string()
     };
     // "Restart": fresh AppState over the same home (§6 durability).
-    let state = AppState::open(home.path()).unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
     let learned = call(&state, Some(&sid), "learn", json!({"title": "t", "body": "b"})).await;
     assert!(learned["id"].is_string(), "known session resumes after restart");
 
@@ -102,7 +102,7 @@ async fn sessions_survive_daemon_restart() {
 #[tokio::test]
 async fn auth_and_supersede_flow() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
     assert!(state.token.starts_with("bt_"), "token generated on first start");
 
     call(&state, None, "create_brain", json!({"name": "kb"})).await;

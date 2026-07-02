@@ -102,12 +102,12 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
                 Some("plan") => BrainScope::Plan,
                 Some(s) => panic!("unknown scope {s:?}"),
             };
-            let reg = BrainRegistry::open(brains_root())?;
+            let reg = BrainRegistry::open(brains_root()).await?;
             reg.create(name, scope, flag(&args, "--parent")).await?;
             println!("created brain {name}");
         }
         "list" => {
-            let reg = BrainRegistry::open(brains_root())?;
+            let reg = BrainRegistry::open(brains_root()).await?;
             for name in reg.list().await {
                 let brain = reg.get(&name).await?;
                 let snap = brain.snapshot().await?;
@@ -123,7 +123,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
         }
         "status" => {
             let name = args.get(1).expect("status <brain>");
-            let reg = BrainRegistry::open(brains_root())?;
+            let reg = BrainRegistry::open(brains_root()).await?;
             let brain = reg.get(name).await?;
             let snap = brain.snapshot().await?;
             let all = snap.scan().await?;
@@ -154,7 +154,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
                 Some("episode") => Kind::Episode,
                 Some(k) => panic!("unknown kind {k:?}"),
             };
-            let reg = BrainRegistry::open(brains_root())?;
+            let reg = BrainRegistry::open(brains_root()).await?;
             let brain = reg.get(name).await?;
             let record = Record::new(name.clone(), kind, title, body, vec![], 0.7, origin(), Utc::now());
             let id = record.id;
@@ -166,7 +166,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
             let id: brain_core::record::RecordId = args.get(2).expect("show <brain> <id>").parse().map_err(|_| {
                 brain_core::BrainError::InvalidRecordRef(args[2].clone())
             })?;
-            let reg = BrainRegistry::open(brains_root())?;
+            let reg = BrainRegistry::open(brains_root()).await?;
             let brain = reg.get(name).await?;
             match brain.get(id).await? {
                 Some(r) => println!("{}", serde_json::to_string_pretty(&r)?),
@@ -178,7 +178,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
             let id: brain_core::record::RecordId = args.get(2).expect("forget <brain> <id>").parse().map_err(|_| {
                 brain_core::BrainError::InvalidRecordRef(args[2].clone())
             })?;
-            let reg = BrainRegistry::open(brains_root())?;
+            let reg = BrainRegistry::open(brains_root()).await?;
             let brain = reg.get(name).await?;
             let mut r = brain
                 .get(id)
@@ -191,7 +191,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
         }
         "export" => {
             let name = args.get(1).expect("export <brain>");
-            let reg = BrainRegistry::open(brains_root())?;
+            let reg = BrainRegistry::open(brains_root()).await?;
             let brain = reg.get(name).await?;
             let out = flag(&args, "--out")
                 .map(PathBuf::from)
@@ -225,7 +225,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
                 Some("replace") => ImportMode::Replace,
                 Some(m) => panic!("unknown mode {m:?}"),
             };
-            let reg = BrainRegistry::open(brains_root())?;
+            let reg = BrainRegistry::open(brains_root()).await?;
             let brain = reg.get(name).await?;
             let rep = import_brain(&brain, &dir, mode, actor()).await?;
             println!(

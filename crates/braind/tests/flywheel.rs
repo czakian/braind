@@ -22,7 +22,7 @@ fn repo_dir(sub: &str) -> String {
 #[tokio::test]
 async fn corpus_import_seeds_toolbox_and_personas() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
 
     call(&state, None, "create_brain", json!({"name": "toolbox"})).await;
     call(&state, None, "create_brain", json!({"name": "personas"})).await;
@@ -65,7 +65,7 @@ async fn corpus_import_seeds_toolbox_and_personas() {
 #[tokio::test]
 async fn maintenance_loop_candidates_judge_apply() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
     call(&state, None, "create_brain", json!({"name": "proj"})).await;
     let sid = call(&state, None, "attach_brains", json!({"brains": ["proj"]})).await["session_id"]
         .as_str().unwrap().to_string();

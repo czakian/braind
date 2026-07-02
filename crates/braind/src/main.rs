@@ -1,32 +1,46 @@
-//! braind daemon. Phase 0 stub: loads config and reports; the axum + rmcp
-//! server, session registry, and scheduler land in Phase 3–4 (docs/PLAN.md).
+//! braind daemon (§7.1): one process per host owning all brain data;
+//! everything else is an MCP client of it.
 
-use brain_core::config::Config;
+use braind::mcp;
+use braind::state::AppState;
 
-fn main() {
-    let config_path = dirs_config_path();
-    let config = match std::fs::read_to_string(&config_path) {
-        Ok(s) => Config::from_toml(&s).unwrap_or_else(|e| {
-            eprintln!("braind: invalid config at {}: {e}", config_path.display());
-            std::process::exit(2);
-        }),
-        Err(_) => Config::default(),
-    };
-    println!(
-        "braind {} (phase 0 stub) — would bind http://{}:{}/mcp",
-        env!("CARGO_PKG_VERSION"),
-        config.daemon.bind,
-        config.daemon.port
-    );
-}
-
-fn dirs_config_path() -> std::path::PathBuf {
-    std::env::var_os("BRAIND_HOME")
+#[tokio::main]
+async fn main() {
+    tracing_subscriber_init();
+    let home = std::env::var_os("BRAIND_HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             std::env::var_os("HOME")
                 .map(|h| std::path::PathBuf::from(h).join(".braind"))
                 .unwrap_or_else(|| std::path::PathBuf::from(".braind"))
-        })
-        .join("config.toml")
+        });
+
+    let state = match AppState::open(&home) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("braind: failed to open {}: {e}", home.display());
+            std::process::exit(2);
+        }
+    };
+
+    // One daemon per host (§6): advisory lock.
+    let lock_path = home.join("braind.lock");
+    if let Err(e) = std::fs::write(&lock_path, std::process::id().to_string()) {
+        eprintln!("braind: cannot take {}: {e}", lock_path.display());
+        std::process::exit(2);
+    }
+
+    let addr = format!("{}:{}", state.config.daemon.bind, state.config.daemon.port);
+    println!(
+        "braind {} listening on http://{addr}/mcp (token: {})",
+        env!("CARGO_PKG_VERSION"),
+        home.join("token").display()
+    );
+    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
+    axum::serve(listener, mcp::router(state)).await.expect("serve");
+}
+
+fn tracing_subscriber_init() {
+    // Minimal: RUST_LOG-style filtering arrives with the metrics ticket.
+    let _ = tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default());
 }

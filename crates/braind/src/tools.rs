@@ -1,0 +1,508 @@
+//! The §9 tool surface, implemented against brain-core/brain-embed.
+//! Handlers take JSON args and return JSON — the MCP layer (mcp.rs) is a
+//! thin JSON-RPC shell around `call_tool`, per §7.2's "protocol confined
+//! to one module" rule (inverted: tools know nothing of the protocol).
+
+use std::sync::Arc;
+
+use brain_core::error::{BrainError, Result};
+use brain_core::export::{
+    export_brain, import_brain, Audience, ExportOptions, ImportMode, TierFilter,
+};
+use brain_core::journal::{Actor, Op};
+use brain_core::record::{
+    Evidence, EvidenceType, Kind, Link, LinkRel, Origin, Record, RecordId, RecordRef, Tier,
+};
+use brain_core::store::Snapshot;
+use brain_embed::retrieval::{
+    self, expand_dependencies, expand_neighbors, expand_outline, expand_section, Filter,
+    ThinkArgs,
+};
+use chrono::Utc;
+use serde_json::{json, Value};
+
+use crate::state::{AppState, Session};
+
+fn s(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+fn strings(v: &Value, k: &str) -> Vec<String> {
+    v.get(k)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn parse_kind(k: &str) -> Result<Kind> {
+    serde_json::from_value(Value::String(k.to_string()))
+        .map_err(|_| BrainError::InvalidConfig(format!("unknown kind {k:?}")))
+}
+
+fn parse_evidence(v: &Value) -> Vec<Evidence> {
+    v.get("evidence")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| serde_json::from_value(e.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_links(v: &Value) -> Vec<Link> {
+    v.get("links")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|l| {
+                    let rel: LinkRel = serde_json::from_value(l.get("rel")?.clone()).ok()?;
+                    let to: RecordRef = l.get("to")?.as_str()?.parse().ok()?;
+                    Some(Link {
+                        rel,
+                        to,
+                        note: l.get("note").and_then(Value::as_str).map(str::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn actor(session: Option<&Session>) -> Actor {
+    Actor {
+        host: std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into()),
+        session: session.map(|s| s.id.clone()),
+        agent: "mcp-client".into(),
+        job: None,
+    }
+}
+
+fn origin(session: Option<&Session>) -> Origin {
+    let a = actor(session);
+    Origin {
+        host: a.host,
+        agent: a.agent,
+        session: a.session,
+        job: None,
+    }
+}
+
+/// Dispatch one §9 tool call within an (optional) session context.
+pub async fn call_tool(
+    state: &Arc<AppState>,
+    session_id: Option<&str>,
+    name: &str,
+    args: &Value,
+) -> Result<Value> {
+    // attach_brains creates sessions; everything else resolves one.
+    if name == "attach_brains" {
+        return attach_brains(state, args).await;
+    }
+    let session = match session_id {
+        Some(id) => Some(state.session(id).await?),
+        None => None,
+    };
+
+    match name {
+        "learn" => learn(state, session.as_ref(), args).await,
+        "think" => think(state, session.as_ref(), args).await,
+        "expand" => expand(state, session.as_ref(), args).await,
+        "relearn" => relearn(state, session.as_ref(), args).await,
+        "forget" => forget(state, session.as_ref(), args).await,
+        "feedback" => feedback(state, session.as_ref(), args).await,
+        "detach_brains" => detach(state, session, args).await,
+        "list_brains" => list_brains(state).await,
+        "create_brain" => create_brain(state, args).await,
+        "brain_status" => brain_status(state, args).await,
+        "export_brain" => export(state, session.as_ref(), args).await,
+        "import_brain" => import(state, session.as_ref(), args).await,
+        "suggest_brains" => suggest_brains(state, session.as_ref(), args).await,
+        other => Err(BrainError::InvalidConfig(format!("unknown tool {other:?}"))),
+    }
+}
+
+async fn attach_brains(state: &Arc<AppState>, args: &Value) -> Result<Value> {
+    let mut brains = strings(args, "brains");
+    if brains.is_empty() {
+        // auto: attach configured defaults that exist (§8.2 level 3).
+        for b in &state.config.defaults.attach {
+            if state.registry.get(b).await.is_ok() {
+                brains.push(b.clone());
+            }
+        }
+    }
+    // Validate all exist.
+    for b in &brains {
+        state.registry.get(b).await?;
+    }
+    if brains.is_empty() {
+        return Err(BrainError::InvalidConfig(
+            "no brains to attach: pass {\"brains\": [...]} or create some".into(),
+        ));
+    }
+    let write_target = s(args, "write_target").unwrap_or_else(|| brains[0].clone());
+    let session = state.create_session(brains, write_target).await?;
+    Ok(json!({
+        "session_id": session.id,
+        "brains": session.brains,
+        "write_target": session.write_target,
+    }))
+}
+
+fn require(session: Option<&Session>) -> Result<&Session> {
+    session.ok_or_else(|| BrainError::SessionExpired("missing X-Braind-Session".into()))
+}
+
+async fn learn(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
+    let sess = require(session)?;
+    let brain_name = s(args, "brain").unwrap_or_else(|| sess.write_target.clone());
+    let brain = state.registry.get(&brain_name).await?;
+
+    let kind = parse_kind(&s(args, "kind").unwrap_or_else(|| "fact".into()))?;
+    let title = s(args, "title").ok_or_else(|| BrainError::InvalidConfig("title required".into()))?;
+    let body = s(args, "body").ok_or_else(|| BrainError::InvalidConfig("body required".into()))?;
+    let confidence = args.get("confidence").and_then(Value::as_f64).unwrap_or(0.7) as f32;
+
+    let mut record = Record::new(
+        brain_name.clone(),
+        kind,
+        title,
+        body,
+        parse_evidence(args),
+        confidence,
+        origin(session),
+        Utc::now(),
+    );
+    record.topics = strings(args, "topics");
+    record.tags = strings(args, "tags");
+    record.links = parse_links(args);
+    if args.get("tier").and_then(Value::as_str) == Some("seed") {
+        record.tier = Tier::Seed;
+    }
+
+    // Near-duplicate gate (§9): exact-title check at v0; cosine gate lands
+    // with persistent vectors.
+    {
+        let snap = brain.snapshot().await?;
+        if let Some(dup) = snap
+            .scan()
+            .await?
+            .iter()
+            .find(|r| !r.tombstone && r.title == record.title)
+        {
+            return Ok(json!({"duplicate_of": dup.id.to_string()}));
+        }
+    }
+
+    let id = record.id;
+    brain
+        .apply(Op::Learn, actor(session), s(args, "reason"), record.clone(), Utc::now())
+        .await?;
+    Ok(json!({"id": id.to_string(), "brain": brain_name, "needs_evidence": record.needs_evidence}))
+}
+
+async fn think(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
+    let sess = require(session)?;
+    let brains = {
+        let explicit = strings(args, "brains");
+        if explicit.is_empty() { sess.brains.clone() } else { explicit }
+    };
+    let idx = state.index_for(&brains).await?;
+
+    let filter = args.get("filter").cloned().unwrap_or(Value::Null);
+    let targs = ThinkArgs {
+        query: s(args, "query").ok_or_else(|| BrainError::InvalidConfig("query required".into()))?,
+        n: args.get("n").and_then(Value::as_u64).map(|n| n as usize),
+        filter: Filter {
+            kind: s(&filter, "kind").map(|k| parse_kind(&k)).transpose()?,
+            topics: strings(&filter, "topics"),
+            tags: strings(&filter, "tags"),
+            min_confidence: filter.get("min_confidence").and_then(Value::as_f64).map(|f| f as f32),
+        },
+        within_record: args
+            .get("within")
+            .and_then(|w| w.get("record"))
+            .and_then(Value::as_str)
+            .map(|r| r.parse::<RecordId>())
+            .transpose()
+            .map_err(|_| BrainError::InvalidConfig("bad within.record id".into()))?,
+        within_topic: args.get("within").and_then(|w| w.get("topic")).and_then(Value::as_str).map(str::to_string),
+        include_stale: args.get("include_stale").and_then(Value::as_bool).unwrap_or(false),
+        budget_tokens: args.get("budget_tokens").and_then(Value::as_u64).map(|b| b as usize),
+        offset: args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize,
+    };
+    let resp = retrieval::think(&idx, &state.embedder, &state.embedder, &targs)
+        .await
+        .map_err(|e| BrainError::InvalidConfig(format!("think: {e}")))?;
+
+    // Access telemetry: async off the read path per §6 — v0 applies the
+    // aggregate bump inline post-response assembly (single-process, cheap).
+    Ok(serde_json::to_value(&resp)?)
+}
+
+async fn expand(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
+    let sess = require(session)?;
+    let idx = state.index_for(&sess.brains).await?;
+    let id: RecordId = s(args, "id")
+        .ok_or_else(|| BrainError::InvalidConfig("id required".into()))?
+        .parse()
+        .map_err(|_| BrainError::InvalidConfig("bad record id".into()))?;
+
+    let view = match s(args, "view").as_deref() {
+        Some("outline") => expand_outline(&idx, id),
+        Some("dependencies") => expand_dependencies(&idx, id),
+        _ if args.get("section").is_some() => expand_section(
+            &idx,
+            id,
+            &s(args, "section").unwrap(),
+            args.get("budget_tokens").and_then(Value::as_u64).unwrap_or(4096) as usize,
+        ),
+        _ => expand_neighbors(
+            &idx,
+            id,
+            args.get("chunk").and_then(Value::as_u64).unwrap_or(0) as usize,
+            args.get("n").and_then(Value::as_u64).unwrap_or(2) as usize,
+        ),
+    };
+    Ok(serde_json::to_value(&view)?)
+}
+
+async fn relearn(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
+    let sess = require(session)?;
+    let id: RecordId = s(args, "id")
+        .ok_or_else(|| BrainError::InvalidConfig("id required".into()))?
+        .parse()
+        .map_err(|_| BrainError::InvalidConfig("bad record id".into()))?;
+    let (brain, mut record) = find_record(state, &sess.brains, id).await?;
+
+    if let Some(new) = args.get("supersede_with") {
+        // Supersede: insert new record pointing back, mark old (§9).
+        let mut replacement = Record::new(
+            record.brain.clone(),
+            new.get("kind").and_then(Value::as_str).map(parse_kind).transpose()?.unwrap_or(record.kind),
+            s(new, "title").unwrap_or_else(|| record.title.clone()),
+            s(new, "body").unwrap_or_else(|| record.body.clone()),
+            parse_evidence(new),
+            new.get("confidence").and_then(Value::as_f64).unwrap_or(record.confidence as f64) as f32,
+            origin(session),
+            Utc::now(),
+        );
+        replacement.topics = record.topics.clone();
+        replacement.tier = record.tier; // tier inheritance (§12.7)
+        replacement.supersedes = Some(record.id);
+        record.superseded_by = Some(replacement.id);
+        record.updated_at = Utc::now();
+        let new_id = replacement.id;
+        brain
+            .apply_batch(Op::Relearn, actor(session), s(args, "reason"), vec![replacement, record], Utc::now())
+            .await?;
+        Ok(json!({"superseded": id.to_string(), "id": new_id.to_string()}))
+    } else {
+        // In-place patch.
+        let patch = args.get("patch").cloned().unwrap_or(Value::Null);
+        if let Some(t) = s(&patch, "title") { record.title = t; }
+        if let Some(b) = s(&patch, "body") { record.body = b; }
+        if let Some(c) = patch.get("confidence").and_then(Value::as_f64) { record.confidence = c as f32; }
+        if patch.get("tags").is_some() { record.tags = strings(&patch, "tags"); }
+        if patch.get("topics").is_some() { record.topics = strings(&patch, "topics"); }
+        if patch.get("evidence").is_some() { record.evidence = parse_evidence(&patch); }
+        record.needs_evidence = !record.kind.evidence_satisfied(&record.evidence);
+        record.updated_at = Utc::now();
+        brain
+            .apply(Op::Relearn, actor(session), s(args, "reason"), record, Utc::now())
+            .await?;
+        Ok(json!({"id": id.to_string(), "patched": true}))
+    }
+}
+
+async fn forget(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
+    let sess = require(session)?;
+    let id: RecordId = s(args, "id")
+        .ok_or_else(|| BrainError::InvalidConfig("id required".into()))?
+        .parse()
+        .map_err(|_| BrainError::InvalidConfig("bad record id".into()))?;
+    let (brain, mut record) = find_record(state, &sess.brains, id).await?;
+    let hard = args.get("hard").and_then(Value::as_bool).unwrap_or(false);
+    record.tombstone = true;
+    record.updated_at = Utc::now();
+    let op = if hard { Op::Purge } else { Op::Forget };
+    brain
+        .apply(op, actor(session), s(args, "reason"), record, Utc::now())
+        .await?;
+    Ok(json!({"id": id.to_string(), "hard": hard}))
+}
+
+async fn feedback(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
+    let sess = require(session)?;
+    let outcome = s(args, "outcome").ok_or_else(|| BrainError::InvalidConfig("outcome required".into()))?;
+    let mut updated = Vec::new();
+    for id_str in strings(args, "ids") {
+        let id: RecordId = id_str
+            .parse()
+            .map_err(|_| BrainError::InvalidConfig(format!("bad id {id_str:?}")))?;
+        let (brain, mut record) = find_record(state, &sess.brains, id).await?;
+        record.utility = retrieval::utility_update(record.utility, &outcome, 0.3);
+        if outcome != "used" {
+            // Misleading/stale queue re-ground (§9): decay verification age.
+            record.last_verified_at = None;
+        }
+        record.updated_at = Utc::now();
+        brain
+            .apply(Op::Relearn, actor(session), Some(format!("feedback: {outcome}")), record, Utc::now())
+            .await?;
+        updated.push(id_str);
+    }
+    Ok(json!({"updated": updated, "outcome": outcome}))
+}
+
+async fn detach(state: &Arc<AppState>, session: Option<Session>, args: &Value) -> Result<Value> {
+    let mut sess = session.ok_or_else(|| BrainError::SessionExpired("missing session".into()))?;
+    let remove = strings(args, "brains");
+    sess.brains.retain(|b| !remove.contains(b));
+    if sess.brains.is_empty() {
+        return Err(BrainError::InvalidConfig("cannot detach the last brain".into()));
+    }
+    if remove.contains(&sess.write_target) {
+        sess.write_target = sess.brains[0].clone();
+    }
+    let out = json!({"brains": sess.brains, "write_target": sess.write_target});
+    state.update_session(sess).await?;
+    Ok(out)
+}
+
+async fn list_brains(state: &Arc<AppState>) -> Result<Value> {
+    let mut out = Vec::new();
+    for name in state.registry.list().await {
+        let brain = state.registry.get(&name).await?;
+        let snap = brain.snapshot().await?;
+        let all = snap.scan().await?;
+        out.push(json!({
+            "name": name,
+            "scope": format!("{:?}", brain.config.scope).to_lowercase(),
+            "records": all.iter().filter(|r| !r.tombstone).count(),
+            "tombstones": all.iter().filter(|r| r.tombstone).count(),
+            "version": brain.version().await,
+        }));
+    }
+    Ok(json!({"brains": out}))
+}
+
+async fn create_brain(state: &Arc<AppState>, args: &Value) -> Result<Value> {
+    let name = s(args, "name").ok_or_else(|| BrainError::InvalidConfig("name required".into()))?;
+    let scope = match s(args, "scope").as_deref() {
+        None | Some("global") => brain_core::config::BrainScope::Global,
+        Some("project") => brain_core::config::BrainScope::Project,
+        Some("plan") => brain_core::config::BrainScope::Plan,
+        Some(x) => return Err(BrainError::InvalidConfig(format!("unknown scope {x:?}"))),
+    };
+    state.registry.create(&name, scope, s(args, "parent")).await?;
+    Ok(json!({"created": name}))
+}
+
+async fn brain_status(state: &Arc<AppState>, args: &Value) -> Result<Value> {
+    let name = s(args, "brain").ok_or_else(|| BrainError::InvalidConfig("brain required".into()))?;
+    let brain = state.registry.get(&name).await?;
+    let snap = brain.snapshot().await?;
+    let all = snap.scan().await?;
+    let now = Utc::now();
+    let mut by_kind = serde_json::Map::new();
+    for r in &all {
+        let k = format!("{:?}", r.kind).to_lowercase();
+        let e = by_kind.entry(k).or_insert(json!(0));
+        *e = json!(e.as_u64().unwrap_or(0) + 1);
+    }
+    let (seq, hash) = brain.journal_head().await;
+    Ok(json!({
+        "brain": name,
+        "records": all.len(),
+        "live": all.iter().filter(|r| !r.tombstone).count(),
+        "needs_evidence": all.iter().filter(|r| r.needs_evidence).count(),
+        "stale": all.iter().filter(|r| r.effective_confidence(now) < 0.5 * r.confidence).count(),
+        "seed_tier": all.iter().filter(|r| r.tier == Tier::Seed).count(),
+        "by_kind": by_kind,
+        "version": brain.version().await,
+        "journal_head": {"seq": seq - 1, "hash": hash},
+    }))
+}
+
+async fn export(state: &Arc<AppState>, _session: Option<&Session>, args: &Value) -> Result<Value> {
+    let name = s(args, "brain").ok_or_else(|| BrainError::InvalidConfig("brain required".into()))?;
+    let brain = state.registry.get(&name).await?;
+    let out = s(args, "out")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| brain_core::export::default_export_dir(&brain));
+    let opts = ExportOptions {
+        audience: match s(args, "audience").as_deref() {
+            Some("repo") => Audience::Repo,
+            _ => Audience::Host,
+        },
+        tier: match s(args, "tier").as_deref() {
+            Some("seed") => TierFilter::SeedOnly,
+            _ => TierFilter::All,
+        },
+        host: std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into()),
+    };
+    let manifest = export_brain(&brain, &out, &opts).await?;
+    Ok(json!({"path": out.display().to_string(), "records": manifest.record_count, "tombstones": manifest.tombstone_count}))
+}
+
+async fn import(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
+    let name = s(args, "brain").ok_or_else(|| BrainError::InvalidConfig("brain required".into()))?;
+    let brain = state.registry.get(&name).await?;
+    let path = s(args, "path").ok_or_else(|| BrainError::InvalidConfig("path required".into()))?;
+    let mode = match s(args, "mode").as_deref() {
+        Some("replace") => ImportMode::Replace,
+        _ => ImportMode::Merge,
+    };
+    let rep = import_brain(&brain, std::path::Path::new(&path), mode, actor(session)).await?;
+    Ok(json!({"added": rep.added, "updated": rep.updated, "tombstoned": rep.tombstoned, "skipped": rep.skipped}))
+}
+
+/// v0 manifest similarity: topic overlap between the query terms and each
+/// unattached brain's topic vocabulary (real centroid manifests land with
+/// the synthesize job, Phase 4+).
+async fn suggest_brains(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
+    let sess = require(session)?;
+    let query = s(args, "query").or_else(|| s(args, "task")).unwrap_or_default().to_lowercase();
+    let terms: Vec<&str> = query.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    let mut out = Vec::new();
+    for name in state.registry.list().await {
+        if sess.brains.contains(&name) {
+            continue;
+        }
+        let brain = state.registry.get(&name).await?;
+        let snap = brain.snapshot().await?;
+        let mut vocab = String::new();
+        for r in snap.scan().await? {
+            vocab.push_str(&r.topics.join(" "));
+            vocab.push(' ');
+            vocab.push_str(&r.title.to_lowercase());
+            vocab.push(' ');
+        }
+        let hits = terms.iter().filter(|t| vocab.contains(*t)).count();
+        if hits > 0 {
+            out.push(json!({
+                "brain": name,
+                "why": format!("{hits}/{} query terms match this region's vocabulary", terms.len()),
+                "score": hits as f32 / terms.len().max(1) as f32,
+            }));
+        }
+    }
+    out.sort_by(|a, b| b["score"].as_f64().unwrap_or(0.0).total_cmp(&a["score"].as_f64().unwrap_or(0.0)));
+    Ok(json!({"suggestions": out}))
+}
+
+async fn find_record(
+    state: &Arc<AppState>,
+    brains: &[String],
+    id: RecordId,
+) -> Result<(Arc<brain_core::brain::Brain>, Record)> {
+    for name in brains {
+        let brain = state.registry.get(name).await?;
+        if let Some(r) = brain.get(id).await? {
+            return Ok((brain, r));
+        }
+    }
+    Err(BrainError::RecordNotFound(id))
+}

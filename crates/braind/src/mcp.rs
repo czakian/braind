@@ -1,0 +1,161 @@
+//! MCP protocol layer (§7): JSON-RPC 2.0 over streamable HTTP POST /mcp.
+//! Everything protocol-shaped is confined to this module (§7.2); tools live
+//! in tools.rs and know nothing about JSON-RPC.
+
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{json, Value};
+
+use crate::state::AppState;
+use crate::tools::call_tool;
+
+const PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// The §9 tool catalog: name, description, input schema.
+fn tool_catalog() -> Value {
+    let t = |name: &str, desc: &str, props: Value, required: Value| {
+        json!({
+            "name": name,
+            "description": desc,
+            "inputSchema": {"type": "object", "properties": props, "required": required}
+        })
+    };
+    json!([
+        t("attach_brains", "Attach brains to a new braind session; returns session_id (set X-Braind-Session). Empty brains = configured defaults.",
+          json!({"brains": {"type": "array", "items": {"type": "string"}}, "write_target": {"type": "string"}}), json!([])),
+        t("detach_brains", "Remove brains from the session attach set.",
+          json!({"brains": {"type": "array", "items": {"type": "string"}}}), json!(["brains"])),
+        t("learn", "Write a knowledge record to the session write target (or brain=). Kinds are contracts: missing evidence lands needs_evidence at reduced confidence.",
+          json!({"title": {"type": "string"}, "body": {"type": "string"}, "kind": {"type": "string"}, "topics": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "evidence": {"type": "array"}, "links": {"type": "array"}, "brain": {"type": "string"}, "confidence": {"type": "number"}, "tier": {"type": "string"}}),
+          json!(["title", "body"])),
+        t("think", "Two-stage retrieval across attached brains. Returns budget-capped envelopes with leads, coverage, cursor paging.",
+          json!({"query": {"type": "string"}, "n": {"type": "integer"}, "filter": {"type": "object"}, "within": {"type": "object"}, "budget_tokens": {"type": "integer"}, "cursor": {"type": "integer"}, "include_stale": {"type": "boolean"}, "brains": {"type": "array", "items": {"type": "string"}}}),
+          json!(["query"])),
+        t("expand", "Progressive disclosure into one record: view=outline|dependencies, section=..., or chunk neighbors.",
+          json!({"id": {"type": "string"}, "view": {"type": "string"}, "section": {"type": "string"}, "chunk": {"type": "integer"}, "n": {"type": "integer"}, "budget_tokens": {"type": "integer"}}),
+          json!(["id"])),
+        t("relearn", "Patch a record in place ({patch}) or supersede it ({supersede_with}).",
+          json!({"id": {"type": "string"}, "patch": {"type": "object"}, "supersede_with": {"type": "object"}, "reason": {"type": "string"}}),
+          json!(["id"])),
+        t("forget", "Tombstone (default) or hard-delete a record; the journal keeps the audit trail.",
+          json!({"id": {"type": "string"}, "hard": {"type": "boolean"}, "reason": {"type": "string"}}), json!(["id"])),
+        t("feedback", "Report which records helped (used) or didn't (misleading|stale); drives the utility ranking prior.",
+          json!({"ids": {"type": "array", "items": {"type": "string"}}, "outcome": {"type": "string"}, "note": {"type": "string"}}),
+          json!(["ids", "outcome"])),
+        t("suggest_brains", "Rank unattached brains for a query/task — the widen move.",
+          json!({"query": {"type": "string"}, "task": {"type": "string"}}), json!([])),
+        t("list_brains", "Registry listing with record counts and versions.", json!({}), json!([])),
+        t("create_brain", "Create + register a brain (plan scope requires parent).",
+          json!({"name": {"type": "string"}, "scope": {"type": "string"}, "parent": {"type": "string"}}), json!(["name"])),
+        t("brain_status", "Counts by kind, staleness, tiers, journal head.",
+          json!({"brain": {"type": "string"}}), json!(["brain"])),
+        t("export_brain", "Export to a self-contained directory; audience=repo applies the privacy filter, tier=seed exports the corpus.",
+          json!({"brain": {"type": "string"}, "out": {"type": "string"}, "audience": {"type": "string"}, "tier": {"type": "string"}}), json!(["brain"])),
+        t("import_brain", "Import an export directory (merge|replace); idempotent merge.",
+          json!({"brain": {"type": "string"}, "path": {"type": "string"}, "mode": {"type": "string"}}), json!(["brain", "path"])),
+    ])
+}
+
+/// One JSON-RPC request → one response value (None for notifications).
+pub async fn dispatch(state: &Arc<AppState>, session: Option<&str>, req: &Value) -> Option<Value> {
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or(Value::Null);
+
+    let result: Result<Value, (i64, String)> = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "braind", "version": env!("CARGO_PKG_VERSION")},
+        })),
+        "notifications/initialized" => return None,
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({"tools": tool_catalog()})),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            match call_tool(state, session, name, &args).await {
+                Ok(v) => Ok(json!({
+                    "content": [{"type": "text", "text": v.to_string()}],
+                    "structuredContent": v,
+                    "isError": false,
+                })),
+                // Tool errors are results, not protocol errors (§9: machine-
+                // readable reasons so retries can be conditional).
+                Err(e) => Ok(json!({
+                    "content": [{"type": "text", "text": e.to_string()}],
+                    "isError": true,
+                })),
+            }
+        }
+        other => Err((-32601, format!("method not found: {other}"))),
+    };
+
+    id.map(|id| match result {
+        Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+        Err((code, msg)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}}),
+    })
+}
+
+async fn mcp_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    // Bearer auth (§7.3).
+    let authed = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|t| t == state.token);
+    if !authed {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid bearer token"})));
+    }
+    let session = headers
+        .get("x-braind-session")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    // Streamable HTTP: single request or batch.
+    let out = match &body {
+        Value::Array(reqs) => {
+            let mut results = Vec::new();
+            for r in reqs {
+                if let Some(resp) = dispatch(&state, session.as_deref(), r).await {
+                    results.push(resp);
+                }
+            }
+            json!(results)
+        }
+        req => dispatch(&state, session.as_deref(), req).await.unwrap_or(json!(null)),
+    };
+    (StatusCode::OK, Json(out))
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+async fn metrics(State(state): State<Arc<AppState>>) -> String {
+    let brains = state.registry.list().await;
+    let mut out = format!("braind_brains {}\n", brains.len());
+    for name in brains {
+        if let Ok(b) = state.registry.get(&name).await {
+            out.push_str(&format!("braind_brain_version{{brain=\"{name}\"}} {}\n", b.version().await));
+        }
+    }
+    out
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/mcp", post(mcp_handler))
+        .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics))
+        .with_state(state)
+}

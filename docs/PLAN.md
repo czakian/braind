@@ -1,5 +1,15 @@
 # braind — Phased Implementation Plan
 
+> **Status (v0, 2026-07-02):** all six phases executed on this branch. Deliberate
+> v0 substitutions, each behind its designed seam: file-backed `Store` (Lance =
+> `lance` feature ticket; §4 prescribes brute-force below ~10k rows anyway),
+> hash-embed geometry (candle bge-m3/ColBERT = tickets 2.2–2.3), title-based
+> duplicate/dedupe gates (cosine gates arrive with persistent vectors),
+> vocabulary-overlap `suggest_brains` (centroid manifests arrive with the
+> synthesize job's manifest refresh). Deferred security hardening is listed in
+> README "Security posture" — evidence sandbox + provenance gate and scoped
+> per-job tokens are the two items to land before untrusted runners.
+
 Companion to [DESIGN.md](DESIGN.md). This plan turns the design's milestones (§13.3) into executable phases with an explicit **orchestration model**: the lead agent (Fable) lays down the spine — workspace, core types, trait seams, and every consistency-critical path — and delegates leaf work to **Sonnet 5 subagents** once a compiling contract exists for them to build against.
 
 ## Orchestration model
@@ -44,7 +54,7 @@ All 🦴. Nothing is delegable until this compiles.
 
 | # | Work item | Notes |
 |---|---|---|
-| 1.1 | 🦴 Lance `Store` impl: dataset-per-brain, atomic commit, version handles, MVCC read snapshots | consistency-critical (§4, §6) |
+| 1.1 | 🦴 Durable `Store` impl: dataset-per-brain, atomic commit, version handles, MVCC read snapshots. v0 ships a file-backed store (atomic snapshot rewrite + journal WAL) — design-conformant below ~10k rows where §4 prescribes brute-force retrieval anyway; the Lance impl slots behind the same seam as a feature-flagged follow-up (`lance` feature) once build-time cost is acceptable | consistency-critical (§4, §6) |
 | 1.2 | 🦴 Write path end-to-end: RwLock registry, journal-before-commit, crash-repair on open | §6 mechanics exactly |
 | 1.3 | 🤖 Scalar indexes (topics/tags/kind/tier/tombstone/updated_at) + filtered scans | contract: `Store` query API from 0.4 |
 | 1.4 | 🤖 Export: JSONL + tombstones + manifest + markdown rendering (per-topic files) | golden-file tests (§11.2, incl. audience filter) |
@@ -65,7 +75,7 @@ All 🦴. Nothing is delegable until this compiles.
 | 2.5 | 🦴 MaxSim kernel + `Reranker`; ColBERT doc encoding at write time | §5.3; swap point for Lance-native later |
 | 2.6 | 🔀 Envelopes, `budget_tokens`, cursor paging (spine: contract + version pinning; delegate: assembly/truncation) | §5.6 |
 | 2.7 | 🤖 `expand` (outline/section/chunk-neighbors/dependencies) + `within` scoped search | contracts from 2.6; §5.6 |
-| 2.8 | 🤖 Chunker per research spec — **blocked on the fragmentation research report** | breadcrumbs + per-content-type tiers (§3.2) |
+| 2.8 | 🤖 Chunker per research spec (docs/research/fragmentation.md): recursive structure-aware ~200–300 tok, zero overlap; code at function boundaries; distill-time contextual enrichment hook | findings unverified — M2 eval (2.10) is the gate |
 | 2.9 | 🤖 BM25 degraded fallback + `vector = null` backfill queue | §13.2 |
 | 2.10 | 🤖 Eval harness skeleton in `evals/`: retrieval metrics (nDCG/recall@k), checked-in eval set | gates §14 decisions |
 

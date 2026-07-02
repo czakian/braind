@@ -1,0 +1,264 @@
+//! Config schema as types (§0.6): `~/.braind/config.toml`, per-brain
+//! `brain.toml`, and export manifests. Full validation is PLAN ticket 1.7;
+//! Phase 0 pins the shapes.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{BrainError, Result};
+
+/// `~/.braind/config.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default)]
+    pub daemon: DaemonConfig,
+    #[serde(default)]
+    pub defaults: Defaults,
+    #[serde(default)]
+    pub embed: EmbedConfig,
+    #[serde(default)]
+    pub registry: RegistryConfig,
+    #[serde(default)]
+    pub seed: SeedConfig,
+    #[serde(default)]
+    pub maintenance: MaintenanceConfig,
+}
+
+impl Config {
+    pub fn from_toml(s: &str) -> Result<Self> {
+        Ok(toml::from_str(s)?)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonConfig {
+    /// Localhost-only by default (§7.3).
+    pub bind: String,
+    /// 27246 = "BRAIN" on a phone keypad (§7.1).
+    pub port: u16,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1".into(),
+            port: 27246,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Defaults {
+    /// Global brains co-attached by auto-discovery (§8.2).
+    #[serde(default)]
+    pub attach: Vec<String>,
+}
+
+/// Hardware profile selection (§5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbedProfile {
+    #[default]
+    Cpu,
+    Gpu,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct EmbedConfig {
+    #[serde(default)]
+    pub profile: EmbedProfile,
+    /// e.g. "cuda:0" for the gpu profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_budget_gb: Option<f32>,
+    #[serde(default)]
+    pub on_gpu_busy: GpuBusyPolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum GpuBusyPolicy {
+    #[default]
+    Queue,
+    CpuFallback,
+}
+
+/// Registry expansion & auto-creation policy (§8.5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryConfig {
+    pub auto_create: bool,
+    pub similarity_floor: f32,
+    pub min_miss_cluster: u32,
+    /// e.g. "30d".
+    pub provisional_ttl: String,
+}
+
+impl Default for RegistryConfig {
+    fn default() -> Self {
+        Self {
+            auto_create: true,
+            similarity_floor: 0.35,
+            min_miss_cluster: 3,
+            provisional_ttl: "30d".into(),
+        }
+    }
+}
+
+/// Auto-seed policy (§12.5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeedConfig {
+    pub rounds: u32,
+    /// Notebook link dormancy window (§12.5), e.g. "60d".
+    pub notebook_idle: String,
+}
+
+impl Default for SeedConfig {
+    fn default() -> Self {
+        Self {
+            rounds: 3,
+            notebook_idle: "60d".into(),
+        }
+    }
+}
+
+/// Scheduler configuration (§12.2). Job prompts themselves are toolbox
+/// records (§10); this only carries cadence/targeting/runner.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceConfig {
+    /// Runner argv template; `{prompt}` is substituted.
+    #[serde(default)]
+    pub runner: Vec<String>,
+    #[serde(default)]
+    pub jobs: BTreeMap<String, JobConfig>,
+}
+
+// No deny_unknown_fields here: `extra` flattens job-specific knobs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobConfig {
+    /// "hourly" | "daily" | "weekly" | "nightly" | cron expr — parsed in Phase 4.
+    pub cadence: String,
+    /// Brain selector: "*", "active-projects", "active-today", or a name.
+    pub brains: String,
+    /// Job-specific knobs (promote's target_similarity + criteria, dream's
+    /// transcripts, …) stay open until Phase 4 wires each job.
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, toml::Value>,
+}
+
+/// Per-brain `brain.toml` (§3.1, §8.2) — also carried in export manifests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrainConfig {
+    pub name: String,
+    pub scope: BrainScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Encoder pinning: vectors from different models never mix (§5.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder: Option<ModelPin>,
+    /// Default co-attached global brains (§8.2).
+    #[serde(default)]
+    pub attach: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrainScope {
+    Global,
+    Project,
+    Plan,
+}
+
+/// A pinned model identity: what produced a brain's vectors (§5.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelPin {
+    /// e.g. "BAAI/bge-m3".
+    pub model: String,
+    /// HF revision hash (supply-chain hygiene, §13.2).
+    pub revision: String,
+    pub dim: usize,
+}
+
+impl BrainConfig {
+    pub fn from_toml(s: &str) -> Result<Self> {
+        let cfg: Self = toml::from_str(s)?;
+        if cfg.name.is_empty() {
+            return Err(BrainError::InvalidConfig("brain name must be non-empty".into()));
+        }
+        if matches!(cfg.scope, BrainScope::Plan) && cfg.parent.is_none() {
+            return Err(BrainError::InvalidConfig(
+                "plan brains must declare a parent project brain (§3.1)".into(),
+            ));
+        }
+        Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_the_design_defaults() {
+        let c = Config::default();
+        assert_eq!(c.daemon.port, 27246);
+        assert_eq!(c.daemon.bind, "127.0.0.1");
+        assert_eq!(c.registry.similarity_floor, 0.35);
+        assert_eq!(c.seed.rounds, 3);
+    }
+
+    #[test]
+    fn parses_design_doc_example() {
+        let toml = r#"
+            [defaults]
+            attach = ["perf", "build-test"]
+
+            [maintenance]
+            runner = ["claude", "-p", "{prompt}", "--permission-mode", "dontAsk"]
+
+            [maintenance.jobs.observe]
+            cadence = "hourly"
+            brains = "active-projects"
+
+            [maintenance.jobs.dream]
+            cadence = "nightly"
+            brains = "active-today"
+            transcripts = ["~/.claude/projects"]
+
+            [registry]
+            auto_create = true
+            similarity_floor = 0.35
+            min_miss_cluster = 3
+            provisional_ttl = "30d"
+        "#;
+        let c = Config::from_toml(toml).unwrap();
+        assert_eq!(c.defaults.attach, vec!["perf", "build-test"]);
+        assert_eq!(c.maintenance.jobs["observe"].cadence, "hourly");
+        assert!(c.maintenance.jobs["dream"].extra.contains_key("transcripts"));
+    }
+
+    #[test]
+    fn plan_brain_requires_parent() {
+        let toml = r#"
+            name = "plan--refactor-1"
+            scope = "plan"
+        "#;
+        assert!(BrainConfig::from_toml(toml).is_err());
+
+        let ok = r#"
+            name = "plan--refactor-1"
+            scope = "plan"
+            parent = "project--braind-a1b2c3d4"
+        "#;
+        assert!(BrainConfig::from_toml(ok).is_ok());
+    }
+}

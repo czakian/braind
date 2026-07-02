@@ -138,7 +138,7 @@ Plus two vector columns (not in the JSON export of the record, recomputable):
 - `vector`: `FixedSizeList<f32, D>` — dense document embedding (D ≥ 768, §5.1)
 - `token_vectors`: `List<FixedSizeList<f32, Dt>>` — ColBERT per-token embeddings for MaxSim reranking
 
-Long bodies are chunked (~512-token chunks with overlap) into child rows sharing a `record_id`; each chunk carries its index and a **heading breadcrumb** (the section path it fell under — captured at import for markdown/HTML/PDF-extracted sources, cheap even with fixed-size chunking). Retrieval matches chunks; what gets *returned* is kind-dependent: atomic kinds return their whole (contractually small, §3.3) body, while `source` and other long records return the matched chunk in an envelope with expansion affordances — see §5.6.
+Long bodies are chunked — recursive structure-aware splitting (headings → paragraphs → sentences) targeting ~200–300 tokens with **zero overlap**, per the fragmentation research ([docs/research/fragmentation.md](research/fragmentation.md); code splits at function/impl boundaries) — into child rows sharing a `record_id`; each chunk carries its index and a **heading breadcrumb** (the section path it fell under). Retrieval matches chunks; what gets *returned* is kind-dependent: atomic kinds return their whole (contractually small, §3.3) body, while `source` and other long records return the matched chunk in an envelope with expansion affordances — see §5.6.
 
 The non-content fields are the record's **ranking and lifecycle metadata** — every one of them has a defined consumer, so nothing is tracked for its own sake:
 
@@ -783,7 +783,7 @@ Every previously-open design question now has a decision in the body of this doc
 
 | Decision | Default that ships | Eval that overturns it |
 |---|---|---|
-| Chunking policy | fixed ~512-token chunks with overlap | M2 retrieval evals: does structure-aware chunking (markdown headings / code blocks) measurably beat fixed on the checked-in eval set? |
+| Chunking policy | recursive structure-aware, ~200–300 tokens, zero overlap (per [research/fragmentation.md](research/fragmentation.md) — findings pending verification) | M2 retrieval evals (Chroma token-level recall/precision/IoU methodology): confirm vs fixed-512-overlap baseline; test code-boundary splitting; test distill-time contextual enrichment |
 | MaxSim implementation | in-process kernel over top-K | M2 build-time check: if the Lance crate's native multivector search is stable and at parity, use it (identical interface behind `Reranker` either way) |
 | Cross-encoder in the `cpu` profile | off (on in `gpu`, §5.4) | M2 evals: does it earn its latency on CPU? |
 | Ranking exploration | recency term only (§5.3) | M4 flywheel evals: if new records systematically can't displace high-utility incumbents, add an explicit exploration bonus |

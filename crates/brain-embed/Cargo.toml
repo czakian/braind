@@ -1,0 +1,17 @@
+[package]
+name = "brain-embed"
+description = "braind embedding seams: Embedder / LateInteractionEncoder / Reranker traits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+brain-core.workspace = true
+chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

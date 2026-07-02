@@ -30,6 +30,9 @@ async fn main() {
         std::process::exit(2);
     }
 
+    // Lifecycle scheduler (§12.2): cadence-spawned runner agents.
+    braind::scheduler::spawn(state.clone());
+
     let addr = format!("{}:{}", state.config.daemon.bind, state.config.daemon.port);
     println!(
         "braind {} listening on http://{addr}/mcp (token: {})",

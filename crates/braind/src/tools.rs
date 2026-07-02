@@ -11,7 +11,7 @@ use brain_core::export::{
 };
 use brain_core::journal::{Actor, Op};
 use brain_core::record::{
-    Evidence, EvidenceType, Kind, Link, LinkRel, Origin, Record, RecordId, RecordRef, Tier,
+    Evidence, Kind, Link, LinkRel, Origin, Record, RecordId, RecordRef, Tier,
 };
 use brain_core::store::Snapshot;
 use brain_embed::retrieval::{
@@ -118,6 +118,8 @@ pub async fn call_tool(
         "export_brain" => export(state, session.as_ref(), args).await,
         "import_brain" => import(state, session.as_ref(), args).await,
         "suggest_brains" => suggest_brains(state, session.as_ref(), args).await,
+        "maintenance" => crate::maintenance::maintenance(state, args).await,
+        "import_corpus" => crate::maintenance::import_corpus(state, args).await,
         other => Err(BrainError::InvalidConfig(format!("unknown tool {other:?}"))),
     }
 }

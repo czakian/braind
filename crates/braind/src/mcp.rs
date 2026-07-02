@@ -58,6 +58,10 @@ fn tool_catalog() -> Value {
           json!({"brain": {"type": "string"}, "out": {"type": "string"}, "audience": {"type": "string"}, "tier": {"type": "string"}}), json!(["brain"])),
         t("import_brain", "Import an export directory (merge|replace); idempotent merge.",
           json!({"brain": {"type": "string"}, "path": {"type": "string"}, "mode": {"type": "string"}}), json!(["brain", "path"])),
+        t("import_corpus", "Bulk-ingest markdown sources at tier seed; frontmatter kind (skill/persona) honored — how toolbox/personas regions load.",
+          json!({"brain": {"type": "string"}, "sources": {"type": "array", "items": {"type": "string"}}}), json!(["brain", "sources"])),
+        t("maintenance", "Lifecycle mechanics (§12.1): op=candidates computes per-task queries (prune/dedupe/reground/synthesize/promote/dream/observe/deepen); op=apply commits validated batch verdicts with actor.job set.",
+          json!({"brain": {"type": "string"}, "op": {"type": "string"}, "task": {"type": "string"}, "payload": {"type": "object"}}), json!(["brain", "task"])),
     ])
 }
 

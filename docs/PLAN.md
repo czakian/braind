@@ -44,7 +44,7 @@ All 🦴. Nothing is delegable until this compiles.
 
 | # | Work item | Notes |
 |---|---|---|
-| 1.1 | 🦴 Lance `Store` impl: dataset-per-brain, atomic commit, version handles, MVCC read snapshots | consistency-critical (§4, §6) |
+| 1.1 | 🦴 Durable `Store` impl: dataset-per-brain, atomic commit, version handles, MVCC read snapshots. v0 ships a file-backed store (atomic snapshot rewrite + journal WAL) — design-conformant below ~10k rows where §4 prescribes brute-force retrieval anyway; the Lance impl slots behind the same seam as a feature-flagged follow-up (`lance` feature) once build-time cost is acceptable | consistency-critical (§4, §6) |
 | 1.2 | 🦴 Write path end-to-end: RwLock registry, journal-before-commit, crash-repair on open | §6 mechanics exactly |
 | 1.3 | 🤖 Scalar indexes (topics/tags/kind/tier/tombstone/updated_at) + filtered scans | contract: `Store` query API from 0.4 |
 | 1.4 | 🤖 Export: JSONL + tombstones + manifest + markdown rendering (per-topic files) | golden-file tests (§11.2, incl. audience filter) |

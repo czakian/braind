@@ -8,3 +8,6 @@ repository.workspace = true
 
 [dependencies]
 brain-core.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", default-features = false, features = ["rt", "macros"] }

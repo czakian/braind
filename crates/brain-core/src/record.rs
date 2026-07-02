@@ -241,6 +241,18 @@ pub enum EvidenceType {
     /// Grounded corpus source (§12.5). Re-ground verifies the underlying
     /// URL first and falls back to the notebook ref.
     Notebook,
+    /// Session-transcript provenance (hooks §10.1, dream §12.6). Records
+    /// carrying it are host-only by default in repo exports (§11.2).
+    Transcript,
+}
+
+impl Record {
+    /// Conversation-derived? Drives the §11.2 export privacy boundary.
+    pub fn transcript_derived(&self) -> bool {
+        self.evidence
+            .iter()
+            .any(|e| e.etype == EvidenceType::Transcript)
+    }
 }
 
 /// Typed dependency edge to another fragment, possibly in another brain

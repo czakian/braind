@@ -4,8 +4,11 @@
 //! implements against. Design authority: docs/DESIGN.md (section references
 //! throughout as §N).
 
+pub mod brain;
 pub mod config;
 pub mod error;
+pub mod export;
+pub mod file_store;
 pub mod journal;
 pub mod record;
 pub mod store;

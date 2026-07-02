@@ -76,6 +76,9 @@ name = "brainctl"
 version = "0.1.0"
 dependencies = [
  "brain-core",
+ "chrono",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

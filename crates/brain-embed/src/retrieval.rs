@@ -40,13 +40,18 @@ fn content_type(r: &Record) -> ContentType {
     }
 }
 
+/// Write-time embedding batch size: fewer model calls, bounded memory (§5.2).
+const EMBED_BATCH: usize = 64;
+
 impl Index {
+    /// Build the search surface. Without an embedder/encoder the index is
+    /// text-only — think_degraded still serves it (§13.2).
     pub async fn build(
         records: impl IntoIterator<Item = (BrainId, Record)>,
-        embedder: &dyn Embedder,
-        encoder: &dyn LateInteractionEncoder,
+        embedder: Option<&dyn Embedder>,
+        encoder: Option<&dyn LateInteractionEncoder>,
     ) -> Result<Self> {
-        let mut chunks = Vec::new();
+        let mut pending: Vec<(BrainId, RecordId, Chunk, String)> = Vec::new();
         let mut map = BTreeMap::new();
         for (brain, r) in records {
             let pieces: Vec<Chunk> = if r.kind == Kind::Source || est_tokens(&r.body) > DEFAULT_MAX_TOKENS {
@@ -60,18 +65,39 @@ impl Index {
             };
             for c in pieces {
                 let text = format!("{} {}", r.title, c.text);
-                let dense = embedder.embed_query(&text).await?;
-                let tokens = encoder.encode_doc(&text).await?;
-                chunks.push(IndexedChunk {
-                    brain: brain.clone(),
-                    record: r.id,
-                    chunk: c,
-                    dense,
-                    tokens,
-                });
+                pending.push((brain.clone(), r.id, c, text));
             }
             map.insert(r.id, r);
         }
+
+        let texts: Vec<String> = pending.iter().map(|(_, _, _, t)| t.clone()).collect();
+        let mut dense: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+        let mut tokens: Vec<TokenMatrix> = Vec::with_capacity(texts.len());
+        match (embedder, encoder) {
+            (Some(e), Some(enc)) => {
+                for batch in texts.chunks(EMBED_BATCH) {
+                    dense.extend(e.embed_docs(batch).await?);
+                    tokens.extend(enc.encode_docs(batch).await?);
+                }
+            }
+            _ => {
+                dense.resize(texts.len(), Vec::new());
+                tokens.resize(texts.len(), TokenMatrix { dim: 0, data: Vec::new() });
+            }
+        }
+
+        let chunks = pending
+            .into_iter()
+            .zip(dense)
+            .zip(tokens)
+            .map(|(((brain, record, chunk, _), dense), tokens)| IndexedChunk {
+                brain,
+                record,
+                chunk,
+                dense,
+                tokens,
+            })
+            .collect();
         Ok(Self {
             chunks,
             records: map,

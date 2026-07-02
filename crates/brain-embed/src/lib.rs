@@ -7,8 +7,11 @@
 
 use async_trait::async_trait;
 
+#[cfg(feature = "candle")]
+pub mod candle_embed;
 pub mod hash_embed;
 pub mod retrieval;
+pub mod vectors;
 
 pub use brain_core::config::ModelPin as ModelId;
 
@@ -34,11 +37,7 @@ pub struct TokenMatrix {
 
 impl TokenMatrix {
     pub fn tokens(&self) -> usize {
-        if self.dim == 0 {
-            0
-        } else {
-            self.data.len() / self.dim
-        }
+        self.data.len().checked_div(self.dim).unwrap_or(0)
     }
 
     pub fn row(&self, i: usize) -> &[f32] {
@@ -65,6 +64,15 @@ pub trait LateInteractionEncoder: Send + Sync {
     fn id(&self) -> &ModelId;
     async fn encode_doc(&self, text: &str) -> Result<TokenMatrix>;
     async fn encode_query(&self, text: &str) -> Result<TokenMatrix>;
+    /// Batch doc encoding — implementations with real models override this
+    /// with true batching (§5.2 micro-batching).
+    async fn encode_docs(&self, texts: &[String]) -> Result<Vec<TokenMatrix>> {
+        let mut out = Vec::with_capacity(texts.len());
+        for t in texts {
+            out.push(self.encode_doc(t).await?);
+        }
+        Ok(out)
+    }
 }
 
 /// The rerank seam (§5.3): MaxSim over stored token vectors. Whether this

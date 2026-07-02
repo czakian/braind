@@ -1,14 +1,19 @@
 # braind — Phased Implementation Plan
 
-> **Status (v0, 2026-07-02):** all six phases executed on this branch. Deliberate
-> v0 substitutions, each behind its designed seam: file-backed `Store` (Lance =
-> `lance` feature ticket; §4 prescribes brute-force below ~10k rows anyway),
-> hash-embed geometry (candle bge-m3/ColBERT = tickets 2.2–2.3), title-based
-> duplicate/dedupe gates (cosine gates arrive with persistent vectors),
-> vocabulary-overlap `suggest_brains` (centroid manifests arrive with the
-> synthesize job's manifest refresh). Deferred security hardening is listed in
-> README "Security posture" — evidence sandbox + provenance gate and scoped
-> per-job tokens are the two items to land before untrusted runners.
+> **Status (v0.1, 2026-07-02):** all six phases executed, and the v0
+> substitutions retired: candle bge-m3 + answerai-colbert encoders (2.2–2.3,
+> CUDA-verified), persistent model-keyed vector cache + cosine duplicate/dedupe
+> gates, centroid-ranked `suggest_brains` over region manifests (4.4),
+> scored eval harness (2.10, `crates/brain-evals`), Claude Code plugin (4.7,
+> `clients/claude-code/`), `attach_brains` cwd auto-discovery + auto-create
+> (3.5/8.5), scoped per-job tokens + §13.2 provenance gate + harvest queue.
+> `install.sh` deploys any host (systemd user unit, GPU auto-detect).
+> Still deliberately deferred: Lance store behind the `Store` seam (`lance`
+> feature; §4 prescribes brute force below ~10k rows), async access-count
+> bump off the read path, re-running the fragmentation-research verification,
+> wiring the eval harness to the candle encoders, and runner-side sandbox
+> enforcement (the daemon serves the provenance split; the runner harness
+> owns isolation).
 
 Companion to [DESIGN.md](DESIGN.md). This plan turns the design's milestones (§13.3) into executable phases with an explicit **orchestration model**: the lead agent (Fable) lays down the spine — workspace, core types, trait seams, and every consistency-critical path — and delegates leaf work to **Sonnet 5 subagents** once a compiling contract exists for them to build against.
 

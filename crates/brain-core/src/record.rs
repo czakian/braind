@@ -230,6 +230,13 @@ pub struct Evidence {
     /// Expected outcome, for command evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<String>,
+    /// §13.2 provenance gate: true once this command evidence was written
+    /// or confirmed by an *interactive* session (actor.job = None). Only
+    /// blessed commands are eligible for unattended sandbox re-runs;
+    /// job-written commands verify passively until a human blesses them.
+    /// Server-maintained — client-supplied values are overwritten.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interactive_ok: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -442,6 +449,7 @@ mod tests {
             reference: "bench/fanin.rs@9f3c2e1".into(),
             note: None,
             expect: None,
+            interactive_ok: false,
         }
     }
 
@@ -503,6 +511,7 @@ mod tests {
                 reference: "https://example.com".into(),
                 note: None,
                 expect: None,
+                interactive_ok: false,
             }],
             0.9,
             origin(),
@@ -521,6 +530,7 @@ mod tests {
                 reference: "cargo release".into(),
                 note: None,
                 expect: Some("exit 0".into()),
+                interactive_ok: false,
             }],
             0.9,
             origin(),

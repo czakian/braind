@@ -4,17 +4,27 @@
 //! skills/jobs/ corpus). Plus `import_corpus` (§12.5): bulk seed-tier
 //! ingestion, which is also how the toolbox and personas regions load.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use brain_core::brain::Brain;
+use brain_core::config::BrainManifest;
 use brain_core::error::{BrainError, Result};
 use brain_core::journal::{Actor, Op};
 use brain_core::record::{Evidence, EvidenceType, Kind, Origin, Record, RecordId, Tier};
 use brain_core::store::Snapshot;
+use brain_core::taxonomy::{Taxonomy, Term};
+use brain_embed::Embedder;
 use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 
 use crate::state::AppState;
+
+/// Embedder outputs are L2-normalized (§5.1), so dot = cosine.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
 
 fn job_actor(job: &str) -> Actor {
     Actor {
@@ -24,6 +34,93 @@ fn job_actor(job: &str) -> Actor {
         job: Some(job.to_string()),
     }
 }
+
+// ── Region manifest helpers (§5.5) ──────────────────────────────────────────
+
+/// Refresh the per-brain region manifest (§5.5 region manifests/leads).
+/// Centroid = mean of dense embeddings of "title + body-first-line" per live
+/// record using `embedder` when Some; None in degraded mode (§13.2).
+/// Writes atomically to `<brain_dir>/manifest.json`.
+pub async fn refresh_manifest(brain: &Brain, embedder: Option<&dyn Embedder>) -> Result<BrainManifest> {
+    let snap = brain.snapshot().await?;
+    let all = snap.scan().await?;
+    let live: Vec<&Record> = all.iter().filter(|r| !r.tombstone && r.superseded_by.is_none()).collect();
+
+    let mut topic_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for r in &live {
+        for t in &r.topics { *topic_counts.entry(t.clone()).or_default() += 1; }
+        for t in &r.tags   { *tag_counts.entry(t.clone()).or_default() += 1; }
+    }
+    let top10 = |counts: BTreeMap<String, usize>| -> Vec<(String, usize)> {
+        let mut v: Vec<_> = counts.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v.truncate(10);
+        v
+    };
+
+    let (centroid, encoder) = if let Some(emb) = embedder {
+        let texts: Vec<String> = live.iter()
+            .map(|r| format!("{} {}", r.title, r.body.split('\n').next().unwrap_or("")))
+            .collect();
+        if texts.is_empty() {
+            (None, None)
+        } else {
+            match emb.embed_docs(&texts).await {
+                Ok(vecs) if !vecs.is_empty() => {
+                    let dim = vecs[0].len();
+                    let n = vecs.len() as f32;
+                    let mut acc = vec![0.0f32; dim];
+                    for v in &vecs {
+                        for (a, x) in acc.iter_mut().zip(v) { *a += x; }
+                    }
+                    for x in &mut acc { *x /= n; }
+                    (Some(acc), Some(emb.id().clone()))
+                }
+                _ => (None, None),
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    let manifest = BrainManifest {
+        record_count: live.len(),
+        tombstones: all.iter().filter(|r| r.tombstone).count(),
+        top_topics: top10(topic_counts),
+        top_tags: top10(tag_counts),
+        centroid,
+        encoder,
+        refreshed_at: Utc::now(),
+    };
+
+    // Atomic write: temp file + rename (same pattern as FileStore, §6).
+    let tmp = brain.dir.join("manifest.json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&manifest)?)?;
+    std::fs::rename(&tmp, brain.dir.join("manifest.json"))?;
+
+    Ok(manifest)
+}
+
+// ── Taxonomy helpers (§3.3) ─────────────────────────────────────────────────
+
+fn load_taxonomy(home: &Path) -> Result<Taxonomy> {
+    let path = home.join("taxonomy.toml");
+    match std::fs::read_to_string(&path) {
+        Ok(s) => Taxonomy::from_toml(&s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Taxonomy::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn save_taxonomy(home: &Path, taxonomy: &Taxonomy) -> Result<()> {
+    let tmp = home.join("taxonomy.toml.tmp");
+    std::fs::write(&tmp, taxonomy.to_toml()?)?;
+    std::fs::rename(&tmp, home.join("taxonomy.toml"))?;
+    Ok(())
+}
+
+// ── MCP entry point ─────────────────────────────────────────────────────────
 
 /// `maintenance { brain, op: candidates|apply, task, payload }` (§9).
 pub async fn maintenance(state: &Arc<AppState>, args: &Value) -> Result<Value> {
@@ -84,15 +181,48 @@ async fn candidates(state: &Arc<AppState>, brain_name: &str, task: &str) -> Resu
             json!({"task": "prune", "candidates": c,
                    "note": "seed tier and link targets excluded server-side (§12.7, §3.3)"})
         }
-        // §12.3 dedupe: v0 clusters by normalized title (cosine clusters
-        // arrive with persistent vectors).
+        // §12.3 dedupe: cosine ≥0.92 greedy clusters over record vectors
+        // when an embedder is live; normalized-title clusters degraded.
         "dedupe" => {
-            let mut clusters: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
-            for r in &live {
-                let key: String = r.title.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
-                clusters.entry(key).or_default().push(brief(r));
-            }
-            let c: Vec<Value> = clusters.into_values().filter(|v| v.len() > 1).map(Value::Array).collect();
+            let c: Vec<Value> = match state.embedder.as_deref() {
+                Some(emb) => {
+                    let texts: Vec<String> = live
+                        .iter()
+                        .map(|r| format!("{} {}", r.title, r.body.lines().next().unwrap_or("")))
+                        .collect();
+                    let mut vecs: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+                    for batch in texts.chunks(64) {
+                        vecs.extend(emb.embed_docs(batch).await.map_err(|e| {
+                            BrainError::InvalidConfig(format!("dedupe embed: {e}"))
+                        })?);
+                    }
+                    // Greedy: join the first cluster whose seed is ≥0.92.
+                    let mut clusters: Vec<(usize, Vec<usize>)> = Vec::new();
+                    for i in 0..vecs.len() {
+                        match clusters
+                            .iter_mut()
+                            .find(|(seed, _)| dot(&vecs[*seed], &vecs[i]) >= 0.92)
+                        {
+                            Some((_, members)) => members.push(i),
+                            None => clusters.push((i, vec![i])),
+                        }
+                    }
+                    clusters
+                        .into_iter()
+                        .filter(|(_, m)| m.len() > 1)
+                        .map(|(_, m)| Value::Array(m.iter().map(|i| brief(live[*i])).collect()))
+                        .collect()
+                }
+                None => {
+                    let mut clusters: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
+                    for r in &live {
+                        let key: String =
+                            r.title.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+                        clusters.entry(key).or_default().push(brief(r));
+                    }
+                    clusters.into_values().filter(|v| v.len() > 1).map(Value::Array).collect()
+                }
+            };
             json!({"task": "dedupe", "clusters": c})
         }
         // §12.3 re-ground: verification age over policy, by access.
@@ -109,12 +239,30 @@ async fn candidates(state: &Arc<AppState>, brain_name: &str, task: &str) -> Resu
             let c: Vec<Value> = c.iter().map(|r| {
                 let mut b = brief(r);
                 b["evidence"] = serde_json::to_value(&r.evidence).unwrap_or(Value::Null);
+                // §13.2 provenance gate, made explicit for runner prompts:
+                // command evidence splits by the server-maintained
+                // `interactive_ok` blessing. Blessed commands may re-run
+                // unattended in the sandbox; unblessed ones verify passively
+                // until a human blesses them. Files/URLs verify passively
+                // as before and are listed in neither bucket.
+                let (blessed, unblessed): (Vec<&Evidence>, Vec<&Evidence>) = r
+                    .evidence
+                    .iter()
+                    .filter(|e| e.etype == EvidenceType::Command)
+                    .partition(|e| e.interactive_ok);
+                b["sandbox_eligible"] =
+                    json!(blessed.iter().map(|e| e.reference.clone()).collect::<Vec<_>>());
+                b["passive_only"] =
+                    json!(unblessed.iter().map(|e| e.reference.clone()).collect::<Vec<_>>());
                 b
             }).collect();
             json!({"task": "reground", "candidates": c,
-                   "note": "command evidence runs inside the sandbox; provenance gate applies (§13.2)"})
+                   "note": "command evidence runs inside the sandbox; provenance gate applies (§13.2). \
+                            sandbox_eligible/passive_only list command-evidence refs by interactive_ok."})
         }
         // §12.3 synthesize: episode clusters by shared topic, low recent access.
+        // manifest_refresh hint tells the runner that apply will refresh
+        // the region manifest after tombstoning (§5.5).
         "synthesize" => {
             let mut by_topic: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
             for r in live.iter().filter(|r| r.kind == Kind::Episode) {
@@ -127,7 +275,32 @@ async fn candidates(state: &Arc<AppState>, brain_name: &str, task: &str) -> Resu
                 .filter(|(_, v)| v.len() >= 3)
                 .map(|(topic, members)| json!({"topic": topic, "members": members}))
                 .collect();
-            json!({"task": "synthesize", "clusters": c})
+            json!({"task": "synthesize", "clusters": c, "manifest_refresh": true})
+        }
+        // §3.3 taxonomy graduation: tags on ≥3 live records not yet in the
+        // host taxonomy are graduation candidates (dream-defrag work, §12.6).
+        // Hosted as a distinct task so it can run standalone or compose into
+        // the dream cycle — cleaner than burdening the dream arm with a
+        // different apply contract.
+        "taxonomy" => {
+            let taxonomy = load_taxonomy(&state.home)?;
+            let mut tag_counts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for r in &live {
+                for t in &r.tags {
+                    tag_counts.entry(t.clone()).or_default().push(r.title.clone());
+                }
+            }
+            let candidates: Vec<Value> = tag_counts
+                .into_iter()
+                .filter(|(tag, titles)| titles.len() >= 3 && !taxonomy.terms.contains_key(tag))
+                .map(|(tag, titles)| {
+                    let count = titles.len();
+                    let sample: Vec<&String> = titles.iter().take(3).collect();
+                    json!({"tag": tag, "count": count, "sample_titles": sample})
+                })
+                .collect();
+            json!({"task": "taxonomy", "graduation_candidates": candidates,
+                   "note": "propose {\"graduate\":[{\"tag\":\"...\",\"topic\":\"...\"}]} in apply payload (§3.3)"})
         }
         // §12.7 promote: high-utility learned records vs global regions.
         "promote" => {
@@ -186,23 +359,31 @@ async fn apply(state: &Arc<AppState>, brain_name: &str, task: &str, payload: Val
     let brain = state.registry.get(brain_name).await?;
     let now = Utc::now();
     let actor = job_actor(task);
+    // Batch entries arrive as bare id strings, `brain:ulid` refs, or
+    // `{id, reason}` objects — the checked-in job prompts use the latter.
     let ids = |key: &str| -> Vec<RecordId> {
         payload
             .get(key)
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|v| v.as_str()?.parse().ok()).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| {
+                        let raw = v.as_str().or_else(|| v.get("id").and_then(Value::as_str))?;
+                        raw.rsplit(':').next()?.parse().ok()
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     };
     let reason = payload.get("reason").and_then(Value::as_str).map(str::to_string);
 
     match task {
-        // prune/dedupe losers/synthesize originals → tombstone batch.
-        "prune" | "dedupe" | "synthesize" => {
+        // prune/dedupe losers → tombstone batch (§12.3).
+        "prune" | "dedupe" => {
             let mut batch = Vec::new();
             for id in ids("tombstone") {
                 if let Some(mut r) = brain.get(id).await? {
-                    // The server re-checks the §12.7 guarantee even if the
-                    // agent got it wrong: seed tier never tombstoned by jobs.
+                    // Server re-checks §12.7: seed tier never tombstoned by jobs.
                     if !r.tier.prunable() {
                         continue;
                     }
@@ -216,6 +397,84 @@ async fn apply(state: &Arc<AppState>, brain_name: &str, task: &str, payload: Val
                 brain.apply_batch(Op::Compact, actor, reason, batch, now).await?;
             }
             Ok(json!({"tombstoned": n}))
+        }
+        // synthesize originals → tombstone batch + manifest refresh (§5.5):
+        // the region manifest is refreshed after compaction so suggest_brains
+        // centroid ranking reflects the post-synthesize vocabulary (§8.5).
+        "synthesize" => {
+            let mut batch = Vec::new();
+            for id in ids("tombstone") {
+                if let Some(mut r) = brain.get(id).await? {
+                    if !r.tier.prunable() {
+                        continue;
+                    }
+                    r.tombstone = true;
+                    r.updated_at = now;
+                    batch.push(r);
+                }
+            }
+            let n = batch.len();
+            if !batch.is_empty() {
+                brain.apply_batch(Op::Compact, actor, reason, batch, now).await?;
+            }
+            if let Err(e) = refresh_manifest(&brain, state.embedder.as_deref()).await {
+                tracing::warn!(brain = %brain_name, "manifest refresh after synthesize: {e}");
+            }
+            Ok(json!({"tombstoned": n, "manifest_refreshed": true}))
+        }
+        // Direct manifest refresh (§5.5): a standalone op so the scheduler's
+        // synthesize job prompt can reference it and the seeding protocol can
+        // call it immediately after seeding (§12.5 step 4).
+        "manifest" => {
+            let m = refresh_manifest(&brain, state.embedder.as_deref()).await?;
+            Ok(json!({"manifest_refreshed": true, "record_count": m.record_count,
+                      "has_centroid": m.centroid.is_some()}))
+        }
+        // §3.3 taxonomy graduation: rewrite tag → topic on affected records
+        // and persist the updated taxonomy to ~/.braind/taxonomy.toml.
+        // Follows Taxonomy::merge (term-by-term union, local wins on conflict).
+        "taxonomy" => {
+            let graduates = payload
+                .get("graduate")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if graduates.is_empty() {
+                return Ok(json!({"graduated": 0, "records_retagged": 0}));
+            }
+            let mut taxonomy = load_taxonomy(&state.home)?;
+            let snap = brain.snapshot().await?;
+            let all = snap.scan().await?;
+            // Keyed by record id so multiple graduating tags apply to the
+            // same record without creating duplicate batch entries.
+            let mut record_updates: BTreeMap<RecordId, Record> = BTreeMap::new();
+            let mut graduated = 0usize;
+            for entry in &graduates {
+                let Some(tag) = entry.get("tag").and_then(Value::as_str) else { continue };
+                let Some(topic) = entry.get("topic").and_then(Value::as_str) else { continue };
+                brain_core::taxonomy::validate_path(topic)?;
+                let mut patch = Taxonomy::default();
+                patch.insert(topic.to_string(), Term { description: None, aliases: vec![tag.to_string()] })?;
+                taxonomy.merge(&patch);
+                graduated += 1;
+                for r in &all {
+                    if r.tombstone || r.superseded_by.is_some() { continue; }
+                    if !r.tags.contains(&tag.to_string()) { continue; }
+                    let upd = record_updates.entry(r.id).or_insert_with(|| r.clone());
+                    upd.tags.retain(|t| t != tag);
+                    if !upd.topics.contains(&topic.to_string()) {
+                        upd.topics.push(topic.to_string());
+                    }
+                    upd.updated_at = now;
+                }
+            }
+            save_taxonomy(&state.home, &taxonomy)?;
+            let retagged = record_updates.len();
+            let batch: Vec<Record> = record_updates.into_values().collect();
+            if !batch.is_empty() {
+                brain.apply_batch(Op::Relearn, actor, reason, batch, now).await?;
+            }
+            Ok(json!({"graduated": graduated, "records_retagged": retagged}))
         }
         // re-ground verdicts: verified ids get fresh verification + restored
         // confidence; failed ids decay.
@@ -306,6 +565,7 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
                 reference: path.display().to_string(),
                 note: Some("corpus source".into()),
                 expect: None,
+                interactive_ok: false,
             }],
             0.7,
             Origin {
@@ -355,6 +615,9 @@ fn collect_markdown(path: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<()
 }
 
 /// Minimal YAML frontmatter: `key: value` lines between `---` fences.
+/// Scalar values have surrounding matched single/double quotes stripped —
+/// a title `"Maintenance job: dream"` imports as `Maintenance job: dream`
+/// (observed-live bug: titles with colons land quoted from YAML serialisers).
 fn split_frontmatter(content: &str) -> (std::collections::BTreeMap<String, String>, &str) {
     let mut meta = std::collections::BTreeMap::new();
     let Some(rest) = content.strip_prefix("---\n") else {
@@ -365,9 +628,21 @@ fn split_frontmatter(content: &str) -> (std::collections::BTreeMap<String, Strin
     };
     for line in rest[..end].lines() {
         if let Some((k, v)) = line.split_once(':') {
-            meta.insert(k.trim().to_string(), v.trim().to_string());
+            let v = v.trim();
+            let v = strip_scalar_quotes(v);
+            meta.insert(k.trim().to_string(), v.to_string());
         }
     }
     let body = rest[end + 4..].trim_start_matches('\n');
     (meta, body)
+}
+
+/// Strip a single matched pair of surrounding `"…"` or `'…'` quotes.
+fn strip_scalar_quotes(s: &str) -> &str {
+    let b = s.as_bytes();
+    if b.len() >= 2 && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'')) {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
 }

@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# braind installer — builds, installs, and starts the daemon on this host.
+#
+#   ./install.sh                 build + install + systemd unit + seed + register
+#   ./install.sh --no-seed       skip seeding toolbox/personas from this repo
+#   ./install.sh --no-register   skip `claude mcp add` registration
+#   ./install.sh --cpu           skip GPU auto-detect; hash-embed build
+#   PREFIX=~/.local ./install.sh binaries land in $PREFIX/bin (default ~/.local)
+#
+# GPU hosts (nvcc + nvidia-smi present) get the candle encoders on CUDA and
+# an embed config pointing at cuda:0; everything else gets the light build.
+# Idempotent: re-runs rebuild, reinstall, restart, and skip already-seeded
+# records. State lives in ~/.braind (override with BRAIND_HOME).
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PREFIX="${PREFIX:-$HOME/.local}"
+BIN="$PREFIX/bin"
+BRAIND_HOME="${BRAIND_HOME:-$HOME/.braind}"
+PORT=27246
+SEED=1 REGISTER=1 GPU=auto
+for arg in "$@"; do
+  case "$arg" in
+    --no-seed) SEED=0 ;;
+    --no-register) REGISTER=0 ;;
+    --cpu) GPU=0 ;;
+    *) echo "unknown flag: $arg" >&2; exit 2 ;;
+  esac
+done
+
+say() { printf '\033[1m[braind install]\033[0m %s\n' "$*"; }
+
+command -v cargo >/dev/null || {
+  echo "cargo not found — install Rust first: https://rustup.rs" >&2; exit 1; }
+
+FEATURES=()
+if [ "$GPU" = auto ] && command -v nvcc >/dev/null && command -v nvidia-smi >/dev/null; then
+  GPU=1
+fi
+if [ "$GPU" = 1 ]; then
+  FEATURES=(--features candle,cuda)
+  say "GPU detected — building with candle encoders on CUDA (first build is long)"
+else
+  GPU=0
+  say "building release binaries (hash-embed; rerun on a GPU host for real encoders)"
+fi
+cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" "${FEATURES[@]}"
+
+mkdir -p "$BIN"
+install -m755 "$REPO_ROOT/target/release/braind" "$REPO_ROOT/target/release/brainctl" "$BIN/"
+say "installed braind + brainctl → $BIN"
+
+# GPU hosts: point the embed backend at cuda:0 unless the user already
+# has a config (never overwrite operator decisions).
+if [ "$GPU" = 1 ] && [ ! -f "$BRAIND_HOME/config.toml" ]; then
+  mkdir -p "$BRAIND_HOME"
+  cat >"$BRAIND_HOME/config.toml" <<CFG
+[defaults]
+attach = ["toolbox", "personas"]
+
+[embed]
+backend = "candle"
+profile = "gpu"
+device = "cuda:0"
+CFG
+  say "wrote $BRAIND_HOME/config.toml (candle on cuda:0; models download on first start)"
+fi
+
+# --- daemon: systemd user service when available, nohup fallback otherwise ---
+start_fallback() {
+  say "no systemd user session — starting with nohup (won't survive reboot)"
+  pkill -x braind 2>/dev/null || true
+  nohup "$BIN/braind" >"$BRAIND_HOME/braind.log" 2>&1 &
+}
+
+if command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
+  mkdir -p "$HOME/.config/systemd/user"
+  cat >"$HOME/.config/systemd/user/braind.service" <<UNIT
+[Unit]
+Description=braind — per-host brain daemon (MCP server on 127.0.0.1:$PORT)
+Documentation=https://github.com/czakian/braind
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=$BIN/braind
+Restart=on-failure
+RestartSec=2
+Environment=BRAIND_HOME=$BRAIND_HOME
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target
+UNIT
+  systemctl --user daemon-reload
+  systemctl --user enable braind.service >/dev/null 2>&1 || true
+  systemctl --user restart braind.service
+  say "systemd user service enabled + started"
+  # Keep the daemon alive after logout; harmless if it needs auth and fails.
+  loginctl enable-linger "$USER" 2>/dev/null \
+    && say "linger enabled (daemon survives logout)" \
+    || say "NOTE: could not enable linger — run 'loginctl enable-linger $USER' (may need sudo)"
+else
+  mkdir -p "$BRAIND_HOME"
+  start_fallback
+fi
+
+say "waiting for daemon"
+for _ in $(seq 1 30); do
+  curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null && break
+  sleep 0.5
+done
+curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null || {
+  echo "daemon did not come up — check: systemctl --user status braind (or $BRAIND_HOME/braind.log)" >&2
+  exit 1
+}
+TOKEN="$(cat "$BRAIND_HOME/token")"
+say "daemon healthy on http://127.0.0.1:$PORT/mcp"
+
+mcp_call() { # mcp_call <tool> <json-args>
+  curl -s -X POST "http://127.0.0.1:$PORT/mcp" \
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}"
+}
+
+if [ "$SEED" = 1 ]; then
+  say "seeding toolbox + personas regions from repo corpora"
+  mcp_call create_brain '{"name":"toolbox","scope":"global"}' >/dev/null || true
+  mcp_call create_brain '{"name":"personas","scope":"global"}' >/dev/null || true
+  mcp_call import_corpus "{\"brain\":\"toolbox\",\"sources\":[\"$REPO_ROOT/skills\"]}" | grep -o '"imported[^,]*' || true
+  mcp_call import_corpus "{\"brain\":\"personas\",\"sources\":[\"$REPO_ROOT/personas\"]}" | grep -o '"imported[^,]*' || true
+fi
+
+if [ "$REGISTER" = 1 ] && command -v claude >/dev/null; then
+  claude mcp remove brains --scope user >/dev/null 2>&1 || true
+  claude mcp add --transport http --scope user brains "http://127.0.0.1:$PORT/mcp" \
+    --header "Authorization: Bearer $TOKEN" >/dev/null
+  say "registered as user-scope MCP server 'brains' in Claude Code"
+else
+  say "add to any MCP client:"
+  cat <<SNIP
+  { "mcpServers": { "brains": {
+      "type": "http",
+      "url": "http://127.0.0.1:$PORT/mcp",
+      "headers": { "Authorization": "Bearer $TOKEN" }
+  } } }
+SNIP
+fi
+
+say "done. try: brainctl list  ·  curl -s localhost:$PORT/healthz  ·  systemctl --user status braind"

@@ -1,0 +1,8 @@
+{
+  "name": "braind",
+  "version": "0.1.0",
+  "description": "Persistent knowledge base daemon for coding agents — learn, think, relearn, forget across federated LanceDB brain regions with ColBERT reranking.",
+  "author": {
+    "name": "czakian"
+  }
+}

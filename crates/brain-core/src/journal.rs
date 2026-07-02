@@ -268,6 +268,7 @@ mod tests {
                 reference: "src/lib.rs@abc123".into(),
                 note: None,
                 expect: None,
+                interactive_ok: false,
             }],
             0.9,
             Origin {

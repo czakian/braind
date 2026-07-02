@@ -1,0 +1,138 @@
+//! §7.3 scoped job tokens + §10.1 harvest queue: a runaway background
+//! runner can't touch brains outside its grant, and hook-enqueued harvest
+//! requests become scoped runner invocations.
+
+use std::time::Duration;
+
+use braind::mcp::dispatch_scoped;
+use braind::scheduler::process_harvest_once;
+use braind::state::{AppState, AuthLevel, JobScope};
+use serde_json::{json, Value};
+
+async fn call_scoped(
+    state: &std::sync::Arc<AppState>,
+    session: Option<&str>,
+    scope: Option<&JobScope>,
+    name: &str,
+    args: Value,
+) -> (bool, Value) {
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": {"name": name, "arguments": args}});
+    let resp = dispatch_scoped(state, session, scope, &req).await.expect("response");
+    let result = &resp["result"];
+    (
+        result["isError"] == json!(true),
+        result["structuredContent"].clone(),
+    )
+}
+
+fn scope(job: &str, brains: &[&str]) -> JobScope {
+    JobScope {
+        job: job.into(),
+        brains: brains.iter().map(|s| s.to_string()).collect(),
+        expires_at: chrono::Utc::now() + chrono::Duration::minutes(10),
+    }
+}
+
+#[tokio::test]
+async fn job_scope_bounds_the_write_surface() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    for b in ["alpha", "beta"] {
+        let (err, _) = call_scoped(&state, None, None, "create_brain", json!({"name": b})).await;
+        assert!(!err);
+    }
+    let s = scope("prune", &["alpha"]);
+
+    // Registry-shaping and import/export need the host token.
+    for (tool, args) in [
+        ("create_brain", json!({"name": "gamma"})),
+        ("import_corpus", json!({"brain": "alpha", "sources": ["/tmp"]})),
+        ("export_brain", json!({"brain": "alpha"})),
+    ] {
+        let (err, _) = call_scoped(&state, None, Some(&s), tool, args).await;
+        assert!(err, "{tool} must be denied to job tokens");
+    }
+
+    // Attach: explicit, and only inside the grant.
+    let (err, _) = call_scoped(&state, None, Some(&s), "attach_brains", json!({})).await;
+    assert!(err, "empty attach must be rejected for job tokens");
+    let (err, _) =
+        call_scoped(&state, None, Some(&s), "attach_brains", json!({"brains": ["beta"]})).await;
+    assert!(err, "out-of-scope attach must be rejected");
+    let (err, attach) =
+        call_scoped(&state, None, Some(&s), "attach_brains", json!({"brains": ["alpha"]})).await;
+    assert!(!err);
+    let sid = attach["session_id"].as_str().unwrap().to_string();
+
+    // Writes: session-target inside scope works; explicit brain= outside fails.
+    let (err, _) = call_scoped(&state, Some(&sid), Some(&s), "learn",
+        json!({"title": "in scope", "body": "b", "kind": "fact"})).await;
+    assert!(!err, "in-scope learn must pass");
+    let (err, _) = call_scoped(&state, Some(&sid), Some(&s), "learn",
+        json!({"title": "out", "body": "b", "kind": "fact", "brain": "beta"})).await;
+    assert!(err, "out-of-scope learn must be rejected");
+    let (err, _) = call_scoped(&state, Some(&sid), Some(&s), "maintenance",
+        json!({"brain": "beta", "task": "prune"})).await;
+    assert!(err, "out-of-scope maintenance must be rejected");
+
+    // Reads stay open: the scope bounds writes, not sight (§7.3).
+    let (err, _) = call_scoped(&state, Some(&sid), Some(&s), "think", json!({"query": "x"})).await;
+    assert!(!err);
+}
+
+#[tokio::test]
+async fn token_mint_resolve_expire() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+
+    assert!(matches!(state.auth(&state.token.clone()).await, Some(AuthLevel::Full)));
+    assert!(state.auth("bt_nonsense").await.is_none());
+
+    let live = state
+        .mint_job_token("prune", vec!["alpha".into()], Duration::from_secs(60))
+        .await;
+    match state.auth(&live).await {
+        Some(AuthLevel::Job(s)) => {
+            assert_eq!(s.job, "prune");
+            assert_eq!(s.brains, vec!["alpha".to_string()]);
+        }
+        _ => panic!("live job token must resolve to its scope"),
+    }
+
+    let dead = state
+        .mint_job_token("prune", vec!["alpha".into()], Duration::from_secs(0))
+        .await;
+    assert!(state.auth(&dead).await.is_none(), "expired token must not resolve");
+}
+
+#[tokio::test]
+async fn harvest_queue_processes_and_scopes() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    let (err, _) = call_scoped(&state, None, None, "create_brain", json!({"name": "proj"})).await;
+    assert!(!err);
+    let (_, attach) =
+        call_scoped(&state, None, None, "attach_brains", json!({"brains": ["proj"]})).await;
+    let sid = attach["session_id"].as_str().unwrap().to_string();
+
+    let pending = home.path().join("state/harvest/pending");
+    std::fs::create_dir_all(&pending).unwrap();
+    std::fs::write(
+        pending.join("h1.json"),
+        json!({"session_id": sid, "transcript_path": "/tmp/t.jsonl", "trigger": "stop"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(pending.join("junk.json"), "not json").unwrap();
+
+    let runner: Vec<String> = vec!["sh".into(), "-c".into(), "echo harvested".into()];
+    let n = process_harvest_once(&state, &runner).await;
+    assert_eq!(n, 1, "one well-formed request processed");
+    assert!(home.path().join("state/harvest/done/h1.json").exists());
+    assert!(home.path().join("state/harvest/failed/junk.json").exists());
+    let reports = home.path().join("brains/proj/reports");
+    assert!(std::fs::read_dir(&reports).unwrap().next().is_some(), "harvest report written");
+
+    // Queue drained: second pass is a no-op.
+    assert_eq!(process_harvest_once(&state, &runner).await, 0);
+}

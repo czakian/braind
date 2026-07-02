@@ -1,86 +1,92 @@
-# Handoff — braind v0 (design + all six phases implemented)
+# Handoff — braind v0.1 (substitutions retired, deployed live)
 
-**Date:** 2026-07-02 · **Branch:** `claude/plan-migration-correct-repo-jdpowq` (PR against `main`)
-**State:** 54 tests green, clippy clean, daemon smoke-tested live over HTTP.
+**Date:** 2026-07-02 · **State:** 80 tests green (+13 candle unit, +4 candle
+integration behind `--ignored`), clippy clean on default and `candle`
+features. **The daemon is deployed and running on this host** (`onyx`).
 
 ## What happened this session
 
-1. **Design migrated and fine-tuned.** The design doc came over from
-   `czakian/the-llm-council#1` into [DESIGN.md](DESIGN.md) and grew through
-   ~10 rounds of fine-tuning: vision statement; seeding protocol (§12.5,
-   NotebookLM research flow + codebase archaeology); corpus utilities +
-   auto-seed rounds; two-tier lifecycle + rubric-driven promotion (§12.7);
-   ranking/lifecycle metadata; registry expansion + auto-create (§8.5);
-   hooks (§10.1); nightly dream cycle (§12.6); information typing +
-   taxonomy (§3.3, kinds-as-contracts + topics/tags graduation);
-   cross-brain dependency links; progressive disclosure (§5.6); skills as
-   toolbox records (§10); personas + the `/dev` command and the
-   purpose/knowledge/role triad (§10.2); durability + index-freshness
-   contracts (§4, §6). An adversarial pass closed five real holes
-   (seed-tier erosion, dream missing silent sessions, unattended command
-   execution, conversation content leaking into git exports, M2/M3
-   dependency inversion). Every §14 question is now a decision or an
-   eval gate.
+1. **Deployed on this host + portable installer.** systemd user unit
+   (`~/.config/systemd/user/braind.service`, linger enabled), binaries in
+   `~/.local/bin`, registered as user-scope MCP server `brains` in Claude
+   Code (Connected). [install.sh](../install.sh) reproduces all of it on any
+   host — GPU auto-detect (nvcc+nvidia-smi → `--features candle,cuda` +
+   cuda:0 embed config), seeding, registration; idempotent.
 
-2. **All six phases of [PLAN.md](PLAN.md) executed.** Commits map 1:1 to
-   phases (`d404683`→`c22c9ab` + `d12d01f` async cleanup). Rust workspace:
-   `brain-core` (record/kinds/tiers/links, journal WAL + hash chain +
-   crash repair, file store, export/import + privacy filter, chunker,
-   taxonomy, config), `brain-embed` (Embedder/Reranker seams, hash
-   embedder, two-stage think, envelopes/budget/cursor, expand, degraded
-   path), `braind` (MCP streamable-HTTP server, persistent sessions,
-   auth, all §9 tools, maintenance candidates/apply, scheduler,
-   import_corpus), `brainctl` (CLI). Seed corpora authored by Sonnet
-   subagents: `skills/` (8 verb playbooks + 8 job prompts), `personas/`
-   (5 base roles + 2 overlays) — verified importing into toolbox/personas
-   regions with job prompts served from the toolbox.
+2. **Every v0 substitution retired:**
+   - **candle encoders (PLAN 2.2–2.3):** bge-m3 dense (CLS, 1024-d) +
+     answerai-colbert-small MaxSim (96-d, [Q]/[D] markers verified from
+     tokenizer.json), pinned revisions, CUDA-verified on the RTX 4080
+     (dense batch-16: 104ms GPU vs 38.7s CPU-debug). bge-m3's pinned rev
+     ships only `pytorch_model.bin` → pickle fallback, still revision-pinned.
+     Models cached at `~/.braind/models` (2.3GB). Config: `[embed]
+     backend = "candle", device = "cuda:0"`; load failure → degraded think.
+   - **Persistent vectors + cosine gates:** model-keyed binary chunk-vector
+     cache with GC (`brain-embed/src/vectors.rs`, `~/.braind/vectors/`);
+     rebuilds embed only new content. learn dup gate cosine ≥0.95 (returns
+     `gate`/`similarity`), dedupe clusters ≥0.92 greedy, title fallbacks
+     degraded.
+   - **suggest_brains:** 0.7·centroid + 0.3·vocab when the region manifest's
+     encoder matches the live one (§5.1 guard), `ranking_signal` marked.
+     Region manifests (`<brain>/manifest.json`) written by synthesize apply
+     + direct `manifest` task; taxonomy graduation task (tags ≥3 records →
+     topic, `Taxonomy::merge` persisted).
+   - **Eval harness (2.10):** `crates/brain-evals`, 33 graded queries over
+     the seed corpora. Hash baseline nDCG@10 **0.820** / recall@10 0.909
+     (degraded 0.813 — small but real rerank lift). `--gate <floor>` for CI.
+   - **Client plugin (4.7):** `clients/claude-code/` — 9 stubs w/ embedded
+     fallbacks, SessionStart auto-attach (emits additionalContext),
+     Stop/PreCompact harvest enqueue to `~/.braind/state/harvest/pending/`.
+   - **attach auto-discovery (3.5/8.5):** empty brains + `cwd` walks up to
+     `.braind/brain.toml`, auto-creates per policy, attaches declared list
+     then defaults.
+   - **Security:** scoped job tokens (mint per run, env `BRAIND_TOKEN`,
+     write-surface enforcement in mcp.rs incl. session-scope containment),
+     §13.2 provenance gate (`Evidence.interactive_ok`, blessed only by
+     interactive writes, enforced in `Brain::apply` so no tool can skip it;
+     reground candidates carry `sandbox_eligible`/`passive_only` splits),
+     harvest queue watcher spawning scoped runners.
 
-3. **Fragmentation research** ran via deep-research workflow —
-   [research/fragmentation.md](research/fragmentation.md). Findings are
-   **UNVERIFIED** (all 75 verifier votes hit an API rate limit) but
-   convergent across 7 sources; the provisional chunking default
-   (recursive structure-aware ~200–300 tokens, zero overlap) is
-   implemented and eval-gated.
+3. **Codex review triage** (of the phase-1–5 merge): 6 findings fixed with
+   tests — export-dir stale-journal privacy leak, `brain:ulid` ref parsing
+   everywhere ids are taken, runner `kill_on_drop`, `{id,reason}` tombstone
+   payloads, session-touch persistence, brain-name slug validation. Two
+   rejected: the "P1 compile error" (legal coercion cast; builds green) and
+   the access-count deferral (documented).
 
-## v0 substitutions (each behind its designed seam)
+## Orchestration note
 
-| Placeholder | Real thing | Where the seam is |
-|---|---|---|
-| File-backed store | LanceDB (`lance` feature) | `brain_core::store::Store` — §4 prescribes brute-force <10k rows, so v0 is design-conformant |
-| Hash embedder | candle bge-m3 + answerai-colbert (PLAN 2.2–2.3) | `brain_embed::{Embedder, LateInteractionEncoder}` |
-| Title-equality duplicate/dedupe gates | cosine ≥0.95 / ≥0.92 clusters | `tools.rs::learn`, `maintenance.rs::candidates("dedupe")` — needs persistent vectors |
-| Vocabulary-overlap `suggest_brains` | manifest-centroid similarity | lands with synthesize-job manifest refresh |
-| Inline access-count bump | async off the read path | `tools.rs::think` note |
+Four Sonnet subagents (eval harness, plugin, candle encoders, 4.4 wiring)
+ran in parallel against seams landed first by the lead; all four reviewed.
+Coordination that mattered: `Index::build` signature changed under agent A
+(messaged, fixed), reground-eligibility addendum delegated mid-flight to D.
 
-## Top next steps (ordered)
+## Top next steps
 
-1. **Re-run research verification** — resume workflow `wf_35abf4ff-c68`
-   (script + journal under the session dir; only verifiers re-execute).
-   Then confirm/adjust the chunking defaults and evals/README gates.
-2. **Security before untrusted runners** (README "Security posture"):
-   evidence sandbox + provenance gate for command evidence; scoped
-   per-job tokens (§7.3).
-3. **Candle encoders** (PLAN 2.2–2.3) on the GPU host + the scored eval
-   harness over `evals/queries.jsonl` (Chroma token-level methodology).
-4. **Region manifests + taxonomy graduation agents** — the mechanics
-   exist (`maintenance` candidates, `Taxonomy::merge`); the synthesize
-   job's manifest refresh and dream defrag prompts need wiring to them.
-5. **Client plugin** (PLAN 4.7): thin stubs + SessionStart/Stop/PreCompact
-   hooks; the playbooks they fetch are already in the toolbox region.
-6. **Lance store** behind the `lance` feature when build-time cost is
-   acceptable.
+1. **Wire the eval harness to the candle encoders** (a `--backend candle`
+   flag in brain-evals) and record the real-encoder baseline vs hash 0.820;
+   re-gate chunking defaults per fragmentation.md (findings still
+   UNVERIFIED — verification workflow re-run also outstanding).
+2. **Configure a maintenance runner** (`[maintenance] runner = ["claude",
+   "-p", "{prompt}", ...]` + job cadences) — the scheduler, scoped tokens,
+   harvest queue, and toolbox-served prompts are all live but no runner is
+   configured on this host yet.
+3. **Async access-count bump** off the think read path (documented deferral).
+4. **Lance store** behind the `Store` seam (`lance` feature) when build cost
+   is acceptable.
+5. **Runner-side sandbox harness** for re-ground command re-runs (worktree +
+   no-network); the daemon serves the provenance split, the runner enforces.
 
-## Picking up in a new session
+## Picking up
 
 ```sh
-cargo test && cargo clippy --all-targets   # 54 green / clean baseline
-cargo run -p braind                        # daemon on 127.0.0.1:27246
+cargo test --workspace && cargo clippy --workspace --all-targets
+systemctl --user status braind          # live on 127.0.0.1:27246
+./install.sh                            # full redeploy of this host
+cargo test -p brain-embed --features candle -- --ignored --test-threads=1  # model tests
 ```
 
-Read order: README → DESIGN.md (§3.3, §5.6, §6, §12 are the load-bearing
-sections) → PLAN.md status header → this file. The DESIGN §-references in
-code comments are deliberate — follow them from any module back to its
-contract. Environment gotchas: crates.io works through the proxy; heavy
-dep trees (lancedb/candle) were deliberately avoided — budget for long
-first builds when adding them; `BRAIND_HOME` relocates all daemon state
-for testing (see the live smoke test in the Phase 3 commit message).
+Read order: README → DESIGN.md (§3.3, §5.6, §6, §12) → PLAN.md status →
+this file. Gotchas: candle integration tests need `--test-threads=1`
+(hf-hub lock); bge-m3 CPU inference is slow — use the GPU config; the
+daemon reuses `~/.braind/models`, don't clear it casually (2.3GB re-pull).

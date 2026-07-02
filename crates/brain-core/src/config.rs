@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BrainError, Result};
@@ -70,15 +71,32 @@ pub enum EmbedProfile {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct EmbedConfig {
+    /// Which encoder implementation serves this host (PLAN 2.2–2.3).
+    /// `candle` requires a daemon built with the `candle` feature; if the
+    /// models can't load, think degrades per §13.2 rather than mixing
+    /// geometries (§5.1).
+    #[serde(default)]
+    pub backend: EmbedBackend,
     #[serde(default)]
     pub profile: EmbedProfile,
     /// e.g. "cuda:0" for the gpu profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// Model download cache; defaults to `<BRAIND_HOME>/models`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_cache: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram_budget_gb: Option<f32>,
     #[serde(default)]
     pub on_gpu_busy: GpuBusyPolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbedBackend {
+    #[default]
+    Hash,
+    Candle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -186,6 +204,30 @@ pub struct ModelPin {
     /// HF revision hash (supply-chain hygiene, §13.2).
     pub revision: String,
     pub dim: usize,
+}
+
+/// Per-brain region manifest (§5.5 region manifests/leads): self-description
+/// used by `suggest_brains` centroid ranking and the `brain_status` human
+/// catalog. Written atomically to `<brain_dir>/manifest.json` by the
+/// synthesize job (after its batch) and the direct `manifest` maintenance op.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrainManifest {
+    pub record_count: usize,
+    pub tombstones: usize,
+    /// Top topics by record count, descending, capped at 10.
+    pub top_topics: Vec<(String, usize)>,
+    /// Top tags by record count, descending, capped at 10.
+    pub top_tags: Vec<(String, usize)>,
+    /// Mean dense embedding of live "title + body-first-line" per record;
+    /// None in degraded mode — centroid ranking requires a live embedder
+    /// (§5.5, §13.2). Never stored when the embedder is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centroid: Option<Vec<f32>>,
+    /// Encoder that produced the centroid; must match the query encoder for
+    /// centroid-based ranking (§5.1: geometries never mix).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder: Option<ModelPin>,
+    pub refreshed_at: DateTime<Utc>,
 }
 
 impl BrainConfig {

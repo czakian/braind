@@ -18,6 +18,7 @@ fn record(brain: &str, kind: Kind, title: &str, body: &str, topics: &[&str]) -> 
             reference: "x@1".into(),
             note: None,
             expect: None,
+            interactive_ok: false,
         }],
         0.9,
         Origin::default(),
@@ -32,8 +33,8 @@ async fn index_of(records: Vec<(&str, Record)>) -> Index {
     let e = HashEmbedder::new(64);
     Index::build(
         records.into_iter().map(|(b, r)| (b.to_string(), r)),
-        &e,
-        &e,
+        Some(&e as &dyn brain_embed::Embedder),
+        Some(&e as &dyn brain_embed::LateInteractionEncoder),
     )
     .await
     .unwrap()
@@ -133,7 +134,7 @@ async fn source_records_chunk_and_flag_raw_with_breadcrumbs() {
 async fn dependency_expand_resolves_or_names_the_brain() {
     let config = record("perfetto", Kind::Fact, "track_event config", "the track_event data source populates slice tables", &["tracing/perfetto"]);
     let mut recipe = record("tracing", Kind::Procedure, "PerfettoSQL slice query", "SELECT sum(dur) FROM slice GROUP BY track_id", &["tracing/perfetto"]);
-    recipe.evidence.push(Evidence { etype: EvidenceType::Command, reference: "trace_processor".into(), note: None, expect: None });
+    recipe.evidence.push(Evidence { etype: EvidenceType::Command, reference: "trace_processor".into(), note: None, expect: None, interactive_ok: false });
     recipe.links.push(Link {
         rel: LinkRel::Requires,
         to: RecordRef { brain: "perfetto".into(), record: config.id },

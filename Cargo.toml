@@ -5,6 +5,7 @@ members = [
     "crates/brain-embed",
     "crates/braind",
     "crates/brainctl",
+    "crates/brain-evals",
 ]
 
 [workspace.package]

@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use crate::state::AppState;
+use crate::state::{AppState, AuthLevel, JobScope};
 use crate::tools::call_tool;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -26,8 +26,8 @@ fn tool_catalog() -> Value {
         })
     };
     json!([
-        t("attach_brains", "Attach brains to a new braind session; returns session_id (set X-Braind-Session). Empty brains = configured defaults.",
-          json!({"brains": {"type": "array", "items": {"type": "string"}}, "write_target": {"type": "string"}}), json!([])),
+        t("attach_brains", "Attach brains to a new braind session; returns session_id (set X-Braind-Session). Empty brains = §8.2 discovery: cwd repo-walk to .braind/brain.toml (auto-created per policy), then configured defaults.",
+          json!({"brains": {"type": "array", "items": {"type": "string"}}, "write_target": {"type": "string"}, "cwd": {"type": "string"}}), json!([])),
         t("detach_brains", "Remove brains from the session attach set.",
           json!({"brains": {"type": "array", "items": {"type": "string"}}}), json!(["brains"])),
         t("learn", "Write a knowledge record to the session write target (or brain=). Kinds are contracts: missing evidence lands needs_evidence at reduced confidence.",
@@ -65,8 +65,58 @@ fn tool_catalog() -> Value {
     ])
 }
 
+/// Write-surface scoping for job tokens (§7.3): a scoped runner writes only
+/// inside its granted brains; registry-shaping and import/export stay with
+/// the full host token (auto-create is interactive-only, §8.5). Reads pass —
+/// the scope bounds what a runaway job can *touch*, not what it can see.
+fn scope_permits(scope: &JobScope, name: &str, args: &Value) -> Result<(), String> {
+    let in_scope = |b: &str| scope.brains.iter().any(|s| s == b);
+    let arg_brain = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+    match name {
+        "create_brain" | "import_brain" | "import_corpus" | "export_brain" => Err(format!(
+            "{name} requires the host token (job scope covers {:?})",
+            scope.brains
+        )),
+        "attach_brains" => {
+            let brains: Vec<String> = args
+                .get("brains")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            if brains.is_empty() {
+                return Err(format!(
+                    "job tokens must attach their granted brains explicitly: {:?}",
+                    scope.brains
+                ));
+            }
+            for b in brains.iter().chain(arg_brain("write_target").iter()) {
+                if !in_scope(b) {
+                    return Err(format!("brain {b:?} is outside this job's scope {:?}", scope.brains));
+                }
+            }
+            Ok(())
+        }
+        "learn" | "maintenance" => match arg_brain("brain") {
+            Some(b) if !in_scope(&b) => {
+                Err(format!("brain {b:?} is outside this job's scope {:?}", scope.brains))
+            }
+            _ => Ok(()), // session-target writes: the session itself was scope-checked at attach
+        },
+        _ => Ok(()),
+    }
+}
+
 /// One JSON-RPC request → one response value (None for notifications).
 pub async fn dispatch(state: &Arc<AppState>, session: Option<&str>, req: &Value) -> Option<Value> {
+    dispatch_scoped(state, session, None, req).await
+}
+
+pub async fn dispatch_scoped(
+    state: &Arc<AppState>,
+    session: Option<&str>,
+    scope: Option<&JobScope>,
+    req: &Value,
+) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(Value::Null);
@@ -83,6 +133,16 @@ pub async fn dispatch(state: &Arc<AppState>, session: Option<&str>, req: &Value)
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            if let Some(scope) = scope {
+                if let Err(reason) = scope_permits(scope, name, &args) {
+                    return id.map(|id| {
+                        json!({"jsonrpc": "2.0", "id": id, "result": {
+                            "content": [{"type": "text", "text": reason}],
+                            "isError": true,
+                        }})
+                    });
+                }
+            }
             match call_tool(state, session, name, &args).await {
                 Ok(v) => Ok(json!({
                     "content": [{"type": "text", "text": v.to_string()}],
@@ -111,32 +171,52 @@ async fn mcp_handler(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    // Bearer auth (§7.3).
-    let authed = headers
+    // Bearer auth (§7.3): host token or a live scoped job token.
+    let bearer = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .is_some_and(|t| t == state.token);
-    if !authed {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid bearer token"})));
-    }
+        .unwrap_or("");
+    let scope = match state.auth(bearer).await {
+        Some(AuthLevel::Full) => None,
+        Some(AuthLevel::Job(s)) => Some(s),
+        None => {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid bearer token"})));
+        }
+    };
     let session = headers
         .get("x-braind-session")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+
+    // A job token may only ride sessions whose attach set lies inside its
+    // scope — harvest requests carry interactive session ids, and those
+    // must not become a write path out of scope (§7.3).
+    if let (Some(scope), Some(sid)) = (&scope, &session) {
+        if let Some(s) = state.session_peek(sid).await {
+            if s.brains.iter().any(|b| !scope.brains.contains(b)) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "session attach set exceeds job token scope"})),
+                );
+            }
+        }
+    }
 
     // Streamable HTTP: single request or batch.
     let out = match &body {
         Value::Array(reqs) => {
             let mut results = Vec::new();
             for r in reqs {
-                if let Some(resp) = dispatch(&state, session.as_deref(), r).await {
+                if let Some(resp) = dispatch_scoped(&state, session.as_deref(), scope.as_ref(), r).await {
                     results.push(resp);
                 }
             }
             json!(results)
         }
-        req => dispatch(&state, session.as_deref(), req).await.unwrap_or(json!(null)),
+        req => dispatch_scoped(&state, session.as_deref(), scope.as_ref(), req)
+            .await
+            .unwrap_or(json!(null)),
     };
     (StatusCode::OK, Json(out))
 }

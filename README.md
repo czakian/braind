@@ -9,23 +9,27 @@ own evidence, consolidates nightly, and gets measurably better with use.
 [docs/DESIGN.md](docs/DESIGN.md). Execution plan: [docs/PLAN.md](docs/PLAN.md).
 Chunking research: [docs/research/fragmentation.md](docs/research/fragmentation.md).
 
-## Quickstart
+## Install (any host)
 
 ```sh
-cargo build --release
-
-# Start the daemon (one per host; ~/.braind by default, BRAIND_HOME to move it)
-./target/release/braind
-# → braind 0.1.0 listening on http://127.0.0.1:27246/mcp (token: ~/.braind/token)
-
-# CLI round-trip
-./target/release/brainctl create perf
-./target/release/brainctl learn perf "title" "body" --kind insight
-./target/release/brainctl status perf
-./target/release/brainctl export perf && ./target/release/brainctl journal-verify perf
+./install.sh
 ```
 
-Claude Code / any MCP client:
+Builds, installs to `~/.local/bin`, writes + enables a systemd user unit
+(nohup fallback without systemd), enables linger, seeds the toolbox/personas
+regions from this repo, and registers the server with Claude Code at user
+scope. GPU hosts (nvcc + nvidia-smi) automatically get the candle encoders
+on CUDA; `--cpu` forces the light build. Idempotent — re-run after `git pull`.
+
+```sh
+# Manual quickstart instead:
+cargo build --release                        # add --features candle,cuda on GPU hosts
+./target/release/braind                      # → http://127.0.0.1:27246/mcp (token: ~/.braind/token)
+./target/release/brainctl create perf
+./target/release/brainctl learn perf "title" "body" --kind insight
+```
+
+Any MCP client:
 
 ```jsonc
 // .mcp.json
@@ -36,37 +40,50 @@ Claude Code / any MCP client:
 } } }
 ```
 
-Then: `attach_brains` → set `X-Braind-Session` → `learn`/`think`/`expand`/….
-Seed the toolbox and personas regions from this repo:
-`create_brain toolbox` + `import_corpus {brain: "toolbox", sources: ["skills/"]}`
-(same for `personas/`). Maintenance job prompts are then served *from the
-toolbox* — the system's own background behavior improves through use.
+Then: `attach_brains` (empty brains + `cwd` = §8.2 repo discovery) → set
+`X-Braind-Session` → `learn`/`think`/`expand`/…. The Claude Code plugin in
+[clients/claude-code/](clients/claude-code/) adds `/learn` `/think` `/dev` …
+stubs plus SessionStart auto-attach and Stop/PreCompact harvest hooks.
 
-## What's implemented (v0)
+## What's implemented (v0.1)
 
 | Area | State |
 |---|---|
 | Typed records: kinds-as-contracts, tiers, topics/tags, cross-brain dependency links, ranking/lifecycle metadata (§3.2–3.3) | ✅ |
 | Journal WAL: fsync-before-commit, sha256 hash chain, tamper detection, replay rebuild, crash repair on open (§6, §11.1) | ✅ |
 | Durable file store: atomic snapshot commits, MVCC snapshot reads, restart + chaos tested | ✅ (Lance behind the same `Store` seam is a feature-flag ticket) |
-| Retrieval: structure-aware chunker (~300 tok, zero overlap, breadcrumbs), two-stage think (dense → MaxSim → §5.3 blend), envelopes + token budgets + cursor paging, expand (outline/section/neighbors/dependencies), `within` scoping, degraded fallback (§5.3–5.6) | ✅ (hash-embed geometry; candle bge-m3/ColBERT are PLAN 2.2–2.3 tickets) |
-| MCP server: streamable HTTP JSON-RPC, bearer auth, persistent sessions with 24h expiry + restart resume, the full §9 tool surface, /healthz /metrics | ✅ |
-| Lifecycle: maintenance candidates/apply for all jobs, seed-tier enforcement server-side, scheduler with cadence/jitter/timeouts/per-brain serialization, toolbox-served job prompts, per-run reports (§12) | ✅ |
-| Seed corpora: 16 skill playbooks (verbs + job prompts), 7 starter personas | ✅ (`skills/`, `personas/`) |
-| Export/import: manifest/records/tombstones/journal/markdown, repo-audience privacy filter (transcript-derived stays host-only), seed-tier corpus export, idempotent merge (§11) | ✅ |
+| Encoders: **bge-m3 dense + answerai-colbert MaxSim on candle** (CUDA or CPU), pinned revisions, degraded fallback when models can't load (§5.1–5.3, §13.2) | ✅ (`--features candle,cuda`; hash-embed default build) |
+| Retrieval: structure-aware chunker (~300 tok, zero overlap, breadcrumbs), two-stage think (dense → MaxSim → §5.3 blend), envelopes + token budgets + cursor paging, expand, `within` scoping (§5.3–5.6) | ✅ |
+| Persistent vectors: model-keyed chunk-vector cache with GC — rebuilds embed only new content; **cosine duplicate gate (≥0.95) and dedupe clusters (≥0.92)** (§4, §9, §12.3) | ✅ |
+| MCP server: streamable HTTP JSON-RPC, bearer auth, persistent sessions, §9 tool surface, `attach_brains` cwd auto-discovery + auto-create (§8.2/§8.5), /healthz /metrics | ✅ |
+| Lifecycle: maintenance candidates/apply for all jobs, region manifests + centroids, centroid-ranked `suggest_brains`, taxonomy graduation, seed-tier enforcement, scheduler, toolbox-served job prompts, per-run reports (§12) | ✅ |
+| Security: **scoped per-job tokens** (write surface + expiry, §7.3), **provenance gate** for command evidence (interactive blessing, §13.2), harvest queue with scoped runners (§10.1) | ✅ |
+| Client plugin: Claude Code stubs with embedded fallbacks + SessionStart/Stop/PreCompact hooks ([clients/claude-code/](clients/claude-code/)) | ✅ |
+| Eval harness: 33-query graded set over the seed corpora, nDCG/recall/MRR, `--gate` floor (`cargo run -p brain-evals`) | ✅ |
+| Seed corpora: 16 skill playbooks (verbs + job prompts), 8 starter personas | ✅ (`skills/`, `personas/`) |
+| Export/import: manifest/records/tombstones/journal/markdown, repo-audience privacy filter, stale-artifact hygiene on reused dirs, seed-tier corpus export, idempotent merge (§11) | ✅ |
 
-## Security posture (v0) — read before exposing anything
+## Security posture (v0.1) — read before exposing anything
 
 - Localhost-only bind; bearer token generated `0600` on first start; 401 otherwise.
-- The daemon itself **never executes evidence commands** — re-ground's command
-  re-runs happen in runner agents. The DESIGN §13.2 evidence sandbox +
-  provenance gate for those runners is **not yet implemented**; until it is,
-  configure maintenance runners you trust with the permissions they'd need.
-- Scoped per-job tokens (§7.3) are **not yet implemented** — one host token.
-- Repo-audience exports apply the privacy filter; host exports are full fidelity.
+- Maintenance runners get **scoped job tokens**: write surface limited to the
+  job's target brains, hard expiry, no registry-shaping or import/export, and
+  sessions ridden by a job token must lie inside its scope.
+- The daemon itself **never executes evidence commands**. Re-ground runners
+  receive a per-candidate **provenance split**: only commands blessed by an
+  interactive session (`interactive_ok`, server-maintained, §13.2) are
+  eligible for unattended sandbox re-runs; job-written commands verify
+  passively until a human blesses them. Configure runners with worktree
+  isolation and no network — the job prompt corpus says so; enforcement
+  inside the runner remains the runner's harness.
+- Repo-audience exports apply the privacy filter; host exports are full
+  fidelity; reused export dirs are scrubbed of stale artifacts first.
 
 ## Development
 
-`cargo test` (54 tests) · `cargo clippy --all-targets` (clean) ·
+`cargo test --workspace` (80 tests) · `cargo clippy --workspace --all-targets` (clean) ·
+candle: `cargo test -p brain-embed --features candle -- --ignored --test-threads=1`
+(downloads ~2.3GB of models) · evals: `cargo run -p brain-evals` ·
 crates: `brain-core` (types/journal/store/export), `brain-embed`
-(embedding seams + retrieval), `braind` (daemon), `brainctl` (CLI).
+(encoders + retrieval + vector cache), `braind` (daemon), `brainctl` (CLI),
+`brain-evals` (retrieval eval harness).

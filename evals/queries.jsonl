@@ -1,0 +1,33 @@
+{"id": "q001", "query": "how do I capture something I just learned in a session", "relevant": [{"doc": "learn", "grade": 2}, {"doc": "relearn", "grade": 1}]}
+{"id": "q002", "query": "steps to bootstrap knowledge in a new domain region", "relevant": [{"doc": "seed", "grade": 2}, {"doc": "brains", "grade": 1}]}
+{"id": "q003", "query": "how to search across attached brains for an answer", "relevant": [{"doc": "think", "grade": 2}, {"doc": "brains", "grade": 1}]}
+{"id": "q004", "query": "retire a stale or wrong record permanently", "relevant": [{"doc": "forget", "grade": 2}, {"doc": "relearn", "grade": 1}]}
+{"id": "q005", "query": "correct existing knowledge without losing history", "relevant": [{"doc": "relearn", "grade": 2}, {"doc": "learn", "grade": 1}]}
+{"id": "q006", "query": "manage brain attachment for a session", "relevant": [{"doc": "brains", "grade": 2}, {"doc": "dev", "grade": 1}]}
+{"id": "q007", "query": "nightly job that replays session transcripts and expands missed insights", "relevant": [{"doc": "dream", "grade": 2}, {"doc": "observe", "grade": 1}]}
+{"id": "q008", "query": "hourly job that turns project commits into episode records", "relevant": [{"doc": "observe", "grade": 2}, {"doc": "dream", "grade": 1}]}
+{"id": "q009", "query": "weekly job to verify evidence still holds", "relevant": [{"doc": "reground", "grade": 2}, {"doc": "prune", "grade": 1}]}
+{"id": "q010", "query": "daily job to merge near-duplicate records", "relevant": [{"doc": "dedupe", "grade": 2}, {"doc": "synthesize", "grade": 1}]}
+{"id": "q011", "query": "compact a cluster of old episodes into a single insight", "relevant": [{"doc": "synthesize", "grade": 2}, {"doc": "dedupe", "grade": 1}]}
+{"id": "q012", "query": "eliminate records the system no longer needs", "relevant": [{"doc": "prune", "grade": 2}, {"doc": "dedupe", "grade": 1}]}
+{"id": "q013", "query": "fill in gaps where think keeps returning weak results", "relevant": [{"doc": "deepen", "grade": 2}, {"doc": "think", "grade": 1}]}
+{"id": "q014", "query": "move high-quality project knowledge into the global toolbox", "relevant": [{"doc": "promote", "grade": 2}, {"doc": "seed", "grade": 1}]}
+{"id": "q015", "query": "role for turning problems into design plans and tradeoffs", "relevant": [{"doc": "architect", "grade": 2}, {"doc": "implementer", "grade": 1}]}
+{"id": "q016", "query": "persona that writes code to satisfy a ticket", "relevant": [{"doc": "implementer", "grade": 2}, {"doc": "architect", "grade": 1}]}
+{"id": "q017", "query": "role for reviewing a diff or PR for correctness", "relevant": [{"doc": "reviewer", "grade": 2}, {"doc": "debugger", "grade": 1}]}
+{"id": "q018", "query": "find root cause of a crash or wrong output", "relevant": [{"doc": "debugger", "grade": 2}, {"doc": "reviewer", "grade": 1}]}
+{"id": "q019", "query": "overlay for performance-sensitive Rust work with a latency budget", "relevant": [{"doc": "rust-perf", "grade": 2}, {"doc": "braind-conventions", "grade": 1}]}
+{"id": "q020", "query": "braind-specific coding conventions for write paths and kind contracts", "relevant": [{"doc": "braind-conventions", "grade": 2}, {"doc": "rust-perf", "grade": 1}]}
+{"id": "q021", "query": "research role that synthesizes cited answers from multiple sources", "relevant": [{"doc": "analyst", "grade": 2}, {"doc": "think", "grade": 1}]}
+{"id": "q022", "query": "agentic persona that produces cited evidence trails not code", "relevant": [{"doc": "analyst", "grade": 2}, {"doc": "reviewer", "grade": 1}]}
+{"id": "q023", "query": "how do I follow dependency edges between records", "relevant": [{"doc": "think", "grade": 2}, {"doc": "learn", "grade": 1}]}
+{"id": "q024", "query": "envelopes budget_tokens cursor paging", "relevant": [{"doc": "think", "grade": 2}]}
+{"id": "q025", "query": "evidence obligation for a fact kind record", "relevant": [{"doc": "learn", "grade": 2}, {"doc": "braind-conventions", "grade": 1}]}
+{"id": "q026", "query": "session working set versus registry", "relevant": [{"doc": "brains", "grade": 2}, {"doc": "dev", "grade": 1}]}
+{"id": "q027", "query": "distill NotebookLM research into seed records", "relevant": [{"doc": "seed", "grade": 2}, {"doc": "analyst", "grade": 1}]}
+{"id": "q028", "query": "what happens when you forget a record that other records link to", "relevant": [{"doc": "forget", "grade": 2}, {"doc": "relearn", "grade": 1}]}
+{"id": "q029", "query": "patch versus supersede decision", "relevant": [{"doc": "relearn", "grade": 2}, {"doc": "learn", "grade": 1}]}
+{"id": "q030", "query": "maintenance cadence for each hygiene job", "relevant": [{"doc": "dream", "grade": 1}, {"doc": "observe", "grade": 1}, {"doc": "reground", "grade": 1}, {"doc": "dedupe", "grade": 1}, {"doc": "prune", "grade": 1}, {"doc": "synthesize", "grade": 1}, {"doc": "promote", "grade": 1}, {"doc": "deepen", "grade": 1}]}
+{"id": "q031", "query": "how does the brain keep its knowledge fresh and trustworthy over time", "relevant": [{"doc": "reground", "grade": 1}, {"doc": "prune", "grade": 1}, {"doc": "dream", "grade": 1}, {"doc": "synthesize", "grade": 1}]}
+{"id": "q032", "query": "what confidence should newly written records start at", "relevant": [{"doc": "learn", "grade": 1}, {"doc": "seed", "grade": 1}]}
+{"id": "q033", "query": "when should an agent write back to memory instead of just searching", "relevant": [{"doc": "think", "grade": 1}, {"doc": "learn", "grade": 1}]}

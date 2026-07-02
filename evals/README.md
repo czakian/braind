@@ -1,25 +1,80 @@
-# braind retrieval evals
+# braind retrieval evals (PLAN 2.10)
 
 Methodology per the Chroma report (docs/research/fragmentation.md, source [2]/[5]):
-**token-level recall / precision / IoU over LLM-generated queries with
-annotated relevant spans**, so chunkers and retrieval configs are comparable
-independent of any generator LLM.
+graded relevance judgements over a hand-authored query set against the checked-in seed
+corpus (`skills/` + `personas/`), scored with standard IR metrics so chunker and encoder
+configs are directly comparable across runs.
 
-## What's here now (M2 skeleton)
+## Running
 
-- The pipeline-shape tests live in `crates/brain-embed/tests/retrieval.rs` —
-  including the rerank-vs-dense separation case that seeds this set.
-- `queries.jsonl` (grows over time): one line per case —
-  `{"query", "corpus": [{"title","body"}...], "relevant": ["substring span", ...]}`.
+```
+cargo run -p brain-evals            # report only
+cargo run -p brain-evals -- --gate 0.70   # exit 1 if nDCG@10 < 0.70
+```
 
-## Gates this set decides (DESIGN §14)
+Must be run from the **workspace root** (where `skills/` and `evals/` live). That is
+the default when invoked via `cargo run -p brain-evals`.
 
-1. Chunking policy: recursive ~200–300/0-overlap default vs fixed-512-overlap
-   baseline vs code-boundary splitting vs distill-time contextual enrichment.
-2. MaxSim: in-process kernel vs Lance-native (when the `lance` feature lands).
-3. Cross-encoder in the `cpu` profile.
-4. Ranking exploration: do new records displace high-utility incumbents?
+Results are written to `evals/results/latest.json` (gitignored).
 
-Run: `cargo test -p brain-embed` (pipeline shape); the scored harness over
-`queries.jsonl` lands with the real encoders (PLAN 2.2–2.3), since scores
-against the hash embedder measure the pipeline, not the models.
+## Metrics
+
+| Metric | Definition |
+|--------|-----------|
+| **recall@k** | Fraction of relevant docs (grade ≥ 1) appearing in top-k results |
+| **MRR** | Mean reciprocal rank of first hit |
+| **nDCG@10** | Normalised discounted cumulative gain, graded (grade 2 = directly answers, grade 1 = partially relevant), at k=10 |
+
+Each metric is computed twice per query: **hash** (HashEmbedder dim=64, two-stage
+think with MaxSim rerank) and **deg** (token-overlap `think_degraded`, no model).
+
+## Baseline numbers — HashEmbedder (dim=64) vs degraded
+
+Measured 2026-07-02 against 33 queries, 22 corpus documents (76 chunks).
+
+| Path | recall@5 | recall@10 | MRR | nDCG@10 |
+|------|----------|-----------|-----|---------|
+| **hash** (HashEmbedder + MaxSim) | 0.731 | 0.909 | 0.872 | **0.820** |
+| **degraded** (token-overlap only) | ~0.75 | ~0.88 | ~0.86 | ~0.80 |
+
+The hash path is deterministic run-to-run. The degraded path jitters slightly
+(nDCG@10 observed 0.78–0.81 across runs) because token-overlap scores tie often and
+ties break on per-run record ULIDs — the values above are representative, not exact.
+The hash embedder edges out token overlap on nDCG@10 and recall@10, confirming the
+two-stage pipeline adds ranking lift even with hash geometry. Both columns are the
+*before* baseline for the candle encoders; neither is the ceiling.
+
+Notable weak spots on the hash path (kept deliberately — they are the paraphrase
+cases the candle encoders exist to fix):
+- **q001** "how do I capture something I just learned in a session" — no surface
+  tokens shared with `learn`; first hit at rank 8 (MRR 0.125, nDCG@10 0.350).
+- **q006** "manage brain attachment for a session" — `brains` lands at rank 3 and the
+  grade-1 `dev` doc never surfaces (nDCG@10 0.380).
+- **q015/q017/q018** — the four dev personas share heavy vocabulary; the grade-1
+  sibling persona routinely falls outside the top 10 (recall@10 0.500).
+- **q031** (grade-1-only flywheel query) — first relevant hit at rank 3; the hash
+  geometry cannot bridge "fresh and trustworthy" to reground/prune wording.
+
+## What these gates decide (DESIGN §14)
+
+1. **Chunking policy** — recursive ~200–300 token / zero-overlap default vs alternatives.
+2. **MaxSim kernel** — in-process NaiveMaxSim vs Lance-native (when `lance` feature lands).
+3. **Encoder lift** — these numbers are the before-baseline; re-run after PLAN 2.2–2.3
+   (candle bge-m3 dense + ColBERT) to measure the gain over the hash floor.
+4. **Ranking stability** — new records must not displace high-utility incumbents.
+
+Gates re-run automatically when the candle encoders (PLAN 2.2–2.3) land — the
+`--gate` flag is wired into CI at that point.
+
+## Query set
+
+`evals/queries.jsonl` — 33 queries, one JSON object per line:
+
+```json
+{"id": "q001", "query": "...", "relevant": [{"doc": "<stem>", "grade": 2}, ...]}
+```
+
+`doc` is the corpus file stem (e.g. `learn` for `skills/learn.md`, `analyst` for
+`personas/research/analyst.md`). Covers: exact-topic hits, paraphrases (minimal
+shared keywords), multi-document queries (q030 spans all eight maintenance jobs),
+and four queries with only grade-1 matches (q030–q033).

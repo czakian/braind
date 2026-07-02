@@ -3,8 +3,10 @@
 //! thin JSON-RPC shell around `call_tool`, per §7.2's "protocol confined
 //! to one module" rule (inverted: tools know nothing of the protocol).
 
+use std::path::Path;
 use std::sync::Arc;
 
+use brain_core::config::{BrainConfig, BrainManifest};
 use brain_core::error::{BrainError, Result};
 use brain_core::export::{
     export_brain, import_brain, Audience, ExportOptions, ImportMode, TierFilter,
@@ -32,6 +34,16 @@ fn strings(v: &Value, k: &str) -> Vec<String> {
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default()
+}
+
+/// Record ids arrive both bare and as the `brain:ulid` refs think returns
+/// (§5.6) — accept either everywhere an id is taken.
+fn parse_id(raw: &str) -> Result<RecordId> {
+    raw.rsplit(':')
+        .next()
+        .unwrap_or(raw)
+        .parse()
+        .map_err(|_| BrainError::InvalidConfig(format!("bad record id {raw:?}")))
 }
 
 fn parse_kind(k: &str) -> Result<Kind> {
@@ -127,9 +139,41 @@ pub async fn call_tool(
 async fn attach_brains(state: &Arc<AppState>, args: &Value) -> Result<Value> {
     let mut brains = strings(args, "brains");
     if brains.is_empty() {
-        // auto: attach configured defaults that exist (§8.2 level 3).
+        // §8.2 discovery: walk up from cwd to the repo's .braind/brain.toml
+        // and attach that brain plus its declared attach list. A committed
+        // brain.toml naming an unregistered brain is the auto-create
+        // declaration (§8.5) when policy allows.
+        if let Some(cwd) = s(args, "cwd") {
+            let mut dir = Some(std::path::PathBuf::from(&cwd));
+            while let Some(d) = dir {
+                let bt = d.join(".braind").join("brain.toml");
+                if let Ok(raw) = std::fs::read_to_string(&bt) {
+                    if let Ok(cfg) = BrainConfig::from_toml(&raw) {
+                        if state.registry.get(&cfg.name).await.is_err()
+                            && state.config.registry.auto_create
+                        {
+                            state
+                                .registry
+                                .create(&cfg.name, cfg.scope, cfg.parent.clone())
+                                .await?;
+                        }
+                        if state.registry.get(&cfg.name).await.is_ok() {
+                            brains.push(cfg.name.clone());
+                        }
+                        for a in &cfg.attach {
+                            if !brains.contains(a) && state.registry.get(a).await.is_ok() {
+                                brains.push(a.clone());
+                            }
+                        }
+                    }
+                    break;
+                }
+                dir = d.parent().map(|p| p.to_path_buf());
+            }
+        }
+        // Configured global defaults (§8.2), deduped after discovery.
         for b in &state.config.defaults.attach {
-            if state.registry.get(b).await.is_ok() {
+            if !brains.contains(b) && state.registry.get(b).await.is_ok() {
                 brains.push(b.clone());
             }
         }
@@ -183,8 +227,8 @@ async fn learn(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -
         record.tier = Tier::Seed;
     }
 
-    // Near-duplicate gate (§9): exact-title check at v0; cosine gate lands
-    // with persistent vectors.
+    // Near-duplicate gate (§9): exact title always; cosine ≥0.95 against
+    // the target brain's chunk vectors when an embedder is live.
     {
         let snap = brain.snapshot().await?;
         if let Some(dup) = snap
@@ -193,7 +237,30 @@ async fn learn(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -
             .iter()
             .find(|r| !r.tombstone && r.title == record.title)
         {
-            return Ok(json!({"duplicate_of": dup.id.to_string()}));
+            return Ok(json!({"duplicate_of": dup.id.to_string(), "gate": "title"}));
+        }
+    }
+    if let Some(emb) = state.embedder.as_deref() {
+        if let Ok(qv) = emb
+            .embed_query(&format!("{} {}", record.title, record.body))
+            .await
+        {
+            let idx = state.index_for(std::slice::from_ref(&brain_name)).await?;
+            let best = idx
+                .chunks
+                .iter()
+                .filter(|c| !c.dense.is_empty())
+                .map(|c| (c.record, cosine(&qv, &c.dense)))
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((rid, cos)) = best {
+                if cos >= 0.95 {
+                    return Ok(json!({
+                        "duplicate_of": rid.to_string(),
+                        "gate": "cosine",
+                        "similarity": cos,
+                    }));
+                }
+            }
         }
     }
 
@@ -234,7 +301,7 @@ async fn think(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -
         budget_tokens: args.get("budget_tokens").and_then(Value::as_u64).map(|b| b as usize),
         offset: args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize,
     };
-    let resp = retrieval::think(&idx, &state.embedder, &state.embedder, &targs)
+    let resp = retrieval::think_or_degraded(&idx, state.embedder.as_deref(), state.encoder.as_deref(), &targs)
         .await
         .map_err(|e| BrainError::InvalidConfig(format!("think: {e}")))?;
 
@@ -246,10 +313,7 @@ async fn think(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -
 async fn expand(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
     let sess = require(session)?;
     let idx = state.index_for(&sess.brains).await?;
-    let id: RecordId = s(args, "id")
-        .ok_or_else(|| BrainError::InvalidConfig("id required".into()))?
-        .parse()
-        .map_err(|_| BrainError::InvalidConfig("bad record id".into()))?;
+    let id = parse_id(&s(args, "id").ok_or_else(|| BrainError::InvalidConfig("id required".into()))?)?;
 
     let view = match s(args, "view").as_deref() {
         Some("outline") => expand_outline(&idx, id),
@@ -272,10 +336,7 @@ async fn expand(state: &Arc<AppState>, session: Option<&Session>, args: &Value) 
 
 async fn relearn(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
     let sess = require(session)?;
-    let id: RecordId = s(args, "id")
-        .ok_or_else(|| BrainError::InvalidConfig("id required".into()))?
-        .parse()
-        .map_err(|_| BrainError::InvalidConfig("bad record id".into()))?;
+    let id = parse_id(&s(args, "id").ok_or_else(|| BrainError::InvalidConfig("id required".into()))?)?;
     let (brain, mut record) = find_record(state, &sess.brains, id).await?;
 
     if let Some(new) = args.get("supersede_with") {
@@ -320,10 +381,7 @@ async fn relearn(state: &Arc<AppState>, session: Option<&Session>, args: &Value)
 
 async fn forget(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
     let sess = require(session)?;
-    let id: RecordId = s(args, "id")
-        .ok_or_else(|| BrainError::InvalidConfig("id required".into()))?
-        .parse()
-        .map_err(|_| BrainError::InvalidConfig("bad record id".into()))?;
+    let id = parse_id(&s(args, "id").ok_or_else(|| BrainError::InvalidConfig("id required".into()))?)?;
     let (brain, mut record) = find_record(state, &sess.brains, id).await?;
     let hard = args.get("hard").and_then(Value::as_bool).unwrap_or(false);
     record.tombstone = true;
@@ -340,9 +398,7 @@ async fn feedback(state: &Arc<AppState>, session: Option<&Session>, args: &Value
     let outcome = s(args, "outcome").ok_or_else(|| BrainError::InvalidConfig("outcome required".into()))?;
     let mut updated = Vec::new();
     for id_str in strings(args, "ids") {
-        let id: RecordId = id_str
-            .parse()
-            .map_err(|_| BrainError::InvalidConfig(format!("bad id {id_str:?}")))?;
+        let id = parse_id(&id_str)?;
         let (brain, mut record) = find_record(state, &sess.brains, id).await?;
         record.utility = retrieval::utility_update(record.utility, &outcome, 0.3);
         if outcome != "used" {
@@ -415,7 +471,7 @@ async fn brain_status(state: &Arc<AppState>, args: &Value) -> Result<Value> {
         *e = json!(e.as_u64().unwrap_or(0) + 1);
     }
     let (seq, hash) = brain.journal_head().await;
-    Ok(json!({
+    let mut out = json!({
         "brain": name,
         "records": all.len(),
         "live": all.iter().filter(|r| !r.tombstone).count(),
@@ -425,7 +481,21 @@ async fn brain_status(state: &Arc<AppState>, args: &Value) -> Result<Value> {
         "by_kind": by_kind,
         "version": brain.version().await,
         "journal_head": {"seq": seq - 1, "hash": hash},
-    }))
+    });
+    // Include manifest summary when present (§5.5 region manifests/leads).
+    if let Some(m) = read_manifest(&brain.dir) {
+        out["manifest"] = json!({
+            "record_count": m.record_count,
+            "tombstones": m.tombstones,
+            "top_topics": m.top_topics,
+            "top_tags": m.top_tags,
+            "has_centroid": m.centroid.is_some(),
+            "centroid_dim": m.centroid.as_ref().map(|v| v.len()),
+            "encoder": m.encoder,
+            "refreshed_at": m.refreshed_at,
+        });
+    }
+    Ok(out)
 }
 
 async fn export(state: &Arc<AppState>, _session: Option<&Session>, args: &Value) -> Result<Value> {
@@ -461,13 +531,41 @@ async fn import(state: &Arc<AppState>, session: Option<&Session>, args: &Value) 
     Ok(json!({"added": rep.added, "updated": rep.updated, "tombstoned": rep.tombstoned, "skipped": rep.skipped}))
 }
 
-/// v0 manifest similarity: topic overlap between the query terms and each
-/// unattached brain's topic vocabulary (real centroid manifests land with
-/// the synthesize job, Phase 4+).
+/// Read the manifest written by `refresh_manifest` (§5.5).
+fn read_manifest(brain_dir: &Path) -> Option<BrainManifest> {
+    let bytes = std::fs::read(brain_dir.join("manifest.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if na < 1e-8 || nb < 1e-8 { 0.0 } else { dot / (na * nb) }
+}
+
+/// Rank unattached brains by region-manifest centroid similarity (§8.5,
+/// §5.5). When the embedder is live and the candidate brain's manifest has a
+/// centroid with a MATCHING encoder id (§5.1: geometries never mix), rank by
+/// `0.7 * cosine(query, centroid) + 0.3 * vocab_overlap`. Fall back to pure
+/// vocab overlap per-brain when centroid is absent or the encoder mismatches.
+/// Each suggestion carries `ranking_signal: "centroid" | "vocab"`.
 async fn suggest_brains(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
     let sess = require(session)?;
     let query = s(args, "query").or_else(|| s(args, "task")).unwrap_or_default().to_lowercase();
-    let terms: Vec<&str> = query.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    let terms: Vec<&str> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    // Embed the query once if the embedder is available.
+    let query_vec: Option<Vec<f32>> = if let Some(emb) = state.embedder.as_deref() {
+        emb.embed_query(&query).await.ok()
+    } else {
+        None
+    };
+    let embedder_id = state.embedder.as_ref().map(|e| e.id().clone());
+
     let mut out = Vec::new();
     for name in state.registry.list().await {
         if sess.brains.contains(&name) {
@@ -475,6 +573,8 @@ async fn suggest_brains(state: &Arc<AppState>, session: Option<&Session>, args: 
         }
         let brain = state.registry.get(&name).await?;
         let snap = brain.snapshot().await?;
+
+        // Vocabulary overlap score (title + topics, as v0).
         let mut vocab = String::new();
         for r in snap.scan().await? {
             vocab.push_str(&r.topics.join(" "));
@@ -483,11 +583,34 @@ async fn suggest_brains(state: &Arc<AppState>, session: Option<&Session>, args: 
             vocab.push(' ');
         }
         let hits = terms.iter().filter(|t| vocab.contains(*t)).count();
-        if hits > 0 {
+        let vocab_score = hits as f32 / terms.len().max(1) as f32;
+
+        // Try centroid ranking if the query is embedded and the manifest's
+        // centroid was produced by the same encoder (§5.1 geometry guard).
+        let manifest = read_manifest(&brain.dir);
+        let (score, ranking_signal) = match (&query_vec, &embedder_id, &manifest) {
+            (Some(qv), Some(eid), Some(m))
+                if m.centroid.is_some() && m.encoder.as_ref() == Some(eid) =>
+            {
+                let centroid_score = cosine(qv, m.centroid.as_deref().unwrap());
+                (0.7 * centroid_score + 0.3 * vocab_score, "centroid")
+            }
+            _ => (vocab_score, "vocab"),
+        };
+
+        if score > 0.0 || hits > 0 {
+            let why = match ranking_signal {
+                "centroid" => format!(
+                    "centroid similarity {score:.3} (0.7×centroid + 0.3×vocab; {hits}/{} vocab terms)",
+                    terms.len()
+                ),
+                _ => format!("{hits}/{} query terms match this region's vocabulary", terms.len()),
+            };
             out.push(json!({
                 "brain": name,
-                "why": format!("{hits}/{} query terms match this region's vocabulary", terms.len()),
-                "score": hits as f32 / terms.len().max(1) as f32,
+                "why": why,
+                "score": score,
+                "ranking_signal": ranking_signal,
             }));
         }
     }

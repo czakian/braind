@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Real encoders (PLAN 2.2–2.3); the default build serves hash/degraded only.
+candle = ["brain-embed/candle"]
+cuda = ["brain-embed/cuda"]
+
 [dependencies]
 axum = "0.8.9"
 brain-core.workspace = true

@@ -75,6 +75,21 @@ impl Default for ExportOptions {
 /// markdown/ (per-topic human audit view).
 pub async fn export_brain(brain: &Brain, out_dir: &Path, opts: &ExportOptions) -> Result<ExportManifest> {
     fs::create_dir_all(out_dir)?;
+    // A reused out_dir must not keep a previous export's artifacts: a repo
+    // export over an old host export would leave full-fidelity journal
+    // segments behind the §11.2 privacy boundary.
+    for f in ["manifest.json", "records.jsonl", "tombstones.jsonl"] {
+        let p = out_dir.join(f);
+        if p.exists() {
+            fs::remove_file(&p)?;
+        }
+    }
+    for d in ["journal", "markdown"] {
+        let p = out_dir.join(d);
+        if p.exists() {
+            fs::remove_dir_all(&p)?;
+        }
+    }
     let snap = brain.snapshot().await?;
     let all = snap.scan().await?;
 
@@ -347,6 +362,7 @@ mod tests {
                 reference: "src/lib.rs@abc".into(),
                 note: None,
                 expect: None,
+                interactive_ok: false,
             }],
             0.8,
             Origin::default(),
@@ -390,6 +406,32 @@ mod tests {
         let rep2 = import_brain(&b, out.path(), ImportMode::Merge, actor()).await.unwrap();
         assert_eq!(rep2.added + rep2.updated + rep2.tombstoned, 0);
         assert_eq!(rep2.skipped, 2);
+    }
+
+    /// §11.2 privacy boundary on a reused out_dir: a repo export over an
+    /// old host export must not leave the host journal (full record
+    /// states) behind.
+    #[tokio::test]
+    async fn repo_export_clears_stale_host_artifacts() {
+        let root = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let reg = BrainRegistry::open(root.path()).await.unwrap();
+        let a = reg.create("perf", BrainScope::Global, None).await.unwrap();
+        a.apply(Op::Learn, actor(), None, record("perf", "one", &["t"]), Utc::now())
+            .await
+            .unwrap();
+
+        export_brain(&a, out.path(), &ExportOptions::default()).await.unwrap();
+        assert!(out.path().join("journal").is_dir());
+
+        export_brain(
+            &a,
+            out.path(),
+            &ExportOptions { audience: Audience::Repo, ..Default::default() },
+        )
+        .await
+        .unwrap();
+        assert!(!out.path().join("journal").exists(), "stale host journal survived");
     }
 
     #[tokio::test]
@@ -446,6 +488,7 @@ mod tests {
             reference: "~/.claude/projects/x.jsonl#L42".into(),
             note: None,
             expect: None,
+            interactive_ok: false,
         });
         brain.apply(Op::Learn, actor(), None, public.clone(), Utc::now()).await.unwrap();
         brain.apply(Op::Learn, actor(), None, private.clone(), Utc::now()).await.unwrap();

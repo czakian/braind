@@ -7,14 +7,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use brain_core::brain::BrainRegistry;
-use brain_core::config::Config;
+use brain_core::config::{Config, EmbedBackend};
 use brain_core::error::{BrainError, Result};
 use brain_core::record::BrainId;
 use brain_core::store::Version;
 use brain_embed::hash_embed::HashEmbedder;
 use brain_embed::retrieval::Index;
+use brain_embed::vectors::{build_index_cached, VectorCache};
+use brain_embed::{Embedder, LateInteractionEncoder};
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 /// A braind session (§3.4/§8.3): attach set + write target. Deliberately
 /// not an MCP transport session (§7.2) — shared across connections.
@@ -31,15 +33,40 @@ struct SessionFile {
     sessions: BTreeMap<String, Session>,
 }
 
+/// A scoped maintenance token (§7.3): the job's write surface, hard expiry.
+/// Deliberately not persisted — a daemon restart invalidates outstanding
+/// tokens and the job simply re-runs at its next cadence.
+#[derive(Debug, Clone)]
+pub struct JobScope {
+    pub job: String,
+    pub brains: Vec<BrainId>,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// How a bearer token resolved: the host token (full surface) or a live
+/// job scope.
+pub enum AuthLevel {
+    Full,
+    Job(JobScope),
+}
+
 pub struct AppState {
     pub home: PathBuf,
     pub config: Config,
     pub registry: BrainRegistry,
     pub token: String,
-    pub embedder: HashEmbedder,
+    /// None = degraded mode (§13.2): model unavailable, think falls back to
+    /// token overlap. Never silently swap geometries (§5.1).
+    pub embedder: Option<Arc<dyn Embedder>>,
+    pub encoder: Option<Arc<dyn LateInteractionEncoder>>,
     sessions: RwLock<BTreeMap<String, Session>>,
     /// Index cache keyed by attach-set signature + brain versions.
     index_cache: RwLock<Option<(String, Arc<Index>)>>,
+    /// Live scoped job tokens (§7.3), keyed by token string.
+    job_tokens: RwLock<BTreeMap<String, JobScope>>,
+    /// Persistent chunk vectors keyed by (model, content hash) — rebuilds
+    /// only embed new content; the cosine gates read stable vectors (§4).
+    vector_cache: Option<Mutex<VectorCache>>,
 }
 
 impl AppState {
@@ -53,15 +80,68 @@ impl AppState {
         let registry = BrainRegistry::open(home.join("brains")).await?;
         let token = load_or_create_token(&home)?;
         let sessions = load_sessions(&home)?;
+        let (embedder, encoder) = open_embed(&home, &config).await;
+        let vector_cache = embedder.as_ref().map(|e| {
+            let pin = e.id();
+            Mutex::new(VectorCache::open(
+                &home.join("vectors"),
+                &format!("{}@{}", pin.model, pin.revision),
+            ))
+        });
         Ok(Arc::new(Self {
             home,
             config,
             registry,
             token,
-            embedder: HashEmbedder::new(64),
+            embedder,
+            encoder,
             sessions: RwLock::new(sessions),
             index_cache: RwLock::new(None),
+            job_tokens: RwLock::new(BTreeMap::new()),
+            vector_cache,
         }))
+    }
+
+    /// Mint a scoped token for one job run (§7.3): allowed brains + expiry.
+    pub async fn mint_job_token(
+        &self,
+        job: &str,
+        brains: Vec<BrainId>,
+        ttl: std::time::Duration,
+    ) -> String {
+        let token = format!("bj_{}{}", ulid::Ulid::new(), ulid::Ulid::new());
+        self.job_tokens.write().await.insert(
+            token.clone(),
+            JobScope {
+                job: job.to_string(),
+                brains,
+                expires_at: chrono::Utc::now() + chrono::Duration::from_std(ttl).unwrap_or(chrono::Duration::minutes(15)),
+            },
+        );
+        token
+    }
+
+    /// Resolve a bearer token; expired job tokens are dropped on sight.
+    pub async fn auth(&self, bearer: &str) -> Option<AuthLevel> {
+        if bearer == self.token {
+            return Some(AuthLevel::Full);
+        }
+        let mut map = self.job_tokens.write().await;
+        match map.get(bearer) {
+            Some(scope) if scope.expires_at > chrono::Utc::now() => {
+                Some(AuthLevel::Job(scope.clone()))
+            }
+            Some(_) => {
+                map.remove(bearer);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Read a session without touching/expiring it (harvest scoping).
+    pub async fn session_peek(&self, id: &str) -> Option<Session> {
+        self.sessions.read().await.get(id).cloned()
     }
 
     pub async fn create_session(&self, brains: Vec<BrainId>, write_target: BrainId) -> Result<Session> {
@@ -90,7 +170,11 @@ impl AppState {
             return Err(BrainError::SessionExpired(id.to_string()));
         }
         s.touched_at = chrono::Utc::now();
-        Ok(s.clone())
+        let out = s.clone();
+        // Persist the touch: expiry is judged from disk after a restart, so
+        // an in-memory-only renewal would expire active sessions (§6).
+        persist_sessions(&self.home, &map)?;
+        Ok(out)
     }
 
     pub async fn update_session(&self, session: Session) -> Result<()> {
@@ -127,14 +211,63 @@ impl AppState {
                 records.push((name.clone(), r));
             }
         }
-        let idx = Arc::new(
-            Index::build(records, &self.embedder, &self.embedder)
-                .await
-                .map_err(|e| BrainError::InvalidConfig(format!("index build: {e}")))?,
-        );
+        let idx = match (&self.vector_cache, self.embedder.as_deref(), self.encoder.as_deref()) {
+            (Some(cache), Some(e), Some(enc)) => {
+                let mut cache = cache.lock().await;
+                let (idx, texts) = build_index_cached(records, e, enc, &mut cache)
+                    .await
+                    .map_err(|e| BrainError::InvalidConfig(format!("index build: {e}")))?;
+                if let Err(err) = cache.flush(texts.iter()) {
+                    tracing::warn!("vector cache flush failed (rebuild cost only): {err}");
+                }
+                Arc::new(idx)
+            }
+            (_, e, enc) => Arc::new(
+                Index::build(records, e, enc)
+                    .await
+                    .map_err(|e| BrainError::InvalidConfig(format!("index build: {e}")))?,
+            ),
+        };
         *self.index_cache.write().await = Some((sig, Arc::clone(&idx)));
         Ok(idx)
     }
+}
+
+type EmbedPair = (Option<Arc<dyn Embedder>>, Option<Arc<dyn LateInteractionEncoder>>);
+
+/// Select the embedding backend (PLAN 2.1–2.3). Failure to load a real
+/// model is *degraded*, never a crash and never a silent geometry swap.
+async fn open_embed(home: &Path, config: &Config) -> EmbedPair {
+    match config.embed.backend {
+        EmbedBackend::Hash => {
+            let h = Arc::new(HashEmbedder::new(64));
+            (Some(h.clone() as Arc<dyn Embedder>), Some(h as Arc<dyn LateInteractionEncoder>))
+        }
+        EmbedBackend::Candle => open_candle(home, config).await,
+    }
+}
+
+#[cfg(feature = "candle")]
+async fn open_candle(home: &Path, config: &Config) -> EmbedPair {
+    let cache = config
+        .embed
+        .model_cache
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("models"));
+    match brain_embed::candle_embed::load(&cache, config.embed.device.as_deref()).await {
+        Ok(m) => (Some(m.embedder), Some(m.encoder)),
+        Err(e) => {
+            tracing::warn!("candle models unavailable ({e}); think degrades (§13.2)");
+            (None, None)
+        }
+    }
+}
+
+#[cfg(not(feature = "candle"))]
+async fn open_candle(_home: &Path, _config: &Config) -> EmbedPair {
+    tracing::warn!("config wants embed.backend=candle but this daemon was built without the `candle` feature; think degrades (§13.2)");
+    (None, None)
 }
 
 fn load_or_create_token(home: &Path) -> Result<String> {

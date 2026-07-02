@@ -65,7 +65,7 @@ All 🦴. Nothing is delegable until this compiles.
 | 2.5 | 🦴 MaxSim kernel + `Reranker`; ColBERT doc encoding at write time | §5.3; swap point for Lance-native later |
 | 2.6 | 🔀 Envelopes, `budget_tokens`, cursor paging (spine: contract + version pinning; delegate: assembly/truncation) | §5.6 |
 | 2.7 | 🤖 `expand` (outline/section/chunk-neighbors/dependencies) + `within` scoped search | contracts from 2.6; §5.6 |
-| 2.8 | 🤖 Chunker per research spec — **blocked on the fragmentation research report** | breadcrumbs + per-content-type tiers (§3.2) |
+| 2.8 | 🤖 Chunker per research spec (docs/research/fragmentation.md): recursive structure-aware ~200–300 tok, zero overlap; code at function boundaries; distill-time contextual enrichment hook | findings unverified — M2 eval (2.10) is the gate |
 | 2.9 | 🤖 BM25 degraded fallback + `vector = null` backfill queue | §13.2 |
 | 2.10 | 🤖 Eval harness skeleton in `evals/`: retrieval metrics (nDCG/recall@k), checked-in eval set | gates §14 decisions |
 

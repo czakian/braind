@@ -1,0 +1,13 @@
+[package]
+name = "braind"
+description = "braind daemon: MCP server, session registry, scheduler (Phase 3+)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+brain-core.workspace = true
+brain-embed.workspace = true
+tokio.workspace = true
+tracing.workspace = true

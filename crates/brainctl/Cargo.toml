@@ -1,0 +1,10 @@
+[package]
+name = "brainctl"
+description = "braind CLI: daemon control, brain CRUD, export/import, journal tools (Phase 1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+brain-core.workspace = true

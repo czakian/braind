@@ -50,7 +50,10 @@ to look is already done. The architect does not write the implementation:
   against the goal, attach the domain brains that bear on it, and record
   the attach set in the charter stub — every sub-session inherits it, and
   a run that never surveyed is a run rediscovering what a domain brain
-  already knew.
+  already knew. Beside the stub, materialize the dispatch template
+  (`plan/dispatch-template`): the Agentic contract's preamble filled in
+  for this run, so the orchestrator dispatches from a record instead of
+  from memory.
 - Research before charter. The first artifact is the research frontier —
   phase records (tag `phase/research`) naming what must be understood,
   which symbols and APIs need grounding, and where findings land — not a

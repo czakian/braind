@@ -34,7 +34,11 @@ into its own window.
    charter stub and **inherited by every dispatched sub-session** —
    executors, investigators, and the architect itself all work from the
    same brains. A sub-session attached to fewer brains than the run is
-   quietly blind to knowledge the run already paid for.
+   quietly blind to knowledge the run already paid for. Beside the
+   charter stub, the architect materializes the **dispatch template**
+   (`kind: procedure`, topics `plan/dispatch-template`): the dispatch
+   contract's preamble filled in for this run — attach set, focus brain,
+   plan brain name.
 3. **Plan for the plan.** The architect's first artifact is not a design —
    it is the **research frontier**: what must be understood before design
    is credible. Unknown subsystems, symbols and APIs to ground, domain
@@ -131,6 +135,22 @@ contract is how a run ends up with sub-agents that neither read nor
 write the blackboard: working from a pasted pack, learning nothing, and
 leaving the run's knowledge in transcripts that die with the session.
 
+The contract is also **materialized on the blackboard**: the run's
+`plan/dispatch-template` record (written with the charter stub, step 2)
+holds the preamble filled in for this run. Dispatching is `expand` the
+template plus append the run-specifics — never reconstruction from
+memory. Prompt-carried protocol has a half-life: dogfooding watched an
+orchestrator hold its improvised contract for twelve dispatches and
+then, post-compaction, regress to bare prompts with findings pasted in.
+The record cannot forget; the context provably can. Attach-set changes
+patch the template alongside the charter, so every later dispatch
+carries the current attach set by construction. And the gate backstops
+the whole layer: **a sub-agent return citing zero `brain:ulid` refs is
+ungateable** — it means the dispatch never delivered the blackboard;
+the cure is redispatch with the contract, never transcribing the
+agent's findings into the brain yourself (scribing burns exactly the
+root context whose exhaustion causes the next drift).
+
 ## The attach set is a living decision
 
 The survey at step 1 produced a hypothesis, not a contract. Between stages
@@ -154,9 +174,10 @@ unseeded brain is an empty region that answers nothing; the seeding work
 is planned, dispatched, and gated like any other phase.
 
 Either way, the change lands by patching the charter's attach set via
-`relearn` — the charter is the single source of truth for what
-sub-sessions attach, so updating it is what makes inheritance deliver the
-new brain to every subsequent dispatch. Sessions dispatched under the old
+`relearn` — and the `plan/dispatch-template` record in the same breath —
+the charter is the single source of truth for what sub-sessions attach,
+and the template is how dispatches read it, so updating both is what
+makes inheritance deliver the new brain to every subsequent dispatch. Sessions dispatched under the old
 set get the delta at resume or gate time; nobody finishes a run blind to
 a brain the run acquired halfway through.
 

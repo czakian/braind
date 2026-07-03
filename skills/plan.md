@@ -54,6 +54,13 @@ starts.
   One record; the phase records `requires`-link to it. It starts as a
   **stub** (goal + attach set) when the plan brain is created, and is
   written in full only after the research frontier lands.
+- **Dispatch template** (`kind: procedure`, topics
+  `plan/dispatch-template`, one per run): the Agentic playbook's dispatch
+  preamble filled in for this run — attach set, focus brain, plan brain
+  name. Written beside the charter stub at survey time, patched whenever
+  the attach set changes. Every dispatch starts by `expand`ing it;
+  composing a dispatch from memory is how contract discipline decays
+  over a long run.
 - **Interface contracts** (`kind: decision`, topics `plan/contract`, one
   per boundary that more than one phase touches): the exact seam both
   sides build against — signatures, formats, file ownership, invariants.
@@ -183,7 +190,11 @@ itself triggers the async Codex review: the executor stays alive for the
 findings, fixes concessions in-footprint, commits the fixes, and only then
 reports. Where no hook fires, the executor invokes
 `/codex:adversarial-review` on its diff explicitly. Exiting with
-uncommitted work returns nothing gateable — the phase is not done. The
+uncommitted work returns nothing gateable — the phase is not done. A
+return citing zero `brain:ulid` refs is equally ungateable: the executor
+never touched the blackboard, which means the dispatch was malformed —
+redispatch with the contract delivered, never transcribe the agent's
+findings into the brain yourself. The
 orchestrator's gate then runs anyway; self-review reduces gate churn, it
 never substitutes for the gate. A returned phase passes the gate only in
 this order:

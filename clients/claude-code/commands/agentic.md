@@ -25,6 +25,12 @@ its system prompt, so your dispatch prompt only needs the
 run-specifics: persona title, attach set + focus brain, assignment
 `brain:ulid` ref, and the phase instructions.
 
+**Either way, materialize it:** at survey time the architect writes this
+template, filled in for the run, as a `plan/dispatch-template` record
+(`kind: procedure`) beside the charter stub. Compose later dispatches by
+`expand`ing that record — not from memory (prompt-carried protocol
+decays over a long run; patch the record when the attach set changes).
+
 **Fallback** (agent type not installed, or a non-Claude client): open
 **every** dispatch prompt — executor, investigator, architect — with
 this block, filled in:
@@ -105,7 +111,9 @@ transcripts, diffs, or research dumps into this window.
 6. **Drive the frontier.** Ready set = pending phases whose `requires` are all
    `status/done`. Dispatch one `dev/junior_dev` per ready phase (parallel phases
    in isolated worktrees), gate every return per the Plan playbook (commit range
-   → external review → conformance → done criteria), and record status tags +
+   → external review → conformance → done criteria; a return citing zero
+   `brain:ulid` refs is ungateable — redispatch with the contract, never
+   transcribe findings yourself), and record status tags +
    `commit/<short-sha>` via `relearn`. When an epic's dependencies approach
    done, dispatch the architect to decompose it against what execution has
    learned since. At every frontier transition, re-evaluate the attach set:

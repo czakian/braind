@@ -181,6 +181,8 @@ elif [ "$HOOKS" = 1 ]; then
   mkdir -p "$HOME/.claude/hooks"
   install -m755 "$REPO_ROOT/clients/claude-code/hooks/scripts/codex-review-on-commit.sh" \
                 "$REPO_ROOT/clients/claude-code/hooks/scripts/codex-plan-adversarial-review.sh" \
+                "$REPO_ROOT/clients/claude-code/hooks/scripts/braind-dispatch-guard.sh" \
+                "$REPO_ROOT/clients/claude-code/hooks/scripts/braind-postcompact-rearm.sh" \
                 "$HOME/.claude/hooks/"
   python3 - <<'PY'
 import json, os
@@ -193,6 +195,8 @@ hooks = cfg.setdefault("hooks", {})
 home = os.path.expanduser("~")
 commit = home + "/.claude/hooks/codex-review-on-commit.sh"
 plan = home + "/.claude/hooks/codex-plan-adversarial-review.sh"
+guard = home + "/.claude/hooks/braind-dispatch-guard.sh"
+rearm = home + "/.claude/hooks/braind-postcompact-rearm.sh"
 
 def ensure(event, matcher, entry):
     groups = hooks.setdefault(event, [])
@@ -216,6 +220,10 @@ changed |= ensure("PreToolUse", "ExitPlanMode", {
     "timeout": 900, "statusMessage": "Codex adversarial plan review…"})
 changed |= ensure("PostToolUse", "ExitPlanMode", {
     "type": "command", "command": plan + " reset", "timeout": 10})
+changed |= ensure("PreToolUse", "Agent|Task", {
+    "type": "command", "command": guard, "timeout": 10})
+changed |= ensure("SessionStart", "compact", {
+    "type": "command", "command": rearm, "timeout": 10})
 if changed:
     with open(path, "w") as f:
         json.dump(cfg, f, indent=2, ensure_ascii=False)

@@ -36,11 +36,13 @@ seeded before they hit it.
   client's blackboard-bound agent type when one is installed
   (`subagent_type: "braind-agent"` on Claude Code — the standing rules
   ride its system prompt, your prompt carries the run-specifics), and
-  otherwise compose every dispatch from the Agentic playbook's dispatch
-  contract (the brains tools and how to call them, the attach set
-  spelled out, the persona fetched from the personas brain, the
-  assignment as a `brain:ulid` ref, the grounding tools, the
-  knowledge-verb rules, the return shape). A
+  otherwise compose every dispatch from the run's
+  `plan/dispatch-template` record — `expand` it and append the
+  run-specifics, never reconstruct the contract from memory:
+  prompt-carried protocol decays over a long run; the record cannot.
+  (The template holds the Agentic contract filled in for this run — the
+  brains tools and how to call them, the attach set, the persona fetch,
+  the grounding tools, the knowledge-verb rules, the return shape.) A
   sub-agent knows exactly what its prompt tells it; one told only to
   *write* findings works blind to every record already on the
   blackboard. A sub-session attached to fewer brains than the run is
@@ -51,7 +53,12 @@ seeded before they hit it.
   the session.
 - A phase is not done because the executor said so. The gate operates on
   the phase's commit range (`plan--<slug> phase-N:` messages) — a return
-  with no commit is ungateable and goes straight back. The gate, in order:
+  with no commit is ungateable and goes straight back, and so is a
+  return citing zero `brain:ulid` refs: the executor never touched the
+  blackboard, so the dispatch was malformed — redispatch with the
+  contract delivered; never transcribe an agent's findings into the
+  brain yourself, that scribing burns the root context whose exhaustion
+  causes the next drift. The gate, in order:
   external review on the diff (e.g. `/codex:review`) with conceded findings
   fixed or redispatched → plan-conformance (the diff implements *this*
   phase, not an adjacent improvement) → done criteria and testing
@@ -80,8 +87,9 @@ seeded before they hit it.
   without a domain brain, a repo without a project brain — create the
   brain and schedule its seeding as a research phase, because an unseeded
   brain answers nothing. Every change patches the charter's attach set
-  via `relearn`; that is what delivers it to every subsequent dispatch,
-  and in-flight sessions get the delta at resume or gate time.
+  via `relearn` — and the `plan/dispatch-template` record with it; that
+  is what delivers it to every subsequent dispatch, and in-flight
+  sessions get the delta at resume or gate time.
 - Escalate, don't improvise: a discovery that invalidates a phase, a
   contract, or the plan's shape goes to the architect. You may mark
   dependents `status/blocked` meanwhile; you do not redesign.

@@ -26,25 +26,25 @@ fn tool_catalog() -> Value {
         })
     };
     json!([
-        t("attach_brains", "Attach brains to a new braind session; returns session_id (set X-Braind-Session). Empty brains = §8.2 discovery: cwd repo-walk to .braind/brain.toml (auto-created per policy), then configured defaults.",
+        t("attach_brains", "Attach brains to a new braind session; returns session_id (set X-Braind-Session). Static-header clients that can't set it work sessionless: think takes explicit brains, learn takes brain=, and brain:ulid refs carry their own scope. Empty brains = §8.2 discovery: cwd repo-walk to .braind/brain.toml (auto-created per policy), then configured defaults.",
           json!({"brains": {"type": "array", "items": {"type": "string"}}, "write_target": {"type": "string"}, "cwd": {"type": "string"}}), json!([])),
         t("detach_brains", "Remove brains from the session attach set.",
           json!({"brains": {"type": "array", "items": {"type": "string"}}}), json!(["brains"])),
         t("learn", "Write a knowledge record to the session write target (or brain=). Kinds are contracts: missing evidence lands needs_evidence at reduced confidence.",
           json!({"title": {"type": "string"}, "body": {"type": "string"}, "kind": {"type": "string"}, "topics": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "evidence": {"type": "array"}, "links": {"type": "array"}, "brain": {"type": "string"}, "confidence": {"type": "number"}, "tier": {"type": "string"}}),
           json!(["title", "body"])),
-        t("think", "Two-stage retrieval across attached brains. Returns budget-capped envelopes with leads, coverage, cursor paging.",
-          json!({"query": {"type": "string"}, "n": {"type": "integer"}, "filter": {"type": "object"}, "within": {"type": "object"}, "budget_tokens": {"type": "integer"}, "cursor": {"type": "integer"}, "include_stale": {"type": "boolean"}, "brains": {"type": "array", "items": {"type": "string"}}}),
+        t("think", "Two-stage retrieval across attached brains (or explicit brains= — no session needed). Returns budget-capped envelopes with leads, coverage, cursor paging. focus= names a searched brain to get advisory drift telemetry: signal leading|trailing|absent plus score margin — rank-based, never a gate.",
+          json!({"query": {"type": "string"}, "n": {"type": "integer"}, "filter": {"type": "object"}, "within": {"type": "object"}, "budget_tokens": {"type": "integer"}, "cursor": {"type": "integer"}, "include_stale": {"type": "boolean"}, "brains": {"type": "array", "items": {"type": "string"}}, "focus": {"type": "string"}}),
           json!(["query"])),
-        t("expand", "Progressive disclosure into one record: view=outline|dependencies, section=..., or chunk neighbors.",
+        t("expand", "Progressive disclosure into one record: view=outline|dependencies, section=..., or chunk neighbors. brain:ulid ids work sessionless.",
           json!({"id": {"type": "string"}, "view": {"type": "string"}, "section": {"type": "string"}, "chunk": {"type": "integer"}, "n": {"type": "integer"}, "budget_tokens": {"type": "integer"}}),
           json!(["id"])),
-        t("relearn", "Patch a record in place ({patch}) or supersede it ({supersede_with}).",
+        t("relearn", "Patch a record in place ({patch}) or supersede it ({supersede_with}). brain:ulid ids work sessionless.",
           json!({"id": {"type": "string"}, "patch": {"type": "object"}, "supersede_with": {"type": "object"}, "reason": {"type": "string"}}),
           json!(["id"])),
         t("forget", "Tombstone (default) or hard-delete a record; the journal keeps the audit trail.",
           json!({"id": {"type": "string"}, "hard": {"type": "boolean"}, "reason": {"type": "string"}}), json!(["id"])),
-        t("feedback", "Report which records helped (used) or didn't (misleading|stale); drives the utility ranking prior.",
+        t("feedback", "Report which records helped (used) or didn't (misleading|stale); drives the utility ranking prior. brain:ulid ids work sessionless.",
           json!({"ids": {"type": "array", "items": {"type": "string"}}, "outcome": {"type": "string"}, "note": {"type": "string"}}),
           json!(["ids", "outcome"])),
         t("suggest_brains", "Rank unattached brains for a query/task — the widen move.",
@@ -102,6 +102,33 @@ fn scope_permits(scope: &JobScope, name: &str, args: &Value) -> Result<(), Strin
             }
             _ => Ok(()), // session-target writes: the session itself was scope-checked at attach
         },
+        // `brain:ulid` refs carry their own brain context (sessionless
+        // clients act on refs directly) — a prefixed ref must not let a job
+        // token write outside its grant.
+        "relearn" | "forget" | "feedback" => {
+            let refs = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .into_iter()
+                .chain(
+                    args.get("ids")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
+                        .unwrap_or_default(),
+                );
+            for r in refs {
+                if let Some((brain, _)) = r.rsplit_once(':') {
+                    if !in_scope(brain) {
+                        return Err(format!(
+                            "record ref {r:?} is outside this job's scope {:?}",
+                            scope.brains
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -143,7 +170,7 @@ pub async fn dispatch_scoped(
                     });
                 }
             }
-            match call_tool(state, session, name, &args).await {
+            match call_tool(state, session, scope.map(|s| s.job.as_str()), name, &args).await {
                 Ok(v) => Ok(json!({
                     "content": [{"type": "text", "text": v.to_string()}],
                     "structuredContent": v,

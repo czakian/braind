@@ -12,7 +12,7 @@ use brain_core::brain::Brain;
 use brain_core::config::BrainManifest;
 use brain_core::error::{BrainError, Result};
 use brain_core::journal::{Actor, Op};
-use brain_core::record::{Evidence, EvidenceType, Kind, Origin, Record, RecordId, Tier};
+use brain_core::record::{Evidence, EvidenceType, Kind, Link, LinkRel, Origin, Record, RecordId, RecordRef, Tier};
 use brain_core::store::Snapshot;
 use brain_core::taxonomy::{Taxonomy, Term};
 use brain_embed::Embedder;
@@ -534,10 +534,19 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
     }
 
     let snap = brain.snapshot().await?;
-    let existing_titles: Vec<String> = snap.scan().await?.iter().filter(|r| !r.tombstone).map(|r| r.title.clone()).collect();
+    let existing: BTreeMap<String, RecordId> = snap
+        .scan()
+        .await?
+        .iter()
+        .filter(|r| !r.tombstone)
+        .map(|r| (r.title.clone(), r.id))
+        .collect();
 
     let mut batch = Vec::new();
     let mut skipped = 0usize;
+    // Frontmatter link declarations, resolved after the whole batch exists:
+    // (batch index, rel, "brain:Title" | "Title") — see resolution below.
+    let mut pending_links: Vec<(usize, LinkRel, String)> = Vec::new();
     for path in &files {
         let content = std::fs::read_to_string(path)?;
         let (meta, body) = split_frontmatter(&content);
@@ -545,7 +554,7 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
             .get("title")
             .cloned()
             .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().to_string());
-        if existing_titles.contains(&title) {
+        if existing.contains_key(&title) {
             skipped += 1; // idempotent re-import
             continue;
         }
@@ -585,7 +594,72 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
                 .filter(|t| !t.is_empty())
                 .collect();
         }
+        // Rel-named frontmatter keys declare §3.3 edges by title (ULIDs
+        // don't exist at authoring time): `requires: ["toolbox:Think — …"]`.
+        for (key, rel) in [
+            ("requires", LinkRel::Requires),
+            ("produces", LinkRel::Produces),
+            ("part_of", LinkRel::PartOf),
+            ("see_also", LinkRel::SeeAlso),
+            ("contradicts", LinkRel::Contradicts),
+        ] {
+            if let Some(raw) = meta.get(key) {
+                for target in raw
+                    .trim_matches(['[', ']'])
+                    .split(',')
+                    .map(|t| t.trim().trim_matches(['"', '\'']).to_string())
+                    .filter(|t| !t.is_empty())
+                {
+                    pending_links.push((batch.len(), rel, target));
+                }
+            }
+        }
         batch.push(r);
+    }
+
+    // Resolve declared links: a `brain:` prefix naming a registered brain
+    // scopes the title lookup there; otherwise the whole string is a title
+    // in this brain (batch first, then already-imported records). Unresolved
+    // targets are reported, never silently dropped (§12.5).
+    let batch_ids: BTreeMap<String, RecordId> = batch.iter().map(|r| (r.title.clone(), r.id)).collect();
+    let mut foreign: BTreeMap<String, BTreeMap<String, RecordId>> = BTreeMap::new();
+    let mut unresolved: Vec<String> = Vec::new();
+    let mut linked = 0usize;
+    for (i, rel, target) in pending_links {
+        let (target_brain, title) = match target.split_once(':') {
+            Some((b, t)) if state.registry.get(b.trim()).await.is_ok() => {
+                (b.trim().to_string(), t.trim().to_string())
+            }
+            _ => (brain_name.to_string(), target.clone()),
+        };
+        let rid = if target_brain == brain_name {
+            batch_ids.get(&title).or_else(|| existing.get(&title)).copied()
+        } else {
+            if !foreign.contains_key(&target_brain) {
+                let b = state.registry.get(&target_brain).await?;
+                let snap = b.snapshot().await?;
+                let m = snap
+                    .scan()
+                    .await?
+                    .iter()
+                    .filter(|r| !r.tombstone)
+                    .map(|r| (r.title.clone(), r.id))
+                    .collect();
+                foreign.insert(target_brain.clone(), m);
+            }
+            foreign[&target_brain].get(&title).copied()
+        };
+        match rid {
+            Some(record) => {
+                batch[i].links.push(Link {
+                    rel,
+                    to: RecordRef { brain: target_brain, record },
+                    note: None,
+                });
+                linked += 1;
+            }
+            None => unresolved.push(target),
+        }
     }
 
     let imported = batch.len();
@@ -594,12 +668,18 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
             .apply_batch(Op::Import, job_actor("seed:corpus"), Some("import_corpus".into()), batch, Utc::now())
             .await?;
     }
-    Ok(json!({"imported": imported, "skipped": skipped, "files": files.len(), "tier": "seed"}))
+    Ok(json!({
+        "imported": imported, "skipped": skipped, "files": files.len(), "tier": "seed",
+        "links": linked, "unresolved_links": unresolved,
+    }))
 }
 
 fn collect_markdown(path: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<()> {
     if path.is_file() {
-        if path.extension().is_some_and(|e| e == "md") {
+        // READMEs document the corpus directory; they are not corpus.
+        if path.extension().is_some_and(|e| e == "md")
+            && !path.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("readme"))
+        {
             out.push(path.to_path_buf());
         }
         return Ok(());

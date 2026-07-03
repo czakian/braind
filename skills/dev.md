@@ -19,8 +19,9 @@ brains attach, and adopting one is the third leg of the attach-time triad — pu
      role(s) from the results, not just the top hit blindly — check that the mandate
      actually matches the task.
 
-2. **Compose base + overlays.** A base role (`dev/architect`, `dev/implementer`,
-   `dev/reviewer`, `dev/debugger`, `research/analyst`) stacks with overlays
+2. **Compose base + overlays.** A base role (`dev/architect`, `dev/orchestrator`,
+   `dev/junior_dev`, `dev/implementer`, `dev/reviewer`, `dev/debugger`,
+   `research/analyst`) stacks with overlays
    (`domain/rust-perf`, `project/braind-conventions`, …). `expand` each persona record
    to read its mandate, constraints, focus & priorities, and quality bar. **Composition
    rule:** overlays may narrow the mandate and add constraints; they can never widen what

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # braind installer — builds, installs, and starts the daemon on this host.
 #
-#   ./install.sh                 build + install + systemd unit + seed + register
+#   ./install.sh                 build + install + systemd unit + seed + register + hooks
 #   ./install.sh --no-seed       skip seeding toolbox/personas from this repo
 #   ./install.sh --no-register   skip `claude mcp add` registration
+#   ./install.sh --no-hooks      skip Claude Code review-hook install + codex plugin check
 #   ./install.sh --cpu           skip GPU auto-detect; hash-embed build
 #   PREFIX=~/.local ./install.sh binaries land in $PREFIX/bin (default ~/.local)
 #
@@ -18,11 +19,12 @@ PREFIX="${PREFIX:-$HOME/.local}"
 BIN="$PREFIX/bin"
 BRAIND_HOME="${BRAIND_HOME:-$HOME/.braind}"
 PORT=27246
-SEED=1 REGISTER=1 GPU=auto
+SEED=1 REGISTER=1 HOOKS=1 GPU=auto
 for arg in "$@"; do
   case "$arg" in
     --no-seed) SEED=0 ;;
     --no-register) REGISTER=0 ;;
+    --no-hooks) HOOKS=0 ;;
     --cpu) GPU=0 ;;
     *) echo "unknown flag: $arg" >&2; exit 2 ;;
   esac
@@ -145,6 +147,80 @@ else
       "headers": { "Authorization": "Bearer $TOKEN" }
   } } }
 SNIP
+fi
+
+# --- Claude Code command stubs (/think, /learn, /dev, /agentic, ...) ---
+# Each stub fetches its live playbook from the toolbox brain and embeds a
+# fallback copy, so a stale copy here only affects daemon-down behavior.
+if [ "$HOOKS" = 1 ]; then
+  mkdir -p "$HOME/.claude/commands"
+  install -m644 "$REPO_ROOT"/clients/claude-code/commands/*.md "$HOME/.claude/commands/"
+  echo "installed Claude Code command stubs -> ~/.claude/commands/"
+fi
+
+# --- Codex review hooks (the plan-execution flywheel's enforcement layer) ---
+# The architect/junior_dev personas call /codex:adversarial-review and the
+# orchestrator gate calls /codex:review; these hooks make the review posture
+# automatic for interactive sessions: every `git commit` gets an async Codex
+# review, and ExitPlanMode is gated by an adversarial plan review (fails
+# open when Codex is unavailable). Requires the codex@openai-codex plugin.
+if [ "$HOOKS" = 1 ] && command -v claude >/dev/null; then
+  mkdir -p "$HOME/.claude/hooks"
+  install -m755 "$REPO_ROOT/clients/claude-code/hooks/scripts/codex-review-on-commit.sh" \
+                "$REPO_ROOT/clients/claude-code/hooks/scripts/codex-plan-adversarial-review.sh" \
+                "$HOME/.claude/hooks/"
+  python3 - <<'PY'
+import json, os
+path = os.path.expanduser("~/.claude/settings.json")
+cfg = {}
+if os.path.exists(path):
+    with open(path) as f:
+        cfg = json.load(f)
+hooks = cfg.setdefault("hooks", {})
+home = os.path.expanduser("~")
+commit = home + "/.claude/hooks/codex-review-on-commit.sh"
+plan = home + "/.claude/hooks/codex-plan-adversarial-review.sh"
+
+def ensure(event, matcher, entry):
+    groups = hooks.setdefault(event, [])
+    for g in groups:
+        for h in g.get("hooks", []):
+            if entry["command"] == h.get("command"):
+                return False  # already wired
+    groups.append({"matcher": matcher, "hooks": [entry]})
+    return True
+
+changed = ensure("PostToolUse", "Bash", {
+    "type": "command", "command": commit, "if": "Bash(git commit*)",
+    "timeout": 900, "statusMessage": "Codex reviewing commit…",
+    "async": True, "asyncRewake": True,
+    "rewakeMessage": ("A Codex review of the commit just made has finished (output below). "
+                      "Present the findings to the user. This is review-only — do not start "
+                      "fixing anything unless the user asks."),
+    "rewakeSummary": "Codex review of latest commit"})
+changed |= ensure("PreToolUse", "ExitPlanMode", {
+    "type": "command", "command": plan,
+    "timeout": 900, "statusMessage": "Codex adversarial plan review…"})
+changed |= ensure("PostToolUse", "ExitPlanMode", {
+    "type": "command", "command": plan + " reset", "timeout": 10})
+if changed:
+    with open(path, "w") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+print("hooks wired" if changed else "hooks already wired")
+PY
+  say "codex review hooks installed (commit review + adversarial plan gate)"
+  # Dependency: the codex plugin supplies the companion script and the
+  # /codex:review + /codex:adversarial-review commands the personas invoke.
+  if ! claude plugin list 2>/dev/null | grep -q "codex@openai-codex"; then
+    say "installing codex plugin dependency (codex@openai-codex)"
+    claude plugin marketplace add openai/codex-plugin-cc >/dev/null 2>&1 || true
+    claude plugin install codex@openai-codex >/dev/null 2>&1 \
+      && say "codex plugin installed — run /codex:setup once in Claude Code to authenticate" \
+      || say "NOTE: could not install codex plugin automatically — run: claude plugin marketplace add openai/codex-plugin-cc && claude plugin install codex@openai-codex"
+  fi
+elif [ "$HOOKS" = 1 ]; then
+  say "NOTE: claude CLI not found — skipped codex review hooks (rerun after installing Claude Code)"
 fi
 
 say "done. try: brainctl list  ·  curl -s localhost:$PORT/healthz  ·  systemctl --user status braind"

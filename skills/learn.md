@@ -38,20 +38,34 @@ the judgment that makes the resulting record worth having.
    recognize the right path; otherwise omit and let the server classify via centroid
    similarity. Free-form `tags` are cheap — use them for anything provisional.
 
-6. **Note prerequisite edges.** If this record presupposes another fragment (a recipe
+6. **Route to the right brain: domain-general or project-specific?** The test: would
+   this record be true and useful on a different project? A technique, an API's
+   behavior, a general symptom→cause mapping belongs in the technology's **domain
+   brain** (attach it if it isn't — `suggest_brains` finds it): an eBPF
+   memory-debugging technique goes in the eBPF brain, usable by every future project.
+   The **project-specific application** — this symptom in this codebase, this
+   configuration under this workload — goes in the project (or plan) brain, with a
+   `requires` link to the domain record it builds on. A discovery that genuinely
+   spans both is *split*: the general half and the specific half each in its home
+   brain, linked — better than one blended record that fits nowhere and helps no one
+   later.
+
+7. **Note prerequisite edges.** If this record presupposes another fragment (a recipe
    that needs a config, a claim that only makes sense given another fact), add a
    `links: [{ rel: "requires", to: ... }]` entry — this is what turns a pile of records
-   into navigable knowledge.
+   into navigable knowledge. Cross-brain edges are first-class (§3.3): the project
+   record's `requires` pointing into the domain brain is exactly the shape step 6
+   produces.
 
-7. **Call `learn { title, body, kind, topics?, tags?, links?, evidence?, brain?,
+8. **Call `learn { title, body, kind, topics?, tags?, links?, evidence?, brain?,
    confidence? }`.** Only pass `brain` to override the session's default write target;
    only pass `confidence` if you have a real reason to start below/above the kind's
    default.
 
-8. **Handle `duplicate_of`.** If the near-duplicate gate (cosine ≥ 0.95) fires, don't
+9. **Handle `duplicate_of`.** If the near-duplicate gate (cosine ≥ 0.95) fires, don't
    reflexively force-insert. Inspect the existing record — if it's really the same
    claim, route to `relearn` on that id; force-insert only when you're confident it's a
    distinct fact that happens to be textually close.
 
-9. Report the resulting record id, kind, and topics back to the user — that's the
-   citation they'll use next time they `think` for it.
+10. Report the resulting record id, kind, and topics back to the user — that's the
+    citation they'll use next time they `think` for it.

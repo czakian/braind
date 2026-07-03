@@ -32,9 +32,21 @@ Every persona record's body has exactly four sections, in this order
 4. **Quality bar** — exit criteria: what "done" means for this role.
 
 Plus a **Links** section: `requires` edges to toolbox skills the role runs
-on, and `part_of` edges for composition. These aren't prose — they're the
-edges (§3.3) that get written alongside the record so `expand
-{view: dependencies}` can pull a persona in with the playbooks it presupposes.
+on, and `part_of` edges for composition. These aren't just prose — the
+frontmatter declares them as real §3.3 edges, resolved by title at import
+time (ULIDs don't exist at authoring time):
+
+```yaml
+requires: ["toolbox:Think — the agentic search loop"]   # brain:Title
+part_of: ["Implementer", "Reviewer"]                    # bare = this brain
+see_also: ["Rust performance overlay"]
+```
+
+`import_corpus` resolves each title against the named brain (seed toolbox
+before personas so cross-region edges land) and reports what didn't resolve.
+The prose Links section stays for human readers — keep the two in sync, and
+note declared-but-unseeded targets as "corpus gap" lines rather than
+declaring edges that would dangle.
 
 ## Composition: base roles + overlays
 
@@ -67,8 +79,10 @@ access, that's a session/attach decision, not a persona one.
 personas/
   README.md                       this file
   dev/
-    architect.md                  base role
-    implementer.md                base role
+    architect.md                  base role — designs; owns plan brains + phase DAGs
+    orchestrator.md               base role — drives a plan: dispatch, gate, escalate
+    junior_dev.md                 base role — executes one phase from its context pack
+    implementer.md                base role — general implementation outside a plan
     reviewer.md                   base role
     debugger.md                   base role
   research/
@@ -78,6 +92,21 @@ personas/
   project/
     braind-conventions.md         overlay (this repo's conventions)
 ```
+
+The architect → orchestrator → junior_dev triangle runs on the toolbox
+"Plan — brain-backed plan execution" and "Agentic — goal-driven
+orchestration" playbooks: the architect writes a plan *brain* (charter,
+interface contracts, phase records whose `requires` edges are the
+execution DAG, full context packs on the frontier and epic stubs behind
+it), the orchestrator drives the goal from the `/agentic` root session —
+dispatching ready phases to junior devs in parallel where the DAG allows,
+gating every return, sending the architect back to decompose epics at the
+frontier, and routing knowledge-gap escalations to an investigator
+(`research/analyst`) before resuming the blocked executor — and junior
+devs execute exactly one phase each under the focus guard, escalating
+off-pack needs instead of researching them. Adopt any role in-session or
+dispatch it as a subagent — both work, since the plan lives in the brain,
+not the conversation.
 
 `topics` on each record follow the path under `personas/` (e.g.
 `personas/dev/architect`), so the taxonomy and the seed corpus stay in

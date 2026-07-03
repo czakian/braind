@@ -16,11 +16,15 @@ signals; you supply judgment about where to look next and what to trust.
    rather than one vague one.
 
 2. **Search.** Call `think { query, n?, brains?, filter?: { kind, topics, tags,
-   min_confidence }, budget_tokens?, cursor?, include_stale? }` for each query. Results
-   come back as **envelopes** — title, kind, topics, brain attribution, score,
+   min_confidence }, budget_tokens?, cursor?, include_stale?, focus? }` for each query.
+   Results come back as **envelopes** — title, kind, topics, brain attribution, score,
    confidence/staleness flags, an evidence summary, an excerpt, and **leads** — not full
    documents. That's deliberate (§5.6); don't ask for a bigger `budget_tokens` than you
-   actually need to read.
+   actually need to read. Working inside one brain's scope (a plan executor)? Pass
+   `focus: "<that brain>"` — the response adds a rank-based focus report
+   (`leading`/`trailing`/`absent` + margin), the advisory drift telemetry the Agentic
+   playbook's focus guard reads. It informs your escalation judgment; it never blocks
+   the search.
 
 3. **Hop on leads.** Every envelope carries leads: the hit's `links` (both directions —
    including unresolved edges into unattached brains), its supersede chain, neighbors

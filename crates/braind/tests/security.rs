@@ -136,3 +136,65 @@ async fn harvest_queue_processes_and_scopes() {
     // Queue drained: second pass is a no-op.
     assert_eq!(process_harvest_once(&state, &runner).await, 0);
 }
+
+/// Sessionless brain:ulid refs must not widen a job token's write surface:
+/// the ref's prefix is checked against the grant before dispatch.
+#[tokio::test]
+async fn ref_prefix_cannot_escape_job_scope() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    for b in ["alpha", "beta"] {
+        let (err, _) = call_scoped(&state, None, None, "create_brain", json!({"name": b})).await;
+        assert!(!err);
+    }
+    let (err, learned) = call_scoped(&state, None, None, "learn",
+        json!({"title": "beta fact", "body": "b", "kind": "fact", "brain": "beta"})).await;
+    assert!(!err, "sessionless learn with explicit brain must pass");
+    let beta_ref = format!("beta:{}", learned["id"].as_str().unwrap());
+
+    let s = scope("prune", &["alpha"]);
+    for (tool, args) in [
+        ("relearn", json!({"id": beta_ref, "patch": {"body": "hijacked"}})),
+        ("forget", json!({"id": beta_ref})),
+        ("feedback", json!({"ids": [beta_ref], "outcome": "stale"})),
+    ] {
+        let (err, out) = call_scoped(&state, None, Some(&s), tool, args).await;
+        assert!(err, "{tool} via out-of-scope ref must be denied: {out}");
+    }
+    // In-scope refs still work sessionless under the job token.
+    let (err, learned) = call_scoped(&state, None, Some(&s), "learn",
+        json!({"title": "alpha fact", "body": "b", "kind": "fact", "brain": "alpha"})).await;
+    assert!(!err);
+    let alpha_ref = format!("alpha:{}", learned["id"].as_str().unwrap());
+    let (err, _) = call_scoped(&state, None, Some(&s), "feedback",
+        json!({"ids": [alpha_ref], "outcome": "used"})).await;
+    assert!(!err, "in-scope ref feedback must pass");
+}
+
+/// §13.2 via plain `learn`: a scoped job token's writes carry actor.job, so
+/// the provenance gate never blesses runner-written command evidence — only
+/// interactive (host-token) writes bless.
+#[tokio::test]
+async fn job_token_learn_never_blesses_command_evidence() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    let (err, _) = call_scoped(&state, None, None, "create_brain", json!({"name": "alpha"})).await;
+    assert!(!err);
+    let ev = json!([{"type": "command", "ref": "cargo test -p alpha", "expect": "exit 0"}]);
+
+    let (err, human) = call_scoped(&state, None, None, "learn",
+        json!({"title": "human procedure", "body": "b", "kind": "procedure",
+               "brain": "alpha", "evidence": ev})).await;
+    assert!(!err);
+    let s = scope("harvest", &["alpha"]);
+    let (err, runner) = call_scoped(&state, None, Some(&s), "learn",
+        json!({"title": "runner procedure", "body": "b", "kind": "procedure",
+               "brain": "alpha", "evidence": ev})).await;
+    assert!(!err);
+
+    let brain = state.registry.get("alpha").await.unwrap();
+    let human_rec = brain.get(human["id"].as_str().unwrap().parse().unwrap()).await.unwrap().unwrap();
+    let runner_rec = brain.get(runner["id"].as_str().unwrap().parse().unwrap()).await.unwrap().unwrap();
+    assert!(human_rec.evidence[0].interactive_ok, "interactive learn blesses command evidence");
+    assert!(!runner_rec.evidence[0].interactive_ok, "job-token learn must not bless");
+}

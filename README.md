@@ -41,9 +41,13 @@ Any MCP client:
 ```
 
 Then: `attach_brains` (empty brains + `cwd` = §8.2 repo discovery) → set
-`X-Braind-Session` → `learn`/`think`/`expand`/…. The Claude Code plugin in
-[clients/claude-code/](clients/claude-code/) adds `/learn` `/think` `/dev` …
-stubs plus SessionStart auto-attach and Stop/PreCompact harvest hooks.
+`X-Braind-Session` → `learn`/`think`/`expand`/…. Clients that can only send
+static headers (Claude Code) skip the session entirely: `think` takes
+explicit `brains`, `learn` takes `brain=`, and the `brain:ulid` refs think
+returns carry their own scope into `expand`/`relearn`/`feedback`. The Claude
+Code plugin in [clients/claude-code/](clients/claude-code/) adds `/learn`
+`/think` `/dev` … stubs plus SessionStart auto-attach and Stop/PreCompact
+harvest hooks.
 
 ## What's implemented (v0.1)
 

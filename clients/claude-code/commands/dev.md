@@ -19,9 +19,10 @@ If the tool call fails or returns no results, use the **fallback playbook** belo
 Personas answer *who the agent is* while the toolbox answers *how*.  A persona is a
 `kind: persona` record in the `personas` region, searchable over MCP (§10.2).
 
-**NOTE — static-header constraint:** Claude Code MCP sends fixed headers; pass
-`brains: ["personas"]` explicitly to persona searches.  If `personas` is not in your
-attached brains, call `mcp__brains__attach_brains { brains: ["personas"] }` first.
+**NOTE — static-header clients:** Claude Code MCP sends fixed headers, so no
+session rides your calls — that's fine. Pass `brains: ["personas"]` explicitly to
+persona searches, and act on the `brain:ulid` refs think returns (expand/relearn/
+feedback all accept them sessionless). No attach_brains call is needed.
 
 1. **Resolve the invocation.**
    - `/dev <role>` → adopt the named role directly, e.g. `dev/architect`.  Call
@@ -30,12 +31,14 @@ attached brains, call `mcp__brains__attach_brains { brains: ["personas"] }` firs
      Pick the best-fitting role(s) from the results — check that the mandate actually
      matches the task, not just the top-ranked hit.
 
-2. **Compose base + overlays.** A base role (`dev/architect`, `dev/implementer`,
-   `dev/reviewer`, `dev/debugger`, `research/analyst`) stacks with overlays
+2. **Compose base + overlays.** A base role (`dev/architect`, `dev/orchestrator`,
+   `dev/junior_dev`, `dev/implementer`, `dev/reviewer`, `dev/debugger`,
+   `research/analyst`) stacks with overlays
    (`domain/rust-perf`, `project/braind-conventions`, …).  Call
    `mcp__brains__expand { id, view: "dependencies" }` on each persona to pull in its
    `requires` links (toolbox skills it runs on) and `part_of` links (what it composes
-   into).
+   into) — these are real edges; refs listed as unresolved are cross-brain, expand
+   them directly by their `brain:ulid` ref.
    **Composition rule: overlays may narrow the mandate and add constraints; they can
    never widen what the base role allows.**  If an overlay looks like it is trying to
    grant permission the base does not have, drop it — that is a composition bug.

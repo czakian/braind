@@ -40,7 +40,9 @@ skills/
 ├── forget.md             |
 ├── brains.md             |
 ├── seed.md                > seeding protocol (§12.5)
-├── dev.md              /  # persona adoption (§10.2)
+├── dev.md                 # persona adoption (§10.2)
+├── plan.md                # plan = a plan-scoped brain: charter, contracts, phase DAG
+├── agentic.md          /  # /agentic root loop: frontier dispatch, focus guard, investigators
 └── jobs/               # maintenance job prompts (§12.2-§12.3) — also toolbox records,
     ├── observe.md      # fetched at spawn time by the scheduler runner, not read from
     ├── prune.md         # disk at run time

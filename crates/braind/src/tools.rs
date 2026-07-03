@@ -37,13 +37,17 @@ fn strings(v: &Value, k: &str) -> Vec<String> {
 }
 
 /// Record ids arrive both bare and as the `brain:ulid` refs think returns
-/// (§5.6) — accept either everywhere an id is taken.
-fn parse_id(raw: &str) -> Result<RecordId> {
-    raw.rsplit(':')
-        .next()
-        .unwrap_or(raw)
+/// (§5.6) — accept either everywhere an id is taken. The prefix doubles as
+/// the brain context for sessionless (static-header) clients.
+fn split_ref(raw: &str) -> Result<(Option<String>, RecordId)> {
+    let (prefix, ulid) = match raw.rsplit_once(':') {
+        Some((brain, ulid)) => (Some(brain.to_string()), ulid),
+        None => (None, raw),
+    };
+    let id = ulid
         .parse()
-        .map_err(|_| BrainError::InvalidConfig(format!("bad record id {raw:?}")))
+        .map_err(|_| BrainError::InvalidConfig(format!("bad record id {raw:?}")))?;
+    Ok((prefix, id))
 }
 
 fn parse_kind(k: &str) -> Result<Kind> {
@@ -81,29 +85,35 @@ fn parse_links(v: &Value) -> Vec<Link> {
         .unwrap_or_default()
 }
 
-fn actor(session: Option<&Session>) -> Actor {
+fn actor(session: Option<&Session>, job: Option<&str>) -> Actor {
     Actor {
         host: std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into()),
         session: session.map(|s| s.id.clone()),
         agent: "mcp-client".into(),
-        job: None,
+        // A scoped job token carries its job identity into every write so
+        // the §13.2 provenance gate never mistakes a runner for a human.
+        job: job.map(str::to_string),
     }
 }
 
-fn origin(session: Option<&Session>) -> Origin {
-    let a = actor(session);
+fn origin(session: Option<&Session>, job: Option<&str>) -> Origin {
+    let a = actor(session, job);
     Origin {
         host: a.host,
         agent: a.agent,
         session: a.session,
-        job: None,
+        job: a.job,
     }
 }
 
-/// Dispatch one §9 tool call within an (optional) session context.
+/// Dispatch one §9 tool call within an (optional) session context. `job` is
+/// the scoped-token job identity when the caller authenticated with one —
+/// threaded into every write's actor so the §13.2 provenance gate sees
+/// runner writes as non-interactive.
 pub async fn call_tool(
     state: &Arc<AppState>,
     session_id: Option<&str>,
+    job: Option<&str>,
     name: &str,
     args: &Value,
 ) -> Result<Value> {
@@ -117,12 +127,12 @@ pub async fn call_tool(
     };
 
     match name {
-        "learn" => learn(state, session.as_ref(), args).await,
+        "learn" => learn(state, session.as_ref(), job, args).await,
         "think" => think(state, session.as_ref(), args).await,
         "expand" => expand(state, session.as_ref(), args).await,
-        "relearn" => relearn(state, session.as_ref(), args).await,
-        "forget" => forget(state, session.as_ref(), args).await,
-        "feedback" => feedback(state, session.as_ref(), args).await,
+        "relearn" => relearn(state, session.as_ref(), job, args).await,
+        "forget" => forget(state, session.as_ref(), job, args).await,
+        "feedback" => feedback(state, session.as_ref(), job, args).await,
         "detach_brains" => detach(state, session, args).await,
         "list_brains" => list_brains(state).await,
         "create_brain" => create_brain(state, args).await,
@@ -197,12 +207,38 @@ async fn attach_brains(state: &Arc<AppState>, args: &Value) -> Result<Value> {
 }
 
 fn require(session: Option<&Session>) -> Result<&Session> {
-    session.ok_or_else(|| BrainError::SessionExpired("missing X-Braind-Session".into()))
+    session.ok_or_else(|| {
+        BrainError::SessionExpired(
+            "missing X-Braind-Session (static-header clients: pass explicit brains/brain args, or brain:ulid ids)".into(),
+        )
+    })
 }
 
-async fn learn(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
-    let sess = require(session)?;
-    let brain_name = s(args, "brain").unwrap_or_else(|| sess.write_target.clone());
+/// Brains context for id-taking tools. Session brains when attached; a
+/// `brain:` ref prefix extends (or, sessionless, *is*) the search scope —
+/// this is how static-header clients act on refs think handed them. Job
+/// tokens can't ride the prefix out of scope: mcp.rs checks ref prefixes
+/// against the token's grant before dispatch.
+fn scope_brains(prefix: Option<String>, session: Option<&Session>) -> Result<Vec<String>> {
+    let mut brains = session.map(|s| s.brains.clone()).unwrap_or_default();
+    if let Some(b) = prefix {
+        if !brains.contains(&b) {
+            brains.push(b);
+        }
+    }
+    if brains.is_empty() {
+        require(session)?;
+    }
+    Ok(brains)
+}
+
+async fn learn(state: &Arc<AppState>, session: Option<&Session>, job: Option<&str>, args: &Value) -> Result<Value> {
+    // Explicit brain= works sessionless (static-header clients); only the
+    // session write-target default needs an attach.
+    let brain_name = match s(args, "brain") {
+        Some(b) => b,
+        None => require(session)?.write_target.clone(),
+    };
     let brain = state.registry.get(&brain_name).await?;
 
     let kind = parse_kind(&s(args, "kind").unwrap_or_else(|| "fact".into()))?;
@@ -217,7 +253,7 @@ async fn learn(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -
         body,
         parse_evidence(args),
         confidence,
-        origin(session),
+        origin(session, job),
         Utc::now(),
     );
     record.topics = strings(args, "topics");
@@ -266,16 +302,15 @@ async fn learn(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -
 
     let id = record.id;
     brain
-        .apply(Op::Learn, actor(session), s(args, "reason"), record.clone(), Utc::now())
+        .apply(Op::Learn, actor(session, job), s(args, "reason"), record.clone(), Utc::now())
         .await?;
     Ok(json!({"id": id.to_string(), "brain": brain_name, "needs_evidence": record.needs_evidence}))
 }
 
 async fn think(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
-    let sess = require(session)?;
     let brains = {
         let explicit = strings(args, "brains");
-        if explicit.is_empty() { sess.brains.clone() } else { explicit }
+        if explicit.is_empty() { require(session)?.brains.clone() } else { explicit }
     };
     let idx = state.index_for(&brains).await?;
 
@@ -300,6 +335,14 @@ async fn think(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -
         include_stale: args.get("include_stale").and_then(Value::as_bool).unwrap_or(false),
         budget_tokens: args.get("budget_tokens").and_then(Value::as_u64).map(|b| b as usize),
         offset: args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize,
+        focus_brain: match s(args, "focus") {
+            Some(f) if !brains.contains(&f) => {
+                return Err(BrainError::InvalidConfig(format!(
+                    "focus brain {f:?} is not among the searched brains"
+                )))
+            }
+            f => f,
+        },
     };
     let resp = retrieval::think_or_degraded(&idx, state.embedder.as_deref(), state.encoder.as_deref(), &targs)
         .await
@@ -311,9 +354,8 @@ async fn think(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -
 }
 
 async fn expand(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
-    let sess = require(session)?;
-    let idx = state.index_for(&sess.brains).await?;
-    let id = parse_id(&s(args, "id").ok_or_else(|| BrainError::InvalidConfig("id required".into()))?)?;
+    let (prefix, id) = split_ref(&s(args, "id").ok_or_else(|| BrainError::InvalidConfig("id required".into()))?)?;
+    let idx = state.index_for(&scope_brains(prefix, session)?).await?;
 
     let view = match s(args, "view").as_deref() {
         Some("outline") => expand_outline(&idx, id),
@@ -334,10 +376,9 @@ async fn expand(state: &Arc<AppState>, session: Option<&Session>, args: &Value) 
     Ok(serde_json::to_value(&view)?)
 }
 
-async fn relearn(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
-    let sess = require(session)?;
-    let id = parse_id(&s(args, "id").ok_or_else(|| BrainError::InvalidConfig("id required".into()))?)?;
-    let (brain, mut record) = find_record(state, &sess.brains, id).await?;
+async fn relearn(state: &Arc<AppState>, session: Option<&Session>, job: Option<&str>, args: &Value) -> Result<Value> {
+    let (prefix, id) = split_ref(&s(args, "id").ok_or_else(|| BrainError::InvalidConfig("id required".into()))?)?;
+    let (brain, mut record) = find_record(state, &scope_brains(prefix, session)?, id).await?;
 
     if let Some(new) = args.get("supersede_with") {
         // Supersede: insert new record pointing back, mark old (§9).
@@ -348,7 +389,7 @@ async fn relearn(state: &Arc<AppState>, session: Option<&Session>, args: &Value)
             s(new, "body").unwrap_or_else(|| record.body.clone()),
             parse_evidence(new),
             new.get("confidence").and_then(Value::as_f64).unwrap_or(record.confidence as f64) as f32,
-            origin(session),
+            origin(session, job),
             Utc::now(),
         );
         replacement.topics = record.topics.clone();
@@ -358,7 +399,7 @@ async fn relearn(state: &Arc<AppState>, session: Option<&Session>, args: &Value)
         record.updated_at = Utc::now();
         let new_id = replacement.id;
         brain
-            .apply_batch(Op::Relearn, actor(session), s(args, "reason"), vec![replacement, record], Utc::now())
+            .apply_batch(Op::Relearn, actor(session, job), s(args, "reason"), vec![replacement, record], Utc::now())
             .await?;
         Ok(json!({"superseded": id.to_string(), "id": new_id.to_string()}))
     } else {
@@ -370,36 +411,35 @@ async fn relearn(state: &Arc<AppState>, session: Option<&Session>, args: &Value)
         if patch.get("tags").is_some() { record.tags = strings(&patch, "tags"); }
         if patch.get("topics").is_some() { record.topics = strings(&patch, "topics"); }
         if patch.get("evidence").is_some() { record.evidence = parse_evidence(&patch); }
+        if patch.get("links").is_some() { record.links = parse_links(&patch); }
         record.needs_evidence = !record.kind.evidence_satisfied(&record.evidence);
         record.updated_at = Utc::now();
         brain
-            .apply(Op::Relearn, actor(session), s(args, "reason"), record, Utc::now())
+            .apply(Op::Relearn, actor(session, job), s(args, "reason"), record, Utc::now())
             .await?;
         Ok(json!({"id": id.to_string(), "patched": true}))
     }
 }
 
-async fn forget(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
-    let sess = require(session)?;
-    let id = parse_id(&s(args, "id").ok_or_else(|| BrainError::InvalidConfig("id required".into()))?)?;
-    let (brain, mut record) = find_record(state, &sess.brains, id).await?;
+async fn forget(state: &Arc<AppState>, session: Option<&Session>, job: Option<&str>, args: &Value) -> Result<Value> {
+    let (prefix, id) = split_ref(&s(args, "id").ok_or_else(|| BrainError::InvalidConfig("id required".into()))?)?;
+    let (brain, mut record) = find_record(state, &scope_brains(prefix, session)?, id).await?;
     let hard = args.get("hard").and_then(Value::as_bool).unwrap_or(false);
     record.tombstone = true;
     record.updated_at = Utc::now();
     let op = if hard { Op::Purge } else { Op::Forget };
     brain
-        .apply(op, actor(session), s(args, "reason"), record, Utc::now())
+        .apply(op, actor(session, job), s(args, "reason"), record, Utc::now())
         .await?;
     Ok(json!({"id": id.to_string(), "hard": hard}))
 }
 
-async fn feedback(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
-    let sess = require(session)?;
+async fn feedback(state: &Arc<AppState>, session: Option<&Session>, job: Option<&str>, args: &Value) -> Result<Value> {
     let outcome = s(args, "outcome").ok_or_else(|| BrainError::InvalidConfig("outcome required".into()))?;
     let mut updated = Vec::new();
     for id_str in strings(args, "ids") {
-        let id = parse_id(&id_str)?;
-        let (brain, mut record) = find_record(state, &sess.brains, id).await?;
+        let (prefix, id) = split_ref(&id_str)?;
+        let (brain, mut record) = find_record(state, &scope_brains(prefix, session)?, id).await?;
         record.utility = retrieval::utility_update(record.utility, &outcome, 0.3);
         if outcome != "used" {
             // Misleading/stale queue re-ground (§9): decay verification age.
@@ -407,7 +447,7 @@ async fn feedback(state: &Arc<AppState>, session: Option<&Session>, args: &Value
         }
         record.updated_at = Utc::now();
         brain
-            .apply(Op::Relearn, actor(session), Some(format!("feedback: {outcome}")), record, Utc::now())
+            .apply(Op::Relearn, actor(session, job), Some(format!("feedback: {outcome}")), record, Utc::now())
             .await?;
         updated.push(id_str);
     }
@@ -527,7 +567,7 @@ async fn import(state: &Arc<AppState>, session: Option<&Session>, args: &Value) 
         Some("replace") => ImportMode::Replace,
         _ => ImportMode::Merge,
     };
-    let rep = import_brain(&brain, std::path::Path::new(&path), mode, actor(session)).await?;
+    let rep = import_brain(&brain, std::path::Path::new(&path), mode, actor(session, None)).await?;
     Ok(json!({"added": rep.added, "updated": rep.updated, "tombstoned": rep.tombstoned, "skipped": rep.skipped}))
 }
 
@@ -551,7 +591,8 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 /// vocab overlap per-brain when centroid is absent or the encoder mismatches.
 /// Each suggestion carries `ranking_signal: "centroid" | "vocab"`.
 async fn suggest_brains(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
-    let sess = require(session)?;
+    // Sessionless callers just see every brain ranked (nothing "attached").
+    let attached = session.map(|s| s.brains.clone()).unwrap_or_default();
     let query = s(args, "query").or_else(|| s(args, "task")).unwrap_or_default().to_lowercase();
     let terms: Vec<&str> = query
         .split(|c: char| !c.is_alphanumeric())
@@ -568,7 +609,7 @@ async fn suggest_brains(state: &Arc<AppState>, session: Option<&Session>, args: 
 
     let mut out = Vec::new();
     for name in state.registry.list().await {
-        if sess.brains.contains(&name) {
+        if attached.contains(&name) {
             continue;
         }
         let brain = state.registry.get(&name).await?;

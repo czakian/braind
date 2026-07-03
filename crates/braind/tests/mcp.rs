@@ -225,3 +225,77 @@ async fn attach_auto_discovers_repo_brain_from_cwd() {
     assert!(!brains.contains(&"nonexistent"));
     assert_eq!(attach["write_target"], "projx");
 }
+
+/// Static-header clients (Claude Code sends fixed headers, so no
+/// X-Braind-Session) work sessionless: explicit brains/brain args, and the
+/// brain:ulid refs think returns carry their own scope.
+#[tokio::test]
+async fn static_header_clients_work_sessionless() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    call(&state, None, "create_brain", json!({"name": "kb"})).await;
+
+    // learn with explicit brain=, no session.
+    let learned = call(&state, None, "learn", json!({
+        "title": "sessionless write", "body": "static headers only", "kind": "fact", "brain": "kb"})).await;
+    let id = learned["id"].as_str().unwrap().to_string();
+
+    // think with explicit brains=, no session; result refs are brain:ulid.
+    let thought = call(&state, None, "think",
+        json!({"query": "static headers sessionless", "brains": ["kb"]})).await;
+    let results = thought["results"].as_array().unwrap();
+    assert!(!results.is_empty(), "sessionless think over explicit brains");
+    let record_ref = results[0]["record"].as_str().unwrap().to_string();
+    assert_eq!(record_ref, format!("kb:{id}"));
+
+    // The returned ref drives expand/relearn/feedback/forget sessionless.
+    let expanded = call(&state, None, "expand", json!({"id": record_ref, "view": "outline"})).await;
+    assert!(expanded.is_object());
+    call(&state, None, "relearn",
+        json!({"id": record_ref, "patch": {"body": "patched sessionless"}})).await;
+    call(&state, None, "feedback", json!({"ids": [record_ref], "outcome": "used"})).await;
+    call(&state, None, "forget", json!({"id": record_ref})).await;
+
+    // Without any context the error explains the static-header contract.
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                     "params":{"name":"think","arguments":{"query":"x"}}});
+    let resp = dispatch(&state, None, &req).await.unwrap();
+    assert_eq!(resp["result"]["isError"], json!(true));
+    assert!(resp["result"]["content"][0]["text"].as_str().unwrap().contains("brains"));
+}
+
+#[tokio::test]
+async fn think_focus_reports_drift_telemetry() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    call(&state, None, "create_brain", json!({"name": "plan"})).await;
+    call(&state, None, "create_brain", json!({"name": "project"})).await;
+    call(&state, None, "learn", json!({
+        "title": "phase 1 pack", "body": "context pack files to touch and build instructions", "kind": "procedure", "brain": "plan"})).await;
+    call(&state, None, "learn", json!({
+        "title": "store layout", "body": "the store snapshots records under version directories", "kind": "fact", "brain": "project"})).await;
+
+    // In-pack query with focus= returns the advisory report.
+    let thought = call(&state, None, "think",
+        json!({"query": "context pack build instructions", "brains": ["plan", "project"], "focus": "plan"})).await;
+    let focus = &thought["focus"];
+    assert_eq!(focus["brain"], "plan");
+    let signal = focus["signal"].as_str().unwrap();
+    assert!(signal == "leading" || signal == "trailing", "got {signal}");
+
+    // Off-pack query: the drift signal points at the better brain.
+    let thought = call(&state, None, "think",
+        json!({"query": "store snapshots version directories", "brains": ["plan", "project"], "focus": "plan"})).await;
+    let signal = thought["focus"]["signal"].as_str().unwrap();
+    assert!(signal == "trailing" || signal == "absent", "got {signal}");
+
+    // No focus arg → no report; focus outside the searched brains → error.
+    let thought = call(&state, None, "think",
+        json!({"query": "anything", "brains": ["plan"]})).await;
+    assert!(thought.get("focus").is_none());
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"think","arguments":{"query":"x","brains":["plan"],"focus":"project"}}});
+    let resp = dispatch(&state, None, &req).await.unwrap();
+    assert_eq!(resp["result"]["isError"], json!(true));
+    assert!(resp["result"]["content"][0]["text"].as_str().unwrap().contains("not among the searched brains"));
+}

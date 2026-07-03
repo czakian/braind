@@ -20,7 +20,9 @@ mode="${1:-review}"
 if ! command -v jq >/dev/null 2>&1; then
   [[ "$mode" == "reset" ]] && exit 0
   cat >/dev/null
-  printf '%s\n' '{"systemMessage":"⚠️ Codex adversarial plan review is DISABLED — jq is not installed on this machine. Install jq to restore the plan gate.","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"jq is missing, so the plan review cannot run; failing open."}}'
+  # No permissionDecision: fail-open must stay NEUTRAL so the native
+  # plan-approval prompt still appears — "allow" would auto-approve the plan.
+  printf '%s\n' '{"systemMessage":"⚠️ Codex adversarial plan review is DISABLED — jq is not installed on this machine. Install jq to restore the plan gate."}'
   exit 0
 fi
 
@@ -48,12 +50,11 @@ cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null)
 
 # Newest installed companion (survives plugin version bumps).
 companion=$(ls -1 "$HOME"/.claude/plugins/cache/openai-codex/codex/*/scripts/codex-companion.mjs 2>/dev/null | sort -V | tail -1)
-# Codex tooling missing -> fail open, but say so: a silent allow here would
-# disable the gate on every plan while looking installed.
+# Codex tooling missing -> fail open, but say so: a silent skip here would
+# disable the gate on every plan while looking installed. No
+# permissionDecision — neutral output keeps the native approval prompt.
 if [[ -z "$companion" ]]; then
-  jq -n '{systemMessage:"Codex plan review skipped — codex plugin not found (install codex@openai-codex to restore the plan gate).",
-          hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"allow",
-                              permissionDecisionReason:"codex-companion.mjs not installed; failing open."}}'
+  jq -n '{systemMessage:"Codex plan review skipped — codex plugin not found (install codex@openai-codex to restore the plan gate)."}'
   exit 0
 fi
 
@@ -97,8 +98,10 @@ verdict=$(printf '%s' "$out" | jq -r '.rawOutput // empty' 2>/dev/null)
 emit() { printf '%s\n' "$1"; exit 0; }
 
 # Codex unavailable / timed out / empty -> fail open (do not block planning).
+# No permissionDecision: neutral output preserves the native approval prompt;
+# "allow" would auto-approve the plan the review never looked at.
 if [[ -z "$verdict" ]]; then
-  emit "$(jq -n '{systemMessage:"Codex adversarial plan review unavailable — proceeding without it.", hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"allow", permissionDecisionReason:"Codex plan review was unavailable; not blocking the plan."}}')"
+  emit "$(jq -n '{systemMessage:"Codex adversarial plan review unavailable — proceeding without it."}')"
 fi
 
 first_line=$(printf '%s' "$verdict" | sed -n '1p')

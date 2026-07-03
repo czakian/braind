@@ -182,7 +182,7 @@ elif [ "$HOOKS" = 1 ]; then
   install -m755 "$REPO_ROOT/clients/claude-code/hooks/scripts/codex-review-on-commit.sh" \
                 "$REPO_ROOT/clients/claude-code/hooks/scripts/codex-plan-adversarial-review.sh" \
                 "$REPO_ROOT/clients/claude-code/hooks/scripts/braind-dispatch-guard.sh" \
-                "$REPO_ROOT/clients/claude-code/hooks/scripts/braind-postcompact-rearm.sh" \
+                "$REPO_ROOT/clients/claude-code/hooks/scripts/braind-precompact-rearm.sh" \
                 "$HOME/.claude/hooks/"
   python3 - <<'PY'
 import json, os
@@ -196,7 +196,7 @@ home = os.path.expanduser("~")
 commit = home + "/.claude/hooks/codex-review-on-commit.sh"
 plan = home + "/.claude/hooks/codex-plan-adversarial-review.sh"
 guard = home + "/.claude/hooks/braind-dispatch-guard.sh"
-rearm = home + "/.claude/hooks/braind-postcompact-rearm.sh"
+rearm = home + "/.claude/hooks/braind-precompact-rearm.sh"
 
 def ensure(event, matcher, entry):
     groups = hooks.setdefault(event, [])
@@ -222,7 +222,10 @@ changed |= ensure("PostToolUse", "ExitPlanMode", {
     "type": "command", "command": plan + " reset", "timeout": 10})
 changed |= ensure("PreToolUse", "Agent|Task", {
     "type": "command", "command": guard, "timeout": 10})
-changed |= ensure("SessionStart", "compact", {
+# PreCompact: plain hook stdout becomes summarizer custom instructions —
+# the only compaction channel that reaches the model's next context
+# (PostCompact stdout is UI-only; SessionStart doesn't fire on compaction).
+changed |= ensure("PreCompact", "manual|auto", {
     "type": "command", "command": rearm, "timeout": 10})
 if changed:
     with open(path, "w") as f:

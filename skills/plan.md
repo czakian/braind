@@ -80,7 +80,11 @@ starts.
   Learn playbook's routing rule; executor is an investigator; done means
   the next stage's packs can be written from brain contents alone. Every
   path in a full pack was verified during design — a plan that references
-  invented paths is useless to an executor reading it cold.
+  invented paths is useless to an executor reading it cold. When a symbol
+  indexer is attached (serena MCP), that verification goes through it:
+  `find_symbol` / `find_referencing_symbols` confirm a grounding for the
+  price of a lookup, and the pack cites the `file:line` the index
+  returned rather than a path remembered from reading.
 - **The DAG is `requires` edges** between phase records: a phase requires
   the phases whose outputs it builds on. Phases with no path between them
   are parallel by construction — the architect looks for this shape
@@ -158,8 +162,12 @@ one from the records alone — recompute the ready set and continue.
 ## Dispatch and the review gate
 
 Dispatch one junior dev per ready phase — parallel when the ready set has
-more than one — each given the phase ref and the attach set; consume their
-summaries, not their transcripts. Parallel phases run in isolated
+more than one — each dispatched under the Agentic playbook's **dispatch
+contract**: the prompt itself names the brains tools, spells out the
+attach set, inlines the persona fetch, hands the phase as a `brain:ulid`
+ref, and states the knowledge-verb rules. A sub-agent knows only what its
+prompt tells it — one never told the blackboard exists can neither read
+nor write it. Consume their summaries, not their transcripts. Parallel phases run in isolated
 worktrees/branches (they're mergeable by construction — disjoint
 footprints, pinned contracts at the shared boundaries); the orchestrator
 integrates gated commits at the joins. Executors run under the focus guard

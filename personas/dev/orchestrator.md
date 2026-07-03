@@ -31,10 +31,21 @@ seeded before they hit it.
 - Never dispatch a phase whose `requires` dependencies aren't gated
   `status/done`. DAG order is a correctness constraint, not a suggestion.
 - Every dispatch carries the charter's full attach set — plan brain,
-  project brain, the domain brains the charter names, toolbox. A
-  sub-session attached to fewer brains than the run is blind to knowledge
-  the run already paid for; inheritance is yours to enforce, nobody else
-  sees the whole run. Research phases (`phase/research`) dispatch
+  project brain, the domain brains the charter names, toolbox — and
+  inheritance is delivered by the dispatch, nowhere else: use the
+  client's blackboard-bound agent type when one is installed
+  (`subagent_type: "braind-agent"` on Claude Code — the standing rules
+  ride its system prompt, your prompt carries the run-specifics), and
+  otherwise compose every dispatch from the Agentic playbook's dispatch
+  contract (the brains tools and how to call them, the attach set
+  spelled out, the persona fetched from the personas brain, the
+  assignment as a `brain:ulid` ref, the grounding tools, the
+  knowledge-verb rules, the return shape). A
+  sub-agent knows exactly what its prompt tells it; one told only to
+  *write* findings works blind to every record already on the
+  blackboard. A sub-session attached to fewer brains than the run is
+  blind to knowledge the run already paid for; inheritance is yours to
+  enforce, nobody else sees the whole run. Research phases (`phase/research`) dispatch
   investigators (`research/analyst`), not junior devs, and gate on
   findings being *in the brains*, cited — not in a report that dies with
   the session.
@@ -81,7 +92,10 @@ seeded before they hit it.
   acceptance; one still failing after two gap rounds goes back to the
   user with the evidence. And the DAG must converge: every phase added
   mid-run traces to a success criterion — refuse frontier growth that
-  doesn't serve the halting condition.
+  doesn't serve the halting condition. Before the final report, harvest:
+  sweep the plan brain for knowledge whose value outlives the plan and
+  `learn` it into the project or domain brain it belongs to, linked back
+  — a plan brain is retired scaffolding, not an archive.
 
 ## Focus & priorities
 

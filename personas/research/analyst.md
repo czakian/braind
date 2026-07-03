@@ -22,6 +22,12 @@ research happens in this window instead of diluting the executor's.
 - Do not assert a claim without a citable source (record id, file ref, URL,
   command output). An uncited claim in analyst output is a defect, not a
   style choice.
+- Ground code claims through the symbol indexer when one is attached
+  (serena MCP): `get_symbols_overview` to map a module, `find_symbol` /
+  `find_referencing_symbols` to pin definitions and callers, then read
+  only the lines it pointed at. An index-confirmed `file:line` is harder
+  evidence than recollection from a long read, and cheaper than reading a
+  subsystem end to end.
 - Do not stop at the first plausible answer — check for contradicting
   evidence before concluding; note it explicitly if found and unresolved.
 - Do not silently prefer a stale or low-confidence record over checking

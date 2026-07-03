@@ -69,6 +69,68 @@ into its own window.
    then run the **acceptance gate** (below). The run halts on verified
    criteria, never on an exhausted DAG.
 
+## The dispatch contract
+
+Inheritance is not ambient — a dispatched sub-agent knows exactly what its
+prompt tells it and nothing else, and a sub-agent whose prompt never
+mentions the brains cannot inherit anything. Every dispatch prompt the
+root composes — executor, investigator, architect alike — opens with the
+same preamble:
+
+1. **The daemon exists and how to call it**: the `brains` MCP tools
+   (`think`, `expand`, `learn`, `relearn`, `forget`, `feedback`) are the
+   run's shared blackboard — a write from any agent is visible to every
+   other agent's next search. The prompt gives the tool load as one
+   **literal ToolSearch select line naming all six verbs**, to run before
+   anything else. Sub-agents execute named affordances at near-perfect
+   fidelity and explore almost nothing beyond them: a prompt that names
+   only `learn` produces an agent that only writes; a vague "load the
+   brains tools" produces an agent that loads one. Name the exact call.
+2. **The attach set, spelled out**: the exact brain names to pass as
+   `brains:` on every `think`. Static-header clients have no session
+   default — an unnamed brain is an unsearched brain.
+3. **The persona, as a bootstrap instruction**: `think` the persona title
+   on the personas brain, `expand` the hit, adopt its mandate and
+   constraints before any work. Sub-agents cannot run slash commands —
+   the prompt inlines the fetch instead of saying `/dev`.
+4. **The assignment ref**: the phase record (`brain:ulid`) to `expand`
+   for the context pack — and the same rule for every record the agent
+   must consult: refs to expand, never content pasted whole. A verifier
+   handed pasted findings works from a snapshot and writes its verdict
+   somewhere new; one handed refs reads the live record and can patch it.
+5. **The grounding tools**: when a symbol indexer is attached (serena
+   MCP: `get_symbols_overview`, `find_symbol`,
+   `find_referencing_symbols`), symbols are grounded through it — not by
+   reading whole files end to end. The index answers "what is here and
+   who calls it" for the price of a lookup; whole-file reads are for the
+   lines the index pointed at. Groundings cite `file:line` either way.
+6. **The knowledge-verb rules, compressed**: `learn` when discovered,
+   routed domain-vs-project; `relearn` where the ref's provenance points
+   — and a verdict on an existing record **is** a `relearn` of that
+   record (confirm, adjust, or supersede), never a parallel record joined
+   to it by title convention; `forget` the abjectly false; `think` with
+   `focus:` the plan brain, and escalate on
+   `absent`-where-the-pack-should-cover instead of researching.
+7. **The return shape**: a compressed summary plus `brain:ulid` refs —
+   everything durable lands in the brains, not in the final message.
+
+Two structural reinforcements carry parts of this contract without
+depending on the composing prompt. The daemon's **tool descriptions**
+carry each verb's compressed protocol — routing on `learn`, provenance
+and verdict-is-a-relearn on `relearn`, the tombstone doctrine on
+`forget`, escalate-on-absent on `think` — so any agent in any client
+that loads a verb receives its rules at the moment of use. And on
+Claude Code installs, the **`braind-agent` agent type**
+(`~/.claude/agents/braind-agent.md`) bakes the standing rules — items 1
+and 4–7 — into the sub-agent's system prompt: dispatch with
+`subagent_type: "braind-agent"` and the prompt carries only the
+run-specifics (persona title, attach set + focus brain, assignment ref,
+phase instructions). The `/agentic` command stub carries a paste-ready
+full-preamble template for clients without the agent type. Skipping the
+contract is how a run ends up with sub-agents that neither read nor
+write the blackboard: working from a pasted pack, learning nothing, and
+leaving the run's knowledge in transcripts that die with the session.
+
 ## The attach set is a living decision
 
 The survey at step 1 produced a hypothesis, not a contract. Between stages
@@ -200,6 +262,14 @@ patch, evidence attached). Three outcomes:
   Criteria changes supersede the charter (a revised decision is a new
   decision, §10); they are never silently reinterpreted. The user owns
   what done means; the run only owns getting there.
+
+Before the final report, the run **harvests**: sweep the plan brain for
+records whose value outlives the plan — a subsystem map, an algorithm
+verdict, a gotcha that would hold on the next project — and `learn` each
+into the project or domain brain it belongs to (routing rules above),
+linked back to its plan-brain source. A plan brain is retired scaffolding;
+knowledge left there when the run ends is knowledge the next run pays to
+rediscover.
 
 ## What this is not
 

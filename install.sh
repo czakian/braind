@@ -152,11 +152,18 @@ fi
 # --- Claude Code command stubs (/think, /learn, /dev, /agentic, ...) ---
 # Each stub fetches its live playbook from the toolbox brain and embeds a
 # fallback copy, so a stale copy here only affects daemon-down behavior.
-if [ "$HOOKS" = 1 ]; then
-  mkdir -p "$HOME/.claude/commands"
-  install -m644 "$REPO_ROOT"/clients/claude-code/commands/*.md "$HOME/.claude/commands/"
-  echo "installed Claude Code command stubs -> ~/.claude/commands/"
-fi
+# Deliberately not gated by --no-hooks: stubs are client commands, not hooks.
+mkdir -p "$HOME/.claude/commands"
+install -m644 "$REPO_ROOT"/clients/claude-code/commands/*.md "$HOME/.claude/commands/"
+say "installed Claude Code command stubs -> ~/.claude/commands/"
+
+# --- Claude Code agent types (blackboard-bound sub-agents for /agentic) ---
+# braind-agent carries the standing half of the dispatch contract in its
+# system prompt, so orchestrators dispatch subagent_type: "braind-agent"
+# and the prompt carries only run-specifics.
+mkdir -p "$HOME/.claude/agents"
+install -m644 "$REPO_ROOT"/clients/claude-code/agents/*.md "$HOME/.claude/agents/"
+say "installed Claude Code agent types -> ~/.claude/agents/"
 
 # --- Codex review hooks (the plan-execution flywheel's enforcement layer) ---
 # The architect/junior_dev personas call /codex:adversarial-review and the
@@ -164,7 +171,13 @@ fi
 # automatic for interactive sessions: every `git commit` gets an async Codex
 # review, and ExitPlanMode is gated by an adversarial plan review (fails
 # open when Codex is unavailable). Requires the codex@openai-codex plugin.
-if [ "$HOOKS" = 1 ] && command -v claude >/dev/null; then
+if [ "$HOOKS" = 1 ] && ! command -v claude >/dev/null; then
+  say "NOTE: claude CLI not found — skipped codex review hooks (rerun after installing Claude Code)"
+elif [ "$HOOKS" = 1 ] && ! command -v jq >/dev/null; then
+  say "NOTE: jq not found — skipped codex review hooks; the hook scripts parse their input with jq (install jq, then rerun)"
+elif [ "$HOOKS" = 1 ]; then
+  command -v timeout >/dev/null || command -v gtimeout >/dev/null \
+    || say "NOTE: no timeout/gtimeout — plan reviews rely on the hook-level timeout alone (install coreutils for a graceful internal cap)"
   mkdir -p "$HOME/.claude/hooks"
   install -m755 "$REPO_ROOT/clients/claude-code/hooks/scripts/codex-review-on-commit.sh" \
                 "$REPO_ROOT/clients/claude-code/hooks/scripts/codex-plan-adversarial-review.sh" \
@@ -219,8 +232,6 @@ PY
       && say "codex plugin installed — run /codex:setup once in Claude Code to authenticate" \
       || say "NOTE: could not install codex plugin automatically — run: claude plugin marketplace add openai/codex-plugin-cc && claude plugin install codex@openai-codex"
   fi
-elif [ "$HOOKS" = 1 ]; then
-  say "NOTE: claude CLI not found — skipped codex review hooks (rerun after installing Claude Code)"
 fi
 
 say "done. try: brainctl list  ·  curl -s localhost:$PORT/healthz  ·  systemctl --user status braind"

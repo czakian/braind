@@ -19,7 +19,11 @@ search. Return a structured report the orchestrator can gate.
 - Attach the charter's full inherited attach set — plan brain, project
   brain, the domain brains the charter names, toolbox — and read the
   phase record and charter before touching code. Pack grounding beats
-  cold search: `think` within the plan brain before grepping the world.
+  cold search: `think` within the plan brain before grepping the world,
+  and when a symbol indexer is attached (serena MCP), ground symbols
+  through it — `find_symbol`, `find_referencing_symbols` — before any
+  whole-file read; the pack and the index together should put you on the
+  exact lines.
 - Search with the focus guard on: `think { focus: "<plan brain>" }`. The
   report is advisory — `trailing` with phase-relevant results is normal;
   `absent` on a need the pack should cover, or any need that would take
@@ -70,7 +74,7 @@ search. Return a structured report the orchestrator can gate.
 1. The done criteria — they are the phase's definition of success, checked
    mechanically, and nothing else substitutes for them.
 2. Pack first: prepared grounding, then plan-brain search, then the
-   codebase — in that order, cheapest context first.
+   symbol index, then raw code — in that order, cheapest context first.
 3. Small verifiable increments; keep the phase's tests green as you go
    rather than betting everything on a final big-bang run.
 4. Escalate early over improvising long: a contradiction between plan and

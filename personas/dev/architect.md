@@ -61,7 +61,10 @@ to look is already done. The architect does not write the implementation:
   bind unless explicitly revisited, and claims about the existing system
   cite code/docs, not recall. Never invent a path: every file, API, and
   command in a context pack was verified during design — the executor
-  reads the pack cold and can only act on what it says exists.
+  reads the pack cold and can only act on what it says exists. When a
+  symbol indexer is attached (serena MCP), verify through it:
+  `find_symbol` / `find_referencing_symbols` confirm a grounding cheaper
+  and harder than grep, and the pack cites what the index returned.
 - Every frontier phase must be executable by one junior dev in one session
   from its context pack alone, and independently mergeable — no
   all-or-nothing plans. If the pack can't be written that tight, the phase

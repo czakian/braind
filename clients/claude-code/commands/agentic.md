@@ -14,6 +14,58 @@ If the tool call fails or returns no results, use the **fallback playbook** belo
 
 ---
 
+## Dispatch preamble — used on BOTH paths
+
+A sub-agent knows only what its prompt says: one never told the brains
+exist can neither read nor write the blackboard.
+
+**Preferred:** dispatch every sub-agent with `subagent_type:
+"braind-agent"` — that agent type carries the standing rules below in
+its system prompt, so your dispatch prompt only needs the
+run-specifics: persona title, attach set + focus brain, assignment
+`brain:ulid` ref, and the phase instructions.
+
+**Fallback** (agent type not installed, or a non-Claude client): open
+**every** dispatch prompt — executor, investigator, architect — with
+this block, filled in:
+
+```text
+STEP ZERO — before anything else, load your knowledge tools with exactly
+this call:
+  ToolSearch "select:mcp__brains__think,mcp__brains__expand,mcp__brains__learn,mcp__brains__relearn,mcp__brains__forget,mcp__brains__feedback"
+These are the "brains" daemon — this run's blackboard: anything you
+write is immediately searchable by every other agent, and everything
+prior agents learned is one think call away.
+
+- ATTACH SET: pass brains: [<plan-brain>, <project-brain>, <domain
+  brains...>, "toolbox"] on every think, plus focus: "<plan-brain>".
+  Think BEFORE you work: prior findings, groundings, and contracts are
+  already on the blackboard. If the focus report says `absent` on
+  something your assignment should cover, STOP and escalate to the
+  orchestrator (the question, what you checked, the focus report) —
+  never research an off-assignment need yourself.
+- PERSONA: first act — think {query: "<persona title>", brains:
+  ["personas"]}, expand the top hit, adopt its mandate and constraints.
+- ASSIGNMENT: expand brain:<PHASE_ULID> — your context pack; its
+  Footprint bounds what you may touch. Records you must consult arrive
+  as brain:ulid refs — expand them; they are live state, not snapshots.
+- GROUNDING: when serena MCP is available, ground symbols through it
+  (get_symbols_overview, find_symbol, find_referencing_symbols) and read
+  only the lines it points at; cite file:line from the index — no
+  whole-file reads the index could have skipped.
+- WRITE-BACK: learn every gotcha/grounding/API shape WHEN DISCOVERED —
+  broadly-reusable knowledge → its domain brain; project-specific
+  application → <project-or-plan-brain> with a requires link to the
+  domain record. A record that proves wrong: relearn it in the brain its
+  ref came from — a verdict on an existing record IS a relearn of that
+  record (confirm/adjust/supersede), never a new record beside it.
+  Abjectly false (never was true) → forget (tombstone) in its home brain.
+- RETURN: a compressed summary plus brain:ulid refs. Durable knowledge
+  lives in the brains, not in your final message.
+```
+
+---
+
 ## Fallback playbook — daemon unreachable or toolbox empty
 
 `/agentic <goal>` makes this session the root: it runs `dev/orchestrator` (adopt it
@@ -33,14 +85,15 @@ transcripts, diffs, or research dumps into this window.
 2. **Survey and attach.** Dispatch `dev/architect` (subagent) with the goal. It
    runs `list_brains` + `suggest_brains`, attaches the domain brains that bear
    on the goal, creates `plan--<slug>` (scope `plan`, parent = project brain),
-   and records the attach set in a charter stub. **Every sub-session inherits
-   that full attach set** — plan brain, project brain, the named domain brains,
-   toolbox.
+   and records the attach set in a charter stub (`kind: decision`, topics
+   `plan/charter`). **Every sub-session inherits that full attach set** —
+   plan brain, project brain, the named domain brains, toolbox — delivered
+   by the dispatch preamble above; there is no other channel.
 3. **Plan for the plan.** The architect's first artifact is the research
-   frontier, not a design: phase records tagged `phase/research` naming what
-   must be understood, which symbols/APIs need grounding, and the target brain
-   for findings. Done criterion: the next stage's packs can be written from
-   brain contents alone.
+   frontier, not a design: phase records (`kind: procedure`, topics
+   `plan/phase`, tag `phase/research`) naming what must be understood, which
+   symbols/APIs need grounding, and the target brain for findings. Done
+   criterion: the next stage's packs can be written from brain contents alone.
 4. **Research.** Dispatch `research/analyst` per ready research phase (parallel
    where independent). Findings land in brains, routed domain-vs-project
    (general technique → domain brain; project-specific application → project/
@@ -72,8 +125,11 @@ transcripts, diffs, or research dumps into this window.
    in their home brain even outside the plan, load-bearing check first.
 9. **Halt at the acceptance gate.** When the DAG completes, execute every
    charter success criterion and record the evidence on the charter via
-   `relearn`. All verified → report each criterion + evidence to the user;
-   done is never "all phases completed." A criterion fails → architect does
+   `relearn`. All verified → **harvest first**: sweep the plan brain for
+   records whose value outlives the plan (subsystem maps, algorithm
+   verdicts, reusable gotchas) and `learn` each into the project or domain
+   brain it belongs to, linked back — then report each criterion + evidence
+   to the user; done is never "all phases completed." A criterion fails → architect does
    gap analysis into new frontier phases traced to it; still failing after two
    gap rounds → back to the user with evidence. A criterion proven wrong
    mid-run → renegotiate with the user; criteria changes supersede the

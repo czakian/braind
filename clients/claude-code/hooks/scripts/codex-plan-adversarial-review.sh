@@ -14,6 +14,16 @@
 
 mode="${1:-review}"
 
+# Every input/output path below goes through jq. A missing jq must fail open
+# LOUDLY — the silent version of this failure disables the gate on every
+# ExitPlanMode while looking installed. Hand-written JSON: jq isn't available.
+if ! command -v jq >/dev/null 2>&1; then
+  [[ "$mode" == "reset" ]] && exit 0
+  cat >/dev/null
+  printf '%s\n' '{"systemMessage":"⚠️ Codex adversarial plan review is DISABLED — jq is not installed on this machine. Install jq to restore the plan gate.","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"jq is missing, so the plan review cannot run; failing open."}}'
+  exit 0
+fi
+
 input=$(cat)
 session=$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null)
 [[ -n "$session" ]] || session="nosession"
@@ -38,8 +48,14 @@ cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null)
 
 # Newest installed companion (survives plugin version bumps).
 companion=$(ls -1 "$HOME"/.claude/plugins/cache/openai-codex/codex/*/scripts/codex-companion.mjs 2>/dev/null | sort -V | tail -1)
-# Codex tooling missing -> fail open.
-[[ -n "$companion" ]] || exit 0
+# Codex tooling missing -> fail open, but say so: a silent allow here would
+# disable the gate on every plan while looking installed.
+if [[ -z "$companion" ]]; then
+  jq -n '{systemMessage:"Codex plan review skipped — codex plugin not found (install codex@openai-codex to restore the plan gate).",
+          hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"allow",
+                              permissionDecisionReason:"codex-companion.mjs not installed; failing open."}}'
+  exit 0
+fi
 
 # ---- per-session round counter (idle-resets after 10 min of no plan activity) ----
 mkdir -p "$state_dir"
@@ -70,7 +86,12 @@ If CONCERNS, follow with a short bulleted list of specific, actionable issues.
 $plan"
 
 # ---- run Codex (blocking; internal cap below the hook timeout so we can fail open) ----
-out=$(timeout 840 node "$companion" task --json "$prompt" --cwd "$cwd" 2>/dev/null)
+# coreutils timeout isn't everywhere (stock macOS): degrade to gtimeout, then
+# to no internal cap — the hook-level timeout in settings.json still bounds us.
+if command -v timeout >/dev/null 2>&1; then cap=(timeout 840)
+elif command -v gtimeout >/dev/null 2>&1; then cap=(gtimeout 840)
+else cap=(); fi
+out=$("${cap[@]}" node "$companion" task --json "$prompt" --cwd "$cwd" 2>/dev/null)
 verdict=$(printf '%s' "$out" | jq -r '.rawOutput // empty' 2>/dev/null)
 
 emit() { printf '%s\n' "$1"; exit 0; }

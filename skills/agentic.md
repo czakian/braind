@@ -162,6 +162,42 @@ the cure is redispatch with the contract, never transcribing the
 agent's findings into the brain yourself (scribing burns exactly the
 root context whose exhaustion causes the next drift).
 
+## Dispatch-pack discipline
+
+Hard-won from run post-mortems — a pack is a contract, and these are the
+clauses a drifting root drops first:
+
+- **Every branch states its disposition.** A pack that authorizes a
+  contingency — a fallback, a retry, an abort — states the commit and
+  write-back disposition for *that* branch too, not just the success path.
+  Hard-coding "commit and mark done" while a contingency exists sends the
+  agent down the fork with no instruction for what to leave behind.
+- **Failure-protocol ownership lives in one place.** Who owns a failed
+  phase — retry, escalate, or halt — is stated once, in the pack *or* the
+  phase record, never split across both. Two half-statements drift into
+  opposite polarity (pack says abort, record says continue) and the agent
+  obeys whichever it read last.
+- **No fire-and-forget long commands.** A long-running command stays in
+  the foreground under an explicit timeout, or it arms an explicit monitor
+  that re-enters the session on completion. Never lean on an implicit
+  completion callback — a backgrounded build with no monitor is a phase
+  that silently never reports.
+- **Outline a ref before working from it.** `expand { view: "outline" }`
+  an assignment or template ref before acting on it — the cheapest read,
+  and it catches a truncated or superseded pack before an agent builds on
+  half of it (the Chunks view's `more` / `chunks_total` cue is the same
+  guard one level down).
+- **Serena: no active project is not a different project.** Sub-agents
+  never *switch* the active serena project (server-global; a mid-flight
+  switch breaks every sibling's lookups). But when serena reports *no*
+  active project at all — not a different one — re-activating the run's own
+  is safe and required; looking symbols up against nothing grounds nothing.
+
+Harness note, not a discipline: after invoking a Skill / slash-command
+mid-session, expect to re-`Read` a file before `Edit` — Claude Code resets
+its file-read tracking on Skill invocation, so an `Edit` from stale
+tracking refuses until you re-read.
+
 ## The attach set is a living decision
 
 The survey at step 1 produced a hypothesis, not a contract. Between stages

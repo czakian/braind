@@ -197,6 +197,11 @@ pub struct ThinkResponse {
 const TOP_K: usize = 100;
 const DEFAULT_N: usize = 8;
 const DEFAULT_BUDGET: usize = 4096;
+/// Backlinks are derived by scanning every record, so a heavily-referenced
+/// record could otherwise emit unboundedly many leads and blow the envelope
+/// budget (§5.5 gap 4). Cap them the way topic-neighbors are capped — the full
+/// backlink set is one `expand`/`think` hop away.
+pub const MAX_BACKLINKS: usize = 5;
 // §5.3 blend weights.
 const W_MAXSIM: f32 = 0.7;
 const W_CONF: f32 = 0.1;
@@ -416,7 +421,12 @@ fn assemble(
         let c = &index.chunks[*idx];
         let r = &index.records[&c.record];
         let excerpt = c.chunk.text.clone();
-        let cost = est_tokens(&excerpt) + 60; // metadata overhead
+        // Leads are emitted content and must be charged (gap 4): a lead-heavy
+        // corpus otherwise overshoots budget_tokens because only the excerpt
+        // was counted.
+        let leads = leads_for(index, r);
+        let leads_tokens: usize = leads.iter().map(lead_cost).sum();
+        let cost = est_tokens(&excerpt) + 60 + leads_tokens; // metadata + leads
         if spent + cost > budget && !results.is_empty() {
             truncated = true;
             next_offset = Some(rank);
@@ -437,7 +447,7 @@ fn assemble(
             excerpt,
             breadcrumb: c.chunk.breadcrumb.clone(),
             chunk_index: c.chunk.index,
-            leads: leads_for(index, r),
+            leads,
         });
     }
 
@@ -449,6 +459,15 @@ fn assemble(
         coverage,
         focus,
     }
+}
+
+/// Per-lead budget charge (§5.6 gap 4): leads used to ride free, so a
+/// lead-heavy record (many backlinks/neighbors) overshot `budget_tokens`
+/// even though the leads are real emitted content. Charge each lead its
+/// target-ref + note token estimate plus a small structural overhead. Public
+/// so the assembler and its tests share one definition.
+pub fn lead_cost(lead: &Lead) -> usize {
+    est_tokens(&lead.target) + est_tokens(&lead.note) + 2
 }
 
 /// Leads (§5.5): dependency edges out (resolved or naming an unattached
@@ -470,7 +489,9 @@ fn leads_for(index: &Index, r: &Record) -> Vec<Lead> {
             ),
         });
     }
-    // Backlinks.
+    // Backlinks (capped: this scans every record, so it is the one lead
+    // category that is otherwise unbounded — see MAX_BACKLINKS).
+    let mut backlinks = 0;
     for other in index.records.values() {
         if other.links.iter().any(|l| l.to.record == r.id) {
             leads.push(Lead {
@@ -478,6 +499,10 @@ fn leads_for(index: &Index, r: &Record) -> Vec<Lead> {
                 target: format!("{}:{}", other.brain, other.id),
                 note: other.title.clone(),
             });
+            backlinks += 1;
+            if backlinks >= MAX_BACKLINKS {
+                break;
+            }
         }
     }
     if let Some(s) = r.supersedes {
@@ -508,12 +533,62 @@ fn leads_for(index: &Index, r: &Record) -> Vec<Lead> {
     leads
 }
 
+/// A window of a record's chunks with an explicit remainder cue (§5.6:
+/// nothing is silently truncated). When `chunks_shown < chunks_total` the
+/// caller is looking at a strict subset — `more` is true and `omitted` names
+/// the breadcrumbs left out, so an agent widens (a larger budget, more
+/// neighbors, or `expand section=…`) instead of proceeding on a partial
+/// record. The bare `Vec<Chunk>` this replaced gave no such signal and caused
+/// a real partial-assignment bug (an agent acted on a fraction of a record).
+#[derive(Debug, Clone, Serialize)]
+pub struct ChunkWindow {
+    pub chunks: Vec<Chunk>,
+    pub chunks_shown: usize,
+    pub chunks_total: usize,
+    pub more: bool,
+    /// Breadcrumbs of the omitted chunks, in document order, deduplicated.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub omitted: Vec<String>,
+}
+
 /// `expand` (§5.6): progressive disclosure into one record.
 #[derive(Debug, Clone, Serialize)]
 pub enum ExpandView {
     Outline(Vec<(String, usize)>),
-    Chunks(Vec<Chunk>),
+    Chunks(ChunkWindow),
     Dependencies { resolved: Vec<Envelope>, unresolved: Vec<String> },
+}
+
+/// Wrap a subset of one record's chunks with its remainder cue (FIX B / gap
+/// from §5.6): the caller must be able to tell a partial window from a whole
+/// record. `total` is every chunk the record holds; `omitted` breadcrumbs are
+/// the widen targets.
+fn chunk_window(index: &Index, id: RecordId, shown: Vec<Chunk>) -> ChunkWindow {
+    let total = index.chunks.iter().filter(|c| c.record == id).count();
+    let shown_indices: std::collections::BTreeSet<usize> =
+        shown.iter().map(|c| c.index).collect();
+    let mut omitted: Vec<String> = Vec::new();
+    for c in index.chunks.iter().filter(|c| c.record == id) {
+        if shown_indices.contains(&c.chunk.index) {
+            continue;
+        }
+        let bc = if c.chunk.breadcrumb.is_empty() {
+            format!("chunk {}", c.chunk.index)
+        } else {
+            c.chunk.breadcrumb.clone()
+        };
+        if !omitted.contains(&bc) {
+            omitted.push(bc);
+        }
+    }
+    let chunks_shown = shown.len();
+    ChunkWindow {
+        chunks: shown,
+        chunks_shown,
+        chunks_total: total,
+        more: chunks_shown < total,
+        omitted,
+    }
 }
 
 pub fn expand_outline(index: &Index, id: RecordId) -> ExpandView {
@@ -542,7 +617,7 @@ pub fn expand_section(index: &Index, id: RecordId, section: &str, budget: usize)
             out.push(c.chunk.clone());
         }
     }
-    ExpandView::Chunks(out)
+    ExpandView::Chunks(chunk_window(index, id, out))
 }
 
 pub fn expand_neighbors(index: &Index, id: RecordId, chunk_index: usize, n: usize) -> ExpandView {
@@ -555,7 +630,7 @@ pub fn expand_neighbors(index: &Index, id: RecordId, chunk_index: usize, n: usiz
         .map(|c| c.chunk.clone())
         .collect();
     out.sort_by_key(|c| c.index);
-    ExpandView::Chunks(out)
+    ExpandView::Chunks(chunk_window(index, id, out))
 }
 
 pub fn expand_dependencies(index: &Index, id: RecordId) -> ExpandView {

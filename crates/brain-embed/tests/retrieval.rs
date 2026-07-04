@@ -177,7 +177,15 @@ async fn source_records_chunk_and_flag_raw_with_breadcrumbs() {
         _ => panic!(),
     }
     match expand_neighbors(&idx, rid, top.chunk_index, 1) {
-        ExpandView::Chunks(c) => assert!(!c.is_empty() && c.len() <= 3),
+        ExpandView::Chunks(w) => {
+            assert!(!w.chunks.is_empty() && w.chunks.len() <= 3);
+            assert_eq!(w.chunks_shown, w.chunks.len());
+            // This document has more chunks than a ±1 neighbor window shows,
+            // so the remainder cue must fire (§5.6: nothing silently dropped).
+            assert!(w.chunks_total > w.chunks_shown);
+            assert!(w.more);
+            assert!(!w.omitted.is_empty(), "omitted breadcrumbs name the widen targets");
+        }
         _ => panic!(),
     }
 }
@@ -264,6 +272,74 @@ async fn rerank_separates_token_level_matches() {
     let resp = think(&idx, &e, &e, &ThinkArgs { query: "1.4x measured throughput result".into(), ..Default::default() }).await.unwrap();
     assert_eq!(resp.results[0].title, "fanin bench result");
     assert!(resp.results[0].score > resp.results[1].score);
+}
+
+/// Regression (in8-proving friction, gap 4): leads used to ride the envelope
+/// for free, so a heavily-referenced record's backlinks/neighbors blew past
+/// `budget_tokens`. Backlinks are now capped, and every lead is charged.
+#[tokio::test]
+async fn leads_are_capped_and_charged_against_budget() {
+    use brain_core::chunk::est_tokens;
+
+    let body = "channels detail body matching the query text here";
+    let hub = record("kb", Kind::Fact, "hub channels record for backlink cap", body, &["shared/topic"]);
+    let hub_id = hub.id;
+    let mut recs = vec![hub];
+    for i in 0..20 {
+        // Long titles ⇒ each lead's note (the neighbour's title) is costly.
+        let mut r = record(
+            "kb",
+            Kind::Fact,
+            &format!("spoke record with a deliberately long descriptive title number {i}"),
+            body,
+            &["shared/topic"],
+        );
+        r.links.push(Link {
+            rel: LinkRel::SeeAlso,
+            to: RecordRef { brain: "kb".into(), record: hub_id },
+            note: None,
+        });
+        recs.push(r);
+    }
+    let idx = index_of(recs.iter().map(|r| ("kb", r.clone())).collect()).await;
+    let e = HashEmbedder::new(64);
+
+    // Backlink cap: the hub has 20 inbound links but emits at most MAX_BACKLINKS.
+    let resp = think(&idx, &e, &e, &ThinkArgs {
+        query: "hub channels record for backlink cap".into(),
+        n: Some(5),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let hub_env = resp
+        .results
+        .iter()
+        .find(|r| r.record.ends_with(&hub_id.to_string()))
+        .expect("hub in results");
+    let backlinks = hub_env.leads.iter().filter(|l| l.kind == "backlink").count();
+    assert_eq!(backlinks, MAX_BACKLINKS, "20 inbound links must cap at the max, got {backlinks}");
+
+    // Budget charge: under a tight budget the returned set respects the budget
+    // once leads are counted — only true because leads are now charged. Bodies
+    // are tiny; the leads are what would overshoot.
+    let tight = think(&idx, &e, &e, &ThinkArgs {
+        query: "channels detail body matching query text".into(),
+        n: Some(50),
+        budget_tokens: Some(300),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(tight.truncated, "lead-heavy results must exhaust a tight budget");
+    let charged = |env: &Envelope| {
+        est_tokens(&env.excerpt) + 60 + env.leads.iter().map(lead_cost).sum::<usize>()
+    };
+    let total: usize = tight.results.iter().map(charged).sum();
+    let first = tight.results.first().map(charged).unwrap_or(0);
+    // §5.6: the first result always returns even if oversized; everything
+    // after it must fit the budget. Charging leads is what makes this hold.
+    assert!(total - first <= 300, "budget respected beyond the first result: total={total} first={first}");
 }
 
 #[test]

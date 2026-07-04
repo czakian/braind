@@ -289,6 +289,10 @@ async fn learn(state: &Arc<AppState>, session: Option<&Session>, job: Option<&st
     if args.get("tier").and_then(Value::as_str) == Some("seed") {
         record.tier = Tier::Seed;
     }
+    // Tier is settled here — re-evaluate the evidence flag so a seed-tier
+    // write is exempt (§12.7); Record::new computed it against the default
+    // Learned tier before the tier above was known.
+    record.refresh_needs_evidence();
 
     // Near-duplicate gate (§9): exact title always; cosine ≥0.95 against
     // the target brain's chunk vectors when an embedder is live.
@@ -460,9 +464,15 @@ async fn relearn(state: &Arc<AppState>, session: Option<&Session>, job: Option<&
             BrainError::InvalidConfig("relearn requires patch or supersede_with".into())
         })?;
         check_known_keys(patch, "patch", PATCH_KEYS)?;
-        if patch.get("body").is_some() && patch.get("append_body").is_some() {
+        // body / append_body / section are three ways to write the body — at
+        // most one may appear, or the outcome is order-dependent and ambiguous.
+        let body_modes = ["body", "append_body", "section"]
+            .iter()
+            .filter(|k| patch.get(*k).is_some())
+            .count();
+        if body_modes > 1 {
             return Err(BrainError::InvalidConfig(
-                "patch cannot carry both body (whole-body replace) and append_body".into(),
+                "patch may carry at most one of body (whole-body replace), append_body, or section (section replace)".into(),
             ));
         }
         let mut applied: Vec<&str> = Vec::new();
@@ -473,12 +483,27 @@ async fn relearn(state: &Arc<AppState>, session: Option<&Session>, job: Option<&
             record.body = format!("{}\n\n{b}", record.body);
             apply("append_body");
         }
+        if let Some(sec) = patch.get("section") {
+            check_known_keys(sec, "patch.section", SECTION_KEYS)?;
+            let heading = s(sec, "heading").ok_or_else(|| {
+                BrainError::InvalidConfig(
+                    "patch.section requires heading (the markdown heading naming the section)".into(),
+                )
+            })?;
+            let new_body = s(sec, "body").ok_or_else(|| {
+                BrainError::InvalidConfig(
+                    "patch.section requires body (the replacement section text)".into(),
+                )
+            })?;
+            record.body = replace_section(&record.body, &heading, &new_body)?;
+            apply("section");
+        }
         if let Some(c) = patch.get("confidence").and_then(Value::as_f64) { record.confidence = c as f32; apply("confidence"); }
         if patch.get("tags").is_some() { record.tags = strings(patch, "tags"); apply("tags"); }
         if patch.get("topics").is_some() { record.topics = strings(patch, "topics"); apply("topics"); }
         if patch.get("evidence").is_some() { record.evidence = parse_evidence(patch)?; apply("evidence"); }
         if patch.get("links").is_some() { record.links = parse_links(patch)?; apply("links"); }
-        record.needs_evidence = !record.kind.evidence_satisfied(&record.evidence);
+        record.refresh_needs_evidence();
         record.updated_at = Utc::now();
         brain
             .apply(Op::Relearn, actor(session, job), s(args, "reason"), record, Utc::now())
@@ -490,8 +515,81 @@ async fn relearn(state: &Arc<AppState>, session: Option<&Session>, job: Option<&
 /// The keys relearn's in-place patch applies — anything else is refused by
 /// `check_known_keys`, never ignored.
 const PATCH_KEYS: &[&str] = &[
-    "title", "body", "append_body", "confidence", "tags", "topics", "evidence", "links",
+    "title", "body", "append_body", "section", "confidence", "tags", "topics", "evidence", "links",
 ];
+
+/// The keys `patch.section` accepts (the §9 gap-6 section-level body patch):
+/// `heading` names the section, `body` is its replacement content.
+const SECTION_KEYS: &[&str] = &["heading", "body"];
+
+/// Replace one markdown section's content in place, matched by heading text
+/// (case-insensitive, exact after stripping `#`s and whitespace). The heading
+/// line is preserved; everything from the line after it up to the next heading
+/// of the same or a higher level (or the end of the body) is replaced with
+/// `new_content`. Refuses loudly when the heading is missing or ambiguous —
+/// never a silent no-op, so an agent's correction can't quietly land nowhere.
+fn replace_section(body: &str, heading: &str, new_content: &str) -> Result<String> {
+    let want = heading.trim().trim_start_matches('#').trim().to_lowercase();
+    // Heading level (1..=6 leading '#') iff whitespace follows them (CommonMark).
+    let level_of = |line: &str| -> Option<usize> {
+        let hashes = line.len() - line.trim_start_matches('#').len();
+        (1..=6)
+            .contains(&hashes)
+            .then_some(hashes)
+            .filter(|_| line[hashes..].starts_with([' ', '\t']))
+    };
+    let text_of = |line: &str| line.trim_start_matches('#').trim().to_lowercase();
+
+    let lines: Vec<&str> = body.lines().collect();
+    let heads: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| level_of(l).is_some() && text_of(l) == want)
+        .map(|(i, _)| i)
+        .collect();
+    let start = match heads.as_slice() {
+        [i] => *i,
+        [] => {
+            return Err(BrainError::InvalidConfig(format!(
+                "patch.section heading {heading:?} not found in the record body \
+                 (expand view=record to see its exact headings)"
+            )))
+        }
+        many => {
+            return Err(BrainError::InvalidConfig(format!(
+                "patch.section heading {heading:?} is ambiguous — {} sections match; \
+                 rename them or use a whole-body patch",
+                many.len()
+            )))
+        }
+    };
+    let level = level_of(lines[start]).unwrap();
+    // The section ends at the next heading of the same or a higher level.
+    let end = lines
+        .iter()
+        .enumerate()
+        .skip(start + 1)
+        .find(|(_, l)| level_of(l).is_some_and(|lv| lv <= level))
+        .map(|(i, _)| i)
+        .unwrap_or(lines.len());
+
+    let mut result = String::new();
+    for line in &lines[..=start] {
+        result.push_str(line);
+        result.push('\n');
+    }
+    result.push('\n');
+    result.push_str(new_content.trim_matches('\n'));
+    result.push('\n');
+    if end < lines.len() {
+        result.push('\n');
+        for line in &lines[end..] {
+            result.push_str(line);
+            result.push('\n');
+        }
+    }
+    Ok(result.trim_end_matches('\n').to_string())
+}
 
 /// The keys `supersede_with` applies to the replacement record. `topics` is
 /// deliberately absent: the replacement inherits the superseded record's

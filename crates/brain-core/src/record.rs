@@ -428,6 +428,21 @@ impl Record {
             record: self.id,
         }
     }
+
+    /// Re-evaluate the `needs_evidence` flag for the current (kind, tier,
+    /// evidence). The single source of truth after any write path that can
+    /// change tier or evidence — call it once tier is settled.
+    ///
+    /// Seed-tier records are exempt (§12.7): the seed corpus is the system's
+    /// own authoritative playbooks, not pending-grounding knowledge. A
+    /// `kind=skill` playbook whose contract expects a command has no command
+    /// to cite — flagging it `needs_evidence` puts a permanent false flag on
+    /// every playbook the agent reads, which trains the agent to ignore the
+    /// flag exactly where it carries real signal on learned records.
+    pub fn refresh_needs_evidence(&mut self) {
+        self.needs_evidence =
+            self.tier != Tier::Seed && !self.kind.evidence_satisfied(&self.evidence);
+    }
 }
 
 #[cfg(test)]

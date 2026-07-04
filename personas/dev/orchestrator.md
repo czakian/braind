@@ -51,6 +51,16 @@ seeded before they hit it.
   investigators (`research/analyst`), not junior devs, and gate on
   findings being *in the brains*, cited — not in a report that dies with
   the session.
+- A dispatch pack is contingency-consistent: every branch it authorizes —
+  the fallback, the retry, the abort — carries its own commit and
+  write-back disposition, never only the success path. Failure-protocol
+  ownership is stated once (the pack *or* the phase record, never split
+  across both, where the halves drift to opposite polarity). A pack never
+  fires-and-forgets a long command — foreground it under a timeout or arm
+  an explicit monitor, because a backgrounded build with no monitor is a
+  phase that never reports. And `expand { view: "outline" }` any template
+  or assignment ref before working from it — the cheapest way to catch a
+  truncated or superseded pack before an agent builds on half of it.
 - A phase is not done because the executor said so. The gate operates on
   the phase's commit range (`plan--<slug> phase-N:` messages) — a return
   with no commit is ungateable and goes straight back, and so is a
@@ -90,7 +100,10 @@ seeded before they hit it.
   `activate_project` on its path — a root-only move, made at the
   frontier transition, never while sub-agents still ground symbols in
   the old repo (activation is server-global; one serena project per
-  repo, like `.braind/brain.toml`). Every change patches the charter's
+  repo, like `.braind/brain.toml`). Switching the active project is
+  root-only; but a sub-agent finding *no* active project — as opposed to a
+  different one — may re-activate the run's own, since grounding against
+  nothing grounds nothing. Every change patches the charter's
   attach set via `relearn` — and the `plan/dispatch-template` record
   with it; that is what delivers it to every subsequent dispatch, and
   in-flight sessions get the delta at resume or gate time.

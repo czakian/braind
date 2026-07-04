@@ -38,7 +38,10 @@ into its own window.
    charter stub, the architect materializes the **dispatch template**
    (`kind: procedure`, topics `plan/dispatch-template`): the dispatch
    contract's preamble filled in for this run — attach set, focus brain,
-   plan brain name.
+   plan brain name. Survey also warms the symbol index: activate the
+   run's repo in the indexer (serena `activate_project`) once, here —
+   the single server-global activation that serves every sub-agent's
+   lookups for the whole run.
 3. **Plan for the plan.** The architect's first artifact is not a design —
    it is the **research frontier**: what must be understood before design
    is credible. Unknown subsystems, symbols and APIs to ground, domain
@@ -102,12 +105,20 @@ same preamble:
    must consult: refs to expand, never content pasted whole. A verifier
    handed pasted findings works from a snapshot and writes its verdict
    somewhere new; one handed refs reads the live record and can patch it.
-5. **The grounding tools**: when a symbol indexer is attached (serena
+5. **The grounding tools**: when a symbol indexer is installed (serena
    MCP: `get_symbols_overview`, `find_symbol`,
    `find_referencing_symbols`), symbols are grounded through it — not by
    reading whole files end to end. The index answers "what is here and
    who calls it" for the price of a lookup; whole-file reads are for the
    lines the index pointed at. Groundings cite `file:line` either way.
+   The indexer's load is given the same way as the brains verbs — a
+   **literal ToolSearch select line with exact tool ids** — because the
+   write-only-blackboard lesson generalizes: a tool named in prose is a
+   tool never loaded, and the load call is part of the name. The root
+   activates the run's repo in the indexer once at survey time;
+   activation is server-global (one active project per server), so
+   sub-agents load and look up, and never activate or onboard — a
+   mid-run switch breaks every sibling's lookups.
 6. **The knowledge-verb rules, compressed**: `learn` when discovered,
    routed domain-vs-project; `relearn` where the ref's provenance points
    — and a verdict on an existing record **is** a `relearn` of that
@@ -172,6 +183,16 @@ a repo with no project brain gets one — created now, and seeded *as a
 research phase inserted into the DAG* (Seed playbook), because an
 unseeded brain is an empty region that answers nothing; the seeding work
 is planned, dispatched, and gated like any other phase.
+
+The symbol index's scope expands on the same ladder. A new repo entering
+the footprint gets a project brain *and* a serena project — the root
+runs `activate_project` on the new repo's path, which registers,
+indexes, and switches to it in one move (one serena project per repo,
+mirroring `.braind/brain.toml`; never a directory-wide blob). Because
+activation is server-global, the active serena project follows the
+frontier: switching is a root-only move made at frontier transitions
+alongside the attach-set patch, never mid-flight while sub-agents in the
+old repo are still looking up symbols.
 
 Either way, the change lands by patching the charter's attach set via
 `relearn` — and the `plan/dispatch-template` record in the same breath —

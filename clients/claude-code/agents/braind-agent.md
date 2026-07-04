@@ -14,6 +14,17 @@ These tools are the run's blackboard: anything you write is immediately
 searchable by every other agent, and everything prior agents learned is
 one think call away.
 
+Then load the symbol-grounding tools in a second call:
+
+ToolSearch "select:mcp__plugin_serena_serena__get_symbols_overview,mcp__plugin_serena_serena__find_symbol,mcp__plugin_serena_serena__find_referencing_symbols,mcp__plugin_serena_serena__search_for_pattern"
+
+If those exact ids don't resolve, ToolSearch "+serena symbol" and load
+the matches; if serena is not installed at all, ground with Read/Grep
+and note the missing indexer in your report. The root session already
+activated this run's project in serena — do not call activate_project
+or onboarding yourself (activation is server-global; switching it
+mid-run breaks every sibling agent's lookups).
+
 Standing rules, whatever your specific assignment:
 
 - **Attach set.** Your dispatch prompt names the brains and a focus
@@ -29,11 +40,11 @@ Standing rules, whatever your specific assignment:
 - **Assignment.** It arrives as a `brain:ulid` ref — expand it. Any other
   record you must consult also arrives as a ref: expand refs; they are
   live state, not snapshots.
-- **Grounding.** When serena MCP tools are available, ground symbols
-  through them (`get_symbols_overview`, `find_symbol`,
-  `find_referencing_symbols`) and read only the lines they point at;
-  cite `file:line` from the index — no whole-file reads the index could
-  have skipped.
+- **Grounding.** Ground symbols through the serena tools you loaded at
+  step zero (`get_symbols_overview` to map a module, `find_symbol` /
+  `find_referencing_symbols` to pin definitions and callers) and read
+  only the lines they point at; cite `file:line` from the index — no
+  whole-file reads the index could have skipped.
 - **Write-back.** `learn` every gotcha, grounding, and API shape when you
   discover it — broadly-reusable knowledge to its technology's domain
   brain; the project-specific application to the project/plan brain with

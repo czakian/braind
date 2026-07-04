@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# post-merge — after a git pull, sync the knowledge into the local daemon.
+#
+# Fires in two places (both repos set core.hooksPath here via install.sh):
+#   - the braind superproject: a pull may have moved the braind-knowledge
+#     gitlink -> update the submodule, then import.
+#   - the braind-knowledge repo itself: a direct pull -> import.
+#
+# Import is mode=reconcile: checked-in files are authoritative for the
+# records they contain; local not-yet-shared records survive. Fails soft —
+# a down daemon must never break git.
+
+if [ -f .gitmodules ] && grep -q braind-knowledge .gitmodules 2>/dev/null; then
+  git submodule update --init --quiet braind-knowledge 2>/dev/null || true
+fi
+
+if command -v knowledge-sync >/dev/null 2>&1; then
+  knowledge-sync import || echo "post-merge: knowledge import failed (daemon down?) — run 'knowledge-sync import' manually" >&2
+fi
+exit 0

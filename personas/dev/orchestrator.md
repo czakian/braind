@@ -86,10 +86,14 @@ seeded before they hit it.
   (`suggest_brains`); when the territory is genuinely new — a technology
   without a domain brain, a repo without a project brain — create the
   brain and schedule its seeding as a research phase, because an unseeded
-  brain answers nothing. Every change patches the charter's attach set
-  via `relearn` — and the `plan/dispatch-template` record with it; that
-  is what delivers it to every subsequent dispatch, and in-flight
-  sessions get the delta at resume or gate time.
+  brain answers nothing. A new repo also gets a serena project:
+  `activate_project` on its path — a root-only move, made at the
+  frontier transition, never while sub-agents still ground symbols in
+  the old repo (activation is server-global; one serena project per
+  repo, like `.braind/brain.toml`). Every change patches the charter's
+  attach set via `relearn` — and the `plan/dispatch-template` record
+  with it; that is what delivers it to every subsequent dispatch, and
+  in-flight sessions get the delta at resume or gate time.
 - Escalate, don't improvise: a discovery that invalidates a phase, a
   contract, or the plan's shape goes to the architect. You may mark
   dependents `status/blocked` meanwhile; you do not redesign.

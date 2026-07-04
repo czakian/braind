@@ -53,7 +53,10 @@ to look is already done. The architect does not write the implementation:
   already knew. Beside the stub, materialize the dispatch template
   (`plan/dispatch-template`): the Agentic contract's preamble filled in
   for this run, so the orchestrator dispatches from a record instead of
-  from memory.
+  from memory. Survey also warms the symbol index: activate the run's
+  repo in serena (`activate_project`) once, here — activation is
+  server-global, and this single call serves your grounding and every
+  later sub-agent's lookups.
 - Research before charter. The first artifact is the research frontier —
   phase records (tag `phase/research`) naming what must be understood,
   which symbols and APIs need grounding, and where findings land — not a

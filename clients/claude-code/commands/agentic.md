@@ -55,10 +55,14 @@ prior agents learned is one think call away.
 - ASSIGNMENT: expand brain:<PHASE_ULID> — your context pack; its
   Footprint bounds what you may touch. Records you must consult arrive
   as brain:ulid refs — expand them; they are live state, not snapshots.
-- GROUNDING: when serena MCP is available, ground symbols through it
-  (get_symbols_overview, find_symbol, find_referencing_symbols) and read
-  only the lines it points at; cite file:line from the index — no
-  whole-file reads the index could have skipped.
+- GROUNDING: load the symbol tools with a second literal call —
+  ToolSearch "select:mcp__plugin_serena_serena__get_symbols_overview,mcp__plugin_serena_serena__find_symbol,mcp__plugin_serena_serena__find_referencing_symbols,mcp__plugin_serena_serena__search_for_pattern"
+  (ids not resolving → ToolSearch "+serena symbol"; serena absent →
+  Read/Grep and say so in your report). The project is already
+  activated — never call activate_project/onboarding yourself. Ground
+  symbols through the index and read only the lines it points at; cite
+  file:line from the index — no whole-file reads the index could have
+  skipped.
 - WRITE-BACK: learn every gotcha/grounding/API shape WHEN DISCOVERED —
   broadly-reusable knowledge → its domain brain; project-specific
   application → <project-or-plan-brain> with a requires link to the
@@ -94,7 +98,10 @@ transcripts, diffs, or research dumps into this window.
    and records the attach set in a charter stub (`kind: decision`, topics
    `plan/charter`). **Every sub-session inherits that full attach set** —
    plan brain, project brain, the named domain brains, toolbox — delivered
-   by the dispatch preamble above; there is no other channel.
+   by the dispatch preamble above; there is no other channel. Survey also
+   warms the symbol index: activate the run's repo in serena
+   (`activate_project`) once, here — activation is server-global, so this
+   single call serves every sub-agent's lookups for the whole run.
 3. **Plan for the plan.** The architect's first artifact is the research
    frontier, not a design: phase records (`kind: procedure`, topics
    `plan/phase`, tag `phase/research`) naming what must be understood, which
@@ -121,6 +128,9 @@ transcripts, diffs, or research dumps into this window.
    attach what exists (`suggest_brains`) or — for genuinely new territory —
    create a new brain and schedule its seeding as a research phase, then patch
    the charter's attach set via `relearn` so every later dispatch inherits it.
+   A new repo entering the footprint also gets a serena project
+   (`activate_project` on its path — root-only, at the transition, one serena
+   project per repo); the active project follows the frontier.
 7. **Route escalations.** Executors search with `think { focus: "<plan brain>" }`
    and escalate off-pack knowledge needs instead of researching them. On an
    escalation: record it (`kind: episode`, topics `plan/escalation`), dispatch

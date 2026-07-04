@@ -1,0 +1,3 @@
+[submodule "braind-knowledge"]
+	path = braind-knowledge
+	url = git@github.com:czakian/braind-knowledge.git

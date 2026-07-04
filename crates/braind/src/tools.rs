@@ -9,7 +9,7 @@ use std::sync::Arc;
 use brain_core::config::{BrainConfig, BrainManifest};
 use brain_core::error::{BrainError, Result};
 use brain_core::export::{
-    export_brain, import_brain, Audience, ExportOptions, ImportMode, TierFilter,
+    export_brain, import_brain, Audience, ExportOptions, ImportMode, Layout, TierFilter,
 };
 use brain_core::journal::{Actor, Op};
 use brain_core::record::{Evidence, Kind, Link, Origin, Record, RecordId, Tier};
@@ -652,6 +652,10 @@ async fn export(state: &Arc<AppState>, _session: Option<&Session>, args: &Value)
             _ => TierFilter::All,
         },
         host: std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into()),
+        layout: match s(args, "layout").as_deref() {
+            Some("split") => Layout::Split,
+            _ => Layout::Jsonl,
+        },
     };
     let manifest = export_brain(&brain, &out, &opts).await?;
     Ok(json!({"path": out.display().to_string(), "records": manifest.record_count, "tombstones": manifest.tombstone_count}))
@@ -663,6 +667,7 @@ async fn import(state: &Arc<AppState>, session: Option<&Session>, args: &Value) 
     let path = s(args, "path").ok_or_else(|| BrainError::InvalidConfig("path required".into()))?;
     let mode = match s(args, "mode").as_deref() {
         Some("replace") => ImportMode::Replace,
+        Some("reconcile") => ImportMode::Reconcile,
         _ => ImportMode::Merge,
     };
     let rep = import_brain(&brain, std::path::Path::new(&path), mode, actor(session, None)).await?;

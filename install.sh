@@ -165,6 +165,57 @@ mkdir -p "$HOME/.claude/agents"
 install -m644 "$REPO_ROOT"/clients/claude-code/agents/*.md "$HOME/.claude/agents/"
 say "installed Claude Code agent types -> ~/.claude/agents/"
 
+# --- knowledge (braind-knowledge submodule: checked-in domain brains) ---
+# knowledge-sync moves knowledge daemon<->worktree; the post-merge git hook
+# imports (reconcile) after every pull, on both the superproject and the
+# knowledge repo. knowledge-curate runs the flywheel with claude as judge and
+# opens a PR. Deliberately not enabled on a timer by default — enable with:
+#   systemctl --user enable --now braind-knowledge-curate.timer
+install -m755 "$REPO_ROOT/clients/git/knowledge-sync.sh" "$BIN/knowledge-sync"
+install -m755 "$REPO_ROOT/clients/git/knowledge-curate.sh" "$BIN/knowledge-curate"
+git -C "$REPO_ROOT" config core.hooksPath "$REPO_ROOT/clients/git/hooks" 2>/dev/null || true
+if [ -d "$REPO_ROOT/braind-knowledge/brains" ]; then
+  git -C "$REPO_ROOT/braind-knowledge" config core.hooksPath "$REPO_ROOT/clients/git/hooks" 2>/dev/null || true
+  say "knowledge sync wired: knowledge-sync/knowledge-curate -> $BIN, post-merge reconcile on both repos"
+else
+  say "NOTE: braind-knowledge submodule not checked out — run: git submodule update --init"
+fi
+mkdir -p "$HOME/.config/systemd/user"
+cat >"$HOME/.config/systemd/user/braind-knowledge-curate.service" <<UNIT
+[Unit]
+Description=braind knowledge curation (flywheel with Claude as judge)
+[Service]
+Type=oneshot
+ExecStart=$BIN/knowledge-curate synthesize
+UNIT
+cat >"$HOME/.config/systemd/user/braind-knowledge-curate.timer" <<UNIT
+[Unit]
+Description=weekly braind knowledge curation
+[Timer]
+OnCalendar=Sun 04:00
+Persistent=true
+RandomizedDelaySec=1h
+[Install]
+WantedBy=timers.target
+UNIT
+
+# --- serena (symbol-grounding MCP — the dispatch contract's index) ---
+# The /agentic corpus grounds symbols through serena (find_symbol,
+# find_referencing_symbols); the root session activates the run's repo at
+# survey time. Scope rule: one serena project PER REPO (activate_project
+# auto-creates .serena/project.yml), mirroring .braind/brain.toml — never
+# one home-directory-wide blob.
+if command -v claude >/dev/null; then
+  if ! claude plugin list 2>/dev/null | grep -q "serena@"; then
+    say "installing serena plugin dependency (serena@claude-plugins-official)"
+    claude plugin install serena@claude-plugins-official >/dev/null 2>&1 \
+      && say "serena plugin installed — symbol grounding for /agentic runs" \
+      || say "NOTE: could not install serena automatically — run: claude plugin install serena@claude-plugins-official"
+  fi
+  command -v uvx >/dev/null \
+    || say "NOTE: uv/uvx not found — serena runs via uvx (install: https://docs.astral.sh/uv), then restart Claude Code"
+fi
+
 # --- Codex review hooks (the plan-execution flywheel's enforcement layer) ---
 # The architect/junior_dev personas call /codex:adversarial-review and the
 # orchestrator gate calls /codex:review; these hooks make the review posture

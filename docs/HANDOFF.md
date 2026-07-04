@@ -1,92 +1,213 @@
-# Handoff — braind v0.1 (substitutions retired, deployed live)
+# Handoff — braind: the agentic knowledge system, state and remaining vision
 
-**Date:** 2026-07-02 · **State:** 80 tests green (+13 candle unit, +4 candle
-integration behind `--ignored`), clippy clean on default and `candle`
-features. **The daemon is deployed and running on this host** (`onyx`).
+**Date:** 2026-07-04 · **Host:** onyx (daemon live, systemd user unit,
+candle+CUDA, RTX 4080) · **Tests:** workspace green (14 suites) ·
+**Branch:** `claude/v01-retire-substitutions-deploy` (pushed through
+`43e82d6`; the knowledge-repo work may still be uncommitted — check
+`git status`).
 
-## What happened this session
+Read this alongside the session memory at
+`~/.claude/projects/-home-czakian-code-braind/memory/` (deployment
+facts, build gotchas, the reseed ritual, hook-API facts).
 
-1. **Deployed on this host + portable installer.** systemd user unit
-   (`~/.config/systemd/user/braind.service`, linger enabled), binaries in
-   `~/.local/bin`, registered as user-scope MCP server `brains` in Claude
-   Code (Connected). [install.sh](../install.sh) reproduces all of it on any
-   host — GPU auto-detect (nvcc+nvidia-smi → `--features candle,cuda` +
-   cuda:0 embed config), seeding, registration; idempotent.
+---
 
-2. **Every v0 substitution retired:**
-   - **candle encoders (PLAN 2.2–2.3):** bge-m3 dense (CLS, 1024-d) +
-     answerai-colbert-small MaxSim (96-d, [Q]/[D] markers verified from
-     tokenizer.json), pinned revisions, CUDA-verified on the RTX 4080
-     (dense batch-16: 104ms GPU vs 38.7s CPU-debug). bge-m3's pinned rev
-     ships only `pytorch_model.bin` → pickle fallback, still revision-pinned.
-     Models cached at `~/.braind/models` (2.3GB). Config: `[embed]
-     backend = "candle", device = "cuda:0"`; load failure → degraded think.
-   - **Persistent vectors + cosine gates:** model-keyed binary chunk-vector
-     cache with GC (`brain-embed/src/vectors.rs`, `~/.braind/vectors/`);
-     rebuilds embed only new content. learn dup gate cosine ≥0.95 (returns
-     `gate`/`similarity`), dedupe clusters ≥0.92 greedy, title fallbacks
-     degraded.
-   - **suggest_brains:** 0.7·centroid + 0.3·vocab when the region manifest's
-     encoder matches the live one (§5.1 guard), `ranking_signal` marked.
-     Region manifests (`<brain>/manifest.json`) written by synthesize apply
-     + direct `manifest` task; taxonomy graduation task (tags ≥3 records →
-     topic, `Taxonomy::merge` persisted).
-   - **Eval harness (2.10):** `crates/brain-evals`, 33 graded queries over
-     the seed corpora. Hash baseline nDCG@10 **0.820** / recall@10 0.909
-     (degraded 0.813 — small but real rerank lift). `--gate <floor>` for CI.
-   - **Client plugin (4.7):** `clients/claude-code/` — 9 stubs w/ embedded
-     fallbacks, SessionStart auto-attach (emits additionalContext),
-     Stop/PreCompact harvest enqueue to `~/.braind/state/harvest/pending/`.
-   - **attach auto-discovery (3.5/8.5):** empty brains + `cwd` walks up to
-     `.braind/brain.toml`, auto-creates per policy, attaches declared list
-     then defaults.
-   - **Security:** scoped job tokens (mint per run, env `BRAIND_TOKEN`,
-     write-surface enforcement in mcp.rs incl. session-scope containment),
-     §13.2 provenance gate (`Evidence.interactive_ok`, blessed only by
-     interactive writes, enforced in `Brain::apply` so no tool can skip it;
-     reground candidates carry `sandbox_eligible`/`passive_only` splits),
-     harvest queue watcher spawning scoped runners.
+## Part 1 — What exists and works today
 
-3. **Codex review triage** (of the phase-1–5 merge): 6 findings fixed with
-   tests — export-dir stale-journal privacy leak, `brain:ulid` ref parsing
-   everywhere ids are taken, runner `kill_on_drop`, `{id,reason}` tombstone
-   payloads, session-touch persistence, brain-name slug validation. Two
-   rejected: the "P1 compile error" (legal coercion cast; builds green) and
-   the access-count deferral (documented).
+### The daemon (v0.1, substitutions retired)
+- brain-core (records/journal WAL/file store), brain-embed (bge-m3 dense
+  + answerai-colbert MaxSim, two-stage retrieval §5.3, model-keyed
+  vector cache), braind MCP daemon on 127.0.0.1:27246, brainctl.
+- Sessionless static-header contract throughout: explicit `brains=` /
+  `brain=`, `brain:ulid` refs carry scope. Bearer token at
+  `~/.braind/token`; localhost-only; scoped job tokens (§7.3).
+- **Build gotcha:** `candle` and `cuda` are separate features — always
+  `--features candle,cuda` (cuda alone silently degrades to hash
+  retrieval; symptom: `degraded:true` + instant startup).
+- **Tool descriptions are protocol-bearing**: learn teaches
+  domain-vs-project routing, relearn teaches provenance +
+  verdict-is-a-relearn, forget teaches the tombstone doctrine, think
+  teaches escalate-on-absent, expand teaches refs-are-live-state. Any
+  client that loads a verb gets its rules at the moment of use.
+- **Focus telemetry**: `think { focus }` → rank-based leading/trailing/
+  absent + margin, advisory-only, computed in shared assemble().
 
-## Orchestration note
+### The /agentic system (corpus + client)
+- **Root loop** (skills/agentic.md, 7 steps): contract the goal
+  (mechanically checkable success criteria = halting condition) → survey
+  & attach (+ dispatch-template record + serena activation) → plan for
+  the plan (research frontier) → research → design against grounded base
+  → drive the frontier (+ attach-set re-eval) → escalations, then the
+  **acceptance gate** (verify every criterion with evidence; bounded gap
+  analysis ×2; criteria changes renegotiate with the user) and
+  **harvest** (promote plan-brain knowledge that outlives the plan into
+  project/domain brains).
+- **Plan playbook**: plan brain = blackboard + memo table; charter,
+  interface contracts, dispatch template, phase records with epic stubs,
+  frontier packing at last responsible moment, status protocol, review
+  gate (commit range → external review → conformance → done criteria;
+  **zero brain:ulid refs in a return = ungateable**).
+- **The dispatch contract** (born from dogfood evidence — see Part 2):
+  every dispatch delivers the blackboard via a literal step-zero
+  ToolSearch line naming all six brains verbs + the serena select line.
+  Preferred: `subagent_type: "braind-agent"`
+  (clients/claude-code/agents/braind-agent.md, installed to
+  ~/.claude/agents/) carrying the standing rules; fallback: paste
+  preamble in the /agentic stub. Per-run half lives as the
+  `plan/dispatch-template` record, patched with the charter.
+- **Decay countermeasures**: dispatch-guard hook (PreToolUse Agent|Task,
+  advisory additionalContext nudge in brain-enabled repos, never
+  permissionDecision) and precompact-rearm hook (PreCompact — stdout
+  becomes summarizer instructions; pins a "braind control" section into
+  the summary). Hook-API facts verified against the client binary:
+  PreCompact stdout → context; PostCompact stdout → UI only; SessionStart
+  doesn't fire on compaction.
+- **Personas** (9): orchestrator (dispatch-from-template, refs-gate,
+  attach-set + serena-project stewardship, harvest), architect
+  (survey+attach+activate, research-before-charter, contracts, template
+  materialization), junior_dev (focus guard, escalate-don't-research,
+  routed write-back, pack→plan-brain→symbol-index→raw-code order),
+  analyst (investigator; index-confirmed file:line as evidence), plus
+  implementer/reviewer/debugger/rust-perf/braind-conventions.
+- **Serena integration**: installed by install.sh
+  (serena@claude-plugins-official + uvx preflight). Scope model mirrors
+  brains: **one serena project per repo** (like .braind/brain.toml),
+  activation is server-global → root activates at survey, switches only
+  at frontier transitions; sub-agents never activate. This repo is
+  registered (project "braind", rust); the whole-home project was
+  removed.
+- **Codex review loop**: async commit review (PostToolUse) + adversarial
+  plan gate (ExitPlanMode, 2 auto-revise rounds then ask). All fail-open
+  paths are loud AND neutral (no permissionDecision — the native
+  approval prompt always survives). All review findings to date closed.
 
-Four Sonnet subagents (eval harness, plugin, candle encoders, 4.4 wiring)
-ran in parallel against seams landed first by the lead; all four reviewed.
-Coordination that mattered: `Index::build` signature changed under agent A
-(messaged, fixed), reground-eligibility addendum delegated mid-flight to D.
+### The knowledge repo ("knowledge", not "hive")
+- **czakian/braind-knowledge** (private), submodule at
+  `braind-knowledge/`. Layout per brain:
+  `brains/<name>/{manifest.json, records/<ulid>.json,
+  tombstones/<ulid>.json, markdown/}`.
+- **Server**: `export_brain layout=split` — per-record pretty JSON,
+  deterministic manifest (no volatile fields; byte-identical re-export,
+  tested). `import_brain mode=reconcile` — checked-in file is
+  authoritative for records it contains (git resolution beats
+  updated_at, tested), local-only records survive. **Deletions travel as
+  tombstones, never file removals.**
+- **Tooling**: `knowledge-sync export|import|add` and
+  `knowledge-curate [synthesize|dedupe|prune]` (~/.local/bin; HTTP API
+  only — never brainctl direct-file while the daemon runs, MRSW).
+  post-merge hook on both repos (core.hooksPath →
+  clients/git/hooks): pull → submodule update → reconcile import, fails
+  soft. Curation = headless `claude -p` restricted to `mcp__brains__*`
+  running candidates→judge→apply per §12.1, then exports and opens a PR.
+  Weekly systemd timer installed, **not enabled**.
+- **Flow**: learn locally → knowledge-sync export → PR (review = the
+  share gate; audience=repo already strips transcript-derived records) →
+  merge → other hosts pull → hook reconciles → registry discovery via
+  suggest_brains because everything imports.
 
-## Top next steps
+### Live brains on onyx
+toolbox (17 skills), personas (9), braind (project), podcast-builder
+(project, empty — harvest never ran), plan--podcast-review (120 records,
+first dogfood run).
 
-1. **Wire the eval harness to the candle encoders** (a `--backend candle`
-   flag in brain-evals) and record the real-encoder baseline vs hash 0.820;
-   re-gate chunking defaults per fragmentation.md (findings still
-   UNVERIFIED — verification workflow re-run also outstanding).
-2. **Configure a maintenance runner** (`[maintenance] runner = ["claude",
-   "-p", "{prompt}", ...]` + job cadences) — the scheduler, scoped tokens,
-   harvest queue, and toolbox-served prompts are all live but no runner is
-   configured on this host yet.
-3. **Async access-count bump** off the think read path (documented deferral).
-4. **Lance store** behind the `Store` seam (`lance` feature) when build cost
-   is acceptable.
-5. **Runner-side sandbox harness** for re-ground command re-runs (worktree +
-   no-network); the daemon serves the provenance split, the runner enforces.
+---
 
-## Picking up
+## Part 2 — Evidence from the first dogfood run (why things are shaped this way)
 
-```sh
-cargo test --workspace && cargo clippy --workspace --all-targets
-systemctl --user status braind          # live on 127.0.0.1:27246
-./install.sh                            # full redeploy of this host
-cargo test -p brain-embed --features candle -- --ignored --test-threads=1  # model tests
-```
+The podcast_builder /agentic run (pre-dispatch-contract) produced the
+calibration data driving this architecture:
+- **Capability is prompt-scoped**: 13/13 sub-agents executed the literal
+  ToolSearch string from their prompt byte-identically and loaded
+  nothing else → a tool named in prose is a tool never loaded; the load
+  call is part of the name.
+- **Write-only blackboard**: 111 learn calls, zero think/expand across
+  12 sub-agents; verdicts became parallel records instead of relearns;
+  project brain ended with 0 records (no harvest).
+- **Prompt-carried protocol decays**: the orchestrator improvised a
+  decent contract, held it ~12 dispatches, and regressed to bare pasted
+  prompts post-compaction → invariants must live in surfaces that
+  re-present themselves (record, agent type, hooks, tool descriptions).
 
-Read order: README → DESIGN.md (§3.3, §5.6, §6, §12) → PLAN.md status →
-this file. Gotchas: candle integration tests need `--test-threads=1`
-(hf-hub lock); bge-m3 CPU inference is slow — use the GPU config; the
-daemon reuses `~/.braind/models`, don't clear it casually (2.3GB re-pull).
+---
+
+## Part 3 — Remaining work to fully realize the vision
+
+Ordered roughly by leverage; items 1–3 are the near-term spine.
+
+1. **Dogfood /agentic v2 (the validation gate for everything above).**
+   Fresh session, real goal, full stack. Watch for: dispatch-template
+   record created beside the charter; sub-agents loading both tool sets
+   and *reading* the blackboard (think/expand > 0); verdicts as relearns;
+   refs in every return; escalation→investigator→resume actually firing;
+   serena find_symbol replacing whole-file reads; acceptance gate
+   halting on criteria; harvest populating project/domain brains.
+   Collect focus-report margins for future calibration. Fix what breaks;
+   feed lessons back through the reseed ritual.
+
+2. **Maintenance scheduler (DESIGN Phase 4/M4) — the flywheel.**
+   `[maintenance]` config is parsed but nothing consumes it; the
+   in-daemon tokio cron does not exist. Build: cadence parsing, runner
+   spawn (`claude -p {prompt}` template), job prompts fetched from
+   toolbox skills, scoped job tokens, per-job timeout/jitter/one-per-
+   brain/paused. Until then `knowledge-curate` is the interim runner.
+   Wire **promote** end-to-end: project-brain candidates → domain brain
+   → knowledge-sync export → PR (the local-compaction vs shared-curation
+   split the vision calls for). Harvest hooks (§10.1 Stop/PreCompact
+   enqueue → headless harvester) and the dream cycle (§12.6 nightly
+   transcript backstop) belong to this phase too.
+
+3. **Grow the knowledge repo into a real hive mind.**
+   - Seed the first domain brains via /seed: s3, kinesis, ebpf,
+     perfetto — whatever the next real project needs first.
+   - Teach the corpus the knowledge-repo story: Learn's routing step
+     should name tracked domain brains as the destination; Brains
+     playbook gets the sync/PR loop; then the reseed ritual.
+   - GitHub Actions curation variant once the format has soaked
+     (build braind in CI, import, candidates, claude via API key
+     secret, PR; accept CPU-embed ranking or cache models).
+   - Decide public vs private for braind-knowledge.
+   - Multi-host proof: run install.sh on a second machine, learn
+     something, PR it, pull on onyx, watch reconcile.
+
+4. **SessionStart triad (§10.1–§10.2).** Interactive sessions should
+   start attached (repo-walk auto-attach), with the default persona and
+   purpose delivered in one handshake — today that's manual via stubs.
+   The SessionStart hook emits additionalContext (verified supported).
+
+5. **Async I/O sweep (user-requested).** export/import/import_corpus do
+   std::fs inside async fns; now that post-merge imports are routine,
+   wrap them in spawn_blocking (tokio::fs-style). Deliberately NOT
+   tokio-uring: separate non-Send runtime that doesn't compose with
+   axum, Linux-only/seccomp-hostile, and braind's I/O is fsync-bound
+   journal appends where uring buys nothing. Journal write-then-fsync
+   ordering is correctness (§6) — keep it straight-line.
+
+6. **Deferred gap personas** — security-auditor, test-engineer,
+   performance-engineer, SRE. Deferred until /agentic landed; it has.
+   Revisit after dogfood v2 shows which gaps actually bite.
+
+7. **Lance store (the M-later item).** Swap the file store behind the
+   Store seam for LanceDB; the §5 retrieval contract and journal
+   semantics are designed to survive the swap. Revisit scale targets
+   once real brains exceed a few thousand records.
+
+8. **Docs debt.** DESIGN.md §11.2/§11.3 don't yet describe layout=split
+   / mode=reconcile; README + clients/claude-code/README need the
+   knowledge-repo and dispatch-contract story; PLAN.md status column is
+   stale.
+
+9. **Process/PR.** Open the PR to main for
+   `claude/v01-retire-substitutions-deploy` (never requested yet); the
+   branch carries the whole arc from v0.1 through the knowledge repo.
+
+### Standing invariants (do not regress)
+- Fail-open must be **loud and neutral** — never permissionDecision from
+  a skipped gate, never a silent skip.
+- The reseed ritual: agentic.md/plan.md always forget+reimport together;
+  any persona edit = full 9-wipe; collect fresh ULIDs via think first.
+- Hard-delete only for secrets/wrong-brain/explicit request; abjectly
+  false = tombstone. Knowledge-repo deletions = tombstones, only.
+- Token stays out of argv and out of git; audience=repo filter guards
+  every export that leaves the host.
+- Verify hook events against the client binary before wiring; smoke
+  tests validate scripts, not event bindings.

@@ -37,6 +37,19 @@ pub enum TierFilter {
     SeedOnly,
 }
 
+/// On-disk shape of the record set (§11.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Layout {
+    /// records.jsonl / tombstones.jsonl — compact host-to-host transfer.
+    #[default]
+    Jsonl,
+    /// records/<ulid>.json, one pretty-printed file per record — the
+    /// git-native checked-in layout: adds never conflict, same-record edits
+    /// conflict at file granularity with reviewable diffs, and disjoint
+    /// field edits merge automatically.
+    Split,
+}
+
 /// `manifest.json` (§11.2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportManifest {
@@ -58,6 +71,7 @@ pub struct ExportOptions {
     pub audience: Audience,
     pub tier: TierFilter,
     pub host: String,
+    pub layout: Layout,
 }
 
 impl Default for ExportOptions {
@@ -66,6 +80,7 @@ impl Default for ExportOptions {
             audience: Audience::Host,
             tier: TierFilter::All,
             host: "unknown".into(),
+            layout: Layout::Jsonl,
         }
     }
 }
@@ -84,7 +99,7 @@ pub async fn export_brain(brain: &Brain, out_dir: &Path, opts: &ExportOptions) -
             fs::remove_file(&p)?;
         }
     }
-    for d in ["journal", "markdown"] {
+    for d in ["journal", "markdown", "records", "tombstones"] {
         let p = out_dir.join(d);
         if p.exists() {
             fs::remove_dir_all(&p)?;
@@ -114,8 +129,16 @@ pub async fn export_brain(brain: &Brain, out_dir: &Path, opts: &ExportOptions) -
     live.sort_by_key(|r| r.id);
     tombstones.sort_by_key(|r| r.id);
 
-    write_jsonl(&out_dir.join("records.jsonl"), &live)?;
-    write_jsonl(&out_dir.join("tombstones.jsonl"), &tombstones)?;
+    match opts.layout {
+        Layout::Jsonl => {
+            write_jsonl(&out_dir.join("records.jsonl"), &live)?;
+            write_jsonl(&out_dir.join("tombstones.jsonl"), &tombstones)?;
+        }
+        Layout::Split => {
+            write_split(&out_dir.join("records"), &live)?;
+            write_split(&out_dir.join("tombstones"), &tombstones)?;
+        }
+    }
 
     // Journal segments: complete history rides along (host audience only —
     // journals carry full record states, so the repo filter applies).
@@ -146,10 +169,25 @@ pub async fn export_brain(brain: &Brain, out_dir: &Path, opts: &ExportOptions) -
         exported_at: Utc::now(),
         host: opts.host.clone(),
     };
-    fs::write(
-        out_dir.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest)?,
-    )?;
+    match opts.layout {
+        Layout::Jsonl => fs::write(
+            out_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest)?,
+        )?,
+        // Split manifests are byte-stable: no timestamps, hosts, journal
+        // heads, or counts — a checked-in export must not diff (or
+        // conflict) unless record content actually changed.
+        Layout::Split => {
+            let lite = serde_json::json!({
+                "schema_version": 1,
+                "layout": "split",
+                "brain": manifest.brain,
+                "scope": manifest.scope,
+                "audience": serde_json::to_value(opts.audience)?,
+            });
+            fs::write(out_dir.join("manifest.json"), serde_json::to_vec_pretty(&lite)?)?;
+        }
+    }
     Ok(manifest)
 }
 
@@ -160,6 +198,19 @@ fn write_jsonl(path: &Path, records: &[Record]) -> Result<()> {
         buf.push(b'\n');
     }
     fs::write(path, buf)?;
+    Ok(())
+}
+
+/// One pretty-printed file per record, named by ULID (§11.2 split layout).
+/// serde field order is declaration order, so files are deterministic:
+/// byte-identical until the record itself changes.
+fn write_split(dir: &Path, records: &[Record]) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    for r in records {
+        let mut buf = serde_json::to_vec_pretty(r)?;
+        buf.push(b'\n');
+        fs::write(dir.join(format!("{}.json", r.id)), buf)?;
+    }
     Ok(())
 }
 
@@ -209,6 +260,14 @@ pub enum ImportMode {
     #[default]
     Merge,
     Replace,
+    /// Post-git-merge authority (§11.3 knowledge-repo sync): a record present in the
+    /// export wins over the local copy unconditionally — the checked-in
+    /// file IS the human conflict resolution, and `updated_at` must not
+    /// overrule it. Records absent from the export are kept (they are
+    /// local learnings not yet shared), which is what separates this from
+    /// Replace. Checked-in deletions therefore travel as tombstones, never as
+    /// file removals.
+    Reconcile,
 }
 
 #[derive(Debug, Default)]
@@ -228,18 +287,37 @@ pub async fn import_brain(
     mode: ImportMode,
     actor: Actor,
 ) -> Result<ImportReport> {
-    let manifest: ExportManifest =
+    // Lenient manifest: split-layout knowledge-repo manifests are deterministic and
+    // omit the volatile fields (host, journal head, timestamps).
+    #[derive(Deserialize)]
+    struct ManifestLite {
+        #[serde(default)]
+        host: Option<String>,
+        #[serde(default)]
+        journal_head_seq: Option<u64>,
+    }
+    let manifest: ManifestLite =
         serde_json::from_slice(&fs::read(export_dir.join("manifest.json"))?)?;
-    let mut incoming = read_jsonl(&export_dir.join("records.jsonl"))?;
-    incoming.extend(read_jsonl(&export_dir.join("tombstones.jsonl"))?);
+
+    // Layout detection: a records/ directory means split; else jsonl.
+    let mut incoming = if export_dir.join("records").is_dir() {
+        let mut v = read_split(&export_dir.join("records"))?;
+        v.extend(read_split(&export_dir.join("tombstones"))?);
+        v
+    } else {
+        let mut v = read_jsonl(&export_dir.join("records.jsonl"))?;
+        v.extend(read_jsonl(&export_dir.join("tombstones.jsonl"))?);
+        v
+    };
+    incoming.sort_by_key(|r| r.id);
 
     let mut report = ImportReport::default();
     let snap = brain.snapshot().await?;
     let now = Utc::now();
-    let reason = Some(format!(
-        "import from {} export (journal head {})",
-        manifest.host, manifest.journal_head_seq
-    ));
+    let reason = Some(match (&manifest.host, manifest.journal_head_seq) {
+        (Some(h), Some(s)) => format!("import from {h} export (journal head {s})"),
+        _ => "import from checked-in export".to_string(),
+    });
 
     if mode == ImportMode::Replace {
         // Wipe and rebuild: journal a purge... v0 keeps it simple by
@@ -269,10 +347,17 @@ pub async fn import_brain(
                 batch.push(r);
             }
             Some(local) => {
-                // Tombstones win over live (a forget anywhere is a forget
-                // everywhere); otherwise newer updated_at wins.
-                let incoming_wins = (r.tombstone && !local.tombstone)
-                    || ((r.tombstone || !local.tombstone) && r.updated_at > local.updated_at);
+                // Merge/Replace: tombstones win over live (a forget anywhere
+                // is a forget everywhere); otherwise newer updated_at wins.
+                // Reconcile: the file is authoritative — a human already
+                // resolved any conflict in git, so no heuristic applies.
+                let incoming_wins = match mode {
+                    ImportMode::Reconcile => true,
+                    _ => {
+                        (r.tombstone && !local.tombstone)
+                            || ((r.tombstone || !local.tombstone) && r.updated_at > local.updated_at)
+                    }
+                };
                 if incoming_wins && r != local {
                     report.updated += 1;
                     batch.push(r);
@@ -288,6 +373,23 @@ pub async fn import_brain(
             .await?;
     }
     Ok(report)
+}
+
+/// Read every `*.json` record file in a split-layout directory.
+fn read_split(dir: &Path) -> Result<Vec<Record>> {
+    let mut out = Vec::new();
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in rd {
+        let p = entry?.path();
+        if p.extension().is_some_and(|x| x == "json") {
+            out.push(serde_json::from_slice(&fs::read(&p)?)?);
+        }
+    }
+    Ok(out)
 }
 
 fn read_jsonl(path: &Path) -> Result<Vec<Record>> {
@@ -529,5 +631,94 @@ mod tests {
         .unwrap();
         assert_eq!(manifest.record_count, 1);
         assert_eq!(read_jsonl(&out.path().join("records.jsonl")).unwrap()[0].id, seed.id);
+    }
+
+    /// §11.2 split layout: per-record files, deterministic manifest,
+    /// byte-identical re-export, and full round-trip through import.
+    #[tokio::test]
+    async fn split_layout_round_trips_and_is_deterministic() {
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+
+        let reg_a = BrainRegistry::open(root_a.path()).await.unwrap();
+        let a = reg_a.create("ebpf", BrainScope::Global, None).await.unwrap();
+        let r1 = record("ebpf", "one", &["probes"]);
+        let mut r2 = record("ebpf", "two", &["maps"]);
+        r2.tombstone = true;
+        a.apply(Op::Learn, actor(), None, r1.clone(), Utc::now()).await.unwrap();
+        a.apply(Op::Learn, actor(), None, r2.clone(), Utc::now()).await.unwrap();
+
+        let opts = ExportOptions {
+            audience: Audience::Repo,
+            layout: Layout::Split,
+            ..Default::default()
+        };
+        export_brain(&a, out.path(), &opts).await.unwrap();
+        assert!(out.path().join(format!("records/{}.json", r1.id)).is_file());
+        assert!(out.path().join(format!("tombstones/{}.json", r2.id)).is_file());
+        assert!(!out.path().join("records.jsonl").exists());
+
+        // Determinism: exporting again with no changes is byte-identical.
+        let before_manifest = fs::read(out.path().join("manifest.json")).unwrap();
+        let before_r1 = fs::read(out.path().join(format!("records/{}.json", r1.id))).unwrap();
+        export_brain(&a, out.path(), &opts).await.unwrap();
+        assert_eq!(before_manifest, fs::read(out.path().join("manifest.json")).unwrap());
+        assert_eq!(
+            before_r1,
+            fs::read(out.path().join(format!("records/{}.json", r1.id))).unwrap()
+        );
+        // No volatile fields in the checked-in manifest.
+        let m: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.path().join("manifest.json")).unwrap()).unwrap();
+        assert!(m.get("exported_at").is_none() && m.get("journal_head_seq").is_none());
+
+        // Round trip: import reads the split layout.
+        let reg_b = BrainRegistry::open(root_b.path()).await.unwrap();
+        let b = reg_b.create("ebpf", BrainScope::Global, None).await.unwrap();
+        let rep = import_brain(&b, out.path(), ImportMode::Merge, actor()).await.unwrap();
+        assert_eq!(rep.added, 2);
+        let rep2 = import_brain(&b, out.path(), ImportMode::Merge, actor()).await.unwrap();
+        assert_eq!(rep2.skipped, 2);
+    }
+
+    /// §11.3 reconcile: the checked-in file wins over a NEWER local edit
+    /// (git resolution is authoritative), while local-only records survive
+    /// (unlike Replace).
+    #[tokio::test]
+    async fn reconcile_file_wins_and_keeps_local_only_records() {
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+
+        let reg_a = BrainRegistry::open(root_a.path()).await.unwrap();
+        let a = reg_a.create("s3", BrainScope::Global, None).await.unwrap();
+        let base = record("s3", "multipart threshold", &["upload"]);
+        a.apply(Op::Learn, actor(), None, base.clone(), Utc::now()).await.unwrap();
+        export_brain(
+            &a,
+            out.path(),
+            &ExportOptions { layout: Layout::Split, ..Default::default() },
+        )
+        .await
+        .unwrap();
+
+        // Host B: same record edited LATER than the export, plus a local-only
+        // record not yet shared.
+        let reg_b = BrainRegistry::open(root_b.path()).await.unwrap();
+        let b = reg_b.create("s3", BrainScope::Global, None).await.unwrap();
+        let mut newer_local = base.clone();
+        newer_local.body = "local edit the human rejected in git".into();
+        newer_local.updated_at = base.updated_at + chrono::Duration::days(1);
+        b.apply(Op::Learn, actor(), None, newer_local, Utc::now()).await.unwrap();
+        let local_only = record("s3", "not yet shared", &["local"]);
+        b.apply(Op::Learn, actor(), None, local_only.clone(), Utc::now()).await.unwrap();
+
+        // Merge would keep the newer local edit; reconcile must not.
+        let rep = import_brain(&b, out.path(), ImportMode::Reconcile, actor()).await.unwrap();
+        assert_eq!(rep.updated, 1);
+        assert_eq!(b.get(base.id).await.unwrap().unwrap().body, "body");
+        // Local-only record survives (Replace would have tombstoned it).
+        assert!(!b.get(local_only.id).await.unwrap().unwrap().tombstone);
     }
 }

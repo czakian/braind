@@ -30,10 +30,17 @@ async fn corpus_import_seeds_toolbox_and_personas() {
     // Seed from the repo's actual corpora (PLAN 4.6 content).
     let skills = call(&state, None, "import_corpus",
         json!({"brain": "toolbox", "sources": [repo_dir("skills")]})).await;
-    assert!(skills["imported"].as_u64().unwrap() >= 16, "skills corpus: {skills}");
+    assert!(skills["imported"].as_u64().unwrap() >= 17, "skills corpus: {skills}");
     let personas = call(&state, None, "import_corpus",
         json!({"brain": "personas", "sources": [repo_dir("personas")]})).await;
-    assert!(personas["imported"].as_u64().unwrap() >= 7, "personas corpus: {personas}");
+    assert!(personas["imported"].as_u64().unwrap() >= 9, "personas corpus: {personas}");
+    // Corpus READMEs document the directory; they must not become records.
+    assert_eq!(personas["imported"].as_u64().unwrap(), 9, "README excluded: {personas}");
+    // Frontmatter link declarations resolved into real §3.3 edges — the
+    // persona → toolbox `requires` edges land because toolbox seeded first.
+    assert!(personas["links"].as_u64().unwrap() >= 20, "persona edges resolved: {personas}");
+    assert_eq!(personas["unresolved_links"].as_array().unwrap().len(), 0,
+        "no dangling seed links: {personas}");
 
     // Idempotent: re-import skips everything.
     let again = call(&state, None, "import_corpus",

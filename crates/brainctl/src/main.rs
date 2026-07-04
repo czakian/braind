@@ -10,7 +10,7 @@ use brain_core::brain::BrainRegistry;
 use brain_core::config::BrainScope;
 use brain_core::export::{
     default_export_dir, export_brain, import_brain, verify_journal, Audience, ExportOptions,
-    ImportMode, TierFilter,
+    ImportMode, Layout, TierFilter,
 };
 use brain_core::journal::{Actor, Op};
 use brain_core::record::{Kind, Origin, Record};
@@ -208,6 +208,11 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
                     Some(t) => panic!("unknown tier filter {t:?}"),
                 },
                 host: hostname(),
+                layout: match flag(&args, "--layout").as_deref() {
+                    None | Some("jsonl") => Layout::Jsonl,
+                    Some("split") => Layout::Split,
+                    Some(l) => panic!("unknown layout {l:?}"),
+                },
             };
             let manifest = export_brain(&brain, &out, &opts).await?;
             println!(
@@ -223,6 +228,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
             let mode = match flag(&args, "--mode").as_deref() {
                 None | Some("merge") => ImportMode::Merge,
                 Some("replace") => ImportMode::Replace,
+                Some("reconcile") => ImportMode::Reconcile,
                 Some(m) => panic!("unknown mode {m:?}"),
             };
             let reg = BrainRegistry::open(brains_root()).await?;

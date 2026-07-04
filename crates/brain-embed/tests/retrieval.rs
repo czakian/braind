@@ -67,6 +67,58 @@ async fn think_finds_the_relevant_record_with_attribution() {
 }
 
 #[tokio::test]
+async fn focus_report_signals_leading_trailing_absent() {
+    let idx = index_of(vec![
+        ("plan", record("plan", Kind::Procedure, "phase 2 context pack", "phase context pack: files to touch, build instructions, done criteria", &["toolbox/plan"])),
+        ("perf", record("perf", Kind::Insight, "tokio mpsc beats crossbeam", "benchmarked fan-in with tokio mpsc channels at 1.4x crossbeam throughput", &["rust/async/channels"])),
+    ])
+    .await;
+    let e = HashEmbedder::new(64);
+
+    // In-pack query: the focus brain leads, margin non-negative.
+    let resp = think(&idx, &e, &e, &ThinkArgs {
+        query: "context pack files to touch build instructions".into(),
+        focus_brain: Some("plan".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let f = resp.focus.expect("focus report present when focus_brain is set");
+    assert_eq!((f.brain.as_str(), f.signal), ("plan", "leading"));
+    assert!(f.margin.unwrap() >= 0.0);
+
+    // Off-pack query: another brain answers better — trailing, negative margin.
+    let resp = think(&idx, &e, &e, &ThinkArgs {
+        query: "benchmarked crossbeam throughput 1.4x".into(),
+        focus_brain: Some("plan".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let f = resp.focus.unwrap();
+    assert_eq!(f.signal, "trailing");
+    assert!(f.margin.unwrap() < 0.0);
+    assert_eq!(f.best_other.as_deref(), Some("perf"));
+
+    // A focus brain that contributed no candidates at all (attached but
+    // empty, or everything filtered out): absent, score None.
+    let resp = think(&idx, &e, &e, &ThinkArgs {
+        query: "benchmarked crossbeam throughput".into(),
+        focus_brain: Some("empty-plan".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let f = resp.focus.unwrap();
+    assert_eq!(f.signal, "absent");
+    assert!(f.score.is_none());
+
+    // No focus arg → no report at all.
+    let resp = think(&idx, &e, &e, &ThinkArgs { query: "anything".into(), ..Default::default() }).await.unwrap();
+    assert!(resp.focus.is_none());
+}
+
+#[tokio::test]
 async fn budget_truncates_explicitly_and_pages_stably() {
     let mut records = Vec::new();
     for i in 0..30 {
@@ -141,9 +193,11 @@ async fn dependency_expand_resolves_or_names_the_brain() {
         note: Some("config that produces the tables".into()),
     });
     // A second link into a brain that is NOT attached.
+    let foreign_id = brain_core::record::RecordId::new();
+    let foreign_ref = format!("unattached-brain:{foreign_id}");
     recipe.links.push(Link {
         rel: LinkRel::SeeAlso,
-        to: RecordRef { brain: "unattached-brain".into(), record: brain_core::record::RecordId::new() },
+        to: RecordRef { brain: "unattached-brain".into(), record: foreign_id },
         note: None,
     });
 
@@ -152,16 +206,18 @@ async fn dependency_expand_resolves_or_names_the_brain() {
         ExpandView::Dependencies { resolved, unresolved } => {
             assert_eq!(resolved.len(), 1);
             assert_eq!(resolved[0].title, "track_event config");
-            assert_eq!(unresolved, vec!["unattached-brain".to_string()]);
+            // Full ref, not just the brain: the prefix is the §8.5 expansion
+            // signal and the ref stays directly expandable.
+            assert_eq!(unresolved, vec![foreign_ref.clone()]);
         }
         _ => panic!(),
     }
 
-    // The unresolved edge also surfaces as a lead naming the brain (§8.5).
+    // The unresolved edge also surfaces as a lead carrying the ref (§8.5).
     let e = HashEmbedder::new(64);
     let resp = think(&idx, &e, &e, &ThinkArgs { query: "slice duration query".into(), ..Default::default() }).await.unwrap();
     let top = &resp.results[0];
-    assert!(top.leads.iter().any(|l| l.kind == "link-unresolved" && l.target == "unattached-brain"));
+    assert!(top.leads.iter().any(|l| l.kind == "link-unresolved" && l.target == foreign_ref));
 }
 
 #[tokio::test]

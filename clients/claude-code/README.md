@@ -29,6 +29,14 @@ slash-command stubs (`/learn`, `/think`, `/relearn`, `/forget`, `/brains`,
 Set `BRAIND_TOKEN=$(cat ~/.braind/token)` in your shell environment, or substitute the
 token value directly (treat it like a password — don't commit it).
 
+- **codex plugin (`codex@openai-codex`)** — the plan-execution personas
+  (`/dev architect|orchestrator|junior_dev`) invoke `/codex:adversarial-review`
+  and `/codex:review`, and the review hooks in `hooks/scripts/codex-*.sh` ride
+  its companion script. `install.sh` installs it automatically
+  (`claude plugin marketplace add openai/codex-plugin-cc && claude plugin
+  install codex@openai-codex`), then run `/codex:setup` once to authenticate.
+  Everything fails open without it — reviews are skipped, never blocking.
+
 ---
 
 ## Install
@@ -92,6 +100,7 @@ Each stub under `commands/` follows a two-path design:
 | `/brain-import` | import_brain, list_brains |
 | `/seed` | think, learn, create_brain, import_corpus, brain_status, feedback, maintenance |
 | `/dev` | think, expand, feedback, attach_brains |
+| `/agentic` | think, expand, learn, relearn, feedback, create_brain, list_brains |
 
 ---
 

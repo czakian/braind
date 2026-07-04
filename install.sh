@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # braind installer — builds, installs, and starts the daemon on this host.
 #
-#   ./install.sh                 build + install + systemd unit + seed + register
+#   ./install.sh                 build + install + systemd unit + seed + register + hooks
 #   ./install.sh --no-seed       skip seeding toolbox/personas from this repo
 #   ./install.sh --no-register   skip `claude mcp add` registration
+#   ./install.sh --no-hooks      skip Claude Code review-hook install + codex plugin check
 #   ./install.sh --cpu           skip GPU auto-detect; hash-embed build
 #   PREFIX=~/.local ./install.sh binaries land in $PREFIX/bin (default ~/.local)
 #
@@ -18,11 +19,12 @@ PREFIX="${PREFIX:-$HOME/.local}"
 BIN="$PREFIX/bin"
 BRAIND_HOME="${BRAIND_HOME:-$HOME/.braind}"
 PORT=27246
-SEED=1 REGISTER=1 GPU=auto
+SEED=1 REGISTER=1 HOOKS=1 GPU=auto
 for arg in "$@"; do
   case "$arg" in
     --no-seed) SEED=0 ;;
     --no-register) REGISTER=0 ;;
+    --no-hooks) HOOKS=0 ;;
     --cpu) GPU=0 ;;
     *) echo "unknown flag: $arg" >&2; exit 2 ;;
   esac
@@ -145,6 +147,153 @@ else
       "headers": { "Authorization": "Bearer $TOKEN" }
   } } }
 SNIP
+fi
+
+# --- Claude Code command stubs (/think, /learn, /dev, /agentic, ...) ---
+# Each stub fetches its live playbook from the toolbox brain and embeds a
+# fallback copy, so a stale copy here only affects daemon-down behavior.
+# Deliberately not gated by --no-hooks: stubs are client commands, not hooks.
+mkdir -p "$HOME/.claude/commands"
+install -m644 "$REPO_ROOT"/clients/claude-code/commands/*.md "$HOME/.claude/commands/"
+say "installed Claude Code command stubs -> ~/.claude/commands/"
+
+# --- Claude Code agent types (blackboard-bound sub-agents for /agentic) ---
+# braind-agent carries the standing half of the dispatch contract in its
+# system prompt, so orchestrators dispatch subagent_type: "braind-agent"
+# and the prompt carries only run-specifics.
+mkdir -p "$HOME/.claude/agents"
+install -m644 "$REPO_ROOT"/clients/claude-code/agents/*.md "$HOME/.claude/agents/"
+say "installed Claude Code agent types -> ~/.claude/agents/"
+
+# --- knowledge (braind-knowledge submodule: checked-in domain brains) ---
+# knowledge-sync moves knowledge daemon<->worktree; the post-merge git hook
+# imports (reconcile) after every pull, on both the superproject and the
+# knowledge repo. knowledge-curate runs the flywheel with claude as judge and
+# opens a PR. Deliberately not enabled on a timer by default — enable with:
+#   systemctl --user enable --now braind-knowledge-curate.timer
+install -m755 "$REPO_ROOT/clients/git/knowledge-sync.sh" "$BIN/knowledge-sync"
+install -m755 "$REPO_ROOT/clients/git/knowledge-curate.sh" "$BIN/knowledge-curate"
+git -C "$REPO_ROOT" config core.hooksPath "$REPO_ROOT/clients/git/hooks" 2>/dev/null || true
+if [ -d "$REPO_ROOT/braind-knowledge/brains" ]; then
+  git -C "$REPO_ROOT/braind-knowledge" config core.hooksPath "$REPO_ROOT/clients/git/hooks" 2>/dev/null || true
+  say "knowledge sync wired: knowledge-sync/knowledge-curate -> $BIN, post-merge reconcile on both repos"
+else
+  say "NOTE: braind-knowledge submodule not checked out — run: git submodule update --init"
+fi
+mkdir -p "$HOME/.config/systemd/user"
+cat >"$HOME/.config/systemd/user/braind-knowledge-curate.service" <<UNIT
+[Unit]
+Description=braind knowledge curation (flywheel with Claude as judge)
+[Service]
+Type=oneshot
+ExecStart=$BIN/knowledge-curate synthesize
+UNIT
+cat >"$HOME/.config/systemd/user/braind-knowledge-curate.timer" <<UNIT
+[Unit]
+Description=weekly braind knowledge curation
+[Timer]
+OnCalendar=Sun 04:00
+Persistent=true
+RandomizedDelaySec=1h
+[Install]
+WantedBy=timers.target
+UNIT
+
+# --- serena (symbol-grounding MCP — the dispatch contract's index) ---
+# The /agentic corpus grounds symbols through serena (find_symbol,
+# find_referencing_symbols); the root session activates the run's repo at
+# survey time. Scope rule: one serena project PER REPO (activate_project
+# auto-creates .serena/project.yml), mirroring .braind/brain.toml — never
+# one home-directory-wide blob.
+if command -v claude >/dev/null; then
+  if ! claude plugin list 2>/dev/null | grep -q "serena@"; then
+    say "installing serena plugin dependency (serena@claude-plugins-official)"
+    claude plugin install serena@claude-plugins-official >/dev/null 2>&1 \
+      && say "serena plugin installed — symbol grounding for /agentic runs" \
+      || say "NOTE: could not install serena automatically — run: claude plugin install serena@claude-plugins-official"
+  fi
+  command -v uvx >/dev/null \
+    || say "NOTE: uv/uvx not found — serena runs via uvx (install: https://docs.astral.sh/uv), then restart Claude Code"
+fi
+
+# --- Codex review hooks (the plan-execution flywheel's enforcement layer) ---
+# The architect/junior_dev personas call /codex:adversarial-review and the
+# orchestrator gate calls /codex:review; these hooks make the review posture
+# automatic for interactive sessions: every `git commit` gets an async Codex
+# review, and ExitPlanMode is gated by an adversarial plan review (fails
+# open when Codex is unavailable). Requires the codex@openai-codex plugin.
+if [ "$HOOKS" = 1 ] && ! command -v claude >/dev/null; then
+  say "NOTE: claude CLI not found — skipped codex review hooks (rerun after installing Claude Code)"
+elif [ "$HOOKS" = 1 ] && ! command -v jq >/dev/null; then
+  say "NOTE: jq not found — skipped codex review hooks; the hook scripts parse their input with jq (install jq, then rerun)"
+elif [ "$HOOKS" = 1 ]; then
+  command -v timeout >/dev/null || command -v gtimeout >/dev/null \
+    || say "NOTE: no timeout/gtimeout — plan reviews rely on the hook-level timeout alone (install coreutils for a graceful internal cap)"
+  mkdir -p "$HOME/.claude/hooks"
+  install -m755 "$REPO_ROOT/clients/claude-code/hooks/scripts/codex-review-on-commit.sh" \
+                "$REPO_ROOT/clients/claude-code/hooks/scripts/codex-plan-adversarial-review.sh" \
+                "$REPO_ROOT/clients/claude-code/hooks/scripts/braind-dispatch-guard.sh" \
+                "$REPO_ROOT/clients/claude-code/hooks/scripts/braind-precompact-rearm.sh" \
+                "$HOME/.claude/hooks/"
+  python3 - <<'PY'
+import json, os
+path = os.path.expanduser("~/.claude/settings.json")
+cfg = {}
+if os.path.exists(path):
+    with open(path) as f:
+        cfg = json.load(f)
+hooks = cfg.setdefault("hooks", {})
+home = os.path.expanduser("~")
+commit = home + "/.claude/hooks/codex-review-on-commit.sh"
+plan = home + "/.claude/hooks/codex-plan-adversarial-review.sh"
+guard = home + "/.claude/hooks/braind-dispatch-guard.sh"
+rearm = home + "/.claude/hooks/braind-precompact-rearm.sh"
+
+def ensure(event, matcher, entry):
+    groups = hooks.setdefault(event, [])
+    for g in groups:
+        for h in g.get("hooks", []):
+            if entry["command"] == h.get("command"):
+                return False  # already wired
+    groups.append({"matcher": matcher, "hooks": [entry]})
+    return True
+
+changed = ensure("PostToolUse", "Bash", {
+    "type": "command", "command": commit, "if": "Bash(git commit*)",
+    "timeout": 900, "statusMessage": "Codex reviewing commit…",
+    "async": True, "asyncRewake": True,
+    "rewakeMessage": ("A Codex review of the commit just made has finished (output below). "
+                      "Present the findings to the user. This is review-only — do not start "
+                      "fixing anything unless the user asks."),
+    "rewakeSummary": "Codex review of latest commit"})
+changed |= ensure("PreToolUse", "ExitPlanMode", {
+    "type": "command", "command": plan,
+    "timeout": 900, "statusMessage": "Codex adversarial plan review…"})
+changed |= ensure("PostToolUse", "ExitPlanMode", {
+    "type": "command", "command": plan + " reset", "timeout": 10})
+changed |= ensure("PreToolUse", "Agent|Task", {
+    "type": "command", "command": guard, "timeout": 10})
+# PreCompact: plain hook stdout becomes summarizer custom instructions —
+# the only compaction channel that reaches the model's next context
+# (PostCompact stdout is UI-only; SessionStart doesn't fire on compaction).
+changed |= ensure("PreCompact", "manual|auto", {
+    "type": "command", "command": rearm, "timeout": 10})
+if changed:
+    with open(path, "w") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+print("hooks wired" if changed else "hooks already wired")
+PY
+  say "codex review hooks installed (commit review + adversarial plan gate)"
+  # Dependency: the codex plugin supplies the companion script and the
+  # /codex:review + /codex:adversarial-review commands the personas invoke.
+  if ! claude plugin list 2>/dev/null | grep -q "codex@openai-codex"; then
+    say "installing codex plugin dependency (codex@openai-codex)"
+    claude plugin marketplace add openai/codex-plugin-cc >/dev/null 2>&1 || true
+    claude plugin install codex@openai-codex >/dev/null 2>&1 \
+      && say "codex plugin installed — run /codex:setup once in Claude Code to authenticate" \
+      || say "NOTE: could not install codex plugin automatically — run: claude plugin marketplace add openai/codex-plugin-cc && claude plugin install codex@openai-codex"
+  fi
 fi
 
 say "done. try: brainctl list  ·  curl -s localhost:$PORT/healthz  ·  systemctl --user status braind"

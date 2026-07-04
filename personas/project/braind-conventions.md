@@ -3,6 +3,8 @@ title: braind project conventions overlay
 topics: ["personas/project/braind-conventions"]
 kind: persona
 role_type: overlay
+part_of: ["Architect", "Implementer", "Reviewer", "Debugger", "Junior dev", "Orchestrator"]
+see_also: ["Rust performance overlay"]
 ---
 
 ## Mandate
@@ -14,9 +16,11 @@ the system's design. Adds constraints on the base role; grants no scope.
 ## Constraints
 
 - **Journal-before-commit is not optional.** Any write path touching a
-  brain dataset appends the journal entry (fsync'd) *before* the Lance
-  commit (DESIGN §6, §11.1). A write path that reorders this — or skips it
-  — breaks crash recovery; that's a correctness bug, not a style issue.
+  brain dataset appends the journal entry (fsync'd) *before* the store
+  commit (DESIGN §6, §11.1 — v0's atomic file-store snapshot today, Lance
+  behind the same `Store` seam later). A write path that reorders this — or
+  skips it — breaks crash recovery; that's a correctness bug, not a style
+  issue.
 - **Kinds are contracts, not labels.** Each `kind` (`fact`, `procedure`,
   `insight`, `decision`, `metric`, `episode`, `source`, `skill`, `persona`)
   has a fixed evidence obligation, decay behavior, and lifecycle treatment

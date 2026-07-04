@@ -225,3 +225,242 @@ async fn attach_auto_discovers_repo_brain_from_cwd() {
     assert!(!brains.contains(&"nonexistent"));
     assert_eq!(attach["write_target"], "projx");
 }
+
+/// Static-header clients (Claude Code sends fixed headers, so no
+/// X-Braind-Session) work sessionless: explicit brains/brain args, and the
+/// brain:ulid refs think returns carry their own scope.
+#[tokio::test]
+async fn static_header_clients_work_sessionless() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    call(&state, None, "create_brain", json!({"name": "kb"})).await;
+
+    // learn with explicit brain=, no session.
+    let learned = call(&state, None, "learn", json!({
+        "title": "sessionless write", "body": "static headers only", "kind": "fact", "brain": "kb"})).await;
+    let id = learned["id"].as_str().unwrap().to_string();
+
+    // think with explicit brains=, no session; result refs are brain:ulid.
+    let thought = call(&state, None, "think",
+        json!({"query": "static headers sessionless", "brains": ["kb"]})).await;
+    let results = thought["results"].as_array().unwrap();
+    assert!(!results.is_empty(), "sessionless think over explicit brains");
+    let record_ref = results[0]["record"].as_str().unwrap().to_string();
+    assert_eq!(record_ref, format!("kb:{id}"));
+
+    // The returned ref drives expand/relearn/feedback/forget sessionless.
+    let expanded = call(&state, None, "expand", json!({"id": record_ref, "view": "outline"})).await;
+    assert!(expanded.is_object());
+    call(&state, None, "relearn",
+        json!({"id": record_ref, "patch": {"body": "patched sessionless"}})).await;
+    call(&state, None, "feedback", json!({"ids": [record_ref], "outcome": "used"})).await;
+    call(&state, None, "forget", json!({"id": record_ref})).await;
+
+    // Without any context the error explains the static-header contract.
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                     "params":{"name":"think","arguments":{"query":"x"}}});
+    let resp = dispatch(&state, None, &req).await.unwrap();
+    assert_eq!(resp["result"]["isError"], json!(true));
+    assert!(resp["result"]["content"][0]["text"].as_str().unwrap().contains("brains"));
+}
+
+#[tokio::test]
+async fn think_focus_reports_drift_telemetry() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    call(&state, None, "create_brain", json!({"name": "plan"})).await;
+    call(&state, None, "create_brain", json!({"name": "project"})).await;
+    call(&state, None, "learn", json!({
+        "title": "phase 1 pack", "body": "context pack files to touch and build instructions", "kind": "procedure", "brain": "plan"})).await;
+    call(&state, None, "learn", json!({
+        "title": "store layout", "body": "the store snapshots records under version directories", "kind": "fact", "brain": "project"})).await;
+
+    // In-pack query with focus= returns the advisory report.
+    let thought = call(&state, None, "think",
+        json!({"query": "context pack build instructions", "brains": ["plan", "project"], "focus": "plan"})).await;
+    let focus = &thought["focus"];
+    assert_eq!(focus["brain"], "plan");
+    let signal = focus["signal"].as_str().unwrap();
+    assert!(signal == "leading" || signal == "trailing", "got {signal}");
+
+    // Off-pack query: the drift signal points at the better brain.
+    let thought = call(&state, None, "think",
+        json!({"query": "store snapshots version directories", "brains": ["plan", "project"], "focus": "plan"})).await;
+    let signal = thought["focus"]["signal"].as_str().unwrap();
+    assert!(signal == "trailing" || signal == "absent", "got {signal}");
+
+    // No focus arg → no report; focus outside the searched brains → error.
+    let thought = call(&state, None, "think",
+        json!({"query": "anything", "brains": ["plan"]})).await;
+    assert!(thought.get("focus").is_none());
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"think","arguments":{"query":"x","brains":["plan"],"focus":"project"}}});
+    let resp = dispatch(&state, None, &req).await.unwrap();
+    assert_eq!(resp["result"]["isError"], json!(true));
+    assert!(resp["result"]["content"][0]["text"].as_str().unwrap().contains("not among the searched brains"));
+}
+
+/// Error-path counterpart of `call`: asserts isError and returns the text.
+async fn call_err(state: &std::sync::Arc<AppState>, session: Option<&str>, name: &str, args: Value) -> String {
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": {"name": name, "arguments": args}});
+    let resp = dispatch(state, session, &req).await.expect("response");
+    let result = &resp["result"];
+    assert_eq!(result["isError"], json!(true), "expected tool error, got: {result}");
+    result["content"][0]["text"].as_str().unwrap().to_string()
+}
+
+async fn one_brain_session(state: &std::sync::Arc<AppState>, name: &str) -> String {
+    call(state, None, "create_brain", json!({"name": name})).await;
+    call(state, None, "attach_brains", json!({"brains": [name]})).await["session_id"]
+        .as_str().unwrap().to_string()
+}
+
+/// Regression (in8-proving friction): malformed evidence/link items were
+/// filter_map(.ok())'d away — a record landed with silently-emptied evidence
+/// (needs_evidence fired, confidence halved) and no signal to the writer.
+/// Now the whole call is refused, naming the item and the expected shape.
+#[tokio::test]
+async fn malformed_evidence_and_link_items_are_rejected_loudly() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    let sid = one_brain_session(&state, "kb").await;
+
+    // The exact shape that failed live: {kind, path} instead of {type, ref}.
+    let err = call_err(&state, Some(&sid), "learn", json!({
+        "title": "t", "body": "b",
+        "evidence": [{"kind": "file", "path": "src/lib.rs"}]})).await;
+    assert!(err.contains("evidence[0]"), "names the item: {err}");
+    assert!(err.contains("\"ref\""), "teaches the shape: {err}");
+
+    // Bad rel vocab and a ref-less `to` both refuse, naming the index.
+    let err = call_err(&state, Some(&sid), "learn", json!({
+        "title": "t", "body": "b",
+        "links": [{"rel": "requires", "to": "braind:01J9X2ABCDEFGHJKMNPQRSTVWX"},
+                  {"rel": "depends_on", "to": "braind:01J9X2ABCDEFGHJKMNPQRSTVWX"}]})).await;
+    assert!(err.contains("links[1]"), "names the item: {err}");
+    assert!(err.contains("see_also"), "teaches the vocab: {err}");
+
+    // Non-array payloads refuse too (previously silently empty).
+    let err = call_err(&state, Some(&sid), "learn", json!({
+        "title": "t", "body": "b", "evidence": "cargo test"})).await;
+    assert!(err.contains("must be an array"), "{err}");
+
+    // Nothing landed: the brain is still empty.
+    let status = call(&state, Some(&sid), "brain_status", json!({"brain": "kb"})).await;
+    assert_eq!(status["live"], json!(0), "refused learns must not write");
+
+    // A well-formed call still lands grounded.
+    let ok = call(&state, Some(&sid), "learn", json!({
+        "title": "t", "body": "b",
+        "evidence": [{"type": "file", "ref": "src/lib.rs@abc123"}]})).await;
+    assert_eq!(ok["needs_evidence"], json!(false));
+}
+
+/// Regression (in8-proving friction): relearn applied only recognized patch
+/// keys and returned {patched: true} for the rest — two live append_body
+/// patches were no-ops reported as success. Unknown keys now refuse naming
+/// the valid set, applied keys are echoed, and append_body is real.
+#[tokio::test]
+async fn relearn_patch_keys_are_validated_and_echoed() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    let sid = one_brain_session(&state, "kb").await;
+    let id = call(&state, Some(&sid), "learn", json!({"title": "t", "body": "v1"})).await["id"]
+        .as_str().unwrap().to_string();
+
+    // Unknown key → refusal naming the valid keys, and no write.
+    let err = call_err(&state, Some(&sid), "relearn", json!({
+        "id": id, "patch": {"append_bdy": "typo"}})).await;
+    assert!(err.contains("append_bdy"), "names the offender: {err}");
+    assert!(err.contains("append_body"), "lists valid keys: {err}");
+
+    // append_body lands and is verifiable via applied_keys + view=record.
+    let patched = call(&state, Some(&sid), "relearn", json!({
+        "id": id, "patch": {"append_body": "v2 addendum"}})).await;
+    assert_eq!(patched["applied_keys"], json!(["append_body"]));
+    let record = call(&state, Some(&sid), "expand", json!({"id": id, "view": "record"})).await;
+    assert_eq!(record["body"], json!("v1\n\nv2 addendum"));
+
+    // body + append_body together is ambiguous → refused.
+    let err = call_err(&state, Some(&sid), "relearn", json!({
+        "id": id, "patch": {"body": "x", "append_body": "y"}})).await;
+    assert!(err.contains("both"), "{err}");
+
+    // Neither patch nor supersede_with → refused, not {patched: true}.
+    let err = call_err(&state, Some(&sid), "relearn", json!({"id": id})).await;
+    assert!(err.contains("patch or supersede_with"), "{err}");
+
+    // supersede_with gets the same key validation, and its links land.
+    let err = call_err(&state, Some(&sid), "relearn", json!({
+        "id": id, "supersede_with": {"body": "v3", "topics": ["x"]}})).await;
+    assert!(err.contains("topics"), "{err}");
+    let sup = call(&state, Some(&sid), "relearn", json!({
+        "id": id, "supersede_with": {"body": "v3",
+            "links": [{"rel": "see_also", "to": format!("kb:{id}")}]}})).await;
+    let new_id = sup["id"].as_str().unwrap();
+    let rec = call(&state, Some(&sid), "expand", json!({"id": new_id, "view": "record"})).await;
+    assert_eq!(rec["links"][0]["rel"], json!("see_also"));
+}
+
+/// Regression (in8-proving friction): the exact body/evidence/links of a
+/// record were unreachable over MCP (chunking strips headers into
+/// breadcrumbs), forcing brainctl on the daemon host before any whole-body
+/// relearn. view=record returns the full stored record; unknown views
+/// refuse instead of silently falling through to chunk neighbors.
+#[tokio::test]
+async fn expand_record_view_returns_the_exact_stored_record() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    let sid = one_brain_session(&state, "kb").await;
+    let body = "# Header\n\nbody text the chunker would strip the header from";
+    let id = call(&state, Some(&sid), "learn", json!({
+        "title": "t", "body": body, "kind": "fact", "confidence": 0.9,
+        "evidence": [{"type": "url", "ref": "https://example.com", "note": "n"}],
+        "links": [{"rel": "requires", "to": "other:01J9X2ABCDEFGHJKMNPQRSTVWX"}]})).await["id"]
+        .as_str().unwrap().to_string();
+
+    let rec = call(&state, Some(&sid), "expand", json!({"id": id, "view": "record"})).await;
+    assert_eq!(rec["body"], json!(body), "exact body, headers intact");
+    assert_eq!(rec["evidence"][0]["type"], json!("url"));
+    assert_eq!(rec["evidence"][0]["ref"], json!("https://example.com"));
+    assert_eq!(rec["links"][0]["to"], json!("other:01J9X2ABCDEFGHJKMNPQRSTVWX"));
+    let confidence = rec["confidence"].as_f64().unwrap();
+    assert!((confidence - 0.9).abs() < 1e-6, "f32 round-trip: {confidence}");
+
+    let err = call_err(&state, Some(&sid), "expand", json!({"id": id, "view": "raw"})).await;
+    assert!(err.contains("record"), "lists valid views: {err}");
+}
+
+/// Regression (in8-proving friction): learn kind="concept" bounced with an
+/// error that named nothing; the vocabulary was only discoverable by trial.
+/// The refusal now enumerates the valid kinds, and the tool catalog carries
+/// the item schemas + enums so clients learn shapes from the surface alone.
+#[tokio::test]
+async fn kind_refusal_enumerates_and_catalog_declares_item_schemas() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    let sid = one_brain_session(&state, "kb").await;
+
+    let err = call_err(&state, Some(&sid), "learn", json!({
+        "title": "t", "body": "b", "kind": "concept"})).await;
+    for k in ["fact", "procedure", "insight", "decision", "metric", "episode", "source", "skill", "persona"] {
+        assert!(err.contains(k), "kind refusal must enumerate {k}: {err}");
+    }
+
+    let tools = dispatch(&state, None, &json!({"jsonrpc":"2.0","id":0,"method":"tools/list"}))
+        .await.unwrap();
+    let by_name = |n: &str| tools["result"]["tools"].as_array().unwrap().iter()
+        .find(|t| t["name"] == n).unwrap()["inputSchema"]["properties"].clone();
+    let learn = by_name("learn");
+    assert_eq!(learn["evidence"]["items"]["required"], json!(["type", "ref"]));
+    assert!(learn["evidence"]["items"]["properties"]["type"]["enum"].as_array().unwrap()
+        .contains(&json!("transcript")));
+    assert_eq!(learn["links"]["items"]["required"], json!(["rel", "to"]));
+    assert!(learn["kind"]["enum"].as_array().unwrap().contains(&json!("episode")));
+    let relearn = by_name("relearn");
+    assert!(relearn["patch"]["properties"]["append_body"].is_object());
+    assert_eq!(relearn["patch"]["properties"]["evidence"]["items"]["required"], json!(["type", "ref"]));
+    let expand = by_name("expand");
+    assert!(expand["view"]["enum"].as_array().unwrap().contains(&json!("record")));
+}

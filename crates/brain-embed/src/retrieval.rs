@@ -127,6 +127,9 @@ pub struct ThinkArgs {
     pub budget_tokens: Option<usize>,
     /// Rank offset for stable paging (cursor).
     pub offset: usize,
+    /// Focus-guard telemetry (§5.5): name a brain to get a rank-based
+    /// drift signal for it in the response.
+    pub focus_brain: Option<BrainId>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -156,6 +159,27 @@ pub struct Envelope {
     pub leads: Vec<Lead>,
 }
 
+/// Rank-based focus telemetry (§5.5). Deliberately threshold-free: signals
+/// come from candidate-pool membership and rank, not absolute score cutoffs
+/// — cosine magnitudes aren't calibrated across queries or corpora. The
+/// margin is advisory telemetry for the caller's own calibration, never a
+/// server-side gate.
+#[derive(Debug, Clone, Serialize)]
+pub struct FocusReport {
+    pub brain: BrainId,
+    /// `leading` — the focus brain holds the top blended score;
+    /// `trailing` — it surfaced candidates but another brain scored higher;
+    /// `absent` — it put nothing in the candidate pool at all.
+    pub signal: &'static str,
+    /// Best blended score inside the focus brain, if it surfaced anything.
+    pub score: Option<f32>,
+    /// Best-scoring other brain, when one surfaced candidates.
+    pub best_other: Option<BrainId>,
+    pub best_other_score: Option<f32>,
+    /// `score − best_other_score` when both exist.
+    pub margin: Option<f32>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ThinkResponse {
     pub results: Vec<Envelope>,
@@ -165,6 +189,9 @@ pub struct ThinkResponse {
     pub degraded: bool,
     /// Per-brain coverage: best blended score per attached brain (§5.5 leads).
     pub coverage: BTreeMap<BrainId, f32>,
+    /// Present iff the caller named a `focus_brain`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus: Option<FocusReport>,
 }
 
 const TOP_K: usize = 100;
@@ -345,6 +372,36 @@ fn assemble(
             *e = *score;
         }
     }
+    let focus = args.focus_brain.as_ref().map(|fb| {
+        let score = coverage.get(fb).copied();
+        let best_other = coverage
+            .iter()
+            .filter(|(b, _)| *b != fb)
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(b, s)| (b.clone(), *s));
+        let signal = match (&score, &best_other) {
+            (None, _) => "absent",
+            (Some(_), None) => "leading",
+            (Some(s), Some((_, o))) => {
+                if s >= o {
+                    "leading"
+                } else {
+                    "trailing"
+                }
+            }
+        };
+        FocusReport {
+            brain: fb.clone(),
+            signal,
+            score,
+            best_other: best_other.as_ref().map(|(b, _)| b.clone()),
+            best_other_score: best_other.as_ref().map(|(_, s)| *s),
+            margin: match (score, &best_other) {
+                (Some(s), Some((_, o))) => Some(s - o),
+                _ => None,
+            },
+        }
+    });
 
     let mut results = Vec::new();
     let mut spent = 0usize;
@@ -390,6 +447,7 @@ fn assemble(
         next_offset,
         degraded,
         coverage,
+        focus,
     }
 }
 
@@ -401,13 +459,10 @@ fn leads_for(index: &Index, r: &Record) -> Vec<Lead> {
         let resolved = index.records.contains_key(&link.to.record);
         leads.push(Lead {
             kind: if resolved { "link" } else { "link-unresolved" },
-            target: if resolved {
-                link.to.to_string()
-            } else {
-                // Unresolved cross-brain edge: name the brain — the §8.5
-                // expansion signal.
-                link.to.brain.clone()
-            },
+            // Always the full brain:ulid ref: unresolved just means "not in
+            // this index" — the prefix is the §8.5 expansion signal AND the
+            // ref stays directly expandable (sessionless refs carry scope).
+            target: link.to.to_string(),
             note: format!(
                 "{:?}{}",
                 link.rel,
@@ -462,11 +517,16 @@ pub enum ExpandView {
 }
 
 pub fn expand_outline(index: &Index, id: RecordId) -> ExpandView {
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    // Document order, not alphabetical: an outline that reorders sections
+    // misrepresents the record (personas lead with Mandate for a reason).
+    let mut counts: Vec<(String, usize)> = Vec::new();
     for c in index.chunks.iter().filter(|c| c.record == id) {
-        *counts.entry(c.chunk.breadcrumb.clone()).or_default() += 1;
+        match counts.iter_mut().find(|(b, _)| *b == c.chunk.breadcrumb) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((c.chunk.breadcrumb.clone(), 1)),
+        }
     }
-    ExpandView::Outline(counts.into_iter().collect())
+    ExpandView::Outline(counts)
 }
 
 pub fn expand_section(index: &Index, id: RecordId, section: &str, budget: usize) -> ExpandView {
@@ -529,8 +589,10 @@ pub fn expand_dependencies(index: &Index, id: RecordId) -> ExpandView {
                         leads: Vec::new(),
                     });
                 }
-                // Never silently dropped (§5.6): name the brain.
-                None => unresolved.push(link.to.brain.clone()),
+                // Never silently dropped (§5.6): the full ref — its prefix
+                // is the §8.5 expansion signal, and the ref itself stays
+                // directly expandable.
+                None => unresolved.push(link.to.to_string()),
             }
         }
     }

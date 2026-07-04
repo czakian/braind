@@ -3,6 +3,8 @@ title: Rust performance overlay
 topics: ["personas/domain/rust-perf"]
 kind: persona
 role_type: overlay
+part_of: ["Implementer", "Reviewer", "Debugger"]
+see_also: ["braind project conventions overlay"]
 ---
 
 ## Mandate
@@ -54,7 +56,7 @@ benchmark or regression test guards the win going forward.
 
 - `part_of`: composes onto `dev/implementer`, `dev/reviewer`, or
   `dev/debugger` — this overlay has no standalone mandate.
-- `requires`: toolbox benchmarking playbook (`skill` record scoped to
-  `rust/perf/bench`) for the measure-before/after mechanics.
 - `see_also`: `project/braind-conventions` overlay — braind's hot paths
   (embed batching §5.2, retrieval §5.3) have documented budgets.
+- Corpus gap: no toolbox benchmarking playbook exists yet. When one is
+  seeded, add a `requires` edge here for the measure-before/after mechanics.

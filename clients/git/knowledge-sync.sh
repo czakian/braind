@@ -15,7 +15,6 @@ set -euo pipefail
 
 PORT="${BRAIND_PORT:-27246}"
 TOKEN="$(cat "${BRAIND_HOME:-$HOME/.braind}/token")"
-command -v jq >/dev/null || { echo "knowledge-sync: jq is required" >&2; exit 1; }
 
 # Locate the knowledge: explicit env, the braind-knowledge submodule relative to
 # this repo, or the knowledge repo itself as cwd.
@@ -36,21 +35,29 @@ find_knowledge() {
 # mcp <tool> <json-args> — POST to the daemon, echo the response, fail loudly.
 # The daemon returns tool-level failures as HTTP 200 + result.isError (a plain
 # `curl -f` sees only transport errors, so a reconcile failure would read as
-# success and the caller would print an empty summary and move on). The bearer
-# goes through a 0600 --config file so it never lands in argv (ps-visible).
+# success and the caller would print an empty summary and move on). jq gives a
+# clean check; without it we fall back to grep — isError/error are top-level
+# keys and record text is escaped, so the patterns can't match content. The
+# bearer goes through a 0600 --config file so it never lands in argv. The
+# timeout is generous (a large export/import legitimately runs long); the short
+# connect-timeout only makes a *dead* daemon fail fast instead of waiting it out.
 mcp() { # mcp <tool> <json-args>
-  local resp cfg rc=0
+  local resp cfg rc=0 failed=0
   cfg="$(mktemp)"; chmod 600 "$cfg"
   printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" >"$cfg"
-  resp="$(curl -sS --max-time 30 --config "$cfg" -X POST "http://127.0.0.1:$PORT/mcp" \
+  resp="$(curl -sS --connect-timeout 5 --max-time 600 --config "$cfg" -X POST "http://127.0.0.1:$PORT/mcp" \
     -H 'Content-Type: application/json' \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}")" || rc=$?
   rm -f "$cfg"
   if [[ $rc -ne 0 ]]; then echo "knowledge-sync: daemon unreachable calling $1" >&2; return 1; fi
-  if ! printf '%s' "$resp" | jq -e 'has("result") and (.result.isError | not)' >/dev/null 2>&1; then
-    echo "knowledge-sync: $1 failed: $(printf '%s' "$resp" | jq -r '.result.content[0].text // .error.message // .' 2>/dev/null)" >&2
-    return 1
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$resp" | jq -e 'has("result") and (.result.isError | not)' >/dev/null 2>&1 || failed=1
+  else
+    printf '%s' "$resp" | grep -q '"result"' || failed=1
+    if printf '%s' "$resp" | grep -q '"isError":true'; then failed=1; fi
+    if printf '%s' "$resp" | grep -q '"error":'; then failed=1; fi
   fi
+  if [[ $failed -ne 0 ]]; then echo "knowledge-sync: $1 failed: $resp" >&2; return 1; fi
   printf '%s' "$resp"
 }
 

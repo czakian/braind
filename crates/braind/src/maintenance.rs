@@ -586,6 +586,10 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
             Utc::now(),
         );
         r.tier = Tier::Seed;
+        // Seed corpus is exempt from the evidence-contract flag (§12.7): a
+        // skill playbook has no command to cite, so Record::new's default-tier
+        // flag would mark the system's own playbooks needs_evidence forever.
+        r.refresh_needs_evidence();
         if let Some(topics) = meta.get("topics") {
             r.topics = topics
                 .trim_matches(['[', ']'])

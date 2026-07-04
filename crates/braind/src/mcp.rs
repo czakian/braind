@@ -68,12 +68,17 @@ fn tool_catalog() -> Value {
         t("expand", "Progressive disclosure into one record: view=outline|dependencies|record, section=..., or chunk neighbors. view=record returns the exact stored record JSON (body, evidence, links, confidence) — use it before preparing a relearn body patch. brain:ulid ids work sessionless. Refs you were handed are live state — expand them rather than trusting pasted snapshots.",
           json!({"id": {"type": "string"}, "view": {"type": "string", "enum": ["outline", "dependencies", "record"]}, "section": {"type": "string"}, "chunk": {"type": "integer"}, "n": {"type": "integer"}, "budget_tokens": {"type": "integer"}}),
           json!(["id"])),
-        t("relearn", "Patch a record in place ({patch}) or supersede it ({supersede_with}). Unknown keys are rejected, and the response echoes applied_keys — verify it. body replaces the whole body (fetch the original via expand view=record first); append_body appends instead. brain:ulid ids work sessionless. Correct a record in the brain that served it — the ref carries provenance. A verdict on an existing record IS a relearn of that record (confirm, adjust, or supersede), never a new record written beside it.",
+        t("relearn", "Patch a record in place ({patch}) or supersede it ({supersede_with}). Unknown keys are rejected, and the response echoes applied_keys — verify it. body replaces the whole body (fetch the original via expand view=record first); append_body appends instead; section replaces one named markdown section in place, leaving the rest intact — the safe edit for long records. body/append_body/section are mutually exclusive. brain:ulid ids work sessionless. Correct a record in the brain that served it — the ref carries provenance. A verdict on an existing record IS a relearn of that record (confirm, adjust, or supersede), never a new record written beside it.",
           json!({"id": {"type": "string"},
                  "patch": {"type": "object", "properties": {
                      "title": {"type": "string"},
                      "body": {"type": "string", "description": "whole-body replace"},
-                     "append_body": {"type": "string", "description": "append to the existing body; mutually exclusive with body"},
+                     "append_body": {"type": "string", "description": "append to the existing body; mutually exclusive with body/section"},
+                     "section": {"type": "object", "properties": {
+                         "heading": {"type": "string", "description": "the markdown heading naming the section to replace (matched case-insensitively; refuses if missing or ambiguous)"},
+                         "body": {"type": "string", "description": "replacement content placed under that heading; the heading line is preserved"}
+                     }, "required": ["heading", "body"], "additionalProperties": false,
+                     "description": "replace one section's content in place; mutually exclusive with body/append_body"},
                      "confidence": {"type": "number"},
                      "tags": {"type": "array", "items": {"type": "string"}},
                      "topics": {"type": "array", "items": {"type": "string"}},

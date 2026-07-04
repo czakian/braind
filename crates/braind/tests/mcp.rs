@@ -382,10 +382,11 @@ async fn relearn_patch_keys_are_validated_and_echoed() {
     let record = call(&state, Some(&sid), "expand", json!({"id": id, "view": "record"})).await;
     assert_eq!(record["body"], json!("v1\n\nv2 addendum"));
 
-    // body + append_body together is ambiguous → refused.
+    // body + append_body together is ambiguous → refused (now one of the
+    // three mutually-exclusive body-write modes: body/append_body/section).
     let err = call_err(&state, Some(&sid), "relearn", json!({
         "id": id, "patch": {"body": "x", "append_body": "y"}})).await;
-    assert!(err.contains("both"), "{err}");
+    assert!(err.contains("at most one"), "{err}");
 
     // Neither patch nor supersede_with → refused, not {patched: true}.
     let err = call_err(&state, Some(&sid), "relearn", json!({"id": id})).await;
@@ -463,4 +464,108 @@ async fn kind_refusal_enumerates_and_catalog_declares_item_schemas() {
     assert_eq!(relearn["patch"]["properties"]["evidence"]["items"]["required"], json!(["type", "ref"]));
     let expand = by_name("expand");
     assert!(expand["view"]["enum"].as_array().unwrap().contains(&json!("record")));
+}
+
+/// Regression (in8-proving friction, gap 6 completion): relearn's body patch
+/// was whole-body-replace only, so correcting one section of a long record
+/// meant re-sending the whole thing. patch.section replaces one named markdown
+/// section in place, leaving the rest intact, and refuses a missing heading.
+#[tokio::test]
+async fn relearn_section_patch_replaces_one_section_in_place() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    let sid = one_brain_session(&state, "kb").await;
+    let body = "# Overview\n\noverview text intact\n\n## Setup\n\nold setup steps\n\n## Usage\n\nusage text intact";
+    let id = call(&state, Some(&sid), "learn", json!({
+        "title": "playbook", "body": body, "kind": "fact"})).await["id"]
+        .as_str().unwrap().to_string();
+
+    // Patch just the Setup section; applied_keys echoes it.
+    let patched = call(&state, Some(&sid), "relearn", json!({
+        "id": id, "patch": {"section": {"heading": "Setup", "body": "new setup steps"}}})).await;
+    assert_eq!(patched["applied_keys"], json!(["section"]));
+
+    let rec = call(&state, Some(&sid), "expand", json!({"id": id, "view": "record"})).await;
+    let new_body = rec["body"].as_str().unwrap();
+    assert!(new_body.contains("new setup steps"), "section replaced: {new_body}");
+    assert!(!new_body.contains("old setup steps"), "old content gone: {new_body}");
+    // The Setup heading and every other section survive untouched.
+    assert!(new_body.contains("## Setup"));
+    assert!(new_body.contains("overview text intact"));
+    assert!(new_body.contains("## Usage") && new_body.contains("usage text intact"));
+
+    // A heading that doesn't exist refuses loudly — never a silent no-op.
+    let err = call_err(&state, Some(&sid), "relearn", json!({
+        "id": id, "patch": {"section": {"heading": "Nonexistent", "body": "x"}}})).await;
+    assert!(err.contains("not found"), "missing section refuses: {err}");
+
+    // section is mutually exclusive with body / append_body.
+    let err = call_err(&state, Some(&sid), "relearn", json!({
+        "id": id, "patch": {"body": "whole", "section": {"heading": "Usage", "body": "y"}}})).await;
+    assert!(err.contains("at most one"), "{err}");
+
+    // The catalog schema declares the section patch key with its own shape.
+    let tools = dispatch(&state, None, &json!({"jsonrpc":"2.0","id":0,"method":"tools/list"}))
+        .await.unwrap();
+    let relearn = tools["result"]["tools"].as_array().unwrap().iter()
+        .find(|t| t["name"] == "relearn").unwrap();
+    let section = &relearn["inputSchema"]["properties"]["patch"]["properties"]["section"];
+    assert_eq!(section["required"], json!(["heading", "body"]));
+}
+
+/// Regression (in8-proving friction, gap B): default expand returned a subset
+/// of a record's chunks with no remainder marker, so agents proceeded on
+/// partial records (a real partial-assignment bug). The Chunks view now
+/// carries chunks_shown/chunks_total/more/omitted.
+#[tokio::test]
+async fn expand_chunks_signals_the_remainder() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    let sid = one_brain_session(&state, "kb").await;
+    // A long multi-section source doc so the chunker produces many chunks.
+    let mut body = String::from("# Doc\n\nintro paragraph with enough words to matter here.\n\n");
+    for i in 0..8 {
+        body.push_str(&format!(
+            "## Section {i}\n\n{}\n\n",
+            "sentence filling the section body with tokens. ".repeat(12)
+        ));
+    }
+    let id = call(&state, Some(&sid), "learn", json!({
+        "title": "long doc", "body": body, "kind": "source"})).await["id"]
+        .as_str().unwrap().to_string();
+
+    // Default expand = chunk neighbors around chunk 0; the record has more.
+    let view = call(&state, Some(&sid), "expand", json!({"id": id, "chunk": 0, "n": 1})).await;
+    let w = &view["Chunks"];
+    let shown = w["chunks_shown"].as_u64().unwrap();
+    let total = w["chunks_total"].as_u64().unwrap();
+    assert!(total > shown, "record has more chunks than shown: shown={shown} total={total}");
+    assert_eq!(w["more"], json!(true), "remainder cue must fire: {view}");
+    assert!(!w["omitted"].as_array().unwrap().is_empty(), "omitted names the widen targets");
+}
+
+/// Regression (in8-proving friction, gap 5): seed-tier skill records ship
+/// without a command to cite, yet kind=skill's evidence contract expects one,
+/// so the system's own playbooks showed needs_evidence:true — flag noise that
+/// trains agents to ignore the flag. Seed tier is now exempt; learned tier
+/// keeps the flag where it carries signal.
+#[tokio::test]
+async fn seed_tier_records_are_exempt_from_needs_evidence() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    let sid = one_brain_session(&state, "kb").await;
+
+    // Seed-tier skill with no command evidence → NOT flagged.
+    let seed = call(&state, Some(&sid), "learn", json!({
+        "title": "think search playbook",
+        "body": "decompose the query then search each attached brain and hop on leads",
+        "kind": "skill", "tier": "seed"})).await;
+    assert_eq!(seed["needs_evidence"], json!(false), "seed playbook exempt: {seed}");
+
+    // A distinct learned-tier skill with the same missing evidence still fires.
+    let learned = call(&state, Some(&sid), "learn", json!({
+        "title": "deploy rollback runbook",
+        "body": "revert the last release and drain connections before the restart",
+        "kind": "skill"})).await;
+    assert_eq!(learned["needs_evidence"], json!(true), "learned skill still flagged: {learned}");
 }

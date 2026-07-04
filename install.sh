@@ -119,10 +119,14 @@ curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null || {
 TOKEN="$(cat "$BRAIND_HOME/token")"
 say "daemon healthy on http://127.0.0.1:$PORT/mcp"
 
-mcp_call() { # mcp_call <tool> <json-args>
-  curl -s -X POST "http://127.0.0.1:$PORT/mcp" \
-    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}"
+mcp_call() { # mcp_call <tool> <json-args> — bearer via 0600 --config file, not argv
+  local cfg out; cfg="$(mktemp)"; chmod 600 "$cfg"
+  printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" >"$cfg"
+  out="$(curl -s --config "$cfg" -X POST "http://127.0.0.1:$PORT/mcp" \
+    -H 'Content-Type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}")" || true
+  rm -f "$cfg"
+  printf '%s' "$out"
 }
 
 if [ "$SEED" = 1 ]; then
@@ -186,6 +190,7 @@ cat >"$HOME/.config/systemd/user/braind-knowledge-curate.service" <<UNIT
 Description=braind knowledge curation (flywheel with Claude as judge)
 [Service]
 Type=oneshot
+Environment=KNOWLEDGE_ROOT=$REPO_ROOT/braind-knowledge
 ExecStart=$BIN/knowledge-curate synthesize
 UNIT
 cat >"$HOME/.config/systemd/user/braind-knowledge-curate.timer" <<UNIT

@@ -569,3 +569,31 @@ async fn seed_tier_records_are_exempt_from_needs_evidence() {
         "kind": "skill"})).await;
     assert_eq!(learned["needs_evidence"], json!(true), "learned skill still flagged: {learned}");
 }
+
+/// Regression (in8-proving review follow-up): relearn's supersede branch built
+/// the replacement via Record::new (default Learned tier), set tier=Seed for
+/// inheritance, but never re-ran refresh_needs_evidence — so superseding a
+/// seed-tier playbook wrongly landed the successor with needs_evidence:true,
+/// re-introducing the §12.7 false flag on the one settled-tier write path the
+/// gap-5 fix missed. The successor must inherit the seed exemption.
+#[tokio::test]
+async fn supersede_of_a_seed_record_keeps_the_seed_exemption() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    let sid = one_brain_session(&state, "kb").await;
+
+    // Seed-tier skill, no command evidence → exempt.
+    let seed = call(&state, Some(&sid), "learn", json!({
+        "title": "search playbook", "body": "decompose then search each brain",
+        "kind": "skill", "tier": "seed"})).await;
+    assert_eq!(seed["needs_evidence"], json!(false));
+    let id = seed["id"].as_str().unwrap().to_string();
+
+    // Supersede with a wording fix — still no command evidence. The successor
+    // inherits tier=seed, so the exemption must survive.
+    let sup = call(&state, Some(&sid), "relearn", json!({
+        "id": id, "supersede_with": {"body": "decompose the query, then search each attached brain"}})).await;
+    let new_id = sup["id"].as_str().unwrap();
+    let rec = call(&state, Some(&sid), "expand", json!({"id": new_id, "view": "record"})).await;
+    assert_eq!(rec["needs_evidence"], json!(false), "seed exemption must survive supersede: {rec}");
+}

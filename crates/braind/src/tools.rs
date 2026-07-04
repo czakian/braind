@@ -447,6 +447,10 @@ async fn relearn(state: &Arc<AppState>, session: Option<&Session>, job: Option<&
         replacement.topics = record.topics.clone();
         replacement.links = parse_links(new)?;
         replacement.tier = record.tier; // tier inheritance (§12.7)
+        // Tier is now settled: re-evaluate needs_evidence so a seed-tier
+        // successor keeps the §12.7 exemption. learn / patch / import_corpus
+        // all refresh here; supersede was the one settled-tier path that didn't.
+        replacement.refresh_needs_evidence();
         replacement.supersedes = Some(record.id);
         record.superseded_by = Some(replacement.id);
         record.updated_at = Utc::now();

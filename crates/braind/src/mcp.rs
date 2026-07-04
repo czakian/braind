@@ -16,6 +16,35 @@ use crate::tools::call_tool;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
+/// Wire item schema for `evidence` arrays (§3.2 `Evidence`, serde-renamed
+/// fields `type`/`ref`). Declared on every tool that takes evidence so
+/// clients learn the shape from the tool surface — malformed items are
+/// rejected loudly by tools.rs, so the schema here is the first defense.
+fn evidence_schema() -> Value {
+    json!({"type": "array", "items": {"type": "object", "properties": {
+        "type": {"type": "string", "enum": ["file", "command", "url", "notebook", "transcript"]},
+        "ref": {"type": "string", "description": "path@sha for files, the command line for commands, the URL for urls, notebooklm://<notebook>/<source> for notebooks"},
+        "note": {"type": "string"},
+        "expect": {"type": "string", "description": "expected outcome, for command evidence"}
+    }, "required": ["type", "ref"]}})
+}
+
+/// Wire item schema for `links` arrays (§3.3 `Link`, closed rel vocabulary).
+fn links_schema() -> Value {
+    json!({"type": "array", "items": {"type": "object", "properties": {
+        "rel": {"type": "string", "enum": ["requires", "produces", "part_of", "see_also", "contradicts"]},
+        "to": {"type": "string", "description": "brain:ulid record ref"},
+        "note": {"type": "string"}
+    }, "required": ["rel", "to"]}})
+}
+
+/// The closed §3.3 kind vocabulary (tools.rs `parse_kind` enforces it).
+fn kind_schema() -> Value {
+    json!({"type": "string", "enum": [
+        "fact", "procedure", "insight", "decision", "metric", "episode", "source", "skill", "persona"
+    ]})
+}
+
 /// The §9 tool catalog: name, description, input schema.
 fn tool_catalog() -> Value {
     let t = |name: &str, desc: &str, props: Value, required: Value| {
@@ -31,16 +60,33 @@ fn tool_catalog() -> Value {
         t("detach_brains", "Remove brains from the session attach set.",
           json!({"brains": {"type": "array", "items": {"type": "string"}}}), json!(["brains"])),
         t("learn", "Write a knowledge record to the session write target (or brain=). Kinds are contracts: missing evidence lands needs_evidence at reduced confidence. Route before writing: knowledge that would hold on another project goes to its technology's domain brain; the project-specific application goes to the project/plan brain with a requires link to the domain record. Write discoveries when discovered, not at wrap-up.",
-          json!({"title": {"type": "string"}, "body": {"type": "string"}, "kind": {"type": "string"}, "topics": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "evidence": {"type": "array"}, "links": {"type": "array"}, "brain": {"type": "string"}, "confidence": {"type": "number"}, "tier": {"type": "string"}}),
+          json!({"title": {"type": "string"}, "body": {"type": "string"}, "kind": kind_schema(), "topics": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "evidence": evidence_schema(), "links": links_schema(), "brain": {"type": "string"}, "confidence": {"type": "number"}, "tier": {"type": "string"}}),
           json!(["title", "body"])),
         t("think", "Two-stage retrieval across attached brains (or explicit brains= — no session needed). Returns budget-capped envelopes with leads, coverage, cursor paging. focus= names a searched brain to get advisory drift telemetry: signal leading|trailing|absent plus score margin — rank-based, never a gate. Search before acting: prior agents' findings are one query away. In orchestrated runs a focus report of absent, on a need your assignment should cover, means stop and escalate to your orchestrator — not research it yourself.",
           json!({"query": {"type": "string"}, "n": {"type": "integer"}, "filter": {"type": "object"}, "within": {"type": "object"}, "budget_tokens": {"type": "integer"}, "cursor": {"type": "integer"}, "include_stale": {"type": "boolean"}, "brains": {"type": "array", "items": {"type": "string"}}, "focus": {"type": "string"}}),
           json!(["query"])),
-        t("expand", "Progressive disclosure into one record: view=outline|dependencies, section=..., or chunk neighbors. brain:ulid ids work sessionless. Refs you were handed are live state — expand them rather than trusting pasted snapshots.",
-          json!({"id": {"type": "string"}, "view": {"type": "string"}, "section": {"type": "string"}, "chunk": {"type": "integer"}, "n": {"type": "integer"}, "budget_tokens": {"type": "integer"}}),
+        t("expand", "Progressive disclosure into one record: view=outline|dependencies|record, section=..., or chunk neighbors. view=record returns the exact stored record JSON (body, evidence, links, confidence) — use it before preparing a relearn body patch. brain:ulid ids work sessionless. Refs you were handed are live state — expand them rather than trusting pasted snapshots.",
+          json!({"id": {"type": "string"}, "view": {"type": "string", "enum": ["outline", "dependencies", "record"]}, "section": {"type": "string"}, "chunk": {"type": "integer"}, "n": {"type": "integer"}, "budget_tokens": {"type": "integer"}}),
           json!(["id"])),
-        t("relearn", "Patch a record in place ({patch}) or supersede it ({supersede_with}). brain:ulid ids work sessionless. Correct a record in the brain that served it — the ref carries provenance. A verdict on an existing record IS a relearn of that record (confirm, adjust, or supersede), never a new record written beside it.",
-          json!({"id": {"type": "string"}, "patch": {"type": "object"}, "supersede_with": {"type": "object"}, "reason": {"type": "string"}}),
+        t("relearn", "Patch a record in place ({patch}) or supersede it ({supersede_with}). Unknown keys are rejected, and the response echoes applied_keys — verify it. body replaces the whole body (fetch the original via expand view=record first); append_body appends instead. brain:ulid ids work sessionless. Correct a record in the brain that served it — the ref carries provenance. A verdict on an existing record IS a relearn of that record (confirm, adjust, or supersede), never a new record written beside it.",
+          json!({"id": {"type": "string"},
+                 "patch": {"type": "object", "properties": {
+                     "title": {"type": "string"},
+                     "body": {"type": "string", "description": "whole-body replace"},
+                     "append_body": {"type": "string", "description": "append to the existing body; mutually exclusive with body"},
+                     "confidence": {"type": "number"},
+                     "tags": {"type": "array", "items": {"type": "string"}},
+                     "topics": {"type": "array", "items": {"type": "string"}},
+                     "evidence": evidence_schema(), "links": links_schema()},
+                     "additionalProperties": false},
+                 "supersede_with": {"type": "object", "properties": {
+                     "kind": kind_schema(),
+                     "title": {"type": "string"}, "body": {"type": "string"},
+                     "confidence": {"type": "number"},
+                     "evidence": evidence_schema(), "links": links_schema()},
+                     "additionalProperties": false,
+                     "description": "replacement record; topics and tier are inherited from the superseded record"},
+                 "reason": {"type": "string"}}),
           json!(["id"])),
         t("forget", "Tombstone (default) or hard-delete a record; the journal keeps the audit trail. Tombstone what is abjectly false (never was true) in its home brain even when that brain is outside your current task — but check inbound links first; what depended on it needs correcting too. Hard-delete is for secrets and wrong-brain imports, not for merely-wrong content.",
           json!({"id": {"type": "string"}, "hard": {"type": "boolean"}, "reason": {"type": "string"}}), json!(["id"])),

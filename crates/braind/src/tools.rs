@@ -645,7 +645,10 @@ async fn feedback(state: &Arc<AppState>, session: Option<&Session>, job: Option<
             // Misleading/stale queue re-ground (§9): decay verification age.
             record.last_verified_at = None;
         }
-        record.updated_at = Utc::now();
+        // Feedback is telemetry, not a content edit — deliberately does NOT bump
+        // updated_at. Bumping it would leak usage into the git-native repo export
+        // (churning checked-in files on usage-only activity) and would freshen the
+        // effective_confidence decay anchor of never-verified records.
         brain
             .apply(Op::Relearn, actor(session, job), Some(format!("feedback: {outcome}")), record, Utc::now())
             .await?;

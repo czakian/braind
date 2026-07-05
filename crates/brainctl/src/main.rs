@@ -91,22 +91,33 @@ fn refuse_if_daemon_running() -> brain_core::Result<()> {
         .ok()
         .and_then(|s| Config::from_toml(&s).ok())
         .unwrap_or_default();
-    // 0.0.0.0 / :: means "all interfaces" — the daemon is reachable on loopback.
-    let host = match config.daemon.bind.as_str() {
-        "0.0.0.0" | "::" | "[::]" | "::0" => "127.0.0.1",
-        b => b,
+    let port = config.daemon.port;
+    // A wildcard bind is reachable on loopback; probe both families for an IPv6
+    // wildcard, since the listener may be v6-only ([::1]) or dual-stack.
+    let hosts: Vec<&str> = match config.daemon.bind.as_str() {
+        "0.0.0.0" => vec!["127.0.0.1"],
+        "::" | "[::]" | "::0" => vec!["::1", "127.0.0.1"],
+        b => vec![b],
     };
-    let target = format!("{host}:{}", config.daemon.port);
-    let reachable = target
-        .to_socket_addrs()
-        .into_iter()
-        .flatten()
-        .any(|sa| {
-            std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_millis(200)).is_ok()
-        });
+    let reachable = hosts.iter().any(|h| {
+        let target = if h.contains(':') {
+            format!("[{h}]:{port}")
+        } else {
+            format!("{h}:{port}")
+        };
+        target
+            .to_socket_addrs()
+            .into_iter()
+            .flatten()
+            .any(|sa| {
+                std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_millis(200))
+                    .is_ok()
+            })
+    });
     if reachable {
         return Err(brain_core::BrainError::InvalidConfig(format!(
-            "the braind daemon is listening on {target} — brainctl writes directly to the store and would race it (§6 MRSW). Use the MCP/HTTP API (e.g. knowledge-sync) or stop the daemon first."
+            "the braind daemon is listening on {}:{port} — brainctl writes directly to the store and would race it (§6 MRSW). Use the MCP/HTTP API (e.g. knowledge-sync) or stop the daemon first.",
+            config.daemon.bind
         )));
     }
     Ok(())

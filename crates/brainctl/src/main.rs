@@ -72,6 +72,26 @@ fn flag(args: &[String], name: &str) -> Option<String> {
         .and_then(|i| args.get(i + 1).cloned())
 }
 
+/// v0 brainctl writes directly to the file store, but the daemon is the single
+/// writer (§6 MRSW): a direct mutation while the daemon is up races it —
+/// `FileStore::persist` renames a whole-snapshot over the live file, so the
+/// last writer silently discards the other's records. Refuse the write rather
+/// than corrupt. Reads (list/show/status/export/journal-verify) are of
+/// atomically-committed snapshots and stay allowed.
+fn refuse_if_daemon_running() -> brain_core::Result<()> {
+    let port: u16 = std::env::var("BRAIND_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(27246);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).is_ok() {
+        return Err(brain_core::BrainError::InvalidConfig(format!(
+            "the braind daemon is listening on 127.0.0.1:{port} — brainctl writes directly to the store and would race it (§6 MRSW). Use the MCP/HTTP API (e.g. knowledge-sync) or stop the daemon first."
+        )));
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -95,6 +115,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
         }
         "help" | "--help" | "-h" => println!("{}", usage()),
         "create" => {
+            refuse_if_daemon_running()?;
             let name = args.get(1).expect("create <name>");
             let scope = match flag(&args, "--scope").as_deref() {
                 None | Some("global") => BrainScope::Global,
@@ -142,6 +163,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
             }
         }
         "learn" => {
+            refuse_if_daemon_running()?;
             let name = args.get(1).expect("learn <brain> <title> <body>");
             let title = args.get(2).expect("learn <brain> <title> <body>");
             let body = args.get(3).expect("learn <brain> <title> <body>");
@@ -174,6 +196,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
             }
         }
         "forget" => {
+            refuse_if_daemon_running()?;
             let name = args.get(1).expect("forget <brain> <id>");
             let id: brain_core::record::RecordId = args.get(2).expect("forget <brain> <id>").parse().map_err(|_| {
                 brain_core::BrainError::InvalidRecordRef(args[2].clone())
@@ -223,6 +246,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
             );
         }
         "import" => {
+            refuse_if_daemon_running()?;
             let name = args.get(1).expect("import <brain> <dir>");
             let dir = PathBuf::from(args.get(2).expect("import <brain> <dir>"));
             let mode = match flag(&args, "--mode").as_deref() {

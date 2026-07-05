@@ -129,6 +129,16 @@ pub async fn export_brain(brain: &Brain, out_dir: &Path, opts: &ExportOptions) -
     live.sort_by_key(|r| r.id);
     tombstones.sort_by_key(|r| r.id);
 
+    // §11.2: a repo export carries shared knowledge, not host-local telemetry.
+    // Zero the per-host usage/verification fields so the checked-in files don't
+    // churn (or conflict) on another host's usage, and a reconcile can preserve
+    // each host's own signal rather than clobbering it (see import_brain).
+    if opts.audience == Audience::Repo {
+        for r in live.iter_mut().chain(tombstones.iter_mut()) {
+            r.strip_host_telemetry();
+        }
+    }
+
     match opts.layout {
         Layout::Jsonl => {
             write_jsonl(&out_dir.join("records.jsonl"), &live)?;
@@ -295,6 +305,8 @@ pub async fn import_brain(
         host: Option<String>,
         #[serde(default)]
         journal_head_seq: Option<u64>,
+        #[serde(default)]
+        audience: Option<Audience>,
     }
     let manifest: ManifestLite =
         serde_json::from_slice(&fs::read(export_dir.join("manifest.json"))?)?;
@@ -347,6 +359,18 @@ pub async fn import_brain(
                 batch.push(r);
             }
             Some(local) => {
+                // Host-local telemetry is not shared knowledge. A repo export
+                // has it stripped, so preserve THIS host's signal instead of
+                // overwriting it with zeros; a host export carries full
+                // fidelity, so take it as-is. This also keeps `r != local`
+                // below from firing on telemetry alone and rewriting the record
+                // on every reconcile.
+                if manifest.audience == Some(Audience::Repo) {
+                    r.utility = local.utility;
+                    r.last_verified_at = local.last_verified_at;
+                    r.last_accessed_at = local.last_accessed_at;
+                    r.access_count = local.access_count;
+                }
                 // Merge/Replace: tombstones win over live (a forget anywhere
                 // is a forget everywhere); otherwise newer updated_at wins.
                 // Reconcile: the file is authoritative — a human already
@@ -720,5 +744,60 @@ mod tests {
         assert_eq!(b.get(base.id).await.unwrap().unwrap().body, "body");
         // Local-only record survives (Replace would have tombstoned it).
         assert!(!b.get(local_only.id).await.unwrap().unwrap().tombstone);
+    }
+
+    /// §11.2 / review follow-up: host-local telemetry (utility, verification
+    /// recency, access counts) is not shared knowledge. A repo export zeroes it
+    /// in the checked-in files, and a repo reconcile preserves the importing
+    /// host's own signal rather than clobbering it with those zeros.
+    #[tokio::test]
+    async fn repo_export_strips_telemetry_and_reconcile_preserves_local() {
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+
+        // Host A learns a record and accrues telemetry on it.
+        let reg_a = BrainRegistry::open(root_a.path()).await.unwrap();
+        let a = reg_a.create("kb", BrainScope::Global, None).await.unwrap();
+        let mut r = record("kb", "shared truth", &["x"]);
+        r.utility = 0.75;
+        r.access_count = 9;
+        r.last_verified_at = Some(Utc::now());
+        a.apply(Op::Learn, actor(), None, r.clone(), Utc::now()).await.unwrap();
+        assert_eq!(a.get(r.id).await.unwrap().unwrap().utility, 0.75, "store keeps telemetry");
+
+        // Repo export: the checked-in file must carry zeroed telemetry.
+        export_brain(
+            &a,
+            out.path(),
+            &ExportOptions { audience: Audience::Repo, layout: Layout::Split, ..Default::default() },
+        )
+        .await
+        .unwrap();
+        let stored: Record = serde_json::from_slice(
+            &std::fs::read(out.path().join(format!("records/{}.json", r.id))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored.utility, 0.0, "utility stripped on repo export");
+        assert_eq!(stored.access_count, 0, "access_count stripped");
+        assert!(stored.last_verified_at.is_none(), "last_verified_at stripped");
+        assert_eq!(stored.body, "body", "knowledge fields intact");
+
+        // Host B holds the same record id with its OWN telemetry and an older
+        // body. Reconcile: file wins on knowledge; B keeps its telemetry.
+        let reg_b = BrainRegistry::open(root_b.path()).await.unwrap();
+        let b = reg_b.create("kb", BrainScope::Global, None).await.unwrap();
+        let mut local = r.clone();
+        local.body = "B's older body".into();
+        local.utility = 0.5;
+        local.access_count = 3;
+        b.apply(Op::Learn, actor(), None, local, Utc::now()).await.unwrap();
+
+        import_brain(&b, out.path(), ImportMode::Reconcile, actor()).await.unwrap();
+
+        let got = b.get(r.id).await.unwrap().unwrap();
+        assert_eq!(got.body, "body", "knowledge (body) taken from the checked-in file");
+        assert_eq!(got.utility, 0.5, "local utility preserved, not clobbered to 0");
+        assert_eq!(got.access_count, 3, "local access_count preserved");
     }
 }

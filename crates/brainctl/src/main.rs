@@ -100,6 +100,9 @@ fn refuse_if_daemon_running() -> brain_core::Result<()> {
         b => vec![b],
     };
     let reachable = hosts.iter().any(|h| {
+        // Strip any brackets a bracketed IPv6 literal ([::1]) already carries,
+        // then re-add exactly one pair for IPv6 so we never emit [[::1]].
+        let h = h.trim_start_matches('[').trim_end_matches(']');
         let target = if h.contains(':') {
             format!("[{h}]:{port}")
         } else {

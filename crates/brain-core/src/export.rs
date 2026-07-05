@@ -366,10 +366,18 @@ pub async fn import_brain(
                 // below from firing on telemetry alone and rewriting the record
                 // on every reconcile.
                 if manifest.audience == Some(Audience::Repo) {
+                    // Usage telemetry is host-local and content-independent.
                     r.utility = local.utility;
-                    r.last_verified_at = local.last_verified_at;
                     r.last_accessed_at = local.last_accessed_at;
                     r.access_count = local.access_count;
+                    // Verification recency is bound to the content it verified:
+                    // keep it only when the verification-relevant fields are
+                    // unchanged. New body/evidence from the checked-in file was
+                    // never verified on this host, so it must re-ground — leave
+                    // r.last_verified_at as the file's stripped `None`.
+                    if r.body == local.body && r.evidence == local.evidence {
+                        r.last_verified_at = local.last_verified_at;
+                    }
                 }
                 // Merge/Replace: tombstones win over live (a forget anywhere
                 // is a forget everywhere); otherwise newer updated_at wins.
@@ -799,5 +807,9 @@ mod tests {
         assert_eq!(got.body, "body", "knowledge (body) taken from the checked-in file");
         assert_eq!(got.utility, 0.5, "local utility preserved, not clobbered to 0");
         assert_eq!(got.access_count, 3, "local access_count preserved");
+        assert!(
+            got.last_verified_at.is_none(),
+            "verification recency cleared: the imported body was never verified on this host"
+        );
     }
 }

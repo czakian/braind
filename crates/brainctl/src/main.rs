@@ -3,11 +3,12 @@
 //! (`$BRAIND_HOME/brains`, default `~/.braind/brains`); once the daemon
 //! serves MCP (Phase 3) this becomes a client of it (§6).
 
+use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use brain_core::brain::BrainRegistry;
-use brain_core::config::BrainScope;
+use brain_core::config::{BrainScope, Config};
 use brain_core::export::{
     default_export_dir, export_brain, import_brain, verify_journal, Audience, ExportOptions,
     ImportMode, Layout, TierFilter,
@@ -33,7 +34,7 @@ fn usage() -> &'static str {
        version"
 }
 
-fn brains_root() -> PathBuf {
+fn braind_home() -> PathBuf {
     std::env::var_os("BRAIND_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -41,7 +42,10 @@ fn brains_root() -> PathBuf {
                 .map(|h| PathBuf::from(h).join(".braind"))
                 .unwrap_or_else(|| PathBuf::from(".braind"))
         })
-        .join("brains")
+}
+
+fn brains_root() -> PathBuf {
+    braind_home().join("brains")
 }
 
 fn actor() -> Actor {
@@ -78,15 +82,31 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 /// last writer silently discards the other's records. Refuse the write rather
 /// than corrupt. Reads (list/show/status/export/journal-verify) are of
 /// atomically-committed snapshots and stay allowed.
+///
+/// The daemon's listen address is whatever its own config says, so read the
+/// same `config.toml` rather than assume the default — a daemon on a custom
+/// port or bind must still be detected.
 fn refuse_if_daemon_running() -> brain_core::Result<()> {
-    let port: u16 = std::env::var("BRAIND_PORT")
+    let config = std::fs::read_to_string(braind_home().join("config.toml"))
         .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(27246);
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).is_ok() {
+        .and_then(|s| Config::from_toml(&s).ok())
+        .unwrap_or_default();
+    // 0.0.0.0 / :: means "all interfaces" — the daemon is reachable on loopback.
+    let host = match config.daemon.bind.as_str() {
+        "0.0.0.0" | "::" | "[::]" | "::0" => "127.0.0.1",
+        b => b,
+    };
+    let target = format!("{host}:{}", config.daemon.port);
+    let reachable = target
+        .to_socket_addrs()
+        .into_iter()
+        .flatten()
+        .any(|sa| {
+            std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_millis(200)).is_ok()
+        });
+    if reachable {
         return Err(brain_core::BrainError::InvalidConfig(format!(
-            "the braind daemon is listening on 127.0.0.1:{port} — brainctl writes directly to the store and would race it (§6 MRSW). Use the MCP/HTTP API (e.g. knowledge-sync) or stop the daemon first."
+            "the braind daemon is listening on {target} — brainctl writes directly to the store and would race it (§6 MRSW). Use the MCP/HTTP API (e.g. knowledge-sync) or stop the daemon first."
         )));
     }
     Ok(())

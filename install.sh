@@ -50,6 +50,23 @@ else
   FEATURES=(--features candle)
   say "no GPU — building candle encoders on CPU (real geometry, slower; there is no hash/degraded build, §5.1)"
 fi
+
+# Build/config device consistency — checked BEFORE build/install so an
+# auto-detect miss aborts without clobbering the installed binaries. A candle
+# build must match the device its config demands or the daemon gets no encoder
+# and fails hard. Only an explicit --cpu rewrites the config; a GPU auto-detect
+# MISS whose config wants CUDA fails loudly rather than stranding the host on CPU.
+if [ "$GPU" != 1 ] && [ -f "$BRAIND_HOME/config.toml" ] \
+   && grep -qiE '^[[:space:]]*(device|profile)[[:space:]]*=[[:space:]]*"?(cuda|gpu)' "$BRAIND_HOME/config.toml"; then
+  if [ "$CPU_EXPLICIT" = 1 ]; then
+    sed -i -E 's/^([[:space:]]*device[[:space:]]*=[[:space:]]*).*/\1"cpu"/; s/^([[:space:]]*profile[[:space:]]*=[[:space:]]*).*/\1"cpu"/' "$BRAIND_HOME/config.toml"
+    say "--cpu: rewrote embed device/profile → cpu in $BRAIND_HOME/config.toml (was CUDA)"
+  else
+    echo "install: $BRAIND_HOME/config.toml wants a CUDA device but no GPU toolchain was detected (nvcc/nvidia-smi missing from PATH). Fix PATH for a GPU install, or re-run with --cpu to switch this host to CPU." >&2
+    exit 1
+  fi
+fi
+
 cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" "${FEATURES[@]}"
 
 mkdir -p "$BIN"
@@ -70,22 +87,6 @@ profile = "gpu"
 device = "cuda:0"
 CFG
   say "wrote $BRAIND_HOME/config.toml (candle on cuda:0; models download on first start)"
-fi
-
-# Build/config device consistency: a candle build must match the device its
-# config demands, or the daemon gets no encoder and fails hard. Only an EXPLICIT
-# --cpu rewrites the config (the operator's choice); a GPU auto-detect MISS must
-# not silently clobber a GPU host's CUDA config — it fails loudly so a transient
-# missing nvcc/nvidia-smi doesn't strand the host on CPU.
-if [ "$GPU" != 1 ] && [ -f "$BRAIND_HOME/config.toml" ] \
-   && grep -qiE '^[[:space:]]*(device|profile)[[:space:]]*=[[:space:]]*"?(cuda|gpu)' "$BRAIND_HOME/config.toml"; then
-  if [ "$CPU_EXPLICIT" = 1 ]; then
-    sed -i -E 's/^([[:space:]]*device[[:space:]]*=[[:space:]]*).*/\1"cpu"/; s/^([[:space:]]*profile[[:space:]]*=[[:space:]]*).*/\1"cpu"/' "$BRAIND_HOME/config.toml"
-    say "--cpu: rewrote embed device/profile → cpu in $BRAIND_HOME/config.toml (was CUDA)"
-  else
-    echo "install: $BRAIND_HOME/config.toml wants a CUDA device but no GPU toolchain was detected (nvcc/nvidia-smi missing from PATH). Fix PATH for a GPU install, or re-run with --cpu to switch this host to CPU." >&2
-    exit 1
-  fi
 fi
 
 # --- maintenance scheduler (§12.2): enable background jobs on ALL hosts ---

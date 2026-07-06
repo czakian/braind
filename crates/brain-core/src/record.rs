@@ -443,6 +443,18 @@ impl Record {
         self.needs_evidence =
             self.tier != Tier::Seed && !self.kind.evidence_satisfied(&self.evidence);
     }
+
+    /// Zero the host-local usage/verification telemetry (§11.2): `utility`,
+    /// verification recency, and access counters are per-host signal, not
+    /// shared knowledge. Applied to repo-audience exports so the checked-in
+    /// files carry only knowledge — they never diff or conflict on another
+    /// host's usage, and a reconcile preserves each host's own signal.
+    pub fn strip_host_telemetry(&mut self) {
+        self.utility = 0.0;
+        self.last_verified_at = None;
+        self.last_accessed_at = None;
+        self.access_count = 0;
+    }
 }
 
 #[cfg(test)]

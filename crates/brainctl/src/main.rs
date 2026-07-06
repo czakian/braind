@@ -3,11 +3,12 @@
 //! (`$BRAIND_HOME/brains`, default `~/.braind/brains`); once the daemon
 //! serves MCP (Phase 3) this becomes a client of it (§6).
 
+use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use brain_core::brain::BrainRegistry;
-use brain_core::config::BrainScope;
+use brain_core::config::{BrainScope, Config};
 use brain_core::export::{
     default_export_dir, export_brain, import_brain, verify_journal, Audience, ExportOptions,
     ImportMode, Layout, TierFilter,
@@ -33,7 +34,7 @@ fn usage() -> &'static str {
        version"
 }
 
-fn brains_root() -> PathBuf {
+fn braind_home() -> PathBuf {
     std::env::var_os("BRAIND_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -41,7 +42,10 @@ fn brains_root() -> PathBuf {
                 .map(|h| PathBuf::from(h).join(".braind"))
                 .unwrap_or_else(|| PathBuf::from(".braind"))
         })
-        .join("brains")
+}
+
+fn brains_root() -> PathBuf {
+    braind_home().join("brains")
 }
 
 fn actor() -> Actor {
@@ -72,6 +76,56 @@ fn flag(args: &[String], name: &str) -> Option<String> {
         .and_then(|i| args.get(i + 1).cloned())
 }
 
+/// v0 brainctl writes directly to the file store, but the daemon is the single
+/// writer (§6 MRSW): a direct mutation while the daemon is up races it —
+/// `FileStore::persist` renames a whole-snapshot over the live file, so the
+/// last writer silently discards the other's records. Refuse the write rather
+/// than corrupt. Reads (list/show/status/export/journal-verify) are of
+/// atomically-committed snapshots and stay allowed.
+///
+/// The daemon's listen address is whatever its own config says, so read the
+/// same `config.toml` rather than assume the default — a daemon on a custom
+/// port or bind must still be detected.
+fn refuse_if_daemon_running() -> brain_core::Result<()> {
+    let config = std::fs::read_to_string(braind_home().join("config.toml"))
+        .ok()
+        .and_then(|s| Config::from_toml(&s).ok())
+        .unwrap_or_default();
+    let port = config.daemon.port;
+    // A wildcard bind is reachable on loopback; probe both families for an IPv6
+    // wildcard, since the listener may be v6-only ([::1]) or dual-stack.
+    let hosts: Vec<&str> = match config.daemon.bind.as_str() {
+        "0.0.0.0" => vec!["127.0.0.1"],
+        "::" | "[::]" | "::0" => vec!["::1", "127.0.0.1"],
+        b => vec![b],
+    };
+    let reachable = hosts.iter().any(|h| {
+        // Strip any brackets a bracketed IPv6 literal ([::1]) already carries,
+        // then re-add exactly one pair for IPv6 so we never emit [[::1]].
+        let h = h.trim_start_matches('[').trim_end_matches(']');
+        let target = if h.contains(':') {
+            format!("[{h}]:{port}")
+        } else {
+            format!("{h}:{port}")
+        };
+        target
+            .to_socket_addrs()
+            .into_iter()
+            .flatten()
+            .any(|sa| {
+                std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_millis(200))
+                    .is_ok()
+            })
+    });
+    if reachable {
+        return Err(brain_core::BrainError::InvalidConfig(format!(
+            "the braind daemon is listening on {}:{port} — brainctl writes directly to the store and would race it (§6 MRSW). Use the MCP/HTTP API (e.g. knowledge-sync) or stop the daemon first.",
+            config.daemon.bind
+        )));
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -95,6 +149,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
         }
         "help" | "--help" | "-h" => println!("{}", usage()),
         "create" => {
+            refuse_if_daemon_running()?;
             let name = args.get(1).expect("create <name>");
             let scope = match flag(&args, "--scope").as_deref() {
                 None | Some("global") => BrainScope::Global,
@@ -142,6 +197,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
             }
         }
         "learn" => {
+            refuse_if_daemon_running()?;
             let name = args.get(1).expect("learn <brain> <title> <body>");
             let title = args.get(2).expect("learn <brain> <title> <body>");
             let body = args.get(3).expect("learn <brain> <title> <body>");
@@ -174,6 +230,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
             }
         }
         "forget" => {
+            refuse_if_daemon_running()?;
             let name = args.get(1).expect("forget <brain> <id>");
             let id: brain_core::record::RecordId = args.get(2).expect("forget <brain> <id>").parse().map_err(|_| {
                 brain_core::BrainError::InvalidRecordRef(args[2].clone())
@@ -223,6 +280,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
             );
         }
         "import" => {
+            refuse_if_daemon_running()?;
             let name = args.get(1).expect("import <brain> <dir>");
             let dir = PathBuf::from(args.get(2).expect("import <brain> <dir>"));
             let mode = match flag(&args, "--mode").as_deref() {

@@ -447,6 +447,10 @@ async fn relearn(state: &Arc<AppState>, session: Option<&Session>, job: Option<&
         replacement.topics = record.topics.clone();
         replacement.links = parse_links(new)?;
         replacement.tier = record.tier; // tier inheritance (§12.7)
+        // Tier is now settled: re-evaluate needs_evidence so a seed-tier
+        // successor keeps the §12.7 exemption. learn / patch / import_corpus
+        // all refresh here; supersede was the one settled-tier path that didn't.
+        replacement.refresh_needs_evidence();
         replacement.supersedes = Some(record.id);
         record.superseded_by = Some(replacement.id);
         record.updated_at = Utc::now();
@@ -641,7 +645,10 @@ async fn feedback(state: &Arc<AppState>, session: Option<&Session>, job: Option<
             // Misleading/stale queue re-ground (§9): decay verification age.
             record.last_verified_at = None;
         }
-        record.updated_at = Utc::now();
+        // Feedback is telemetry, not a content edit — deliberately does NOT bump
+        // updated_at. Bumping it would leak usage into the git-native repo export
+        // (churning checked-in files on usage-only activity) and would freshen the
+        // effective_confidence decay anchor of never-verified records.
         brain
             .apply(Op::Relearn, actor(session, job), Some(format!("feedback: {outcome}")), record, Utc::now())
             .await?;

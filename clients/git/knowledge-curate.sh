@@ -14,8 +14,18 @@ set -euo pipefail
 task="${1:-synthesize}"
 case "$task" in synthesize|dedupe|prune) ;; *) echo "unknown task: $task" >&2; exit 2 ;; esac
 
-KNOWLEDGE="${KNOWLEDGE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/braind-knowledge}"
-[[ -d "$KNOWLEDGE/brains" ]] || { echo "no knowledge repo at $KNOWLEDGE" >&2; exit 1; }
+# Locate the knowledge repo. Installed to $BIN, the script's own location tells
+# us nothing, so require KNOWLEDGE_ROOT (the systemd unit sets it) or find the
+# submodule under the current tree — then export it so the nested
+# `knowledge-sync export` below resolves the same repo.
+KNOWLEDGE="${KNOWLEDGE_ROOT:-}"
+if [[ -z "$KNOWLEDGE" ]]; then
+  if [[ -d "$PWD/braind-knowledge/brains" ]]; then KNOWLEDGE="$PWD/braind-knowledge"
+  elif [[ -d "$PWD/brains" ]]; then KNOWLEDGE="$PWD"; fi
+fi
+[[ -n "$KNOWLEDGE" && -d "$KNOWLEDGE/brains" ]] || {
+  echo "knowledge-curate: no knowledge repo found (set KNOWLEDGE_ROOT)" >&2; exit 1; }
+export KNOWLEDGE_ROOT="$KNOWLEDGE"
 command -v claude >/dev/null || { echo "claude CLI required" >&2; exit 1; }
 command -v gh >/dev/null || { echo "gh CLI required" >&2; exit 1; }
 
@@ -41,6 +51,7 @@ done
 # Export the curated state and PR the diff, if any.
 knowledge-sync export
 cd "$KNOWLEDGE"
+start_ref="$(git symbolic-ref --quiet --short HEAD || git rev-parse HEAD)"  # submodule may be detached
 if git diff --quiet && [ -z "$(git status --porcelain brains/)" ]; then
   echo "curation produced no changes"
   exit 0
@@ -53,5 +64,5 @@ git commit -qm "curate: $task pass over ${brains[*]}" \
 git push -qu origin "$branch"
 gh pr create --fill --title "curate: $task pass" \
   --body "Automated \`$task\` curation over: ${brains[*]}. Judged by the local Claude runner; records changed are the whole diff. Review = the knowledge's quality gate." || true
-git checkout -q main
+git checkout -q "$start_ref"
 echo "curation PR opened from $branch"

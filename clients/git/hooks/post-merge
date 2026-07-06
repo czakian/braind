@@ -15,6 +15,6 @@ if [ -f .gitmodules ] && grep -q braind-knowledge .gitmodules 2>/dev/null; then
 fi
 
 if command -v knowledge-sync >/dev/null 2>&1; then
-  knowledge-sync import || echo "post-merge: knowledge import failed (daemon down?) — run 'knowledge-sync import' manually" >&2
+  knowledge-sync import || echo "post-merge: knowledge import failed (see errors above) — re-run 'knowledge-sync import' once resolved" >&2
 fi
 exit 0

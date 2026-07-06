@@ -32,10 +32,33 @@ find_knowledge() {
   exit 1
 }
 
+# mcp <tool> <json-args> — POST to the daemon, echo the response, fail loudly.
+# The daemon returns tool-level failures as HTTP 200 + result.isError (a plain
+# `curl -f` sees only transport errors, so a reconcile failure would read as
+# success and the caller would print an empty summary and move on). jq gives a
+# clean check; without it we fall back to grep — isError/error are top-level
+# keys and record text is escaped, so the patterns can't match content. The
+# bearer goes through a 0600 --config file so it never lands in argv. The
+# timeout is generous (a large export/import legitimately runs long); the short
+# connect-timeout only makes a *dead* daemon fail fast instead of waiting it out.
 mcp() { # mcp <tool> <json-args>
-  curl -sf -X POST "http://127.0.0.1:$PORT/mcp" \
-    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}"
+  local resp cfg rc=0 failed=0
+  cfg="$(mktemp)"; chmod 600 "$cfg"
+  printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" >"$cfg"
+  resp="$(curl -sS --connect-timeout 5 --max-time 600 --config "$cfg" -X POST "http://127.0.0.1:$PORT/mcp" \
+    -H 'Content-Type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}")" || rc=$?
+  rm -f "$cfg"
+  if [[ $rc -ne 0 ]]; then echo "knowledge-sync: daemon unreachable calling $1" >&2; return 1; fi
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$resp" | jq -e 'has("result") and (.result.isError | not)' >/dev/null 2>&1 || failed=1
+  else
+    printf '%s' "$resp" | grep -q '"result"' || failed=1
+    if printf '%s' "$resp" | grep -q '"isError":true'; then failed=1; fi
+    if printf '%s' "$resp" | grep -q '"error":'; then failed=1; fi
+  fi
+  if [[ $failed -ne 0 ]]; then echo "knowledge-sync: $1 failed: $resp" >&2; return 1; fi
+  printf '%s' "$resp"
 }
 
 KNOWLEDGE="$(find_knowledge)"
@@ -43,21 +66,31 @@ cmd="${1:-}"
 
 case "$cmd" in
   export)
+    rc=0
     for dir in "$KNOWLEDGE"/brains/*/; do
       [[ -d "$dir" ]] || continue
       name="$(basename "$dir")"
-      out="$(mcp export_brain "{\"brain\":\"$name\",\"out\":\"$dir\",\"audience\":\"repo\",\"layout\":\"split\"}")"
-      echo "exported $name: $(printf '%s' "$out" | grep -o '"records":[0-9]*' || true)"
+      if out="$(mcp export_brain "{\"brain\":\"$name\",\"out\":\"$dir\",\"audience\":\"repo\",\"layout\":\"split\"}")"; then
+        echo "exported $name: $(printf '%s' "$out" | jq -r '.result.content[0].text' 2>/dev/null | jq -rc '{records}' 2>/dev/null || true)"
+      else
+        rc=1  # mcp already named the failure on stderr — keep going, fail at the end
+      fi
     done
+    exit "$rc"
     ;;
   import)
+    rc=0
     for dir in "$KNOWLEDGE"/brains/*/; do
       [[ -d "$dir/records" ]] || continue
       name="$(basename "$dir")"
       mcp create_brain "{\"name\":\"$name\",\"scope\":\"global\"}" >/dev/null 2>&1 || true
-      out="$(mcp import_brain "{\"brain\":\"$name\",\"path\":\"$dir\",\"mode\":\"reconcile\"}")"
-      echo "reconciled $name: $(printf '%s' "$out" | grep -o '"added":[0-9]*,"updated":[0-9]*' || true)"
+      if out="$(mcp import_brain "{\"brain\":\"$name\",\"path\":\"$dir\",\"mode\":\"reconcile\"}")"; then
+        echo "reconciled $name: $(printf '%s' "$out" | jq -r '.result.content[0].text' 2>/dev/null | jq -rc '{added,updated}' 2>/dev/null || true)"
+      else
+        rc=1  # one brain's error must not silently skip the rest — report all, fail at the end
+      fi
     done
+    exit "$rc"
     ;;
   add)
     name="${2:?usage: knowledge-sync add <brain>}"

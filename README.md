@@ -85,7 +85,7 @@ harvest hooks.
 
 ## Development
 
-`cargo test --workspace` (90 tests) · `cargo clippy --workspace --all-targets` (clean) ·
+`cargo test --workspace` (98 tests) · `cargo clippy --workspace --all-targets` (clean) ·
 candle: `cargo test -p brain-embed --features candle -- --ignored --test-threads=1`
 (downloads ~2.3GB of models) · evals: `cargo run -p brain-evals` ·
 crates: `brain-core` (types/journal/store/export), `brain-embed`

@@ -19,7 +19,10 @@ Builds, installs to `~/.local/bin`, writes + enables a systemd user unit
 (nohup fallback without systemd), enables linger, seeds the toolbox/personas
 regions from this repo, and registers the server with Claude Code at user
 scope. GPU hosts (nvcc + nvidia-smi) automatically get the candle encoders
-on CUDA; `--cpu` forces the light build. Idempotent — re-run after `git pull`.
+on CUDA; `--cpu` builds the same encoders on CPU (real geometry, slower).
+There is one encoder path and no hash/degraded build — the daemon fails
+hard rather than serve without a live encoder (§5.1). Idempotent — re-run
+after `git pull`.
 
 ```sh
 # Manual quickstart instead:
@@ -56,7 +59,7 @@ harvest hooks.
 | Typed records: kinds-as-contracts, tiers, topics/tags, cross-brain dependency links, ranking/lifecycle metadata (§3.2–3.3) | ✅ |
 | Journal WAL: fsync-before-commit, sha256 hash chain, tamper detection, replay rebuild, crash repair on open (§6, §11.1) | ✅ |
 | Durable file store: atomic snapshot commits, MVCC snapshot reads, restart + chaos tested | ✅ (Lance behind the same `Store` seam is a feature-flag ticket) |
-| Encoders: **bge-m3 dense + answerai-colbert MaxSim on candle** (CUDA or CPU), pinned revisions, degraded fallback when models can't load (§5.1–5.3, §13.2) | ✅ (`--features candle,cuda`; hash-embed default build) |
+| Encoders: **bge-m3 dense + answerai-colbert MaxSim on candle** (CUDA or CPU), pinned revisions; one geometry only — the daemon fails hard rather than serve without a live encoder (§5.1) | ✅ (`--features candle,cuda` or `candle` for CPU) |
 | Retrieval: structure-aware chunker (~300 tok, zero overlap, breadcrumbs), two-stage think (dense → MaxSim → §5.3 blend), envelopes + token budgets + cursor paging, expand, `within` scoping (§5.3–5.6) | ✅ |
 | Persistent vectors: model-keyed chunk-vector cache with GC — rebuilds embed only new content; **cosine duplicate gate (≥0.95) and dedupe clusters (≥0.92)** (§4, §9, §12.3) | ✅ |
 | MCP server: streamable HTTP JSON-RPC, bearer auth, persistent sessions, §9 tool surface, `attach_brains` cwd auto-discovery + auto-create (§8.2/§8.5), /healthz /metrics | ✅ |

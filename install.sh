@@ -22,13 +22,13 @@ PREFIX="${PREFIX:-$HOME/.local}"
 BIN="$PREFIX/bin"
 BRAIND_HOME="${BRAIND_HOME:-$HOME/.braind}"
 PORT=27246
-SEED=1 REGISTER=1 HOOKS=1 GPU=auto
+SEED=1 REGISTER=1 HOOKS=1 GPU=auto CPU_EXPLICIT=0
 for arg in "$@"; do
   case "$arg" in
     --no-seed) SEED=0 ;;
     --no-register) REGISTER=0 ;;
     --no-hooks) HOOKS=0 ;;
-    --cpu) GPU=0 ;;
+    --cpu) GPU=0; CPU_EXPLICIT=1 ;;
     *) echo "unknown flag: $arg" >&2; exit 2 ;;
   esac
 done
@@ -72,13 +72,20 @@ CFG
   say "wrote $BRAIND_HOME/config.toml (candle on cuda:0; models download on first start)"
 fi
 
-# A CPU build cannot open a CUDA device; if an existing config still points at
-# one (e.g. a prior GPU install now re-run with --cpu), the daemon would get no
-# encoder and fail hard. The operator explicitly chose CPU, so rewrite embed→cpu.
+# Build/config device consistency: a candle build must match the device its
+# config demands, or the daemon gets no encoder and fails hard. Only an EXPLICIT
+# --cpu rewrites the config (the operator's choice); a GPU auto-detect MISS must
+# not silently clobber a GPU host's CUDA config — it fails loudly so a transient
+# missing nvcc/nvidia-smi doesn't strand the host on CPU.
 if [ "$GPU" != 1 ] && [ -f "$BRAIND_HOME/config.toml" ] \
    && grep -qiE '^[[:space:]]*(device|profile)[[:space:]]*=[[:space:]]*"?(cuda|gpu)' "$BRAIND_HOME/config.toml"; then
-  sed -i -E 's/^([[:space:]]*device[[:space:]]*=[[:space:]]*).*/\1"cpu"/; s/^([[:space:]]*profile[[:space:]]*=[[:space:]]*).*/\1"cpu"/' "$BRAIND_HOME/config.toml"
-  say "CPU build: rewrote embed device/profile → cpu in $BRAIND_HOME/config.toml (was CUDA)"
+  if [ "$CPU_EXPLICIT" = 1 ]; then
+    sed -i -E 's/^([[:space:]]*device[[:space:]]*=[[:space:]]*).*/\1"cpu"/; s/^([[:space:]]*profile[[:space:]]*=[[:space:]]*).*/\1"cpu"/' "$BRAIND_HOME/config.toml"
+    say "--cpu: rewrote embed device/profile → cpu in $BRAIND_HOME/config.toml (was CUDA)"
+  else
+    echo "install: $BRAIND_HOME/config.toml wants a CUDA device but no GPU toolchain was detected (nvcc/nvidia-smi missing from PATH). Fix PATH for a GPU install, or re-run with --cpu to switch this host to CPU." >&2
+    exit 1
+  fi
 fi
 
 # --- maintenance scheduler (§12.2): enable background jobs on ALL hosts ---
@@ -187,6 +194,13 @@ say "waiting for daemon (first start downloads ~2.3GB of candle models + loads t
 up=0
 for i in $(seq 1 600); do
   if curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null; then up=1; break; fi
+  # Abort early on a genuine failure (bad config, bind clash, missing dep):
+  # systemd gives up after its restart burst, so don't wait the full 10 min.
+  if command -v systemctl >/dev/null 2>&1 \
+     && [ "$(systemctl --user show braind.service -p ActiveState --value 2>/dev/null)" = failed ]; then
+    echo "braind.service failed to start — check: systemctl --user status braind (or $BRAIND_HOME/braind.log)" >&2
+    exit 1
+  fi
   [ "$i" = 20 ] && say "still initializing (candle model download/load on first start)…"
   sleep 1
 done

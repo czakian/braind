@@ -7,7 +7,9 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-# Real encoders (PLAN 2.2–2.3); the default build serves hash/degraded only.
+# Real encoders (PLAN 2.2–2.3): candle = CPU, +cuda = GPU. A build without
+# candle has no encoder and the daemon refuses to serve (§5.1); install.sh
+# always builds one of these.
 candle = ["brain-embed/candle"]
 cuda = ["brain-embed/cuda"]
 

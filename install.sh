@@ -5,13 +5,14 @@
 #   ./install.sh --no-seed       skip seeding toolbox/personas from this repo
 #   ./install.sh --no-register   skip `claude mcp add` registration
 #   ./install.sh --no-hooks      skip Claude Code review-hook install + codex plugin check
-#   ./install.sh --cpu           skip GPU auto-detect; no-encoder build (think runs degraded)
+#   ./install.sh --cpu           skip GPU auto-detect; build candle on CPU (real encoder, slower)
 #   PREFIX=~/.local ./install.sh binaries land in $PREFIX/bin (default ~/.local)
 #
-# GPU hosts (nvcc + nvidia-smi present) get the candle encoders on CUDA and
-# an embed config pointing at cuda:0. There is NO hash-embed fallback (§5.1:
-# mixed encoder geometries corrupt retrieval) — a non-GPU build simply runs
-# think degraded/lexical and writes no vectors, never incompatible geometry.
+# GPU hosts (nvcc + nvidia-smi present) build candle on CUDA with an embed
+# config pointing at cuda:0; other hosts build candle on CPU (the same encoder,
+# slower). There is exactly ONE geometry (§5.1) and no hash/degraded build —
+# the daemon fails hard rather than serve without a real encoder, so every
+# install path builds candle (CPU or CUDA); there is no no-encoder build.
 # Idempotent: re-runs rebuild, reinstall, restart, and skip already-seeded
 # records. State lives in ~/.braind (override with BRAIND_HOME).
 set -euo pipefail
@@ -43,10 +44,11 @@ if [ "$GPU" = auto ] && command -v nvcc >/dev/null && command -v nvidia-smi >/de
 fi
 if [ "$GPU" = 1 ]; then
   FEATURES=(--features candle,cuda)
-  say "GPU detected — building with candle encoders on CUDA (first build is long)"
+  say "GPU detected — building candle encoders on CUDA (first build is long)"
 else
   GPU=0
-  say "building release binaries WITHOUT encoders — think runs degraded/lexical (§13.2); rerun on a GPU host for real candle retrieval"
+  FEATURES=(--features candle)
+  say "no GPU — building candle encoders on CPU (real geometry, slower; there is no hash/degraded build, §5.1)"
 fi
 cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" "${FEATURES[@]}"
 

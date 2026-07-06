@@ -136,7 +136,10 @@ async fn auth_and_supersede_flow() {
 #[tokio::test]
 async fn cosine_duplicate_gate_catches_retitled_content() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    // The cosine dedup gate needs a real embedder; inject a HashEmbedder double
+    // (production has no hash backend — §5.1: mixed geometries corrupt).
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h).await.unwrap();
     call(&state, None, "create_brain", json!({"name": "kb"})).await;
     let sid = call(&state, None, "attach_brains", json!({"brains": ["kb"]})).await["session_id"]
         .as_str().unwrap().to_string();

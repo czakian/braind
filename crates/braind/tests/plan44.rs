@@ -27,7 +27,10 @@ async fn call(state: &Arc<AppState>, session: Option<&str>, name: &str, args: Va
 #[tokio::test]
 async fn manifest_refresh_writes_valid_json() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    // Centroid computation needs an embedder; inject a HashEmbedder double
+    // (production has no hash backend — §5.1: mixed geometries corrupt).
+    let h = Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h).await.unwrap();
 
     call(&state, None, "create_brain", json!({"name": "mb"})).await;
     let sid = call(&state, None, "attach_brains", json!({"brains": ["mb"]})).await["session_id"]
@@ -51,8 +54,8 @@ async fn manifest_refresh_writes_valid_json() {
     assert_eq!(m["record_count"], json!(2));
     assert!(m.get("refreshed_at").is_some());
 
-    // Default AppState uses HashEmbedder → centroid must be present.
-    assert!(!m["centroid"].is_null(), "centroid should be computed with HashEmbedder");
+    // The injected HashEmbedder computes a centroid → it must be present.
+    assert!(!m["centroid"].is_null(), "centroid should be computed with the embedder");
     assert!(m["encoder"].is_object(), "encoder must be stamped");
 
     // brain_status includes manifest summary.
@@ -96,7 +99,10 @@ async fn manifest_centroid_none_when_degraded() {
 #[tokio::test]
 async fn suggest_brains_uses_centroid_ranking_when_manifest_present() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    // Centroid ranking needs an embedder; inject a HashEmbedder double
+    // (production has no hash backend — §5.1: mixed geometries corrupt).
+    let h = Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h).await.unwrap();
 
     // "work" is the session brain (always attached, never suggested).
     // "async-brain" has content highly related to the query.

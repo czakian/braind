@@ -91,11 +91,17 @@ pub struct EmbedConfig {
     pub on_gpu_busy: GpuBusyPolicy,
 }
 
+/// The one real encoder backend. There is deliberately no `hash` option:
+/// vectors from different encoders are geometrically incompatible (§5.1), so a
+/// selectable hash backend is a footgun — a wrong or defaulted choice writes
+/// hash-geometry vectors/centroids into a store later read with candle,
+/// corrupting retrieval. When candle models are unavailable the daemon degrades
+/// to lexical (no vectors written, §13.2), never a silent geometry swap. A
+/// stale `backend = "hash"` config now fails to parse loudly instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum EmbedBackend {
     #[default]
-    Hash,
     Candle,
 }
 
@@ -306,6 +312,18 @@ mod tests {
         let toml = toml::to_string(&c.maintenance).unwrap();
         let back: MaintenanceConfig = toml::from_str(&toml).unwrap();
         assert_eq!(back.exclude, c.maintenance.exclude);
+    }
+
+    #[test]
+    fn default_backend_is_candle() {
+        assert_eq!(Config::default().embed.backend, EmbedBackend::Candle);
+    }
+
+    #[test]
+    fn hash_backend_is_rejected() {
+        // §5.1: there is no selectable hash backend — a stale `backend = "hash"`
+        // config fails loudly rather than silently writing incompatible geometry.
+        assert!(Config::from_toml("[embed]\nbackend = \"hash\"\n").is_err());
     }
 
     #[test]

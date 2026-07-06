@@ -11,7 +11,6 @@ use brain_core::config::{Config, EmbedBackend};
 use brain_core::error::{BrainError, Result};
 use brain_core::record::BrainId;
 use brain_core::store::Version;
-use brain_embed::hash_embed::HashEmbedder;
 use brain_embed::retrieval::Index;
 use brain_embed::vectors::{build_index_cached, VectorCache};
 use brain_embed::{Embedder, LateInteractionEncoder};
@@ -72,15 +71,36 @@ pub struct AppState {
 impl AppState {
     pub async fn open(home: impl AsRef<Path>) -> Result<Arc<Self>> {
         let home = home.as_ref().to_path_buf();
-        fs::create_dir_all(home.join("state"))?;
-        let config = match fs::read_to_string(home.join("config.toml")) {
-            Ok(s) => Config::from_toml(&s)?,
-            Err(_) => Config::default(),
-        };
+        let config = load_config(&home)?;
+        let (embedder, encoder) = open_embed(&home, &config).await;
+        Self::build(home, config, embedder, encoder).await
+    }
+
+    /// Test-only: inject a specific embedder/encoder, bypassing the config
+    /// backend. Production has exactly one backend (candle) and no hash option
+    /// (§5.1: mixed geometries corrupt retrieval); tests that must exercise
+    /// embedder-dependent paths (the cosine dedup gate, centroids, semantic
+    /// ranking) inject a deterministic `HashEmbedder` double here — it lives in
+    /// a throwaway store and never persists to a production brain.
+    pub async fn open_with_embedder(
+        home: impl AsRef<Path>,
+        embedder: Arc<dyn Embedder>,
+        encoder: Arc<dyn LateInteractionEncoder>,
+    ) -> Result<Arc<Self>> {
+        let home = home.as_ref().to_path_buf();
+        let config = load_config(&home)?;
+        Self::build(home, config, Some(embedder), Some(encoder)).await
+    }
+
+    async fn build(
+        home: PathBuf,
+        config: Config,
+        embedder: Option<Arc<dyn Embedder>>,
+        encoder: Option<Arc<dyn LateInteractionEncoder>>,
+    ) -> Result<Arc<Self>> {
         let registry = BrainRegistry::open(home.join("brains")).await?;
         let token = load_or_create_token(&home)?;
         let sessions = load_sessions(&home)?;
-        let (embedder, encoder) = open_embed(&home, &config).await;
         let vector_cache = embedder.as_ref().map(|e| {
             let pin = e.id();
             Mutex::new(VectorCache::open(
@@ -235,14 +255,23 @@ impl AppState {
 
 type EmbedPair = (Option<Arc<dyn Embedder>>, Option<Arc<dyn LateInteractionEncoder>>);
 
+/// Read `<home>/config.toml` (defaulting when absent) after ensuring the
+/// state dir exists — shared by `open` and the test-only `open_with_embedder`.
+fn load_config(home: &Path) -> Result<Config> {
+    fs::create_dir_all(home.join("state"))?;
+    match fs::read_to_string(home.join("config.toml")) {
+        Ok(s) => Config::from_toml(&s),
+        Err(_) => Ok(Config::default()),
+    }
+}
+
 /// Select the embedding backend (PLAN 2.1–2.3). Failure to load a real
 /// model is *degraded*, never a crash and never a silent geometry swap.
 async fn open_embed(home: &Path, config: &Config) -> EmbedPair {
+    // Candle is the only real backend (there is no hash option — §5.1: mixed
+    // encoder geometries corrupt retrieval). When its models can't load the
+    // daemon degrades to lexical (no vectors written), never a geometry swap.
     match config.embed.backend {
-        EmbedBackend::Hash => {
-            let h = Arc::new(HashEmbedder::new(64));
-            (Some(h.clone() as Arc<dyn Embedder>), Some(h as Arc<dyn LateInteractionEncoder>))
-        }
         EmbedBackend::Candle => open_candle(home, config).await,
     }
 }

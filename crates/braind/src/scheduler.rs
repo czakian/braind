@@ -170,6 +170,39 @@ async fn active_brains(state: &Arc<AppState>, window: chrono::Duration, project_
     out
 }
 
+/// The standalone evidence brain every job journals its decision into (§3).
+const AUDIT_BRAIN: &str = "maintenance-audit";
+
+/// The write grant for a job run: the target brain, plus `maintenance-audit`
+/// when it exists and isn't the target itself (§3 two-brain token). Set
+/// membership in `scope_permits` (mcp.rs) then permits writes to both, and a
+/// `maintenance-audit:ulid` ref for inner-agent self-correction.
+async fn audit_grant(state: &Arc<AppState>, target: &str) -> Vec<String> {
+    let mut grant = vec![target.to_string()];
+    if target != AUDIT_BRAIN && state.registry.get(AUDIT_BRAIN).await.is_ok() {
+        grant.push(AUDIT_BRAIN.to_string());
+    }
+    grant
+}
+
+/// Standing instruction appended to every runner prompt when the audit brain is
+/// in scope (§3): journal exactly one decision record so the overseer can
+/// measure the job. Record refs are *links*, never evidence.
+fn audit_directive(job: &str, brain: &str) -> String {
+    format!(
+        "\n\n---\nAfter you finish — whether or not you changed anything — journal exactly one \
+         decision record to the audit brain so the overseer can measure this job:\n\
+         `learn {{ brain: \"{AUDIT_BRAIN}\", kind: \"decision\", \
+         topic: \"maintenance/journal/{job}\", title: \"{job} on {brain}: <verdict>\", \
+         body: \"<candidates seen, applied vs rejected, and the mechanism-why>\", \
+         links: [ {{ rel: \"requires\", to: \"{brain}:<ulid>\" }}, … one per record you \
+         wrote, relearned, or tombstoned ] }}`.\n\
+         Record references go in `links` (rel requires/see_also/contradicts), NEVER in \
+         evidence — evidence is only file/command/url/notebook/transcript. If you changed \
+         nothing, still journal the null result with an empty `links` list."
+    )
+}
+
 /// The newest `updated_at` among a brain's live records (§1b recency measure).
 async fn newest_live_update(brain: &Brain) -> Option<DateTime<Utc>> {
     let snap = brain.snapshot().await.ok()?;
@@ -254,15 +287,24 @@ pub async fn process_harvest_once(state: &Arc<AppState>, runner: &[String]) -> u
             move_to(&path, &failed);
             continue;
         }
-        let prompt = format!(
+        let target = brains[0].clone();
+        let mut prompt = format!(
             "{}\n\nHarvest request: session {session_id}, trigger {trigger}, transcript {transcript}. \
              Attach brains {brains:?} and write durable insights to {target}.",
             job_prompt(state, "harvest").await,
-            target = brains[0],
         );
+        // §3 two-brain grant: the session's attach set + maintenance-audit.
+        let mut grant = brains.clone();
+        if target != AUDIT_BRAIN
+            && !grant.iter().any(|b| b == AUDIT_BRAIN)
+            && state.registry.get(AUDIT_BRAIN).await.is_ok()
+        {
+            grant.push(AUDIT_BRAIN.to_string());
+            prompt.push_str(&audit_directive("harvest", &target));
+        }
         let timeout = Duration::from_secs(600);
         let token = state
-            .mint_job_token("harvest", brains.clone(), timeout + Duration::from_secs(300))
+            .mint_job_token("harvest", grant, timeout + Duration::from_secs(300))
             .await;
         match run_scoped_job(state, runner, &prompt, timeout, &token).await {
             Ok((true, out)) => {
@@ -330,14 +372,17 @@ pub fn spawn(state: Arc<AppState>) {
                         Arc::clone(map.entry(brain.clone()).or_default())
                     };
                     let _guard = lock.lock().await; // one job per brain at a time
-                    let prompt = format!(
-                        "{}\n\nTarget brain: {brain}.",
-                        job_prompt(&state, &name).await
-                    );
+                    // §3 two-brain grant: target + maintenance-audit (when present).
+                    let grant = audit_grant(&state, &brain).await;
+                    let mut prompt =
+                        format!("{}\n\nTarget brain: {brain}.", job_prompt(&state, &name).await);
+                    if grant.iter().any(|b| b == AUDIT_BRAIN) {
+                        prompt.push_str(&audit_directive(&name, &brain));
+                    }
                     let timeout = Duration::from_secs(600);
-                    // Scoped token (§7.3): this run touches this brain only.
+                    // Scoped token (§7.3): this run writes only the granted brains.
                     let token = state
-                        .mint_job_token(&name, vec![brain.clone()], timeout + Duration::from_secs(300))
+                        .mint_job_token(&name, grant, timeout + Duration::from_secs(300))
                         .await;
                     match run_scoped_job(&state, &runner, &prompt, timeout, &token).await {
                         Ok((ok, out)) => {

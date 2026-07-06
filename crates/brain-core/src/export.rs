@@ -85,26 +85,46 @@ impl Default for ExportOptions {
     }
 }
 
+/// Bridges a `spawn_blocking` join failure (task panic) into `BrainError`'s
+/// existing `Io` variant — every blocking task below only ever does fallible
+/// fs I/O, so a dedicated error variant isn't warranted for this rare path.
+fn join_err(e: tokio::task::JoinError) -> BrainError {
+    BrainError::Io(std::io::Error::other(format!(
+        "spawn_blocking panicked: {e}"
+    )))
+}
+
 /// Export a brain into `out_dir` (§11.2 layout): manifest.json,
 /// records.jsonl (live), tombstones.jsonl, journal/ (copied segments),
 /// markdown/ (per-topic human audit view).
 pub async fn export_brain(brain: &Brain, out_dir: &Path, opts: &ExportOptions) -> Result<ExportManifest> {
-    fs::create_dir_all(out_dir)?;
     // A reused out_dir must not keep a previous export's artifacts: a repo
     // export over an old host export would leave full-fidelity journal
-    // segments behind the §11.2 privacy boundary.
-    for f in ["manifest.json", "records.jsonl", "tombstones.jsonl"] {
-        let p = out_dir.join(f);
-        if p.exists() {
-            fs::remove_file(&p)?;
-        }
+    // segments behind the §11.2 privacy boundary. Sync fs work, zero
+    // `.await` inside — off the async executor thread (§13.2 convention,
+    // crates/brain-embed/src/candle_embed.rs).
+    {
+        let out_dir = out_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            fs::create_dir_all(&out_dir)?;
+            for f in ["manifest.json", "records.jsonl", "tombstones.jsonl"] {
+                let p = out_dir.join(f);
+                if p.exists() {
+                    fs::remove_file(&p)?;
+                }
+            }
+            for d in ["journal", "markdown", "records", "tombstones"] {
+                let p = out_dir.join(d);
+                if p.exists() {
+                    fs::remove_dir_all(&p)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(join_err)??;
     }
-    for d in ["journal", "markdown", "records", "tombstones"] {
-        let p = out_dir.join(d);
-        if p.exists() {
-            fs::remove_dir_all(&p)?;
-        }
-    }
+
     let snap = brain.snapshot().await?;
     let all = snap.scan().await?;
 
@@ -139,39 +159,59 @@ pub async fn export_brain(brain: &Brain, out_dir: &Path, opts: &ExportOptions) -
         }
     }
 
-    match opts.layout {
-        Layout::Jsonl => {
-            write_jsonl(&out_dir.join("records.jsonl"), &live)?;
-            write_jsonl(&out_dir.join("tombstones.jsonl"), &tombstones)?;
-        }
-        Layout::Split => {
-            write_split(&out_dir.join("records"), &live)?;
-            write_split(&out_dir.join("tombstones"), &tombstones)?;
-        }
-    }
+    let record_count = live.len();
+    let tombstone_count = tombstones.len();
 
-    // Journal segments: complete history rides along (host audience only —
-    // journals carry full record states, so the repo filter applies).
-    if opts.audience == Audience::Host {
-        let jdir = out_dir.join("journal");
-        fs::create_dir_all(&jdir)?;
-        for entry in fs::read_dir(brain.journal_dir())? {
-            let p = entry?.path();
-            if p.extension().is_some_and(|x| x == "jsonl") {
-                fs::copy(&p, jdir.join(p.file_name().unwrap()))?;
+    // records.jsonl/tombstones.jsonl (or split dirs), journal copy, and
+    // markdown writes are all sync fs work with zero `.await` inside — one
+    // blocking closure over owned data.
+    {
+        let out_dir = out_dir.to_path_buf();
+        let journal_dir = brain.journal_dir();
+        let audience = opts.audience;
+        let layout = opts.layout;
+        let live = live;
+        let tombstones = tombstones;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            match layout {
+                Layout::Jsonl => {
+                    write_jsonl(&out_dir.join("records.jsonl"), &live)?;
+                    write_jsonl(&out_dir.join("tombstones.jsonl"), &tombstones)?;
+                }
+                Layout::Split => {
+                    write_split(&out_dir.join("records"), &live)?;
+                    write_split(&out_dir.join("tombstones"), &tombstones)?;
+                }
             }
-        }
-    }
 
-    write_markdown(&out_dir.join("markdown"), &live)?;
+            // Journal segments: complete history rides along (host audience
+            // only — journals carry full record states, so the repo filter
+            // applies).
+            if audience == Audience::Host {
+                let jdir = out_dir.join("journal");
+                fs::create_dir_all(&jdir)?;
+                for entry in fs::read_dir(&journal_dir)? {
+                    let p = entry?.path();
+                    if p.extension().is_some_and(|x| x == "jsonl") {
+                        fs::copy(&p, jdir.join(p.file_name().unwrap()))?;
+                    }
+                }
+            }
+
+            write_markdown(&out_dir.join("markdown"), &live)?;
+            Ok(())
+        })
+        .await
+        .map_err(join_err)??;
+    }
 
     let (seq, hash) = brain.journal_head().await;
     let manifest = ExportManifest {
         schema_version: 1,
         brain: brain.name.clone(),
         scope: format!("{:?}", brain.config.scope).to_lowercase(),
-        record_count: live.len(),
-        tombstone_count: tombstones.len(),
+        record_count,
+        tombstone_count,
         encoder: brain.config.encoder.clone(),
         journal_head_seq: seq,
         journal_head_hash: hash,
@@ -179,11 +219,10 @@ pub async fn export_brain(brain: &Brain, out_dir: &Path, opts: &ExportOptions) -
         exported_at: Utc::now(),
         host: opts.host.clone(),
     };
-    match opts.layout {
-        Layout::Jsonl => fs::write(
-            out_dir.join("manifest.json"),
-            serde_json::to_vec_pretty(&manifest)?,
-        )?,
+    // Serialize before the blocking write so `manifest` can still be
+    // returned; the fs::write is the only blocking work here.
+    let manifest_bytes = match opts.layout {
+        Layout::Jsonl => serde_json::to_vec_pretty(&manifest)?,
         // Split manifests are byte-stable: no timestamps, hosts, journal
         // heads, or counts — a checked-in export must not diff (or
         // conflict) unless record content actually changed.
@@ -195,8 +234,17 @@ pub async fn export_brain(brain: &Brain, out_dir: &Path, opts: &ExportOptions) -
                 "scope": manifest.scope,
                 "audience": serde_json::to_value(opts.audience)?,
             });
-            fs::write(out_dir.join("manifest.json"), serde_json::to_vec_pretty(&lite)?)?;
+            serde_json::to_vec_pretty(&lite)?
         }
+    };
+    {
+        let out_dir = out_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            fs::write(out_dir.join("manifest.json"), manifest_bytes)?;
+            Ok(())
+        })
+        .await
+        .map_err(join_err)??;
     }
     Ok(manifest)
 }
@@ -308,18 +356,27 @@ pub async fn import_brain(
         #[serde(default)]
         audience: Option<Audience>,
     }
-    let manifest: ManifestLite =
-        serde_json::from_slice(&fs::read(export_dir.join("manifest.json"))?)?;
-
-    // Layout detection: a records/ directory means split; else jsonl.
-    let mut incoming = if export_dir.join("records").is_dir() {
-        let mut v = read_split(&export_dir.join("records"))?;
-        v.extend(read_split(&export_dir.join("tombstones"))?);
-        v
-    } else {
-        let mut v = read_jsonl(&export_dir.join("records.jsonl"))?;
-        v.extend(read_jsonl(&export_dir.join("tombstones.jsonl"))?);
-        v
+    // manifest.json + records (jsonl or split dirs) reads are sync fs work
+    // with zero `.await` inside — one blocking closure over owned data.
+    let (manifest, mut incoming): (ManifestLite, Vec<Record>) = {
+        let export_dir = export_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<(ManifestLite, Vec<Record>)> {
+            let manifest: ManifestLite =
+                serde_json::from_slice(&fs::read(export_dir.join("manifest.json"))?)?;
+            // Layout detection: a records/ directory means split; else jsonl.
+            let incoming = if export_dir.join("records").is_dir() {
+                let mut v = read_split(&export_dir.join("records"))?;
+                v.extend(read_split(&export_dir.join("tombstones"))?);
+                v
+            } else {
+                let mut v = read_jsonl(&export_dir.join("records.jsonl"))?;
+                v.extend(read_jsonl(&export_dir.join("tombstones.jsonl"))?);
+                v
+            };
+            Ok((manifest, incoming))
+        })
+        .await
+        .map_err(join_err)??
     };
     incoming.sort_by_key(|r| r.id);
 

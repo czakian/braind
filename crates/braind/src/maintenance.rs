@@ -35,6 +35,21 @@ fn job_actor(job: &str) -> Actor {
     }
 }
 
+/// Bridges a `spawn_blocking` join failure (task panic) into `BrainError`'s
+/// existing `Io` variant — the blocking task in `import_corpus` only ever
+/// does fallible fs I/O, so a dedicated error variant isn't warranted for
+/// this rare path.
+fn join_err(e: tokio::task::JoinError) -> BrainError {
+    BrainError::Io(std::io::Error::other(format!(
+        "spawn_blocking panicked: {e}"
+    )))
+}
+
+/// Owned output of the sync fs segment of `import_corpus` (batch, pending
+/// links, skipped count, file count) — named to keep the `spawn_blocking`
+/// signature clippy-clean (`type_complexity`).
+type CorpusScanResult = (Vec<Record>, Vec<(usize, LinkRel, String)>, usize, usize);
+
 // ── Region manifest helpers (§5.5) ──────────────────────────────────────────
 
 /// Refresh the per-brain region manifest (§5.5 region manifests/leads).
@@ -528,11 +543,6 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
         return Err(BrainError::InvalidConfig("sources required".into()));
     }
 
-    let mut files = Vec::new();
-    for src in &sources {
-        collect_markdown(Path::new(src), &mut files)?;
-    }
-
     let snap = brain.snapshot().await?;
     let existing: BTreeMap<String, RecordId> = snap
         .scan()
@@ -542,84 +552,105 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
         .map(|r| (r.title.clone(), r.id))
         .collect();
 
-    let mut batch = Vec::new();
-    let mut skipped = 0usize;
-    // Frontmatter link declarations, resolved after the whole batch exists:
-    // (batch index, rel, "brain:Title" | "Title") — see resolution below.
-    let mut pending_links: Vec<(usize, LinkRel, String)> = Vec::new();
-    for path in &files {
-        let content = std::fs::read_to_string(path)?;
-        let (meta, body) = split_frontmatter(&content);
-        let title = meta
-            .get("title")
-            .cloned()
-            .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().to_string());
-        if existing.contains_key(&title) {
-            skipped += 1; // idempotent re-import
-            continue;
-        }
-        let kind = match meta.get("kind").map(String::as_str) {
-            Some("skill") => Kind::Skill,
-            Some("persona") => Kind::Persona,
-            Some("procedure") => Kind::Procedure,
-            _ => Kind::Source,
-        };
-        let mut r = Record::new(
-            brain_name,
-            kind,
-            title,
-            body.to_string(),
-            vec![Evidence {
-                etype: EvidenceType::File,
-                reference: path.display().to_string(),
-                note: Some("corpus source".into()),
-                expect: None,
-                interactive_ok: false,
-            }],
-            0.7,
-            Origin {
-                host: std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into()),
-                agent: "import_corpus".into(),
-                session: None,
-                job: Some("seed:corpus".into()),
-            },
-            Utc::now(),
-        );
-        r.tier = Tier::Seed;
-        // Seed corpus is exempt from the evidence-contract flag (§12.7): a
-        // skill playbook has no command to cite, so Record::new's default-tier
-        // flag would mark the system's own playbooks needs_evidence forever.
-        r.refresh_needs_evidence();
-        if let Some(topics) = meta.get("topics") {
-            r.topics = topics
-                .trim_matches(['[', ']'])
-                .split(',')
-                .map(|t| t.trim().trim_matches(['"', '\'']).to_string())
-                .filter(|t| !t.is_empty())
-                .collect();
-        }
-        // Rel-named frontmatter keys declare §3.3 edges by title (ULIDs
-        // don't exist at authoring time): `requires: ["toolbox:Think — …"]`.
-        for (key, rel) in [
-            ("requires", LinkRel::Requires),
-            ("produces", LinkRel::Produces),
-            ("part_of", LinkRel::PartOf),
-            ("see_also", LinkRel::SeeAlso),
-            ("contradicts", LinkRel::Contradicts),
-        ] {
-            if let Some(raw) = meta.get(key) {
-                for target in raw
-                    .trim_matches(['[', ']'])
-                    .split(',')
-                    .map(|t| t.trim().trim_matches(['"', '\'']).to_string())
-                    .filter(|t| !t.is_empty())
-                {
-                    pending_links.push((batch.len(), rel, target));
-                }
+    // Directory walk, per-file read, frontmatter parse, and Record/pending-
+    // link construction are sync fs work with zero `.await` inside — one
+    // blocking closure over owned data. `existing` is cloned in (read-only
+    // title-dedup check); the original stays available for link resolution
+    // below.
+    let brain_name_owned = brain_name.to_string();
+    let existing_for_dedup = existing.clone();
+    let (mut batch, pending_links, skipped, file_count): CorpusScanResult =
+        tokio::task::spawn_blocking(move || -> Result<CorpusScanResult> {
+            let mut files = Vec::new();
+            for src in &sources {
+                collect_markdown(Path::new(src), &mut files)?;
             }
-        }
-        batch.push(r);
-    }
+
+            let mut batch = Vec::new();
+            let mut skipped = 0usize;
+            // Frontmatter link declarations, resolved after the whole batch
+            // exists: (batch index, rel, "brain:Title" | "Title") — see
+            // resolution below.
+            let mut pending_links: Vec<(usize, LinkRel, String)> = Vec::new();
+            for path in &files {
+                let content = std::fs::read_to_string(path)?;
+                let (meta, body) = split_frontmatter(&content);
+                let title = meta.get("title").cloned().unwrap_or_else(|| {
+                    path.file_stem().unwrap_or_default().to_string_lossy().to_string()
+                });
+                if existing_for_dedup.contains_key(&title) {
+                    skipped += 1; // idempotent re-import
+                    continue;
+                }
+                let kind = match meta.get("kind").map(String::as_str) {
+                    Some("skill") => Kind::Skill,
+                    Some("persona") => Kind::Persona,
+                    Some("procedure") => Kind::Procedure,
+                    _ => Kind::Source,
+                };
+                let mut r = Record::new(
+                    &brain_name_owned,
+                    kind,
+                    title,
+                    body.to_string(),
+                    vec![Evidence {
+                        etype: EvidenceType::File,
+                        reference: path.display().to_string(),
+                        note: Some("corpus source".into()),
+                        expect: None,
+                        interactive_ok: false,
+                    }],
+                    0.7,
+                    Origin {
+                        host: std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into()),
+                        agent: "import_corpus".into(),
+                        session: None,
+                        job: Some("seed:corpus".into()),
+                    },
+                    Utc::now(),
+                );
+                r.tier = Tier::Seed;
+                // Seed corpus is exempt from the evidence-contract flag
+                // (§12.7): a skill playbook has no command to cite, so
+                // Record::new's default-tier flag would mark the system's own
+                // playbooks needs_evidence forever.
+                r.refresh_needs_evidence();
+                if let Some(topics) = meta.get("topics") {
+                    r.topics = topics
+                        .trim_matches(['[', ']'])
+                        .split(',')
+                        .map(|t| t.trim().trim_matches(['"', '\'']).to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                }
+                // Rel-named frontmatter keys declare §3.3 edges by title
+                // (ULIDs don't exist at authoring time):
+                // `requires: ["toolbox:Think — …"]`.
+                for (key, rel) in [
+                    ("requires", LinkRel::Requires),
+                    ("produces", LinkRel::Produces),
+                    ("part_of", LinkRel::PartOf),
+                    ("see_also", LinkRel::SeeAlso),
+                    ("contradicts", LinkRel::Contradicts),
+                ] {
+                    if let Some(raw) = meta.get(key) {
+                        for target in raw
+                            .trim_matches(['[', ']'])
+                            .split(',')
+                            .map(|t| t.trim().trim_matches(['"', '\'']).to_string())
+                            .filter(|t| !t.is_empty())
+                        {
+                            pending_links.push((batch.len(), rel, target));
+                        }
+                    }
+                }
+                batch.push(r);
+            }
+            let file_count = files.len();
+            Ok((batch, pending_links, skipped, file_count))
+        })
+        .await
+        .map_err(join_err)??;
 
     // Resolve declared links: a `brain:` prefix naming a registered brain
     // scopes the title lookup there; otherwise the whole string is a title
@@ -673,7 +704,7 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
             .await?;
     }
     Ok(json!({
-        "imported": imported, "skipped": skipped, "files": files.len(), "tier": "seed",
+        "imported": imported, "skipped": skipped, "files": file_count, "tier": "seed",
         "links": linked, "unresolved_links": unresolved,
     }))
 }

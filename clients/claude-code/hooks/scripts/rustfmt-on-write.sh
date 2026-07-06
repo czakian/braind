@@ -21,8 +21,14 @@ command -v rustfmt >/dev/null 2>&1 || exit 0
 # or an unresolvable path → skip (a formatter must never touch the wrong file).
 root="${CLAUDE_PROJECT_DIR:-}"
 [[ -n "$root" ]] || exit 0
-canon="$(realpath -e -- "$path" 2>/dev/null)" || exit 0
-canon_root="$(realpath -e -- "$root" 2>/dev/null)" || exit 0
+command -v python3 >/dev/null 2>&1 || exit 0
+# Portable path resolution: GNU `realpath -e/--` is absent on stock macOS/BSD,
+# where these hooks also run. python3's os.path.realpath resolves symlinks and
+# `..` identically everywhere.
+resolve() { python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null; }
+canon="$(resolve "$path")"
+canon_root="$(resolve "$root")"
+[[ -n "$canon" && -n "$canon_root" ]] || exit 0
 case "$canon/" in
   "$canon_root"/*) ;; # inside the project → format
   *) exit 0 ;;        # outside → leave it alone

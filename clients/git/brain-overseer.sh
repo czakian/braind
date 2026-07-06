@@ -165,14 +165,14 @@ def call(tool, args):
     try: return json.loads(out)["result"]["structuredContent"]
     except Exception: return {}
 # Held-out sample: broad query to enumerate some records with their refs+titles.
-seed = call("think", {"query": "the", "brains": [brain], "k": sample})
+seed = call("think", {"query": "the", "brains": [brain], "n": sample})
 items = seed.get("results", [])[:sample]
 hits = 0; n = 0
 for it in items:
     ref, title = it.get("record"), it.get("title")
     if not ref or not title: continue
     n += 1
-    res = call("think", {"query": title, "brains": [brain], "k": k})
+    res = call("think", {"query": title, "brains": [brain], "n": k})
     got = [r.get("record") for r in res.get("results", [])[:k]]
     if ref in got: hits += 1
 R = (hits / n) if n else 0.0

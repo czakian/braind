@@ -72,6 +72,15 @@ CFG
   say "wrote $BRAIND_HOME/config.toml (candle on cuda:0; models download on first start)"
 fi
 
+# A CPU build cannot open a CUDA device; if an existing config still points at
+# one (e.g. a prior GPU install now re-run with --cpu), the daemon would get no
+# encoder and fail hard. The operator explicitly chose CPU, so rewrite embed→cpu.
+if [ "$GPU" != 1 ] && [ -f "$BRAIND_HOME/config.toml" ] \
+   && grep -qiE '^[[:space:]]*(device|profile)[[:space:]]*=[[:space:]]*"?(cuda|gpu)' "$BRAIND_HOME/config.toml"; then
+  sed -i -E 's/^([[:space:]]*device[[:space:]]*=[[:space:]]*).*/\1"cpu"/; s/^([[:space:]]*profile[[:space:]]*=[[:space:]]*).*/\1"cpu"/' "$BRAIND_HOME/config.toml"
+  say "CPU build: rewrote embed device/profile → cpu in $BRAIND_HOME/config.toml (was CUDA)"
+fi
+
 # --- maintenance scheduler (§12.2): enable background jobs on ALL hosts ---
 # The daemon reads config once at startup, so this MUST land before the restart
 # below. Decoupled from the GPU block above (which only writes on GPU hosts):
@@ -170,13 +179,19 @@ else
   start_fallback
 fi
 
-say "waiting for daemon"
-for _ in $(seq 1 30); do
-  curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null && break
-  sleep 0.5
+# The daemon binds /healthz only AFTER the encoder loads. On a first start with
+# an empty cache that means downloading ~2.3GB of candle models (bge-m3 +
+# colbert) then loading them — minutes, not seconds (and slower on CPU). Wait
+# generously and say why, rather than the old 15s that false-fails a fresh install.
+say "waiting for daemon (first start downloads ~2.3GB of candle models + loads them — can take a few minutes)"
+up=0
+for i in $(seq 1 600); do
+  if curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null; then up=1; break; fi
+  [ "$i" = 20 ] && say "still initializing (candle model download/load on first start)…"
+  sleep 1
 done
-curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null || {
-  echo "daemon did not come up — check: systemctl --user status braind (or $BRAIND_HOME/braind.log)" >&2
+[ "$up" = 1 ] || {
+  echo "daemon did not come up within ~10 min — check: systemctl --user status braind (or $BRAIND_HOME/braind.log)" >&2
   exit 1
 }
 TOKEN="$(cat "$BRAIND_HOME/token")"

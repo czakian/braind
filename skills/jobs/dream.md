@@ -46,8 +46,15 @@ day actually produced. One orchestrated run per touched brain-set, journaled as
    and it misled, or the constraints didn't fit), queue the `relearn` correction here —
    this is how the toolbox self-corrects without anyone noticing the failure by hand.
 
-6. Call `maintenance { brain, op: "apply", task: "dream", payload: {...} }` with the
-   expanded records, ground results, and defrag decisions for this run.
+6. **Commit each sub-action on its own path — there is no single `dream` apply** (`apply`
+   with `task: "dream"` errors; dream is a composition, not a batch op). Expansions are
+   `learn` writes (step 2). Grounding is `apply { task: "reground", payload: { verified |
+   failed } }` plus `relearn` for patches/supersedes (step 3, per the reground playbook).
+   Defrag commits through the real ops: write the merger/synthesis with `learn`, then
+   `apply { task: "dedupe" | "synthesize", payload: { tombstone: […] } }`; graduate tags
+   with `apply { task: "taxonomy", payload: { graduate: [{ tag, topic }] } }`; prune with
+   `apply { task: "prune", payload: { tombstone: […] } }`; refresh manifests with `apply {
+   task: "manifest" }`. Every one of these carries `actor.job = "dream"` automatically.
 
 7. **Report.** Write the dream report: what the day produced, what hooks missed and
    dream caught, what failed grounding, what got consolidated — this is the human's

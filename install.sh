@@ -68,6 +68,65 @@ CFG
   say "wrote $BRAIND_HOME/config.toml (candle on cuda:0; models download on first start)"
 fi
 
+# --- maintenance scheduler (§12.2): enable background jobs on ALL hosts ---
+# The daemon reads config once at startup, so this MUST land before the restart
+# below. Decoupled from the GPU block above (which only writes on GPU hosts):
+# ensure a base config exists, then append [maintenance] if it isn't already
+# there. Never clobbers an operator's existing sections (grep-guarded).
+CFG_FILE="$BRAIND_HOME/config.toml"
+mkdir -p "$BRAIND_HOME"
+if [ ! -f "$CFG_FILE" ]; then
+  cat >"$CFG_FILE" <<'CFG'
+[defaults]
+attach = ["toolbox", "personas"]
+CFG
+  say "wrote base $CFG_FILE"
+fi
+if ! grep -q '\[maintenance' "$CFG_FILE"; then
+  cat >>"$CFG_FILE" <<'CFG'
+
+[maintenance]
+# Runner is headless `claude`; §1c appends a scoped --mcp-config per run so
+# writes land with actor.job set (not the host-token server registered below).
+runner = ["claude", "-p", "{prompt}", "--permission-mode", "dontAsk", "--allowed-tools", "mcp__brains__*"]
+# Brains no scheduled job ever touches — the overseer's evidence brain.
+exclude = ["maintenance-audit"]
+
+[maintenance.jobs.observe]
+cadence = "hourly"
+brains = "active-projects"
+
+[maintenance.jobs.prune]
+cadence = "daily"
+brains = "*"
+
+[maintenance.jobs.dedupe]
+cadence = "daily"
+brains = "*"
+
+[maintenance.jobs.reground]
+cadence = "weekly"
+brains = "*"
+
+[maintenance.jobs.synthesize]
+cadence = "weekly"
+brains = "*"
+
+[maintenance.jobs.deepen]
+cadence = "daily"
+brains = "active-projects"
+
+[maintenance.jobs.promote]
+cadence = "weekly"
+brains = "active-projects"
+
+[maintenance.jobs.dream]
+cadence = "nightly"
+brains = "active-today"
+CFG
+  say "enabled [maintenance] scheduler in $CFG_FILE"
+fi
+
 # --- daemon: systemd user service when available, nohup fallback otherwise ---
 start_fallback() {
   say "no systemd user session — starting with nohup (won't survive reboot)"
@@ -135,6 +194,11 @@ if [ "$SEED" = 1 ]; then
   mcp_call create_brain '{"name":"personas","scope":"global"}' >/dev/null || true
   mcp_call import_corpus "{\"brain\":\"toolbox\",\"sources\":[\"$REPO_ROOT/skills\"]}" | grep -o '"imported[^,]*' || true
   mcp_call import_corpus "{\"brain\":\"personas\",\"sources\":[\"$REPO_ROOT/personas\"]}" | grep -o '"imported[^,]*' || true
+  # maintenance-audit (§ overseer): the standalone evidence brain the scheduler
+  # jobs and the overseer journal decisions into. Project-scope, on `exclude` so
+  # no job ever maintains it; degrades gracefully if it already exists.
+  mcp_call create_brain '{"name":"maintenance-audit","scope":"project"}' >/dev/null || true
+  say "ensured maintenance-audit brain (project scope, excluded from jobs)"
 fi
 
 if [ "$REGISTER" = 1 ] && command -v claude >/dev/null; then
@@ -198,6 +262,35 @@ cat >"$HOME/.config/systemd/user/braind-knowledge-curate.timer" <<UNIT
 Description=weekly braind knowledge curation
 [Timer]
 OnCalendar=Sun 04:00
+Persistent=true
+RandomizedDelaySec=1h
+[Install]
+WantedBy=timers.target
+UNIT
+
+# --- overseer (§ hill-climbing improver for the improvers) ---
+# Watches the maintenance jobs, A/B-tests candidate tooling on a CLONE of a real
+# brain, and opens a human-merged PR only when a change empirically beats
+# baseline. Runs against THIS braind repo (opens PRs here), so — like the curate
+# timer — the units are written but NOT auto-enabled: enable on ONE maintainer
+# host with `systemctl --user enable --now braind-overseer.timer`.
+install -m755 "$REPO_ROOT/clients/git/brain-overseer.sh" "$BIN/brain-overseer" 2>/dev/null \
+  && say "installed brain-overseer -> $BIN (enable: systemctl --user enable --now braind-overseer.timer)" \
+  || say "NOTE: clients/git/brain-overseer.sh missing — overseer not installed"
+cat >"$HOME/.config/systemd/user/braind-overseer.service" <<UNIT
+[Unit]
+Description=braind overseer (hill-climbing improver; A/B-gated, human-merged PRs)
+[Service]
+Type=oneshot
+Environment=BRAIND_REPO=$REPO_ROOT
+Environment=BRAIND_HOME=$BRAIND_HOME
+ExecStart=$BIN/brain-overseer
+UNIT
+cat >"$HOME/.config/systemd/user/braind-overseer.timer" <<UNIT
+[Unit]
+Description=daily braind overseer cycle
+[Timer]
+OnCalendar=daily
 Persistent=true
 RandomizedDelaySec=1h
 [Install]

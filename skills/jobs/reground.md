@@ -43,8 +43,19 @@ contract, and act honestly on what you find.
    changes what the record actually asserts. Don't just leave a falsified record sitting
    at its old confidence — that's the exact failure mode this job exists to prevent.
 
-6. Call `maintenance { brain, op: "apply", task: "reground", payload: {...} }` with the
-   verified/patched/superseded/decayed decisions.
+6. Commit the decisions on their correct paths — `apply`'s reground op understands only
+   two verdicts, `verified` and `failed`; patches and supersedes are `relearn`s, not
+   apply payloads:
+   - **verified** (including a step-4 patched record whose core assertion still holds):
+     `maintenance { brain, op: "apply", task: "reground", payload: { verified: [ids],
+     restore_confidence?: 0.9 } }` — refreshes `last_verified_at` and, when given,
+     restores confidence. Do the `relearn { id, patch: {…} }` from step 4 first, then
+     include that id in `verified` so its verification clock resets.
+   - **failed / decayed**: `payload: { failed: [ids] }` — halves confidence (floored at
+     0.05). This is the path for "evidence no longer supports the claim" when you are not
+     superseding it.
+   - **superseded**: handled entirely by `relearn { id, supersede_with: {…} }` in step 5
+     — it does not go through `apply`.
 
 7. Report counts per outcome — verified, patched, superseded, decayed — so a human can
    see how much of the corpus is actually holding up under re-check.

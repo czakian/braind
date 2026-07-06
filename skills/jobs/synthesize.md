@@ -23,22 +23,26 @@ cluster isn't ready to compact yet.
    synthesis — leave it and let it come back around next cycle once it's more coherent
    or gets pruned on its own merits.
 
-3. Write the consolidated record with evidence `synthesized-from: [ids]` pointing at the
-   originals — this is what lets a future re-ground or audit trace the lesson back to
-   its source episodes.
+3. Write the consolidated record with `links` back to the originals
+   (`links: [{ rel: "part_of", to: "<brain>:<member-id>" }, …]`) — a record reference is
+   a **link**, never evidence (evidence is only file/command/url/notebook/transcript).
+   Those links are what let a future re-ground or audit trace the lesson to its source
+   episodes. Ground the new record's own claims with real evidence where the members
+   carried it.
 
 4. **Tier inheritance applies:** if any input is `tier: seed`, the synthesized record
    must be `tier: seed`.
 
-5. The original members get **superseded** by the new record (`supersedes` chain), not
-   tombstoned directly — the journal and supersede chain keep them auditable, and
-   anything still pointing at an original resolves forward through the chain.
+5. **Write the record, then retire the members.** `apply`'s synthesize path only
+   *tombstones* the ids you pass and refreshes the manifest — it has no supersede/merge
+   path — so:
+   - `learn { brain, kind: "insight"|"procedure", tier, …, links: […] }` the
+     consolidated record. If `learn` returns `{ duplicate_of }`, `relearn` that existing
+     record in place instead of adding a copy.
+   - `maintenance { brain, op: "apply", task: "synthesize", payload: { tombstone:
+     [<member ids>] } }`. This tombstones the members (seed-tier members are skipped
+     server-side per §12.7) and refreshes the region manifest (§5.5) in one step — which
+     is what keeps `suggest_brains` routing current, not a separate job.
 
-6. As part of this cadence, also refresh the region's manifest (§5.5) — synthesize is
-   what keeps `suggest_brains` routing current, not a separate job.
-
-7. Call `maintenance { brain, op: "apply", task: "synthesize", payload: { syntheses:
-   [{ record, members: [ids] }], manifest_refresh: true } }`.
-
-8. Report what got consolidated into what, and which candidate clusters were left alone
+6. Report what got consolidated into what, and which candidate clusters were left alone
    and why (not yet coherent, too small to be worth it, etc.).

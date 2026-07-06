@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use braind::mcp::dispatch_scoped;
+use braind::mcp::{dispatch_scoped, mint_scoped_token};
 use braind::scheduler::process_harvest_once;
 use braind::state::{AppState, AuthLevel, JobScope};
 use serde_json::{json, Value};
@@ -135,6 +135,48 @@ async fn harvest_queue_processes_and_scopes() {
 
     // Queue drained: second pass is a no-op.
     assert_eq!(process_harvest_once(&state, &runner).await, 0);
+}
+
+/// §1g: the overseer obtains its `maintenance-audit`-scoped token from the
+/// daemon's host-token-gated mint path (job tokens live in daemon memory, so
+/// they can't be pre-provisioned). Host token mints; anything else is refused;
+/// the minted token resolves to exactly the requested scope and can then write
+/// only inside it.
+#[tokio::test]
+async fn mint_endpoint_is_host_gated_and_yields_a_scoped_token() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    let (err, _) = call_scoped(&state, None, None, "create_brain", json!({"name": "maintenance-audit"})).await;
+    assert!(!err);
+
+    // Wrong bearer → refused.
+    assert!(mint_scoped_token(&state, "bt_wrong", "overseer", vec!["maintenance-audit".into()], 3600)
+        .await.is_err());
+    // Empty scope → refused (a runaway all-brains token must never be mintable this way).
+    assert!(mint_scoped_token(&state, &state.token, "overseer", vec![], 3600).await.is_err());
+
+    // Host token → a live token scoped to maintenance-audit only.
+    let host = state.token.clone();
+    let token = mint_scoped_token(&state, &host, "overseer", vec!["maintenance-audit".into()], 3600)
+        .await.expect("host token mints");
+    match state.auth(&token).await {
+        Some(AuthLevel::Job(s)) => {
+            assert_eq!(s.job, "overseer");
+            assert_eq!(s.brains, vec!["maintenance-audit".to_string()]);
+        }
+        _ => panic!("minted token must resolve to its scope"),
+    }
+
+    // The minted token can write to its brain but not elsewhere.
+    let s = scope("overseer", &["maintenance-audit"]);
+    let (err, _) = call_scoped(&state, None, Some(&s), "learn",
+        json!({"title": "experiment log", "body": "b", "kind": "decision", "brain": "maintenance-audit"})).await;
+    assert!(!err, "in-scope audit write must pass");
+    let (err, _) = call_scoped(&state, None, None, "create_brain", json!({"name": "real"})).await;
+    assert!(!err);
+    let (err, _) = call_scoped(&state, None, Some(&s), "learn",
+        json!({"title": "leak", "body": "b", "kind": "fact", "brain": "real"})).await;
+    assert!(err, "overseer token must not write real brains");
 }
 
 /// Sessionless brain:ulid refs must not widen a job token's write surface:

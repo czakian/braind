@@ -343,16 +343,24 @@ pub async fn mint_scoped_token(
 async fn mint_job_token_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(body): Json<MintRequest>,
+    // Raw body, not `Json<…>`: auth is checked before parsing so a bad token is
+    // a clean 401 regardless of content-type/shape, never a 415/400 that leaks
+    // "the body was the problem" to an unauthenticated caller.
+    body: String,
 ) -> impl IntoResponse {
     let bearer = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("")
-        .to_string();
-    match mint_scoped_token(&state, &bearer, &body.job, body.brains, body.ttl_secs).await {
-        Ok(token) => (StatusCode::OK, Json(json!({"token": token, "job": body.job}))),
+        .unwrap_or("");
+    if !matches!(state.auth(bearer).await, Some(AuthLevel::Full)) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "mint-job-token requires the host token"})));
+    }
+    let Ok(req) = serde_json::from_str::<MintRequest>(&body) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "expected {job, brains, ttl_secs?}"})));
+    };
+    match mint_scoped_token(&state, bearer, &req.job, req.brains, req.ttl_secs).await {
+        Ok(token) => (StatusCode::OK, Json(json!({"token": token, "job": req.job}))),
         Err((code, msg)) => (code, Json(json!({"error": msg}))),
     }
 }

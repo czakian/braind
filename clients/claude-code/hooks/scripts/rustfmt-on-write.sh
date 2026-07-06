@@ -15,6 +15,19 @@ path="$(printf '%s' "$input" | jq -r '.tool_input.file_path // empty' 2>/dev/nul
 [[ -n "$path" && "$path" == *.rs && -f "$path" ]] || exit 0
 command -v rustfmt >/dev/null 2>&1 || exit 0
 
+# Enforce the repo-scoped claim: resolve the file and the project root and format
+# ONLY when the file actually lives inside this project — never an absolute path
+# in another repo, nor a `../` escape out of the checkout. Missing project root
+# or an unresolvable path → skip (a formatter must never touch the wrong file).
+root="${CLAUDE_PROJECT_DIR:-}"
+[[ -n "$root" ]] || exit 0
+canon="$(realpath -e -- "$path" 2>/dev/null)" || exit 0
+canon_root="$(realpath -e -- "$root" 2>/dev/null)" || exit 0
+case "$canon/" in
+  "$canon_root"/*) ;; # inside the project → format
+  *) exit 0 ;;        # outside → leave it alone
+esac
+
 # Match the workspace edition; failure (e.g. a mid-edit unparseable file) is
 # ignored so a transient syntax error never blocks the edit loop.
 rustfmt --edition 2021 "$path" >/dev/null 2>&1 || true

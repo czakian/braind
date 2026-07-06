@@ -23,6 +23,20 @@ async fn main() {
         }
     };
 
+    // Fail hard rather than serve degraded (§5.1). There is exactly one
+    // retrieval path — candle dense + colbert. A daemon without a live encoder
+    // would silently return worse lexical results and write no vectors; refuse
+    // to serve at all instead of pretending to work.
+    if state.embedder.is_none() || state.encoder.is_none() {
+        eprintln!(
+            "braind: no candle encoder loaded — refusing to serve degraded. Build with \
+             `--features candle,cuda` and ensure the models load ([embed] backend=candle, \
+             device, model_cache in {}).",
+            home.join("config.toml").display()
+        );
+        std::process::exit(3);
+    }
+
     // One daemon per host (§6): advisory lock.
     let lock_path = home.join("braind.lock");
     if let Err(e) = std::fs::write(&lock_path, std::process::id().to_string()) {

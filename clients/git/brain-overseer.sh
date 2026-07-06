@@ -89,6 +89,12 @@ scratch_up() {
   [[ "$scratch_home" != "$BRAIND_HOME" ]] || die "isolation: scratch home == live home"
   port="$(free_port)"
   [[ "$port" != "$LIVE_PORT" ]] || die "isolation: scratch port == live port"
+  # The scratch daemon runs the SAME encoder as production — candle on cuda,
+  # reading the live model cache read-only (models never mutate). There is no
+  # hash/degraded fallback (§5.1): the braind binary fails hard without a live
+  # encoder, so `$braind_bin` MUST be built with --features candle,cuda and this
+  # host must have the GPU. A/B fitness measured under any other geometry would
+  # be meaningless.
   cat >"$scratch_home/config.toml" <<CFG
 [defaults]
 attach = ["toolbox"]
@@ -96,15 +102,23 @@ attach = ["toolbox"]
 [daemon]
 bind = "127.0.0.1"
 port = $port
+
+[embed]
+backend = "candle"
+profile = "gpu"
+device = "cuda:0"
+model_cache = "$BRAIND_HOME/models"
 CFG
   pidfile="$scratch_home/braind.pid"
   BRAIND_HOME="$scratch_home" "$braind_bin" >"$scratch_home/braind.log" 2>&1 &
   echo $! >"$pidfile"
-  for _ in $(seq 1 40); do
+  # Generous wait: candle model load adds several seconds on top of startup.
+  for _ in $(seq 1 120); do
     curl -sf "http://127.0.0.1:$port/healthz" >/dev/null && break
-    sleep 0.25
+    sleep 0.5
   done
-  curl -sf "http://127.0.0.1:$port/healthz" >/dev/null || die "scratch daemon did not come up (see $scratch_home/braind.log)"
+  curl -sf "http://127.0.0.1:$port/healthz" >/dev/null \
+    || die "scratch daemon did not come up (candle encoder required — see $scratch_home/braind.log)"
   log "scratch daemon up: port=$port home=$scratch_home"
   # Emit the handle the protocol consumes.
   printf 'SCRATCH_PORT=%s\nSCRATCH_TOKEN=%s\nSCRATCH_ENDPOINT=http://127.0.0.1:%s/mcp\n' \

@@ -50,7 +50,10 @@ a worktree. It exports these to you:
    - `"$OVERSEER_SELF" clone B "$OVERSEER_SCRATCH_ROOT/baseline"` and again into
      `.../candidate` — two independent clones (export is a read; no live token,
      no MRSW).
-   - Build once: `( cd "$OVERSEER_WORKTREE" && cargo build -p braind )`. For a
+   - Build once: `( cd "$OVERSEER_WORKTREE" && cargo build -p braind --features candle,cuda )`
+     — the scratch daemon fails hard without a live encoder (§5.1: one geometry
+     or nothing), so building with the candle feature is mandatory; this makes
+     the overseer GPU-only. For a
      **prompt** candidate, edit the file in the worktree and re-seed only the
      candidate scratch's toolbox (`import_corpus`); for a **Rust** candidate, the
      rebuilt `$OVERSEER_BRAIND_BIN` *is* the candidate.

@@ -91,21 +91,36 @@ fn print_table(results: &[QueryResult], hash: &AggMetrics, deg: &AggMetrics) {
 
 #[tokio::main]
 async fn main() {
-    // Parse --gate <f64>.
+    // Parse --gate <f64> and --fixtures.
     let mut gate: Option<f64> = None;
+    let mut fixtures = false;
     let mut args_iter = std::env::args().skip(1);
     while let Some(arg) = args_iter.next() {
-        if arg == "--gate" {
-            gate = args_iter
-                .next()
-                .and_then(|v| v.parse().ok());
+        match arg.as_str() {
+            "--gate" => gate = args_iter.next().and_then(|v| v.parse().ok()),
+            // Load the frozen snapshot under crates/brain-evals/fixtures instead
+            // of the live corpus, so the retrieval-code gate is stable across
+            // prompt edits (§1f).
+            "--fixtures" => fixtures = true,
+            _ => {}
         }
     }
 
     let root = find_root();
     println!("workspace root: {}", root.display());
 
-    let (entries, stem_title_map) = corpus::load_corpus(&root);
+    // The corpus + queries come from the frozen fixtures when --fixtures is set;
+    // results still write under the live evals/results (gitignored).
+    let corpus_root = if fixtures {
+        root.join("crates/brain-evals/fixtures")
+    } else {
+        root.clone()
+    };
+    if fixtures {
+        println!("using frozen fixture corpus: {}", corpus_root.display());
+    }
+
+    let (entries, stem_title_map) = corpus::load_corpus(&corpus_root);
     println!("loaded {} corpus documents", entries.len());
 
     // Invert: title → stem for envelope matching.
@@ -123,7 +138,7 @@ async fn main() {
         .expect("index build");
     println!("index built: {} chunks", index.chunks.len());
 
-    let queries = load_queries(&root.join("evals/queries.jsonl"));
+    let queries = load_queries(&corpus_root.join("evals/queries.jsonl"));
     println!("running {} queries…\n", queries.len());
 
     let mut results = Vec::with_capacity(queries.len());

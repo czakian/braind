@@ -35,8 +35,11 @@ what happened and why it matters — not to transcribe the diff.
    it — that's `synthesize`'s job, compacting episode clusters with hindsight. `observe`
    captures raw material; it doesn't editorialize.
 
-7. Call `maintenance { brain, op: "apply", task: "observe", payload: { episodes: [...] } }`
-   with the records to write.
+7. Write each kept episode with `learn { brain, kind: "episode", title, body, topics,
+   evidence: [{ type: "command", ref: "git show <sha>", … }, …] }`. There is **no
+   `apply` path for `observe`** — episodes are ordinary `learn` writes. `apply` exists
+   only for the batch tombstone/verify/graduate ops (prune, dedupe, synthesize, reground,
+   taxonomy); calling it with `task: "observe"` errors.
 
 8. In the job summary, note counts of episodes written vs. deltas skipped as noise — that
    ratio is a useful signal for tuning the job later.

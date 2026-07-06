@@ -31,17 +31,22 @@ candidates by centroid similarity and utility; your job is applying the rubric h
    reject the candidate outright. A global record must never depend on a project-local
    one — no exceptions.
 
-4. For candidates that pass, **rewrite before promoting**: strip project-specific
-   context out of the body (move it into the evidence trail if it's still useful
-   provenance), generalize the wording so it reads correctly outside this repo, then
-   `learn` it into the target region with evidence `promoted-from: [project:id]`.
+4. For candidates that pass, **rewrite before promoting**: strip project-specific context
+   out of the body, generalize the wording so it reads correctly outside this repo, and
+   keep the source pointer as a `links` back-reference (a record ref is a **link**, never
+   evidence).
 
-5. **The original stays put.** Promotion copies into the target region; it never moves
-   or tombstones the source record — the project brain keeps its own copy, now linked to
-   the promoted one.
+5. Write the generalized record into the target region with `learn { brain:
+   "<target-region>", …, links: [{ rel: "see_also", to: "<project-brain>:<source-id>" }] }`.
+   **The original stays put** — promotion *copies* into the target; it never moves or
+   tombstones the source. Note the scope boundary: a scheduled promote run is scoped to
+   the project brain it is maintaining, so the cross-region `learn` only lands when the
+   target region is in the run's grant. If it is refused as *out of scope*, do not force
+   it — record the passing candidate and its generalized body in the job report so a
+   host-token pass or a human can enact the copy.
 
-6. Call `maintenance { brain, op: "apply", task: "promote", payload: { promotions:
-   [{ source_id, target_brain, record }] } }`.
+6. There is **no `apply` path for `promote`** — the promotion is the `learn` in step 5;
+   calling `apply` with `task: "promote"` errors.
 
 7. Report what promoted, and — just as important — what was rejected and specifically
    why (fails which rubric bar). That rejection log is what lets a human tune the rubric

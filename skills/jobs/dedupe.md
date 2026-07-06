@@ -30,12 +30,18 @@ job is to confirm they're actually the same claim before merging, and to merge w
    corpus into prunable space — a seed record's permanence guarantee depends on this
    rule holding every time, not just usually.
 
-5. Apply as a `merge`: the winning body becomes a new/updated record, and the losers are
-   **superseded**, not hard-deleted — the supersede chain is what keeps their history
-   and any leads pointing at them still resolvable.
+5. **Write the merger yourself, then retire the originals.** `apply`'s dedupe path only
+   *tombstones* the ids you hand it — it has no merge-write path — so you write the
+   merged record via `learn` and then give `apply` the originals to retire:
+   - `learn { brain, title, body, kind, tier, evidence, tags,
+     links: [{ rel: "see_also", to: "<brain>:<member-id>" }, …] }` — one link back to
+     each cluster member so the merge stays traceable after they're retired. Inherit
+     `tier: seed` per step 4; union evidence/tags per step 3.
+   - If `learn` returns `{ duplicate_of }` (the merged text is ~identical to a member
+     the gate already holds), `relearn` that record in place instead of adding a copy.
+   - Then `maintenance { brain, op: "apply", task: "dedupe", payload: { tombstone:
+     [<member ids>] } }`. The server re-checks §12.7 (seed tier is never tombstoned by
+     a job) and skips any protected id, so keep the merged record's tier correct.
 
-6. Call `maintenance { brain, op: "apply", task: "dedupe", payload: { merges: [{ body,
-   losers: [ids], tier, ... }] } }`.
-
-7. Report cluster count considered, clusters actually merged (vs. rejected as false
+6. Report cluster count considered, clusters actually merged (vs. rejected as false
    positives), and records retired.

@@ -34,8 +34,10 @@ real research, not filler.
    force it into this run — flag it in the report as a candidate for a full `/seed`
    round instead.
 
-6. Call `maintenance { brain, op: "apply", task: "deepen", payload: { learned: [ids],
-   miss_log_cleared: [...] } }` so serviced miss-log entries stop resurfacing.
+6. There is **no `apply` path for `deepen`** — the `learn` writes in step 4 are the whole
+   action (`apply` only handles the batch tombstone/verify/graduate ops, and `task:
+   "deepen"` errors). Once the new records rank for those queries, the serviced gaps stop
+   resurfacing on their own.
 
 7. Report which gaps were closed, which still need a human or a `/seed` round, and which
    were judged not worth pursuing (and why).

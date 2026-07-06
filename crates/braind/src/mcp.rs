@@ -303,6 +303,60 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
+/// §1g mint request: the external overseer (or any host-token holder) asks the
+/// daemon for a job token scoped to `brains`. Job tokens live only in the
+/// daemon's memory (state.rs), so they can't be pre-provisioned by `brainctl`
+/// or install.sh — this endpoint is the only way to obtain one.
+#[derive(serde::Deserialize)]
+struct MintRequest {
+    job: String,
+    brains: Vec<String>,
+    #[serde(default = "default_mint_ttl")]
+    ttl_secs: u64,
+}
+
+fn default_mint_ttl() -> u64 {
+    3600
+}
+
+/// Host-token-gated core of `/mint-job-token` (§1g), split from the HTTP glue
+/// so the auth gate is unit-testable without standing up axum. TTL is clamped
+/// to [60s, 1d] so a typo can neither expire instantly nor mint an eternal
+/// token.
+pub async fn mint_scoped_token(
+    state: &Arc<AppState>,
+    bearer: &str,
+    job: &str,
+    brains: Vec<String>,
+    ttl_secs: u64,
+) -> Result<String, (StatusCode, String)> {
+    if !matches!(state.auth(bearer).await, Some(AuthLevel::Full)) {
+        return Err((StatusCode::UNAUTHORIZED, "mint-job-token requires the host token".into()));
+    }
+    if job.is_empty() || brains.iter().any(String::is_empty) || brains.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "job and a non-empty brains list are required".into()));
+    }
+    let ttl = std::time::Duration::from_secs(ttl_secs.clamp(60, 86_400));
+    Ok(state.mint_job_token(job, brains, ttl).await)
+}
+
+async fn mint_job_token_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<MintRequest>,
+) -> impl IntoResponse {
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("")
+        .to_string();
+    match mint_scoped_token(&state, &bearer, &body.job, body.brains, body.ttl_secs).await {
+        Ok(token) => (StatusCode::OK, Json(json!({"token": token, "job": body.job}))),
+        Err((code, msg)) => (code, Json(json!({"error": msg}))),
+    }
+}
+
 async fn metrics(State(state): State<Arc<AppState>>) -> String {
     let brains = state.registry.list().await;
     let mut out = format!("braind_brains {}\n", brains.len());
@@ -317,6 +371,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/mcp", post(mcp_handler))
+        .route("/mint-job-token", post(mint_job_token_handler))
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
         .with_state(state)

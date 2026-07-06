@@ -157,6 +157,13 @@ pub struct MaintenanceConfig {
     pub runner: Vec<String>,
     #[serde(default)]
     pub jobs: BTreeMap<String, JobConfig>,
+    /// Brains no scheduled job ever touches, regardless of selector — the
+    /// operational/audit brains (`maintenance-audit`) whose churn must not
+    /// itself become maintenance work. Applied to every selector, not just
+    /// the `*` wildcard (a project-scope audit brain is otherwise picked up
+    /// by `active-projects` once it has records).
+    #[serde(default)]
+    pub exclude: Vec<String>,
 }
 
 // No deny_unknown_fields here: `extra` flattens job-specific knobs.
@@ -266,6 +273,7 @@ mod tests {
 
             [maintenance]
             runner = ["claude", "-p", "{prompt}", "--permission-mode", "dontAsk"]
+            exclude = ["maintenance-audit"]
 
             [maintenance.jobs.observe]
             cadence = "hourly"
@@ -286,6 +294,18 @@ mod tests {
         assert_eq!(c.defaults.attach, vec!["perf", "build-test"]);
         assert_eq!(c.maintenance.jobs["observe"].cadence, "hourly");
         assert!(c.maintenance.jobs["dream"].extra.contains_key("transcripts"));
+        assert_eq!(c.maintenance.exclude, vec!["maintenance-audit"]);
+    }
+
+    #[test]
+    fn maintenance_exclude_round_trips_and_defaults_empty() {
+        // Absent `exclude` defaults to empty, not a parse error.
+        let c = Config::from_toml("[maintenance]\nrunner = []\n").unwrap();
+        assert!(c.maintenance.exclude.is_empty());
+        // Present `exclude` survives a serialize → parse round trip.
+        let toml = toml::to_string(&c.maintenance).unwrap();
+        let back: MaintenanceConfig = toml::from_str(&toml).unwrap();
+        assert_eq!(back.exclude, c.maintenance.exclude);
     }
 
     #[test]

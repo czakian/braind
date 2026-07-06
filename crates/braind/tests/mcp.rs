@@ -3,8 +3,8 @@
 //! second session) → expand → feedback → forget, plus session durability
 //! across a state reopen.
 
-use braind::mcp::dispatch;
-use braind::state::AppState;
+use braind::mcp::{dispatch, dispatch_scoped};
+use braind::state::{AppState, JobScope};
 use serde_json::{json, Value};
 
 async fn call(state: &std::sync::Arc<AppState>, session: Option<&str>, name: &str, args: Value) -> Value {
@@ -262,6 +262,49 @@ async fn static_header_clients_work_sessionless() {
     let resp = dispatch(&state, None, &req).await.unwrap();
     assert_eq!(resp["result"]["isError"], json!(true));
     assert!(resp["result"]["content"][0]["text"].as_str().unwrap().contains("brains"));
+}
+
+/// §1c: a job-scoped token (as the wired `--mcp-config` runner now carries)
+/// writes with `actor.job` set — the provenance the overseer's per-job metrics
+/// depend on — and is refused when it tries to write outside its granted
+/// brains. This is the auth/scope path `run_scoped_job` drives via HTTP.
+#[tokio::test]
+async fn scoped_job_token_sets_actor_job_and_is_denied_out_of_scope() {
+    use brain_core::store::Snapshot;
+
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::open(home.path()).await.unwrap();
+    call(&state, None, "create_brain", json!({"name": "kb"})).await;
+    call(&state, None, "create_brain", json!({"name": "other"})).await;
+
+    // A live token scoped to `kb` only (what the scheduler mints per run).
+    let scope = JobScope {
+        job: "prune".into(),
+        brains: vec!["kb".into()],
+        expires_at: chrono::Utc::now() + chrono::Duration::minutes(15),
+    };
+
+    // In-scope, sessionless write with explicit brain → lands, and the stored
+    // record's origin carries the job identity.
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"learn","arguments":{"title":"scoped write","body":"b","kind":"fact","brain":"kb"}}});
+    let resp = dispatch_scoped(&state, None, Some(&scope), &req).await.unwrap();
+    assert_eq!(resp["result"]["isError"], json!(false), "in-scope write: {}", resp["result"]);
+
+    let records = state.registry.get("kb").await.unwrap()
+        .snapshot().await.unwrap().scan().await.unwrap();
+    let rec = records.iter().find(|r| r.title == "scoped write").expect("record landed");
+    assert_eq!(rec.origin.job.as_deref(), Some("prune"), "actor.job must reach the record origin");
+
+    // Out-of-scope write → refused by scope_permits, nothing written.
+    let req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+        "name":"learn","arguments":{"title":"leak","body":"b","kind":"fact","brain":"other"}}});
+    let resp = dispatch_scoped(&state, None, Some(&scope), &req).await.unwrap();
+    assert_eq!(resp["result"]["isError"], json!(true), "out-of-scope write must be refused");
+    assert!(resp["result"]["content"][0]["text"].as_str().unwrap().contains("outside this job's scope"));
+    let other = state.registry.get("other").await.unwrap()
+        .snapshot().await.unwrap().scan().await.unwrap();
+    assert!(other.iter().all(|r| r.tombstone || r.title != "leak"), "refused write must not land");
 }
 
 #[tokio::test]

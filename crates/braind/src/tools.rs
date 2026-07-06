@@ -321,7 +321,8 @@ async fn learn(
             return Ok(json!({"duplicate_of": dup.id.to_string(), "gate": "title"}));
         }
     }
-    if let Some(emb) = state.embedder.as_deref() {
+    {
+        let emb = &*state.embedder;
         if let Ok(qv) = emb
             .embed_query(&format!("{} {}", record.title, record.body))
             .await
@@ -413,14 +414,9 @@ async fn think(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -
             f => f,
         },
     };
-    let resp = retrieval::think_or_degraded(
-        &idx,
-        state.embedder.as_deref(),
-        state.encoder.as_deref(),
-        &targs,
-    )
-    .await
-    .map_err(|e| BrainError::InvalidConfig(format!("think: {e}")))?;
+    let resp = retrieval::think(&idx, &*state.embedder, &*state.encoder, &targs)
+        .await
+        .map_err(|e| BrainError::InvalidConfig(format!("think: {e}")))?;
 
     // Access telemetry: async off the read path per §6 — v0 applies the
     // aggregate bump inline post-response assembly (single-process, cheap).
@@ -961,13 +957,9 @@ async fn suggest_brains(
         .filter(|t| !t.is_empty())
         .collect();
 
-    // Embed the query once if the embedder is available.
-    let query_vec: Option<Vec<f32>> = if let Some(emb) = state.embedder.as_deref() {
-        emb.embed_query(&query).await.ok()
-    } else {
-        None
-    };
-    let embedder_id = state.embedder.as_ref().map(|e| e.id().clone());
+    // Embed the query once (embed itself may still fail → Option).
+    let query_vec: Option<Vec<f32>> = state.embedder.embed_query(&query).await.ok();
+    let embedder_id = Some(state.embedder.id().clone());
 
     let mut out = Vec::new();
     for name in state.registry.list().await {

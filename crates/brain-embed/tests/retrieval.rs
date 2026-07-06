@@ -1,6 +1,6 @@
 //! Phase 2 exit tests: two-stage retrieval, envelopes/budget/paging,
-//! expand views, dependency resolution, degraded fallback — and the
-//! rerank-beats-dense eval shape (M2).
+//! expand views, dependency resolution — and the rerank-beats-dense eval
+//! shape (M2).
 
 use brain_core::record::{Evidence, EvidenceType, Kind, Link, LinkRel, Origin, Record, RecordRef};
 use brain_embed::hash_embed::HashEmbedder;
@@ -91,7 +91,6 @@ async fn think_finds_the_relevant_record_with_attribution() {
     assert!(!resp.results.is_empty());
     assert_eq!(resp.results[0].brain, "perf");
     assert!(resp.results[0].title.contains("mpsc"));
-    assert!(!resp.degraded);
     // Coverage reports every attached brain (§5.5 leads).
     assert!(resp.coverage.contains_key("build-test"));
     // Topic-neighbor lead connects the two channel records.
@@ -427,34 +426,6 @@ async fn within_scopes_and_filters_apply() {
     .unwrap();
     assert_eq!(resp.results.len(), 1);
     assert!(resp.results[0].title.contains("channels"));
-}
-
-#[tokio::test]
-async fn degraded_fallback_serves_marked_results() {
-    let idx = index_of(vec![(
-        "kb",
-        record(
-            "kb",
-            Kind::Fact,
-            "mmap fact",
-            "lance datasets are mmap backed",
-            &[],
-        ),
-    )])
-    .await;
-    let resp = think_or_degraded(
-        &idx,
-        None,
-        None,
-        &ThinkArgs {
-            query: "mmap lance".into(),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    assert!(resp.degraded);
-    assert_eq!(resp.results.len(), 1);
 }
 
 /// M2 eval shape: a case where dense retrieval ties but late interaction

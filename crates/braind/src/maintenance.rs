@@ -56,12 +56,9 @@ type CorpusScanResult = (Vec<Record>, Vec<(usize, LinkRel, String)>, usize, usiz
 
 /// Refresh the per-brain region manifest (§5.5 region manifests/leads).
 /// Centroid = mean of dense embeddings of "title + body-first-line" per live
-/// record using `embedder` when Some; None in degraded mode (§13.2).
-/// Writes atomically to `<brain_dir>/manifest.json`.
-pub async fn refresh_manifest(
-    brain: &Brain,
-    embedder: Option<&dyn Embedder>,
-) -> Result<BrainManifest> {
+/// Centroid = mean of dense embeddings (None only when the brain has no live
+/// records). Writes atomically to `<brain_dir>/manifest.json`.
+pub async fn refresh_manifest(brain: &Brain, embedder: &dyn Embedder) -> Result<BrainManifest> {
     let snap = brain.snapshot().await?;
     let all = snap.scan().await?;
     let live: Vec<&Record> = all
@@ -86,7 +83,7 @@ pub async fn refresh_manifest(
         v
     };
 
-    let (centroid, encoder) = if let Some(emb) = embedder {
+    let (centroid, encoder) = {
         let texts: Vec<String> = live
             .iter()
             .map(|r| format!("{} {}", r.title, r.body.split('\n').next().unwrap_or("")))
@@ -94,7 +91,7 @@ pub async fn refresh_manifest(
         if texts.is_empty() {
             (None, None)
         } else {
-            match emb.embed_docs(&texts).await {
+            match embedder.embed_docs(&texts).await {
                 Ok(vecs) if !vecs.is_empty() => {
                     let dim = vecs[0].len();
                     let n = vecs.len() as f32;
@@ -107,13 +104,11 @@ pub async fn refresh_manifest(
                     for x in &mut acc {
                         *x /= n;
                     }
-                    (Some(acc), Some(emb.id().clone()))
+                    (Some(acc), Some(embedder.id().clone()))
                 }
                 _ => (None, None),
             }
         }
-    } else {
-        (None, None)
     };
 
     let manifest = BrainManifest {
@@ -227,57 +222,38 @@ async fn candidates(state: &Arc<AppState>, brain_name: &str, task: &str) -> Resu
             json!({"task": "prune", "candidates": c,
                    "note": "seed tier and link targets excluded server-side (§12.7, §3.3)"})
         }
-        // §12.3 dedupe: cosine ≥0.92 greedy clusters over record vectors
-        // when an embedder is live; normalized-title clusters degraded.
+        // §12.3 dedupe: cosine ≥0.92 greedy clusters over record vectors.
         "dedupe" => {
-            let c: Vec<Value> = match state.embedder.as_deref() {
-                Some(emb) => {
-                    let texts: Vec<String> = live
-                        .iter()
-                        .map(|r| format!("{} {}", r.title, r.body.lines().next().unwrap_or("")))
-                        .collect();
-                    let mut vecs: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
-                    for batch in texts.chunks(64) {
-                        vecs.extend(emb.embed_docs(batch).await.map_err(|e| {
-                            BrainError::InvalidConfig(format!("dedupe embed: {e}"))
-                        })?);
-                    }
-                    // Greedy: join the first cluster whose seed is ≥0.92.
-                    let mut clusters: Vec<(usize, Vec<usize>)> = Vec::new();
-                    for i in 0..vecs.len() {
-                        match clusters
-                            .iter_mut()
-                            .find(|(seed, _)| dot(&vecs[*seed], &vecs[i]) >= 0.92)
-                        {
-                            Some((_, members)) => members.push(i),
-                            None => clusters.push((i, vec![i])),
-                        }
-                    }
-                    clusters
-                        .into_iter()
-                        .filter(|(_, m)| m.len() > 1)
-                        .map(|(_, m)| Value::Array(m.iter().map(|i| brief(live[*i])).collect()))
-                        .collect()
+            let texts: Vec<String> = live
+                .iter()
+                .map(|r| format!("{} {}", r.title, r.body.lines().next().unwrap_or("")))
+                .collect();
+            let mut vecs: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+            for batch in texts.chunks(64) {
+                vecs.extend(
+                    state
+                        .embedder
+                        .embed_docs(batch)
+                        .await
+                        .map_err(|e| BrainError::InvalidConfig(format!("dedupe embed: {e}")))?,
+                );
+            }
+            // Greedy: join the first cluster whose seed is ≥0.92.
+            let mut clusters: Vec<(usize, Vec<usize>)> = Vec::new();
+            for i in 0..vecs.len() {
+                match clusters
+                    .iter_mut()
+                    .find(|(seed, _)| dot(&vecs[*seed], &vecs[i]) >= 0.92)
+                {
+                    Some((_, members)) => members.push(i),
+                    None => clusters.push((i, vec![i])),
                 }
-                None => {
-                    let mut clusters: std::collections::BTreeMap<String, Vec<Value>> =
-                        Default::default();
-                    for r in &live {
-                        let key: String = r
-                            .title
-                            .to_lowercase()
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        clusters.entry(key).or_default().push(brief(r));
-                    }
-                    clusters
-                        .into_values()
-                        .filter(|v| v.len() > 1)
-                        .map(Value::Array)
-                        .collect()
-                }
-            };
+            }
+            let c: Vec<Value> = clusters
+                .into_iter()
+                .filter(|(_, m)| m.len() > 1)
+                .map(|(_, m)| Value::Array(m.iter().map(|i| brief(live[*i])).collect()))
+                .collect();
             json!({"task": "dedupe", "clusters": c})
         }
         // §12.3 re-ground: verification age over policy, by access.
@@ -506,7 +482,7 @@ async fn apply(
                     .apply_batch(Op::Compact, actor, reason, batch, now)
                     .await?;
             }
-            if let Err(e) = refresh_manifest(&brain, state.embedder.as_deref()).await {
+            if let Err(e) = refresh_manifest(&brain, &*state.embedder).await {
                 tracing::warn!(brain = %brain_name, "manifest refresh after synthesize: {e}");
             }
             Ok(json!({"tombstoned": n, "manifest_refreshed": true}))
@@ -515,7 +491,7 @@ async fn apply(
         // synthesize job prompt can reference it and the seeding protocol can
         // call it immediately after seeding (§12.5 step 4).
         "manifest" => {
-            let m = refresh_manifest(&brain, state.embedder.as_deref()).await?;
+            let m = refresh_manifest(&brain, &*state.embedder).await?;
             Ok(
                 json!({"manifest_refreshed": true, "record_count": m.record_count,
                       "has_centroid": m.centroid.is_some()}),

@@ -25,7 +25,6 @@ struct Output {
 #[derive(Serialize)]
 struct AggOutput {
     hash: AggMetrics,
-    degraded: AggMetrics,
 }
 
 /// Walk up from cwd to find the workspace root (contains skills/ and evals/).
@@ -51,40 +50,22 @@ fn load_queries(path: &Path) -> Vec<QuerySpec> {
         .collect()
 }
 
-fn print_table(results: &[QueryResult], hash: &AggMetrics, deg: &AggMetrics) {
+fn print_table(results: &[QueryResult], agg: &AggMetrics) {
     println!(
-        "\n{:<8} {:<10} {:>8} {:>8} {:>8} {:>8}   {:>8} {:>8} {:>8} {:>8}",
-        "id", "path", "R@5", "R@10", "MRR", "nDCG@10", "dR@5", "dR@10", "dMRR", "dnDCG@10"
+        "\n{:<8} {:>8} {:>8} {:>8} {:>8}",
+        "id", "R@5", "R@10", "MRR", "nDCG@10"
     );
-    println!("{}", "-".repeat(100));
+    println!("{}", "-".repeat(46));
     for r in results {
         println!(
-            "{:<8} {:<10} {:>8.3} {:>8.3} {:>8.3} {:>8.3}   {:>8.3} {:>8.3} {:>8.3} {:>8.3}",
-            r.id,
-            "hash/deg",
-            r.recall_5,
-            r.recall_10,
-            r.mrr,
-            r.ndcg_10,
-            r.deg_recall_5,
-            r.deg_recall_10,
-            r.deg_mrr,
-            r.deg_ndcg_10,
+            "{:<8} {:>8.3} {:>8.3} {:>8.3} {:>8.3}",
+            r.id, r.recall_5, r.recall_10, r.mrr, r.ndcg_10,
         );
     }
-    println!("{}", "-".repeat(100));
+    println!("{}", "-".repeat(46));
     println!(
-        "{:<8} {:<10} {:>8.3} {:>8.3} {:>8.3} {:>8.3}   {:>8.3} {:>8.3} {:>8.3} {:>8.3}",
-        "AGGREGATE",
-        "",
-        hash.recall_5,
-        hash.recall_10,
-        hash.mrr,
-        hash.ndcg_10,
-        deg.recall_5,
-        deg.recall_10,
-        deg.mrr,
-        deg.ndcg_10,
+        "{:<8} {:>8.3} {:>8.3} {:>8.3} {:>8.3}",
+        "AGGREGATE", agg.recall_5, agg.recall_10, agg.mrr, agg.ndcg_10,
     );
     println!();
 }
@@ -145,18 +126,15 @@ async fn main() {
         results.push(r);
     }
 
-    let (hash_agg, deg_agg) = agg(&results);
-    print_table(&results, &hash_agg, &deg_agg);
+    let hash_agg = agg(&results);
+    print_table(&results, &hash_agg);
 
     // Write evals/results/latest.json.
     let out_dir = root.join("evals/results");
     std::fs::create_dir_all(&out_dir).expect("create evals/results");
     let out = Output {
         timestamp: chrono::Utc::now().to_rfc3339(),
-        aggregate: AggOutput {
-            hash: hash_agg,
-            degraded: deg_agg,
-        },
+        aggregate: AggOutput { hash: hash_agg },
         per_query: results,
     };
     let json = serde_json::to_string_pretty(&out).expect("serialize");

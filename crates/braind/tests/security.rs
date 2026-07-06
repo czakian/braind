@@ -39,7 +39,10 @@ fn scope(job: &str, brains: &[&str]) -> JobScope {
 #[tokio::test]
 async fn job_scope_bounds_the_write_surface() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     for b in ["alpha", "beta"] {
         let (err, _) = call_scoped(&state, None, None, "create_brain", json!({"name": b})).await;
         assert!(!err);
@@ -119,7 +122,10 @@ async fn job_scope_bounds_the_write_surface() {
 #[tokio::test]
 async fn token_mint_resolve_expire() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
 
     assert!(matches!(
         state.auth(&state.token.clone()).await,
@@ -150,7 +156,10 @@ async fn token_mint_resolve_expire() {
 #[tokio::test]
 async fn harvest_queue_processes_and_scopes() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     let (err, _) = call_scoped(&state, None, None, "create_brain", json!({"name": "proj"})).await;
     assert!(!err);
     let (_, attach) = call_scoped(
@@ -196,7 +205,10 @@ async fn harvest_queue_processes_and_scopes() {
 #[tokio::test]
 async fn mint_endpoint_is_host_gated_and_yields_a_scoped_token() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     let (err, _) = call_scoped(
         &state,
         None,
@@ -266,7 +278,10 @@ async fn mint_endpoint_is_host_gated_and_yields_a_scoped_token() {
 #[tokio::test]
 async fn ref_prefix_cannot_escape_job_scope() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     for b in ["alpha", "beta"] {
         let (err, _) = call_scoped(&state, None, None, "create_brain", json!({"name": b})).await;
         assert!(!err);
@@ -322,7 +337,10 @@ async fn ref_prefix_cannot_escape_job_scope() {
 #[tokio::test]
 async fn job_token_learn_never_blesses_command_evidence() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     let (err, _) = call_scoped(&state, None, None, "create_brain", json!({"name": "alpha"})).await;
     assert!(!err);
     let ev = json!([{"type": "command", "ref": "cargo test -p alpha", "expect": "exit 0"}]);

@@ -81,51 +81,6 @@ async fn manifest_refresh_writes_valid_json() {
     assert_eq!(status["manifest"]["has_centroid"], json!(true));
 }
 
-#[tokio::test]
-async fn manifest_centroid_none_when_degraded() {
-    // Force degraded mode by writing a config that requests the candle backend.
-    // The binary isn't built with the `candle` feature, so open_candle returns
-    // (None, None) — embedder is None, centroid must be None (§13.2).
-    let home = tempfile::tempdir().unwrap();
-    std::fs::write(
-        home.path().join("config.toml"),
-        "[embed]\nbackend = \"candle\"\n",
-    )
-    .unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
-
-    call(&state, None, "create_brain", json!({"name": "deg"})).await;
-    let sid = call(&state, None, "attach_brains", json!({"brains": ["deg"]})).await["session_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    call(
-        &state,
-        Some(&sid),
-        "learn",
-        json!({"title": "some knowledge", "body": "body text"}),
-    )
-    .await;
-
-    call(
-        &state,
-        None,
-        "maintenance",
-        json!({"brain": "deg", "op": "apply", "task": "manifest"}),
-    )
-    .await;
-
-    let manifest_path = home.path().join("brains").join("deg").join("manifest.json");
-    let m: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-    assert_eq!(m["record_count"], json!(1));
-    assert!(
-        m.get("centroid").is_none() || m["centroid"].is_null(),
-        "centroid must be None in degraded mode, got: {}",
-        m["centroid"]
-    );
-}
-
 // ── 2. suggest_brains centroid ranking (§8.5) ────────────────────────────────
 
 #[tokio::test]
@@ -279,7 +234,10 @@ async fn suggest_brains_uses_centroid_ranking_when_manifest_present() {
 #[tokio::test]
 async fn taxonomy_graduation_candidates_and_apply_round_trip() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
 
     call(&state, None, "create_brain", json!({"name": "proj"})).await;
     let sid = call(&state, None, "attach_brains", json!({"brains": ["proj"]})).await["session_id"]
@@ -392,7 +350,10 @@ async fn reground_candidates_split_command_evidence_by_provenance() {
     use brain_core::record::{Evidence, EvidenceType, Kind, Origin, Record};
 
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
 
     call(&state, None, "create_brain", json!({"name": "rg"})).await;
     let sid = call(&state, None, "attach_brains", json!({"brains": ["rg"]})).await["session_id"]
@@ -500,7 +461,10 @@ async fn reground_candidates_split_command_evidence_by_provenance() {
 #[tokio::test]
 async fn frontmatter_quoted_title_strips_surrounding_quotes() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
 
     call(&state, None, "create_brain", json!({"name": "corpus"})).await;
 

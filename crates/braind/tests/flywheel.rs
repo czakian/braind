@@ -35,7 +35,10 @@ fn repo_dir(sub: &str) -> String {
 #[tokio::test]
 async fn corpus_import_seeds_toolbox_and_personas() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
 
     call(&state, None, "create_brain", json!({"name": "toolbox"})).await;
     call(&state, None, "create_brain", json!({"name": "personas"})).await;
@@ -140,7 +143,10 @@ async fn corpus_import_seeds_toolbox_and_personas() {
 #[tokio::test]
 async fn maintenance_loop_candidates_judge_apply() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     call(&state, None, "create_brain", json!({"name": "proj"})).await;
     let sid = call(&state, None, "attach_brains", json!({"brains": ["proj"]})).await["session_id"]
         .as_str()
@@ -234,7 +240,10 @@ async fn two_brain_token_writes_target_and_audit_but_not_a_third() {
     }
 
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     for b in ["kb", "maintenance-audit", "other"] {
         call(&state, None, "create_brain", json!({"name": b})).await;
     }

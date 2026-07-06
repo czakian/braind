@@ -180,13 +180,13 @@ pub async fn build_index_cached(
     encoder: &dyn LateInteractionEncoder,
     cache: &mut VectorCache,
 ) -> Result<(Index, Vec<String>)> {
-    // First pass: build the text-only surface to learn the chunk texts.
-    let degraded = Index::build(records, None, None).await?;
-    let texts: Vec<String> = degraded
+    // First pass: build the vectorless surface to learn the chunk texts.
+    let shell = Index::build(records, None, None).await?;
+    let texts: Vec<String> = shell
         .chunks
         .iter()
         .map(|c| {
-            let r = &degraded.records[&c.record];
+            let r = &shell.records[&c.record];
             format!("{} {}", r.title, c.chunk.text)
         })
         .collect();
@@ -206,7 +206,7 @@ pub async fn build_index_cached(
         }
     }
 
-    let mut index = degraded;
+    let mut index = shell;
     for (i, c) in index.chunks.iter_mut().enumerate() {
         if let Some((dense, tokens)) = cache.get(&texts[i]) {
             c.dense = dense.clone();

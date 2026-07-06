@@ -19,7 +19,7 @@ pub type Result<T> = std::result::Result<T, EmbedError>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EmbedError {
-    #[error("model unavailable: {0} (degraded mode applies, §13.2)")]
+    #[error("model unavailable: {0}")]
     ModelUnavailable(String),
     #[error("input too long: {tokens} tokens > {max}")]
     InputTooLong { tokens: usize, max: usize },

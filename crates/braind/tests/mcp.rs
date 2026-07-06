@@ -24,7 +24,10 @@ async fn call(
 #[tokio::test]
 async fn full_session_flow_with_read_after_write() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
 
     // Protocol basics.
     let init = dispatch(
@@ -140,13 +143,19 @@ async fn full_session_flow_with_read_after_write() {
 async fn sessions_survive_daemon_restart() {
     let home = tempfile::tempdir().unwrap();
     let sid = {
-        let state = AppState::open(home.path()).await.unwrap();
+        let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+        let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+            .await
+            .unwrap();
         call(&state, None, "create_brain", json!({"name": "kb"})).await;
         let attach = call(&state, None, "attach_brains", json!({"brains": ["kb"]})).await;
         attach["session_id"].as_str().unwrap().to_string()
     };
     // "Restart": fresh AppState over the same home (§6 durability).
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     let learned = call(
         &state,
         Some(&sid),
@@ -173,7 +182,10 @@ async fn sessions_survive_daemon_restart() {
 #[tokio::test]
 async fn auth_and_supersede_flow() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     assert!(
         state.token.starts_with("bt_"),
         "token generated on first start"
@@ -286,7 +298,10 @@ async fn cosine_duplicate_gate_catches_retitled_content() {
 #[tokio::test]
 async fn dedupe_candidates_cluster_by_cosine() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     call(&state, None, "create_brain", json!({"name": "kb"})).await;
     let sid = call(&state, None, "attach_brains", json!({"brains": ["kb"]})).await["session_id"]
         .as_str()
@@ -351,7 +366,10 @@ async fn dedupe_candidates_cluster_by_cosine() {
 #[tokio::test]
 async fn attach_auto_discovers_repo_brain_from_cwd() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     call(&state, None, "create_brain", json!({"name": "toolbox"})).await;
 
     let repo = tempfile::tempdir().unwrap();
@@ -395,7 +413,10 @@ async fn attach_auto_discovers_repo_brain_from_cwd() {
 #[tokio::test]
 async fn static_header_clients_work_sessionless() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     call(&state, None, "create_brain", json!({"name": "kb"})).await;
 
     // learn with explicit brain=, no session.
@@ -464,7 +485,10 @@ async fn scoped_job_token_sets_actor_job_and_is_denied_out_of_scope() {
     use brain_core::store::Snapshot;
 
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     call(&state, None, "create_brain", json!({"name": "kb"})).await;
     call(&state, None, "create_brain", json!({"name": "other"})).await;
 
@@ -545,7 +569,10 @@ async fn scoped_job_token_sets_actor_job_and_is_denied_out_of_scope() {
 #[tokio::test]
 async fn think_focus_reports_drift_telemetry() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     call(&state, None, "create_brain", json!({"name": "plan"})).await;
     call(&state, None, "create_brain", json!({"name": "project"})).await;
     call(&state, None, "learn", json!({
@@ -620,7 +647,10 @@ async fn one_brain_session(state: &std::sync::Arc<AppState>, name: &str) -> Stri
 #[tokio::test]
 async fn malformed_evidence_and_link_items_are_rejected_loudly() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     let sid = one_brain_session(&state, "kb").await;
 
     // The exact shape that failed live: {kind, path} instead of {type, ref}.
@@ -685,7 +715,10 @@ async fn malformed_evidence_and_link_items_are_rejected_loudly() {
 #[tokio::test]
 async fn relearn_patch_keys_are_validated_and_echoed() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     let sid = one_brain_session(&state, "kb").await;
     let id = call(
         &state,
@@ -783,7 +816,10 @@ async fn relearn_patch_keys_are_validated_and_echoed() {
 #[tokio::test]
 async fn expand_record_view_returns_the_exact_stored_record() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     let sid = one_brain_session(&state, "kb").await;
     let body = "# Header\n\nbody text the chunker would strip the header from";
     let id = call(
@@ -837,7 +873,10 @@ async fn expand_record_view_returns_the_exact_stored_record() {
 #[tokio::test]
 async fn kind_refusal_enumerates_and_catalog_declares_item_schemas() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     let sid = one_brain_session(&state, "kb").await;
 
     let err = call_err(
@@ -912,7 +951,10 @@ async fn kind_refusal_enumerates_and_catalog_declares_item_schemas() {
 #[tokio::test]
 async fn relearn_section_patch_replaces_one_section_in_place() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     let sid = one_brain_session(&state, "kb").await;
     let body = "# Overview\n\noverview text intact\n\n## Setup\n\nold setup steps\n\n## Usage\n\nusage text intact";
     let id = call(
@@ -1006,7 +1048,10 @@ async fn relearn_section_patch_replaces_one_section_in_place() {
 #[tokio::test]
 async fn expand_chunks_signals_the_remainder() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     let sid = one_brain_session(&state, "kb").await;
     // A long multi-section source doc so the chunker produces many chunks.
     let mut body = String::from("# Doc\n\nintro paragraph with enough words to matter here.\n\n");
@@ -1058,7 +1103,10 @@ async fn expand_chunks_signals_the_remainder() {
 #[tokio::test]
 async fn seed_tier_records_are_exempt_from_needs_evidence() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     let sid = one_brain_session(&state, "kb").await;
 
     // Seed-tier skill with no command evidence → NOT flagged.
@@ -1105,7 +1153,10 @@ async fn seed_tier_records_are_exempt_from_needs_evidence() {
 #[tokio::test]
 async fn supersede_of_a_seed_record_keeps_the_seed_exemption() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::open(home.path()).await.unwrap();
+    let h = std::sync::Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
     let sid = one_brain_session(&state, "kb").await;
 
     // Seed-tier skill, no command evidence → exempt.

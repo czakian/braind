@@ -2,9 +2,9 @@
 //! answerai-colbert-small late-interaction (§5.3), downloaded from
 //! HuggingFace with pinned revisions (supply-chain hygiene, §13.2).
 //!
-//! Model load failure is *degraded mode*, never a crash and never a silent
-//! geometry swap (§5.1): the daemon's open path maps errors here to
-//! `think_degraded`.
+//! Model load failure is a hard error (§5.1: one geometry or none): the
+//! daemon's open path propagates it and refuses to serve rather than fall
+//! back to a different geometry.
 //!
 //! Model configs are hardcoded to match the pinned revisions (§5.1, §13.2).
 //! The integration tests catch any mismatch at load time; since safetensors

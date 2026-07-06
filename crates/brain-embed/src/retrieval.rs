@@ -2,8 +2,7 @@
 //!
 //! Dense cosine top-K over chunks (exact brute force — design-conformant
 //! below ~10k rows, §4) → MaxSim rerank → §5.3 score blend → record-level
-//! envelopes under a token budget with cursor paging, leads, expand views,
-//! and the degraded (no-model) fallback.
+//! envelopes under a token budget with cursor paging, leads, and expand views.
 
 use std::collections::BTreeMap;
 
@@ -45,7 +44,8 @@ const EMBED_BATCH: usize = 64;
 
 impl Index {
     /// Build the search surface. Without an embedder/encoder the index is
-    /// text-only — think_degraded still serves it (§13.2).
+    /// built without vectors — the vector-backfill path (vectors.rs) uses that
+    /// to construct the shell before embedding; `think` requires an embedder.
     pub async fn build(
         records: impl IntoIterator<Item = (BrainId, Record)>,
         embedder: Option<&dyn Embedder>,
@@ -195,7 +195,6 @@ pub struct ThinkResponse {
     pub truncated: bool,
     /// Rank offset to pass back as `offset` for the next page.
     pub next_offset: Option<usize>,
-    pub degraded: bool,
     /// Per-brain coverage: best blended score per attached brain (§5.5 leads).
     pub coverage: BTreeMap<BrainId, f32>,
     /// Present iff the caller named a `focus_brain`.
@@ -336,42 +335,7 @@ pub async fn think(
     let mut ranked: Vec<(usize, f32)> = best.into_values().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    Ok(assemble(index, ranked, args, now, false))
-}
-
-/// Degraded think (§13.2): token-overlap scoring, no model. Same envelope
-/// contract, `degraded: true`.
-pub fn think_degraded(index: &Index, args: &ThinkArgs) -> ThinkResponse {
-    let now = Utc::now();
-    let q_tokens: Vec<String> = args
-        .query
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
-        .collect();
-    let mut ranked: BTreeMap<RecordId, (usize, f32)> = BTreeMap::new();
-    for (i, c) in index.chunks.iter().enumerate() {
-        let Some(r) = index.records.get(&c.record) else {
-            continue;
-        };
-        if !record_visible(r, args, now) {
-            continue;
-        }
-        let text = format!("{} {}", r.title, c.chunk.text).to_lowercase();
-        let hits = q_tokens
-            .iter()
-            .filter(|t| text.contains(*t as &str))
-            .count();
-        let score = hits as f32 / q_tokens.len().max(1) as f32;
-        let entry = ranked.entry(c.record).or_insert((i, f32::NEG_INFINITY));
-        if score > entry.1 {
-            *entry = (i, score);
-        }
-    }
-    let mut ranked: Vec<(usize, f32)> = ranked.into_values().filter(|(_, s)| *s > 0.0).collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-    assemble(index, ranked, args, now, true)
+    Ok(assemble(index, ranked, args, now))
 }
 
 /// Envelope assembly under the token budget (§5.6): best-first until spent,
@@ -381,7 +345,6 @@ fn assemble(
     ranked: Vec<(usize, f32)>,
     args: &ThinkArgs,
     now: DateTime<Utc>,
-    degraded: bool,
 ) -> ThinkResponse {
     let n = args.n.unwrap_or(DEFAULT_N);
     let budget = args.budget_tokens.unwrap_or(DEFAULT_BUDGET);
@@ -472,7 +435,6 @@ fn assemble(
         results,
         truncated,
         next_offset,
-        degraded,
         coverage,
         focus,
     }
@@ -729,20 +691,6 @@ pub fn utility_update(current: f32, outcome: &str, alpha: f32) -> f32 {
         _ => 0.0,
     };
     (1.0 - alpha) * current + alpha * target
-}
-
-/// Convenience for callers that want think with automatic degraded
-/// fallback when no embedder is available.
-pub async fn think_or_degraded(
-    index: &Index,
-    embedder: Option<&dyn Embedder>,
-    encoder: Option<&dyn LateInteractionEncoder>,
-    args: &ThinkArgs,
-) -> Result<ThinkResponse> {
-    match (embedder, encoder) {
-        (Some(e), Some(l)) => think(index, e, l, args).await,
-        _ => Ok(think_degraded(index, args)),
-    }
 }
 
 #[allow(unused)]

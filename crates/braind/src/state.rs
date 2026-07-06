@@ -54,10 +54,11 @@ pub struct AppState {
     pub config: Config,
     pub registry: BrainRegistry,
     pub token: String,
-    /// None = degraded mode (§13.2): model unavailable, think falls back to
-    /// token overlap. Never silently swap geometries (§5.1).
-    pub embedder: Option<Arc<dyn Embedder>>,
-    pub encoder: Option<Arc<dyn LateInteractionEncoder>>,
+    /// The single encoder (§5.1). There is no degraded/no-model state — `open`
+    /// returns Err when candle can't load, and the daemon fails hard rather
+    /// than swap geometries; tests inject a `HashEmbedder` double.
+    pub embedder: Arc<dyn Embedder>,
+    pub encoder: Arc<dyn LateInteractionEncoder>,
     sessions: RwLock<BTreeMap<String, Session>>,
     /// Index cache keyed by attach-set signature + brain versions.
     index_cache: RwLock<Option<(String, Arc<Index>)>>,
@@ -65,14 +66,16 @@ pub struct AppState {
     job_tokens: RwLock<BTreeMap<String, JobScope>>,
     /// Persistent chunk vectors keyed by (model, content hash) — rebuilds
     /// only embed new content; the cosine gates read stable vectors (§4).
-    vector_cache: Option<Mutex<VectorCache>>,
+    vector_cache: Mutex<VectorCache>,
 }
 
 impl AppState {
     pub async fn open(home: impl AsRef<Path>) -> Result<Arc<Self>> {
         let home = home.as_ref().to_path_buf();
         let config = load_config(&home)?;
-        let (embedder, encoder) = open_embed(&home, &config).await;
+        // No encoder → Err (fail hard, §5.1): main exits rather than serve
+        // without the one geometry. There is no degraded fallback.
+        let (embedder, encoder) = open_embed(&home, &config).await?;
         Self::build(home, config, embedder, encoder).await
     }
 
@@ -89,25 +92,23 @@ impl AppState {
     ) -> Result<Arc<Self>> {
         let home = home.as_ref().to_path_buf();
         let config = load_config(&home)?;
-        Self::build(home, config, Some(embedder), Some(encoder)).await
+        Self::build(home, config, embedder, encoder).await
     }
 
     async fn build(
         home: PathBuf,
         config: Config,
-        embedder: Option<Arc<dyn Embedder>>,
-        encoder: Option<Arc<dyn LateInteractionEncoder>>,
+        embedder: Arc<dyn Embedder>,
+        encoder: Arc<dyn LateInteractionEncoder>,
     ) -> Result<Arc<Self>> {
         let registry = BrainRegistry::open(home.join("brains")).await?;
         let token = load_or_create_token(&home)?;
         let sessions = load_sessions(&home)?;
-        let vector_cache = embedder.as_ref().map(|e| {
-            let pin = e.id();
-            Mutex::new(VectorCache::open(
-                &home.join("vectors"),
-                &format!("{}@{}", pin.model, pin.revision),
-            ))
-        });
+        let pin = embedder.id();
+        let vector_cache = Mutex::new(VectorCache::open(
+            &home.join("vectors"),
+            &format!("{}@{}", pin.model, pin.revision),
+        ));
         Ok(Arc::new(Self {
             home,
             config,
@@ -236,36 +237,23 @@ impl AppState {
                 records.push((name.clone(), r));
             }
         }
-        let idx = match (
-            &self.vector_cache,
-            self.embedder.as_deref(),
-            self.encoder.as_deref(),
-        ) {
-            (Some(cache), Some(e), Some(enc)) => {
-                let mut cache = cache.lock().await;
-                let (idx, texts) = build_index_cached(records, e, enc, &mut cache)
+        let idx = {
+            let mut cache = self.vector_cache.lock().await;
+            let (idx, texts) =
+                build_index_cached(records, &*self.embedder, &*self.encoder, &mut cache)
                     .await
                     .map_err(|e| BrainError::InvalidConfig(format!("index build: {e}")))?;
-                if let Err(err) = cache.flush(texts.iter()) {
-                    tracing::warn!("vector cache flush failed (rebuild cost only): {err}");
-                }
-                Arc::new(idx)
+            if let Err(err) = cache.flush(texts.iter()) {
+                tracing::warn!("vector cache flush failed (rebuild cost only): {err}");
             }
-            (_, e, enc) => Arc::new(
-                Index::build(records, e, enc)
-                    .await
-                    .map_err(|e| BrainError::InvalidConfig(format!("index build: {e}")))?,
-            ),
+            Arc::new(idx)
         };
         *self.index_cache.write().await = Some((sig, Arc::clone(&idx)));
         Ok(idx)
     }
 }
 
-type EmbedPair = (
-    Option<Arc<dyn Embedder>>,
-    Option<Arc<dyn LateInteractionEncoder>>,
-);
+type EmbedPair = (Arc<dyn Embedder>, Arc<dyn LateInteractionEncoder>);
 
 /// Read `<home>/config.toml` (defaulting when absent) after ensuring the
 /// state dir exists — shared by `open` and the test-only `open_with_embedder`.
@@ -277,19 +265,17 @@ fn load_config(home: &Path) -> Result<Config> {
     }
 }
 
-/// Select the embedding backend (PLAN 2.1–2.3). Failure to load a real
-/// model is *degraded*, never a crash and never a silent geometry swap.
-async fn open_embed(home: &Path, config: &Config) -> EmbedPair {
-    // Candle is the only real backend (there is no hash option — §5.1: mixed
-    // encoder geometries corrupt retrieval). When its models can't load the
-    // daemon degrades to lexical (no vectors written), never a geometry swap.
+/// Select the embedding backend (PLAN 2.1–2.3). Candle is the only backend
+/// (§5.1: mixed geometries corrupt retrieval); a load failure is a hard Err,
+/// never a degraded fallback.
+async fn open_embed(home: &Path, config: &Config) -> Result<EmbedPair> {
     match config.embed.backend {
         EmbedBackend::Candle => open_candle(home, config).await,
     }
 }
 
 #[cfg(feature = "candle")]
-async fn open_candle(home: &Path, config: &Config) -> EmbedPair {
+async fn open_candle(home: &Path, config: &Config) -> Result<EmbedPair> {
     let cache = config
         .embed
         .model_cache
@@ -297,18 +283,21 @@ async fn open_candle(home: &Path, config: &Config) -> EmbedPair {
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("models"));
     match brain_embed::candle_embed::load(&cache, config.embed.device.as_deref()).await {
-        Ok(m) => (Some(m.embedder), Some(m.encoder)),
-        Err(e) => {
-            tracing::warn!("candle models unavailable ({e}); think degrades (§13.2)");
-            (None, None)
-        }
+        Ok(m) => Ok((m.embedder, m.encoder)),
+        Err(e) => Err(BrainError::InvalidConfig(format!(
+            "candle models unavailable ({e}) — refusing to serve without an encoder (§5.1). \
+             Ensure the models load ([embed] device/model_cache), or rebuild."
+        ))),
     }
 }
 
 #[cfg(not(feature = "candle"))]
-async fn open_candle(_home: &Path, _config: &Config) -> EmbedPair {
-    tracing::warn!("config wants embed.backend=candle but this daemon was built without the `candle` feature; think degrades (§13.2)");
-    (None, None)
+async fn open_candle(_home: &Path, _config: &Config) -> Result<EmbedPair> {
+    Err(BrainError::InvalidConfig(
+        "built without the `candle` feature — no encoder available (§5.1). Rebuild with \
+         --features candle,cuda (GPU) or --features candle (CPU)."
+            .into(),
+    ))
 }
 
 fn load_or_create_token(home: &Path) -> Result<String> {

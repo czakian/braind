@@ -232,8 +232,7 @@ pub struct BrainManifest {
     /// Top tags by record count, descending, capped at 10.
     pub top_tags: Vec<(String, usize)>,
     /// Mean dense embedding of live "title + body-first-line" per record;
-    /// None in degraded mode — centroid ranking requires a live embedder
-    /// (§5.5, §13.2). Never stored when the embedder is absent.
+    /// None only when the brain has no live records (§5.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub centroid: Option<Vec<f32>>,
     /// Encoder that produced the centroid; must match the query encoder for

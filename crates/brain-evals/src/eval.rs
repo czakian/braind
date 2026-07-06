@@ -1,8 +1,8 @@
-//! Per-query eval runner: think vs think_degraded, metric computation (§2.10).
+//! Per-query eval runner: think + metric computation (§2.10).
 
 use std::collections::{HashMap, HashSet};
 
-use brain_embed::retrieval::{think, think_degraded, Index, ThinkArgs};
+use brain_embed::retrieval::{think, Index, ThinkArgs};
 use brain_embed::{Embedder, LateInteractionEncoder};
 use serde::Serialize;
 
@@ -16,10 +16,6 @@ pub struct QueryResult {
     pub recall_10: f64,
     pub mrr: f64,
     pub ndcg_10: f64,
-    pub deg_recall_5: f64,
-    pub deg_recall_10: f64,
-    pub deg_mrr: f64,
-    pub deg_ndcg_10: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -30,21 +26,14 @@ pub struct AggMetrics {
     pub ndcg_10: f64,
 }
 
-pub fn agg(results: &[QueryResult]) -> (AggMetrics, AggMetrics) {
+pub fn agg(results: &[QueryResult]) -> AggMetrics {
     let n = results.len() as f64;
-    let hash = AggMetrics {
+    AggMetrics {
         recall_5: results.iter().map(|r| r.recall_5).sum::<f64>() / n,
         recall_10: results.iter().map(|r| r.recall_10).sum::<f64>() / n,
         mrr: results.iter().map(|r| r.mrr).sum::<f64>() / n,
         ndcg_10: results.iter().map(|r| r.ndcg_10).sum::<f64>() / n,
-    };
-    let degraded = AggMetrics {
-        recall_5: results.iter().map(|r| r.deg_recall_5).sum::<f64>() / n,
-        recall_10: results.iter().map(|r| r.deg_recall_10).sum::<f64>() / n,
-        mrr: results.iter().map(|r| r.deg_mrr).sum::<f64>() / n,
-        ndcg_10: results.iter().map(|r| r.deg_ndcg_10).sum::<f64>() / n,
-    };
-    (hash, degraded)
+    }
 }
 
 /// Relevant entry from queries.jsonl.
@@ -95,31 +84,18 @@ pub async fn run_query(
     let grades: HashMap<&str, u8> = grades_owned.iter().map(|(k, &v)| (k.as_str(), v)).collect();
     let relevant_stems: HashSet<&str> = grades_owned.keys().map(|s| s.as_str()).collect();
 
-    // Hash embedder path.
-    let hash_titles: Vec<String> = match think(index, embedder, encoder, &args).await {
+    let titles: Vec<String> = match think(index, embedder, encoder, &args).await {
         Ok(resp) => resp.results.into_iter().map(|e| e.title).collect(),
         Err(_) => vec![],
     };
-    let hash_stems = titles_to_stems(&hash_titles, title_to_stem);
-
-    // Degraded (token-overlap) path.
-    let deg_titles: Vec<String> = think_degraded(index, &args)
-        .results
-        .into_iter()
-        .map(|e| e.title)
-        .collect();
-    let deg_stems = titles_to_stems(&deg_titles, title_to_stem);
+    let stems = titles_to_stems(&titles, title_to_stem);
 
     QueryResult {
         id: spec.id.clone(),
         query: spec.query.clone(),
-        recall_5: recall_at_k(&hash_stems, &relevant_stems, 5),
-        recall_10: recall_at_k(&hash_stems, &relevant_stems, 10),
-        mrr: mrr(&hash_stems, &relevant_stems),
-        ndcg_10: ndcg_at_k(&hash_stems, &grades, 10),
-        deg_recall_5: recall_at_k(&deg_stems, &relevant_stems, 5),
-        deg_recall_10: recall_at_k(&deg_stems, &relevant_stems, 10),
-        deg_mrr: mrr(&deg_stems, &relevant_stems),
-        deg_ndcg_10: ndcg_at_k(&deg_stems, &grades, 10),
+        recall_5: recall_at_k(&stems, &relevant_stems, 5),
+        recall_10: recall_at_k(&stems, &relevant_stems, 10),
+        mrr: mrr(&stems, &relevant_stems),
+        ndcg_10: ndcg_at_k(&stems, &grades, 10),
     }
 }

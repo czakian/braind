@@ -135,7 +135,8 @@ impl AppState {
             JobScope {
                 job: job.to_string(),
                 brains,
-                expires_at: chrono::Utc::now() + chrono::Duration::from_std(ttl).unwrap_or(chrono::Duration::minutes(15)),
+                expires_at: chrono::Utc::now()
+                    + chrono::Duration::from_std(ttl).unwrap_or(chrono::Duration::minutes(15)),
             },
         );
         token
@@ -164,7 +165,11 @@ impl AppState {
         self.sessions.read().await.get(id).cloned()
     }
 
-    pub async fn create_session(&self, brains: Vec<BrainId>, write_target: BrainId) -> Result<Session> {
+    pub async fn create_session(
+        &self,
+        brains: Vec<BrainId>,
+        write_target: BrainId,
+    ) -> Result<Session> {
         let session = Session {
             id: format!("s_{}", ulid::Ulid::new()),
             brains,
@@ -231,7 +236,11 @@ impl AppState {
                 records.push((name.clone(), r));
             }
         }
-        let idx = match (&self.vector_cache, self.embedder.as_deref(), self.encoder.as_deref()) {
+        let idx = match (
+            &self.vector_cache,
+            self.embedder.as_deref(),
+            self.encoder.as_deref(),
+        ) {
             (Some(cache), Some(e), Some(enc)) => {
                 let mut cache = cache.lock().await;
                 let (idx, texts) = build_index_cached(records, e, enc, &mut cache)
@@ -253,7 +262,10 @@ impl AppState {
     }
 }
 
-type EmbedPair = (Option<Arc<dyn Embedder>>, Option<Arc<dyn LateInteractionEncoder>>);
+type EmbedPair = (
+    Option<Arc<dyn Embedder>>,
+    Option<Arc<dyn LateInteractionEncoder>>,
+);
 
 /// Read `<home>/config.toml` (defaulting when absent) after ensuring the
 /// state dir exists — shared by `open` and the test-only `open_with_embedder`.

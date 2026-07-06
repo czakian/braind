@@ -22,7 +22,10 @@ pub fn cadence_duration(cadence: &str) -> Option<Duration> {
         "hourly" => Some(Duration::from_secs(3600)),
         "daily" | "nightly" => Some(Duration::from_secs(86_400)),
         "weekly" => Some(Duration::from_secs(7 * 86_400)),
-        s => s.strip_suffix('s').and_then(|n| n.parse().ok()).map(Duration::from_secs),
+        s => s
+            .strip_suffix('s')
+            .and_then(|n| n.parse().ok())
+            .map(Duration::from_secs),
     }
 }
 
@@ -35,7 +38,9 @@ pub async fn job_prompt(state: &Arc<AppState>, task: &str) -> String {
                 if let Some(r) = records.iter().find(|r| {
                     r.kind == Kind::Skill
                         && !r.tombstone
-                        && r.topics.iter().any(|t| t == &format!("toolbox/jobs/{task}"))
+                        && r.topics
+                            .iter()
+                            .any(|t| t == &format!("toolbox/jobs/{task}"))
                 }) {
                     return r.body.clone();
                 }
@@ -61,9 +66,14 @@ pub async fn run_job(
     if runner.is_empty() {
         return Ok((false, "no runner configured".into()));
     }
-    let argv: Vec<String> = runner.iter().map(|a| a.replace("{prompt}", prompt)).collect();
+    let argv: Vec<String> = runner
+        .iter()
+        .map(|a| a.replace("{prompt}", prompt))
+        .collect();
     let mut cmd = tokio::process::Command::new(&argv[0]);
-    cmd.args(&argv[1..]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    cmd.args(&argv[1..])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -96,7 +106,10 @@ fn write_job_mcp_config(port: u16, token: &str) -> std::io::Result<tempfile::Nam
             }
         }
     });
-    let mut f = tempfile::Builder::new().prefix("braind-run-").suffix(".json").tempfile()?;
+    let mut f = tempfile::Builder::new()
+        .prefix("braind-run-")
+        .suffix(".json")
+        .tempfile()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -153,11 +166,17 @@ async fn resolve_targets(state: &Arc<AppState>, selector: &str) -> Vec<String> {
 
 /// Brains with a live record updated within `window`; `project_only` narrows to
 /// project-scope brains (active-projects vs active-today, §1b).
-async fn active_brains(state: &Arc<AppState>, window: chrono::Duration, project_only: bool) -> Vec<String> {
+async fn active_brains(
+    state: &Arc<AppState>,
+    window: chrono::Duration,
+    project_only: bool,
+) -> Vec<String> {
     let cutoff = Utc::now() - window;
     let mut out = Vec::new();
     for name in state.registry.list().await {
-        let Ok(brain) = state.registry.get(&name).await else { continue };
+        let Ok(brain) = state.registry.get(&name).await else {
+            continue;
+        };
         if project_only && brain.config.scope != BrainScope::Project {
             continue;
         }
@@ -215,7 +234,11 @@ async fn newest_live_update(brain: &Brain) -> Option<DateTime<Utc>> {
 }
 
 fn last_run_path(state: &Arc<AppState>, job: &str) -> std::path::PathBuf {
-    state.home.join("state").join("maintenance").join(format!("{job}.last"))
+    state
+        .home
+        .join("state")
+        .join("maintenance")
+        .join(format!("{job}.last"))
 }
 
 /// §1d: is `job` due? (Missing/unparseable ledger = due; a future timestamp —
@@ -223,9 +246,16 @@ fn last_run_path(state: &Arc<AppState>, job: &str) -> std::path::PathBuf {
 /// tick and the re-fire-every-restart herd: `tokio::interval` has no memory, so
 /// without this every enabled job re-runs on every daemon restart.
 fn job_is_due(state: &Arc<AppState>, job: &str, period: Duration) -> bool {
-    let Ok(raw) = std::fs::read_to_string(last_run_path(state, job)) else { return true };
-    let Ok(last) = DateTime::parse_from_rfc3339(raw.trim()) else { return true };
-    match Utc::now().signed_duration_since(last.with_timezone(&Utc)).to_std() {
+    let Ok(raw) = std::fs::read_to_string(last_run_path(state, job)) else {
+        return true;
+    };
+    let Ok(last) = DateTime::parse_from_rfc3339(raw.trim()) else {
+        return true;
+    };
+    match Utc::now()
+        .signed_duration_since(last.with_timezone(&Utc))
+        .to_std()
+    {
         Ok(elapsed) => elapsed >= period,
         Err(_) => false, // last_run in the future → not due
     }
@@ -257,7 +287,9 @@ pub async fn process_harvest_once(state: &Arc<AppState>, runner: &[String]) -> u
         }
     };
     let mut processed = 0;
-    let Ok(entries) = std::fs::read_dir(&pending) else { return 0 };
+    let Ok(entries) = std::fs::read_dir(&pending) else {
+        return 0;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -275,8 +307,14 @@ pub async fn process_harvest_once(state: &Arc<AppState>, runner: &[String]) -> u
             return processed;
         }
         let session_id = req.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
-        let transcript = req.get("transcript_path").and_then(|v| v.as_str()).unwrap_or("");
-        let trigger = req.get("trigger").and_then(|v| v.as_str()).unwrap_or("stop");
+        let transcript = req
+            .get("transcript_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let trigger = req
+            .get("trigger")
+            .and_then(|v| v.as_str())
+            .unwrap_or("stop");
         // Scope = the session's attach set when it is still known (§7.3);
         // otherwise the configured default attach set.
         let brains = match state.session_peek(session_id).await {
@@ -372,10 +410,12 @@ pub fn spawn(state: Arc<AppState>) {
                         Arc::clone(map.entry(brain.clone()).or_default())
                     };
                     let _guard = lock.lock().await; // one job per brain at a time
-                    // §3 two-brain grant: target + maintenance-audit (when present).
+                                                    // §3 two-brain grant: target + maintenance-audit (when present).
                     let grant = audit_grant(&state, &brain).await;
-                    let mut prompt =
-                        format!("{}\n\nTarget brain: {brain}.", job_prompt(&state, &name).await);
+                    let mut prompt = format!(
+                        "{}\n\nTarget brain: {brain}.",
+                        job_prompt(&state, &name).await
+                    );
                     if grant.iter().any(|b| b == AUDIT_BRAIN) {
                         prompt.push_str(&audit_directive(&name, &brain));
                     }
@@ -403,7 +443,10 @@ pub fn spawn(state: Arc<AppState>) {
 fn write_report(state: &Arc<AppState>, brain: &str, job: &str, ok: bool, output: &str) {
     let dir = state.home.join("brains").join(brain).join("reports");
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(format!("{}-{job}.md", chrono::Utc::now().format("%Y-%m-%dT%H-%M-%SZ")));
+    let path = dir.join(format!(
+        "{}-{job}.md",
+        chrono::Utc::now().format("%Y-%m-%dT%H-%M-%SZ")
+    ));
     let body = format!(
         "# {job} on {brain}\n\n- outcome: {}\n- at: {}\n\n## Runner output\n\n```\n{output}\n```\n",
         if ok { "ok" } else { "failed" },
@@ -419,8 +462,14 @@ mod tests {
     #[test]
     fn cadences_parse() {
         assert_eq!(cadence_duration("hourly"), Some(Duration::from_secs(3600)));
-        assert_eq!(cadence_duration("nightly"), Some(Duration::from_secs(86_400)));
-        assert_eq!(cadence_duration("weekly"), Some(Duration::from_secs(604_800)));
+        assert_eq!(
+            cadence_duration("nightly"),
+            Some(Duration::from_secs(86_400))
+        );
+        assert_eq!(
+            cadence_duration("weekly"),
+            Some(Duration::from_secs(604_800))
+        );
         assert_eq!(cadence_duration("5s"), Some(Duration::from_secs(5)));
         assert_eq!(cadence_duration("sometimes"), None);
     }

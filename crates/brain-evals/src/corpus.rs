@@ -78,7 +78,16 @@ fn load_file(path: &Path) -> Option<CorpusEntry> {
         return None;
     }
     let kind = kind_from_str(&kind_str);
-    let record = Record::new("eval", kind, &title, body, vec![], 0.8, origin(), Utc::now());
+    let record = Record::new(
+        "eval",
+        kind,
+        &title,
+        body,
+        vec![],
+        0.8,
+        origin(),
+        Utc::now(),
+    );
     Some(CorpusEntry { stem, record })
 }
 

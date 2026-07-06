@@ -97,7 +97,11 @@ fn join_err(e: tokio::task::JoinError) -> BrainError {
 /// Export a brain into `out_dir` (§11.2 layout): manifest.json,
 /// records.jsonl (live), tombstones.jsonl, journal/ (copied segments),
 /// markdown/ (per-topic human audit view).
-pub async fn export_brain(brain: &Brain, out_dir: &Path, opts: &ExportOptions) -> Result<ExportManifest> {
+pub async fn export_brain(
+    brain: &Brain,
+    out_dir: &Path,
+    opts: &ExportOptions,
+) -> Result<ExportManifest> {
     // A reused out_dir must not keep a previous export's artifacts: a repo
     // export over an old host export would leave full-fidelity journal
     // segments behind the §11.2 privacy boundary. Sync fs work, zero
@@ -287,7 +291,10 @@ fn write_markdown(dir: &Path, live: &[Record]) -> Result<()> {
 
     let mut index = String::from("# Export index\n\n| Topic file | Records |\n|---|---|\n");
     for (topic, records) in &by_topic {
-        index.push_str(&format!("| [{topic}.md]({topic}.md) | {} |\n", records.len()));
+        index.push_str(&format!(
+            "| [{topic}.md]({topic}.md) | {} |\n",
+            records.len()
+        ));
         let mut md = format!("# {topic}\n");
         for r in records {
             md.push_str(&format!(
@@ -297,7 +304,11 @@ fn write_markdown(dir: &Path, live: &[Record]) -> Result<()> {
                 r.kind,
                 r.tier,
                 r.confidence,
-                if r.needs_evidence { " · **needs evidence**" } else { "" },
+                if r.needs_evidence {
+                    " · **needs evidence**"
+                } else {
+                    ""
+                },
             ));
             for e in &r.evidence {
                 md.push_str(&format!("- evidence ({:?}): `{}`\n", e.etype, e.reference));
@@ -444,7 +455,8 @@ pub async fn import_brain(
                     ImportMode::Reconcile => true,
                     _ => {
                         (r.tombstone && !local.tombstone)
-                            || ((r.tombstone || !local.tombstone) && r.updated_at > local.updated_at)
+                            || ((r.tombstone || !local.tombstone)
+                                && r.updated_at > local.updated_at)
                     }
                 };
                 if incoming_wins && r != local {
@@ -570,14 +582,23 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
 
         let reg_a = BrainRegistry::open(root_a.path()).await.unwrap();
-        let a = reg_a.create("perf", BrainScope::Global, None).await.unwrap();
+        let a = reg_a
+            .create("perf", BrainScope::Global, None)
+            .await
+            .unwrap();
         let r1 = record("perf", "one", &["rust/async"]);
         let mut r2 = record("perf", "two", &["db/lancedb"]);
         r2.tombstone = true;
-        a.apply(Op::Learn, actor(), None, r1.clone(), Utc::now()).await.unwrap();
-        a.apply(Op::Learn, actor(), None, r2.clone(), Utc::now()).await.unwrap();
+        a.apply(Op::Learn, actor(), None, r1.clone(), Utc::now())
+            .await
+            .unwrap();
+        a.apply(Op::Learn, actor(), None, r2.clone(), Utc::now())
+            .await
+            .unwrap();
 
-        let manifest = export_brain(&a, out.path(), &ExportOptions::default()).await.unwrap();
+        let manifest = export_brain(&a, out.path(), &ExportOptions::default())
+            .await
+            .unwrap();
         assert_eq!(manifest.record_count, 1);
         assert_eq!(manifest.tombstone_count, 1);
         assert!(out.path().join("markdown/INDEX.md").is_file());
@@ -585,8 +606,13 @@ mod tests {
 
         // Import on host B (M3 exit shape): state matches.
         let reg_b = BrainRegistry::open(root_b.path()).await.unwrap();
-        let b = reg_b.create("perf", BrainScope::Global, None).await.unwrap();
-        let rep = import_brain(&b, out.path(), ImportMode::Merge, actor()).await.unwrap();
+        let b = reg_b
+            .create("perf", BrainScope::Global, None)
+            .await
+            .unwrap();
+        let rep = import_brain(&b, out.path(), ImportMode::Merge, actor())
+            .await
+            .unwrap();
         assert_eq!(rep.added, 2);
 
         let live_a: Vec<_> = a.snapshot().await.unwrap().scan().await.unwrap();
@@ -594,7 +620,9 @@ mod tests {
         assert_eq!(live_a, live_b);
 
         // Idempotent: second import is a no-op.
-        let rep2 = import_brain(&b, out.path(), ImportMode::Merge, actor()).await.unwrap();
+        let rep2 = import_brain(&b, out.path(), ImportMode::Merge, actor())
+            .await
+            .unwrap();
         assert_eq!(rep2.added + rep2.updated + rep2.tombstoned, 0);
         assert_eq!(rep2.skipped, 2);
     }
@@ -608,21 +636,35 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let reg = BrainRegistry::open(root.path()).await.unwrap();
         let a = reg.create("perf", BrainScope::Global, None).await.unwrap();
-        a.apply(Op::Learn, actor(), None, record("perf", "one", &["t"]), Utc::now())
+        a.apply(
+            Op::Learn,
+            actor(),
+            None,
+            record("perf", "one", &["t"]),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+
+        export_brain(&a, out.path(), &ExportOptions::default())
             .await
             .unwrap();
-
-        export_brain(&a, out.path(), &ExportOptions::default()).await.unwrap();
         assert!(out.path().join("journal").is_dir());
 
         export_brain(
             &a,
             out.path(),
-            &ExportOptions { audience: Audience::Repo, ..Default::default() },
+            &ExportOptions {
+                audience: Audience::Repo,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
-        assert!(!out.path().join("journal").exists(), "stale host journal survived");
+        assert!(
+            !out.path().join("journal").exists(),
+            "stale host journal survived"
+        );
     }
 
     #[tokio::test]
@@ -633,35 +675,60 @@ mod tests {
 
         let reg_a = BrainRegistry::open(root_a.path()).await.unwrap();
         let reg_b = BrainRegistry::open(root_b.path()).await.unwrap();
-        let a = reg_a.create("perf", BrainScope::Global, None).await.unwrap();
-        let b = reg_b.create("perf", BrainScope::Global, None).await.unwrap();
+        let a = reg_a
+            .create("perf", BrainScope::Global, None)
+            .await
+            .unwrap();
+        let b = reg_b
+            .create("perf", BrainScope::Global, None)
+            .await
+            .unwrap();
 
         let base = record("perf", "shared", &[]);
-        a.apply(Op::Learn, actor(), None, base.clone(), Utc::now()).await.unwrap();
+        a.apply(Op::Learn, actor(), None, base.clone(), Utc::now())
+            .await
+            .unwrap();
         // B has an older copy…
         let mut older = base.clone();
         older.body = "older local edit".into();
         older.updated_at = base.updated_at - chrono::Duration::days(1);
-        b.apply(Op::Learn, actor(), None, older, Utc::now()).await.unwrap();
+        b.apply(Op::Learn, actor(), None, older, Utc::now())
+            .await
+            .unwrap();
         // …and A's copy was freshly edited.
         let mut newer = base.clone();
         newer.body = "newer remote edit".into();
         newer.updated_at = base.updated_at + chrono::Duration::days(1);
-        a.apply(Op::Relearn, actor(), None, newer.clone(), Utc::now()).await.unwrap();
+        a.apply(Op::Relearn, actor(), None, newer.clone(), Utc::now())
+            .await
+            .unwrap();
 
-        export_brain(&a, out.path(), &ExportOptions::default()).await.unwrap();
-        let rep = import_brain(&b, out.path(), ImportMode::Merge, actor()).await.unwrap();
+        export_brain(&a, out.path(), &ExportOptions::default())
+            .await
+            .unwrap();
+        let rep = import_brain(&b, out.path(), ImportMode::Merge, actor())
+            .await
+            .unwrap();
         assert_eq!(rep.updated, 1);
-        assert_eq!(b.get(base.id).await.unwrap().unwrap().body, "newer remote edit");
+        assert_eq!(
+            b.get(base.id).await.unwrap().unwrap().body,
+            "newer remote edit"
+        );
 
         // Tombstone on A wins over B's live record even if B's is newer.
         let mut dead = newer.clone();
         dead.tombstone = true;
         dead.updated_at = newer.updated_at - chrono::Duration::hours(1);
-        a.apply(Op::Forget, actor(), None, dead, Utc::now()).await.unwrap();
+        a.apply(Op::Forget, actor(), None, dead, Utc::now())
+            .await
+            .unwrap();
         let out2 = tempfile::tempdir().unwrap();
-        export_brain(&a, out2.path(), &ExportOptions::default()).await.unwrap();
-        import_brain(&b, out2.path(), ImportMode::Merge, actor()).await.unwrap();
+        export_brain(&a, out2.path(), &ExportOptions::default())
+            .await
+            .unwrap();
+        import_brain(&b, out2.path(), ImportMode::Merge, actor())
+            .await
+            .unwrap();
         assert!(b.get(base.id).await.unwrap().unwrap().tombstone);
     }
 
@@ -681,17 +748,29 @@ mod tests {
             expect: None,
             interactive_ok: false,
         });
-        brain.apply(Op::Learn, actor(), None, public.clone(), Utc::now()).await.unwrap();
-        brain.apply(Op::Learn, actor(), None, private.clone(), Utc::now()).await.unwrap();
+        brain
+            .apply(Op::Learn, actor(), None, public.clone(), Utc::now())
+            .await
+            .unwrap();
+        brain
+            .apply(Op::Learn, actor(), None, private.clone(), Utc::now())
+            .await
+            .unwrap();
 
         let manifest = export_brain(
             &brain,
             out.path(),
-            &ExportOptions { audience: Audience::Repo, ..Default::default() },
+            &ExportOptions {
+                audience: Audience::Repo,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
-        assert_eq!(manifest.record_count, 1, "transcript-derived record must be excluded");
+        assert_eq!(
+            manifest.record_count, 1,
+            "transcript-derived record must be excluded"
+        );
         // Repo exports also omit the journal (full record states inside).
         assert!(!out.path().join("journal").exists());
         let live = read_jsonl(&out.path().join("records.jsonl")).unwrap();
@@ -708,18 +787,30 @@ mod tests {
         let mut seed = record("kb", "seed doc", &[]);
         seed.tier = Tier::Seed;
         let learned = record("kb", "learned later", &[]);
-        brain.apply(Op::Learn, actor(), None, seed.clone(), Utc::now()).await.unwrap();
-        brain.apply(Op::Learn, actor(), None, learned, Utc::now()).await.unwrap();
+        brain
+            .apply(Op::Learn, actor(), None, seed.clone(), Utc::now())
+            .await
+            .unwrap();
+        brain
+            .apply(Op::Learn, actor(), None, learned, Utc::now())
+            .await
+            .unwrap();
 
         let manifest = export_brain(
             &brain,
             out.path(),
-            &ExportOptions { tier: TierFilter::SeedOnly, ..Default::default() },
+            &ExportOptions {
+                tier: TierFilter::SeedOnly,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
         assert_eq!(manifest.record_count, 1);
-        assert_eq!(read_jsonl(&out.path().join("records.jsonl")).unwrap()[0].id, seed.id);
+        assert_eq!(
+            read_jsonl(&out.path().join("records.jsonl")).unwrap()[0].id,
+            seed.id
+        );
     }
 
     /// §11.2 split layout: per-record files, deterministic manifest,
@@ -731,12 +822,19 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
 
         let reg_a = BrainRegistry::open(root_a.path()).await.unwrap();
-        let a = reg_a.create("ebpf", BrainScope::Global, None).await.unwrap();
+        let a = reg_a
+            .create("ebpf", BrainScope::Global, None)
+            .await
+            .unwrap();
         let r1 = record("ebpf", "one", &["probes"]);
         let mut r2 = record("ebpf", "two", &["maps"]);
         r2.tombstone = true;
-        a.apply(Op::Learn, actor(), None, r1.clone(), Utc::now()).await.unwrap();
-        a.apply(Op::Learn, actor(), None, r2.clone(), Utc::now()).await.unwrap();
+        a.apply(Op::Learn, actor(), None, r1.clone(), Utc::now())
+            .await
+            .unwrap();
+        a.apply(Op::Learn, actor(), None, r2.clone(), Utc::now())
+            .await
+            .unwrap();
 
         let opts = ExportOptions {
             audience: Audience::Repo,
@@ -745,14 +843,20 @@ mod tests {
         };
         export_brain(&a, out.path(), &opts).await.unwrap();
         assert!(out.path().join(format!("records/{}.json", r1.id)).is_file());
-        assert!(out.path().join(format!("tombstones/{}.json", r2.id)).is_file());
+        assert!(out
+            .path()
+            .join(format!("tombstones/{}.json", r2.id))
+            .is_file());
         assert!(!out.path().join("records.jsonl").exists());
 
         // Determinism: exporting again with no changes is byte-identical.
         let before_manifest = fs::read(out.path().join("manifest.json")).unwrap();
         let before_r1 = fs::read(out.path().join(format!("records/{}.json", r1.id))).unwrap();
         export_brain(&a, out.path(), &opts).await.unwrap();
-        assert_eq!(before_manifest, fs::read(out.path().join("manifest.json")).unwrap());
+        assert_eq!(
+            before_manifest,
+            fs::read(out.path().join("manifest.json")).unwrap()
+        );
         assert_eq!(
             before_r1,
             fs::read(out.path().join(format!("records/{}.json", r1.id))).unwrap()
@@ -764,10 +868,17 @@ mod tests {
 
         // Round trip: import reads the split layout.
         let reg_b = BrainRegistry::open(root_b.path()).await.unwrap();
-        let b = reg_b.create("ebpf", BrainScope::Global, None).await.unwrap();
-        let rep = import_brain(&b, out.path(), ImportMode::Merge, actor()).await.unwrap();
+        let b = reg_b
+            .create("ebpf", BrainScope::Global, None)
+            .await
+            .unwrap();
+        let rep = import_brain(&b, out.path(), ImportMode::Merge, actor())
+            .await
+            .unwrap();
         assert_eq!(rep.added, 2);
-        let rep2 = import_brain(&b, out.path(), ImportMode::Merge, actor()).await.unwrap();
+        let rep2 = import_brain(&b, out.path(), ImportMode::Merge, actor())
+            .await
+            .unwrap();
         assert_eq!(rep2.skipped, 2);
     }
 
@@ -783,11 +894,16 @@ mod tests {
         let reg_a = BrainRegistry::open(root_a.path()).await.unwrap();
         let a = reg_a.create("s3", BrainScope::Global, None).await.unwrap();
         let base = record("s3", "multipart threshold", &["upload"]);
-        a.apply(Op::Learn, actor(), None, base.clone(), Utc::now()).await.unwrap();
+        a.apply(Op::Learn, actor(), None, base.clone(), Utc::now())
+            .await
+            .unwrap();
         export_brain(
             &a,
             out.path(),
-            &ExportOptions { layout: Layout::Split, ..Default::default() },
+            &ExportOptions {
+                layout: Layout::Split,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -799,12 +915,18 @@ mod tests {
         let mut newer_local = base.clone();
         newer_local.body = "local edit the human rejected in git".into();
         newer_local.updated_at = base.updated_at + chrono::Duration::days(1);
-        b.apply(Op::Learn, actor(), None, newer_local, Utc::now()).await.unwrap();
+        b.apply(Op::Learn, actor(), None, newer_local, Utc::now())
+            .await
+            .unwrap();
         let local_only = record("s3", "not yet shared", &["local"]);
-        b.apply(Op::Learn, actor(), None, local_only.clone(), Utc::now()).await.unwrap();
+        b.apply(Op::Learn, actor(), None, local_only.clone(), Utc::now())
+            .await
+            .unwrap();
 
         // Merge would keep the newer local edit; reconcile must not.
-        let rep = import_brain(&b, out.path(), ImportMode::Reconcile, actor()).await.unwrap();
+        let rep = import_brain(&b, out.path(), ImportMode::Reconcile, actor())
+            .await
+            .unwrap();
         assert_eq!(rep.updated, 1);
         assert_eq!(b.get(base.id).await.unwrap().unwrap().body, "body");
         // Local-only record survives (Replace would have tombstoned it).
@@ -828,14 +950,24 @@ mod tests {
         r.utility = 0.75;
         r.access_count = 9;
         r.last_verified_at = Some(Utc::now());
-        a.apply(Op::Learn, actor(), None, r.clone(), Utc::now()).await.unwrap();
-        assert_eq!(a.get(r.id).await.unwrap().unwrap().utility, 0.75, "store keeps telemetry");
+        a.apply(Op::Learn, actor(), None, r.clone(), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            a.get(r.id).await.unwrap().unwrap().utility,
+            0.75,
+            "store keeps telemetry"
+        );
 
         // Repo export: the checked-in file must carry zeroed telemetry.
         export_brain(
             &a,
             out.path(),
-            &ExportOptions { audience: Audience::Repo, layout: Layout::Split, ..Default::default() },
+            &ExportOptions {
+                audience: Audience::Repo,
+                layout: Layout::Split,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -845,7 +977,10 @@ mod tests {
         .unwrap();
         assert_eq!(stored.utility, 0.0, "utility stripped on repo export");
         assert_eq!(stored.access_count, 0, "access_count stripped");
-        assert!(stored.last_verified_at.is_none(), "last_verified_at stripped");
+        assert!(
+            stored.last_verified_at.is_none(),
+            "last_verified_at stripped"
+        );
         assert_eq!(stored.body, "body", "knowledge fields intact");
 
         // Host B holds the same record id with its OWN telemetry and an older
@@ -856,13 +991,23 @@ mod tests {
         local.body = "B's older body".into();
         local.utility = 0.5;
         local.access_count = 3;
-        b.apply(Op::Learn, actor(), None, local, Utc::now()).await.unwrap();
+        b.apply(Op::Learn, actor(), None, local, Utc::now())
+            .await
+            .unwrap();
 
-        import_brain(&b, out.path(), ImportMode::Reconcile, actor()).await.unwrap();
+        import_brain(&b, out.path(), ImportMode::Reconcile, actor())
+            .await
+            .unwrap();
 
         let got = b.get(r.id).await.unwrap().unwrap();
-        assert_eq!(got.body, "body", "knowledge (body) taken from the checked-in file");
-        assert_eq!(got.utility, 0.5, "local utility preserved, not clobbered to 0");
+        assert_eq!(
+            got.body, "body",
+            "knowledge (body) taken from the checked-in file"
+        );
+        assert_eq!(
+            got.utility, 0.5,
+            "local utility preserved, not clobbered to 0"
+        );
         assert_eq!(got.access_count, 3, "local access_count preserved");
         assert!(
             got.last_verified_at.is_none(),

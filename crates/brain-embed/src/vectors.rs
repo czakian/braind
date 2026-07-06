@@ -38,7 +38,13 @@ fn key_of(text: &str) -> Key {
 fn model_slug(model: &str) -> String {
     model
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect()
 }
 
@@ -220,7 +226,16 @@ mod tests {
     fn rec(title: &str, body: &str) -> (BrainId, Record) {
         (
             "perf".to_string(),
-            Record::new("perf", Kind::Fact, title, body, vec![], 0.8, Origin::default(), Utc::now()),
+            Record::new(
+                "perf",
+                Kind::Fact,
+                title,
+                body,
+                vec![],
+                0.8,
+                Origin::default(),
+                Utc::now(),
+            ),
         )
     }
 
@@ -230,10 +245,14 @@ mod tests {
         let e = HashEmbedder::new(32);
         let mut cache = VectorCache::open(dir.path(), "braind/hash-embed@v1");
 
-        let (idx, texts) =
-            build_index_cached(vec![rec("a", "alpha body"), rec("b", "beta body")], &e, &e, &mut cache)
-                .await
-                .unwrap();
+        let (idx, texts) = build_index_cached(
+            vec![rec("a", "alpha body"), rec("b", "beta body")],
+            &e,
+            &e,
+            &mut cache,
+        )
+        .await
+        .unwrap();
         assert_eq!(cache.len(), 2);
         assert!(idx.chunks.iter().all(|c| !c.dense.is_empty()));
         cache.flush(texts.iter()).unwrap();
@@ -257,10 +276,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let e = HashEmbedder::new(32);
         let mut cache = VectorCache::open(dir.path(), "m@1");
-        let (_, texts) =
-            build_index_cached(vec![rec("a", "alpha"), rec("b", "beta")], &e, &e, &mut cache)
-                .await
-                .unwrap();
+        let (_, texts) = build_index_cached(
+            vec![rec("a", "alpha"), rec("b", "beta")],
+            &e,
+            &e,
+            &mut cache,
+        )
+        .await
+        .unwrap();
         cache.flush(texts.iter()).unwrap();
         assert_eq!(cache.len(), 2);
 

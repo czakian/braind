@@ -17,6 +17,6 @@ pub mod taxonomy;
 
 pub use error::{BrainError, Result};
 pub use record::{
-    BrainId, Evidence, EvidenceType, Kind, KindSemantics, Link, LinkRel, Origin, Record,
-    RecordId, RecordRef, Tier,
+    BrainId, Evidence, EvidenceType, Kind, KindSemantics, Link, LinkRel, Origin, Record, RecordId,
+    RecordRef, Tier,
 };

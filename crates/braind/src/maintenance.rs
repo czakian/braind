@@ -12,7 +12,9 @@ use brain_core::brain::Brain;
 use brain_core::config::BrainManifest;
 use brain_core::error::{BrainError, Result};
 use brain_core::journal::{Actor, Op};
-use brain_core::record::{Evidence, EvidenceType, Kind, Link, LinkRel, Origin, Record, RecordId, RecordRef, Tier};
+use brain_core::record::{
+    Evidence, EvidenceType, Kind, Link, LinkRel, Origin, Record, RecordId, RecordRef, Tier,
+};
 use brain_core::store::Snapshot;
 use brain_core::taxonomy::{Taxonomy, Term};
 use brain_embed::Embedder;
@@ -56,16 +58,26 @@ type CorpusScanResult = (Vec<Record>, Vec<(usize, LinkRel, String)>, usize, usiz
 /// Centroid = mean of dense embeddings of "title + body-first-line" per live
 /// record using `embedder` when Some; None in degraded mode (§13.2).
 /// Writes atomically to `<brain_dir>/manifest.json`.
-pub async fn refresh_manifest(brain: &Brain, embedder: Option<&dyn Embedder>) -> Result<BrainManifest> {
+pub async fn refresh_manifest(
+    brain: &Brain,
+    embedder: Option<&dyn Embedder>,
+) -> Result<BrainManifest> {
     let snap = brain.snapshot().await?;
     let all = snap.scan().await?;
-    let live: Vec<&Record> = all.iter().filter(|r| !r.tombstone && r.superseded_by.is_none()).collect();
+    let live: Vec<&Record> = all
+        .iter()
+        .filter(|r| !r.tombstone && r.superseded_by.is_none())
+        .collect();
 
     let mut topic_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
     for r in &live {
-        for t in &r.topics { *topic_counts.entry(t.clone()).or_default() += 1; }
-        for t in &r.tags   { *tag_counts.entry(t.clone()).or_default() += 1; }
+        for t in &r.topics {
+            *topic_counts.entry(t.clone()).or_default() += 1;
+        }
+        for t in &r.tags {
+            *tag_counts.entry(t.clone()).or_default() += 1;
+        }
     }
     let top10 = |counts: BTreeMap<String, usize>| -> Vec<(String, usize)> {
         let mut v: Vec<_> = counts.into_iter().collect();
@@ -75,7 +87,8 @@ pub async fn refresh_manifest(brain: &Brain, embedder: Option<&dyn Embedder>) ->
     };
 
     let (centroid, encoder) = if let Some(emb) = embedder {
-        let texts: Vec<String> = live.iter()
+        let texts: Vec<String> = live
+            .iter()
             .map(|r| format!("{} {}", r.title, r.body.split('\n').next().unwrap_or("")))
             .collect();
         if texts.is_empty() {
@@ -87,9 +100,13 @@ pub async fn refresh_manifest(brain: &Brain, embedder: Option<&dyn Embedder>) ->
                     let n = vecs.len() as f32;
                     let mut acc = vec![0.0f32; dim];
                     for v in &vecs {
-                        for (a, x) in acc.iter_mut().zip(v) { *a += x; }
+                        for (a, x) in acc.iter_mut().zip(v) {
+                            *a += x;
+                        }
                     }
-                    for x in &mut acc { *x /= n; }
+                    for x in &mut acc {
+                        *x /= n;
+                    }
                     (Some(acc), Some(emb.id().clone()))
                 }
                 _ => (None, None),
@@ -147,10 +164,21 @@ pub async fn maintenance(state: &Arc<AppState>, args: &Value) -> Result<Value> {
         .get("task")
         .and_then(Value::as_str)
         .ok_or_else(|| BrainError::InvalidConfig("task required".into()))?;
-    let op = args.get("op").and_then(Value::as_str).unwrap_or("candidates");
+    let op = args
+        .get("op")
+        .and_then(Value::as_str)
+        .unwrap_or("candidates");
     match op {
         "candidates" => candidates(state, brain_name, task).await,
-        "apply" => apply(state, brain_name, task, args.get("payload").cloned().unwrap_or(json!({}))).await,
+        "apply" => {
+            apply(
+                state,
+                brain_name,
+                task,
+                args.get("payload").cloned().unwrap_or(json!({})),
+            )
+            .await
+        }
         other => Err(BrainError::InvalidConfig(format!("unknown op {other:?}"))),
     }
 }
@@ -160,7 +188,10 @@ async fn candidates(state: &Arc<AppState>, brain_name: &str, task: &str) -> Resu
     let snap = brain.snapshot().await?;
     let all = snap.scan().await?;
     let now = Utc::now();
-    let live: Vec<&Record> = all.iter().filter(|r| !r.tombstone && r.superseded_by.is_none()).collect();
+    let live: Vec<&Record> = all
+        .iter()
+        .filter(|r| !r.tombstone && r.superseded_by.is_none())
+        .collect();
 
     let brief = |r: &Record| {
         json!({
@@ -229,13 +260,22 @@ async fn candidates(state: &Arc<AppState>, brain_name: &str, task: &str) -> Resu
                         .collect()
                 }
                 None => {
-                    let mut clusters: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
+                    let mut clusters: std::collections::BTreeMap<String, Vec<Value>> =
+                        Default::default();
                     for r in &live {
-                        let key: String =
-                            r.title.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+                        let key: String = r
+                            .title
+                            .to_lowercase()
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
                         clusters.entry(key).or_default().push(brief(r));
                     }
-                    clusters.into_values().filter(|v| v.len() > 1).map(Value::Array).collect()
+                    clusters
+                        .into_values()
+                        .filter(|v| v.len() > 1)
+                        .map(Value::Array)
+                        .collect()
                 }
             };
             json!({"task": "dedupe", "clusters": c})
@@ -251,26 +291,33 @@ async fn candidates(state: &Arc<AppState>, brain_name: &str, task: &str) -> Resu
                 .copied()
                 .collect();
             c.sort_by_key(|r| std::cmp::Reverse(r.access_count));
-            let c: Vec<Value> = c.iter().map(|r| {
-                let mut b = brief(r);
-                b["evidence"] = serde_json::to_value(&r.evidence).unwrap_or(Value::Null);
-                // §13.2 provenance gate, made explicit for runner prompts:
-                // command evidence splits by the server-maintained
-                // `interactive_ok` blessing. Blessed commands may re-run
-                // unattended in the sandbox; unblessed ones verify passively
-                // until a human blesses them. Files/URLs verify passively
-                // as before and are listed in neither bucket.
-                let (blessed, unblessed): (Vec<&Evidence>, Vec<&Evidence>) = r
-                    .evidence
-                    .iter()
-                    .filter(|e| e.etype == EvidenceType::Command)
-                    .partition(|e| e.interactive_ok);
-                b["sandbox_eligible"] =
-                    json!(blessed.iter().map(|e| e.reference.clone()).collect::<Vec<_>>());
-                b["passive_only"] =
-                    json!(unblessed.iter().map(|e| e.reference.clone()).collect::<Vec<_>>());
-                b
-            }).collect();
+            let c: Vec<Value> = c
+                .iter()
+                .map(|r| {
+                    let mut b = brief(r);
+                    b["evidence"] = serde_json::to_value(&r.evidence).unwrap_or(Value::Null);
+                    // §13.2 provenance gate, made explicit for runner prompts:
+                    // command evidence splits by the server-maintained
+                    // `interactive_ok` blessing. Blessed commands may re-run
+                    // unattended in the sandbox; unblessed ones verify passively
+                    // until a human blesses them. Files/URLs verify passively
+                    // as before and are listed in neither bucket.
+                    let (blessed, unblessed): (Vec<&Evidence>, Vec<&Evidence>) = r
+                        .evidence
+                        .iter()
+                        .filter(|e| e.etype == EvidenceType::Command)
+                        .partition(|e| e.interactive_ok);
+                    b["sandbox_eligible"] = json!(blessed
+                        .iter()
+                        .map(|e| e.reference.clone())
+                        .collect::<Vec<_>>());
+                    b["passive_only"] = json!(unblessed
+                        .iter()
+                        .map(|e| e.reference.clone())
+                        .collect::<Vec<_>>());
+                    b
+                })
+                .collect();
             json!({"task": "reground", "candidates": c,
                    "note": "command evidence runs inside the sandbox; provenance gate applies (§13.2). \
                             sandbox_eligible/passive_only list command-evidence refs by interactive_ok."})
@@ -302,7 +349,10 @@ async fn candidates(state: &Arc<AppState>, brain_name: &str, task: &str) -> Resu
             let mut tag_counts: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for r in &live {
                 for t in &r.tags {
-                    tag_counts.entry(t.clone()).or_default().push(r.title.clone());
+                    tag_counts
+                        .entry(t.clone())
+                        .or_default()
+                        .push(r.title.clone());
                 }
             }
             let candidates: Vec<Value> = tag_counts
@@ -320,7 +370,10 @@ async fn candidates(state: &Arc<AppState>, brain_name: &str, task: &str) -> Resu
         // §12.7 promote: high-utility learned records vs global regions.
         "promote" => {
             let mut c = Vec::new();
-            for r in live.iter().filter(|r| r.tier == Tier::Learned && r.utility >= 0.3) {
+            for r in live
+                .iter()
+                .filter(|r| r.tier == Tier::Learned && r.utility >= 0.3)
+            {
                 let mut targets = Vec::new();
                 for global in state.registry.list().await {
                     if global == brain_name {
@@ -331,8 +384,17 @@ async fn candidates(state: &Arc<AppState>, brain_name: &str, task: &str) -> Resu
                         continue;
                     }
                     let gsnap = g.snapshot().await?;
-                    let topics: Vec<String> = gsnap.scan().await?.iter().flat_map(|x| x.topics.clone()).collect();
-                    if r.topics.iter().any(|t| topics.iter().any(|gt| gt == t || gt.starts_with(t.as_str()))) {
+                    let topics: Vec<String> = gsnap
+                        .scan()
+                        .await?
+                        .iter()
+                        .flat_map(|x| x.topics.clone())
+                        .collect();
+                    if r.topics.iter().any(|t| {
+                        topics
+                            .iter()
+                            .any(|gt| gt == t || gt.starts_with(t.as_str()))
+                    }) {
                         targets.push(global);
                     }
                 }
@@ -370,7 +432,12 @@ async fn candidates(state: &Arc<AppState>, brain_name: &str, task: &str) -> Resu
 }
 
 /// Validated batch mutations, journaled with actor.job (§12.1).
-async fn apply(state: &Arc<AppState>, brain_name: &str, task: &str, payload: Value) -> Result<Value> {
+async fn apply(
+    state: &Arc<AppState>,
+    brain_name: &str,
+    task: &str,
+    payload: Value,
+) -> Result<Value> {
     let brain = state.registry.get(brain_name).await?;
     let now = Utc::now();
     let actor = job_actor(task);
@@ -390,7 +457,10 @@ async fn apply(state: &Arc<AppState>, brain_name: &str, task: &str, payload: Val
             })
             .unwrap_or_default()
     };
-    let reason = payload.get("reason").and_then(Value::as_str).map(str::to_string);
+    let reason = payload
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
 
     match task {
         // prune/dedupe losers → tombstone batch (§12.3).
@@ -409,7 +479,9 @@ async fn apply(state: &Arc<AppState>, brain_name: &str, task: &str, payload: Val
             }
             let n = batch.len();
             if !batch.is_empty() {
-                brain.apply_batch(Op::Compact, actor, reason, batch, now).await?;
+                brain
+                    .apply_batch(Op::Compact, actor, reason, batch, now)
+                    .await?;
             }
             Ok(json!({"tombstoned": n}))
         }
@@ -430,7 +502,9 @@ async fn apply(state: &Arc<AppState>, brain_name: &str, task: &str, payload: Val
             }
             let n = batch.len();
             if !batch.is_empty() {
-                brain.apply_batch(Op::Compact, actor, reason, batch, now).await?;
+                brain
+                    .apply_batch(Op::Compact, actor, reason, batch, now)
+                    .await?;
             }
             if let Err(e) = refresh_manifest(&brain, state.embedder.as_deref()).await {
                 tracing::warn!(brain = %brain_name, "manifest refresh after synthesize: {e}");
@@ -442,8 +516,10 @@ async fn apply(state: &Arc<AppState>, brain_name: &str, task: &str, payload: Val
         // call it immediately after seeding (§12.5 step 4).
         "manifest" => {
             let m = refresh_manifest(&brain, state.embedder.as_deref()).await?;
-            Ok(json!({"manifest_refreshed": true, "record_count": m.record_count,
-                      "has_centroid": m.centroid.is_some()}))
+            Ok(
+                json!({"manifest_refreshed": true, "record_count": m.record_count,
+                      "has_centroid": m.centroid.is_some()}),
+            )
         }
         // §3.3 taxonomy graduation: rewrite tag → topic on affected records
         // and persist the updated taxonomy to ~/.braind/taxonomy.toml.
@@ -465,16 +541,30 @@ async fn apply(state: &Arc<AppState>, brain_name: &str, task: &str, payload: Val
             let mut record_updates: BTreeMap<RecordId, Record> = BTreeMap::new();
             let mut graduated = 0usize;
             for entry in &graduates {
-                let Some(tag) = entry.get("tag").and_then(Value::as_str) else { continue };
-                let Some(topic) = entry.get("topic").and_then(Value::as_str) else { continue };
+                let Some(tag) = entry.get("tag").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(topic) = entry.get("topic").and_then(Value::as_str) else {
+                    continue;
+                };
                 brain_core::taxonomy::validate_path(topic)?;
                 let mut patch = Taxonomy::default();
-                patch.insert(topic.to_string(), Term { description: None, aliases: vec![tag.to_string()] })?;
+                patch.insert(
+                    topic.to_string(),
+                    Term {
+                        description: None,
+                        aliases: vec![tag.to_string()],
+                    },
+                )?;
                 taxonomy.merge(&patch);
                 graduated += 1;
                 for r in &all {
-                    if r.tombstone || r.superseded_by.is_some() { continue; }
-                    if !r.tags.contains(&tag.to_string()) { continue; }
+                    if r.tombstone || r.superseded_by.is_some() {
+                        continue;
+                    }
+                    if !r.tags.contains(&tag.to_string()) {
+                        continue;
+                    }
                     let upd = record_updates.entry(r.id).or_insert_with(|| r.clone());
                     upd.tags.retain(|t| t != tag);
                     if !upd.topics.contains(&topic.to_string()) {
@@ -487,7 +577,9 @@ async fn apply(state: &Arc<AppState>, brain_name: &str, task: &str, payload: Val
             let retagged = record_updates.len();
             let batch: Vec<Record> = record_updates.into_values().collect();
             if !batch.is_empty() {
-                brain.apply_batch(Op::Relearn, actor, reason, batch, now).await?;
+                brain
+                    .apply_batch(Op::Relearn, actor, reason, batch, now)
+                    .await?;
             }
             Ok(json!({"graduated": graduated, "records_retagged": retagged}))
         }
@@ -514,7 +606,9 @@ async fn apply(state: &Arc<AppState>, brain_name: &str, task: &str, payload: Val
             }
             let n = batch.len();
             if !batch.is_empty() {
-                brain.apply_batch(Op::Relearn, actor, reason, batch, now).await?;
+                brain
+                    .apply_batch(Op::Relearn, actor, reason, batch, now)
+                    .await?;
             }
             Ok(json!({"updated": n}))
         }
@@ -537,7 +631,12 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
     let sources: Vec<String> = args
         .get("sources")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default();
     if sources.is_empty() {
         return Err(BrainError::InvalidConfig("sources required".into()));
@@ -576,7 +675,10 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
                 let content = std::fs::read_to_string(path)?;
                 let (meta, body) = split_frontmatter(&content);
                 let title = meta.get("title").cloned().unwrap_or_else(|| {
-                    path.file_stem().unwrap_or_default().to_string_lossy().to_string()
+                    path.file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string()
                 });
                 if existing_for_dedup.contains_key(&title) {
                     skipped += 1; // idempotent re-import
@@ -656,7 +758,8 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
     // scopes the title lookup there; otherwise the whole string is a title
     // in this brain (batch first, then already-imported records). Unresolved
     // targets are reported, never silently dropped (§12.5).
-    let batch_ids: BTreeMap<String, RecordId> = batch.iter().map(|r| (r.title.clone(), r.id)).collect();
+    let batch_ids: BTreeMap<String, RecordId> =
+        batch.iter().map(|r| (r.title.clone(), r.id)).collect();
     let mut foreign: BTreeMap<String, BTreeMap<String, RecordId>> = BTreeMap::new();
     let mut unresolved: Vec<String> = Vec::new();
     let mut linked = 0usize;
@@ -668,7 +771,10 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
             _ => (brain_name.to_string(), target.clone()),
         };
         let rid = if target_brain == brain_name {
-            batch_ids.get(&title).or_else(|| existing.get(&title)).copied()
+            batch_ids
+                .get(&title)
+                .or_else(|| existing.get(&title))
+                .copied()
         } else {
             if !foreign.contains_key(&target_brain) {
                 let b = state.registry.get(&target_brain).await?;
@@ -688,7 +794,10 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
             Some(record) => {
                 batch[i].links.push(Link {
                     rel,
-                    to: RecordRef { brain: target_brain, record },
+                    to: RecordRef {
+                        brain: target_brain,
+                        record,
+                    },
                     note: None,
                 });
                 linked += 1;
@@ -700,7 +809,13 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
     let imported = batch.len();
     if !batch.is_empty() {
         brain
-            .apply_batch(Op::Import, job_actor("seed:corpus"), Some("import_corpus".into()), batch, Utc::now())
+            .apply_batch(
+                Op::Import,
+                job_actor("seed:corpus"),
+                Some("import_corpus".into()),
+                batch,
+                Utc::now(),
+            )
             .await?;
     }
     Ok(json!({
@@ -713,14 +828,19 @@ fn collect_markdown(path: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<()
     if path.is_file() {
         // READMEs document the corpus directory; they are not corpus.
         if path.extension().is_some_and(|e| e == "md")
-            && !path.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("readme"))
+            && !path
+                .file_stem()
+                .is_some_and(|s| s.eq_ignore_ascii_case("readme"))
         {
             out.push(path.to_path_buf());
         }
         return Ok(());
     }
     if path.is_dir() {
-        let mut entries: Vec<_> = std::fs::read_dir(path)?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        let mut entries: Vec<_> = std::fs::read_dir(path)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
         entries.sort();
         for e in entries {
             collect_markdown(&e, out)?;
@@ -755,7 +875,9 @@ fn split_frontmatter(content: &str) -> (std::collections::BTreeMap<String, Strin
 /// Strip a single matched pair of surrounding `"…"` or `'…'` quotes.
 fn strip_scalar_quotes(s: &str) -> &str {
     let b = s.as_bytes();
-    if b.len() >= 2 && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'')) {
+    if b.len() >= 2
+        && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\''))
+    {
         &s[1..s.len() - 1]
     } else {
         s

@@ -135,7 +135,10 @@ mod tests {
 
         let scores = NaiveMaxSim.maxsim(&query, &[doc_a, doc_b]);
         assert_eq!(scores.len(), 2);
-        assert!((scores[0] - 2.0).abs() < 1e-6, "A: max 1.0 per axis: {scores:?}");
+        assert!(
+            (scores[0] - 2.0).abs() < 1e-6,
+            "A: max 1.0 per axis: {scores:?}"
+        );
         assert!((scores[1] - 1.1).abs() < 1e-6, "B: 1.0 + 0.1: {scores:?}");
         assert!(scores[0] > scores[1]);
     }
@@ -143,7 +146,10 @@ mod tests {
     #[test]
     fn empty_doc_scores_zero() {
         let query = tm(&[&[1.0, 0.0]]);
-        let empty = TokenMatrix { dim: 2, data: vec![] };
+        let empty = TokenMatrix {
+            dim: 2,
+            data: vec![],
+        };
         let scores = NaiveMaxSim.maxsim(&query, &[empty]);
         assert_eq!(scores, vec![0.0]);
     }

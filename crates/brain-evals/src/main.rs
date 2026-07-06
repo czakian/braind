@@ -130,9 +130,7 @@ async fn main() {
         .collect();
 
     let embedder = HashEmbedder::new(64);
-    let records = entries
-        .into_iter()
-        .map(|e| ("eval".to_string(), e.record));
+    let records = entries.into_iter().map(|e| ("eval".to_string(), e.record));
     let index = Index::build(records, Some(&embedder), Some(&embedder))
         .await
         .expect("index build");

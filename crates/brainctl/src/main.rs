@@ -108,14 +108,9 @@ fn refuse_if_daemon_running() -> brain_core::Result<()> {
         } else {
             format!("{h}:{port}")
         };
-        target
-            .to_socket_addrs()
-            .into_iter()
-            .flatten()
-            .any(|sa| {
-                std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_millis(200))
-                    .is_ok()
-            })
+        target.to_socket_addrs().into_iter().flatten().any(|sa| {
+            std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_millis(200)).is_ok()
+        })
     });
     if reachable {
         return Err(brain_core::BrainError::InvalidConfig(format!(
@@ -184,8 +179,15 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
             let all = snap.scan().await?;
             let (seq, hash) = brain.journal_head().await;
             println!("brain: {name} ({:?})", brain.config.scope);
-            println!("records: {} ({} tombstoned)", all.len(), all.iter().filter(|r| r.tombstone).count());
-            println!("needs_evidence: {}", all.iter().filter(|r| r.needs_evidence).count());
+            println!(
+                "records: {} ({} tombstoned)",
+                all.len(),
+                all.iter().filter(|r| r.tombstone).count()
+            );
+            println!(
+                "needs_evidence: {}",
+                all.iter().filter(|r| r.needs_evidence).count()
+            );
             println!("store version: {}", brain.version().await);
             println!("journal head: seq {} {}", seq - 1, hash);
             let mut by_kind = std::collections::BTreeMap::new();
@@ -212,16 +214,29 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
             };
             let reg = BrainRegistry::open(brains_root()).await?;
             let brain = reg.get(name).await?;
-            let record = Record::new(name.clone(), kind, title, body, vec![], 0.7, origin(), Utc::now());
+            let record = Record::new(
+                name.clone(),
+                kind,
+                title,
+                body,
+                vec![],
+                0.7,
+                origin(),
+                Utc::now(),
+            );
             let id = record.id;
-            brain.apply(Op::Learn, actor(), None, record, Utc::now()).await?;
+            brain
+                .apply(Op::Learn, actor(), None, record, Utc::now())
+                .await?;
             println!("{id}");
         }
         "show" => {
             let name = args.get(1).expect("show <brain> <id>");
-            let id: brain_core::record::RecordId = args.get(2).expect("show <brain> <id>").parse().map_err(|_| {
-                brain_core::BrainError::InvalidRecordRef(args[2].clone())
-            })?;
+            let id: brain_core::record::RecordId = args
+                .get(2)
+                .expect("show <brain> <id>")
+                .parse()
+                .map_err(|_| brain_core::BrainError::InvalidRecordRef(args[2].clone()))?;
             let reg = BrainRegistry::open(brains_root()).await?;
             let brain = reg.get(name).await?;
             match brain.get(id).await? {
@@ -232,9 +247,11 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
         "forget" => {
             refuse_if_daemon_running()?;
             let name = args.get(1).expect("forget <brain> <id>");
-            let id: brain_core::record::RecordId = args.get(2).expect("forget <brain> <id>").parse().map_err(|_| {
-                brain_core::BrainError::InvalidRecordRef(args[2].clone())
-            })?;
+            let id: brain_core::record::RecordId = args
+                .get(2)
+                .expect("forget <brain> <id>")
+                .parse()
+                .map_err(|_| brain_core::BrainError::InvalidRecordRef(args[2].clone()))?;
             let reg = BrainRegistry::open(brains_root()).await?;
             let brain = reg.get(name).await?;
             let mut r = brain
@@ -243,7 +260,9 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
                 .ok_or(brain_core::BrainError::RecordNotFound(id))?;
             r.tombstone = true;
             r.updated_at = Utc::now();
-            brain.apply(Op::Forget, actor(), None, r, Utc::now()).await?;
+            brain
+                .apply(Op::Forget, actor(), None, r, Utc::now())
+                .await?;
             println!("tombstoned {id}");
         }
         "export" => {

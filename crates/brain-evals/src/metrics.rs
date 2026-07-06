@@ -9,7 +9,11 @@ pub fn ndcg_at_k(retrieved: &[&str], grades: &HashMap<&str, u8>, k: usize) -> f6
     let mut ideal_order: Vec<&str> = grades.keys().copied().collect();
     ideal_order.sort_by(|a, b| grades[b].cmp(&grades[a]));
     let idcg = compute_dcg(&ideal_order, grades, k);
-    if idcg == 0.0 { 0.0 } else { d / idcg }
+    if idcg == 0.0 {
+        0.0
+    } else {
+        d / idcg
+    }
 }
 
 fn compute_dcg(retrieved: &[&str], grades: &HashMap<&str, u8>, k: usize) -> f64 {
@@ -29,7 +33,11 @@ pub fn recall_at_k(retrieved: &[&str], relevant_stems: &HashSet<&str>, k: usize)
     if relevant_stems.is_empty() {
         return 0.0;
     }
-    let hits = retrieved.iter().take(k).filter(|&&d| relevant_stems.contains(d)).count();
+    let hits = retrieved
+        .iter()
+        .take(k)
+        .filter(|&&d| relevant_stems.contains(d))
+        .count();
     hits as f64 / relevant_stems.len() as f64
 }
 
@@ -61,7 +69,10 @@ mod tests {
         // Rank 2 (0-indexed i=1): gain = 2/log2(3); IDCG = 2/log2(2).
         let result = ndcg_at_k(&["x", "a"], &grades, 10);
         let expected = (2.0_f64 / 3.0_f64.log2()) / (2.0_f64 / 2.0_f64.log2());
-        assert!((result - expected).abs() < 1e-9, "got {result}, expected {expected}");
+        assert!(
+            (result - expected).abs() < 1e-9,
+            "got {result}, expected {expected}"
+        );
     }
 
     #[test]

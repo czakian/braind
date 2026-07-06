@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 
-use crate::{Embedder, EmbedError, LateInteractionEncoder, ModelId, Result, TokenMatrix};
+use crate::{EmbedError, Embedder, LateInteractionEncoder, ModelId, Result, TokenMatrix};
 
 pub struct HashEmbedder {
     id: ModelId,
@@ -130,10 +130,21 @@ mod tests {
     async fn shared_tokens_pull_similarity_up() {
         let e = HashEmbedder::new(64);
         let a = e.embed_query("tokio mpsc channel fan-in").await.unwrap();
-        let b = e.embed_query("tokio mpsc channel throughput").await.unwrap();
-        let c = e.embed_query("postgres index vacuum planner").await.unwrap();
+        let b = e
+            .embed_query("tokio mpsc channel throughput")
+            .await
+            .unwrap();
+        let c = e
+            .embed_query("postgres index vacuum planner")
+            .await
+            .unwrap();
         let cos = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(a, b)| a * b).sum::<f32>();
-        assert!(cos(&a, &b) > cos(&a, &c) + 0.2, "{} vs {}", cos(&a, &b), cos(&a, &c));
+        assert!(
+            cos(&a, &b) > cos(&a, &c) + 0.2,
+            "{} vs {}",
+            cos(&a, &b),
+            cos(&a, &c)
+        );
     }
 
     #[tokio::test]

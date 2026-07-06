@@ -54,7 +54,9 @@ async fn main() {
         home.join("token").display()
     );
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
-    axum::serve(listener, mcp::router(state)).await.expect("serve");
+    axum::serve(listener, mcp::router(state))
+        .await
+        .expect("serve");
 }
 
 fn tracing_subscriber_init() {

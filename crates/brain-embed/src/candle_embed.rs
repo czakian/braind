@@ -22,7 +22,7 @@ use hf_hub::{api::sync::ApiBuilder, Repo, RepoType};
 use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
 use tracing::{debug, info, warn};
 
-use crate::{Embedder, EmbedError, LateInteractionEncoder, ModelId, Result, TokenMatrix};
+use crate::{EmbedError, Embedder, LateInteractionEncoder, ModelId, Result, TokenMatrix};
 
 /// Pinned model identities (§5.1): brains record what produced their
 /// vectors; bump these deliberately, never implicitly.
@@ -153,16 +153,23 @@ fn download_model(cache_dir: &Path, repo_id: &str, revision: &str) -> Result<Mod
         info!(repo = repo_id, "using model.safetensors");
         (p, ModelFormat::Safetensors)
     } else {
-        info!(repo = repo_id, "model.safetensors not found, trying pytorch_model.bin");
-        let p = repo.get("pytorch_model.bin").map_err(|e| {
-            EmbedError::ModelUnavailable(format!("{repo_id} model weights: {e}"))
-        })?;
+        info!(
+            repo = repo_id,
+            "model.safetensors not found, trying pytorch_model.bin"
+        );
+        let p = repo
+            .get("pytorch_model.bin")
+            .map_err(|e| EmbedError::ModelUnavailable(format!("{repo_id} model weights: {e}")))?;
         info!(repo = repo_id, "using pytorch_model.bin");
         (p, ModelFormat::PytorchBin)
     };
 
     info!(repo = repo_id, "model files ready");
-    Ok(ModelFiles { tokenizer, model, format })
+    Ok(ModelFiles {
+        tokenizer,
+        model,
+        format,
+    })
 }
 
 /// Build a VarBuilder from model weights, handling both safetensors and PyTorch
@@ -176,8 +183,7 @@ fn make_var_builder(files: &ModelFiles, device: &Device) -> Result<VarBuilder<'s
         ModelFormat::PytorchBin => {
             let tensors = candle_core::pickle::read_all(&files.model)
                 .map_err(|e| EmbedError::ModelUnavailable(format!("pytorch bin read: {e}")))?;
-            let map: std::collections::HashMap<String, Tensor> =
-                tensors.into_iter().collect();
+            let map: std::collections::HashMap<String, Tensor> = tensors.into_iter().collect();
             Ok(VarBuilder::from_tensors(map, DType::F32, device))
         }
     }
@@ -189,14 +195,20 @@ fn key_prefixes_from_files(files: &ModelFiles) -> Vec<String> {
         ModelFormat::Safetensors => {
             match unsafe { candle_core::safetensors::MmapedSafetensors::new(&files.model) } {
                 Ok(st) => st.tensors().into_iter().map(|(n, _)| n).collect(),
-                Err(e) => { warn!("safetensors inspect: {e}"); vec![] }
+                Err(e) => {
+                    warn!("safetensors inspect: {e}");
+                    vec![]
+                }
             }
         }
         ModelFormat::PytorchBin => {
             // Use PthTensors to read names without loading tensor data.
             match candle_core::pickle::PthTensors::new(&files.model, None) {
                 Ok(pt) => pt.tensor_infos().keys().cloned().collect(),
-                Err(e) => { warn!("pytorch bin inspect: {e}"); vec![] }
+                Err(e) => {
+                    warn!("pytorch bin inspect: {e}");
+                    vec![]
+                }
             }
         }
     };
@@ -271,7 +283,6 @@ fn tokenize_batch(
     Ok((ids, mask, ttype))
 }
 
-
 // ── bge-m3 (XLM-RoBERTa dense embedder) ─────────────────────────────────────
 
 struct BgeM3Inner {
@@ -285,9 +296,8 @@ impl BgeM3Inner {
         let mut out = Vec::with_capacity(texts.len());
         // Chunks are ~300 tokens by design (§5.1); 512 is the hard truncation limit.
         for chunk in texts.chunks(MICRO_BATCH) {
-            let (ids, mask, ttype) =
-                tokenize_batch(&self.tokenizer, chunk, &self.device)
-                    .map_err(|e| EmbedError::Backend(format!("bge-m3 tokenize: {e}")))?;
+            let (ids, mask, ttype) = tokenize_batch(&self.tokenizer, chunk, &self.device)
+                .map_err(|e| EmbedError::Backend(format!("bge-m3 tokenize: {e}")))?;
 
             // forward: [batch, seq, 1024]
             let hidden = self
@@ -345,7 +355,11 @@ impl BgeM3Embedder {
             dim: BGE_M3_DIM,
         };
         Ok(Self {
-            inner: Arc::new(BgeM3Inner { model, tokenizer, device }),
+            inner: Arc::new(BgeM3Inner {
+                model,
+                tokenizer,
+                device,
+            }),
             id,
         })
     }
@@ -409,9 +423,8 @@ impl ColbertInner {
     }
 
     fn encode_chunk(&self, texts: &[String], is_query: bool) -> Result<Vec<TokenMatrix>> {
-        let (ids, mask, ttype) =
-            tokenize_batch(&self.tokenizer, texts, &self.device)
-                .map_err(|e| EmbedError::Backend(format!("colbert tokenize: {e}")))?;
+        let (ids, mask, ttype) = tokenize_batch(&self.tokenizer, texts, &self.device)
+            .map_err(|e| EmbedError::Backend(format!("colbert tokenize: {e}")))?;
 
         // Insert marker token at position 1 (after [CLS]).
         let marker_id = if is_query {
@@ -583,11 +596,7 @@ impl ColbertEncoder {
         // answerai-colbert follows the standard BERT unused-token convention.
         let query_marker_id = tokenizer.token_to_id("[unused0]").unwrap_or(1);
         let doc_marker_id = tokenizer.token_to_id("[unused1]").unwrap_or(2);
-        info!(
-            query_marker_id,
-            doc_marker_id,
-            "colbert marker token ids"
-        );
+        info!(query_marker_id, doc_marker_id, "colbert marker token ids");
         // [MASK] query augmentation skipped in v0 (adds complexity, marginal recall gain).
 
         let id = ModelId {
@@ -812,8 +821,7 @@ mod tests {
         let vq = models.embedder.embed_query(q).await.unwrap();
         let vr = models.embedder.embed_query(related).await.unwrap();
         let vu = models.embedder.embed_query(unrelated).await.unwrap();
-        let cos =
-            |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
+        let cos = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
         let sim_r = cos(&vq, &vr);
         let sim_u = cos(&vq, &vu);
         println!("dense: related={sim_r:.4} unrelated={sim_u:.4}");
@@ -824,7 +832,10 @@ mod tests {
         let mr = models.encoder.encode_doc(related).await.unwrap();
         let mu = models.encoder.encode_doc(unrelated).await.unwrap();
         let scores = NaiveMaxSim.maxsim(&mq, &[mr, mu]);
-        println!("colbert: related={:.4} unrelated={:.4}", scores[0], scores[1]);
+        println!(
+            "colbert: related={:.4} unrelated={:.4}",
+            scores[0], scores[1]
+        );
         assert!(scores[0] > scores[1], "colbert: related must rank higher");
     }
 
@@ -858,7 +869,10 @@ mod tests {
             max_diff(&batch[1], &vb_vec)
         );
         assert!(max_diff(&batch[0], &va) < 1e-4, "batch[0] vs embed_query");
-        assert!(max_diff(&batch[1], &vb_vec) < 1e-4, "batch[1] vs embed_query");
+        assert!(
+            max_diff(&batch[1], &vb_vec) < 1e-4,
+            "batch[1] vs embed_query"
+        );
 
         // ColBERT: encode_docs([a,b]) == individual encode_doc (per-sample padding must not change results).
         let batch_mats = models
@@ -900,7 +914,9 @@ mod tests {
         std::fs::create_dir_all(cache_dir()).unwrap();
         let device = std::env::var("BRAIND_TEST_DEVICE").ok();
         let t0 = std::time::Instant::now();
-        let models = load(&cache_dir(), device.as_deref()).await.expect("load failed");
+        let models = load(&cache_dir(), device.as_deref())
+            .await
+            .expect("load failed");
         println!("model load: {:?}", t0.elapsed());
 
         let docs: Vec<String> = (0..16)
@@ -946,7 +962,13 @@ mod tests {
         let mr = models.encoder.encode_doc(related).await.unwrap();
         let mu = models.encoder.encode_doc(unrelated).await.unwrap();
         let scores = NaiveMaxSim.maxsim(&mq, &[mr, mu]);
-        println!("cuda colbert: related={:.4} unrelated={:.4}", scores[0], scores[1]);
-        assert!(scores[0] > scores[1], "cuda colbert: related must rank higher");
+        println!(
+            "cuda colbert: related={:.4} unrelated={:.4}",
+            scores[0], scores[1]
+        );
+        assert!(
+            scores[0] > scores[1],
+            "cuda colbert: related must rank higher"
+        );
     }
 }

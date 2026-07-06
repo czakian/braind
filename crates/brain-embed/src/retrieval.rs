@@ -54,15 +54,16 @@ impl Index {
         let mut pending: Vec<(BrainId, RecordId, Chunk, String)> = Vec::new();
         let mut map = BTreeMap::new();
         for (brain, r) in records {
-            let pieces: Vec<Chunk> = if r.kind == Kind::Source || est_tokens(&r.body) > DEFAULT_MAX_TOKENS {
-                chunk(&r.body, content_type(&r), DEFAULT_MAX_TOKENS)
-            } else {
-                vec![Chunk {
-                    index: 0,
-                    breadcrumb: String::new(),
-                    text: r.body.clone(),
-                }]
-            };
+            let pieces: Vec<Chunk> =
+                if r.kind == Kind::Source || est_tokens(&r.body) > DEFAULT_MAX_TOKENS {
+                    chunk(&r.body, content_type(&r), DEFAULT_MAX_TOKENS)
+                } else {
+                    vec![Chunk {
+                        index: 0,
+                        breadcrumb: String::new(),
+                        text: r.body.clone(),
+                    }]
+                };
             for c in pieces {
                 let text = format!("{} {}", r.title, c.text);
                 pending.push((brain.clone(), r.id, c, text));
@@ -82,7 +83,13 @@ impl Index {
             }
             _ => {
                 dense.resize(texts.len(), Vec::new());
-                tokens.resize(texts.len(), TokenMatrix { dim: 0, data: Vec::new() });
+                tokens.resize(
+                    texts.len(),
+                    TokenMatrix {
+                        dim: 0,
+                        data: Vec::new(),
+                    },
+                );
             }
         }
 
@@ -90,13 +97,15 @@ impl Index {
             .into_iter()
             .zip(dense)
             .zip(tokens)
-            .map(|(((brain, record, chunk, _), dense), tokens)| IndexedChunk {
-                brain,
-                record,
-                chunk,
-                dense,
-                tokens,
-            })
+            .map(
+                |(((brain, record, chunk, _), dense), tokens)| IndexedChunk {
+                    brain,
+                    record,
+                    chunk,
+                    dense,
+                    tokens,
+                },
+            )
             .collect();
         Ok(Self {
             chunks,
@@ -221,11 +230,11 @@ fn record_visible(r: &Record, args: &ThinkArgs, now: DateTime<Utc>) -> bool {
         }
     }
     if !args.filter.topics.is_empty()
-        && !args
-            .filter
-            .topics
-            .iter()
-            .any(|t| r.topics.iter().any(|rt| rt == t || rt.starts_with(&format!("{t}/"))))
+        && !args.filter.topics.iter().any(|t| {
+            r.topics
+                .iter()
+                .any(|rt| rt == t || rt.starts_with(&format!("{t}/")))
+        })
     {
         return false;
     }
@@ -301,7 +310,10 @@ pub async fn think(
 
     // Stage 2: MaxSim rerank of the unified pool.
     let query_tokens = encoder.encode_query(&args.query).await?;
-    let mats: Vec<&TokenMatrix> = candidates.iter().map(|(i, _)| &index.chunks[*i].tokens).collect();
+    let mats: Vec<&TokenMatrix> = candidates
+        .iter()
+        .map(|(i, _)| &index.chunks[*i].tokens)
+        .collect();
     let owned: Vec<TokenMatrix> = mats.into_iter().cloned().collect();
     let maxsim = NaiveMaxSim.maxsim(&query_tokens, &owned);
     let (mean, sd) = mean_sd(&maxsim);
@@ -340,12 +352,17 @@ pub fn think_degraded(index: &Index, args: &ThinkArgs) -> ThinkResponse {
         .collect();
     let mut ranked: BTreeMap<RecordId, (usize, f32)> = BTreeMap::new();
     for (i, c) in index.chunks.iter().enumerate() {
-        let Some(r) = index.records.get(&c.record) else { continue };
+        let Some(r) = index.records.get(&c.record) else {
+            continue;
+        };
         if !record_visible(r, args, now) {
             continue;
         }
         let text = format!("{} {}", r.title, c.chunk.text).to_lowercase();
-        let hits = q_tokens.iter().filter(|t| text.contains(*t as &str)).count();
+        let hits = q_tokens
+            .iter()
+            .filter(|t| text.contains(*t as &str))
+            .count();
         let score = hits as f32 / q_tokens.len().max(1) as f32;
         let entry = ranked.entry(c.record).or_insert((i, f32::NEG_INFINITY));
         if score > entry.1 {
@@ -485,7 +502,10 @@ fn leads_for(index: &Index, r: &Record) -> Vec<Lead> {
             note: format!(
                 "{:?}{}",
                 link.rel,
-                link.note.as_deref().map(|n| format!(": {n}")).unwrap_or_default()
+                link.note
+                    .as_deref()
+                    .map(|n| format!(": {n}"))
+                    .unwrap_or_default()
             ),
         });
     }
@@ -515,9 +535,7 @@ fn leads_for(index: &Index, r: &Record) -> Vec<Lead> {
     // Shared-topic neighbors (cap 3).
     let mut n = 0;
     for other in index.records.values() {
-        if other.id != r.id
-            && !other.tombstone
-            && other.topics.iter().any(|t| r.topics.contains(t))
+        if other.id != r.id && !other.tombstone && other.topics.iter().any(|t| r.topics.contains(t))
         {
             leads.push(Lead {
                 kind: "topic-neighbor",
@@ -556,7 +574,10 @@ pub struct ChunkWindow {
 pub enum ExpandView {
     Outline(Vec<(String, usize)>),
     Chunks(ChunkWindow),
-    Dependencies { resolved: Vec<Envelope>, unresolved: Vec<String> },
+    Dependencies {
+        resolved: Vec<Envelope>,
+        unresolved: Vec<String>,
+    },
 }
 
 /// Wrap a subset of one record's chunks with its remainder cue (FIX B / gap
@@ -565,8 +586,7 @@ pub enum ExpandView {
 /// the widen targets.
 fn chunk_window(index: &Index, id: RecordId, shown: Vec<Chunk>) -> ChunkWindow {
     let total = index.chunks.iter().filter(|c| c.record == id).count();
-    let shown_indices: std::collections::BTreeSet<usize> =
-        shown.iter().map(|c| c.index).collect();
+    let shown_indices: std::collections::BTreeSet<usize> = shown.iter().map(|c| c.index).collect();
     let mut omitted: Vec<String> = Vec::new();
     for c in index.chunks.iter().filter(|c| c.record == id) {
         if shown_indices.contains(&c.chunk.index) {
@@ -645,7 +665,13 @@ pub fn expand_dependencies(index: &Index, id: RecordId) -> ExpandView {
                         .chunks
                         .iter()
                         .find(|c| c.record == dep.id)
-                        .map(|c| (c.chunk.text.clone(), c.chunk.breadcrumb.clone(), c.chunk.index))
+                        .map(|c| {
+                            (
+                                c.chunk.text.clone(),
+                                c.chunk.breadcrumb.clone(),
+                                c.chunk.index,
+                            )
+                        })
                         .unwrap_or_default();
                     resolved.push(Envelope {
                         record: format!("{}:{}", dep.brain, dep.id),
@@ -671,7 +697,10 @@ pub fn expand_dependencies(index: &Index, id: RecordId) -> ExpandView {
             }
         }
     }
-    ExpandView::Dependencies { resolved, unresolved }
+    ExpandView::Dependencies {
+        resolved,
+        unresolved,
+    }
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {

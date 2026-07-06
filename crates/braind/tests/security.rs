@@ -18,7 +18,9 @@ async fn call_scoped(
 ) -> (bool, Value) {
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                      "params": {"name": name, "arguments": args}});
-    let resp = dispatch_scoped(state, session, scope, &req).await.expect("response");
+    let resp = dispatch_scoped(state, session, scope, &req)
+        .await
+        .expect("response");
     let result = &resp["result"];
     (
         result["isError"] == json!(true),
@@ -47,7 +49,10 @@ async fn job_scope_bounds_the_write_surface() {
     // Registry-shaping and import/export need the host token.
     for (tool, args) in [
         ("create_brain", json!({"name": "gamma"})),
-        ("import_corpus", json!({"brain": "alpha", "sources": ["/tmp"]})),
+        (
+            "import_corpus",
+            json!({"brain": "alpha", "sources": ["/tmp"]}),
+        ),
         ("export_brain", json!({"brain": "alpha"})),
     ] {
         let (err, _) = call_scoped(&state, None, Some(&s), tool, args).await;
@@ -57,23 +62,53 @@ async fn job_scope_bounds_the_write_surface() {
     // Attach: explicit, and only inside the grant.
     let (err, _) = call_scoped(&state, None, Some(&s), "attach_brains", json!({})).await;
     assert!(err, "empty attach must be rejected for job tokens");
-    let (err, _) =
-        call_scoped(&state, None, Some(&s), "attach_brains", json!({"brains": ["beta"]})).await;
+    let (err, _) = call_scoped(
+        &state,
+        None,
+        Some(&s),
+        "attach_brains",
+        json!({"brains": ["beta"]}),
+    )
+    .await;
     assert!(err, "out-of-scope attach must be rejected");
-    let (err, attach) =
-        call_scoped(&state, None, Some(&s), "attach_brains", json!({"brains": ["alpha"]})).await;
+    let (err, attach) = call_scoped(
+        &state,
+        None,
+        Some(&s),
+        "attach_brains",
+        json!({"brains": ["alpha"]}),
+    )
+    .await;
     assert!(!err);
     let sid = attach["session_id"].as_str().unwrap().to_string();
 
     // Writes: session-target inside scope works; explicit brain= outside fails.
-    let (err, _) = call_scoped(&state, Some(&sid), Some(&s), "learn",
-        json!({"title": "in scope", "body": "b", "kind": "fact"})).await;
+    let (err, _) = call_scoped(
+        &state,
+        Some(&sid),
+        Some(&s),
+        "learn",
+        json!({"title": "in scope", "body": "b", "kind": "fact"}),
+    )
+    .await;
     assert!(!err, "in-scope learn must pass");
-    let (err, _) = call_scoped(&state, Some(&sid), Some(&s), "learn",
-        json!({"title": "out", "body": "b", "kind": "fact", "brain": "beta"})).await;
+    let (err, _) = call_scoped(
+        &state,
+        Some(&sid),
+        Some(&s),
+        "learn",
+        json!({"title": "out", "body": "b", "kind": "fact", "brain": "beta"}),
+    )
+    .await;
     assert!(err, "out-of-scope learn must be rejected");
-    let (err, _) = call_scoped(&state, Some(&sid), Some(&s), "maintenance",
-        json!({"brain": "beta", "task": "prune"})).await;
+    let (err, _) = call_scoped(
+        &state,
+        Some(&sid),
+        Some(&s),
+        "maintenance",
+        json!({"brain": "beta", "task": "prune"}),
+    )
+    .await;
     assert!(err, "out-of-scope maintenance must be rejected");
 
     // Reads stay open: the scope bounds writes, not sight (§7.3).
@@ -86,7 +121,10 @@ async fn token_mint_resolve_expire() {
     let home = tempfile::tempdir().unwrap();
     let state = AppState::open(home.path()).await.unwrap();
 
-    assert!(matches!(state.auth(&state.token.clone()).await, Some(AuthLevel::Full)));
+    assert!(matches!(
+        state.auth(&state.token.clone()).await,
+        Some(AuthLevel::Full)
+    ));
     assert!(state.auth("bt_nonsense").await.is_none());
 
     let live = state
@@ -103,7 +141,10 @@ async fn token_mint_resolve_expire() {
     let dead = state
         .mint_job_token("prune", vec!["alpha".into()], Duration::from_secs(0))
         .await;
-    assert!(state.auth(&dead).await.is_none(), "expired token must not resolve");
+    assert!(
+        state.auth(&dead).await.is_none(),
+        "expired token must not resolve"
+    );
 }
 
 #[tokio::test]
@@ -112,15 +153,22 @@ async fn harvest_queue_processes_and_scopes() {
     let state = AppState::open(home.path()).await.unwrap();
     let (err, _) = call_scoped(&state, None, None, "create_brain", json!({"name": "proj"})).await;
     assert!(!err);
-    let (_, attach) =
-        call_scoped(&state, None, None, "attach_brains", json!({"brains": ["proj"]})).await;
+    let (_, attach) = call_scoped(
+        &state,
+        None,
+        None,
+        "attach_brains",
+        json!({"brains": ["proj"]}),
+    )
+    .await;
     let sid = attach["session_id"].as_str().unwrap().to_string();
 
     let pending = home.path().join("state/harvest/pending");
     std::fs::create_dir_all(&pending).unwrap();
     std::fs::write(
         pending.join("h1.json"),
-        json!({"session_id": sid, "transcript_path": "/tmp/t.jsonl", "trigger": "stop"}).to_string(),
+        json!({"session_id": sid, "transcript_path": "/tmp/t.jsonl", "trigger": "stop"})
+            .to_string(),
     )
     .unwrap();
     std::fs::write(pending.join("junk.json"), "not json").unwrap();
@@ -131,7 +179,10 @@ async fn harvest_queue_processes_and_scopes() {
     assert!(home.path().join("state/harvest/done/h1.json").exists());
     assert!(home.path().join("state/harvest/failed/junk.json").exists());
     let reports = home.path().join("brains/proj/reports");
-    assert!(std::fs::read_dir(&reports).unwrap().next().is_some(), "harvest report written");
+    assert!(
+        std::fs::read_dir(&reports).unwrap().next().is_some(),
+        "harvest report written"
+    );
 
     // Queue drained: second pass is a no-op.
     assert_eq!(process_harvest_once(&state, &runner).await, 0);
@@ -146,19 +197,44 @@ async fn harvest_queue_processes_and_scopes() {
 async fn mint_endpoint_is_host_gated_and_yields_a_scoped_token() {
     let home = tempfile::tempdir().unwrap();
     let state = AppState::open(home.path()).await.unwrap();
-    let (err, _) = call_scoped(&state, None, None, "create_brain", json!({"name": "maintenance-audit"})).await;
+    let (err, _) = call_scoped(
+        &state,
+        None,
+        None,
+        "create_brain",
+        json!({"name": "maintenance-audit"}),
+    )
+    .await;
     assert!(!err);
 
     // Wrong bearer → refused.
-    assert!(mint_scoped_token(&state, "bt_wrong", "overseer", vec!["maintenance-audit".into()], 3600)
-        .await.is_err());
+    assert!(mint_scoped_token(
+        &state,
+        "bt_wrong",
+        "overseer",
+        vec!["maintenance-audit".into()],
+        3600
+    )
+    .await
+    .is_err());
     // Empty scope → refused (a runaway all-brains token must never be mintable this way).
-    assert!(mint_scoped_token(&state, &state.token, "overseer", vec![], 3600).await.is_err());
+    assert!(
+        mint_scoped_token(&state, &state.token, "overseer", vec![], 3600)
+            .await
+            .is_err()
+    );
 
     // Host token → a live token scoped to maintenance-audit only.
     let host = state.token.clone();
-    let token = mint_scoped_token(&state, &host, "overseer", vec!["maintenance-audit".into()], 3600)
-        .await.expect("host token mints");
+    let token = mint_scoped_token(
+        &state,
+        &host,
+        "overseer",
+        vec!["maintenance-audit".into()],
+        3600,
+    )
+    .await
+    .expect("host token mints");
     match state.auth(&token).await {
         Some(AuthLevel::Job(s)) => {
             assert_eq!(s.job, "overseer");
@@ -174,8 +250,14 @@ async fn mint_endpoint_is_host_gated_and_yields_a_scoped_token() {
     assert!(!err, "in-scope audit write must pass");
     let (err, _) = call_scoped(&state, None, None, "create_brain", json!({"name": "real"})).await;
     assert!(!err);
-    let (err, _) = call_scoped(&state, None, Some(&s), "learn",
-        json!({"title": "leak", "body": "b", "kind": "fact", "brain": "real"})).await;
+    let (err, _) = call_scoped(
+        &state,
+        None,
+        Some(&s),
+        "learn",
+        json!({"title": "leak", "body": "b", "kind": "fact", "brain": "real"}),
+    )
+    .await;
     assert!(err, "overseer token must not write real brains");
 }
 
@@ -189,14 +271,23 @@ async fn ref_prefix_cannot_escape_job_scope() {
         let (err, _) = call_scoped(&state, None, None, "create_brain", json!({"name": b})).await;
         assert!(!err);
     }
-    let (err, learned) = call_scoped(&state, None, None, "learn",
-        json!({"title": "beta fact", "body": "b", "kind": "fact", "brain": "beta"})).await;
+    let (err, learned) = call_scoped(
+        &state,
+        None,
+        None,
+        "learn",
+        json!({"title": "beta fact", "body": "b", "kind": "fact", "brain": "beta"}),
+    )
+    .await;
     assert!(!err, "sessionless learn with explicit brain must pass");
     let beta_ref = format!("beta:{}", learned["id"].as_str().unwrap());
 
     let s = scope("prune", &["alpha"]);
     for (tool, args) in [
-        ("relearn", json!({"id": beta_ref, "patch": {"body": "hijacked"}})),
+        (
+            "relearn",
+            json!({"id": beta_ref, "patch": {"body": "hijacked"}}),
+        ),
         ("forget", json!({"id": beta_ref})),
         ("feedback", json!({"ids": [beta_ref], "outcome": "stale"})),
     ] {
@@ -204,12 +295,24 @@ async fn ref_prefix_cannot_escape_job_scope() {
         assert!(err, "{tool} via out-of-scope ref must be denied: {out}");
     }
     // In-scope refs still work sessionless under the job token.
-    let (err, learned) = call_scoped(&state, None, Some(&s), "learn",
-        json!({"title": "alpha fact", "body": "b", "kind": "fact", "brain": "alpha"})).await;
+    let (err, learned) = call_scoped(
+        &state,
+        None,
+        Some(&s),
+        "learn",
+        json!({"title": "alpha fact", "body": "b", "kind": "fact", "brain": "alpha"}),
+    )
+    .await;
     assert!(!err);
     let alpha_ref = format!("alpha:{}", learned["id"].as_str().unwrap());
-    let (err, _) = call_scoped(&state, None, Some(&s), "feedback",
-        json!({"ids": [alpha_ref], "outcome": "used"})).await;
+    let (err, _) = call_scoped(
+        &state,
+        None,
+        Some(&s),
+        "feedback",
+        json!({"ids": [alpha_ref], "outcome": "used"}),
+    )
+    .await;
     assert!(!err, "in-scope ref feedback must pass");
 }
 
@@ -224,19 +327,45 @@ async fn job_token_learn_never_blesses_command_evidence() {
     assert!(!err);
     let ev = json!([{"type": "command", "ref": "cargo test -p alpha", "expect": "exit 0"}]);
 
-    let (err, human) = call_scoped(&state, None, None, "learn",
+    let (err, human) = call_scoped(
+        &state,
+        None,
+        None,
+        "learn",
         json!({"title": "human procedure", "body": "b", "kind": "procedure",
-               "brain": "alpha", "evidence": ev})).await;
+               "brain": "alpha", "evidence": ev}),
+    )
+    .await;
     assert!(!err);
     let s = scope("harvest", &["alpha"]);
-    let (err, runner) = call_scoped(&state, None, Some(&s), "learn",
+    let (err, runner) = call_scoped(
+        &state,
+        None,
+        Some(&s),
+        "learn",
         json!({"title": "runner procedure", "body": "b", "kind": "procedure",
-               "brain": "alpha", "evidence": ev})).await;
+               "brain": "alpha", "evidence": ev}),
+    )
+    .await;
     assert!(!err);
 
     let brain = state.registry.get("alpha").await.unwrap();
-    let human_rec = brain.get(human["id"].as_str().unwrap().parse().unwrap()).await.unwrap().unwrap();
-    let runner_rec = brain.get(runner["id"].as_str().unwrap().parse().unwrap()).await.unwrap().unwrap();
-    assert!(human_rec.evidence[0].interactive_ok, "interactive learn blesses command evidence");
-    assert!(!runner_rec.evidence[0].interactive_ok, "job-token learn must not bless");
+    let human_rec = brain
+        .get(human["id"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let runner_rec = brain
+        .get(runner["id"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        human_rec.evidence[0].interactive_ok,
+        "interactive learn blesses command evidence"
+    );
+    assert!(
+        !runner_rec.evidence[0].interactive_ok,
+        "job-token learn must not bless"
+    );
 }

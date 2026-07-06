@@ -136,7 +136,6 @@ impl Journal {
         self.dir.join(format!("{}.jsonl", ts.format("%Y-%m")))
     }
 
-
     /// Append one mutation. Fsyncs before returning: once this returns Ok,
     /// the entry survives a crash, and the store commit may proceed (§6).
     pub fn append(
@@ -303,8 +302,14 @@ mod tests {
             .unwrap();
         // Mutate r2 via relearn, then tombstone r1 via forget.
         r2.body = "corrected".into();
-        j.append(Op::Relearn, actor(), Some("fix".into()), r2.clone(), Utc::now())
-            .unwrap();
+        j.append(
+            Op::Relearn,
+            actor(),
+            Some("fix".into()),
+            r2.clone(),
+            Utc::now(),
+        )
+        .unwrap();
         let mut r1_gone = r1.clone();
         r1_gone.tombstone = true;
         j.append(Op::Forget, actor(), None, r1_gone.clone(), Utc::now())
@@ -368,8 +373,14 @@ mod tests {
         let r = record("perf", "secret");
         j.append(Op::Learn, actor(), None, r.clone(), Utc::now())
             .unwrap();
-        j.append(Op::Purge, actor(), Some("hard forget".into()), r.clone(), Utc::now())
-            .unwrap();
+        j.append(
+            Op::Purge,
+            actor(),
+            Some("hard forget".into()),
+            r.clone(),
+            Utc::now(),
+        )
+        .unwrap();
 
         let state = j.rebuild().unwrap();
         assert!(state.is_empty());

@@ -69,7 +69,10 @@ fn chunk_markdown(content: &str, max_tokens: usize) -> Vec<(String, String)> {
     let mut in_fence = false;
     for block in split_blocks(content) {
         let first = block.lines().next().unwrap_or("");
-        let fence_toggles = block.lines().filter(|l| l.trim_start().starts_with("```")).count();
+        let fence_toggles = block
+            .lines()
+            .filter(|l| l.trim_start().starts_with("```"))
+            .count();
         let heading_level = if !in_fence && first.starts_with('#') {
             Some(first.chars().take_while(|&c| c == '#').count())
         } else {
@@ -179,14 +182,22 @@ fn split_sentences(text: &str) -> Vec<String> {
 /// signature in the chunk.
 fn chunk_code(content: &str, max_tokens: usize) -> Vec<(String, String)> {
     const ITEM_STARTS: [&str; 10] = [
-        "fn ", "pub fn ", "impl ", "struct ", "pub struct ", "enum ", "pub enum ", "trait ",
-        "pub trait ", "mod ",
+        "fn ",
+        "pub fn ",
+        "impl ",
+        "struct ",
+        "pub struct ",
+        "enum ",
+        "pub enum ",
+        "trait ",
+        "pub trait ",
+        "mod ",
     ];
     let mut items: Vec<String> = Vec::new();
     let mut buf = String::new();
     for line in content.lines() {
-        let is_item_start =
-            !line.starts_with(char::is_whitespace) && ITEM_STARTS.iter().any(|p| line.starts_with(p));
+        let is_item_start = !line.starts_with(char::is_whitespace)
+            && ITEM_STARTS.iter().any(|p| line.starts_with(p));
         if is_item_start && !buf.trim().is_empty() {
             items.push(std::mem::take(&mut buf));
         }
@@ -236,7 +247,10 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(crumb_of("Intro text"), "Paper");
-        assert_eq!(crumb_of("finding lives"), "Paper › 4 Evaluation › 4.2 Long-context");
+        assert_eq!(
+            crumb_of("finding lives"),
+            "Paper › 4 Evaluation › 4.2 Long-context"
+        );
         assert_eq!(crumb_of("Wrap up"), "Paper › 5 Conclusion");
         // Indices are sequential.
         for (i, c) in chunks.iter().enumerate() {
@@ -249,14 +263,28 @@ mod tests {
         let para = "This is a sentence about channels. ".repeat(120); // ~1000 tokens
         let doc = format!("# T\n\n{para}");
         let chunks = chunk(&doc, ContentType::Markdown, 300);
-        assert!(chunks.len() >= 3, "oversized paragraph must split: {}", chunks.len());
+        assert!(
+            chunks.len() >= 3,
+            "oversized paragraph must split: {}",
+            chunks.len()
+        );
         for c in &chunks {
-            assert!(est_tokens(&c.text) <= 330, "chunk near target: {}", est_tokens(&c.text));
+            assert!(
+                est_tokens(&c.text) <= 330,
+                "chunk near target: {}",
+                est_tokens(&c.text)
+            );
         }
         // Zero overlap: total content ≈ original (whitespace aside).
-        let total: usize = chunks.iter().map(|c| c.text.split_whitespace().count()).sum();
+        let total: usize = chunks
+            .iter()
+            .map(|c| c.text.split_whitespace().count())
+            .sum();
         let orig = doc.split_whitespace().count();
-        assert!(total <= orig + chunks.len(), "no duplicated sentences: {total} vs {orig}");
+        assert!(
+            total <= orig + chunks.len(),
+            "no duplicated sentences: {total} vs {orig}"
+        );
     }
 
     #[test]

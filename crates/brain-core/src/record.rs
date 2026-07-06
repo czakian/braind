@@ -584,7 +584,10 @@ mod tests {
         );
         fact.last_verified_at = Some(now);
         let decayed = fact.effective_confidence(later);
-        assert!((decayed - 0.4).abs() < 0.01, "one half-life ≈ half: {decayed}");
+        assert!(
+            (decayed - 0.4).abs() < 0.01,
+            "one half-life ≈ half: {decayed}"
+        );
 
         let decision = Record::new(
             "perf",
@@ -605,7 +608,10 @@ mod tests {
             Tier::strongest([Tier::Learned, Tier::Seed, Tier::Learned]),
             Tier::Seed
         );
-        assert_eq!(Tier::strongest([Tier::Learned, Tier::Learned]), Tier::Learned);
+        assert_eq!(
+            Tier::strongest([Tier::Learned, Tier::Learned]),
+            Tier::Learned
+        );
         assert_eq!(Tier::strongest([]), Tier::Learned);
         assert!(!Tier::Seed.prunable());
     }

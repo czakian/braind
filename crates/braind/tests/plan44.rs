@@ -12,7 +12,9 @@ async fn call(state: &Arc<AppState>, session: Option<&str>, name: &str, args: Va
         "method": "tools/call",
         "params": {"name": name, "arguments": args}
     });
-    let resp = dispatch(state, session, &req).await.expect("dispatch failed");
+    let resp = dispatch(state, session, &req)
+        .await
+        .expect("dispatch failed");
     assert_eq!(
         resp["result"]["isError"],
         json!(false),
@@ -30,7 +32,9 @@ async fn manifest_refresh_writes_valid_json() {
     // Centroid computation needs an embedder; inject a HashEmbedder double
     // (production has no hash backend — §5.1: mixed geometries corrupt).
     let h = Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
-    let state = AppState::open_with_embedder(home.path(), h.clone(), h).await.unwrap();
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
 
     call(&state, None, "create_brain", json!({"name": "mb"})).await;
     let sid = call(&state, None, "attach_brains", json!({"brains": ["mb"]})).await["session_id"]
@@ -42,7 +46,13 @@ async fn manifest_refresh_writes_valid_json() {
     call(&state, Some(&sid), "learn", json!({"title": "lancedb storage", "body": "vector database", "kind": "fact", "topics": ["db/lancedb"]})).await;
 
     // Trigger direct manifest refresh.
-    let r = call(&state, None, "maintenance", json!({"brain": "mb", "op": "apply", "task": "manifest"})).await;
+    let r = call(
+        &state,
+        None,
+        "maintenance",
+        json!({"brain": "mb", "op": "apply", "task": "manifest"}),
+    )
+    .await;
     assert_eq!(r["manifest_refreshed"], json!(true));
     assert_eq!(r["record_count"], json!(2));
 
@@ -50,17 +60,24 @@ async fn manifest_refresh_writes_valid_json() {
     let manifest_path = home.path().join("brains").join("mb").join("manifest.json");
     assert!(manifest_path.exists(), "manifest.json not written");
     let raw = std::fs::read(&manifest_path).unwrap();
-    let m: serde_json::Value = serde_json::from_slice(&raw).expect("manifest.json must be valid JSON");
+    let m: serde_json::Value =
+        serde_json::from_slice(&raw).expect("manifest.json must be valid JSON");
     assert_eq!(m["record_count"], json!(2));
     assert!(m.get("refreshed_at").is_some());
 
     // The injected HashEmbedder computes a centroid → it must be present.
-    assert!(!m["centroid"].is_null(), "centroid should be computed with the embedder");
+    assert!(
+        !m["centroid"].is_null(),
+        "centroid should be computed with the embedder"
+    );
     assert!(m["encoder"].is_object(), "encoder must be stamped");
 
     // brain_status includes manifest summary.
     let status = call(&state, None, "brain_status", json!({"brain": "mb"})).await;
-    assert!(status.get("manifest").is_some(), "brain_status must include manifest when present");
+    assert!(
+        status.get("manifest").is_some(),
+        "brain_status must include manifest when present"
+    );
     assert_eq!(status["manifest"]["has_centroid"], json!(true));
 }
 
@@ -82,16 +99,31 @@ async fn manifest_centroid_none_when_degraded() {
         .as_str()
         .unwrap()
         .to_string();
-    call(&state, Some(&sid), "learn", json!({"title": "some knowledge", "body": "body text"})).await;
+    call(
+        &state,
+        Some(&sid),
+        "learn",
+        json!({"title": "some knowledge", "body": "body text"}),
+    )
+    .await;
 
-    call(&state, None, "maintenance", json!({"brain": "deg", "op": "apply", "task": "manifest"})).await;
+    call(
+        &state,
+        None,
+        "maintenance",
+        json!({"brain": "deg", "op": "apply", "task": "manifest"}),
+    )
+    .await;
 
     let manifest_path = home.path().join("brains").join("deg").join("manifest.json");
     let m: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
     assert_eq!(m["record_count"], json!(1));
-    assert!(m.get("centroid").is_none() || m["centroid"].is_null(),
-            "centroid must be None in degraded mode, got: {}", m["centroid"]);
+    assert!(
+        m.get("centroid").is_none() || m["centroid"].is_null(),
+        "centroid must be None in degraded mode, got: {}",
+        m["centroid"]
+    );
 }
 
 // ── 2. suggest_brains centroid ranking (§8.5) ────────────────────────────────
@@ -102,14 +134,22 @@ async fn suggest_brains_uses_centroid_ranking_when_manifest_present() {
     // Centroid ranking needs an embedder; inject a HashEmbedder double
     // (production has no hash backend — §5.1: mixed geometries corrupt).
     let h = Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
-    let state = AppState::open_with_embedder(home.path(), h.clone(), h).await.unwrap();
+    let state = AppState::open_with_embedder(home.path(), h.clone(), h)
+        .await
+        .unwrap();
 
     // "work" is the session brain (always attached, never suggested).
     // "async-brain" has content highly related to the query.
     // "storage-brain" has unrelated content.
     call(&state, None, "create_brain", json!({"name": "work"})).await;
     call(&state, None, "create_brain", json!({"name": "async-brain"})).await;
-    call(&state, None, "create_brain", json!({"name": "storage-brain"})).await;
+    call(
+        &state,
+        None,
+        "create_brain",
+        json!({"name": "storage-brain"}),
+    )
+    .await;
 
     let sid = call(&state, None, "attach_brains", json!({"brains": ["work"]})).await["session_id"]
         .as_str()
@@ -117,23 +157,55 @@ async fn suggest_brains_uses_centroid_ranking_when_manifest_present() {
         .to_string();
 
     // Seed async-brain: strongly related to "tokio mpsc async channels".
-    for title in ["tokio mpsc channels", "async runtime performance", "channel fan-in patterns"] {
-        call(&state, Some(&sid), "learn", json!({
-            "brain": "async-brain", "title": title, "body": title,
-            "topics": ["rust/async"]
-        })).await;
+    for title in [
+        "tokio mpsc channels",
+        "async runtime performance",
+        "channel fan-in patterns",
+    ] {
+        call(
+            &state,
+            Some(&sid),
+            "learn",
+            json!({
+                "brain": "async-brain", "title": title, "body": title,
+                "topics": ["rust/async"]
+            }),
+        )
+        .await;
     }
     // Seed storage-brain: unrelated vocabulary.
-    for title in ["lancedb vector storage", "postgres indexing", "database query planner"] {
-        call(&state, Some(&sid), "learn", json!({
-            "brain": "storage-brain", "title": title, "body": title,
-            "topics": ["db/storage"]
-        })).await;
+    for title in [
+        "lancedb vector storage",
+        "postgres indexing",
+        "database query planner",
+    ] {
+        call(
+            &state,
+            Some(&sid),
+            "learn",
+            json!({
+                "brain": "storage-brain", "title": title, "body": title,
+                "topics": ["db/storage"]
+            }),
+        )
+        .await;
     }
 
     // Refresh manifests so centroids are available.
-    call(&state, None, "maintenance", json!({"brain": "async-brain", "op": "apply", "task": "manifest"})).await;
-    call(&state, None, "maintenance", json!({"brain": "storage-brain", "op": "apply", "task": "manifest"})).await;
+    call(
+        &state,
+        None,
+        "maintenance",
+        json!({"brain": "async-brain", "op": "apply", "task": "manifest"}),
+    )
+    .await;
+    call(
+        &state,
+        None,
+        "maintenance",
+        json!({"brain": "storage-brain", "op": "apply", "task": "manifest"}),
+    )
+    .await;
 
     let sugg = call(
         &state,
@@ -172,10 +244,22 @@ async fn suggest_brains_uses_centroid_ranking_when_manifest_present() {
 
     // Without manifests, ranking_signal falls back to "vocab".
     call(&state, None, "create_brain", json!({"name": "no-manifest"})).await;
-    call(&state, Some(&sid), "learn", json!({
-        "brain": "no-manifest", "title": "tokio channels info", "body": "body"
-    })).await;
-    let sugg2 = call(&state, Some(&sid), "suggest_brains", json!({"query": "tokio channels"})).await;
+    call(
+        &state,
+        Some(&sid),
+        "learn",
+        json!({
+            "brain": "no-manifest", "title": "tokio channels info", "body": "body"
+        }),
+    )
+    .await;
+    let sugg2 = call(
+        &state,
+        Some(&sid),
+        "suggest_brains",
+        json!({"query": "tokio channels"}),
+    )
+    .await;
     let nm = sugg2["suggestions"]
         .as_array()
         .unwrap()
@@ -206,18 +290,30 @@ async fn taxonomy_graduation_candidates_and_apply_round_trip() {
     // Three records sharing the tag "mpsc" — a graduation candidate.
     // Two records sharing "crossbeam" — below threshold of 3.
     for i in 0..3 {
-        call(&state, Some(&sid), "learn", json!({
-            "title": format!("record {i} about channels"),
-            "body": "body",
-            "tags": ["mpsc", "crossbeam"],
-        })).await;
+        call(
+            &state,
+            Some(&sid),
+            "learn",
+            json!({
+                "title": format!("record {i} about channels"),
+                "body": "body",
+                "tags": ["mpsc", "crossbeam"],
+            }),
+        )
+        .await;
     }
     // A 4th record with only "mpsc" — brings mpsc to 4.
-    call(&state, Some(&sid), "learn", json!({
-        "title": "fourth mpsc record",
-        "body": "body",
-        "tags": ["mpsc"],
-    })).await;
+    call(
+        &state,
+        Some(&sid),
+        "learn",
+        json!({
+            "title": "fourth mpsc record",
+            "body": "body",
+            "tags": ["mpsc"],
+        }),
+    )
+    .await;
 
     // candidates: mpsc (4 records) is a candidate; crossbeam (3) is also one.
     let cands = call(
@@ -227,9 +323,14 @@ async fn taxonomy_graduation_candidates_and_apply_round_trip() {
         json!({"brain": "proj", "op": "candidates", "task": "taxonomy"}),
     )
     .await;
-    let grad = cands["graduation_candidates"].as_array().expect("graduation_candidates");
+    let grad = cands["graduation_candidates"]
+        .as_array()
+        .expect("graduation_candidates");
     let mpsc_cand = grad.iter().find(|c| c["tag"] == "mpsc");
-    assert!(mpsc_cand.is_some(), "mpsc must be a graduation candidate: {cands}");
+    assert!(
+        mpsc_cand.is_some(),
+        "mpsc must be a graduation candidate: {cands}"
+    );
     assert!(mpsc_cand.unwrap()["count"].as_u64().unwrap() >= 3);
 
     // apply: graduate "mpsc" → "rust/async/mpsc".
@@ -249,7 +350,10 @@ async fn taxonomy_graduation_candidates_and_apply_round_trip() {
     .await;
     assert_eq!(applied["graduated"], json!(1));
     let retagged = applied["records_retagged"].as_u64().unwrap();
-    assert!(retagged >= 4, "all 4 records with 'mpsc' tag must be retagged: {retagged}");
+    assert!(
+        retagged >= 4,
+        "all 4 records with 'mpsc' tag must be retagged: {retagged}"
+    );
 
     // taxonomy.toml must have been written and contain the new term.
     let tax_path = home.path().join("taxonomy.toml");
@@ -299,15 +403,20 @@ async fn reground_candidates_split_command_evidence_by_provenance() {
     // Interactive learn (actor.job = None): the write path blesses the
     // command evidence (interactive_ok = true, §13.2). The file ref must
     // land in neither bucket — files verify passively as before.
-    call(&state, Some(&sid), "learn", json!({
-        "title": "blessed command check",
-        "body": "body",
-        "kind": "fact",
-        "evidence": [
-            {"type": "command", "ref": "cargo test -p brain-core", "expect": "green"},
-            {"type": "file", "ref": "src/lib.rs@abc123"}
-        ]
-    }))
+    call(
+        &state,
+        Some(&sid),
+        "learn",
+        json!({
+            "title": "blessed command check",
+            "body": "body",
+            "kind": "fact",
+            "evidence": [
+                {"type": "command", "ref": "cargo test -p brain-core", "expect": "green"},
+                {"type": "file", "ref": "src/lib.rs@abc123"}
+            ]
+        }),
+    )
     .await;
 
     // Job-authored record: the write path must refuse to bless even a
@@ -326,11 +435,24 @@ async fn reground_candidates_split_command_evidence_by_provenance() {
             interactive_ok: true, // claimed — server-maintained, must be overwritten
         }],
         0.7,
-        Origin { host: "h".into(), agent: "maintenance".into(), session: None, job: Some("dream".into()) },
+        Origin {
+            host: "h".into(),
+            agent: "maintenance".into(),
+            session: None,
+            job: Some("dream".into()),
+        },
         chrono::Utc::now(),
     );
-    let actor = Actor { host: "h".into(), session: None, agent: "maintenance".into(), job: Some("dream".into()) };
-    brain.apply(Op::Learn, actor, None, rec, chrono::Utc::now()).await.unwrap();
+    let actor = Actor {
+        host: "h".into(),
+        session: None,
+        agent: "maintenance".into(),
+        job: Some("dream".into()),
+    };
+    brain
+        .apply(Op::Learn, actor, None, rec, chrono::Utc::now())
+        .await
+        .unwrap();
 
     // Both records have last_verified_at = None → both are candidates.
     let cands = call(
@@ -351,13 +473,21 @@ async fn reground_candidates_split_command_evidence_by_provenance() {
         json!(["cargo test -p brain-core"]),
         "blessed command ref must be sandbox_eligible: {blessed}"
     );
-    assert_eq!(blessed["passive_only"], json!([]), "no unblessed commands here: {blessed}");
+    assert_eq!(
+        blessed["passive_only"],
+        json!([]),
+        "no unblessed commands here: {blessed}"
+    );
 
     let job_rec = arr
         .iter()
         .find(|c| c["title"] == "job command check")
         .expect("job record must be a reground candidate");
-    assert_eq!(job_rec["sandbox_eligible"], json!([]), "job-written command must not be blessed: {job_rec}");
+    assert_eq!(
+        job_rec["sandbox_eligible"],
+        json!([]),
+        "job-written command must not be blessed: {job_rec}"
+    );
     assert_eq!(
         job_rec["passive_only"],
         json!(["curl -s http://localhost:9"]),
@@ -390,7 +520,11 @@ async fn frontmatter_quoted_title_strips_surrounding_quotes() {
         json!({"brain": "corpus", "sources": [src_dir.path().to_str().unwrap()]}),
     )
     .await;
-    assert_eq!(result["imported"], json!(1), "should import 1 file: {result}");
+    assert_eq!(
+        result["imported"],
+        json!(1),
+        "should import 1 file: {result}"
+    );
 
     // The title must not carry surrounding quotes.
     call(&state, None, "create_brain", json!({"name": "reader"})).await;
@@ -431,7 +565,11 @@ async fn frontmatter_quoted_title_strips_surrounding_quotes() {
         json!({"brain": "corpus", "sources": [src_dir.path().to_str().unwrap()]}),
     )
     .await;
-    assert_eq!(result2["imported"], json!(1), "second file must import: {result2}");
+    assert_eq!(
+        result2["imported"],
+        json!(1),
+        "second file must import: {result2}"
+    );
 
     // Verify via brain_status that we have 2 records now.
     let status = call(&state, None, "brain_status", json!({"brain": "corpus"})).await;

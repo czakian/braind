@@ -247,7 +247,9 @@ impl BrainConfig {
     pub fn from_toml(s: &str) -> Result<Self> {
         let cfg: Self = toml::from_str(s)?;
         if cfg.name.is_empty() {
-            return Err(BrainError::InvalidConfig("brain name must be non-empty".into()));
+            return Err(BrainError::InvalidConfig(
+                "brain name must be non-empty".into(),
+            ));
         }
         if matches!(cfg.scope, BrainScope::Plan) && cfg.parent.is_none() {
             return Err(BrainError::InvalidConfig(
@@ -299,7 +301,9 @@ mod tests {
         let c = Config::from_toml(toml).unwrap();
         assert_eq!(c.defaults.attach, vec!["perf", "build-test"]);
         assert_eq!(c.maintenance.jobs["observe"].cadence, "hourly");
-        assert!(c.maintenance.jobs["dream"].extra.contains_key("transcripts"));
+        assert!(c.maintenance.jobs["dream"]
+            .extra
+            .contains_key("transcripts"));
         assert_eq!(c.maintenance.exclude, vec!["maintenance-audit"]);
     }
 

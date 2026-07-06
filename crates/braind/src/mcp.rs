@@ -132,7 +132,12 @@ fn scope_permits(scope: &JobScope, name: &str, args: &Value) -> Result<(), Strin
             let brains: Vec<String> = args
                 .get("brains")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
                 .unwrap_or_default();
             if brains.is_empty() {
                 return Err(format!(
@@ -142,15 +147,19 @@ fn scope_permits(scope: &JobScope, name: &str, args: &Value) -> Result<(), Strin
             }
             for b in brains.iter().chain(arg_brain("write_target").iter()) {
                 if !in_scope(b) {
-                    return Err(format!("brain {b:?} is outside this job's scope {:?}", scope.brains));
+                    return Err(format!(
+                        "brain {b:?} is outside this job's scope {:?}",
+                        scope.brains
+                    ));
                 }
             }
             Ok(())
         }
         "learn" | "maintenance" => match arg_brain("brain") {
-            Some(b) if !in_scope(&b) => {
-                Err(format!("brain {b:?} is outside this job's scope {:?}", scope.brains))
-            }
+            Some(b) if !in_scope(&b) => Err(format!(
+                "brain {b:?} is outside this job's scope {:?}",
+                scope.brains
+            )),
             _ => Ok(()), // session-target writes: the session itself was scope-checked at attach
         },
         // `brain:ulid` refs carry their own brain context (sessionless
@@ -165,7 +174,12 @@ fn scope_permits(scope: &JobScope, name: &str, args: &Value) -> Result<(), Strin
                 .chain(
                     args.get("ids")
                         .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect::<Vec<_>>()
+                        })
                         .unwrap_or_default(),
                 );
             for r in refs {
@@ -240,7 +254,9 @@ pub async fn dispatch_scoped(
 
     id.map(|id| match result {
         Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
-        Err((code, msg)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}}),
+        Err((code, msg)) => {
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}})
+        }
     })
 }
 
@@ -259,7 +275,10 @@ async fn mcp_handler(
         Some(AuthLevel::Full) => None,
         Some(AuthLevel::Job(s)) => Some(s),
         None => {
-            return (StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid bearer token"})));
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "invalid bearer token"})),
+            );
         }
     };
     let session = headers
@@ -286,7 +305,9 @@ async fn mcp_handler(
         Value::Array(reqs) => {
             let mut results = Vec::new();
             for r in reqs {
-                if let Some(resp) = dispatch_scoped(&state, session.as_deref(), scope.as_ref(), r).await {
+                if let Some(resp) =
+                    dispatch_scoped(&state, session.as_deref(), scope.as_ref(), r).await
+                {
                     results.push(resp);
                 }
             }
@@ -331,10 +352,16 @@ pub async fn mint_scoped_token(
     ttl_secs: u64,
 ) -> Result<String, (StatusCode, String)> {
     if !matches!(state.auth(bearer).await, Some(AuthLevel::Full)) {
-        return Err((StatusCode::UNAUTHORIZED, "mint-job-token requires the host token".into()));
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "mint-job-token requires the host token".into(),
+        ));
     }
     if job.is_empty() || brains.iter().any(String::is_empty) || brains.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "job and a non-empty brains list are required".into()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "job and a non-empty brains list are required".into(),
+        ));
     }
     let ttl = std::time::Duration::from_secs(ttl_secs.clamp(60, 86_400));
     Ok(state.mint_job_token(job, brains, ttl).await)
@@ -354,13 +381,22 @@ async fn mint_job_token_handler(
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
     if !matches!(state.auth(bearer).await, Some(AuthLevel::Full)) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "mint-job-token requires the host token"})));
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "mint-job-token requires the host token"})),
+        );
     }
     let Ok(req) = serde_json::from_str::<MintRequest>(&body) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "expected {job, brains, ttl_secs?}"})));
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "expected {job, brains, ttl_secs?}"})),
+        );
     };
     match mint_scoped_token(&state, bearer, &req.job, req.brains, req.ttl_secs).await {
-        Ok(token) => (StatusCode::OK, Json(json!({"token": token, "job": req.job}))),
+        Ok(token) => (
+            StatusCode::OK,
+            Json(json!({"token": token, "job": req.job})),
+        ),
         Err((code, msg)) => (code, Json(json!({"error": msg}))),
     }
 }
@@ -370,7 +406,10 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
     let mut out = format!("braind_brains {}\n", brains.len());
     for name in brains {
         if let Ok(b) = state.registry.get(&name).await {
-            out.push_str(&format!("braind_brain_version{{brain=\"{name}\"}} {}\n", b.version().await));
+            out.push_str(&format!(
+                "braind_brain_version{{brain=\"{name}\"}} {}\n",
+                b.version().await
+            ));
         }
     }
     out

@@ -254,7 +254,10 @@ mod tests {
         store.commit(vec![r2.clone()]).await.unwrap();
         // Old snapshot unchanged; fresh one sees both.
         assert!(snap.get(r2.id).await.unwrap().is_none());
-        assert_eq!(store.snapshot().await.unwrap().scan().await.unwrap().len(), 2);
+        assert_eq!(
+            store.snapshot().await.unwrap().scan().await.unwrap().len(),
+            2
+        );
     }
 
     /// Chaos: a crash between temp-file write and rename leaves *.tmp
@@ -285,7 +288,14 @@ mod tests {
         store.commit(vec![r.clone()]).await.unwrap();
         store.remove(vec![r.id]).await.unwrap();
         let store2 = FileStore::open(dir.path()).unwrap();
-        assert!(store2.snapshot().await.unwrap().get(r.id).await.unwrap().is_none());
+        assert!(store2
+            .snapshot()
+            .await
+            .unwrap()
+            .get(r.id)
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(store2.version().await, 2);
     }
 }

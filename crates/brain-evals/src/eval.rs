@@ -92,8 +92,7 @@ pub async fn run_query(
         .iter()
         .map(|r| (r.doc.clone(), r.grade))
         .collect();
-    let grades: HashMap<&str, u8> =
-        grades_owned.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+    let grades: HashMap<&str, u8> = grades_owned.iter().map(|(k, &v)| (k.as_str(), v)).collect();
     let relevant_stems: HashSet<&str> = grades_owned.keys().map(|s| s.as_str()).collect();
 
     // Hash embedder path.

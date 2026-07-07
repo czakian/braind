@@ -67,7 +67,7 @@ harvest hooks.
 | Security: **scoped per-job tokens** (write surface + expiry, §7.3), **provenance gate** for command evidence (interactive blessing, §13.2), harvest queue with scoped runners (§10.1) | ✅ |
 | Client plugin: Claude Code stubs with embedded fallbacks + SessionStart/Stop/PreCompact hooks ([clients/claude-code/](clients/claude-code/)) | ✅ |
 | Eval harness: 33-query graded set over the seed corpora, nDCG/recall/MRR, `--gate` floor (`cargo run -p brain-evals`) | ✅ |
-| Seed corpora: 16 skill playbooks (verbs + job prompts), 8 starter personas | ✅ (`skills/`, `personas/`) |
+| Seed corpora: 19 skill playbooks (verbs + job prompts), 10 starter personas | ✅ (`skills/`, `personas/`) |
 | Export/import: manifest/records/tombstones/journal/markdown, repo-audience privacy filter, stale-artifact hygiene on reused dirs, seed-tier corpus export, idempotent merge (§11) | ✅ |
 
 ## Security posture (v0.1) — read before exposing anything

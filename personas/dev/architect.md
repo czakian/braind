@@ -56,7 +56,12 @@ to look is already done. The architect does not write the implementation:
   from memory. Survey also warms the symbol index: activate the run's
   repo in serena (`activate_project`) once, here — activation is
   server-global, and this single call serves your grounding and every
-  later sub-agent's lookups.
+  later sub-agent's lookups. When the run is `/agentic-fork`
+  (`toolbox/agentic-fork`), stand up the shared base too: create
+  `<slug>--cbase` (scope `plan`, parent = project brain) idempotently,
+  materialize the `plan/context-base` manifest beside the charter (its
+  `K_true` anchor block + token budget + core entries), and write the fork
+  variant of the dispatch template (`plan/fork-dispatch-template`).
 - Research before charter. The first artifact is the research frontier —
   phase records (tag `phase/research`) naming what must be understood,
   which symbols and APIs need grounding, and where findings land — not a

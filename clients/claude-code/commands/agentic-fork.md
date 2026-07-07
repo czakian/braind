@@ -1,0 +1,84 @@
+---
+description: Drive a goal from a root orchestrator with dilution-aware dispatch — curated shared base, fork on-locus / fresh agent off-locus, focus + token-budget routing
+allowed-tools: mcp__brains__think, mcp__brains__expand, mcp__brains__learn, mcp__brains__relearn, mcp__brains__forget, mcp__brains__feedback, mcp__brains__create_brain, mcp__brains__attach_brains, mcp__brains__list_brains, mcp__brains__suggest_brains, mcp__brains__brain_status, mcp__brains__maintenance
+---
+
+## Primary path — fetch live playbook (daemon connected)
+
+1. Call `mcp__brains__think` with `query: "agentic fork curated base dilution routing"`,
+   `filter: {kind: "skill", topics: ["toolbox/agentic-fork"]}`, `brains: ["toolbox"]`.
+2. `mcp__brains__expand` the top result to get the full body.
+3. Follow the fetched playbook exactly — it is the current source of truth.
+
+If the tool call fails or returns no results, use the **fallback playbook** below.
+
+---
+
+## Fork dispatch preamble — the delta from classic `/agentic`
+
+`/agentic-fork` is the `/agentic` loop with **dilution-aware dispatch**. The loop, gate,
+and knowledge verbs are unchanged (see the `/agentic` command / `toolbox/agentic`); only
+these dispatch mechanics differ, and **they supersede** the persona's/`toolbox/agentic`'s
+dispatch clauses for this run:
+
+- **Curated base.** At survey, stand up the shared base: create `<slug>--cbase`
+  (`scope:"plan"`, `parent:` the project brain) — **idempotently**: `list_brains` first,
+  reuse if present. Name it from the plan brain's `<slug>` (truncate so `<slug>--cbase`
+  is `[a-z0-9_-]`, ≤64 chars). Write a `plan/context-base` record (`kind:"procedure"`) in
+  the plan brain whose **body** is authoritative: a `K_true` anchor block (charter /
+  criteria / pinned-contract refs, never evicted), the base **token budget**, and one line
+  per core entry `source_ulid | cbase_ulid | tokens | rationale`.
+- **Materialize/evict (root-only, read-modify-write).** Materialize = `learn` into
+  `<slug>--cbase` (capture the returned id, incl. `duplicate_of`) then re-read
+  `plan/context-base` and `relearn` the merged body line. Evict = drop the line, then
+  `forget` the cbase id **only if no other line references it** (refcount scan).
+- **Route each ready phase** by the **category** of `think {query:<phase>,
+  focus:"<slug>--cbase", brains:[..., "<slug>--cbase"]}` and the base size (Σ body
+  `tokens`) vs budget: DAG-successor on-locus (`focus`≠`absent`) **and** under budget →
+  `subagent_type:"fork"` (inherits the base); off-locus (`absent`) **or** at/over budget →
+  a fresh `braind-agent` with a minimal pack; trivial on-locus → keep. Never gate on the
+  advisory `margin`, and never on borrowed constants (`τ=0.20`, `T≈1000`, surprisal).
+- **Fork probe + fallback.** At survey, try one trivial `subagent_type:"fork"` dispatch;
+  record the result. If unavailable, run the same four decisions with classic
+  `braind-agent` dispatch (fuller pack on-locus, minimal pack off-locus).
+- **Inline persona, no `requires`.** Adopt `dev/orchestrator` by
+  `think {query:"Orchestrator", filter:{kind:"persona"}, brains:["personas"]}` →
+  `expand view:record` → adopt the body, **without** expanding its `requires:` (that pulls
+  classic `Agentic`). Materialize the run's dispatch contract as `plan/fork-dispatch-template`.
+- **Fork prompts are read-only w.r.t. `plan/context-base`** (only the root writes it —
+  `relearn` has no CAS) and **thin** (assignment ref + phase instructions, direct MCP
+  calls, no slash tokens). For parallel forks off a non-`main` branch, create the worktree
+  explicitly and pass its absolute path.
+
+Reconcile the base to `K_true` at every stage seam and on a periodic wave cadence
+(evict drifted/redundant core, rebuild `<slug>--cbase` from the manifest body if desynced);
+the compaction boundary is the reset.
+
+---
+
+## Fallback playbook — daemon unreachable or toolbox empty
+
+`/agentic-fork <goal>` makes this session the root running `dev/orchestrator` (adopted
+inline, no `requires`-expansion) and drives the goal with dilution-aware dispatch.
+
+**NOTE — static-header clients:** pass `brains:` explicitly on every `think` and `brain:`
+on every `learn`; `brain:ulid` refs work sessionless. A fork inherits the parent's full
+window (context reuse); it does **not** reduce a sub-agent's attention — accuracy comes
+from keeping the base small and sending divergent work to a fresh, minimal-pack agent.
+
+1. **Contract the goal.** Nail down mechanically-checkable success criteria with the user;
+   they are the charter and the halting condition (as `/agentic`).
+2. **Survey + stand up the base.** Dispatch `dev/architect`: `list_brains` +
+   `suggest_brains`, attach domain brains, create `plan--<slug>` (scope `plan`, parent =
+   project brain) and — idempotently — `<slug>--cbase` (scope `plan`, parent = project
+   brain). Record the charter, the `plan/context-base` manifest (anchor block + budget +
+   body entries), and the `plan/fork-dispatch-template`. Run the fork probe. Activate the
+   repo in serena once.
+3. **Research → design → drive the frontier** exactly as `/agentic`, but at each ready
+   phase **route** (fork on-locus-under-budget / fresh off-locus-or-over-budget / keep) and
+   **curate** the base (materialize gaps, evict redundant/drifted core to hold budget).
+4. **Reconcile** to `K_true` at seams + periodically; **gate** every return per the Plan
+   playbook (commit range → review → conformance → done criteria; a zero-`brain:ulid`-ref
+   return is ungateable). Keep control state on the plan brain.
+5. **Halt at the acceptance gate:** verify every success criterion with evidence, harvest
+   the plan brain into home brains, report. Done is verified criteria, never an exhausted DAG.

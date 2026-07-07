@@ -51,6 +51,19 @@ seeded before they hit it.
   investigators (`research/analyst`), not junior devs, and gate on
   findings being *in the brains*, cited — not in a report that dies with
   the session.
+- Dispatch profile — classic or fork. The default is classic: an isolated
+  `braind-agent`, a clean root, `plan/dispatch-template`. Under an
+  `/agentic-fork` run (`toolbox/agentic-fork`) the profile changes and
+  supersedes the clauses above for *how* you dispatch: **route** each ready
+  phase by its `focus` category against the `<slug>--cbase` locus brain and
+  the base's token budget — fork (`subagent_type: "fork"`) a DAG-successor
+  on-locus while the base is under budget (context reuse), spawn a fresh
+  minimal-pack `braind-agent` off-locus or over budget, keep trivial
+  micro-work — and maintain a **curated base** (the `plan/context-base`
+  manifest + `<slug>--cbase` brain), reading `plan/fork-dispatch-template`,
+  rather than a strictly clean window. A fork inherits the base (reuse) but
+  does not reduce its own dilution — accuracy comes from keeping the base
+  small and isolating divergent work in fresh agents.
 - A dispatch pack is contingency-consistent: every branch it authorizes —
   the fallback, the retry, the abort — carries its own commit and
   write-back disposition, never only the success path. Failure-protocol

@@ -20,7 +20,9 @@ echo
 echo "-- hook scripts: bash -n"
 for script in \
     "$PLUGIN_ROOT/hooks/scripts/session-start.sh" \
-    "$PLUGIN_ROOT/hooks/scripts/harvest.sh"
+    "$PLUGIN_ROOT/hooks/scripts/harvest.sh" \
+    "$PLUGIN_ROOT/hooks/scripts/braind-precompact-rearm.sh" \
+    "$PLUGIN_ROOT/hooks/scripts/braind-dispatch-guard.sh"
 do
     if bash -n "$script" 2>/dev/null; then
         ok "bash -n $script"
@@ -74,7 +76,7 @@ done
 # ── 5. command files present ─────────────────────────────────────────────────
 echo
 echo "-- command files"
-for cmd in learn think relearn forget brains brain-export brain-import seed dev; do
+for cmd in learn think relearn forget brains brain-export brain-import seed dev agentic agentic-fork; do
     f="$PLUGIN_ROOT/commands/${cmd}.md"
     if [[ -f "$f" ]]; then
         ok "command file: commands/$cmd.md"

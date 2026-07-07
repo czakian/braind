@@ -1,9 +1,9 @@
 # braind — Claude Code Plugin
 
-Claude Code client plugin for the **braind** per-host knowledge daemon. Installs nine
+Claude Code client plugin for the **braind** per-host knowledge daemon. Installs eleven
 slash-command stubs (`/learn`, `/think`, `/relearn`, `/forget`, `/brains`,
-`/brain-export`, `/brain-import`, `/seed`, `/dev`) and three lifecycle hooks
-(SessionStart, Stop, PreCompact).
+`/brain-export`, `/brain-import`, `/seed`, `/dev`, `/agentic`, `/agentic-fork`) and three
+lifecycle hooks (SessionStart, Stop, PreCompact).
 
 ---
 

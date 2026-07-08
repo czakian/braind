@@ -244,3 +244,58 @@ async fn locus_persists_across_restart() {
         "locus must resume from the sidecar after restart: {r}"
     );
 }
+
+// ── 5. Scoped job tokens never write loci (§7.3 write boundary) ─────────────
+
+#[tokio::test]
+async fn scoped_think_does_not_observe_the_locus() {
+    use braind::mcp::dispatch_scoped;
+    use braind::state::JobScope;
+
+    let home = tempfile::tempdir().unwrap();
+    let state = state_with_hash_embedder(home.path()).await;
+    let sid = seed(&state, "jb").await;
+
+    // Full-auth focused think: observes once.
+    call(
+        &state,
+        Some(&sid),
+        "think",
+        json!({"query": "async fan-in", "focus": "jb"}),
+    )
+    .await;
+
+    // A job-scoped focused think — even one whose scope does NOT cover the
+    // focus brain — is a permitted READ (§7.3), but it must not mutate the
+    // brain's locus sidecar through the read surface, and job queries must
+    // not pollute the agents' attention stream even in-scope.
+    let scope = JobScope {
+        job: "dream".into(),
+        brains: vec!["somewhere-else".into()],
+        expires_at: chrono::Utc::now() + chrono::Duration::minutes(10),
+    };
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "think", "arguments":
+            {"query": "unrelated maintenance sweep", "focus": "jb", "brains": ["jb"]}}});
+    let resp = dispatch_scoped(&state, None, Some(&scope), &req)
+        .await
+        .expect("response");
+    assert_eq!(
+        resp["result"]["isError"],
+        json!(false),
+        "scoped think stays a permitted read: {}",
+        resp["result"]
+    );
+    assert!(
+        resp["result"]["structuredContent"]["focus"]["locus"].is_null(),
+        "scoped think must not carry locus telemetry"
+    );
+
+    // The stream is untouched: still exactly one observation.
+    let status = call(&state, None, "brain_status", json!({"brain": "jb"})).await;
+    assert_eq!(
+        status["locus"]["observations"],
+        json!(1),
+        "job-scoped think must not observe the locus"
+    );
+}

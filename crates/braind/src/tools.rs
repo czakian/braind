@@ -161,7 +161,7 @@ pub async fn call_tool(
 
     match name {
         "learn" => learn(state, session.as_ref(), job, args).await,
-        "think" => think(state, session.as_ref(), args).await,
+        "think" => think(state, session.as_ref(), job, args).await,
         "expand" => expand(state, session.as_ref(), args).await,
         "relearn" => relearn(state, session.as_ref(), job, args).await,
         "forget" => forget(state, session.as_ref(), job, args).await,
@@ -360,7 +360,12 @@ async fn learn(
     Ok(json!({"id": id.to_string(), "brain": brain_name, "needs_evidence": record.needs_evidence}))
 }
 
-async fn think(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
+async fn think(
+    state: &Arc<AppState>,
+    session: Option<&Session>,
+    job: Option<&str>,
+    args: &Value,
+) -> Result<Value> {
     let brains = {
         let explicit = strings(args, "brains");
         if explicit.is_empty() {
@@ -424,7 +429,15 @@ async fn think(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -
     // focus report. Same inline-on-the-read-path posture as the access bump
     // below: one small sidecar write, only when `focus:` was named. Advisory
     // telemetry throughout — a failure here never fails the think.
-    if let Some(fb) = &targs.focus_brain {
+    //
+    // Full-auth only: a scoped job token's think is an unrestricted READ
+    // (§7.3), and the locus write must not ride it — a job focusing a brain
+    // outside its grant would otherwise mutate that brain's sidecar through
+    // the read surface. Jobs are also the wrong stream semantically: the
+    // locus models the *agents'* focused attention for dispatch routing, and
+    // maintenance queries (dream, dedupe, synthesize) would pollute it even
+    // in-scope.
+    if let (Some(fb), None) = (&targs.focus_brain, job) {
         if let (false, Ok(brain)) = (resp.query_dense.is_empty(), state.registry.get(fb).await) {
             // Anchor = the manifest centroid under the §5.1 geometry guard —
             // it moves only on explicit manifest refresh, so refreshing after

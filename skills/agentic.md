@@ -358,7 +358,9 @@ speed comes from focus and parallelism, never from skipping gates. Not
 recursive on research: executors escalate knowledge needs to the root
 rather than spawning their own investigators — side-channel research would
 bypass the blackboard and leave the run's control record lying about what
-the run cost. And not a perpetual loop: every phase added mid-run — gap
+the run cost. (A root-directed delegated fork under the Agentic-fork
+playbook is routed research, not a side channel — the root authorizes and
+records it; the executor still never self-authorizes.) And not a perpetual loop: every phase added mid-run — gap
 analysis, epic decomposition, attach-set seeding — traces to a success
 criterion; a frontier that grows without tracing to the halting condition
 is scope creep with a DAG.

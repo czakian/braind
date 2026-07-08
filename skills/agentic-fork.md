@@ -174,15 +174,18 @@ minimal-pack `braind-agent`. The routing logic is primitive-independent.
 
 ## Fork-prompt discipline
 
-- **Re-persona first (the morph).** A fork wakes wearing the root's inherited
-  persona — the orchestrator, whose constraints *forbid writing feature code*.
-  An executor fork left in that persona is paralyzed or conflicted. So every
-  fork prompt names the role it must become and makes adoption the first act:
+- **Re-persona first (the morph) — the fork-from-anywhere rule.** A fork
+  always wakes wearing **its parent's** persona, and the parent's persona is
+  never the fork's job: a root fork wakes as the orchestrator (forbidden to
+  write feature code); a delegated lateral fork (below) wakes as `junior_dev`
+  (forbidden to research). Either way the fork is paralyzed by its inherited
+  constraints until it becomes its own role. So every fork prompt names the
+  role and makes adoption the first act:
   `think {query:"<persona title>", filter:{kind:"persona"}, brains:["personas"]}`
   → `expand` the hit → adopt its mandate/constraints/focus/quality bar,
-  **explicitly superseding the inherited orchestrator persona for this fork**
-  (the dynamic re-persona of DESIGN §10.2, driven from the dispatch). Overlays
-  stack per the Dev playbook's rule — narrow, never widen.
+  **explicitly superseding the inherited persona for this fork** (the dynamic
+  re-persona of DESIGN §10.2, driven from the dispatch). Overlays stack per
+  the Dev playbook's rule — narrow, never widen.
 - **Read-only w.r.t. the manifest.** Only the root writes `plan/context-base`
   (there is no CAS; concurrent `relearn` clobbers). Fork prompts never instruct
   editing it — a fork may `learn`/`relearn` its *own* findings to the plan/
@@ -198,6 +201,41 @@ minimal-pack `braind-agent`. The routing logic is primitive-independent.
   worktree explicitly and pass its absolute path — the Agent tool's
   `isolation:"worktree"` bases on `main`, not the checked-out branch. A fork
   runs on the root's model (a `model` override is ignored) — a cost note.
+
+## Delegated lateral forks — root-routed research from an executor's context
+
+An executor's escalation sometimes carries a question **entangled with its own
+working state** — "given how I've half-built this, which shape does the pinned
+contract permit?" — where a fresh investigator's context pack would be a lossy,
+expensive reconstruction of state the executor already holds. For exactly that
+class, the root has a third routing option beside investigator dispatch:
+**direct the escalating executor to fork the researcher from its own window.**
+
+- **When to route this way** (else default to a fresh minimal-pack
+  `research/analyst` — isolation is still the accuracy play): the question's
+  real context *is* the executor's working state, **and** that executor's
+  window is still lean — a lateral fork copies the executor's dilution exactly
+  as a root fork copies the root's. General questions (a domain fact, an
+  external API, territory outside the executor's window) go to a clean
+  investigator, for whom the executor's context would be distractor mass.
+- **Protocol.** The root records the `plan/escalation` episode as always, then
+  the resume message carries the directive: *"fork `research/analyst` from
+  your context: ⟨question⟩; findings → ⟨target brain⟩; return a compressed
+  summary + `brain:ulid` refs; do not continue the phase inside the fork."*
+  The executor forks; the fork **re-personas first** (the fork-from-anywhere
+  rule above — it wakes as `junior_dev`, whose own constraints forbid
+  research); findings land in the named brain; the compressed answer returns
+  to the executor, which resumes the phase with the answer warm **and reports
+  the fork in its phase return** — an unreported lateral fork discovered at
+  gate time is a gate failure, same class as an uncommitted phase.
+- **What stays fixed.** Executors never fork on their own judgment — the
+  classic "not recursive on research" rule binds exactly as before; the *only*
+  authorization channel is a root directive, so routing, in-flight dedup, and
+  the plan-feedback signal (escalations are the re-planning loop's sensors)
+  stay at the root. **Depth one**: a fork never forks or dispatches. The
+  zero-refs return is ungateable, as everywhere. And the capability is
+  probe-gated like every fork: treat an executor-side fork as unverified
+  until the run has seen one succeed.
 
 ## Write-back gate
 

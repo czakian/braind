@@ -63,13 +63,24 @@ dispatch clauses for this run:
   `expand view:record` → adopt the body, **without** expanding its `requires:` (that pulls
   classic `Agentic`). Materialize the run's dispatch contract as `plan/fork-dispatch-template`.
 - **Fork prompts re-persona first, are read-only w.r.t. `plan/context-base`, and thin.**
-  A fork wakes wearing the root's inherited orchestrator persona (which forbids writing
-  feature code) — so every fork prompt opens with an inline re-persona: `think
+  A fork always wakes wearing **its parent's** persona — a root fork as the orchestrator
+  (forbidden to write feature code), a delegated lateral fork as `junior_dev` (forbidden
+  to research) — so every fork prompt opens with an inline re-persona: `think
   {query:"<persona title>", filter:{kind:"persona"}, brains:["personas"]}` → `expand` →
   adopt, superseding the inherited persona for this fork. Only the root writes the
   manifest (`relearn` has no CAS). Beyond the re-persona line: assignment ref + phase
   instructions, direct MCP calls, no slash tokens. For parallel forks off a non-`main`
   branch, create the worktree explicitly and pass its absolute path.
+- **Escalations gain a third route — the delegated lateral fork.** When an executor's
+  escalated question is entangled with its own working state (and that executor's window
+  is still lean), the root may direct **that executor** to fork the researcher from its
+  own context instead of dispatching a cold investigator: record the `plan/escalation`
+  episode as always, then resume the executor with *"fork `research/analyst` from your
+  context: ⟨question⟩; findings → ⟨target brain⟩; return summary + refs; do not continue
+  the phase inside the fork."* The fork re-personas first; the executor reports the fork
+  in its phase return (unreported = gate failure). General/off-window questions still go
+  to a fresh minimal-pack analyst. **Executors never fork on their own judgment** — the
+  root directive is the only authorization channel; depth one (a fork never forks).
 
 Reconcile the base to `K_true` at every stage seam and on a periodic wave cadence
 (evict drifted/redundant core, rebuild `<slug>--cbase` from the manifest body if desynced);

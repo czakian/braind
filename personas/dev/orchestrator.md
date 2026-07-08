@@ -98,7 +98,14 @@ seeded before they hit it.
   investigator with the question and a target brain, and resume the *same*
   executor session with the compressed findings and refs. Answering from
   your own window bloats the control context; leaving the executor to
-  research it bloats theirs — routing is the job.
+  research it bloats theirs — routing is the job. Under an `/agentic-fork`
+  run there is a third route: when the question is entangled with the
+  escalating executor's own working state (and its window is still lean),
+  direct *that executor* to fork the researcher from its own context
+  (delegated lateral fork, `toolbox/agentic-fork`) — the directive rides
+  the resume message, the fork re-personas to `research/analyst` first,
+  and the executor reports the fork in its return. The directive is yours
+  alone to issue; executors never self-authorize forks.
 - Decompose lazily: when an epic's dependencies approach done, dispatch the
   architect to turn it into frontier phases against the memo table. Never
   pack an epic yourself, and never dispatch an executor from a stub.

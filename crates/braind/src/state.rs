@@ -67,6 +67,11 @@ pub struct AppState {
     /// Persistent chunk vectors keyed by (model, content hash) — rebuilds
     /// only embed new content; the cosine gates read stable vectors (§4).
     vector_cache: Mutex<VectorCache>,
+    /// Per-brain query-stream loci (§10.3 drift telemetry), keyed by brain
+    /// name. In-memory working set over the `<brain>/locus.json` sidecars —
+    /// the mutex serializes concurrent focused thinks so observations never
+    /// clobber each other (telemetry, not knowledge: not journaled).
+    pub loci: Mutex<BTreeMap<String, brain_embed::locus::LocusState>>,
 }
 
 impl AppState {
@@ -120,6 +125,7 @@ impl AppState {
             index_cache: RwLock::new(None),
             job_tokens: RwLock::new(BTreeMap::new()),
             vector_cache,
+            loci: Mutex::new(BTreeMap::new()),
         }))
     }
 

@@ -14,6 +14,7 @@ use brain_core::export::{
 use brain_core::journal::{Actor, Op};
 use brain_core::record::{Evidence, Kind, Link, Origin, Record, RecordId, Tier};
 use brain_core::store::Snapshot;
+use brain_embed::locus::LocusState;
 use brain_embed::retrieval::{
     self, expand_dependencies, expand_neighbors, expand_outline, expand_section, Filter, ThinkArgs,
 };
@@ -414,9 +415,44 @@ async fn think(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -
             f => f,
         },
     };
-    let resp = retrieval::think(&idx, &*state.embedder, &*state.encoder, &targs)
+    let mut resp = retrieval::think(&idx, &*state.embedder, &*state.encoder, &targs)
         .await
         .map_err(|e| BrainError::InvalidConfig(format!("think: {e}")))?;
+
+    // Locus telemetry (§10.3): a focused think observes the query against the
+    // focus brain's query-stream locus — drift/seam/anchor readings ride the
+    // focus report. Same inline-on-the-read-path posture as the access bump
+    // below: one small sidecar write, only when `focus:` was named. Advisory
+    // telemetry throughout — a failure here never fails the think.
+    if let Some(fb) = &targs.focus_brain {
+        if let (false, Ok(brain)) = (resp.query_dense.is_empty(), state.registry.get(fb).await) {
+            // Anchor = the manifest centroid under the §5.1 geometry guard —
+            // it moves only on explicit manifest refresh, so refreshing after
+            // curation IS re-pinning the anchor (the reconciliation act).
+            let anchor = read_manifest(&brain.dir).and_then(|m| match (m.centroid, m.encoder) {
+                (Some(c), Some(e)) if &e == state.embedder.id() => Some(c),
+                _ => None,
+            });
+            let telemetry = {
+                let mut loci = state.loci.lock().await;
+                let st = loci.entry(fb.clone()).or_insert_with(|| {
+                    read_locus(&brain.dir)
+                        .unwrap_or_else(|| LocusState::new(state.embedder.id().clone()))
+                });
+                if st.encoder != *state.embedder.id() {
+                    // §5.1: geometries never mix — a model swap resets the
+                    // locus rather than blending vector spaces.
+                    *st = LocusState::new(state.embedder.id().clone());
+                }
+                let t = st.observe(&resp.query_dense, anchor.as_deref(), &state.config.locus);
+                persist_locus(&brain.dir, st);
+                t
+            };
+            if let Some(fr) = resp.focus.as_mut() {
+                fr.locus = Some(telemetry);
+            }
+        }
+    }
 
     // Access telemetry: async off the read path per §6 — v0 applies the
     // aggregate bump inline post-response assembly (single-process, cheap).
@@ -865,6 +901,28 @@ async fn brain_status(state: &Arc<AppState>, args: &Value) -> Result<Value> {
             "refreshed_at": m.refreshed_at,
         });
     }
+    // Include the query-stream locus summary when present (§10.3): how much
+    // focused attention this brain has seen and when — the orchestrator's
+    // dashboard reading; the per-query drift rides think's focus report.
+    if let Some(l) = read_locus(&brain.dir) {
+        let (recent_mean, recent_sd) = {
+            let w: Vec<f32> = l.drift_window.iter().copied().collect();
+            if w.is_empty() {
+                (None, None)
+            } else {
+                let n = w.len() as f32;
+                let mean = w.iter().sum::<f32>() / n;
+                let var = w.iter().map(|d| (d - mean) * (d - mean)).sum::<f32>() / n;
+                (Some(mean), Some(var.sqrt()))
+            }
+        };
+        out["locus"] = json!({
+            "observations": l.observations,
+            "updated_at": l.updated_at,
+            "recent_drift_mean": recent_mean,
+            "recent_drift_sd": recent_sd,
+        });
+    }
     Ok(out)
 }
 
@@ -922,6 +980,27 @@ async fn import(state: &Arc<AppState>, session: Option<&Session>, args: &Value) 
 fn read_manifest(brain_dir: &Path) -> Option<BrainManifest> {
     let bytes = std::fs::read(brain_dir.join("manifest.json")).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+/// Read the locus sidecar (§10.3 drift telemetry). Telemetry, not knowledge:
+/// not journaled, not exported; a missing or corrupt sidecar just means a
+/// fresh locus.
+fn read_locus(brain_dir: &Path) -> Option<LocusState> {
+    let bytes = std::fs::read(brain_dir.join("locus.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Persist the locus sidecar atomically (temp + rename, same pattern as the
+/// manifest). Best-effort: telemetry loss on a failed write is acceptable;
+/// failing the think that carried it is not.
+fn persist_locus(brain_dir: &Path, locus: &LocusState) {
+    let Ok(bytes) = serde_json::to_vec_pretty(locus) else {
+        return;
+    };
+    let tmp = brain_dir.join("locus.json.tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, brain_dir.join("locus.json"));
+    }
 }
 
 fn cosine(a: &[f32], b: &[f32]) -> f32 {

@@ -25,11 +25,46 @@ pub struct Config {
     pub seed: SeedConfig,
     #[serde(default)]
     pub maintenance: MaintenanceConfig,
+    #[serde(default)]
+    pub locus: LocusConfig,
 }
 
 impl Config {
     pub fn from_toml(s: &str) -> Result<Self> {
         Ok(toml::from_str(s)?)
+    }
+}
+
+/// `[locus]` — query-stream drift telemetry knobs (§10.3 dilution-aware
+/// dispatch routing). The locus is advisory telemetry for the caller's own
+/// routing/reconciliation policy, never a server-side gate; these knobs tune
+/// how it is computed, not what it permits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LocusConfig {
+    /// EMA smoothing: `c_t = alpha·q_t + (1−alpha)·c_{t−1}` (SRM's
+    /// empirically-stable 0.35 default — higher tracks faster, forgets
+    /// faster).
+    pub alpha: f32,
+    /// Rolling step-drift window backing the relative seam boundary.
+    pub window: usize,
+    /// Seam fires when `step_drift > μ + seam_sensitivity·σ` over the window
+    /// (the surprisal-style boundary; relative because cosines are not
+    /// calibrated across queries or corpora).
+    pub seam_sensitivity: f32,
+    /// Observations required before a seam may fire — below this the window
+    /// statistics are noise.
+    pub min_history: usize,
+}
+
+impl Default for LocusConfig {
+    fn default() -> Self {
+        Self {
+            alpha: 0.35,
+            window: 16,
+            seam_sensitivity: 1.0,
+            min_history: 4,
+        }
     }
 }
 

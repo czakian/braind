@@ -10,6 +10,7 @@ use async_trait::async_trait;
 #[cfg(feature = "candle")]
 pub mod candle_embed;
 pub mod hash_embed;
+pub mod locus;
 pub mod retrieval;
 pub mod vectors;
 

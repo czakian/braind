@@ -70,6 +70,20 @@ focus:"<slug>--cbase", brains:[..., "<slug>--cbase"]}` (the focus brain must be
 in `brains:`), and the **base size** vs its budget. Route on the category
 (`leading`/`trailing`/`absent`) — never on the advisory `margin`.
 
+The focus report also carries the daemon's **locus telemetry** — the measured
+centroid of the focused query stream (an EMA the daemon maintains; every
+routing probe is an observation):
+
+- `step_drift` — this probe vs the stream so far. Raw and uncalibrated;
+  compare only within this run's stream.
+- `seam: true` — the drift broke the stream's own rolling `μ+σ` boundary: a
+  **measured semantic phase transition**, this run's equivalent of the
+  surprisal boundary. Not an error — a re-planning cue (below).
+- `anchor_drift` — the stream vs the base brain's **manifest centroid** (the
+  pinned `K_true`-side reading). A rising trend means attention has been
+  sliding away from what the base holds. Refreshing the manifest after
+  curation re-pins the anchor — reconciliation and re-pinning are one act.
+
 - **Keep in-context** — `leading` and the base is well under budget: trivial
   on-locus micro-work the root can do without a dispatch.
 - **FORK** — a **plan-DAG successor on the same locus** (`focus` ≠ `absent`)
@@ -78,16 +92,65 @@ in `brains:`), and the **base size** vs its budget. Route on the category
 - **Spawn FRESH `braind-agent`** — work is **off-locus** (`focus:"absent"`)
   **or** the base is **at/over budget** (a fork would inherit the bloat):
   dispatch a clean `braind-agent` with a *minimal* pack per `toolbox/agentic`.
-- **Reconcile to `K_true`** — at every plan **stage seam** and on a periodic
-  wave cadence: iterate the manifest body vs the anchor, evict drifted/redundant
-  core (keep the base novel and under budget), rebuild `<slug>--cbase` from the
-  body if it desynced, and manually re-ground any anchor whose source changed in
-  the last gated commit range. **Reset** is the **compaction boundary**, not a
-  step count.
+- **Reconcile to `K_true`** — **when the telemetry says so**: a routing probe
+  returns `seam: true`, or `anchor_drift` has been rising across probes — plus
+  at every plan **stage seam**, with a periodic wave cadence as the fallback
+  when telemetry is quiet. Reconcile = iterate the manifest body vs the
+  anchor, evict drifted/redundant core (keep the base novel and under budget),
+  rebuild `<slug>--cbase` from the body if it desynced, manually re-ground any
+  anchor whose source changed in the last gated commit range — then **refresh
+  the manifest** (`maintenance {op:"apply", task:"manifest"}` on the base
+  brain) to re-pin the anchor to the curated state. **Reset** is the
+  **compaction boundary**, not a step count.
 
 No borrowed constant is a gate here: surprisal `H_t`, `E[H(A)]`, the security
 threshold `τ=0.20`, and the horizon `T≈1000` are motivation, not triggers —
-the DAG edges, the token budget, the `focus` category, and compaction are.
+the DAG edges, the token budget, the `focus` category, the measured
+seam/anchor telemetry, and compaction are.
+
+## Dynamic re-planning — telemetry re-optimizes the plan toward the goal
+
+The plan is not a fixed DAG driven to exhaustion. The routing probes are the
+orchestrator's **live signals that new information has arrived**, and every
+re-planning move they trigger is an **optimization step toward the charter's
+success criteria** — the criteria are the objective function; the DAG is only
+the current best path to them. A reaction that doesn't improve expected
+progress toward a criterion is churn, and a frontier that grows without
+tracing to one is scope creep with telemetry (the classic convergence law,
+unchanged). Read at every wave:
+
+- **`seam: true` on a probe** — the work's semantics just shifted phase: new
+  information about the path. If the seam coincides with a planned stage edge,
+  the plan predicted it — proceed. If it arrives **mid-stage**, dispatch the
+  architect to re-decompose the affected epic/frontier against the memo table
+  (done-phase reports, gotchas, contract drift) — and the re-decomposition's
+  gate is the goal: every new phase traces to the criterion it serves, phases
+  the new information obsoleted are pruned (`status/obsolete`, reason on the
+  record), and the shortest credible path to the criteria wins over the plan's
+  original shape. Re-planning is allowed to *shrink* the plan.
+- **`anchor_drift` trending up across probes** — attention has slid from what
+  the base holds. Ask the goal question first: **is the slide toward the
+  criteria or away from them?** New information legitimately re-routes runs —
+  a slide toward goal-relevant territory means re-curate the base toward where
+  the probes point, attach/create what covers it (`suggest_brains` → create+
+  seed as a research phase), and re-pin. A slide *away* from every criterion is
+  wandering: reconcile back to `K_true` and re-focus the frontier instead of
+  following it.
+- **New information can invalidate a criterion itself** — execution proving a
+  criterion unreachable or mis-stated is a user conversation (supersede the
+  charter, classic law), never a silent reinterpretation and never quiet
+  grinding toward a goal the run has learned is wrong.
+- **`absent` clustering on needs the packs should cover** — the classic
+  escalation signal, unchanged: route investigators, never research in-window.
+- **Base at/over budget** — evict before dispatching anything; a fork
+  inherited over budget propagates the bloat you measured.
+
+Each reaction lands as records — patched/pruned phases, a re-pinned manifest,
+an updated charter attach set — never as silent in-head adjustment: a
+successor orchestrator must be able to reconstruct *why the plan moved, and
+toward which criterion,* from the blackboard alone (`plan/escalation`
+episodes, `relearn`ed phase records with their reasons, the manifest's
+refresh history).
 
 ## The dispatch override (four clauses)
 

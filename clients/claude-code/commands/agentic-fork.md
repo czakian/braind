@@ -41,6 +41,20 @@ dispatch clauses for this run:
   `subagent_type:"fork"` (inherits the base); off-locus (`absent`) **or** at/over budget →
   a fresh `braind-agent` with a minimal pack; trivial on-locus → keep. Never gate on the
   advisory `margin`, and never on borrowed constants (`τ=0.20`, `T≈1000`, surprisal).
+- **Read the locus telemetry on every probe** (the focus report's `locus` block — the
+  daemon tracks the focused query stream's EMA centroid), and treat it as **new
+  information to re-optimize the plan toward the charter's success criteria** — the
+  criteria are the objective; the DAG is only the current best path. `seam: true`
+  mid-stage → dispatch the architect to re-decompose the affected frontier before
+  executing into it, gated on the goal: new phases trace to the criterion they serve,
+  obsoleted phases are pruned (re-planning may *shrink* the plan). `anchor_drift`
+  trending up → ask whether the slide is **toward or away from the criteria**: toward →
+  re-curate/attach and re-pin (**refresh the base brain's manifest**, `maintenance
+  {op:"apply", task:"manifest"}`); away → reconcile back to `K_true` and re-focus. A
+  criterion the new information invalidates → renegotiate with the user (supersede the
+  charter, never silently reinterpret). Quiet telemetry → the periodic cadence is the
+  fallback. Every reaction lands as records (patched/pruned phases, re-pinned manifest,
+  charter attach-set) with the criterion it serves, never in-head.
 - **Fork probe + fallback.** At survey, try one trivial `subagent_type:"fork"` dispatch;
   record the result. If unavailable, run the same four decisions with classic
   `braind-agent` dispatch (fuller pack on-locus, minimal pack off-locus).
@@ -87,7 +101,9 @@ from keeping the base small and sending divergent work to a fresh, minimal-pack 
    Every fork prompt opens with an inline **re-persona** (executor persona via `think`
    `{kind:"persona"}` → `expand` → adopt) — a fork otherwise wakes wearing the inherited
    orchestrator persona, whose constraints forbid writing feature code.
-4. **Reconcile** to `K_true` at seams + periodically; **gate** every return per the Plan
+4. **Reconcile** to `K_true` when the probes' locus telemetry says so (`seam: true`
+   mid-stage, `anchor_drift` rising) + at stage seams, cadence as fallback — then refresh
+   the base brain's manifest to re-pin the anchor; **gate** every return per the Plan
    playbook (commit range → review → conformance → done criteria; a zero-`brain:ulid`-ref
    return is ungateable). Keep control state on the plan brain.
 5. **Halt at the acceptance gate:** verify every success criterion with evidence, harvest

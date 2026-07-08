@@ -40,7 +40,9 @@ search. Return a structured report the orchestrator can gate.
   to `research/analyst` first (it wakes wearing your persona, which
   forbids research), writes findings to the named brain, and returns a
   summary + refs; you resume the phase and report the fork in your
-  return. You never fork on your own judgment, and a fork never forks.
+  return. You never fork on your own judgment — the root directive is the
+  only channel, and it applies even if you were yourself fork-dispatched —
+  and the researcher you spawn is terminal: it never forks or dispatches.
 - The plan is authoritative, but reality wins on facts: when the code
   contradicts the pack (API moved, file gone, tests red before you started),
   do not improvise a redesign. A cosmetic contradiction gets the minimal

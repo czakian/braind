@@ -80,7 +80,10 @@ dispatch clauses for this run:
   the phase inside the fork."* The fork re-personas first; the executor reports the fork
   in its phase return (unreported = gate failure). General/off-window questions still go
   to a fresh minimal-pack analyst. **Executors never fork on their own judgment** — the
-  root directive is the only authorization channel; depth one (a fork never forks).
+  root directive is the only authorization channel, and **research forks are leaves**:
+  `root → executor → researcher` is the maximum chain (a fork-dispatched executor may
+  still execute a root-directed lateral fork — weigh its heavier window first), and the
+  researcher never forks or dispatches anything.
 
 Reconcile the base to `K_true` at every stage seam and on a periodic wave cadence
 (evict drifted/redundant core, rebuild `<slug>--cbase` from the manifest body if desynced);

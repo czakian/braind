@@ -232,10 +232,18 @@ class, the root has a third routing option beside investigator dispatch:
   classic "not recursive on research" rule binds exactly as before; the *only*
   authorization channel is a root directive, so routing, in-flight dedup, and
   the plan-feedback signal (escalations are the re-planning loop's sensors)
-  stay at the root. **Depth one**: a fork never forks or dispatches. The
-  zero-refs return is ungateable, as everywhere. And the capability is
-  probe-gated like every fork: treat an executor-side fork as unverified
-  until the run has seen one succeed.
+  stay at the root. The depth invariant, stated precisely: **fork
+  authorization flows only from the root, and research forks are leaves.**
+  An executor that was *itself* fork-dispatched (the common on-locus path)
+  may still execute a root-directed lateral fork — `root → executor →
+  researcher` is the maximum chain, two links, each root-authorized — but
+  the researcher is **terminal**: it never forks or dispatches anything,
+  and nothing anywhere forks without a root directive. (The lean-window
+  condition above already prices the heavier case: a fork-dispatched
+  executor's window carries the base plus its phase work, and the root
+  weighs that before directing.) The zero-refs return is ungateable, as
+  everywhere. And the capability is probe-gated like every fork: treat an
+  executor-side fork as unverified until the run has seen one succeed.
 
 ## Write-back gate
 

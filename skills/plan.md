@@ -64,9 +64,10 @@ starts.
   (`toolbox/agentic-fork`) uses a **fork variant**
   (`plan/fork-dispatch-template`) plus a **`plan/context-base`** record —
   the curated shared base's manifest, whose body holds a `K_true` anchor
-  block, a token budget, and one line per core entry `source_ulid |
-  cbase_ulid | tokens | rationale`; the base's `<slug>--cbase` brain is
-  what on-locus forks inherit.
+  block, a token budget, and one line per core entry `source_ref |
+  cbase_ref | tokens | rationale` (brain-qualified `brain:ulid` refs, so a
+  resumed root can `expand`/`forget` them sessionlessly); the base's
+  `<slug>--cbase` brain is what on-locus forks inherit.
 - **Interface contracts** (`kind: decision`, topics `plan/contract`, one
   per boundary that more than one phase touches): the exact seam both
   sides build against — signatures, formats, file ownership, invariants.

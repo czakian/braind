@@ -27,11 +27,14 @@ dispatch clauses for this run:
   is `[a-z0-9_-]`, ≤64 chars). Write a `plan/context-base` record (`kind:"procedure"`) in
   the plan brain whose **body** is authoritative: a `K_true` anchor block (charter /
   criteria / pinned-contract refs, never evicted), the base **token budget**, and one line
-  per core entry `source_ulid | cbase_ulid | tokens | rationale`.
+  per core entry `source_ref | cbase_ref | tokens | rationale` — each ref
+  **brain-qualified** (`<brain>:<ulid>`): static-header `expand`/`forget` resolve only
+  `brain:ulid` refs, and this body is the resume/rebuild source of truth.
 - **Materialize/evict (root-only, read-modify-write).** Materialize = `learn` into
-  `<slug>--cbase` (capture the returned id, incl. `duplicate_of`) then re-read
-  `plan/context-base` and `relearn` the merged body line. Evict = drop the line, then
-  `forget` the cbase id **only if no other line references it** (refcount scan).
+  `<slug>--cbase` (capture the returned id, incl. `duplicate_of`, stored brain-qualified
+  as `<slug>--cbase:<ulid>`) then re-read `plan/context-base` and `relearn` the merged
+  body line. Evict = drop the line, then `forget` the cbase ref **only if no other line
+  references it** (refcount scan).
 - **Route each ready phase** by the **category** of `think {query:<phase>,
   focus:"<slug>--cbase", brains:[..., "<slug>--cbase"]}` and the base size (Σ body
   `tokens`) vs budget: DAG-successor on-locus (`focus`≠`absent`) **and** under budget →
@@ -45,10 +48,14 @@ dispatch clauses for this run:
   `think {query:"Orchestrator", filter:{kind:"persona"}, brains:["personas"]}` →
   `expand view:record` → adopt the body, **without** expanding its `requires:` (that pulls
   classic `Agentic`). Materialize the run's dispatch contract as `plan/fork-dispatch-template`.
-- **Fork prompts are read-only w.r.t. `plan/context-base`** (only the root writes it —
-  `relearn` has no CAS) and **thin** (assignment ref + phase instructions, direct MCP
-  calls, no slash tokens). For parallel forks off a non-`main` branch, create the worktree
-  explicitly and pass its absolute path.
+- **Fork prompts re-persona first, are read-only w.r.t. `plan/context-base`, and thin.**
+  A fork wakes wearing the root's inherited orchestrator persona (which forbids writing
+  feature code) — so every fork prompt opens with an inline re-persona: `think
+  {query:"<persona title>", filter:{kind:"persona"}, brains:["personas"]}` → `expand` →
+  adopt, superseding the inherited persona for this fork. Only the root writes the
+  manifest (`relearn` has no CAS). Beyond the re-persona line: assignment ref + phase
+  instructions, direct MCP calls, no slash tokens. For parallel forks off a non-`main`
+  branch, create the worktree explicitly and pass its absolute path.
 
 Reconcile the base to `K_true` at every stage seam and on a periodic wave cadence
 (evict drifted/redundant core, rebuild `<slug>--cbase` from the manifest body if desynced);
@@ -77,6 +84,9 @@ from keeping the base small and sending divergent work to a fresh, minimal-pack 
 3. **Research → design → drive the frontier** exactly as `/agentic`, but at each ready
    phase **route** (fork on-locus-under-budget / fresh off-locus-or-over-budget / keep) and
    **curate** the base (materialize gaps, evict redundant/drifted core to hold budget).
+   Every fork prompt opens with an inline **re-persona** (executor persona via `think`
+   `{kind:"persona"}` → `expand` → adopt) — a fork otherwise wakes wearing the inherited
+   orchestrator persona, whose constraints forbid writing feature code.
 4. **Reconcile** to `K_true` at seams + periodically; **gate** every return per the Plan
    playbook (commit range → review → conformance → done criteria; a zero-`brain:ulid`-ref
    return is ungateable). Keep control state on the plan brain.

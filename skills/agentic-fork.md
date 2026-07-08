@@ -46,18 +46,22 @@ At survey, alongside the plan brain, stand up the shared base:
 - **`plan/context-base` record** (`kind: procedure`, in the plan brain) — the
   **body is the source of truth**: an anchor block of `K_true` refs (charter,
   success criteria, pinned interface contracts — never evicted), the base
-  **token budget**, and one line per core entry: `source_ulid | cbase_ulid |
-  tokens | rationale`. The brain can't be enumerated (`list_brains`/
-  `brain_status` give counts; `think` is top-N search), so this body is the
-  enumerable truth; `<slug>--cbase` is a rebuildable index. Base size =
-  Σ `tokens` over the body lines — the budget signal.
+  **token budget**, and one line per core entry: `source_ref | cbase_ref |
+  tokens | rationale`, where each ref is **brain-qualified** (`<brain>:<ulid>`,
+  e.g. `plan--slug:01ABC… | slug--cbase:01DEF…`) — on static-header clients
+  `expand`/`forget` resolve sessionlessly only from `brain:ulid` refs, and this
+  body is what a resumed root rebuilds from. The brain can't be enumerated
+  (`list_brains`/`brain_status` give counts; `think` is top-N search), so this
+  body is the enumerable truth; `<slug>--cbase` is a rebuildable index. Base
+  size = Σ `tokens` over the body lines — the budget signal.
 
 **Materialize** (root only, read-modify-write): `learn` the record into
 `<slug>--cbase` (capture the returned id — it may be a `duplicate_of`, still
-the usable index id), then re-read `plan/context-base` and `relearn` its body
-with the new `source | cbase | tokens | rationale` line. **Evict**: drop the
-body line, then `forget` the cbase id **only if no other line still references
-it** (refcount scan — `duplicate_of` collapse can share one index record).
+the usable index id — and store it brain-qualified: `<slug>--cbase:<ulid>`),
+then re-read `plan/context-base` and `relearn` its body with the new
+`source_ref | cbase_ref | tokens | rationale` line. **Evict**: drop the body
+line, then `forget` the cbase ref **only if no other line still references it**
+(refcount scan — `duplicate_of` collapse can share one index record).
 
 ## Routing — four actions on computable signals
 
@@ -107,13 +111,23 @@ minimal-pack `braind-agent`. The routing logic is primitive-independent.
 
 ## Fork-prompt discipline
 
+- **Re-persona first (the morph).** A fork wakes wearing the root's inherited
+  persona — the orchestrator, whose constraints *forbid writing feature code*.
+  An executor fork left in that persona is paralyzed or conflicted. So every
+  fork prompt names the role it must become and makes adoption the first act:
+  `think {query:"<persona title>", filter:{kind:"persona"}, brains:["personas"]}`
+  → `expand` the hit → adopt its mandate/constraints/focus/quality bar,
+  **explicitly superseding the inherited orchestrator persona for this fork**
+  (the dynamic re-persona of DESIGN §10.2, driven from the dispatch). Overlays
+  stack per the Dev playbook's rule — narrow, never widen.
 - **Read-only w.r.t. the manifest.** Only the root writes `plan/context-base`
   (there is no CAS; concurrent `relearn` clobbers). Fork prompts never instruct
   editing it — a fork may `learn`/`relearn` its *own* findings to the plan/
   domain brains, per the knowledge verbs, but not touch the base manifest.
-- **Thin.** The fork inherits the base; its prompt carries only the assignment
-  ref (`brain:ulid` to `expand`) and phase instructions — direct MCP calls, not
-  slash tokens (a fork, like any sub-agent, cannot run slash commands).
+- **Thin.** The fork inherits the base; beyond the re-persona line, its prompt
+  carries only the assignment ref (`brain:ulid` to `expand`) and phase
+  instructions — direct MCP calls, not slash tokens (a fork, like any
+  sub-agent, cannot run slash commands).
 - **Shell on demand.** The base is two-tier: the materialized core (full
   content, inherited) plus a signifier shell (refs the root did not materialize).
   A fork `expand`s a shell ref only when its own work needs it (lazy-load).
@@ -129,3 +143,13 @@ imply: a verdict on an existing record is a `relearn`/supersede of it, never a
 contradicting parallel record; do not commit a record that contradicts `K_true`
 (the charter/contracts). Durable knowledge lands in the brains and the base, not
 in a fork's final message — which is discarded when it returns.
+
+## End of run
+
+The acceptance gate and harvest are classic `/agentic`: verify every charter
+criterion with evidence, then sweep the **plan brain** for knowledge that
+outlives the plan and `learn` it home. The **`<slug>--cbase` brain needs no
+harvest** — its records are copies whose originals live in the brains the
+manifest's `source_ref`s point at; it is disposable scaffolding, like the
+worktrees. Leave it (or delete it) once the run reports; never harvest *from*
+it.

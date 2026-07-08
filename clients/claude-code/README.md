@@ -101,6 +101,7 @@ Each stub under `commands/` follows a two-path design:
 | `/seed` | think, learn, create_brain, import_corpus, brain_status, feedback, maintenance |
 | `/dev` | think, expand, feedback, attach_brains |
 | `/agentic` | think, expand, learn, relearn, feedback, create_brain, list_brains |
+| `/agentic-fork` | think, expand, learn, relearn, forget, feedback, create_brain, attach_brains, list_brains, suggest_brains, brain_status, maintenance |
 
 ---
 

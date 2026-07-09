@@ -23,9 +23,12 @@ BIN="$PREFIX/bin"
 BRAIND_HOME="${BRAIND_HOME:-$HOME/.braind}"
 # Daemon port: honor config.daemon.port from an existing config (first `port =`
 # key in config.toml); fall back to the daemon default 27246 when unset/malformed.
-# Capture digits only — `port = 27300 # comment` and trailing whitespace are
-# valid TOML and must not fall back to the default.
-PORT="$(sed -n 's/^[[:space:]]*port[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*$/\1/p' "$BRAIND_HOME/config.toml" 2>/dev/null | head -1)"
+# Match what the daemon's TOML parser accepts and nothing looser: an integer
+# (underscores only between digit groups, stripped after capture), followed
+# only by whitespace and/or a # comment. `port = 27300 # comment` and
+# `port = 27_246` resolve; a partial-numeric value like `27300oops` (which
+# the daemon itself refuses) falls back rather than half-parsing.
+PORT="$(sed -n 's/^[[:space:]]*port[[:space:]]*=[[:space:]]*\([0-9][0-9]*\(_[0-9][0-9]*\)*\)[[:space:]]*\(#.*\)\{0,1\}$/\1/p' "$BRAIND_HOME/config.toml" 2>/dev/null | head -1 | tr -d '_')"
 case "$PORT" in (''|*[!0-9]*) PORT=27246 ;; esac
 SEED=1 REGISTER=1 HOOKS=1 GPU=auto CPU_EXPLICIT=0
 for arg in "$@"; do

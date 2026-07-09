@@ -89,9 +89,12 @@ echo "-- live daemon round-trip (skipped if daemon is down)"
 BRAIND_HOME="${BRAIND_HOME:-${HOME}/.braind}"
 TOKEN=$(cat "${BRAIND_HOME}/token" 2>/dev/null || true)
 # Daemon port: honor config.daemon.port from config.toml; default 27246.
-# Capture digits only — `port = 27300 # comment` and trailing whitespace are
-# valid TOML and must not fall back to the default.
-PORT=$(sed -n 's/^[[:space:]]*port[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*$/\1/p' "${BRAIND_HOME}/config.toml" 2>/dev/null | head -1 || true)
+# Match what the daemon's TOML parser accepts and nothing looser: an integer
+# (underscores only between digit groups, stripped after capture), followed
+# only by whitespace and/or a # comment. `port = 27300 # comment` and
+# `port = 27_246` resolve; a partial-numeric value like `27300oops` (which
+# the daemon itself refuses) falls back rather than half-parsing.
+PORT=$(sed -n 's/^[[:space:]]*port[[:space:]]*=[[:space:]]*\([0-9][0-9]*\(_[0-9][0-9]*\)*\)[[:space:]]*\(#.*\)\{0,1\}$/\1/p' "${BRAIND_HOME}/config.toml" 2>/dev/null | head -1 | tr -d '_' || true)
 [[ "$PORT" =~ ^[0-9]+$ ]] || PORT=27246
 BRAIND_URL="http://127.0.0.1:${PORT}/mcp"
 

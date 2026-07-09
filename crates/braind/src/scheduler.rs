@@ -238,7 +238,7 @@ fn audit_directive(job: &str, brain: &str) -> String {
         "\n\n---\nAfter you finish — whether or not you changed anything — journal exactly one \
          decision record to the audit brain so the overseer can measure this job:\n\
          `learn {{ brain: \"{AUDIT_BRAIN}\", kind: \"decision\", \
-         topic: \"maintenance/journal/{job}\", title: \"{job} on {brain}: <verdict>\", \
+         topics: [\"maintenance/journal/{job}\"], title: \"{job} on {brain}: <verdict>\", \
          body: \"<candidates seen, applied vs rejected, and the mechanism-why>\", \
          links: [ {{ rel: \"requires\", to: \"{brain}:<ulid>\" }}, … one per record you \
          wrote, relearned, or tombstoned ] }}`.\n\

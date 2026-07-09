@@ -23,7 +23,9 @@ BIN="$PREFIX/bin"
 BRAIND_HOME="${BRAIND_HOME:-$HOME/.braind}"
 # Daemon port: honor config.daemon.port from an existing config (first `port =`
 # key in config.toml); fall back to the daemon default 27246 when unset/malformed.
-PORT="$(sed -n 's/^[[:space:]]*port[[:space:]]*=[[:space:]]*//p' "$BRAIND_HOME/config.toml" 2>/dev/null | head -1)"
+# Capture digits only — `port = 27300 # comment` and trailing whitespace are
+# valid TOML and must not fall back to the default.
+PORT="$(sed -n 's/^[[:space:]]*port[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*$/\1/p' "$BRAIND_HOME/config.toml" 2>/dev/null | head -1)"
 case "$PORT" in (''|*[!0-9]*) PORT=27246 ;; esac
 SEED=1 REGISTER=1 HOOKS=1 GPU=auto CPU_EXPLICIT=0
 for arg in "$@"; do

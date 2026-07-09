@@ -62,10 +62,11 @@ async fn corpus_import_seeds_toolbox_and_personas() {
         json!({"brain": "personas", "sources": [repo_dir("personas")]}),
     )
     .await;
-    // 10 personas (README excluded); the overseer persona joins the dev roles.
+    // 9 personas (README excluded); Overseer merged into Orchestrator as its
+    // maintenance-overseer duty (8cbd93e).
     assert_eq!(
         personas["imported"].as_u64().unwrap(),
-        10,
+        9,
         "README excluded: {personas}"
     );
     // Frontmatter link declarations resolved into real §3.3 edges — the

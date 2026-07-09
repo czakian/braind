@@ -89,7 +89,9 @@ echo "-- live daemon round-trip (skipped if daemon is down)"
 BRAIND_HOME="${BRAIND_HOME:-${HOME}/.braind}"
 TOKEN=$(cat "${BRAIND_HOME}/token" 2>/dev/null || true)
 # Daemon port: honor config.daemon.port from config.toml; default 27246.
-PORT=$(sed -n 's/^[[:space:]]*port[[:space:]]*=[[:space:]]*//p' "${BRAIND_HOME}/config.toml" 2>/dev/null | head -1 || true)
+# Capture digits only — `port = 27300 # comment` and trailing whitespace are
+# valid TOML and must not fall back to the default.
+PORT=$(sed -n 's/^[[:space:]]*port[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*$/\1/p' "${BRAIND_HOME}/config.toml" 2>/dev/null | head -1 || true)
 [[ "$PORT" =~ ^[0-9]+$ ]] || PORT=27246
 BRAIND_URL="http://127.0.0.1:${PORT}/mcp"
 

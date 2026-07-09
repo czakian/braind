@@ -15,21 +15,17 @@ async fn main() {
                 .unwrap_or_else(|| std::path::PathBuf::from(".braind"))
         });
 
-    // Fail hard rather than serve degraded (§5.1): there is exactly one
-    // retrieval path — candle dense + colbert. `open` returns Err when no
-    // encoder loads, so a daemon without the one geometry never starts.
-    let state = match AppState::open(&home).await {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("braind: failed to open {}: {e}", home.display());
-            std::process::exit(2);
-        }
-    };
-
     // One daemon per host (§6): a REAL exclusive lock, held for the process
-    // lifetime. The old pid-file write excluded nothing — a second daemon
+    // lifetime, taken BEFORE any brain state opens — open() performs crash
+    // repair (torn-tail truncation, WAL replay into stores), so a losing
+    // second daemon must be rejected before it can touch live data, not
+    // after. The old pid-file write excluded nothing — a second daemon
     // (systemd restart racing a manual run) meant two writers per journal:
     // duplicate seqs, forked hash chains, silently dropped store commits.
+    if let Err(e) = std::fs::create_dir_all(&home) {
+        eprintln!("braind: cannot create {}: {e}", home.display());
+        std::process::exit(2);
+    }
     let lock_path = home.join("braind.lock");
     let lock_file = match std::fs::OpenOptions::new()
         .create(true)
@@ -52,6 +48,17 @@ async fn main() {
     }
     // Diagnostics only; the flock above is the exclusion.
     let _ = std::fs::write(&lock_path, std::process::id().to_string());
+
+    // Fail hard rather than serve degraded (§5.1): there is exactly one
+    // retrieval path — candle dense + colbert. `open` returns Err when no
+    // encoder loads, so a daemon without the one geometry never starts.
+    let state = match AppState::open(&home).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("braind: failed to open {}: {e}", home.display());
+            std::process::exit(2);
+        }
+    };
 
     // Lifecycle scheduler (§12.2): cadence-spawned runner agents.
     braind::scheduler::spawn(state.clone());

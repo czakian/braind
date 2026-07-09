@@ -89,6 +89,28 @@ impl LocusState {
         anchor: Option<&[f32]>,
         cfg: &LocusConfig,
     ) -> LocusTelemetry {
+        // 0. Guards. A non-finite embedding (CUDA edge case) must not enter
+        //    the EMA — NaN absorbed into one component never renormalizes
+        //    out, poisoning every later reading until a restart. Observe
+        //    nothing, report nothing.
+        if query.is_empty() || query.iter().any(|x| !x.is_finite()) {
+            return LocusTelemetry {
+                step_drift: None,
+                anchor_drift: None,
+                seam: false,
+                observations: self.observations,
+            };
+        }
+        //    A dimension mismatch means the sidecar predates a geometry
+        //    change the encoder id failed to capture (hand-edited or
+        //    corrupt): zip would silently truncate — reset instead (§5.1:
+        //    geometries never mix).
+        if !self.vector.is_empty() && self.vector.len() != query.len() {
+            self.vector.clear();
+            self.drift_window.clear();
+            self.observations = 0;
+        }
+
         // 1. Step drift against the PRIOR centroid.
         let step_drift = if self.observations == 0 || self.vector.is_empty() {
             None
@@ -100,7 +122,7 @@ impl LocusState {
         //    outlier must not inflate the σ that judges it.
         let seam = match step_drift {
             Some(d) if self.drift_window.len() >= cfg.min_history => {
-                let (mean, sd) = window_stats(&self.drift_window);
+                let (mean, sd) = crate::mean_sd(self.drift_window.iter());
                 d > mean + cfg.seam_sensitivity * sd
             }
             _ => false,
@@ -150,25 +172,7 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     dot / (na * nb)
 }
 
-fn normalize(v: &mut [f32]) {
-    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if n > 1e-8 {
-        for x in v {
-            *x /= n;
-        }
-    }
-}
-
-/// Population mean/σ over the rolling window.
-fn window_stats(w: &VecDeque<f32>) -> (f32, f32) {
-    if w.is_empty() {
-        return (0.0, 0.0);
-    }
-    let n = w.len() as f32;
-    let mean = w.iter().sum::<f32>() / n;
-    let var = w.iter().map(|d| (d - mean) * (d - mean)).sum::<f32>() / n;
-    (mean, var.sqrt())
-}
+use crate::normalize;
 
 #[cfg(test)]
 mod tests {

@@ -149,19 +149,25 @@ fn download_model(cache_dir: &Path, repo_id: &str, revision: &str) -> Result<Mod
         .map_err(|e| EmbedError::ModelUnavailable(format!("{repo_id} tokenizer.json: {e}")))?;
 
     // Try safetensors first; fall back to PyTorch binary (bge-m3 pinned revision).
-    let (model, format) = if let Ok(p) = repo.get("model.safetensors") {
-        info!(repo = repo_id, "using model.safetensors");
-        (p, ModelFormat::Safetensors)
-    } else {
-        info!(
-            repo = repo_id,
-            "model.safetensors not found, trying pytorch_model.bin"
-        );
-        let p = repo
-            .get("pytorch_model.bin")
-            .map_err(|e| EmbedError::ModelUnavailable(format!("{repo_id} model weights: {e}")))?;
-        info!(repo = repo_id, "using pytorch_model.bin");
-        (p, ModelFormat::PytorchBin)
+    let (model, format) = match repo.get("model.safetensors") {
+        Ok(p) => {
+            info!(repo = repo_id, "using model.safetensors");
+            (p, ModelFormat::Safetensors)
+        }
+        Err(e) => {
+            // Name the error: a transient network failure is otherwise
+            // indistinguishable from genuine absence, and the fallback
+            // unpickles a different artifact of the same revision.
+            tracing::warn!(
+                repo = repo_id,
+                "model.safetensors unavailable ({e}), trying pytorch_model.bin"
+            );
+            let p = repo.get("pytorch_model.bin").map_err(|e| {
+                EmbedError::ModelUnavailable(format!("{repo_id} model weights: {e}"))
+            })?;
+            info!(repo = repo_id, "using pytorch_model.bin");
+            (p, ModelFormat::PytorchBin)
+        }
     };
 
     info!(repo = repo_id, "model files ready");
@@ -221,16 +227,9 @@ fn key_prefixes_from_files(files: &ModelFiles) -> Vec<String> {
     prefixes
 }
 
-// ── L2 normalization ──────────────────────────────────────────────────────────
+// ── L2 normalization: the crate-shared helper (one zero-guard policy) ─────────
 
-fn l2_normalize(v: &mut [f32]) {
-    let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm > 1e-8 {
-        for x in v.iter_mut() {
-            *x /= norm;
-        }
-    }
-}
+use crate::normalize as l2_normalize;
 
 // ── Tokenizer helpers ─────────────────────────────────────────────────────────
 
@@ -260,8 +259,13 @@ fn tokenize_batch(
         .encode_batch(texts.to_vec(), true)
         .map_err(|e| candle_core::Error::Msg(format!("tokenize: {e}")))?;
 
+    // Callers all guard emptiness today, but this is the one indexing on the
+    // model input path — refuse explicitly rather than panic on a refactor.
     let batch = encodings.len();
-    let seq = encodings[0].get_ids().len();
+    let Some(first) = encodings.first() else {
+        return Err(candle_core::Error::Msg("tokenize: empty batch".into()));
+    };
+    let seq = first.get_ids().len();
 
     let mut ids = vec![0u32; batch * seq];
     let mut mask = vec![0u32; batch * seq];
@@ -404,7 +408,9 @@ impl Embedder for BgeM3Embedder {
 
 struct ColbertInner {
     model: bert::BertModel,
-    proj_weight: Tensor, // [COLBERT_DIM, COLBERT_HIDDEN]
+    /// Pre-transposed at load: [COLBERT_HIDDEN, COLBERT_DIM], contiguous —
+    /// `project` runs per encode call and must not re-transpose each time.
+    proj_weight_t: Tensor,
     proj_bias: Option<Tensor>,
     tokenizer: Tokenizer,
     device: Device,
@@ -523,7 +529,8 @@ impl ColbertInner {
             // marker
             new_ids[dst + 1] = marker_id;
             new_mask[dst + 1] = 1;
-            // remaining tokens (original 1..seq; last token may be dropped at limit)
+            // all original tokens after [CLS] — nothing is dropped; the
+            // tokenizer's 511 cap already reserved the marker's slot
             let copy_len = seq - 1;
             for j in 0..copy_len {
                 new_ids[dst + 2 + j] = ids_flat[src + 1 + j];
@@ -543,12 +550,7 @@ impl ColbertInner {
     /// Linear projection: [B, S, 384] → [B, S, 96].
     fn project(&self, hidden: &Tensor) -> Result<Tensor> {
         let proj = hidden
-            .broadcast_matmul(
-                &self
-                    .proj_weight
-                    .t()
-                    .map_err(|e| EmbedError::Backend(format!("proj t: {e}")))?,
-            )
+            .broadcast_matmul(&self.proj_weight_t)
             .map_err(|e| EmbedError::Backend(format!("proj matmul: {e}")))?;
 
         if let Some(bias) = &self.proj_bias {
@@ -581,9 +583,12 @@ impl ColbertEncoder {
         let has_linear = prefixes.iter().any(|p| p == "linear");
         debug!(has_linear, "colbert: linear projection key search");
 
-        let proj_weight = vb
+        let proj_weight_t = vb
             .get((COLBERT_DIM, COLBERT_HIDDEN), "linear.weight")
-            .map_err(|e| EmbedError::ModelUnavailable(format!("colbert linear.weight: {e}")))?;
+            .map_err(|e| EmbedError::ModelUnavailable(format!("colbert linear.weight: {e}")))?
+            .t()
+            .and_then(|t| t.contiguous())
+            .map_err(|e| EmbedError::ModelUnavailable(format!("colbert linear.weight t: {e}")))?;
         let proj_bias = vb.get((COLBERT_DIM,), "linear.bias").ok();
         if proj_bias.is_some() {
             debug!("colbert: linear.bias present");
@@ -594,8 +599,15 @@ impl ColbertEncoder {
 
         // ColBERT marker tokens: [unused0] = query marker, [unused1] = doc marker.
         // answerai-colbert follows the standard BERT unused-token convention.
-        let query_marker_id = tokenizer.token_to_id("[unused0]").unwrap_or(1);
-        let doc_marker_id = tokenizer.token_to_id("[unused1]").unwrap_or(2);
+        // A missing marker is a load error, never a hardcoded-id fallback:
+        // ids 1/2 could encode arbitrary vocab entries on a future tokenizer
+        // revision, silently degrading retrieval (§5.1: one geometry or none).
+        let query_marker_id = tokenizer.token_to_id("[unused0]").ok_or_else(|| {
+            EmbedError::ModelUnavailable("colbert tokenizer lacks [unused0] query marker".into())
+        })?;
+        let doc_marker_id = tokenizer.token_to_id("[unused1]").ok_or_else(|| {
+            EmbedError::ModelUnavailable("colbert tokenizer lacks [unused1] doc marker".into())
+        })?;
         info!(query_marker_id, doc_marker_id, "colbert marker token ids");
         // [MASK] query augmentation skipped in v0 (adds complexity, marginal recall gain).
 
@@ -608,7 +620,7 @@ impl ColbertEncoder {
         Ok(Self {
             inner: Arc::new(ColbertInner {
                 model,
-                proj_weight,
+                proj_weight_t,
                 proj_bias,
                 tokenizer,
                 device,
@@ -831,7 +843,7 @@ mod tests {
         let mq = models.encoder.encode_query(q).await.unwrap();
         let mr = models.encoder.encode_doc(related).await.unwrap();
         let mu = models.encoder.encode_doc(unrelated).await.unwrap();
-        let scores = NaiveMaxSim.maxsim(&mq, &[mr, mu]);
+        let scores = NaiveMaxSim.maxsim(&mq, &[&mr, &mu]);
         println!(
             "colbert: related={:.4} unrelated={:.4}",
             scores[0], scores[1]
@@ -961,7 +973,7 @@ mod tests {
         let mq = models.encoder.encode_query(q).await.unwrap();
         let mr = models.encoder.encode_doc(related).await.unwrap();
         let mu = models.encoder.encode_doc(unrelated).await.unwrap();
-        let scores = NaiveMaxSim.maxsim(&mq, &[mr, mu]);
+        let scores = NaiveMaxSim.maxsim(&mq, &[&mr, &mu]);
         println!(
             "cuda colbert: related={:.4} unrelated={:.4}",
             scores[0], scores[1]

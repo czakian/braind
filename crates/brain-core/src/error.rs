@@ -14,9 +14,6 @@ pub enum BrainError {
     #[error("record not found: {0}")]
     RecordNotFound(RecordId),
 
-    #[error("near-duplicate of existing record {duplicate_of} (cosine {cosine:.3})")]
-    Duplicate { duplicate_of: RecordId, cosine: f32 },
-
     #[error("journal corrupt at seq {seq}: {detail}")]
     JournalCorrupt { seq: u64, detail: String },
 

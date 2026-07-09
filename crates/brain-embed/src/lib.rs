@@ -81,8 +81,12 @@ pub trait LateInteractionEncoder: Send + Sync {
 /// implementation detail behind this trait — interface and scores identical
 /// (§14 eval-gated).
 pub trait Reranker: Send + Sync {
-    /// `score = Σ_q max_d (q·d)` per candidate, in candidate order.
-    fn maxsim(&self, query: &TokenMatrix, candidates: &[TokenMatrix]) -> Vec<f32>;
+    /// `score = Σ_q max(0, max_d (q·d))` per candidate, in candidate order.
+    /// The per-query-token floor at 0 is deliberate: a query token whose
+    /// best document match still opposes it contributes nothing rather than
+    /// a penalty, and a document with no tokens scores 0. Candidates are
+    /// borrowed — token matrices are large and callers keep them in an index.
+    fn maxsim(&self, query: &TokenMatrix, candidates: &[&TokenMatrix]) -> Vec<f32>;
 }
 
 /// Reference (naive) MaxSim — correct, unoptimized. The Phase 2 candle
@@ -91,7 +95,7 @@ pub trait Reranker: Send + Sync {
 pub struct NaiveMaxSim;
 
 impl Reranker for NaiveMaxSim {
-    fn maxsim(&self, query: &TokenMatrix, candidates: &[TokenMatrix]) -> Vec<f32> {
+    fn maxsim(&self, query: &TokenMatrix, candidates: &[&TokenMatrix]) -> Vec<f32> {
         candidates
             .iter()
             .map(|doc| {
@@ -100,10 +104,8 @@ impl Reranker for NaiveMaxSim {
                         let q = query.row(qi);
                         (0..doc.tokens())
                             .map(|di| dot(q, doc.row(di)))
-                            .fold(f32::NEG_INFINITY, f32::max)
-                            .max(0.0f32.min(f32::INFINITY)) // no tokens → -inf handled below
+                            .fold(0.0f32, f32::max)
                     })
-                    .map(|m| if m.is_finite() { m } else { 0.0 })
                     .sum()
             })
             .collect()
@@ -112,6 +114,36 @@ impl Reranker for NaiveMaxSim {
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// In-place L2 normalization, zero-guarded — one definition so the guard
+/// policy (leave a ~zero vector untouched rather than divide by ~0) is
+/// decided once for every embedder and the locus.
+pub(crate) fn normalize(v: &mut [f32]) {
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if n > 1e-8 {
+        for x in v {
+            *x /= n;
+        }
+    }
+}
+
+/// Population mean/σ. Shared by the §5.3 score blend (z-scoring the MaxSim
+/// pool) and the locus seam boundary — one definition so the two never
+/// drift.
+pub(crate) fn mean_sd<'a>(xs: impl ExactSizeIterator<Item = &'a f32>) -> (f32, f32) {
+    let n = xs.len() as f32;
+    if n == 0.0 {
+        return (0.0, 0.0);
+    }
+    let (mut sum, mut sumsq) = (0.0f32, 0.0f32);
+    for x in xs {
+        sum += x;
+        sumsq += x * x;
+    }
+    let mean = sum / n;
+    let var = (sumsq / n - mean * mean).max(0.0);
+    (mean, var.sqrt())
 }
 
 #[cfg(test)]
@@ -134,7 +166,7 @@ mod tests {
         let doc_a = tm(&[&[1.0, 0.0], &[0.0, 1.0], &[0.5, 0.5]]);
         let doc_b = tm(&[&[1.0, 0.0], &[0.9, 0.1]]);
 
-        let scores = NaiveMaxSim.maxsim(&query, &[doc_a, doc_b]);
+        let scores = NaiveMaxSim.maxsim(&query, &[&doc_a, &doc_b]);
         assert_eq!(scores.len(), 2);
         assert!(
             (scores[0] - 2.0).abs() < 1e-6,
@@ -151,7 +183,7 @@ mod tests {
             dim: 2,
             data: vec![],
         };
-        let scores = NaiveMaxSim.maxsim(&query, &[empty]);
+        let scores = NaiveMaxSim.maxsim(&query, &[&empty]);
         assert_eq!(scores, vec![0.0]);
     }
 

@@ -78,7 +78,18 @@ async fn main() {
     let mut args_iter = std::env::args().skip(1);
     while let Some(arg) = args_iter.next() {
         match arg.as_str() {
-            "--gate" => gate = args_iter.next().and_then(|v| v.parse().ok()),
+            // A malformed or missing gate value must not silently disable the
+            // gate — that would pass CI on a typo.
+            "--gate" => {
+                let v = args_iter.next().unwrap_or_else(|| {
+                    eprintln!("brain-evals: --gate requires a value (nDCG@10 floor)");
+                    std::process::exit(2);
+                });
+                gate = Some(v.parse().unwrap_or_else(|_| {
+                    eprintln!("brain-evals: invalid --gate value {v:?} (expected a float)");
+                    std::process::exit(2);
+                }));
+            }
             // Load the frozen snapshot under crates/brain-evals/fixtures instead
             // of the live corpus, so the retrieval-code gate is stable across
             // prompt edits (§1f).
@@ -117,7 +128,16 @@ async fn main() {
         .expect("index build");
     println!("index built: {} chunks", index.chunks.len());
 
-    let queries = load_queries(&corpus_root.join("evals/queries.jsonl"));
+    let queries_path = corpus_root.join("evals/queries.jsonl");
+    let queries = load_queries(&queries_path);
+    if queries.is_empty() {
+        // agg() would divide by zero and report NaN aggregates.
+        eprintln!(
+            "brain-evals: no queries in {} — nothing to evaluate",
+            queries_path.display()
+        );
+        std::process::exit(1);
+    }
     println!("running {} queries…\n", queries.len());
 
     let mut results = Vec::with_capacity(queries.len());
@@ -143,7 +163,8 @@ async fn main() {
 
     if let Some(floor) = gate {
         let ndcg = out.aggregate.hash.ndcg_10;
-        if ndcg < floor {
+        // A plain `<` is false for NaN; NaN must fail the gate.
+        if ndcg.is_nan() || ndcg < floor {
             eprintln!("GATE FAILED: nDCG@10 {ndcg:.4} < {floor:.4}");
             std::process::exit(1);
         }

@@ -14,7 +14,10 @@
 trap 'exit 0' EXIT
 
 BRAIND_HOME="${BRAIND_HOME:-${HOME}/.braind}"
-BRAIND_URL="http://127.0.0.1:27246/mcp"
+# Daemon port: honor config.daemon.port from config.toml; default 27246.
+PORT=$(sed -n 's/^[[:space:]]*port[[:space:]]*=[[:space:]]*//p' "${BRAIND_HOME}/config.toml" 2>/dev/null | head -1 || true)
+[[ "$PORT" =~ ^[0-9]+$ ]] || PORT=27246
+BRAIND_URL="http://127.0.0.1:${PORT}/mcp"
 
 # Read hook stdin (JSON: session_id, cwd, hook_event_name, …)
 INPUT=$(cat 2>/dev/null || true)
@@ -48,14 +51,24 @@ req = {
 print(json.dumps(req))
 " "$CWD" 2>/dev/null) || PAYLOAD='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"attach_brains","arguments":{"auto":true}}}'
 
-# Fire attach_brains (--max-time 2: keep SessionStart fast)
+# Fire attach_brains (--max-time 2: keep SessionStart fast).
+# Bearer rides a 0600 curl --config file, not argv (/proc/*/cmdline is
+# world-readable) — same pattern as install.sh's mcp_call. If mktemp fails we
+# skip the call (empty RESPONSE → the daemon-not-reached context below) rather
+# than fall back to leaking the token on argv.
 RESPONSE=""
 if [[ -n "$TOKEN" ]]; then
-    RESPONSE=$(curl -sf --max-time 2 \
-        -X POST "$BRAIND_URL" \
-        -H "Content-Type: application/json" \
-        -H "Authorization: Bearer $TOKEN" \
-        -d "$PAYLOAD" 2>/dev/null) || true
+    HDR_CFG=$(mktemp 2>/dev/null) || HDR_CFG=""
+    if [[ -n "$HDR_CFG" ]]; then
+        chmod 600 "$HDR_CFG" 2>/dev/null || true
+        printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" > "$HDR_CFG" 2>/dev/null || true
+        RESPONSE=$(curl -sf --max-time 2 \
+            -X POST "$BRAIND_URL" \
+            -H "Content-Type: application/json" \
+            --config "$HDR_CFG" \
+            -d "$PAYLOAD" 2>/dev/null) || true
+        rm -f "$HDR_CFG" 2>/dev/null || true
+    fi
 fi
 
 # Parse response and build additionalContext.

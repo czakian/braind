@@ -141,10 +141,27 @@ pub fn load_corpus(root: &Path) -> (Vec<CorpusEntry>, StemTitleMap) {
         }
     }
 
-    let title_map: StemTitleMap = entries
-        .iter()
-        .map(|e| (e.stem.clone(), e.record.title.clone()))
-        .collect();
+    // Stems and titles are the join keys between graded queries and retrieved
+    // envelopes; a duplicate on either side silently misattributes grades
+    // (last-wins), so refuse the corpus instead.
+    let mut title_map = StemTitleMap::new();
+    let mut title_owners: HashMap<String, String> = HashMap::new();
+    for e in &entries {
+        if let Some(prev) = title_map.insert(e.stem.clone(), e.record.title.clone()) {
+            eprintln!(
+                "brain-evals: duplicate corpus stem {:?} (titles {prev:?} and {:?}) — file stems must be unique across skills/ and personas/",
+                e.stem, e.record.title
+            );
+            std::process::exit(1);
+        }
+        if let Some(prev) = title_owners.insert(e.record.title.clone(), e.stem.clone()) {
+            eprintln!(
+                "brain-evals: duplicate corpus title {:?} (stems {prev:?} and {:?}) — titles must be unique for envelope matching",
+                e.record.title, e.stem
+            );
+            std::process::exit(1);
+        }
+    }
 
     (entries, title_map)
 }

@@ -57,6 +57,12 @@ pub async fn job_prompt(state: &Arc<AppState>, task: &str) -> String {
 /// Spawn one job run: substitute {prompt} into the runner argv, enforce the
 /// wall-clock timeout, capture the outcome for the report. `envs` carries
 /// the scoped token (§7.3) — env, not argv, so it never shows in `ps`.
+///
+/// {prompt} is whole-element only: an argv element equal to "{prompt}" is
+/// replaced by the prompt; an element merely *containing* it is a config
+/// error and the job is refused. Substring substitution would splice
+/// toolbox-record-derived prompt text into a runner like
+/// `["sh","-c","claude -p '{prompt}'"]` — record content executing in a shell.
 pub async fn run_job(
     runner: &[String],
     prompt: &str,
@@ -66,9 +72,29 @@ pub async fn run_job(
     if runner.is_empty() {
         return Ok((false, "no runner configured".into()));
     }
+    if let Some(bad) = runner
+        .iter()
+        .find(|a| a.contains("{prompt}") && a.as_str() != "{prompt}")
+    {
+        tracing::error!(
+            element = %bad,
+            "runner argv embeds {{prompt}} inside a larger element; refusing to spawn — \
+             fix the runner config to exec-style argv with a standalone \"{{prompt}}\" element"
+        );
+        return Ok((
+            false,
+            "runner config error: {prompt} must be a whole argv element (exec-style argv)".into(),
+        ));
+    }
     let argv: Vec<String> = runner
         .iter()
-        .map(|a| a.replace("{prompt}", prompt))
+        .map(|a| {
+            if a.as_str() == "{prompt}" {
+                prompt.to_string()
+            } else {
+                a.clone()
+            }
+        })
         .collect();
     let mut cmd = tokio::process::Command::new(&argv[0]);
     cmd.args(&argv[1..])
@@ -261,13 +287,31 @@ fn job_is_due(state: &Arc<AppState>, job: &str, period: Duration) -> bool {
     }
 }
 
-/// Persist a job's last-run timestamp after a pass (§1d).
+/// Persist a job's last-run timestamp after a pass (§1d). A write failure
+/// means the job re-fires on the next tick/restart — worth a warning, not
+/// an abort.
 fn record_job_run(state: &Arc<AppState>, job: &str) {
     let path = last_run_path(state, job);
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            tracing::warn!(%job, dir = %dir.display(), "creating maintenance state dir: {e}");
+        }
     }
-    let _ = std::fs::write(path, Utc::now().to_rfc3339());
+    if let Err(e) = std::fs::write(&path, Utc::now().to_rfc3339()) {
+        tracing::warn!(%job, path = %path.display(), "persisting last-run ledger: {e}");
+    }
+}
+
+/// One-job-per-brain lock map (§12.2 guard rail), shared between the cron
+/// loop and the harvest watcher so their runners never race on a brain.
+type JobLocks = Arc<Mutex<BTreeMap<String, Arc<Mutex<()>>>>>;
+
+async fn job_lock(locks: &JobLocks, brain: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut map = locks.lock().await;
+        Arc::clone(map.entry(brain.to_string()).or_default())
+    };
+    lock.lock_owned().await
 }
 
 /// One pass over the harvest queue (§10.1): hooks enqueue
@@ -275,7 +319,19 @@ fn record_job_run(state: &Arc<AppState>, job: &str) {
 /// `state/harvest/pending/`; each becomes a short-lived scoped runner.
 /// pending → done (success) / failed (anything else). A dropped request
 /// costs nothing — dream re-reads the day's transcripts as the backstop.
+///
+/// Standalone entry (tests, one-shot drains) — a fresh lock map per call.
+/// The daemon path goes through `spawn`, which shares one lock map between
+/// this queue and the cron jobs.
 pub async fn process_harvest_once(state: &Arc<AppState>, runner: &[String]) -> usize {
+    process_harvest_locked(state, runner, &Default::default()).await
+}
+
+async fn process_harvest_locked(
+    state: &Arc<AppState>,
+    runner: &[String],
+    locks: &JobLocks,
+) -> usize {
     let base = state.home.join("state").join("harvest");
     let (pending, done, failed) = (base.join("pending"), base.join("done"), base.join("failed"));
     for d in [&pending, &done, &failed] {
@@ -341,6 +397,8 @@ pub async fn process_harvest_once(state: &Arc<AppState>, runner: &[String]) -> u
             prompt.push_str(&audit_directive("harvest", &target));
         }
         let timeout = Duration::from_secs(600);
+        // Same one-runner-per-brain rail as the cron loop.
+        let _guard = job_lock(locks, &target).await;
         let token = state
             .mint_job_token("harvest", grant, timeout + Duration::from_secs(300))
             .await;
@@ -367,20 +425,21 @@ pub async fn process_harvest_once(state: &Arc<AppState>, runner: &[String]) -> u
 /// mutex (jobs take the same write path as everyone else, MRSW preserved),
 /// jitter, timeout. Runs until the daemon exits.
 pub fn spawn(state: Arc<AppState>) {
+    let brain_locks: JobLocks = Default::default();
     // Harvest watcher (§10.1): drain the hook-enqueued queue every minute.
     {
         let state = Arc::clone(&state);
         let runner = state.config.maintenance.runner.clone();
+        let locks = Arc::clone(&brain_locks);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                process_harvest_once(&state, &runner).await;
+                process_harvest_locked(&state, &runner, &locks).await;
             }
         });
     }
-    let brain_locks: Arc<Mutex<BTreeMap<String, Arc<Mutex<()>>>>> = Default::default();
     for (name, job) in state.config.maintenance.jobs.clone() {
         let Some(period) = cadence_duration(&job.cadence) else {
             tracing::warn!(job = %name, cadence = %job.cadence, "unparseable cadence; skipping");
@@ -390,8 +449,15 @@ pub fn spawn(state: Arc<AppState>) {
         let locks = Arc::clone(&brain_locks);
         let runner = state.config.maintenance.runner.clone();
         tokio::spawn(async move {
-            // Jitter to avoid thundering herds (§12.2).
-            let jitter = Duration::from_millis((std::process::id() as u64 % 997) * 3);
+            // Jitter to avoid thundering herds (§12.2): per-job (hash of the
+            // job name), spread over up to a minute — pid-derived jitter was
+            // identical for every job in the process.
+            let jitter = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                name.hash(&mut h);
+                Duration::from_millis(h.finish() % 60_000)
+            };
             tokio::time::sleep(jitter).await;
             let mut tick = tokio::time::interval(period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -405,12 +471,9 @@ pub fn spawn(state: Arc<AppState>) {
                 }
                 let targets = resolve_targets(&state, &job.brains).await;
                 for brain in targets {
-                    let lock = {
-                        let mut map = locks.lock().await;
-                        Arc::clone(map.entry(brain.clone()).or_default())
-                    };
-                    let _guard = lock.lock().await; // one job per brain at a time
-                                                    // §3 two-brain grant: target + maintenance-audit (when present).
+                    // One job per brain at a time.
+                    let _guard = job_lock(&locks, &brain).await;
+                    // §3 two-brain grant: target + maintenance-audit (when present).
                     let grant = audit_grant(&state, &brain).await;
                     let mut prompt = format!(
                         "{}\n\nTarget brain: {brain}.",
@@ -442,7 +505,9 @@ pub fn spawn(state: Arc<AppState>) {
 /// §12.4: per-run markdown report under the brain's reports/ dir.
 fn write_report(state: &Arc<AppState>, brain: &str, job: &str, ok: bool, output: &str) {
     let dir = state.home.join("brains").join(brain).join("reports");
-    let _ = std::fs::create_dir_all(&dir);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(%brain, %job, dir = %dir.display(), "creating reports dir: {e}");
+    }
     let path = dir.join(format!(
         "{}-{job}.md",
         chrono::Utc::now().format("%Y-%m-%dT%H-%M-%SZ")
@@ -452,7 +517,9 @@ fn write_report(state: &Arc<AppState>, brain: &str, job: &str, ok: bool, output:
         if ok { "ok" } else { "failed" },
         chrono::Utc::now().to_rfc3339(),
     );
-    let _ = std::fs::write(path, body);
+    if let Err(e) = std::fs::write(&path, body) {
+        tracing::warn!(%brain, %job, path = %path.display(), "writing job report: {e}");
+    }
 }
 
 #[cfg(test)]
@@ -475,9 +542,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runner_substitutes_prompt_and_times_out() {
+    async fn runner_substitutes_whole_elements_and_times_out() {
+        // Exec-style argv: "{prompt}" as its own element is substituted.
         let (ok, out) = run_job(
-            &["sh".into(), "-c".into(), "echo ran: {prompt}".into()],
+            &["echo".into(), "ran:".into(), "{prompt}".into()],
             "the-prompt",
             Duration::from_secs(5),
             &[],
@@ -486,6 +554,22 @@ mod tests {
         .unwrap();
         assert!(ok);
         assert_eq!(out, "ran: the-prompt");
+
+        // {prompt} embedded inside a larger element would splice prompt text
+        // into a shell command line — refused, never spawned.
+        let (ok, out) = run_job(
+            &["sh".into(), "-c".into(), "echo ran: {prompt}".into()],
+            "the-prompt",
+            Duration::from_secs(5),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(!ok);
+        assert!(
+            out.contains("whole argv element"),
+            "embedded {{prompt}} must be refused as a config error, got: {out}"
+        );
 
         let (ok, out) = run_job(
             &["sh".into(), "-c".into(), "sleep 5".into()],

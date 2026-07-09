@@ -27,7 +27,10 @@ fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
 }
 
-fn strings(v: &Value, k: &str) -> Vec<String> {
+/// Shared with mcp.rs's scope checks — the scope gate and the handler must
+/// parse the same bytes the same way, or their divergence becomes a scope
+/// bypass.
+pub(crate) fn strings(v: &Value, k: &str) -> Vec<String> {
     v.get(k)
         .and_then(Value::as_array)
         .map(|a| {
@@ -118,9 +121,9 @@ fn parse_links(v: &Value) -> Result<Vec<Link>> {
         .collect()
 }
 
-fn actor(session: Option<&Session>, job: Option<&str>) -> Actor {
+fn actor(state: &AppState, session: Option<&Session>, job: Option<&str>) -> Actor {
     Actor {
-        host: std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into()),
+        host: state.hostname.clone(),
         session: session.map(|s| s.id.clone()),
         agent: "mcp-client".into(),
         // A scoped job token carries its job identity into every write so
@@ -129,8 +132,8 @@ fn actor(session: Option<&Session>, job: Option<&str>) -> Actor {
     }
 }
 
-fn origin(session: Option<&Session>, job: Option<&str>) -> Origin {
-    let a = actor(session, job);
+fn origin(state: &AppState, session: Option<&Session>, job: Option<&str>) -> Origin {
+    let a = actor(state, session, job);
     Origin {
         host: a.host,
         agent: a.agent,
@@ -230,7 +233,17 @@ async fn attach_brains(state: &Arc<AppState>, args: &Value) -> Result<Value> {
             "no brains to attach: pass {\"brains\": [...]} or create some".into(),
         ));
     }
+    // write_target must be one of the attached brains: a session whose
+    // target sits outside its attach set defers the failure to learn-time —
+    // or worse, becomes an out-of-grant write path when a scoped job token
+    // later rides this session (mcp.rs checks the attach set against the
+    // grant; the target must be inside it).
     let write_target = s(args, "write_target").unwrap_or_else(|| brains[0].clone());
+    if !brains.contains(&write_target) {
+        return Err(BrainError::InvalidConfig(format!(
+            "write_target {write_target:?} is not among the attached brains {brains:?}"
+        )));
+    }
     let session = state.create_session(brains, write_target).await?;
     Ok(json!({
         "session_id": session.id,
@@ -271,6 +284,9 @@ async fn learn(
     job: Option<&str>,
     args: &Value,
 ) -> Result<Value> {
+    // Same refusal contract as relearn's patch: an unknown key silently
+    // ignored while the response says success is a lie at the write seam.
+    check_known_keys(args, "learn", LEARN_KEYS)?;
     // Explicit brain= works sessionless (static-header clients); only the
     // session write-target default needs an attach.
     let brain_name = match s(args, "brain") {
@@ -295,29 +311,43 @@ async fn learn(
         body,
         parse_evidence(args)?,
         confidence,
-        origin(session, job),
+        origin(state, session, job),
         Utc::now(),
     );
     record.topics = strings(args, "topics");
     record.tags = strings(args, "tags");
     record.links = parse_links(args)?;
-    if args.get("tier").and_then(Value::as_str) == Some("seed") {
-        record.tier = Tier::Seed;
+    match args.get("tier").and_then(Value::as_str) {
+        None | Some("learned") => {}
+        Some("seed") => record.tier = Tier::Seed,
+        // A typo'd tier silently landing Learned would quietly subject a
+        // seed write to evidence decay — refuse like every other closed
+        // vocabulary here.
+        Some(x) => {
+            return Err(BrainError::InvalidConfig(format!(
+                "unknown tier {x:?} (valid tiers: seed, learned)"
+            )))
+        }
     }
     // Tier is settled here — re-evaluate the evidence flag so a seed-tier
     // write is exempt (§12.7); Record::new computed it against the default
     // Learned tier before the tier above was known.
     record.refresh_needs_evidence();
 
+    // Serialize gate+apply against this brain's other handler mutations —
+    // two racing learns of the same title must not both pass the gate.
+    let _write_guard = state.lock_brain(&brain_name).await;
+
     // Near-duplicate gate (§9): exact title always; cosine ≥0.95 against
-    // the target brain's chunk vectors when an embedder is live.
+    // the target brain's chunk vectors when an embedder is live. Superseded
+    // records don't gate — pointing the writer at a retired record would
+    // resurrect exactly what the supersede replaced.
     {
         let snap = brain.snapshot().await?;
         if let Some(dup) = snap
-            .scan()
-            .await?
-            .iter()
-            .find(|r| !r.tombstone && r.title == record.title)
+            .records()
+            .values()
+            .find(|r| !r.tombstone && r.superseded_by.is_none() && r.title == record.title)
         {
             return Ok(json!({"duplicate_of": dup.id.to_string(), "gate": "title"}));
         }
@@ -351,7 +381,7 @@ async fn learn(
     brain
         .apply(
             Op::Learn,
-            actor(session, job),
+            actor(state, session, job),
             s(args, "reason"),
             record.clone(),
             Utc::now(),
@@ -376,6 +406,13 @@ async fn think(
     };
     let idx = state.index_for(&brains).await?;
 
+    // n=0 would page forever without progress (empty results, truncated:
+    // true, non-advancing cursor) — refuse loudly.
+    if args.get("n").and_then(Value::as_u64) == Some(0) {
+        return Err(BrainError::InvalidConfig(
+            "n must be >= 1 (omit it for the default)".into(),
+        ));
+    }
     let filter = args.get("filter").cloned().unwrap_or(Value::Null);
     let targs = ThinkArgs {
         query: s(args, "query")
@@ -438,29 +475,7 @@ async fn think(
     // maintenance queries (dream, dedupe, synthesize) would pollute it even
     // in-scope.
     if let (Some(fb), None) = (&targs.focus_brain, job) {
-        if let (false, Ok(brain)) = (resp.query_dense.is_empty(), state.registry.get(fb).await) {
-            // Anchor = the manifest centroid under the §5.1 geometry guard —
-            // it moves only on explicit manifest refresh, so refreshing after
-            // curation IS re-pinning the anchor (the reconciliation act).
-            let anchor = read_manifest(&brain.dir).and_then(|m| match (m.centroid, m.encoder) {
-                (Some(c), Some(e)) if &e == state.embedder.id() => Some(c),
-                _ => None,
-            });
-            let telemetry = {
-                let mut loci = state.loci.lock().await;
-                let st = loci.entry(fb.clone()).or_insert_with(|| {
-                    read_locus(&brain.dir)
-                        .unwrap_or_else(|| LocusState::new(state.embedder.id().clone()))
-                });
-                if st.encoder != *state.embedder.id() {
-                    // §5.1: geometries never mix — a model swap resets the
-                    // locus rather than blending vector spaces.
-                    *st = LocusState::new(state.embedder.id().clone());
-                }
-                let t = st.observe(&resp.query_dense, anchor.as_deref(), &state.config.locus);
-                persist_locus(&brain.dir, st);
-                t
-            };
+        if let Some(telemetry) = observe_locus(state, fb, &resp.query_dense).await {
             if let Some(fr) = resp.focus.as_mut() {
                 fr.locus = Some(telemetry);
             }
@@ -470,6 +485,47 @@ async fn think(
     // Access telemetry: async off the read path per §6 — v0 applies the
     // aggregate bump inline post-response assembly (single-process, cheap).
     Ok(serde_json::to_value(&resp)?)
+}
+
+/// Observe one focused query against the brain's query-stream locus and
+/// return the drift telemetry (§10.3). Advisory throughout — any failure
+/// returns None and never fails the think that carried it.
+async fn observe_locus(
+    state: &Arc<AppState>,
+    focus_brain: &str,
+    query_dense: &[f32],
+) -> Option<brain_embed::locus::LocusTelemetry> {
+    if query_dense.is_empty() {
+        return None;
+    }
+    let brain = state.registry.get(focus_brain).await.ok()?;
+    // Anchor = the manifest centroid under the §5.1 geometry guard — it
+    // moves only on explicit manifest refresh, so refreshing after curation
+    // IS re-pinning the anchor (the reconciliation act).
+    let anchor = read_manifest(&brain.dir).and_then(|m| match (m.centroid, m.encoder) {
+        (Some(c), Some(e)) if &e == state.embedder.id() => Some(c),
+        _ => None,
+    });
+    let (telemetry, snapshot) = {
+        let mut loci = state.loci.lock().await;
+        let st = loci.entry(focus_brain.to_string()).or_insert_with(|| {
+            read_locus(&brain.dir).unwrap_or_else(|| LocusState::new(state.embedder.id().clone()))
+        });
+        if st.encoder != *state.embedder.id() {
+            // §5.1: geometries never mix — a model swap resets the locus
+            // rather than blending vector spaces.
+            *st = LocusState::new(state.embedder.id().clone());
+        }
+        let t = st.observe(query_dense, anchor.as_deref(), &state.config.locus);
+        (t, st.clone())
+    };
+    // Persist OUTSIDE the loci lock: the sidecar write is disk IO, and under
+    // the lock it serialized every focused think on every brain behind one
+    // file write. Two concurrent observers may race the sidecar (whole-file
+    // atomic rename, last-writer-wins, possibly one step stale) — acceptable
+    // for telemetry: the in-memory locus stays authoritative until restart.
+    persist_locus(&brain.dir, &snapshot);
+    Some(telemetry)
 }
 
 async fn expand(state: &Arc<AppState>, session: Option<&Session>, args: &Value) -> Result<Value> {
@@ -500,12 +556,23 @@ async fn expand(state: &Arc<AppState>, session: Option<&Session>, args: &Value) 
                 "unknown view {other:?} (valid views: outline, dependencies, record; omit view for chunk neighbors)"
             )))
         }
-        None if args.get("section").is_some() => expand_section(
-            &idx,
-            id,
-            &s(args, "section").unwrap(),
-            args.get("budget_tokens").and_then(Value::as_u64).unwrap_or(4096) as usize,
-        ),
+        // Bind the string here, not `.is_some()` + `.unwrap()`: a non-string
+        // `section` (e.g. a number) was a caller-triggerable handler panic.
+        None if args.get("section").is_some() => {
+            let Some(section) = s(args, "section") else {
+                return Err(BrainError::InvalidConfig(
+                    "section must be a string (the markdown heading to expand)".into(),
+                ));
+            };
+            expand_section(
+                &idx,
+                id,
+                &section,
+                args.get("budget_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(4096) as usize,
+            )
+        }
         None => expand_neighbors(
             &idx,
             id,
@@ -516,140 +583,182 @@ async fn expand(state: &Arc<AppState>, session: Option<&Session>, args: &Value) 
     Ok(serde_json::to_value(&view)?)
 }
 
+/// relearn is two distinct operations behind one tool name — dispatch here,
+/// mechanics in `supersede`/`patch_in_place`.
 async fn relearn(
     state: &Arc<AppState>,
     session: Option<&Session>,
     job: Option<&str>,
     args: &Value,
 ) -> Result<Value> {
-    let (prefix, id) =
-        split_ref(&s(args, "id").ok_or_else(|| BrainError::InvalidConfig("id required".into()))?)?;
-    let (brain, mut record) = find_record(state, &scope_brains(prefix, session)?, id).await?;
-
+    let (brain, record, _write_guard) = resolve_record_locked(state, session, args).await?;
     if let Some(new) = args.get("supersede_with") {
-        // Supersede: insert new record pointing back, mark old (§9).
-        check_known_keys(new, "supersede_with", SUPERSEDE_KEYS)?;
-        let mut replacement = Record::new(
-            record.brain.clone(),
-            new.get("kind")
-                .and_then(Value::as_str)
-                .map(parse_kind)
-                .transpose()?
-                .unwrap_or(record.kind),
-            s(new, "title").unwrap_or_else(|| record.title.clone()),
-            s(new, "body").unwrap_or_else(|| record.body.clone()),
-            parse_evidence(new)?,
-            new.get("confidence")
-                .and_then(Value::as_f64)
-                .unwrap_or(record.confidence as f64) as f32,
-            origin(session, job),
-            Utc::now(),
-        );
-        replacement.topics = record.topics.clone();
-        replacement.links = parse_links(new)?;
-        replacement.tier = record.tier; // tier inheritance (§12.7)
-                                        // Tier is now settled: re-evaluate needs_evidence so a seed-tier
-                                        // successor keeps the §12.7 exemption. learn / patch / import_corpus
-                                        // all refresh here; supersede was the one settled-tier path that didn't.
-        replacement.refresh_needs_evidence();
-        replacement.supersedes = Some(record.id);
-        record.superseded_by = Some(replacement.id);
-        record.updated_at = Utc::now();
-        let new_id = replacement.id;
-        brain
-            .apply_batch(
-                Op::Relearn,
-                actor(session, job),
-                s(args, "reason"),
-                vec![replacement, record],
-                Utc::now(),
-            )
-            .await?;
-        Ok(json!({"superseded": id.to_string(), "id": new_id.to_string()}))
+        supersede(state, session, job, args, &brain, record, new).await
     } else {
-        // In-place patch. Keys are validated up front and echoed back as
-        // `applied_keys` (§9 machine-readable reasons): an ignored key that
-        // still answers {patched: true} is a success-shaped lie at the exact
-        // seam agents trust with corrections.
-        let patch = args.get("patch").ok_or_else(|| {
-            BrainError::InvalidConfig("relearn requires patch or supersede_with".into())
-        })?;
-        check_known_keys(patch, "patch", PATCH_KEYS)?;
-        // body / append_body / section are three ways to write the body — at
-        // most one may appear, or the outcome is order-dependent and ambiguous.
-        let body_modes = ["body", "append_body", "section"]
-            .iter()
-            .filter(|k| patch.get(*k).is_some())
-            .count();
-        if body_modes > 1 {
-            return Err(BrainError::InvalidConfig(
-                "patch may carry at most one of body (whole-body replace), append_body, or section (section replace)".into(),
-            ));
-        }
-        let mut applied: Vec<&str> = Vec::new();
-        let mut apply = |k: &'static str| applied.push(k);
-        if let Some(t) = s(patch, "title") {
-            record.title = t;
-            apply("title");
-        }
-        if let Some(b) = s(patch, "body") {
-            record.body = b;
-            apply("body");
-        }
-        if let Some(b) = s(patch, "append_body") {
-            record.body = format!("{}\n\n{b}", record.body);
-            apply("append_body");
-        }
-        if let Some(sec) = patch.get("section") {
-            check_known_keys(sec, "patch.section", SECTION_KEYS)?;
-            let heading = s(sec, "heading").ok_or_else(|| {
-                BrainError::InvalidConfig(
-                    "patch.section requires heading (the markdown heading naming the section)"
-                        .into(),
-                )
-            })?;
-            let new_body = s(sec, "body").ok_or_else(|| {
-                BrainError::InvalidConfig(
-                    "patch.section requires body (the replacement section text)".into(),
-                )
-            })?;
-            record.body = replace_section(&record.body, &heading, &new_body)?;
-            apply("section");
-        }
-        if let Some(c) = patch.get("confidence").and_then(Value::as_f64) {
-            record.confidence = c as f32;
-            apply("confidence");
-        }
-        if patch.get("tags").is_some() {
-            record.tags = strings(patch, "tags");
-            apply("tags");
-        }
-        if patch.get("topics").is_some() {
-            record.topics = strings(patch, "topics");
-            apply("topics");
-        }
-        if patch.get("evidence").is_some() {
-            record.evidence = parse_evidence(patch)?;
-            apply("evidence");
-        }
-        if patch.get("links").is_some() {
-            record.links = parse_links(patch)?;
-            apply("links");
-        }
-        record.refresh_needs_evidence();
-        record.updated_at = Utc::now();
-        brain
-            .apply(
-                Op::Relearn,
-                actor(session, job),
-                s(args, "reason"),
-                record,
-                Utc::now(),
-            )
-            .await?;
-        Ok(json!({"id": id.to_string(), "patched": true, "applied_keys": applied}))
+        patch_in_place(state, session, job, args, &brain, record).await
     }
 }
+
+/// Supersede: insert a new record pointing back, mark the old (§9).
+#[allow(clippy::too_many_arguments)]
+async fn supersede(
+    state: &Arc<AppState>,
+    session: Option<&Session>,
+    job: Option<&str>,
+    args: &Value,
+    brain: &Arc<brain_core::brain::Brain>,
+    mut record: Record,
+    new: &Value,
+) -> Result<Value> {
+    check_known_keys(new, "supersede_with", SUPERSEDE_KEYS)?;
+    let mut replacement = Record::new(
+        record.brain.clone(),
+        new.get("kind")
+            .and_then(Value::as_str)
+            .map(parse_kind)
+            .transpose()?
+            .unwrap_or(record.kind),
+        s(new, "title").unwrap_or_else(|| record.title.clone()),
+        s(new, "body").unwrap_or_else(|| record.body.clone()),
+        parse_evidence(new)?,
+        new.get("confidence")
+            .and_then(Value::as_f64)
+            .unwrap_or(record.confidence as f64) as f32,
+        origin(state, session, job),
+        Utc::now(),
+    );
+    replacement.topics = record.topics.clone();
+    replacement.links = parse_links(new)?;
+    replacement.tier = record.tier; // tier inheritance (§12.7)
+                                    // Tier is now settled: re-evaluate needs_evidence so a seed-tier
+                                    // successor keeps the §12.7 exemption. learn / patch / import_corpus
+                                    // all refresh here; supersede was the one settled-tier path that didn't.
+    replacement.refresh_needs_evidence();
+    replacement.supersedes = Some(record.id);
+    let old_id = record.id;
+    record.superseded_by = Some(replacement.id);
+    record.updated_at = Utc::now();
+    let new_id = replacement.id;
+    brain
+        .apply_batch(
+            Op::Relearn,
+            actor(state, session, job),
+            s(args, "reason"),
+            vec![replacement, record],
+            Utc::now(),
+        )
+        .await?;
+    Ok(json!({"superseded": old_id.to_string(), "id": new_id.to_string()}))
+}
+
+/// In-place patch. Keys are validated up front and echoed back as
+/// `applied_keys` (§9 machine-readable reasons): an ignored key that still
+/// answers {patched: true} is a success-shaped lie at the exact seam agents
+/// trust with corrections.
+async fn patch_in_place(
+    state: &Arc<AppState>,
+    session: Option<&Session>,
+    job: Option<&str>,
+    args: &Value,
+    brain: &Arc<brain_core::brain::Brain>,
+    mut record: Record,
+) -> Result<Value> {
+    let patch = args.get("patch").ok_or_else(|| {
+        BrainError::InvalidConfig("relearn requires patch or supersede_with".into())
+    })?;
+    check_known_keys(patch, "patch", PATCH_KEYS)?;
+    // body / append_body / section are three ways to write the body — at
+    // most one may appear, or the outcome is order-dependent and ambiguous.
+    let body_modes = ["body", "append_body", "section"]
+        .iter()
+        .filter(|k| patch.get(*k).is_some())
+        .count();
+    if body_modes > 1 {
+        return Err(BrainError::InvalidConfig(
+            "patch may carry at most one of body (whole-body replace), append_body, or section (section replace)".into(),
+        ));
+    }
+    let mut applied: Vec<&str> = Vec::new();
+    let mut apply = |k: &'static str| applied.push(k);
+    if let Some(t) = s(patch, "title") {
+        record.title = t;
+        apply("title");
+    }
+    if let Some(b) = s(patch, "body") {
+        record.body = b;
+        apply("body");
+    }
+    if let Some(b) = s(patch, "append_body") {
+        record.body = format!("{}\n\n{b}", record.body);
+        apply("append_body");
+    }
+    if let Some(sec) = patch.get("section") {
+        check_known_keys(sec, "patch.section", SECTION_KEYS)?;
+        let heading = s(sec, "heading").ok_or_else(|| {
+            BrainError::InvalidConfig(
+                "patch.section requires heading (the markdown heading naming the section)".into(),
+            )
+        })?;
+        let new_body = s(sec, "body").ok_or_else(|| {
+            BrainError::InvalidConfig(
+                "patch.section requires body (the replacement section text)".into(),
+            )
+        })?;
+        record.body = replace_section(&record.body, &heading, &new_body)?;
+        apply("section");
+    }
+    if let Some(c) = patch.get("confidence").and_then(Value::as_f64) {
+        // Same clamp Record::new applies — an unclamped patch (5.0, -3.0)
+        // would dominate or invert the §5.3 blend forever.
+        record.confidence = (c as f32).clamp(0.0, 1.0);
+        apply("confidence");
+    }
+    if patch.get("tags").is_some() {
+        record.tags = strings(patch, "tags");
+        apply("tags");
+    }
+    if patch.get("topics").is_some() {
+        record.topics = strings(patch, "topics");
+        apply("topics");
+    }
+    if patch.get("evidence").is_some() {
+        record.evidence = parse_evidence(patch)?;
+        apply("evidence");
+    }
+    if patch.get("links").is_some() {
+        record.links = parse_links(patch)?;
+        apply("links");
+    }
+    record.refresh_needs_evidence();
+    record.updated_at = Utc::now();
+    let id = record.id;
+    brain
+        .apply(
+            Op::Relearn,
+            actor(state, session, job),
+            s(args, "reason"),
+            record,
+            Utc::now(),
+        )
+        .await?;
+    Ok(json!({"id": id.to_string(), "patched": true, "applied_keys": applied}))
+}
+
+/// The keys `learn` accepts — anything else is refused by
+/// `check_known_keys`, never ignored.
+const LEARN_KEYS: &[&str] = &[
+    "title",
+    "body",
+    "kind",
+    "topics",
+    "tags",
+    "evidence",
+    "links",
+    "brain",
+    "confidence",
+    "tier",
+    "reason",
+];
 
 /// The keys relearn's in-place patch applies — anything else is refused by
 /// `check_known_keys`, never ignored.
@@ -773,9 +882,8 @@ async fn forget(
     job: Option<&str>,
     args: &Value,
 ) -> Result<Value> {
-    let (prefix, id) =
-        split_ref(&s(args, "id").ok_or_else(|| BrainError::InvalidConfig("id required".into()))?)?;
-    let (brain, mut record) = find_record(state, &scope_brains(prefix, session)?, id).await?;
+    let (brain, mut record, _write_guard) = resolve_record_locked(state, session, args).await?;
+    let id = record.id;
     let hard = args.get("hard").and_then(Value::as_bool).unwrap_or(false);
     record.tombstone = true;
     record.updated_at = Utc::now();
@@ -783,7 +891,7 @@ async fn forget(
     brain
         .apply(
             op,
-            actor(session, job),
+            actor(state, session, job),
             s(args, "reason"),
             record,
             Utc::now(),
@@ -791,6 +899,12 @@ async fn forget(
         .await?;
     Ok(json!({"id": id.to_string(), "hard": hard}))
 }
+
+/// The closed feedback vocabulary (§5.3 utility targets). An unknown outcome
+/// must refuse: `utility_update` maps anything unrecognized to the
+/// `misleading` target AND the handler wipes verification age — a typo'd
+/// "Used" would silently punish every listed record.
+const OUTCOMES: &[&str] = &["used", "misleading", "stale"];
 
 async fn feedback(
     state: &Arc<AppState>,
@@ -800,29 +914,55 @@ async fn feedback(
 ) -> Result<Value> {
     let outcome =
         s(args, "outcome").ok_or_else(|| BrainError::InvalidConfig("outcome required".into()))?;
+    if !OUTCOMES.contains(&outcome.as_str()) {
+        return Err(BrainError::InvalidConfig(format!(
+            "unknown outcome {outcome:?} (valid outcomes: {})",
+            OUTCOMES.join(", ")
+        )));
+    }
+    // Resolve every ref first, grouped per brain — the batch then commits
+    // once per brain (one journal fsync + one store rewrite) instead of once
+    // per id, and a partial failure can no longer leave some ids applied
+    // behind an error that suggests none were.
+    let mut by_brain: std::collections::BTreeMap<String, Vec<RecordId>> =
+        std::collections::BTreeMap::new();
     let mut updated = Vec::new();
     for id_str in strings(args, "ids") {
         let (prefix, id) = split_ref(&id_str)?;
-        let (brain, mut record) = find_record(state, &scope_brains(prefix, session)?, id).await?;
-        record.utility = retrieval::utility_update(record.utility, &outcome, 0.3);
-        if outcome != "used" {
-            // Misleading/stale queue re-ground (§9): decay verification age.
-            record.last_verified_at = None;
+        let (brain, _) = find_record(state, &scope_brains(prefix, session)?, id).await?;
+        by_brain.entry(brain.name.clone()).or_default().push(id);
+        updated.push(id_str);
+    }
+    for (brain_name, ids) in by_brain {
+        let brain = state.registry.get(&brain_name).await?;
+        // Under the handler mutation lock, re-read each record so the EMA
+        // starts from committed state (feedback is high-frequency in
+        // orchestrated runs — the lost-update race is real here).
+        let _write_guard = state.lock_brain(&brain_name).await;
+        let mut batch = Vec::with_capacity(ids.len());
+        for id in ids {
+            let mut record = brain.get(id).await?.ok_or(BrainError::RecordNotFound(id))?;
+            record.utility = retrieval::utility_update(record.utility, &outcome, 0.3);
+            if outcome != "used" {
+                // Misleading/stale queue re-ground (§9): decay verification age.
+                record.last_verified_at = None;
+            }
+            // Feedback is telemetry, not a content edit — deliberately does NOT
+            // bump updated_at. Bumping it would leak usage into the git-native
+            // repo export (churning checked-in files on usage-only activity) and
+            // would freshen the effective_confidence decay anchor of
+            // never-verified records.
+            batch.push(record);
         }
-        // Feedback is telemetry, not a content edit — deliberately does NOT bump
-        // updated_at. Bumping it would leak usage into the git-native repo export
-        // (churning checked-in files on usage-only activity) and would freshen the
-        // effective_confidence decay anchor of never-verified records.
         brain
-            .apply(
+            .apply_batch(
                 Op::Relearn,
-                actor(session, job),
+                actor(state, session, job),
                 Some(format!("feedback: {outcome}")),
-                record,
+                batch,
                 Utc::now(),
             )
             .await?;
-        updated.push(id_str);
     }
     Ok(json!({"updated": updated, "outcome": outcome}))
 }
@@ -848,13 +988,12 @@ async fn list_brains(state: &Arc<AppState>) -> Result<Value> {
     let mut out = Vec::new();
     for name in state.registry.list().await {
         let brain = state.registry.get(&name).await?;
-        let snap = brain.snapshot().await?;
-        let all = snap.scan().await?;
+        let all = brain.snapshot().await?.records();
         out.push(json!({
             "name": name,
             "scope": format!("{:?}", brain.config.scope).to_lowercase(),
-            "records": all.iter().filter(|r| !r.tombstone).count(),
-            "tombstones": all.iter().filter(|r| r.tombstone).count(),
+            "records": all.values().filter(|r| !r.tombstone).count(),
+            "tombstones": all.values().filter(|r| r.tombstone).count(),
             "version": brain.version().await,
         }));
     }
@@ -880,11 +1019,10 @@ async fn brain_status(state: &Arc<AppState>, args: &Value) -> Result<Value> {
     let name =
         s(args, "brain").ok_or_else(|| BrainError::InvalidConfig("brain required".into()))?;
     let brain = state.registry.get(&name).await?;
-    let snap = brain.snapshot().await?;
-    let all = snap.scan().await?;
+    let all = brain.snapshot().await?.records();
     let now = Utc::now();
     let mut by_kind = serde_json::Map::new();
-    for r in &all {
+    for r in all.values() {
         let k = format!("{:?}", r.kind).to_lowercase();
         let e = by_kind.entry(k).or_insert(json!(0));
         *e = json!(e.as_u64().unwrap_or(0) + 1);
@@ -893,10 +1031,10 @@ async fn brain_status(state: &Arc<AppState>, args: &Value) -> Result<Value> {
     let mut out = json!({
         "brain": name,
         "records": all.len(),
-        "live": all.iter().filter(|r| !r.tombstone).count(),
-        "needs_evidence": all.iter().filter(|r| r.needs_evidence).count(),
-        "stale": all.iter().filter(|r| r.effective_confidence(now) < 0.5 * r.confidence).count(),
-        "seed_tier": all.iter().filter(|r| r.tier == Tier::Seed).count(),
+        "live": all.values().filter(|r| !r.tombstone).count(),
+        "needs_evidence": all.values().filter(|r| r.needs_evidence).count(),
+        "stale": all.values().filter(|r| r.effective_confidence(now) < 0.5 * r.confidence).count(),
+        "seed_tier": all.values().filter(|r| r.tier == Tier::Seed).count(),
         "by_kind": by_kind,
         "version": brain.version().await,
         "journal_head": {"seq": seq - 1, "hash": hash},
@@ -943,6 +1081,9 @@ async fn export(state: &Arc<AppState>, _session: Option<&Session>, args: &Value)
     let name =
         s(args, "brain").ok_or_else(|| BrainError::InvalidConfig("brain required".into()))?;
     let brain = state.registry.get(&name).await?;
+    // Hold the handler mutation lock: the export copies journal segments,
+    // and a concurrent handler write mid-copy would tear the copied WAL.
+    let _write_guard = state.lock_brain(&name).await;
     let out = s(args, "out")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| brain_core::export::default_export_dir(&brain));
@@ -971,6 +1112,10 @@ async fn import(state: &Arc<AppState>, session: Option<&Session>, args: &Value) 
     let name =
         s(args, "brain").ok_or_else(|| BrainError::InvalidConfig("brain required".into()))?;
     let brain = state.registry.get(&name).await?;
+    // Import is a long read-decide-write transaction against a snapshot;
+    // the lock keeps concurrent handler mutations from being clobbered by
+    // decisions made against pre-mutation state (TOCTOU).
+    let _write_guard = state.lock_brain(&name).await;
     let path = s(args, "path").ok_or_else(|| BrainError::InvalidConfig("path required".into()))?;
     let mode = match s(args, "mode").as_deref() {
         Some("replace") => ImportMode::Replace,
@@ -981,7 +1126,7 @@ async fn import(state: &Arc<AppState>, session: Option<&Session>, args: &Value) 
         &brain,
         std::path::Path::new(&path),
         mode,
-        actor(session, None),
+        actor(state, session, None),
     )
     .await?;
     Ok(
@@ -1016,16 +1161,9 @@ fn persist_locus(brain_dir: &Path, locus: &LocusState) {
     }
 }
 
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
-    let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if na < 1e-8 || nb < 1e-8 {
-        0.0
-    } else {
-        dot / (na * nb)
-    }
-}
+// One cosine for the workspace (zero-guard policy decided once) — the dedup
+// gate and suggest_brains both use the locus module's.
+use brain_embed::locus::cosine;
 
 /// Rank unattached brains by region-manifest centroid similarity (§8.5,
 /// §5.5). When the embedder is live and the candidate brain's manifest has a
@@ -1122,6 +1260,30 @@ async fn find_record(
         }
     }
     Err(BrainError::RecordNotFound(id))
+}
+
+/// Resolve a mutating handler's `id` argument to its brain and record,
+/// holding the brain's handler mutation lock. Every read-modify-write
+/// handler goes through this: the brain's own writer lock covers only
+/// journal+commit, so without the handler-level lock two concurrent
+/// mutations of one record (a patch racing a feedback, say) silently lose
+/// the first acknowledged write. The record is re-read AFTER the lock so
+/// the mutation starts from committed state.
+async fn resolve_record_locked(
+    state: &Arc<AppState>,
+    session: Option<&Session>,
+    args: &Value,
+) -> Result<(
+    Arc<brain_core::brain::Brain>,
+    Record,
+    tokio::sync::OwnedMutexGuard<()>,
+)> {
+    let (prefix, id) =
+        split_ref(&s(args, "id").ok_or_else(|| BrainError::InvalidConfig("id required".into()))?)?;
+    let (brain, _) = find_record(state, &scope_brains(prefix, session)?, id).await?;
+    let guard = state.lock_brain(&brain.name).await;
+    let record = brain.get(id).await?.ok_or(BrainError::RecordNotFound(id))?;
+    Ok((brain, record, guard))
 }
 
 #[cfg(test)]

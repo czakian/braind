@@ -106,6 +106,11 @@ pub struct Journal {
     dir: PathBuf,
     next_seq: u64,
     head_hash: String,
+    /// Stem of the newest segment ever written (`YYYY-MM`). Appends never
+    /// target a segment that sorts before it: replay reads segments in name
+    /// order, so a clock regression across a month boundary would otherwise
+    /// persist an out-of-order seq — a permanent `JournalCorrupt`.
+    current_segment: Option<String>,
 }
 
 impl Journal {
@@ -113,27 +118,59 @@ impl Journal {
     /// segments to recover `next_seq` and the head hash — and verifying the
     /// chain on the way (startup repair surface, §6).
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self::open_with_state(dir)?.0)
+    }
+
+    /// `open` plus the rebuilt logical record state, from one replay.
+    /// `Brain::open` needs both; opening and then calling `rebuild()` would
+    /// hash-verify the entire history twice per brain at startup.
+    pub fn open_with_state(dir: impl AsRef<Path>) -> Result<(Self, BTreeMap<RecordId, Record>)> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
+        repair_torn_tail(&dir)?;
         let mut next_seq = 1u64;
         let mut head_hash = GENESIS.to_string();
         let mut count = 0u64;
+        let mut state = BTreeMap::new();
         replay_dir(&dir, |entry| {
             count += 1;
             next_seq = entry.seq + 1;
             head_hash = entry.hash.clone();
+            match entry.op {
+                Op::Purge => {
+                    state.remove(&entry.record.id);
+                }
+                _ => {
+                    state.insert(entry.record.id, entry.record.clone());
+                }
+            }
             Ok(())
         })?;
+        let current_segment = segment_files(&dir)?
+            .last()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(str::to_string);
         tracing::debug!(segments_dir = %dir.display(), entries = count, "journal opened");
-        Ok(Self {
-            dir,
-            next_seq,
-            head_hash,
-        })
+        Ok((
+            Self {
+                dir,
+                next_seq,
+                head_hash,
+                current_segment,
+            },
+            state,
+        ))
     }
 
     fn segment_path(&self, ts: &DateTime<Utc>) -> PathBuf {
-        self.dir.join(format!("{}.jsonl", ts.format("%Y-%m")))
+        let mut stem = ts.format("%Y-%m").to_string();
+        if let Some(cur) = &self.current_segment {
+            if *cur > stem {
+                stem = cur.clone();
+            }
+        }
+        self.dir.join(format!("{stem}.jsonl"))
     }
 
     /// Append one mutation. Fsyncs before returning: once this returns Ok,
@@ -146,28 +183,86 @@ impl Journal {
         record: Record,
         ts: DateTime<Utc>,
     ) -> Result<Entry> {
-        let mut entry = Entry {
-            seq: self.next_seq,
-            ts,
-            op,
-            actor,
-            reason,
-            record,
-            prev_hash: self.head_hash.clone(),
-            hash: String::new(),
-        };
-        entry.hash = entry.content_hash()?;
+        let mut entries = self.append_batch(op, actor, reason, vec![record], ts)?;
+        Ok(entries
+            .pop()
+            .expect("append_batch of one returns one entry"))
+    }
+
+    /// Append a batch as one write + one fsync. All-or-nothing on the error
+    /// path: any failure truncates the segment back to its pre-batch length,
+    /// so a failed batch never leaves a journaled prefix that open()-repair
+    /// would materialize behind the caller's back. (A crash mid-write can
+    /// still tear the tail; `repair_torn_tail` drops the unacked line, and
+    /// any fully-flushed prefix of an unacked batch is repaired into the
+    /// store by open() — acceptable, since every entry is individually
+    /// valid; callers must not assume a failed batch left no trace after a
+    /// simultaneous crash.)
+    pub fn append_batch(
+        &mut self,
+        op: Op,
+        actor: Actor,
+        reason: Option<String>,
+        records: Vec<Record>,
+        ts: DateTime<Utc>,
+    ) -> Result<Vec<Entry>> {
+        let mut entries = Vec::with_capacity(records.len());
+        let mut buf = Vec::new();
+        let mut seq = self.next_seq;
+        let mut prev = self.head_hash.clone();
+        for record in records {
+            let mut entry = Entry {
+                seq,
+                ts,
+                op,
+                actor: actor.clone(),
+                reason: reason.clone(),
+                record,
+                prev_hash: prev.clone(),
+                hash: String::new(),
+            };
+            entry.hash = entry.content_hash()?;
+            buf.extend_from_slice(&serde_json::to_vec(&entry)?);
+            buf.push(b'\n');
+            seq = entry.seq + 1;
+            prev = entry.hash.clone();
+            entries.push(entry);
+        }
+        if entries.is_empty() {
+            return Ok(entries);
+        }
 
         let path = self.segment_path(&ts);
+        let is_new = !path.exists();
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        let mut line = serde_json::to_vec(&entry)?;
-        line.push(b'\n');
-        file.write_all(&line)?;
-        file.sync_data()?;
+        let orig_len = file.metadata()?.len();
+        let write = (|| -> Result<()> {
+            file.write_all(&buf)?;
+            file.sync_data()?;
+            Ok(())
+        })();
+        if let Err(e) = write {
+            // Roll the segment back so the failed batch leaves no journaled
+            // prefix (the caller was told nothing landed).
+            let _ = file.set_len(orig_len);
+            let _ = file.sync_data();
+            return Err(e);
+        }
+        if is_new {
+            // First entry of a new segment: the directory entry must be as
+            // durable as the data, or a crash after the ack can lose the
+            // whole acked segment (§6 WAL promise) — the store fsyncs its
+            // dir on rename for the same reason.
+            File::open(&self.dir)?.sync_all()?;
+        }
 
-        self.next_seq = entry.seq + 1;
-        self.head_hash = entry.hash.clone();
-        Ok(entry)
+        self.next_seq = seq;
+        self.head_hash = prev;
+        self.current_segment = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_string);
+        Ok(entries)
     }
 
     /// Stream every entry in order, verifying the hash chain and sequence
@@ -209,12 +304,61 @@ fn segment_files(dir: &Path) -> Result<Vec<PathBuf>> {
             p.extension().is_some_and(|x| x == "jsonl")
                 && p.file_stem()
                     .and_then(|s| s.to_str())
-                    // journal segments only — not access logs etc.
-                    .is_some_and(|s| s.len() == 7 && s.as_bytes()[4] == b'-')
+                    // Strictly `YYYY-MM` stems — journal segments only, not
+                    // access logs or stray files dropped into the directory.
+                    .is_some_and(|s| {
+                        s.len() == 7
+                            && s.bytes().enumerate().all(|(i, b)| {
+                                if i == 4 {
+                                    b == b'-'
+                                } else {
+                                    b.is_ascii_digit()
+                                }
+                            })
+                    })
         })
         .collect();
     files.sort();
     Ok(files)
+}
+
+/// Truncate a torn final line off the newest segment. A crash mid-append can
+/// leave a partial JSON line at the tail; that write was never acked (the
+/// ack requires the fsync after a complete write), so dropping it is the
+/// correct WAL recovery — while a parse failure anywhere *else* stays fatal
+/// in `replay_dir` (that is corruption of acked history, never repairable by
+/// truncation). Without this, one power cut bricks the brain — and, via the
+/// registry, the daemon — at the next open.
+fn repair_torn_tail(dir: &Path) -> Result<()> {
+    let Some(path) = segment_files(dir)?.pop() else {
+        return Ok(());
+    };
+    let contents = fs::read(&path)?;
+    let end = contents
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    if end == 0 {
+        return Ok(());
+    }
+    let start = contents[..end]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    if serde_json::from_slice::<Entry>(&contents[start..end]).is_ok() {
+        return Ok(());
+    }
+    tracing::warn!(
+        segment = %path.display(),
+        dropped_bytes = end - start,
+        "truncating torn (unacked) final journal line"
+    );
+    let file = OpenOptions::new().write(true).open(&path)?;
+    file.set_len(start as u64)?;
+    file.sync_data()?;
+    Ok(())
 }
 
 /// Ordered, chain-verified replay over the segments in `dir`.

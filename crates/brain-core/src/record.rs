@@ -253,15 +253,6 @@ pub enum EvidenceType {
     Transcript,
 }
 
-impl Record {
-    /// Conversation-derived? Drives the §11.2 export privacy boundary.
-    pub fn transcript_derived(&self) -> bool {
-        self.evidence
-            .iter()
-            .any(|e| e.etype == EvidenceType::Transcript)
-    }
-}
-
 /// Typed dependency edge to another fragment, possibly in another brain
 /// (§3.3). Weak reference, resolved at read time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -404,6 +395,13 @@ impl Record {
             tombstone: false,
             origin,
         }
+    }
+
+    /// Conversation-derived? Drives the §11.2 export privacy boundary.
+    pub fn transcript_derived(&self) -> bool {
+        self.evidence
+            .iter()
+            .any(|e| e.etype == EvidenceType::Transcript)
     }
 
     /// Effective confidence after passive per-kind decay (§12.3): unverified

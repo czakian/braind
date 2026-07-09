@@ -28,8 +28,8 @@ fn usage() -> &'static str {
        learn <brain> <title> <body> [--kind <kind>]\n\
        show <brain> <record-id>\n\
        forget <brain> <record-id>\n\
-       export <brain> [--out <dir>] [--audience host|repo] [--tier seed]\n\
-       import <brain> <export-dir> [--mode merge|replace]\n\
+       export <brain> [--out <dir>] [--audience host|repo] [--tier seed] [--layout jsonl|split]\n\
+       import <brain> <export-dir> [--mode merge|replace|reconcile]\n\
        journal-verify <brain>\n\
        version"
 }
@@ -67,13 +67,49 @@ fn origin() -> Origin {
 }
 
 fn hostname() -> String {
-    std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into())
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        return h;
+    }
+    // systemd/cron don't export $HOSTNAME; on Linux the kernel publishes it
+    // here, so daemon-adjacent writes still carry a real host.
+    if let Ok(h) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        let h = h.trim();
+        if !h.is_empty() {
+            return h.to_string();
+        }
+    }
+    "localhost".into()
+}
+
+/// Usage errors (missing args, bad flag values) exit 2, matching the
+/// unknown-command path; runtime errors exit 1.
+fn usage_error(msg: &str) -> ! {
+    eprintln!("brainctl: {msg}");
+    std::process::exit(2);
+}
+
+/// Fetch a required positional arg or die with a usage hint.
+fn need<'a>(args: &'a [String], i: usize, hint: &str) -> &'a str {
+    args.get(i)
+        .map(String::as_str)
+        .unwrap_or_else(|| usage_error(&format!("missing argument\nusage: brainctl {hint}")))
+}
+
+/// Reject an unrecognised value for an enum-valued flag.
+fn bad_value(flag: &str, got: &str, valid: &str) -> ! {
+    usage_error(&format!(
+        "unknown value {got:?} for {flag} (valid: {valid})"
+    ))
 }
 
 fn flag(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1).cloned())
+    let i = args.iter().position(|a| a == name)?;
+    match args.get(i + 1) {
+        Some(v) => Some(v.clone()),
+        // A trailing valueless flag would otherwise silently fall back to the
+        // default as if the flag were absent.
+        None => usage_error(&format!("{name} requires a value")),
+    }
 }
 
 /// v0 brainctl writes directly to the file store, but the daemon is the single
@@ -145,12 +181,12 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
         "help" | "--help" | "-h" => println!("{}", usage()),
         "create" => {
             refuse_if_daemon_running()?;
-            let name = args.get(1).expect("create <name>");
+            let name = need(&args, 1, "create <name>");
             let scope = match flag(&args, "--scope").as_deref() {
                 None | Some("global") => BrainScope::Global,
                 Some("project") => BrainScope::Project,
                 Some("plan") => BrainScope::Plan,
-                Some(s) => panic!("unknown scope {s:?}"),
+                Some(s) => bad_value("--scope", s, "global|project|plan"),
             };
             let reg = BrainRegistry::open(brains_root()).await?;
             reg.create(name, scope, flag(&args, "--parent")).await?;
@@ -172,7 +208,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
             }
         }
         "status" => {
-            let name = args.get(1).expect("status <brain>");
+            let name = need(&args, 1, "status <brain>");
             let reg = BrainRegistry::open(brains_root()).await?;
             let brain = reg.get(name).await?;
             let snap = brain.snapshot().await?;
@@ -200,9 +236,9 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
         }
         "learn" => {
             refuse_if_daemon_running()?;
-            let name = args.get(1).expect("learn <brain> <title> <body>");
-            let title = args.get(2).expect("learn <brain> <title> <body>");
-            let body = args.get(3).expect("learn <brain> <title> <body>");
+            let name = need(&args, 1, "learn <brain> <title> <body>");
+            let title = need(&args, 2, "learn <brain> <title> <body>");
+            let body = need(&args, 3, "learn <brain> <title> <body>");
             let kind = match flag(&args, "--kind").as_deref() {
                 None | Some("fact") => Kind::Fact,
                 Some("procedure") => Kind::Procedure,
@@ -210,20 +246,15 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
                 Some("decision") => Kind::Decision,
                 Some("metric") => Kind::Metric,
                 Some("episode") => Kind::Episode,
-                Some(k) => panic!("unknown kind {k:?}"),
+                Some(k) => bad_value(
+                    "--kind",
+                    k,
+                    "fact|procedure|insight|decision|metric|episode",
+                ),
             };
             let reg = BrainRegistry::open(brains_root()).await?;
             let brain = reg.get(name).await?;
-            let record = Record::new(
-                name.clone(),
-                kind,
-                title,
-                body,
-                vec![],
-                0.7,
-                origin(),
-                Utc::now(),
-            );
+            let record = Record::new(name, kind, title, body, vec![], 0.7, origin(), Utc::now());
             let id = record.id;
             brain
                 .apply(Op::Learn, actor(), None, record, Utc::now())
@@ -231,12 +262,11 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
             println!("{id}");
         }
         "show" => {
-            let name = args.get(1).expect("show <brain> <id>");
-            let id: brain_core::record::RecordId = args
-                .get(2)
-                .expect("show <brain> <id>")
+            let name = need(&args, 1, "show <brain> <record-id>");
+            let id_arg = need(&args, 2, "show <brain> <record-id>");
+            let id: brain_core::record::RecordId = id_arg
                 .parse()
-                .map_err(|_| brain_core::BrainError::InvalidRecordRef(args[2].clone()))?;
+                .map_err(|_| brain_core::BrainError::InvalidRecordRef(id_arg.to_string()))?;
             let reg = BrainRegistry::open(brains_root()).await?;
             let brain = reg.get(name).await?;
             match brain.get(id).await? {
@@ -246,12 +276,11 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
         }
         "forget" => {
             refuse_if_daemon_running()?;
-            let name = args.get(1).expect("forget <brain> <id>");
-            let id: brain_core::record::RecordId = args
-                .get(2)
-                .expect("forget <brain> <id>")
+            let name = need(&args, 1, "forget <brain> <record-id>");
+            let id_arg = need(&args, 2, "forget <brain> <record-id>");
+            let id: brain_core::record::RecordId = id_arg
                 .parse()
-                .map_err(|_| brain_core::BrainError::InvalidRecordRef(args[2].clone()))?;
+                .map_err(|_| brain_core::BrainError::InvalidRecordRef(id_arg.to_string()))?;
             let reg = BrainRegistry::open(brains_root()).await?;
             let brain = reg.get(name).await?;
             let mut r = brain
@@ -266,7 +295,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
             println!("tombstoned {id}");
         }
         "export" => {
-            let name = args.get(1).expect("export <brain>");
+            let name = need(&args, 1, "export <brain>");
             let reg = BrainRegistry::open(brains_root()).await?;
             let brain = reg.get(name).await?;
             let out = flag(&args, "--out")
@@ -276,18 +305,18 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
                 audience: match flag(&args, "--audience").as_deref() {
                     None | Some("host") => Audience::Host,
                     Some("repo") => Audience::Repo,
-                    Some(a) => panic!("unknown audience {a:?}"),
+                    Some(a) => bad_value("--audience", a, "host|repo"),
                 },
                 tier: match flag(&args, "--tier").as_deref() {
                     None => TierFilter::All,
                     Some("seed") => TierFilter::SeedOnly,
-                    Some(t) => panic!("unknown tier filter {t:?}"),
+                    Some(t) => bad_value("--tier", t, "seed"),
                 },
                 host: hostname(),
                 layout: match flag(&args, "--layout").as_deref() {
                     None | Some("jsonl") => Layout::Jsonl,
                     Some("split") => Layout::Split,
-                    Some(l) => panic!("unknown layout {l:?}"),
+                    Some(l) => bad_value("--layout", l, "jsonl|split"),
                 },
             };
             let manifest = export_brain(&brain, &out, &opts).await?;
@@ -300,13 +329,13 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
         }
         "import" => {
             refuse_if_daemon_running()?;
-            let name = args.get(1).expect("import <brain> <dir>");
-            let dir = PathBuf::from(args.get(2).expect("import <brain> <dir>"));
+            let name = need(&args, 1, "import <brain> <export-dir>");
+            let dir = PathBuf::from(need(&args, 2, "import <brain> <export-dir>"));
             let mode = match flag(&args, "--mode").as_deref() {
                 None | Some("merge") => ImportMode::Merge,
                 Some("replace") => ImportMode::Replace,
                 Some("reconcile") => ImportMode::Reconcile,
-                Some(m) => panic!("unknown mode {m:?}"),
+                Some(m) => bad_value("--mode", m, "merge|replace|reconcile"),
             };
             let reg = BrainRegistry::open(brains_root()).await?;
             let brain = reg.get(name).await?;
@@ -317,7 +346,7 @@ async fn run(args: Vec<String>) -> brain_core::Result<()> {
             );
         }
         "journal-verify" => {
-            let name = args.get(1).expect("journal-verify <brain>");
+            let name = need(&args, 1, "journal-verify <brain>");
             let n = verify_journal(&brains_root().join(name))?;
             println!("journal ok: {n} entries, hash chain verified");
         }

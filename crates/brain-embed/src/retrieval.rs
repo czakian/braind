@@ -5,21 +5,26 @@
 //! envelopes under a token budget with cursor paging, leads, and expand views.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use brain_core::chunk::{chunk, est_tokens, Chunk, ContentType, DEFAULT_MAX_TOKENS};
 use brain_core::record::{BrainId, Kind, Record, RecordId};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use crate::{Embedder, LateInteractionEncoder, NaiveMaxSim, Reranker, Result, TokenMatrix};
+use crate::{
+    mean_sd, Embedder, LateInteractionEncoder, NaiveMaxSim, Reranker, Result, TokenMatrix,
+};
 
-/// One embedded chunk in the search surface.
+/// One embedded chunk in the search surface. Vectors are `Arc`-shared with
+/// the persistent cache (vectors.rs) — the corpus's embeddings are the
+/// daemon's dominant memory consumer, and an owned copy here doubled it.
 pub struct IndexedChunk {
     pub brain: BrainId,
     pub record: RecordId,
     pub chunk: Chunk,
-    pub dense: Vec<f32>,
-    pub tokens: TokenMatrix,
+    pub dense: Arc<Vec<f32>>,
+    pub tokens: Arc<TokenMatrix>,
 }
 
 /// The in-memory search surface over a set of attached brains, built from
@@ -27,6 +32,21 @@ pub struct IndexedChunk {
 pub struct Index {
     pub chunks: Vec<IndexedChunk>,
     pub records: BTreeMap<RecordId, Record>,
+    /// target record → records whose links point at it. Precomputed at build:
+    /// deriving backlinks by scanning every record per emitted envelope made
+    /// leads O(records × results) on every think.
+    pub(crate) backlinks: BTreeMap<RecordId, Vec<RecordId>>,
+    /// topic → records carrying it (same precomputation, for topic-neighbor
+    /// leads).
+    pub(crate) topic_members: BTreeMap<String, Vec<RecordId>>,
+}
+
+/// The embedded text for a chunk: title + chunk body. The vector cache keys
+/// on this exact string — any divergence between build paths silently
+/// invalidates every cached vector (a full corpus re-embed), so there is
+/// exactly one definition.
+pub fn embed_text(title: &str, chunk_text: &str) -> String {
+    format!("{title} {chunk_text}")
 }
 
 /// Atomic kinds carry contractually small bodies (§3.3) — one chunk, body
@@ -65,33 +85,29 @@ impl Index {
                     }]
                 };
             for c in pieces {
-                let text = format!("{} {}", r.title, c.text);
+                let text = embed_text(&r.title, &c.text);
                 pending.push((brain.clone(), r.id, c, text));
             }
             map.insert(r.id, r);
         }
 
-        let texts: Vec<String> = pending.iter().map(|(_, _, _, t)| t.clone()).collect();
-        let mut dense: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
-        let mut tokens: Vec<TokenMatrix> = Vec::with_capacity(texts.len());
-        match (embedder, encoder) {
+        let (dense, tokens) = match (embedder, encoder) {
             (Some(e), Some(enc)) => {
-                for batch in texts.chunks(EMBED_BATCH) {
-                    dense.extend(e.embed_docs(batch).await?);
-                    tokens.extend(enc.encode_docs(batch).await?);
-                }
+                let texts: Vec<String> = pending.iter().map(|(_, _, _, t)| t.clone()).collect();
+                embed_isolated(&texts, e, enc).await
             }
             _ => {
-                dense.resize(texts.len(), Vec::new());
-                tokens.resize(
-                    texts.len(),
-                    TokenMatrix {
-                        dim: 0,
-                        data: Vec::new(),
-                    },
-                );
+                let no_dense = Arc::new(Vec::new());
+                let no_tokens = Arc::new(TokenMatrix {
+                    dim: 0,
+                    data: Vec::new(),
+                });
+                (
+                    vec![no_dense; pending.len()],
+                    vec![no_tokens; pending.len()],
+                )
             }
-        }
+        };
 
         let chunks = pending
             .into_iter()
@@ -107,11 +123,90 @@ impl Index {
                 },
             )
             .collect();
-        Ok(Self {
-            chunks,
-            records: map,
-        })
+        Ok(Self::assemble_surface(chunks, map))
     }
+
+    /// Finish an index from its chunks + record map: precompute the lead
+    /// maps (backlinks, topic membership) that `leads_for` reads per result.
+    pub(crate) fn assemble_surface(
+        chunks: Vec<IndexedChunk>,
+        records: BTreeMap<RecordId, Record>,
+    ) -> Self {
+        let mut backlinks: BTreeMap<RecordId, Vec<RecordId>> = BTreeMap::new();
+        let mut topic_members: BTreeMap<String, Vec<RecordId>> = BTreeMap::new();
+        for r in records.values() {
+            for link in &r.links {
+                backlinks.entry(link.to.record).or_default().push(r.id);
+            }
+            if !r.tombstone {
+                for t in &r.topics {
+                    topic_members.entry(t.clone()).or_default().push(r.id);
+                }
+            }
+        }
+        Self {
+            chunks,
+            records,
+            backlinks,
+            topic_members,
+        }
+    }
+}
+
+/// Embed a batch with per-text failure isolation. A batch error retries
+/// text-by-text; a text that still fails is indexed WITHOUT vectors (empty
+/// dense — stage 1 skips it) and warned about. Propagating the error instead
+/// would let one unembeddable record take think/learn down for every brain
+/// in the attach set until the record is hunted down and removed.
+pub(crate) async fn embed_isolated(
+    texts: &[String],
+    embedder: &dyn Embedder,
+    encoder: &dyn LateInteractionEncoder,
+) -> (Vec<Arc<Vec<f32>>>, Vec<Arc<TokenMatrix>>) {
+    let no_dense: Arc<Vec<f32>> = Arc::new(Vec::new());
+    let no_tokens = Arc::new(TokenMatrix {
+        dim: 0,
+        data: Vec::new(),
+    });
+    let mut dense: Vec<Arc<Vec<f32>>> = Vec::with_capacity(texts.len());
+    let mut tokens: Vec<Arc<TokenMatrix>> = Vec::with_capacity(texts.len());
+    for batch in texts.chunks(EMBED_BATCH) {
+        let d = embedder.embed_docs(batch).await;
+        let t = encoder.encode_docs(batch).await;
+        match (d, t) {
+            (Ok(d), Ok(t)) if d.len() == batch.len() && t.len() == batch.len() => {
+                dense.extend(d.into_iter().map(Arc::new));
+                tokens.extend(t.into_iter().map(Arc::new));
+            }
+            _ => {
+                for text in batch {
+                    let one = std::slice::from_ref(text);
+                    let d = embedder.embed_docs(one).await;
+                    let t = encoder.encode_docs(one).await;
+                    match (d, t) {
+                        (Ok(mut d), Ok(mut t)) if d.len() == 1 && t.len() == 1 => {
+                            dense.push(Arc::new(d.pop().expect("len checked")));
+                            tokens.push(Arc::new(t.pop().expect("len checked")));
+                        }
+                        (d, t) => {
+                            let why = d
+                                .err()
+                                .or_else(|| t.err())
+                                .map(|e| e.to_string())
+                                .unwrap_or_else(|| "batch shape mismatch".into());
+                            tracing::warn!(
+                                text = %text.chars().take(60).collect::<String>(),
+                                "chunk unembeddable — indexed without vectors: {why}"
+                            );
+                            dense.push(Arc::clone(&no_dense));
+                            tokens.push(Arc::clone(&no_tokens));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (dense, tokens)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -219,6 +314,8 @@ const DEFAULT_BUDGET: usize = 4096;
 /// budget (§5.5 gap 4). Cap them the way topic-neighbors are capped — the full
 /// backlink set is one `expand`/`think` hop away.
 pub const MAX_BACKLINKS: usize = 5;
+/// Shared-topic neighbor leads per envelope (same budget rationale).
+pub const MAX_TOPIC_NEIGHBORS: usize = 3;
 // §5.3 blend weights.
 const W_MAXSIM: f32 = 0.7;
 const W_CONF: f32 = 0.1;
@@ -227,9 +324,6 @@ const W_UTILITY: f32 = 0.1;
 
 fn record_visible(r: &Record, args: &ThinkArgs, now: DateTime<Utc>) -> bool {
     if r.tombstone || (r.superseded_by.is_some() && !args.include_stale) {
-        return false;
-    }
-    if r.kind == Kind::Source && args.filter.kind.is_some_and(|k| k != Kind::Source) {
         return false;
     }
     if let Some(k) = args.filter.kind {
@@ -298,40 +392,54 @@ pub async fn think(
     args: &ThinkArgs,
 ) -> Result<ThinkResponse> {
     let now = Utc::now();
-    let query_dense = embedder.embed_query(&args.query).await?;
+    // The dense embed and the ColBERT query encode are independent model
+    // calls — overlap them.
+    let (query_dense, query_tokens) = tokio::join!(
+        embedder.embed_query(&args.query),
+        encoder.encode_query(&args.query)
+    );
+    let (query_dense, query_tokens) = (query_dense?, query_tokens?);
 
-    // Stage 1: dense cosine top-K over visible chunks.
+    // Stage 1: dense cosine top-K over visible chunks. Unembedded chunks
+    // (isolation fallback) carry empty vectors and are skipped; a non-finite
+    // score (corrupt cache slipping past validation) must sink, not float —
+    // NaN sorts above every finite value under descending total_cmp.
     let mut candidates: Vec<(usize, f32)> = index
         .chunks
         .iter()
         .enumerate()
         .filter(|(_, c)| {
-            index
-                .records
-                .get(&c.record)
-                .is_some_and(|r| record_visible(r, args, now))
+            !c.dense.is_empty()
+                && index
+                    .records
+                    .get(&c.record)
+                    .is_some_and(|r| record_visible(r, args, now))
         })
-        .map(|(i, c)| (i, dot(&query_dense, &c.dense)))
+        .map(|(i, c)| {
+            let s = dot(&query_dense, &c.dense);
+            (i, if s.is_finite() { s } else { f32::NEG_INFINITY })
+        })
         .collect();
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
     candidates.truncate(TOP_K);
 
-    // Stage 2: MaxSim rerank of the unified pool.
-    let query_tokens = encoder.encode_query(&args.query).await?;
+    // Stage 2: MaxSim rerank of the unified pool, borrowing the stored token
+    // matrices (cloning them copied ~100 × tokens × dim floats per think).
     let mats: Vec<&TokenMatrix> = candidates
         .iter()
-        .map(|(i, _)| &index.chunks[*i].tokens)
+        .map(|(i, _)| &*index.chunks[*i].tokens)
         .collect();
-    let owned: Vec<TokenMatrix> = mats.into_iter().cloned().collect();
-    let maxsim = NaiveMaxSim.maxsim(&query_tokens, &owned);
-    let (mean, sd) = mean_sd(&maxsim);
+    let maxsim = NaiveMaxSim.maxsim(&query_tokens, &mats);
+    let (mean, sd) = mean_sd(maxsim.iter());
 
     // §5.3 blend, best chunk per record.
     let mut best: BTreeMap<RecordId, (usize, f32)> = BTreeMap::new();
     for ((idx, _dense), ms) in candidates.iter().zip(&maxsim) {
         let c = &index.chunks[*idx];
         let r = &index.records[&c.record];
-        let z = if sd > 0.0 { (ms - mean) / sd } else { 0.0 };
+        // ε-floor, not >0: a near-tied pool's tiny σ would amplify float
+        // noise into the dominant W_MAXSIM term and make ranks fragile.
+        let z = if sd > 1e-6 { (ms - mean) / sd } else { 0.0 };
         let score = W_MAXSIM * z
             + W_CONF * r.effective_confidence(now)
             + W_RECENCY * recency(r, now)
@@ -359,7 +467,10 @@ fn assemble(
     args: &ThinkArgs,
     now: DateTime<Utc>,
 ) -> ThinkResponse {
-    let n = args.n.unwrap_or(DEFAULT_N);
+    // n=0 would emit an empty page with `truncated: true` and a
+    // non-advancing cursor — an agent paging "until !truncated" spins
+    // forever with zero progress. The daemon also refuses it loudly.
+    let n = args.n.unwrap_or(DEFAULT_N).max(1);
     let budget = args.budget_tokens.unwrap_or(DEFAULT_BUDGET);
 
     let mut coverage: BTreeMap<BrainId, f32> = BTreeMap::new();
@@ -486,20 +597,23 @@ fn leads_for(index: &Index, r: &Record) -> Vec<Lead> {
             ),
         });
     }
-    // Backlinks (capped: this scans every record, so it is the one lead
-    // category that is otherwise unbounded — see MAX_BACKLINKS).
-    let mut backlinks = 0;
-    for other in index.records.values() {
-        if other.links.iter().any(|l| l.to.record == r.id) {
+    // Backlinks, from the index's precomputed reverse-link map (capped:
+    // a heavily-referenced record would otherwise blow the envelope budget
+    // — see MAX_BACKLINKS).
+    for from in index
+        .backlinks
+        .get(&r.id)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .take(MAX_BACKLINKS)
+    {
+        if let Some(other) = index.records.get(from) {
             leads.push(Lead {
                 kind: "backlink",
                 target: format!("{}:{}", other.brain, other.id),
                 note: other.title.clone(),
             });
-            backlinks += 1;
-            if backlinks >= MAX_BACKLINKS {
-                break;
-            }
         }
     }
     if let Some(s) = r.supersedes {
@@ -509,19 +623,29 @@ fn leads_for(index: &Index, r: &Record) -> Vec<Lead> {
             note: "older version of this knowledge".into(),
         });
     }
-    // Shared-topic neighbors (cap 3).
-    let mut n = 0;
-    for other in index.records.values() {
-        if other.id != r.id && !other.tombstone && other.topics.iter().any(|t| r.topics.contains(t))
+    // Shared-topic neighbors, from the precomputed topic map.
+    let mut seen: Vec<RecordId> = Vec::new();
+    'topics: for t in &r.topics {
+        for id in index
+            .topic_members
+            .get(t)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
         {
+            if *id == r.id || seen.contains(id) {
+                continue;
+            }
+            let Some(other) = index.records.get(id) else {
+                continue;
+            };
             leads.push(Lead {
                 kind: "topic-neighbor",
                 target: format!("{}:{}", other.brain, other.id),
                 note: other.title.clone(),
             });
-            n += 1;
-            if n >= 3 {
-                break;
+            seen.push(*id);
+            if seen.len() >= MAX_TOPIC_NEIGHBORS {
+                break 'topics;
             }
         }
     }
@@ -618,8 +742,9 @@ pub fn expand_section(index: &Index, id: RecordId, section: &str, budget: usize)
 }
 
 pub fn expand_neighbors(index: &Index, id: RecordId, chunk_index: usize, n: usize) -> ExpandView {
+    // Both values arrive from caller JSON — saturate, never overflow.
     let lo = chunk_index.saturating_sub(n);
-    let hi = chunk_index + n;
+    let hi = chunk_index.saturating_add(n);
     let mut out: Vec<Chunk> = index
         .chunks
         .iter()
@@ -684,15 +809,6 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn mean_sd(xs: &[f32]) -> (f32, f32) {
-    if xs.is_empty() {
-        return (0.0, 0.0);
-    }
-    let mean = xs.iter().sum::<f32>() / xs.len() as f32;
-    let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / xs.len() as f32;
-    (mean, var.sqrt())
-}
-
 /// Passive recency helper shared with tests.
 pub fn recency_for_tests(r: &Record, now: DateTime<Utc>) -> f32 {
     recency(r, now)
@@ -707,6 +823,3 @@ pub fn utility_update(current: f32, outcome: &str, alpha: f32) -> f32 {
     };
     (1.0 - alpha) * current + alpha * target
 }
-
-#[allow(unused)]
-fn _quiet(_: Duration) {}

@@ -21,7 +21,10 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN="$PREFIX/bin"
 BRAIND_HOME="${BRAIND_HOME:-$HOME/.braind}"
-PORT=27246
+# Daemon port: honor config.daemon.port from an existing config (first `port =`
+# key in config.toml); fall back to the daemon default 27246 when unset/malformed.
+PORT="$(sed -n 's/^[[:space:]]*port[[:space:]]*=[[:space:]]*//p' "$BRAIND_HOME/config.toml" 2>/dev/null | head -1)"
+case "$PORT" in (''|*[!0-9]*) PORT=27246 ;; esac
 SEED=1 REGISTER=1 HOOKS=1 GPU=auto CPU_EXPLICIT=0
 for arg in "$@"; do
   case "$arg" in
@@ -37,6 +40,10 @@ say() { printf '\033[1m[braind install]\033[0m %s\n' "$*"; }
 
 command -v cargo >/dev/null || {
   echo "cargo not found — install Rust first: https://rustup.rs" >&2; exit 1; }
+command -v curl >/dev/null || {
+  echo "curl not found — install curl; the installer needs it for the daemon health wait and seeding" >&2; exit 1; }
+command -v python3 >/dev/null || {
+  echo "python3 not found — install python3; the installer needs it to wire ~/.claude/settings.json (and the hooks parse JSON with it)" >&2; exit 1; }
 
 FEATURES=()
 if [ "$GPU" = auto ] && command -v nvcc >/dev/null && command -v nvidia-smi >/dev/null; then
@@ -59,7 +66,10 @@ fi
 if [ "$GPU" != 1 ] && [ -f "$BRAIND_HOME/config.toml" ] \
    && grep -qiE '^[[:space:]]*(device|profile)[[:space:]]*=[[:space:]]*"?(cuda|gpu)' "$BRAIND_HOME/config.toml"; then
   if [ "$CPU_EXPLICIT" = 1 ]; then
-    sed -i -E 's/^([[:space:]]*device[[:space:]]*=[[:space:]]*).*/\1"cpu"/; s/^([[:space:]]*profile[[:space:]]*=[[:space:]]*).*/\1"cpu"/' "$BRAIND_HOME/config.toml"
+    # Rewrite ONLY the exact CUDA forms the [embed] section uses (device = "cuda…",
+    # profile = "gpu") — an unanchored device=/profile= match would clobber
+    # same-named keys in other config sections.
+    sed -i -E 's/^([[:space:]]*device[[:space:]]*=[[:space:]]*)"cuda[^"]*"/\1"cpu"/; s/^([[:space:]]*profile[[:space:]]*=[[:space:]]*)"gpu"/\1"cpu"/' "$BRAIND_HOME/config.toml"
     say "--cpu: rewrote embed device/profile → cpu in $BRAIND_HOME/config.toml (was CUDA)"
   else
     echo "install: $BRAIND_HOME/config.toml wants a CUDA device but no GPU toolchain was detected (nvcc/nvidia-smi missing from PATH). Fix PATH for a GPU install, or re-run with --cpu to switch this host to CPU." >&2
@@ -179,9 +189,12 @@ UNIT
   systemctl --user restart braind.service
   say "systemd user service enabled + started"
   # Keep the daemon alive after logout; harmless if it needs auth and fails.
-  loginctl enable-linger "$USER" 2>/dev/null \
+  # $USER is unset in some non-login contexts (cron, containers) and this
+  # script runs set -u, so fall back to id -un.
+  LINGER_USER="${USER:-$(id -un)}"
+  loginctl enable-linger "$LINGER_USER" 2>/dev/null \
     && say "linger enabled (daemon survives logout)" \
-    || say "NOTE: could not enable linger — run 'loginctl enable-linger $USER' (may need sudo)"
+    || say "NOTE: could not enable linger — run 'loginctl enable-linger $LINGER_USER' (may need sudo)"
 else
   mkdir -p "$BRAIND_HOME"
   start_fallback
@@ -222,31 +235,59 @@ mcp_call() { # mcp_call <tool> <json-args> — bearer via 0600 --config file, no
   printf '%s' "$out"
 }
 
+seed_call() { # seed_call <label> <tool> <json-args> — mcp_call with a LOUD failure note.
+  # Fail-open: a seeding failure (auth mismatch, malformed corpus, daemon hiccup)
+  # never aborts the install, but it must not vanish either — the operator gets a
+  # NOTE on stderr. create_brain's "already exists" is the idempotent re-run path,
+  # not a failure. Always returns 0 (set -e).
+  local label="$1" out
+  out="$(mcp_call "$2" "$3")"
+  if printf '%s' "$out" | python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(1)  # empty/garbled body -> failure
+if "error" in d:
+    sys.exit(1)  # top-level JSON-RPC error -> failure
+sys.exit(1 if d.get("result", {}).get("isError") else 0)
+'; then
+    printf '%s' "$out" | grep -o '"imported[^,]*' || true # import_corpus summary
+  elif ! printf '%s' "$out" | grep -q 'already exists'; then
+    echo "NOTE: seeding $label failed ($2): ${out:-no response from daemon}" >&2
+  fi
+  return 0
+}
+
 if [ "$SEED" = 1 ]; then
   say "seeding toolbox + personas regions from repo corpora"
-  mcp_call create_brain '{"name":"toolbox","scope":"global"}' >/dev/null || true
-  mcp_call create_brain '{"name":"personas","scope":"global"}' >/dev/null || true
-  mcp_call import_corpus "{\"brain\":\"toolbox\",\"sources\":[\"$REPO_ROOT/skills\"]}" | grep -o '"imported[^,]*' || true
-  mcp_call import_corpus "{\"brain\":\"personas\",\"sources\":[\"$REPO_ROOT/personas\"]}" | grep -o '"imported[^,]*' || true
+  seed_call toolbox create_brain '{"name":"toolbox","scope":"global"}'
+  seed_call personas create_brain '{"name":"personas","scope":"global"}'
+  seed_call toolbox import_corpus "{\"brain\":\"toolbox\",\"sources\":[\"$REPO_ROOT/skills\"]}"
+  seed_call personas import_corpus "{\"brain\":\"personas\",\"sources\":[\"$REPO_ROOT/personas\"]}"
   # maintenance-audit (§ overseer): the standalone evidence brain the scheduler
   # jobs and the overseer journal decisions into. Project-scope, on `exclude` so
   # no job ever maintains it; degrades gracefully if it already exists.
-  mcp_call create_brain '{"name":"maintenance-audit","scope":"project"}' >/dev/null || true
+  seed_call maintenance-audit create_brain '{"name":"maintenance-audit","scope":"project"}'
   say "ensured maintenance-audit brain (project scope, excluded from jobs)"
 fi
 
 if [ "$REGISTER" = 1 ] && command -v claude >/dev/null; then
   claude mcp remove brains --scope user >/dev/null 2>&1 || true
+  # Exposure window: `claude mcp add` has no header-file option, so the bearer
+  # token rides this one argv and is readable in /proc/*/cmdline for the
+  # (brief) duration of the call.
   claude mcp add --transport http --scope user brains "http://127.0.0.1:$PORT/mcp" \
     --header "Authorization: Bearer $TOKEN" >/dev/null
   say "registered as user-scope MCP server 'brains' in Claude Code"
 else
-  say "add to any MCP client:"
+  # Never print the literal token — anything on stdout lands in scrollback/logs.
+  say "add to any MCP client (substitute your token: cat $BRAIND_HOME/token):"
   cat <<SNIP
   { "mcpServers": { "brains": {
       "type": "http",
       "url": "http://127.0.0.1:$PORT/mcp",
-      "headers": { "Authorization": "Bearer $TOKEN" }
+      "headers": { "Authorization": "Bearer \$(cat $BRAIND_HOME/token)" }
   } } }
 SNIP
 fi
@@ -368,12 +409,20 @@ elif [ "$HOOKS" = 1 ]; then
                 "$REPO_ROOT/clients/claude-code/hooks/scripts/braind-precompact-rearm.sh" \
                 "$HOME/.claude/hooks/"
   python3 - <<'PY'
-import json, os
+import json, os, sys
 path = os.path.expanduser("~/.claude/settings.json")
 cfg = {}
 if os.path.exists(path):
-    with open(path) as f:
-        cfg = json.load(f)
+    # A malformed settings.json must not traceback and strand the install
+    # (set -e): say what to fix and exit cleanly.
+    try:
+        with open(path) as f:
+            cfg = json.load(f)
+    except Exception as e:
+        sys.stderr.write(
+            "install: could not parse %s (%s) — "
+            "fix ~/.claude/settings.json (malformed JSON) and re-run\n" % (path, e))
+        sys.exit(1)
 hooks = cfg.setdefault("hooks", {})
 home = os.path.expanduser("~")
 commit = home + "/.claude/hooks/codex-review-on-commit.sh"

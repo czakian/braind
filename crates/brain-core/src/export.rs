@@ -14,7 +14,7 @@ use crate::config::ModelPin;
 use crate::error::{BrainError, Result};
 use crate::journal::{Actor, Op};
 use crate::record::{Record, Tier};
-use crate::store::{Snapshot, Version};
+use crate::store::Snapshot;
 
 /// Who gets to read the export (§11.2 privacy boundary).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -63,6 +63,11 @@ pub struct ExportManifest {
     pub journal_head_seq: u64,
     pub journal_head_hash: String,
     pub audience: Audience,
+    /// True when the export was tier-filtered (`tier: seed`). A filtered
+    /// export is a SUBSET — importing it with `mode=replace` would tombstone
+    /// every learned record as "absent from export", so import refuses.
+    #[serde(default)]
+    pub seed_only: bool,
     pub exported_at: DateTime<Utc>,
     pub host: String,
 }
@@ -104,13 +109,26 @@ pub async fn export_brain(
 ) -> Result<ExportManifest> {
     // A reused out_dir must not keep a previous export's artifacts: a repo
     // export over an old host export would leave full-fidelity journal
-    // segments behind the §11.2 privacy boundary. Sync fs work, zero
+    // segments behind the §11.2 privacy boundary. But the cleanup deletes
+    // recursively, and `out` is caller-supplied — so it only ever runs
+    // against a directory that IS a prior export (manifest.json present) or
+    // is empty. Exporting into some unrelated project directory must refuse,
+    // not eat its records/ and journal/ subtrees. Sync fs work, zero
     // `.await` inside — off the async executor thread (§13.2 convention,
     // crates/brain-embed/src/candle_embed.rs).
     {
         let out_dir = out_dir.to_path_buf();
         tokio::task::spawn_blocking(move || -> Result<()> {
             fs::create_dir_all(&out_dir)?;
+            let is_prior_export = out_dir.join("manifest.json").is_file();
+            let is_empty = fs::read_dir(&out_dir)?.next().is_none();
+            if !is_prior_export && !is_empty {
+                return Err(BrainError::InvalidConfig(format!(
+                    "refusing to export into non-empty {:?}: it is not a prior export \
+                     (no manifest.json) and cleanup would delete unrelated files",
+                    out_dir.display().to_string(),
+                )));
+            }
             for f in ["manifest.json", "records.jsonl", "tombstones.jsonl"] {
                 let p = out_dir.join(f);
                 if p.exists() {
@@ -131,6 +149,10 @@ pub async fn export_brain(
 
     let snap = brain.snapshot().await?;
     let all = snap.scan().await?;
+    // Read the head BEFORE copying journal segments: appends may land during
+    // the copy, and a manifest head beyond the copied journal would make the
+    // export unverifiable on the importing host. snapshot ≤ head ≤ copy.
+    let (seq, hash) = brain.journal_head().await;
 
     let included = |r: &Record| -> bool {
         if matches!(opts.tier, TierFilter::SeedOnly) && r.tier != Tier::Seed {
@@ -209,17 +231,22 @@ pub async fn export_brain(
         .map_err(join_err)??;
     }
 
-    let (seq, hash) = brain.journal_head().await;
     let manifest = ExportManifest {
         schema_version: 1,
         brain: brain.name.clone(),
-        scope: format!("{:?}", brain.config.scope).to_lowercase(),
+        // serde, not Debug: a future multi-word variant must keep matching
+        // the wire spelling brain.toml uses.
+        scope: serde_json::to_value(brain.config.scope)?
+            .as_str()
+            .unwrap_or("global")
+            .to_string(),
         record_count,
         tombstone_count,
         encoder: brain.config.encoder.clone(),
         journal_head_seq: seq,
         journal_head_hash: hash,
         audience: opts.audience,
+        seed_only: matches!(opts.tier, TierFilter::SeedOnly),
         exported_at: Utc::now(),
         host: opts.host.clone(),
     };
@@ -231,13 +258,18 @@ pub async fn export_brain(
         // heads, or counts — a checked-in export must not diff (or
         // conflict) unless record content actually changed.
         Layout::Split => {
-            let lite = serde_json::json!({
+            let mut lite = serde_json::json!({
                 "schema_version": 1,
                 "layout": "split",
                 "brain": manifest.brain,
                 "scope": manifest.scope,
                 "audience": serde_json::to_value(opts.audience)?,
             });
+            // Only when set, so existing all-tier checked-in manifests stay
+            // byte-identical.
+            if manifest.seed_only {
+                lite["seed_only"] = serde_json::json!(true);
+            }
             serde_json::to_vec_pretty(&lite)?
         }
     };
@@ -277,6 +309,30 @@ fn write_split(dir: &Path, records: &[Record]) -> Result<()> {
 }
 
 /// Human audit surface (§11.2): one file per top-level topic, INDEX.md TOC.
+///
+/// Topic strings arrive from `learn` unvalidated, but here they become
+/// filenames — sanitize hard: charset whitelist, length cap (one oversized
+/// topic would otherwise ENAMETOOLONG every future export of the brain), and
+/// `INDEX` reserved (a topic literally named "INDEX" would be silently
+/// overwritten by the TOC below).
+fn topic_file_key(topic: &str) -> String {
+    let mut key: String = topic
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(100)
+        .collect();
+    if key.is_empty() || key.eq_ignore_ascii_case("index") {
+        key = format!("topic-{key}");
+    }
+    key
+}
+
 fn write_markdown(dir: &Path, live: &[Record]) -> Result<()> {
     fs::create_dir_all(dir)?;
     let mut by_topic: BTreeMap<String, Vec<&Record>> = BTreeMap::new();
@@ -284,7 +340,7 @@ fn write_markdown(dir: &Path, live: &[Record]) -> Result<()> {
         let key = r
             .topics
             .first()
-            .map(|t| t.replace('/', "-"))
+            .map(|t| topic_file_key(t))
             .unwrap_or_else(|| "untagged".into());
         by_topic.entry(key).or_default().push(r);
     }
@@ -366,16 +422,19 @@ pub async fn import_brain(
         journal_head_seq: Option<u64>,
         #[serde(default)]
         audience: Option<Audience>,
+        #[serde(default)]
+        seed_only: bool,
     }
     // manifest.json + records (jsonl or split dirs) reads are sync fs work
     // with zero `.await` inside — one blocking closure over owned data.
-    let (manifest, mut incoming): (ManifestLite, Vec<Record>) = {
+    let (manifest, mut incoming, split_layout): (ManifestLite, Vec<Record>, bool) = {
         let export_dir = export_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || -> Result<(ManifestLite, Vec<Record>)> {
+        tokio::task::spawn_blocking(move || -> Result<(ManifestLite, Vec<Record>, bool)> {
             let manifest: ManifestLite =
                 serde_json::from_slice(&fs::read(export_dir.join("manifest.json"))?)?;
             // Layout detection: a records/ directory means split; else jsonl.
-            let incoming = if export_dir.join("records").is_dir() {
+            let split = export_dir.join("records").is_dir();
+            let incoming = if split {
                 let mut v = read_split(&export_dir.join("records"))?;
                 v.extend(read_split(&export_dir.join("tombstones"))?);
                 v
@@ -384,12 +443,30 @@ pub async fn import_brain(
                 v.extend(read_jsonl(&export_dir.join("tombstones.jsonl"))?);
                 v
             };
-            Ok((manifest, incoming))
+            Ok((manifest, incoming, split))
         })
         .await
         .map_err(join_err)??
     };
     incoming.sort_by_key(|r| r.id);
+
+    // A tier-filtered export is a subset of the brain: replace-importing it
+    // would tombstone every learned record as "absent from export".
+    if mode == ImportMode::Replace && manifest.seed_only {
+        return Err(BrainError::InvalidConfig(
+            "this export is tier-filtered (seed only) — mode=replace would tombstone every \
+             non-seed record; import it with mode=merge or mode=reconcile"
+                .into(),
+        ));
+    }
+    // Split layout is the checked-in knowledge-repo shape; a hand-edited or
+    // legacy manifest missing `audience` must not default to Host semantics,
+    // which would clobber this host's telemetry with the file's zeros.
+    let audience = manifest.audience.or(if split_layout {
+        Some(Audience::Repo)
+    } else {
+        None
+    });
 
     let mut report = ImportReport::default();
     let snap = brain.snapshot().await?;
@@ -401,18 +478,24 @@ pub async fn import_brain(
 
     if mode == ImportMode::Replace {
         // Wipe and rebuild: journal a purge... v0 keeps it simple by
-        // tombstoning everything absent from the export.
+        // tombstoning everything absent from the export — as ONE batch
+        // (`incoming` is sorted, so absence is a binary search; the old
+        // per-record apply journaled a full store rewrite per tombstone).
         let existing = snap.scan().await?;
+        let mut dead_batch = Vec::new();
         for r in existing {
-            if !incoming.iter().any(|i| i.id == r.id) && !r.tombstone {
-                let mut dead = r.clone();
+            if incoming.binary_search_by_key(&r.id, |i| i.id).is_err() && !r.tombstone {
+                let mut dead = r;
                 dead.tombstone = true;
                 dead.updated_at = now;
-                brain
-                    .apply(Op::Forget, actor.clone(), reason.clone(), dead, now)
-                    .await?;
-                report.tombstoned += 1;
+                dead_batch.push(dead);
             }
+        }
+        if !dead_batch.is_empty() {
+            report.tombstoned = dead_batch.len();
+            brain
+                .apply_batch(Op::Forget, actor.clone(), reason.clone(), dead_batch, now)
+                .await?;
         }
     }
 
@@ -433,7 +516,7 @@ pub async fn import_brain(
                 // fidelity, so take it as-is. This also keeps `r != local`
                 // below from firing on telemetry alone and rewriting the record
                 // on every reconcile.
-                if manifest.audience == Some(Audience::Repo) {
+                if audience == Some(Audience::Repo) {
                     // Usage telemetry is host-local and content-independent.
                     r.utility = local.utility;
                     r.last_accessed_at = local.last_accessed_at;
@@ -447,13 +530,15 @@ pub async fn import_brain(
                         r.last_verified_at = local.last_verified_at;
                     }
                 }
-                // Merge/Replace: tombstones win over live (a forget anywhere
-                // is a forget everywhere); otherwise newer updated_at wins.
+                // Merge: tombstones win over live (a forget anywhere is a
+                // forget everywhere); otherwise newer updated_at wins.
                 // Reconcile: the file is authoritative — a human already
                 // resolved any conflict in git, so no heuristic applies.
+                // Replace: the export IS the target state — a "replace" that
+                // preserved newer local content wasn't a replace at all.
                 let incoming_wins = match mode {
-                    ImportMode::Reconcile => true,
-                    _ => {
+                    ImportMode::Reconcile | ImportMode::Replace => true,
+                    ImportMode::Merge => {
                         (r.tombstone && !local.tombstone)
                             || ((r.tombstone || !local.tombstone)
                                 && r.updated_at > local.updated_at)
@@ -527,15 +612,6 @@ pub fn verify_journal(brain_dir: &Path) -> Result<u64> {
         Ok(())
     })?;
     Ok(n)
-}
-
-/// Result type re-export for callers matching on version bumps.
-pub type ImportVersion = Version;
-
-#[allow(unused)]
-fn _assert_error_variants(e: BrainError) {
-    // Compile-time reminder that import errors surface as BrainError.
-    let _ = e;
 }
 
 #[cfg(test)]

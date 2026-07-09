@@ -58,7 +58,11 @@ fn titles_to_stems<'a>(
 ) -> Vec<&'a str> {
     titles
         .iter()
-        .filter_map(|t| title_to_stem.get(t).map(|s| s.as_str()))
+        .map(|t| {
+            // An unmapped title stays in the ranked list as a never-relevant
+            // placeholder — dropping it would compress the ranks below it.
+            title_to_stem.get(t).map_or(t.as_str(), |s| s.as_str())
+        })
         .collect()
 }
 
@@ -82,11 +86,22 @@ pub async fn run_query(
         .map(|r| (r.doc.clone(), r.grade))
         .collect();
     let grades: HashMap<&str, u8> = grades_owned.iter().map(|(k, &v)| (k.as_str(), v)).collect();
-    let relevant_stems: HashSet<&str> = grades_owned.keys().map(|s| s.as_str()).collect();
+    // Grade 0 means judged-irrelevant: it belongs in the nDCG grade map but
+    // must not count as a hit for recall/MRR.
+    let relevant_stems: HashSet<&str> = grades_owned
+        .iter()
+        .filter(|&(_, &g)| g >= 1)
+        .map(|(s, _)| s.as_str())
+        .collect();
 
     let titles: Vec<String> = match think(index, embedder, encoder, &args).await {
         Ok(resp) => resp.results.into_iter().map(|e| e.title).collect(),
-        Err(_) => vec![],
+        Err(e) => {
+            // Still score zero so the gate fails, but make a harness failure
+            // distinguishable from a retrieval-quality collapse.
+            eprintln!("brain-evals: query {}: think() failed: {e}", spec.id);
+            vec![]
+        }
     };
     let stems = titles_to_stems(&titles, title_to_stem);
 

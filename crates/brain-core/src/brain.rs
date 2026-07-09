@@ -36,12 +36,29 @@ impl Brain {
         let dir = dir.as_ref().to_path_buf();
         let config_path = dir.join("brain.toml");
         let config = BrainConfig::from_toml(&fs::read_to_string(&config_path)?)?;
-        let journal = Journal::open(dir.join("journal"))?;
+        let (journal, truth) = Journal::open_with_state(dir.join("journal"))?;
         let store = FileStore::open(dir.join("store"))?;
 
         // Crash repair: the journal's logical state must equal the store's.
-        let truth = journal.rebuild()?;
-        if truth != store.state().await {
+        let store_state = store.state().await;
+        if truth != store_state {
+            // An EMPTY journal beside a populated store is not the crash the
+            // §6 repair handles — it means the journal directory was lost
+            // (partial restore, operator cleanup). "Repairing" would wipe
+            // every record. Refuse; the operator restores journal/ or moves
+            // the store aside to accept an empty brain explicitly.
+            if truth.is_empty() && !store_state.is_empty() {
+                return Err(BrainError::JournalCorrupt {
+                    seq: 0,
+                    detail: format!(
+                        "journal is empty but the store holds {} records — refusing repair \
+                         (it would wipe brain {:?}); restore {}/journal or move the store aside",
+                        store_state.len(),
+                        config.name,
+                        dir.display(),
+                    ),
+                });
+            }
             tracing::warn!(brain = %config.name, "store behind journal — replaying WAL state");
             store.replace_all(&truth).await?;
         }
@@ -67,7 +84,11 @@ impl Brain {
         fs::create_dir_all(&dir)?;
         let toml = toml::to_string_pretty(&config)
             .map_err(|e| BrainError::InvalidConfig(e.to_string()))?;
-        fs::write(dir.join("brain.toml"), toml)?;
+        // tmp + rename: a torn brain.toml would fail the registry scan on
+        // every restart, taking the whole daemon down for one bad brain.
+        let tmp = dir.join("brain.toml.tmp");
+        fs::write(&tmp, toml)?;
+        fs::rename(&tmp, dir.join("brain.toml"))?;
         Self::open(dir).await
     }
 
@@ -80,20 +101,28 @@ impl Brain {
     /// evidence for unattended sandbox re-runs; job writes never bless —
     /// they only inherit blessing for command refs the record already had.
     /// Only Learn/Relearn gate: imports preserve their exported flags.
-    async fn gate_command_evidence(&self, op: Op, actor: &Actor, record: &mut Record) {
+    async fn gate_command_evidence(
+        &self,
+        op: Op,
+        actor: &Actor,
+        record: &mut Record,
+    ) -> Result<()> {
         if !matches!(op, Op::Learn | Op::Relearn)
             || record
                 .evidence
                 .iter()
                 .all(|e| e.etype != EvidenceType::Command)
         {
-            return;
+            return Ok(());
         }
         let interactive = actor.job.is_none();
+        // A store read failure must not silently strip a legitimate blessing
+        // (or, worse, mask store corruption at the one gate that guards
+        // unattended re-runs) — propagate it and fail the write loudly.
         let prior = if interactive {
             None
         } else {
-            self.get(record.id).await.ok().flatten()
+            self.get(record.id).await?
         };
         for ev in record
             .evidence
@@ -109,6 +138,7 @@ impl Brain {
                     })
                 });
         }
+        Ok(())
     }
 
     pub async fn apply(
@@ -119,18 +149,14 @@ impl Brain {
         record: Record,
         ts: DateTime<Utc>,
     ) -> Result<Version> {
-        let mut record = record;
-        self.gate_command_evidence(op, &actor, &mut record).await;
-        let mut journal = self.write.lock().await;
-        journal.append(op, actor, reason, record.clone(), ts)?;
-        match op {
-            Op::Purge => self.store.remove(vec![record.id]).await,
-            _ => self.store.commit(vec![record]).await,
-        }
+        self.apply_batch(op, actor, reason, vec![record], ts).await
     }
 
     /// Batch variant for maintenance apply ops (§12.1): one journal entry
-    /// per record, one atomic store commit for the batch.
+    /// per record — appended as one write + one fsync, rolled back on append
+    /// failure (journal.rs) — then one atomic store mutation for the batch,
+    /// routed by op exactly like the single path (a batched Purge removes;
+    /// anything else commits).
     pub async fn apply_batch(
         &self,
         op: Op,
@@ -141,13 +167,18 @@ impl Brain {
     ) -> Result<Version> {
         let mut records = records;
         for r in &mut records {
-            self.gate_command_evidence(op, &actor, r).await;
+            self.gate_command_evidence(op, &actor, r).await?;
         }
         let mut journal = self.write.lock().await;
-        for r in &records {
-            journal.append(op, actor.clone(), reason.clone(), r.clone(), ts)?;
+        journal.append_batch(op, actor, reason, records.clone(), ts)?;
+        match op {
+            Op::Purge => {
+                self.store
+                    .remove(records.iter().map(|r| r.id).collect())
+                    .await
+            }
+            _ => self.store.commit(records).await,
         }
-        self.store.commit(records).await
     }
 
     pub async fn snapshot(&self) -> Result<<FileStore as Store>::Snap> {
@@ -189,8 +220,21 @@ impl BrainRegistry {
         for entry in fs::read_dir(&root)? {
             let dir = entry?.path();
             if dir.join("brain.toml").is_file() {
-                let brain = Brain::open(&dir).await?;
-                brains.insert(brain.name.clone(), Arc::new(brain));
+                // Quarantine, don't abort: one corrupt brain must not take
+                // every healthy brain on the host offline (the daemon exits
+                // when registry open fails). The quarantined brain surfaces
+                // as BrainNotFound until the operator repairs its directory.
+                match Brain::open(&dir).await {
+                    Ok(brain) => {
+                        brains.insert(brain.name.clone(), Arc::new(brain));
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            dir = %dir.display(),
+                            "quarantined unopenable brain: {e}"
+                        );
+                    }
+                }
             }
         }
         Ok(Self {
@@ -235,6 +279,15 @@ impl BrainRegistry {
             return Err(BrainError::InvalidConfig(
                 "plan brains must declare a parent project brain (§3.1)".into(),
             ));
+        }
+        // A dangling parent otherwise surfaces as BrainNotFound at first use,
+        // far from the create that caused it.
+        if let Some(p) = &config.parent {
+            if !brains.contains_key(p) {
+                return Err(BrainError::InvalidConfig(format!(
+                    "parent brain {p:?} does not exist"
+                )));
+            }
         }
         let brain = Arc::new(Brain::create(self.root.join(name), config).await?);
         brains.insert(name.to_string(), Arc::clone(&brain));
@@ -433,9 +486,147 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let reg = BrainRegistry::open(root.path()).await.unwrap();
         assert!(reg.create("plan--x", BrainScope::Plan, None).await.is_err());
+        // A declared-but-nonexistent parent is refused at create, not at
+        // first use.
+        assert!(reg
+            .create("plan--x", BrainScope::Plan, Some("project--y".into()))
+            .await
+            .is_err());
+        reg.create("project--y", BrainScope::Project, None)
+            .await
+            .unwrap();
         assert!(reg
             .create("plan--x", BrainScope::Plan, Some("project--y".into()))
             .await
             .is_ok());
+    }
+
+    /// §6 guard: an empty journal beside a populated store means the journal
+    /// directory was lost — "repair" would wipe the brain, so open refuses.
+    #[tokio::test]
+    async fn open_refuses_to_wipe_store_when_journal_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let r = record("perf", "survives");
+        {
+            let reg = BrainRegistry::open(root.path()).await.unwrap();
+            let brain = reg.create("perf", BrainScope::Global, None).await.unwrap();
+            brain
+                .apply(Op::Learn, actor(), None, r.clone(), Utc::now())
+                .await
+                .unwrap();
+        }
+        // Simulate a lost journal (partial restore / operator cleanup).
+        std::fs::remove_dir_all(root.path().join("perf").join("journal")).unwrap();
+
+        // The registry quarantines the refusing brain rather than serving a
+        // wiped one — and the store file is untouched.
+        let reg = BrainRegistry::open(root.path()).await.unwrap();
+        assert!(reg.get("perf").await.is_err(), "must quarantine, not wipe");
+        let raw =
+            std::fs::read_to_string(root.path().join("perf").join("store").join("records.jsonl"))
+                .unwrap();
+        assert!(
+            raw.contains("survives"),
+            "store contents must not be wiped by the refused repair"
+        );
+    }
+
+    /// WAL recovery: a torn (unacked) final journal line is truncated at
+    /// open instead of bricking the brain; acked history replays intact.
+    #[tokio::test]
+    async fn torn_final_journal_line_is_repaired_on_open() {
+        let root = tempfile::tempdir().unwrap();
+        let r = record("perf", "acked");
+        let (brain_dir, journal_seg) = {
+            let reg = BrainRegistry::open(root.path()).await.unwrap();
+            let brain = reg.create("perf", BrainScope::Global, None).await.unwrap();
+            brain
+                .apply(Op::Learn, actor(), None, r.clone(), Utc::now())
+                .await
+                .unwrap();
+            let seg = std::fs::read_dir(brain.journal_dir())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            (brain.dir.clone(), seg)
+        };
+        // Crash mid-append: a partial JSON line at the tail.
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal_seg)
+            .unwrap();
+        f.write_all(b"{\"seq\":2,\"ts\":\"torn").unwrap();
+        drop(f);
+
+        let brain = Brain::open(&brain_dir).await.unwrap();
+        assert_eq!(brain.get(r.id).await.unwrap().unwrap().title, "acked");
+        // The journal accepts new appends after the repair.
+        brain
+            .apply(Op::Learn, actor(), None, record("perf", "next"), Utc::now())
+            .await
+            .unwrap();
+        let (next_seq, _) = brain.journal_head().await;
+        assert_eq!(next_seq, 3, "torn line dropped, sequence continues at 2");
+    }
+
+    /// A clock regression across a month boundary must keep appending to the
+    /// newest segment — an earlier-sorting segment would corrupt replay order.
+    #[tokio::test]
+    async fn clock_regression_never_writes_an_earlier_segment() {
+        use chrono::TimeZone as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = Journal::open(dir.path()).unwrap();
+        let aug = Utc.with_ymd_and_hms(2026, 8, 2, 0, 0, 0).unwrap();
+        let jul = Utc.with_ymd_and_hms(2026, 7, 30, 0, 0, 0).unwrap();
+        j.append(Op::Learn, actor(), None, record("perf", "a"), aug)
+            .unwrap();
+        // NTP steps the clock back into July: the entry must land in the
+        // August segment anyway.
+        j.append(Op::Learn, actor(), None, record("perf", "b"), jul)
+            .unwrap();
+        drop(j);
+        let j = Journal::open(dir.path()).unwrap();
+        assert_eq!(j.rebuild().unwrap().len(), 2, "chain must replay cleanly");
+        let segments: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(segments, vec!["2026-08.jsonl"]);
+    }
+
+    /// A batched Purge must remove from the store like the single path does
+    /// (it used to re-insert, contradicting the journal).
+    #[tokio::test]
+    async fn apply_batch_routes_purge_to_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let reg = BrainRegistry::open(root.path()).await.unwrap();
+        let brain = reg.create("perf", BrainScope::Global, None).await.unwrap();
+        let r1 = record("perf", "one");
+        let r2 = record("perf", "two");
+        brain
+            .apply_batch(
+                Op::Learn,
+                actor(),
+                None,
+                vec![r1.clone(), r2.clone()],
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        brain
+            .apply_batch(
+                Op::Purge,
+                actor(),
+                None,
+                vec![r1.clone(), r2.clone()],
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        assert!(brain.get(r1.id).await.unwrap().is_none());
+        assert!(brain.get(r2.id).await.unwrap().is_none());
     }
 }

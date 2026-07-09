@@ -4,7 +4,7 @@
 //! skills/jobs/ corpus). Plus `import_corpus` (§12.5): bulk seed-tier
 //! ingestion, which is also how the toolbox and personas regions load.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ use brain_core::record::{
 use brain_core::store::Snapshot;
 use brain_core::taxonomy::{Taxonomy, Term};
 use brain_embed::Embedder;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
 
 use crate::state::AppState;
@@ -28,9 +28,9 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn job_actor(job: &str) -> Actor {
+fn job_actor(state: &AppState, job: &str) -> Actor {
     Actor {
-        host: std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into()),
+        host: state.hostname.clone(),
         session: None,
         agent: "maintenance".into(),
         job: Some(job.to_string()),
@@ -56,8 +56,8 @@ type CorpusScanResult = (Vec<Record>, Vec<(usize, LinkRel, String)>, usize, usiz
 
 /// Refresh the per-brain region manifest (§5.5 region manifests/leads).
 /// Centroid = mean of dense embeddings of "title + body-first-line" per live
-/// Centroid = mean of dense embeddings (None only when the brain has no live
-/// records). Writes atomically to `<brain_dir>/manifest.json`.
+/// record (None only when the brain has no live records). Writes atomically
+/// to `<brain_dir>/manifest.json`.
 pub async fn refresh_manifest(brain: &Brain, embedder: &dyn Embedder) -> Result<BrainManifest> {
     let snap = brain.snapshot().await?;
     let all = snap.scan().await?;
@@ -345,35 +345,42 @@ async fn candidates(state: &Arc<AppState>, brain_name: &str, task: &str) -> Resu
         }
         // §12.7 promote: high-utility learned records vs global regions.
         "promote" => {
+            // Global-brain topic sets are built once up front — inside the
+            // candidate loop this was O(candidates × brains × records) with
+            // a full snapshot clone per pair.
+            let mut global_topics: Vec<(String, BTreeSet<String>)> = Vec::new();
+            for global in state.registry.list().await {
+                if global == brain_name {
+                    continue;
+                }
+                let g = state.registry.get(&global).await?;
+                if !matches!(g.config.scope, brain_core::config::BrainScope::Global) {
+                    continue;
+                }
+                let gsnap = g.snapshot().await?;
+                let topics: BTreeSet<String> = gsnap
+                    .records()
+                    .values()
+                    .flat_map(|x| x.topics.iter().cloned())
+                    .collect();
+                global_topics.push((global, topics));
+            }
             let mut c = Vec::new();
             for r in live
                 .iter()
                 .filter(|r| r.tier == Tier::Learned && r.utility >= 0.3)
             {
-                let mut targets = Vec::new();
-                for global in state.registry.list().await {
-                    if global == brain_name {
-                        continue;
-                    }
-                    let g = state.registry.get(&global).await?;
-                    if !matches!(g.config.scope, brain_core::config::BrainScope::Global) {
-                        continue;
-                    }
-                    let gsnap = g.snapshot().await?;
-                    let topics: Vec<String> = gsnap
-                        .scan()
-                        .await?
-                        .iter()
-                        .flat_map(|x| x.topics.clone())
-                        .collect();
-                    if r.topics.iter().any(|t| {
-                        topics
-                            .iter()
-                            .any(|gt| gt == t || gt.starts_with(t.as_str()))
-                    }) {
-                        targets.push(global);
-                    }
-                }
+                let targets: Vec<&String> = global_topics
+                    .iter()
+                    .filter(|(_, topics)| {
+                        r.topics.iter().any(|t| {
+                            topics
+                                .iter()
+                                .any(|gt| gt == t || gt.starts_with(t.as_str()))
+                        })
+                    })
+                    .map(|(name, _)| name)
+                    .collect();
                 if !targets.is_empty() {
                     let mut b = brief(r);
                     b["targets"] = json!(targets);
@@ -416,7 +423,7 @@ async fn apply(
 ) -> Result<Value> {
     let brain = state.registry.get(brain_name).await?;
     let now = Utc::now();
-    let actor = job_actor(task);
+    let actor = job_actor(state, task);
     // Batch entries arrive as bare id strings, `brain:ulid` refs, or
     // `{id, reason}` objects — the checked-in job prompts use the latter.
     let ids = |key: &str| -> Vec<RecordId> {
@@ -441,51 +448,36 @@ async fn apply(
     match task {
         // prune/dedupe losers → tombstone batch (§12.3).
         "prune" | "dedupe" => {
-            let mut batch = Vec::new();
-            for id in ids("tombstone") {
-                if let Some(mut r) = brain.get(id).await? {
-                    // Server re-checks §12.7: seed tier never tombstoned by jobs.
-                    if !r.tier.prunable() {
-                        continue;
-                    }
-                    r.tombstone = true;
-                    r.updated_at = now;
-                    batch.push(r);
-                }
-            }
-            let n = batch.len();
-            if !batch.is_empty() {
-                brain
-                    .apply_batch(Op::Compact, actor, reason, batch, now)
-                    .await?;
-            }
-            Ok(json!({"tombstoned": n}))
+            let (tombstoned, rejected) = tombstone_batch(
+                state,
+                &brain,
+                brain_name,
+                ids("tombstone"),
+                actor,
+                reason,
+                now,
+            )
+            .await?;
+            Ok(json!({"tombstoned": tombstoned, "rejected": rejected}))
         }
         // synthesize originals → tombstone batch + manifest refresh (§5.5):
         // the region manifest is refreshed after compaction so suggest_brains
         // centroid ranking reflects the post-synthesize vocabulary (§8.5).
         "synthesize" => {
-            let mut batch = Vec::new();
-            for id in ids("tombstone") {
-                if let Some(mut r) = brain.get(id).await? {
-                    if !r.tier.prunable() {
-                        continue;
-                    }
-                    r.tombstone = true;
-                    r.updated_at = now;
-                    batch.push(r);
-                }
-            }
-            let n = batch.len();
-            if !batch.is_empty() {
-                brain
-                    .apply_batch(Op::Compact, actor, reason, batch, now)
-                    .await?;
-            }
+            let (tombstoned, rejected) = tombstone_batch(
+                state,
+                &brain,
+                brain_name,
+                ids("tombstone"),
+                actor,
+                reason,
+                now,
+            )
+            .await?;
             if let Err(e) = refresh_manifest(&brain, &*state.embedder).await {
                 tracing::warn!(brain = %brain_name, "manifest refresh after synthesize: {e}");
             }
-            Ok(json!({"tombstoned": n, "manifest_refreshed": true}))
+            Ok(json!({"tombstoned": tombstoned, "rejected": rejected, "manifest_refreshed": true}))
         }
         // Direct manifest refresh (§5.5): a standalone op so the scheduler's
         // synthesize job prompt can reference it and the seeding protocol can
@@ -509,6 +501,11 @@ async fn apply(
             if graduates.is_empty() {
                 return Ok(json!({"graduated": 0, "records_retagged": 0}));
             }
+            // ~/.braind/taxonomy.toml is host-global read-modify-write state;
+            // taxonomy_lock serializes the whole load→merge→save span. The
+            // brain lock is taken second (only this site holds both).
+            let _tax = state.taxonomy_lock.lock().await;
+            let _guard = state.lock_brain(brain_name).await;
             let mut taxonomy = load_taxonomy(&state.home)?;
             let snap = brain.snapshot().await?;
             let all = snap.scan().await?;
@@ -549,7 +546,6 @@ async fn apply(
                     upd.updated_at = now;
                 }
             }
-            save_taxonomy(&state.home, &taxonomy)?;
             let retagged = record_updates.len();
             let batch: Vec<Record> = record_updates.into_values().collect();
             if !batch.is_empty() {
@@ -557,17 +553,23 @@ async fn apply(
                     .apply_batch(Op::Relearn, actor, reason, batch, now)
                     .await?;
             }
+            // Persist only after the record batch commits — a failed batch
+            // must not leave the taxonomy with terms no record carries.
+            save_taxonomy(&state.home, &taxonomy)?;
             Ok(json!({"graduated": graduated, "records_retagged": retagged}))
         }
         // re-ground verdicts: verified ids get fresh verification + restored
         // confidence; failed ids decay.
         "reground" => {
+            let _guard = state.lock_brain(brain_name).await;
             let mut batch = Vec::new();
             for id in ids("verified") {
                 if let Some(mut r) = brain.get(id).await? {
                     r.last_verified_at = Some(now);
                     if let Some(c) = payload.get("restore_confidence").and_then(Value::as_f64) {
-                        r.confidence = c as f32;
+                        // Scoped job tokens reach this arm; clamp the
+                        // runner-supplied value into confidence range.
+                        r.confidence = (c as f32).clamp(0.0, 1.0);
                     }
                     r.updated_at = now;
                     batch.push(r);
@@ -592,6 +594,51 @@ async fn apply(
             "apply for {other:?} goes through learn/relearn with the job's session"
         ))),
     }
+}
+
+/// Shared apply body for prune/dedupe/synthesize: validated tombstone batch.
+/// Runner-supplied ids are untrusted, so the server re-checks what the
+/// candidates note promised (§12.7, §3.3): seed tier is never job-tombstoned,
+/// and link targets are load-bearing — the target set is re-derived from the
+/// brain's live records here, not trusted from the candidates pass. Holds the
+/// per-brain mutation lock across the whole find→mutate→apply span.
+async fn tombstone_batch(
+    state: &Arc<AppState>,
+    brain: &Brain,
+    brain_name: &str,
+    ids: Vec<RecordId>,
+    actor: Actor,
+    reason: Option<String>,
+    now: DateTime<Utc>,
+) -> Result<(usize, usize)> {
+    let _guard = state.lock_brain(brain_name).await;
+    let snap = brain.snapshot().await?;
+    let load_bearing: BTreeSet<RecordId> = snap
+        .records()
+        .values()
+        .filter(|r| !r.tombstone && r.superseded_by.is_none())
+        .flat_map(|r| r.links.iter().map(|l| l.to.record))
+        .collect();
+    let mut batch = Vec::new();
+    let mut rejected = 0usize;
+    for id in ids {
+        if let Some(mut r) = brain.get(id).await? {
+            if !r.tier.prunable() || load_bearing.contains(&id) {
+                rejected += 1;
+                continue;
+            }
+            r.tombstone = true;
+            r.updated_at = now;
+            batch.push(r);
+        }
+    }
+    let tombstoned = batch.len();
+    if !batch.is_empty() {
+        brain
+            .apply_batch(Op::Compact, actor, reason, batch, now)
+            .await?;
+    }
+    Ok((tombstoned, rejected))
 }
 
 /// `import_corpus` (§12.5): bulk-ingest markdown sources at tier seed.
@@ -633,6 +680,7 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
     // title-dedup check); the original stays available for link resolution
     // below.
     let brain_name_owned = brain_name.to_string();
+    let hostname = state.hostname.clone();
     let existing_for_dedup = existing.clone();
     let (mut batch, pending_links, skipped, file_count): CorpusScanResult =
         tokio::task::spawn_blocking(move || -> Result<CorpusScanResult> {
@@ -680,7 +728,7 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
                     }],
                     0.7,
                     Origin {
-                        host: std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into()),
+                        host: hostname.clone(),
                         agent: "import_corpus".into(),
                         session: None,
                         job: Some("seed:corpus".into()),
@@ -787,7 +835,7 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
         brain
             .apply_batch(
                 Op::Import,
-                job_actor("seed:corpus"),
+                job_actor(state, "seed:corpus"),
                 Some("import_corpus".into()),
                 batch,
                 Utc::now(),
@@ -800,7 +848,15 @@ pub async fn import_corpus(state: &Arc<AppState>, args: &Value) -> Result<Value>
     }))
 }
 
+/// Deep nesting in a corpus is a config smell; with the symlink skip this
+/// bounds the walk outright.
+const MAX_CORPUS_DEPTH: usize = 16;
+
 fn collect_markdown(path: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<()> {
+    collect_markdown_at(path, out, 0)
+}
+
+fn collect_markdown_at(path: &Path, out: &mut Vec<std::path::PathBuf>, depth: usize) -> Result<()> {
     if path.is_file() {
         // READMEs document the corpus directory; they are not corpus.
         if path.extension().is_some_and(|e| e == "md")
@@ -813,13 +869,25 @@ fn collect_markdown(path: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<()
         return Ok(());
     }
     if path.is_dir() {
+        // `is_dir` follows symlinks: a link back to an ancestor would recurse
+        // until stack overflow (process abort). Walk only real directories
+        // found during the walk; an explicitly passed source (depth 0) may
+        // itself be a symlink — it resolves once and cannot cycle alone.
+        if depth > 0 && std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            tracing::warn!(path = %path.display(), "skipping symlinked directory in corpus walk");
+            return Ok(());
+        }
+        if depth >= MAX_CORPUS_DEPTH {
+            tracing::warn!(path = %path.display(), "corpus walk hit depth cap {MAX_CORPUS_DEPTH}; skipping");
+            return Ok(());
+        }
         let mut entries: Vec<_> = std::fs::read_dir(path)?
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .collect();
         entries.sort();
         for e in entries {
-            collect_markdown(&e, out)?;
+            collect_markdown_at(&e, out, depth + 1)?;
         }
     }
     Ok(())

@@ -84,14 +84,7 @@ impl HashEmbedder {
     }
 }
 
-fn normalize(v: &mut [f32]) {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        for x in v.iter_mut() {
-            *x /= norm;
-        }
-    }
-}
+use crate::normalize;
 
 #[async_trait]
 impl Embedder for HashEmbedder {

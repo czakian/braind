@@ -26,12 +26,32 @@ async fn main() {
         }
     };
 
-    // One daemon per host (§6): advisory lock.
+    // One daemon per host (§6): a REAL exclusive lock, held for the process
+    // lifetime. The old pid-file write excluded nothing — a second daemon
+    // (systemd restart racing a manual run) meant two writers per journal:
+    // duplicate seqs, forked hash chains, silently dropped store commits.
     let lock_path = home.join("braind.lock");
-    if let Err(e) = std::fs::write(&lock_path, std::process::id().to_string()) {
-        eprintln!("braind: cannot take {}: {e}", lock_path.display());
+    let lock_file = match std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("braind: cannot open {}: {e}", lock_path.display());
+            std::process::exit(2);
+        }
+    };
+    if lock_file.try_lock().is_err() {
+        eprintln!(
+            "braind: another daemon holds {} — refusing to start a second writer (§6 MRSW)",
+            lock_path.display()
+        );
         std::process::exit(2);
     }
+    // Diagnostics only; the flock above is the exclusion.
+    let _ = std::fs::write(&lock_path, std::process::id().to_string());
 
     // Lifecycle scheduler (§12.2): cadence-spawned runner agents.
     braind::scheduler::spawn(state.clone());
@@ -46,9 +66,18 @@ async fn main() {
     axum::serve(listener, mcp::router(state))
         .await
         .expect("serve");
+    drop(lock_file);
 }
 
+/// RUST_LOG-filtered stderr subscriber (default `info`). The daemon's
+/// failure paths — vector-cache flush, manifest refresh, runner errors,
+/// quarantined brains — all speak through `tracing`; a NoSubscriber made
+/// every one of them silent in production.
 fn tracing_subscriber_init() {
-    // Minimal: RUST_LOG-style filtering arrives with the metrics ticket.
-    let _ = tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default());
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
 }

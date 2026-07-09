@@ -49,19 +49,28 @@ pub enum AuthLevel {
     Job(JobScope),
 }
 
+/// Index cache entries kept per distinct attach-set signature. One slot
+/// thrashed a full rebuild whenever two agents alternated attach sets.
+const INDEX_CACHE_SLOTS: usize = 4;
+
 pub struct AppState {
     pub home: PathBuf,
     pub config: Config,
     pub registry: BrainRegistry,
     pub token: String,
+    /// This host's name, resolved once — actor/origin provenance on every
+    /// write reads it (HOSTNAME isn't exported under systemd/cron, so the
+    /// env-var-per-call approach recorded "localhost" for daemon writes).
+    pub hostname: String,
     /// The single encoder (§5.1). There is no degraded/no-model state — `open`
     /// returns Err when candle can't load, and the daemon fails hard rather
     /// than swap geometries; tests inject a `HashEmbedder` double.
     pub embedder: Arc<dyn Embedder>,
     pub encoder: Arc<dyn LateInteractionEncoder>,
     sessions: RwLock<BTreeMap<String, Session>>,
-    /// Index cache keyed by attach-set signature + brain versions.
-    index_cache: RwLock<Option<(String, Arc<Index>)>>,
+    /// Small LRU of retrieval indexes keyed by attach-set signature + brain
+    /// versions (most-recent first).
+    index_cache: RwLock<Vec<(String, Arc<Index>)>>,
     /// Live scoped job tokens (§7.3), keyed by token string.
     job_tokens: RwLock<BTreeMap<String, JobScope>>,
     /// Persistent chunk vectors keyed by (model, content hash) — rebuilds
@@ -72,6 +81,16 @@ pub struct AppState {
     /// the mutex serializes concurrent focused thinks so observations never
     /// clobber each other (telemetry, not knowledge: not journaled).
     pub loci: Mutex<BTreeMap<String, brain_embed::locus::LocusState>>,
+    /// Per-brain read-modify-write locks for the tool handlers. The brain's
+    /// own writer lock covers journal+commit only; a handler's
+    /// find→mutate→apply span is not covered, so two concurrent mutations of
+    /// one record silently lost the first writer's acknowledged change.
+    /// Handlers hold this across the whole span (§6 MRSW at the daemon
+    /// layer).
+    mutation_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    /// Serializes taxonomy.toml load→merge→save (host-global state shared by
+    /// every brain's maintenance).
+    pub taxonomy_lock: Mutex<()>,
 }
 
 impl AppState {
@@ -119,31 +138,48 @@ impl AppState {
             config,
             registry,
             token,
+            hostname: resolve_hostname(),
             embedder,
             encoder,
             sessions: RwLock::new(sessions),
-            index_cache: RwLock::new(None),
+            index_cache: RwLock::new(Vec::new()),
             job_tokens: RwLock::new(BTreeMap::new()),
             vector_cache,
             loci: Mutex::new(BTreeMap::new()),
+            mutation_locks: Mutex::new(BTreeMap::new()),
+            taxonomy_lock: Mutex::new(()),
         }))
     }
 
+    /// The per-brain handler mutation lock (see `mutation_locks`). Callers
+    /// hold the guard across their whole read-modify-write span.
+    pub async fn lock_brain(&self, brain: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut map = self.mutation_locks.lock().await;
+            Arc::clone(map.entry(brain.to_string()).or_default())
+        };
+        lock.lock_owned().await
+    }
+
     /// Mint a scoped token for one job run (§7.3): allowed brains + expiry.
+    /// The TTL ceiling (1d) is enforced HERE — not only at the HTTP handler —
+    /// so no internal caller can mint an eternal token. There is deliberately
+    /// no floor: a too-short TTL fails closed (the token just expires), and
+    /// the HTTP path already floors at 60s.
     pub async fn mint_job_token(
         &self,
         job: &str,
         brains: Vec<BrainId>,
         ttl: std::time::Duration,
     ) -> String {
+        let ttl_secs = ttl.as_secs().min(86_400);
         let token = format!("bj_{}{}", ulid::Ulid::new(), ulid::Ulid::new());
         self.job_tokens.write().await.insert(
             token.clone(),
             JobScope {
                 job: job.to_string(),
                 brains,
-                expires_at: chrono::Utc::now()
-                    + chrono::Duration::from_std(ttl).unwrap_or(chrono::Duration::minutes(15)),
+                expires_at: chrono::Utc::now() + chrono::Duration::seconds(ttl_secs as i64),
             },
         );
         token
@@ -151,7 +187,7 @@ impl AppState {
 
     /// Resolve a bearer token; expired job tokens are dropped on sight.
     pub async fn auth(&self, bearer: &str) -> Option<AuthLevel> {
-        if bearer == self.token {
+        if constant_time_eq(bearer.as_bytes(), self.token.as_bytes()) {
             return Some(AuthLevel::Full);
         }
         let mut map = self.job_tokens.write().await;
@@ -177,13 +213,18 @@ impl AppState {
         brains: Vec<BrainId>,
         write_target: BrainId,
     ) -> Result<Session> {
+        let now = chrono::Utc::now();
         let session = Session {
             id: format!("s_{}", ulid::Ulid::new()),
             brains,
             write_target,
-            touched_at: chrono::Utc::now(),
+            touched_at: now,
         };
         let mut map = self.sessions.write().await;
+        // Opportunistic sweep so a long-lived daemon's session file doesn't
+        // accumulate every expired attach ever made.
+        let cutoff = now - chrono::Duration::hours(24);
+        map.retain(|_, s| s.touched_at > cutoff);
         map.insert(session.id.clone(), session.clone());
         persist_sessions(&self.home, &map)?;
         Ok(session)
@@ -195,17 +236,24 @@ impl AppState {
         let s = map
             .get_mut(id)
             .ok_or_else(|| BrainError::SessionExpired(id.to_string()))?;
-        if chrono::Utc::now() - s.touched_at > chrono::Duration::hours(24) {
+        let now = chrono::Utc::now();
+        if now - s.touched_at > chrono::Duration::hours(24) {
             let stale = s.id.clone();
             map.remove(&stale);
             persist_sessions(&self.home, &map)?;
             return Err(BrainError::SessionExpired(id.to_string()));
         }
-        s.touched_at = chrono::Utc::now();
+        // Persist the touch — expiry is judged from disk after a restart, so
+        // an in-memory-only renewal would expire active sessions (§6) — but
+        // debounced: rewriting sessions.json on EVERY tool call is one full
+        // blocking file write per request, and losing ≤60s of touch
+        // freshness against a 24h expiry is immaterial.
+        let persist = now - s.touched_at > chrono::Duration::seconds(60);
+        s.touched_at = now;
         let out = s.clone();
-        // Persist the touch: expiry is judged from disk after a restart, so
-        // an in-memory-only renewal would expire active sessions (§6).
-        persist_sessions(&self.home, &map)?;
+        if persist {
+            persist_sessions(&self.home, &map)?;
+        }
         Ok(out)
     }
 
@@ -230,17 +278,22 @@ impl AppState {
         for (b, v) in &versions {
             sig.push_str(&format!("{b}@{v};"));
         }
-        if let Some((cached_sig, idx)) = self.index_cache.read().await.as_ref() {
-            if *cached_sig == sig {
-                return Ok(Arc::clone(idx));
+        {
+            let mut cache = self.index_cache.write().await;
+            if let Some(pos) = cache.iter().position(|(s, _)| *s == sig) {
+                // Move-to-front LRU touch.
+                let hit = cache.remove(pos);
+                let idx = Arc::clone(&hit.1);
+                cache.insert(0, hit);
+                return Ok(idx);
             }
         }
         let mut records = Vec::new();
         for name in brains {
             let brain = self.registry.get(name).await?;
             use brain_core::store::Snapshot;
-            for r in brain.snapshot().await?.scan().await? {
-                records.push((name.clone(), r));
+            for r in brain.snapshot().await?.records().values() {
+                records.push((name.clone(), r.clone()));
             }
         }
         let idx = {
@@ -254,9 +307,38 @@ impl AppState {
             }
             Arc::new(idx)
         };
-        *self.index_cache.write().await = Some((sig, Arc::clone(&idx)));
+        let mut cache = self.index_cache.write().await;
+        cache.retain(|(s, _)| *s != sig);
+        cache.insert(0, (sig, Arc::clone(&idx)));
+        cache.truncate(INDEX_CACHE_SLOTS);
         Ok(idx)
     }
+}
+
+/// This host's name for write provenance: $HOSTNAME when exported (interactive
+/// shells), else the kernel's (systemd/cron services see no HOSTNAME), else
+/// "localhost".
+fn resolve_hostname() -> String {
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        if !h.trim().is_empty() {
+            return h.trim().to_string();
+        }
+    }
+    if let Ok(h) = fs::read_to_string("/proc/sys/kernel/hostname") {
+        if !h.trim().is_empty() {
+            return h.trim().to_string();
+        }
+    }
+    "localhost".into()
+}
+
+/// Length-safe constant-time byte comparison for the host token — an
+/// early-exit `==` leaks a prefix-length timing signal.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 type EmbedPair = (Arc<dyn Embedder>, Arc<dyn LateInteractionEncoder>);
@@ -312,12 +394,17 @@ fn load_or_create_token(home: &Path) -> Result<String> {
         Ok(t) => Ok(t.trim().to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let token = format!("bt_{}{}", ulid::Ulid::new(), ulid::Ulid::new());
-            fs::write(&path, &token)?;
+            // Created 0600 from the first byte — write-then-chmod left a
+            // world-readable window under umask 022 at first boot.
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
             }
+            use std::io::Write as _;
+            opts.open(&path)?.write_all(token.as_bytes())?;
             Ok(token)
         }
         Err(e) => Err(e.into()),
@@ -332,7 +419,14 @@ fn load_sessions(home: &Path) -> Result<BTreeMap<String, Session>> {
     match fs::read(sessions_path(home)) {
         Ok(bytes) => {
             let f: SessionFile = serde_json::from_slice(&bytes)?;
-            Ok(f.sessions)
+            // Sweep expired sessions at load — they are otherwise removed
+            // only if their exact id is touched again, so sessions.json
+            // grew without bound.
+            let cutoff = chrono::Utc::now() - chrono::Duration::hours(24);
+            Ok(f.sessions
+                .into_iter()
+                .filter(|(_, s)| s.touched_at > cutoff)
+                .collect())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(e) => Err(e.into()),

@@ -161,6 +161,10 @@ impl Snapshot for FileSnapshot {
     async fn scan(&self) -> Result<Vec<Record>> {
         Ok(self.records.values().cloned().collect())
     }
+
+    fn records(&self) -> Arc<BTreeMap<RecordId, Record>> {
+        Arc::clone(&self.records)
+    }
 }
 
 #[async_trait]
@@ -196,6 +200,11 @@ impl Store for FileStore {
     }
 
     async fn remove(&self, ids: Vec<RecordId>) -> Result<Version> {
+        // Symmetric with commit: an empty remove must not bump the version
+        // (and invalidate every index cache) for a no-op.
+        if ids.is_empty() {
+            return Err(BrainError::InvalidConfig("empty remove".into()));
+        }
         let mut st = self.state.write().await;
         let mut next: BTreeMap<RecordId, Record> = (*st.records).clone();
         for id in ids {

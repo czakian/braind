@@ -26,6 +26,10 @@ pub trait Snapshot: Send + Sync {
     async fn get(&self, id: RecordId) -> Result<Option<Record>>;
     /// All records, tombstones included — callers filter (§9 forget semantics).
     async fn scan(&self) -> Result<Vec<Record>>;
+    /// Shared, zero-copy view of the same records. `scan` deep-clones every
+    /// record per call — on the think/status hot paths that is the whole
+    /// brain allocated per request; iterate this instead.
+    fn records(&self) -> Arc<BTreeMap<RecordId, Record>>;
 }
 
 /// Write/read surface for one brain's dataset. Implementations must make
@@ -89,6 +93,10 @@ impl Snapshot for MemorySnapshot {
     async fn scan(&self) -> Result<Vec<Record>> {
         Ok(self.records.values().cloned().collect())
     }
+
+    fn records(&self) -> Arc<BTreeMap<RecordId, Record>> {
+        Arc::clone(&self.records)
+    }
 }
 
 #[async_trait]
@@ -120,6 +128,11 @@ impl Store for MemoryStore {
     }
 
     async fn remove(&self, ids: Vec<RecordId>) -> Result<Version> {
+        // Symmetric with commit: an empty remove must not bump the version
+        // (and invalidate every index cache) for a no-op.
+        if ids.is_empty() {
+            return Err(BrainError::InvalidConfig("empty remove".into()));
+        }
         let mut inner = self.inner.write().await;
         for id in ids {
             inner.records.remove(&id);

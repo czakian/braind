@@ -10,21 +10,27 @@
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use brain_core::record::{BrainId, Record};
 use sha2::{Digest, Sha256};
 
-use crate::retrieval::Index;
+use crate::retrieval::{embed_isolated, embed_text, Index};
 use crate::{Embedder, LateInteractionEncoder, Result, TokenMatrix};
 
 const MAGIC: &[u8; 8] = b"BRVEC001";
 
 type Key = [u8; 32];
 
+/// Entries are `Arc`-shared with the live `Index` — the corpus's vectors are
+/// the daemon's dominant memory consumer, and owning a second copy here
+/// doubled it.
+type Entry = (Arc<Vec<f32>>, Arc<TokenMatrix>);
+
 pub struct VectorCache {
     path: PathBuf,
     model: String,
-    map: HashMap<Key, (Vec<f32>, TokenMatrix)>,
+    map: HashMap<Key, Entry>,
     dirty: bool,
 }
 
@@ -62,7 +68,7 @@ impl VectorCache {
         }
     }
 
-    fn load(path: &Path, model: &str) -> Option<HashMap<Key, (Vec<f32>, TokenMatrix)>> {
+    fn load(path: &Path, model: &str) -> Option<HashMap<Key, Entry>> {
         let mut f = std::fs::File::open(path).ok()?;
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).ok()?;
@@ -74,25 +80,40 @@ impl VectorCache {
             return None;
         }
         let model_len = read_u32(&mut r)? as usize;
+        if model_len > r.len() {
+            // Corrupt header length — a blind `vec![0u8; n]` here would try
+            // to allocate up to 4 GiB from four flipped bits.
+            return None;
+        }
         let mut mbytes = vec![0u8; model_len];
         r.read_exact(&mut mbytes).ok()?;
         if String::from_utf8(mbytes).ok()? != model {
             return None;
         }
 
+        // Per-entry parse failures (truncation mid-entry, corrupt length,
+        // non-finite payload) stop the scan but KEEP the entries already
+        // parsed — worst case is re-embedding the tail, never the corpus.
         let mut map = HashMap::new();
+        let mut dropped = false;
         loop {
             let mut key = [0u8; 32];
             match r.read_exact(&mut key) {
                 Ok(()) => {}
-                Err(_) => break, // clean EOF or truncated tail: stop, keep what parsed
+                Err(_) => break, // clean EOF or truncated tail
             }
-            let dense_len = read_u32(&mut r)? as usize;
-            let dense = read_f32s(&mut r, dense_len)?;
-            let dim = read_u32(&mut r)? as usize;
-            let data_len = read_u32(&mut r)? as usize;
-            let data = read_f32s(&mut r, data_len)?;
-            map.insert(key, (dense, TokenMatrix { dim, data }));
+            let Some(entry) = read_entry(&mut r) else {
+                dropped = true;
+                break;
+            };
+            map.insert(key, entry);
+        }
+        if dropped {
+            tracing::warn!(
+                cache = %path.display(),
+                kept = map.len(),
+                "vector cache truncated mid-entry — kept parsed prefix, tail will re-embed"
+            );
         }
         Some(map)
     }
@@ -105,11 +126,11 @@ impl VectorCache {
         self.map.is_empty()
     }
 
-    pub fn get(&self, text: &str) -> Option<&(Vec<f32>, TokenMatrix)> {
+    pub fn get(&self, text: &str) -> Option<&Entry> {
         self.map.get(&key_of(text))
     }
 
-    pub fn put(&mut self, text: &str, dense: Vec<f32>, tokens: TokenMatrix) {
+    pub fn put(&mut self, text: &str, dense: Arc<Vec<f32>>, tokens: Arc<TokenMatrix>) {
         self.map.insert(key_of(text), (dense, tokens));
         self.dirty = true;
     }
@@ -146,6 +167,22 @@ impl VectorCache {
     }
 }
 
+/// One `(dense, tokens)` entry. `None` on truncation, a length prefix larger
+/// than the remaining buffer (corrupt lengths must not drive allocation), or
+/// a non-finite payload (NaN dense values would sort above every finite
+/// stage-1 score and permanently hijack the candidate pool).
+fn read_entry(r: &mut &[u8]) -> Option<Entry> {
+    let dense_len = read_u32(r)? as usize;
+    let dense = read_f32s(r, dense_len)?;
+    let dim = read_u32(r)? as usize;
+    let data_len = read_u32(r)? as usize;
+    let data = read_f32s(r, data_len)?;
+    if dense.iter().chain(&data).any(|x| !x.is_finite()) {
+        return None;
+    }
+    Some((Arc::new(dense), Arc::new(TokenMatrix { dim, data })))
+}
+
 fn read_u32(r: &mut &[u8]) -> Option<u32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b).ok()?;
@@ -157,6 +194,11 @@ fn write_u32(buf: &mut Vec<u8>, v: u32) {
 }
 
 fn read_f32s(r: &mut &[u8], n: usize) -> Option<Vec<f32>> {
+    // Bound the length against the remaining buffer BEFORE allocating: a
+    // corrupt u32 length would otherwise `with_capacity` up to 16 GiB.
+    if n.checked_mul(4)? > r.len() {
+        return None;
+    }
     let mut out = Vec::with_capacity(n);
     let mut b = [0u8; 4];
     for _ in 0..n {
@@ -180,28 +222,33 @@ pub async fn build_index_cached(
     encoder: &dyn LateInteractionEncoder,
     cache: &mut VectorCache,
 ) -> Result<(Index, Vec<String>)> {
-    // First pass: build the vectorless surface to learn the chunk texts.
+    // First pass: build the vectorless surface to learn the chunk texts
+    // (`embed_text` — the cache key — has exactly one definition).
     let shell = Index::build(records, None, None).await?;
     let texts: Vec<String> = shell
         .chunks
         .iter()
         .map(|c| {
             let r = &shell.records[&c.record];
-            format!("{} {}", r.title, c.chunk.text)
+            embed_text(&r.title, &c.chunk.text)
         })
         .collect();
 
-    // Embed only the misses, batched.
-    let miss_idx: Vec<usize> = (0..texts.len())
-        .filter(|i| cache.get(&texts[*i]).is_none())
+    // Embed only the misses. `embed_isolated` yields empty vectors for texts
+    // the model cannot embed — those are NOT cached (a transient failure
+    // must heal on the next rebuild, and an empty entry would look like a
+    // permanent vector), and zipping text-with-result directly removes the
+    // index arithmetic that silently mis-associated on a batch-size edit.
+    let miss_texts: Vec<String> = texts
+        .iter()
+        .filter(|t| cache.get(t).is_none())
+        .cloned()
         .collect();
-    let miss_texts: Vec<String> = miss_idx.iter().map(|i| texts[*i].clone()).collect();
     if !miss_texts.is_empty() {
-        for (batch_i, batch) in miss_texts.chunks(64).enumerate() {
-            let dense = embedder.embed_docs(batch).await?;
-            let tokens = encoder.encode_docs(batch).await?;
-            for (j, (d, t)) in dense.into_iter().zip(tokens).enumerate() {
-                cache.put(&miss_texts[batch_i * 64 + j], d, t);
+        let (dense, tokens) = embed_isolated(&miss_texts, embedder, encoder).await;
+        for ((text, d), t) in miss_texts.iter().zip(dense).zip(tokens) {
+            if !d.is_empty() {
+                cache.put(text, d, t);
             }
         }
     }
@@ -209,8 +256,8 @@ pub async fn build_index_cached(
     let mut index = shell;
     for (i, c) in index.chunks.iter_mut().enumerate() {
         if let Some((dense, tokens)) = cache.get(&texts[i]) {
-            c.dense = dense.clone();
-            c.tokens = tokens.clone();
+            c.dense = Arc::clone(dense);
+            c.tokens = Arc::clone(tokens);
         }
     }
     Ok((index, texts))
@@ -269,6 +316,51 @@ mod tests {
         // Different model id → fresh cache (§5.1: geometries never mix).
         let other = VectorCache::open(dir.path(), "BAAI/bge-m3@rev");
         assert_eq!(other.len(), 0);
+    }
+
+    /// Corruption recovery contract: a truncated tail keeps the parsed
+    /// prefix; a length-bomb header yields a fresh cache instead of a
+    /// multi-GiB allocation; a NaN payload drops the entry (NaN dense
+    /// scores would hijack the stage-1 top-K on every query).
+    #[tokio::test]
+    async fn corrupt_cache_files_degrade_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = HashEmbedder::new(32);
+        let mut cache = VectorCache::open(dir.path(), "m@1");
+        let (_, texts) = build_index_cached(
+            vec![rec("a", "alpha"), rec("b", "beta"), rec("c", "gamma")],
+            &e,
+            &e,
+            &mut cache,
+        )
+        .await
+        .unwrap();
+        cache.flush(texts.iter()).unwrap();
+        let path = dir.path().join(format!("{}.vec", model_slug("m@1")));
+        let pristine = std::fs::read(&path).unwrap();
+
+        // Truncate mid-final-entry: the parsed prefix survives.
+        std::fs::write(&path, &pristine[..pristine.len() - 7]).unwrap();
+        let cache = VectorCache::open(dir.path(), "m@1");
+        assert_eq!(cache.len(), 2, "prefix entries must be kept");
+
+        // Length bomb in an entry header: stop at the corrupt entry, keep
+        // the prefix, and never allocate from the bogus length.
+        let mut bomb = pristine.clone();
+        // First entry starts after MAGIC(8) + model_len(4) + model bytes.
+        let entry_start = 8 + 4 + "m@1".len() + 32;
+        bomb[entry_start..entry_start + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&path, &bomb).unwrap();
+        let cache = VectorCache::open(dir.path(), "m@1");
+        assert_eq!(cache.len(), 0, "corrupt first entry → empty, no huge alloc");
+
+        // NaN payload with valid framing: the poisoned entry is dropped.
+        let mut nan = pristine.clone();
+        let dense_start = entry_start + 4;
+        nan[dense_start..dense_start + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        std::fs::write(&path, &nan).unwrap();
+        let cache = VectorCache::open(dir.path(), "m@1");
+        assert!(cache.len() < 3, "NaN entry must not load");
     }
 
     #[tokio::test]

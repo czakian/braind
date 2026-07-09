@@ -4,12 +4,14 @@
 # Wired as a PROJECT hook in .claude/settings.json (repo-scoped: it never touches
 # .rs files in other repos). Silent no-op on anything that isn't an existing .rs
 # file, or when rustfmt/jq are unavailable — a formatter must never block a write.
-set -euo pipefail
+# Deliberately no -e: an unexpected command failure must degrade to "skip this
+# write", never to a nonzero hook exit that blocks the tool action.
+set -uo pipefail
 
 input="$(cat)"
 
 command -v jq >/dev/null 2>&1 || exit 0
-path="$(printf '%s' "$input" | jq -r '.tool_input.file_path // empty' 2>/dev/null)"
+path="$(printf '%s' "$input" | jq -r '.tool_input.file_path // empty' 2>/dev/null)" || exit 0
 
 # Only real .rs files under this repo; leave everything else alone.
 [[ -n "$path" && "$path" == *.rs && -f "$path" ]] || exit 0

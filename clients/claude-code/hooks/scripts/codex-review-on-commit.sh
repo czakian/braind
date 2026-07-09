@@ -29,10 +29,27 @@ committed_at=$(git log -1 --format=%ct HEAD 2>/dev/null)
 now=$(date +%s)
 (( now - committed_at <= 300 )) || exit 0
 
+# ...and only a HEAD we have not already reviewed: a failed `git commit` inside the
+# 5-min window (pre-commit hook rejection, empty message) leaves HEAD on the same
+# fresh sha, and the time check alone would re-review it. Persist the last-reviewed
+# sha per repo (shas collide across repos only by content-address miracle, but two
+# repos alternating within the window must not evict each other's marker).
+head_sha=$(git rev-parse HEAD 2>/dev/null)
+[[ -n "$head_sha" ]] || exit 0
+state_dir="$HOME/.claude/state"
+mkdir -p "$state_dir" 2>/dev/null || exit 0
+repo_key=$(git rev-parse --show-toplevel 2>/dev/null | cksum | awk '{print $1}')
+state_file="$state_dir/codex-review-last-sha.${repo_key:-norepo}"
+[[ "$(cat "$state_file" 2>/dev/null)" == "$head_sha" ]] && exit 0
+
 # Resolve the newest installed codex-companion.mjs so a plugin version bump (the path
 # contains the version, e.g. .../codex/1.0.4/...) does not silently break the hook.
 companion=$(ls -1 "$HOME"/.claude/plugins/cache/openai-codex/codex/*/scripts/codex-companion.mjs 2>/dev/null | sort -V | tail -1)
 [[ -n "$companion" ]] || exit 0
+
+# Mark the sha BEFORE the (minutes-long) review so a second `git commit` attempt on
+# the same HEAD while this async hook is still running cannot start a duplicate.
+printf '%s\n' "$head_sha" > "$state_file" 2>/dev/null || exit 0
 
 # Review exactly the new commit's changes: HEAD~1 -> HEAD. Blocks within this background
 # hook until Codex returns (the timeout is enforced by the hook config in settings.json).

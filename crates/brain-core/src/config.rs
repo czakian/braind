@@ -69,7 +69,7 @@ impl Default for LocusConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct DaemonConfig {
     /// Localhost-only by default (§7.3).
     pub bind: String,
@@ -150,7 +150,7 @@ pub enum GpuBusyPolicy {
 
 /// Registry expansion & auto-creation policy (§8.5).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct RegistryConfig {
     pub auto_create: bool,
     pub similarity_floor: f32,
@@ -172,7 +172,7 @@ impl Default for RegistryConfig {
 
 /// Auto-seed policy (§12.5).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct SeedConfig {
     pub rounds: u32,
     /// Notebook link dormancy window (§12.5), e.g. "60d".
@@ -305,6 +305,21 @@ mod tests {
         assert_eq!(c.daemon.bind, "127.0.0.1");
         assert_eq!(c.registry.similarity_floor, 0.35);
         assert_eq!(c.seed.rounds, 3);
+    }
+
+    /// Setting one knob must not require spelling out the whole section —
+    /// a partially-specified table takes the daemon down at startup otherwise.
+    #[test]
+    fn partial_sections_fill_from_defaults() {
+        let c = Config::from_toml("[daemon]\nport = 27300\n").unwrap();
+        assert_eq!(c.daemon.port, 27300);
+        assert_eq!(c.daemon.bind, "127.0.0.1");
+        let c = Config::from_toml("[registry]\nauto_create = false\n").unwrap();
+        assert!(!c.registry.auto_create);
+        assert_eq!(c.registry.min_miss_cluster, 3);
+        let c = Config::from_toml("[seed]\nrounds = 5\n").unwrap();
+        assert_eq!(c.seed.rounds, 5);
+        assert_eq!(c.seed.notebook_idle, "60d");
     }
 
     #[test]

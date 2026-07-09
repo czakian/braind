@@ -129,16 +129,10 @@ fn scope_permits(scope: &JobScope, name: &str, args: &Value) -> Result<(), Strin
             scope.brains
         )),
         "attach_brains" => {
-            let brains: Vec<String> = args
-                .get("brains")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
+            // Same extraction the handler uses (tools::strings) — divergence
+            // between the scope gate's parse and the handler's parse is
+            // exactly where scope bypasses breed.
+            let brains = crate::tools::strings(args, "brains");
             if brains.is_empty() {
                 return Err(format!(
                     "job tokens must attach their granted brains explicitly: {:?}",
@@ -154,6 +148,18 @@ fn scope_permits(scope: &JobScope, name: &str, args: &Value) -> Result<(), Strin
                 }
             }
             Ok(())
+        }
+        // A job may reshape neither the sessions it rides (detach can flip
+        // an interactive session's write_target) nor host-global state.
+        "detach_brains" => Err("detach_brains requires the host token".into()),
+        "maintenance"
+            if args.get("task").and_then(Value::as_str) == Some("taxonomy")
+                && args.get("op").and_then(Value::as_str) == Some("apply") =>
+        {
+            // taxonomy apply merges into the host-global taxonomy.toml —
+            // outside any brain grant (§7.3: registry-shaping stays with the
+            // full token).
+            Err("maintenance task=taxonomy op=apply requires the host token".into())
         }
         "learn" | "maintenance" => match arg_brain("brain") {
             Some(b) if !in_scope(&b) => Err(format!(
@@ -171,17 +177,7 @@ fn scope_permits(scope: &JobScope, name: &str, args: &Value) -> Result<(), Strin
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .into_iter()
-                .chain(
-                    args.get("ids")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default(),
-                );
+                .chain(crate::tools::strings(args, "ids"));
             for r in refs {
                 if let Some((brain, _)) = r.rsplit_once(':') {
                     if !in_scope(brain) {
@@ -286,12 +282,15 @@ async fn mcp_handler(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    // A job token may only ride sessions whose attach set lies inside its
-    // scope — harvest requests carry interactive session ids, and those
-    // must not become a write path out of scope (§7.3).
+    // A job token may only ride sessions whose attach set — including the
+    // write target, checked as defense in depth beside attach_brains' own
+    // validation — lies inside its scope. Harvest requests carry interactive
+    // session ids, and those must not become a write path out of scope (§7.3).
     if let (Some(scope), Some(sid)) = (&scope, &session) {
         if let Some(s) = state.session_peek(sid).await {
-            if s.brains.iter().any(|b| !scope.brains.contains(b)) {
+            if s.brains.iter().any(|b| !scope.brains.contains(b))
+                || !scope.brains.contains(&s.write_target)
+            {
                 return (
                     StatusCode::FORBIDDEN,
                     Json(json!({"error": "session attach set exceeds job token scope"})),
@@ -401,7 +400,18 @@ async fn mint_job_token_handler(
     }
 }
 
-async fn metrics(State(state): State<Arc<AppState>>) -> String {
+/// Bearer-gated (§7.3 threat model is other local users on a shared host,
+/// and brain names are often project identifiers): scrapers configure
+/// `bearer_token`, /healthz stays open for liveness.
+async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if state.auth(bearer).await.is_none() {
+        return (StatusCode::UNAUTHORIZED, "invalid bearer token\n".into());
+    }
     let brains = state.registry.list().await;
     let mut out = format!("braind_brains {}\n", brains.len());
     for name in brains {
@@ -412,7 +422,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
             ));
         }
     }
-    out
+    (StatusCode::OK, out)
 }
 
 pub fn router(state: Arc<AppState>) -> Router {

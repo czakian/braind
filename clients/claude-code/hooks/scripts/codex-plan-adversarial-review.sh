@@ -30,7 +30,10 @@ input=$(cat)
 session=$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null)
 [[ -n "$session" ]] || session="nosession"
 
-state_dir="${TMPDIR:-/tmp}/codex-plan-review"
+# State lives under ~/.claude/state, NOT ${TMPDIR:-/tmp}: a predictable
+# world-writable tmp path lets any local user pre-create the dir/symlinks and
+# redirect our writes (symlink-follow) or poison the round counter.
+state_dir="$HOME/.claude/state/codex-plan-review"
 state_file="$state_dir/${session}.json"
 
 # ---- reset mode: a plan executed; clear the counter for the next planning effort ----
@@ -59,7 +62,7 @@ if [[ -z "$companion" ]]; then
 fi
 
 # ---- per-session round counter (idle-resets after 10 min of no plan activity) ----
-mkdir -p "$state_dir"
+mkdir -p "$state_dir" && chmod 700 "$state_dir"
 now=$(date +%s)
 prev_count=0; prev_ts=0
 if [[ -f "$state_file" ]]; then

@@ -18,11 +18,9 @@ echo "=== braind plugin smoke check (root: $PLUGIN_ROOT) ==="
 # ── 1. bash -n on hook scripts ───────────────────────────────────────────────
 echo
 echo "-- hook scripts: bash -n"
-for script in \
-    "$PLUGIN_ROOT/hooks/scripts/session-start.sh" \
-    "$PLUGIN_ROOT/hooks/scripts/harvest.sh" \
-    "$PLUGIN_ROOT/hooks/scripts/braind-precompact-rearm.sh" \
-    "$PLUGIN_ROOT/hooks/scripts/braind-dispatch-guard.sh"
+# Glob, not a hand-maintained list: a new hook script must not silently escape
+# the syntax check. (No matches → the literal pattern fails bash -n → FAIL.)
+for script in "$PLUGIN_ROOT"/hooks/scripts/*.sh
 do
     if bash -n "$script" 2>/dev/null; then
         ok "bash -n $script"
@@ -90,7 +88,10 @@ echo
 echo "-- live daemon round-trip (skipped if daemon is down)"
 BRAIND_HOME="${BRAIND_HOME:-${HOME}/.braind}"
 TOKEN=$(cat "${BRAIND_HOME}/token" 2>/dev/null || true)
-BRAIND_URL="http://127.0.0.1:27246/mcp"
+# Daemon port: honor config.daemon.port from config.toml; default 27246.
+PORT=$(sed -n 's/^[[:space:]]*port[[:space:]]*=[[:space:]]*//p' "${BRAIND_HOME}/config.toml" 2>/dev/null | head -1 || true)
+[[ "$PORT" =~ ^[0-9]+$ ]] || PORT=27246
+BRAIND_URL="http://127.0.0.1:${PORT}/mcp"
 
 if [[ -z "$TOKEN" ]]; then
     echo "  skip  no token at ${BRAIND_HOME}/token"
@@ -99,12 +100,18 @@ elif ! curl -sf --max-time 2 "${BRAIND_URL%/mcp}/healthz" >/dev/null 2>&1; then
 else
     # Use list_brains for the round-trip: it always succeeds even with an empty
     # registry (attach_brains errors when no brains exist yet, so it's a bad probe).
+    # Bearer rides a 0600 curl --config file, not argv (/proc/*/cmdline is
+    # world-readable) — same pattern as install.sh's mcp_call.
+    HDR_CFG=$(mktemp)
+    chmod 600 "$HDR_CFG"
+    printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" > "$HDR_CFG"
     RESPONSE=$(curl -sf --max-time 5 \
         -X POST "$BRAIND_URL" \
         -H "Content-Type: application/json" \
-        -H "Authorization: Bearer $TOKEN" \
+        --config "$HDR_CFG" \
         -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_brains","arguments":{}}}' \
         2>/dev/null) || RESPONSE=""
+    rm -f "$HDR_CFG"
 
     if [[ -z "$RESPONSE" ]]; then
         fail "list_brains: no response"

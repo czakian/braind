@@ -9,17 +9,22 @@ by search.
 
 ## Status: v1 rebuild in progress
 
-This tree is the stripped **v1 base**. The v0 architecture — a resident
-per-host daemon with an HTTP MCP server, a bespoke journal WAL + snapshot
-store, a maintenance scheduler, centroid/locus telemetry, and fork-based
-dispatch orchestration — was retired after sustained use falsified its
-premises. The complete v0 implementation is preserved at the
-`v0-daemon-final` tag.
+This tree is the stripped **v1 base**. The v0 architecture — a daemon
+freighted with a bespoke journal WAL + snapshot store, a maintenance
+scheduler, centroid/locus telemetry, fork-based dispatch orchestration,
+and bolted-on session plumbing — was retired after sustained use
+falsified its premises. The complete v0 implementation is preserved at
+the `v0-daemon-final` tag.
 
-The v1 design (record forthcoming in `docs/`):
+The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)):
 
-- **No resident process.** An in-process stdio MCP runtime per session;
-  no daemon, no ports, no bearer tokens, no lifecycle management.
+- **One thin daemon per host, no lifecycle freight.** A single `braind`
+  serves every session over MCP; partitions load once and are shared, so
+  writes are read-after-write visible to every session on the host.
+  Sessions ride the MCP transport's own `Mcp-Session-Id` — `attach_brains`
+  composes each session's merged search space, with no custom headers and
+  no bootstrap hooks. The daemon carries no scheduler, jobs, or telemetry;
+  its stores are crash-safe by construction, so restarts are boring.
 - **A brain partition = one directory**: `state.sqlite` (exact,
   enumerable operational state — plan ledgers, bug lists, the partition's
   own manifest) + `knowledge.lance` (records + dense vectors + ColBERT
@@ -48,7 +53,7 @@ The v1 design (record forthcoming in `docs/`):
 | Eval harness: graded query set over the seed corpora, nDCG/recall/MRR, `--gate` floor, frozen-fixture mode (`cargo run -p brain-evals`) | ✅ |
 | Seed corpora: skill playbooks + starter personas (`skills/`, `personas/`) | ✅ |
 | Claude Code plugin content: command stubs, braind-agent definition, dev-tooling hooks ([clients/claude-code/](clients/claude-code/)) | ✅ |
-| Storage (SQLite + Lance), catalog, stdio MCP runtime, plan ledger | 🔜 v1 |
+| Storage (SQLite + Lance), catalog, thin daemon runtime, plan ledger | 🔜 v1 |
 
 ## Development
 

@@ -8,11 +8,13 @@ dev-tooling hook scripts (rustfmt-on-write, codex review-on-commit,
 dispatch-contract guard).
 
 > **v1 rebuild in progress.** The stubs speak the brains MCP verb surface
-> (`think`, `learn`, `expand`, …). The v0 HTTP daemon that used to serve it
-> was retired (see the repo README); the v1 in-process stdio MCP runtime is
-> forthcoming, and this plugin will register it directly — no ports, no
-> tokens, no SessionStart bootstrap. Until it lands, the stubs' embedded
-> fallback playbooks still document each verb's protocol.
+> (`think`, `learn`, `expand`, …). The v0 daemon that used to serve it was
+> retired (see the repo README); the v1 daemon (thin, one per host,
+> SQLite + Lance partitions) is forthcoming. Sessions will ride the MCP
+> transport's own `Mcp-Session-Id`, so the v0 static-header workaround and
+> SessionStart bootstrap hook do not return — `attach_brains` binds each
+> session's merged search space directly. Until it lands, the stubs'
+> embedded fallback playbooks still document each verb's protocol.
 
 ---
 
@@ -86,8 +88,8 @@ Each stub under `commands/` follows a two-path design:
 
 ## Hook scripts
 
-`hooks/hooks.json` wires no lifecycle hooks in the v1 base — session
-attachment returns with the stdio runtime, which needs no bootstrap. The
+`hooks/hooks.json` wires no lifecycle hooks in the v1 base — sessions ride
+the MCP transport's own session id, so attachment needs no bootstrap. The
 scripts under `hooks/scripts/` are dev-tooling, wired per-project via
 `.claude/settings.json`:
 

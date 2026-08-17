@@ -10,11 +10,19 @@ use async_trait::async_trait;
 #[cfg(feature = "candle")]
 pub mod candle_embed;
 pub mod hash_embed;
-pub mod locus;
 pub mod retrieval;
-pub mod vectors;
 
-pub use brain_core::config::ModelPin as ModelId;
+/// Model identity stamped into partition manifests (§5.1): vectors from
+/// different models never mix, so every stored vector space records exactly
+/// which model produced it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelId {
+    /// e.g. "BAAI/bge-m3".
+    pub model: String,
+    /// HF revision hash (supply-chain hygiene, §13.2).
+    pub revision: String,
+    pub dim: usize,
+}
 
 pub type Result<T> = std::result::Result<T, EmbedError>;
 
@@ -118,7 +126,7 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 
 /// In-place L2 normalization, zero-guarded — one definition so the guard
 /// policy (leave a ~zero vector untouched rather than divide by ~0) is
-/// decided once for every embedder and the locus.
+/// decided once for every embedder.
 pub(crate) fn normalize(v: &mut [f32]) {
     let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if n > 1e-8 {
@@ -128,9 +136,8 @@ pub(crate) fn normalize(v: &mut [f32]) {
     }
 }
 
-/// Population mean/σ. Shared by the §5.3 score blend (z-scoring the MaxSim
-/// pool) and the locus seam boundary — one definition so the two never
-/// drift.
+/// Population mean/σ, used by the §5.3 score blend (z-scoring the MaxSim
+/// pool).
 pub(crate) fn mean_sd<'a>(xs: impl ExactSizeIterator<Item = &'a f32>) -> (f32, f32) {
     let n = xs.len() as f32;
     if n == 0.0 {

@@ -22,15 +22,8 @@ signals; you supply judgment about where to look next and what to trust.
    documents. That's deliberate (§5.6); don't ask for a bigger `budget_tokens` than you
    actually need to read. Working inside one brain's scope (a plan executor)? Pass
    `focus: "<that brain>"` — the response adds a rank-based focus report
-   (`leading`/`trailing`/`absent` + margin), the advisory drift telemetry the Agentic
-   playbook's focus guard reads. It informs your escalation judgment; it never blocks
-   the search. The report also carries a `locus` block — the daemon's running EMA
-   centroid of the focused query stream: `step_drift` (this query vs the stream so
-   far), `seam` (that drift broke the stream's own rolling μ+σ boundary — a measured
-   semantic phase transition; the Agentic-fork playbook's re-planning cue), and
-   `anchor_drift` (the stream vs the brain's manifest centroid, re-pinned whenever
-   the manifest is refreshed). All advisory and relative; raw values are not
-   comparable across streams.
+   (`leading`/`trailing`/`absent` + margin). It informs your escalation judgment;
+   it never blocks the search.
 
 3. **Hop on leads.** Every envelope carries leads: the hit's `links` (both directions —
    including unresolved edges into unattached brains), its supersede chain, neighbors

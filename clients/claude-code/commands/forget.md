@@ -44,7 +44,7 @@ lookup calls.
 
 5. **Check for load-bearing records first.** If the record is the target of a live
    record's `links` edge or cited as evidence elsewhere, flag that before tombstoning —
-   forgetting it will leave a dangling edge for dream to repair later.  Fine occasionally,
+   forgetting it will leave a dangling edge to repair later.  Fine occasionally,
    worth surfacing rather than doing silently at scale.
 
 6. **Report** what was forgotten (id, title), whether it was soft or hard, and remind the

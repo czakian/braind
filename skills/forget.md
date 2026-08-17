@@ -34,7 +34,7 @@ that the person asking understands what "forgotten" actually means here.
 
 5. **Don't forget load-bearing records reflexively.** If the record is the target of a
    live record's `links` edge or cited as evidence elsewhere, flag that to the user
-   before tombstoning — forgetting it will leave a dangling edge for dream to repair
+   before tombstoning — forgetting it will leave a dangling edge to repair
    later, which is fine occasionally but worth surfacing, not doing silently at scale.
 
 6. Report what was forgotten (id, title), whether it was soft or hard, and remind the

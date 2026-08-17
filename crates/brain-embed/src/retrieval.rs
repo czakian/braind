@@ -282,11 +282,6 @@ pub struct FocusReport {
     pub best_other_score: Option<f32>,
     /// `score − best_other_score` when both exist.
     pub margin: Option<f32>,
-    /// Query-stream drift telemetry for the focus brain (§10.3), filled in by
-    /// the daemon (which owns the locus sidecar + manifest anchor) — the
-    /// retrieval layer only reserves the seat.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub locus: Option<crate::locus::LocusTelemetry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -300,10 +295,6 @@ pub struct ThinkResponse {
     /// Present iff the caller named a `focus_brain`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub focus: Option<FocusReport>,
-    /// The dense query embedding, for the daemon's locus update — internal,
-    /// never serialized to clients (1024 floats of wire noise otherwise).
-    #[serde(skip)]
-    pub query_dense: Vec<f32>,
 }
 
 const TOP_K: usize = 100;
@@ -452,11 +443,7 @@ pub async fn think(
     let mut ranked: Vec<(usize, f32)> = best.into_values().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    let mut resp = assemble(index, ranked, args, now);
-    // Hand the query embedding to the daemon for the focus brain's locus
-    // update (§10.3) — serde-skipped, so it never reaches the wire.
-    resp.query_dense = query_dense;
-    Ok(resp)
+    Ok(assemble(index, ranked, args, now))
 }
 
 /// Envelope assembly under the token budget (§5.6): best-first until spent,
@@ -509,7 +496,6 @@ fn assemble(
                 (Some(s), Some((_, o))) => Some(s - o),
                 _ => None,
             },
-            locus: None, // daemon fills (owns the sidecar + manifest anchor)
         }
     });
 
@@ -562,7 +548,6 @@ fn assemble(
         next_offset,
         coverage,
         focus,
-        query_dense: Vec::new(), // set by think() after assembly
     }
 }
 

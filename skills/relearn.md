@@ -47,7 +47,7 @@ correction that's actually better than what it replaces.
    old, and journals both; you don't need to touch the old record directly.
 
 6. **Explain why.** Whatever reason/note surface the correction offers, use it — a
-   correction without a reason is exactly what dream's replay and future audits have to
+   correction without a reason is exactly what future audits have to
    guess at later. State what was wrong and what evidence prompted the fix.
 
 7. **Don't over-supersede.** If in doubt and the meaning is genuinely unchanged, prefer

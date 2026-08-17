@@ -1,38 +1,4 @@
 {
-  "description": "braind plugin hooks: auto-attach brains on session start; enqueue transcript harvest on stop and pre-compact.",
-  "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/session-start.sh\"",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/harvest.sh\" Stop",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "PreCompact": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/harvest.sh\" PreCompact",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
-  }
+  "description": "braind plugin hooks. None wired in the v1 base: session attachment returns with the in-process stdio MCP runtime, which needs no SessionStart bootstrap.",
+  "hooks": {}
 }

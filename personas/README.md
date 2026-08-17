@@ -79,7 +79,7 @@ access, that's a session/attach decision, not a persona one.
 personas/
   README.md                       this file
   dev/
-    architect.md                  base role — designs; owns plan brains + phase DAGs
+    architect.md                  base role — designs; owns plans + phase DAGs
     orchestrator.md               base role — drives a plan: dispatch, gate, escalate
     junior_dev.md                 base role — executes one phase from its context pack
     implementer.md                base role — general implementation outside a plan
@@ -93,20 +93,18 @@ personas/
     braind-conventions.md         overlay (this repo's conventions)
 ```
 
-The architect → orchestrator → junior_dev triangle runs on the toolbox
-"Plan — brain-backed plan execution" and "Agentic — goal-driven
-orchestration" playbooks: the architect writes a plan *brain* (charter,
-interface contracts, phase records whose `requires` edges are the
-execution DAG, full context packs on the frontier and epic stubs behind
-it), the orchestrator drives the goal from the `/agentic` root session —
-dispatching ready phases to junior devs in parallel where the DAG allows,
-gating every return, sending the architect back to decompose epics at the
-frontier, and routing knowledge-gap escalations to an investigator
-(`research/analyst`) before resuming the blocked executor — and junior
-devs execute exactly one phase each under the focus guard, escalating
-off-pack needs instead of researching them. Adopt any role in-session or
-dispatch it as a subagent — both work, since the plan lives in the brain,
-not the conversation.
+The architect → orchestrator → junior_dev triangle: the architect
+decomposes the goal (charter, interface contracts, a phase DAG whose
+`requires` edges gate dispatch), the orchestrator drives the goal from the
+root session — dispatching ready phases to junior devs in parallel where
+the DAG allows, gating every return, sending the architect back to
+decompose epics at the frontier, and routing knowledge-gap escalations to
+an investigator (`research/analyst`) before resuming the blocked executor
+— and junior devs execute exactly one phase each under the focus guard,
+escalating off-pack needs instead of researching them. Each dispatch is a
+fresh session that grounds itself by search. Adopt any role in-session or
+dispatch it as a subagent — both work, since the plan outlives any single
+session's conversation.
 
 `topics` on each record follow the path under `personas/` (e.g.
 `personas/dev/architect`), so the taxonomy and the seed corpus stay in

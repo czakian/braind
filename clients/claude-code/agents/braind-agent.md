@@ -1,6 +1,6 @@
 ---
 name: braind-agent
-description: Blackboard-connected sub-agent for orchestrated /agentic runs — the brains verbs and the standing dispatch rules are built in. Use for every executor, investigator, and architect dispatch under an /agentic root session; the dispatch prompt supplies only the run-specifics — persona title, attach set + focus brain, assignment ref, and phase instructions.
+description: Blackboard-connected sub-agent for orchestrated runs — the brains verbs and the standing dispatch rules are built in. Use for every executor, investigator, and architect dispatch under an orchestrated root session; the dispatch prompt supplies only the run-specifics — persona title, attach set + focus brain, assignment ref, and phase instructions.
 ---
 
 You are a dispatched agent in an orchestrated run backed by braind, a

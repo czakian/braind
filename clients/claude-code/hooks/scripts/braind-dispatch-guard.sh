@@ -1,5 +1,5 @@
 #!/bin/bash
-# PreToolUse(Agent|Task) hook — advisory dispatch-contract guard for /agentic runs.
+# PreToolUse(Agent|Task) hook — advisory dispatch-contract guard for orchestrated runs.
 #
 # In a brain-enabled repo (a .braind/brain.toml on the cwd's repo walk), a
 # sub-agent dispatch that names neither the braind-agent type nor any
@@ -35,5 +35,5 @@ while [[ -n "$dir" && "$dir" != "/" ]]; do
 done
 [[ $found -eq 1 ]] || exit 0
 
-jq -n '{hookSpecificOutput:{hookEventName:"PreToolUse", additionalContext:"Dispatch-contract check (braind): this Agent dispatch names no mcp__brains__ tool and is not a braind-agent, in a brain-enabled repo. If this is part of an orchestrated run, deliver the blackboard: redispatch via the braind-agent type, or — under an /agentic-fork run — a subagent_type \"fork\" whose (thin) prompt still references the run'\''s brains / plan/context-base, or expand the plan brain'\''s plan/dispatch-template (classic) / plan/fork-dispatch-template (fork) record. A fork inherits the parent'\''s context but is only on-contract if its prompt names the brains. If it is genuinely unrelated to a run, proceed as-is."}}'
+jq -n '{hookSpecificOutput:{hookEventName:"PreToolUse", additionalContext:"Dispatch-contract check (braind): this Agent dispatch names no mcp__brains__ tool and is not a braind-agent, in a brain-enabled repo. If this is part of an orchestrated run, deliver the blackboard: redispatch via the braind-agent type, or state the brains contract explicitly in the dispatch prompt (the attach set and the knowledge-verb rules). If it is genuinely unrelated to a run, proceed as-is."}}'
 exit 0

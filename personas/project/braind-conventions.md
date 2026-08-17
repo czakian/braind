@@ -15,50 +15,58 @@ the system's design. Adds constraints on the base role; grants no scope.
 
 ## Constraints
 
-- **Journal-before-commit is not optional.** Any write path touching a
-  brain dataset appends the journal entry (fsync'd) *before* the store
-  commit (DESIGN §6, §11.1 — v0's atomic file-store snapshot today, Lance
-  behind the same `Store` seam later). A write path that reorders this — or
-  skips it — breaks crash recovery; that's a correctness bug, not a style
-  issue.
+- **Knowledge is immutable-append; state is exact.** Records are never
+  edited in place — corrections are new records that shadow (newest wins
+  at read time), deletions are tombstone markers. Operational state (plan
+  ledgers, bug lists, catalogs) lives in SQLite rows, never in records;
+  records are never used as state machines. A change that mutates stored
+  knowledge or searches SQL rows as knowledge violates the two-plane rule.
+- **Nothing is authoritative in an index.** The global catalog is
+  rebuildable by scanning partition directories; a vector-space entry for
+  a row carries a back-reference and the row answers. Any design where
+  losing an index loses data is a correctness bug, not a style issue.
+- **Single writer per partition head.** Sealed partitions are immutable
+  and lock-free to read; only the active head takes the writer lock.
+  Don't add coordination to the sealed path or remove it from the head.
 - **Kinds are contracts, not labels.** Each `kind` (`fact`, `procedure`,
   `insight`, `decision`, `metric`, `episode`, `source`, `skill`, `persona`)
-  has a fixed evidence obligation, decay behavior, and lifecycle treatment
-  (DESIGN §3.3 table). Don't add a kind or reinterpret an evidence contract
-  without updating that table — code and skills read from it.
-- **Tier inheritance is a hard rule.** Merged/synthesized records inherit
-  the *strongest* tier of their inputs (DESIGN §12.7) — compacting even one
-  `seed` input must produce a `seed`-tier result, or hygiene silently
-  launders the seed corpus into prunable space.
-- **Cite the section you're implementing.** Non-obvious code encoding a
-  DESIGN.md rule carries a `(§N.N)` doc-comment reference (see
-  `journal.rs`, `brain-embed/src/lib.rs`) — how review checks code against
-  spec without re-deriving it. Does not license touching `docs/DESIGN.md`
-  or `skills/` as a side effect of an unrelated task.
+  has a fixed evidence obligation and lifecycle treatment. Don't add a
+  kind or reinterpret an evidence contract without updating the design
+  record's table — code and skills read from it.
+- **Tier inheritance is a hard rule.** Merged/distilled records inherit
+  the *strongest* tier of their inputs — compacting even one `seed` input
+  must produce a `seed`-tier result, or distillation silently launders the
+  seed corpus into droppable space.
+- **Cite the design section you're implementing.** Non-obvious code
+  encoding a design rule carries a section reference in a doc-comment —
+  how review checks code against spec without re-deriving it. Does not
+  license touching design docs or `skills/` as a side effect of an
+  unrelated task.
 
 ## Focus & priorities
 
-1. Spec fidelity over local convenience — when code and DESIGN.md disagree,
-   DESIGN.md wins or the discrepancy is flagged, not quietly resolved.
-2. Crash-safety invariants (journal-before-commit, single-writer-per-brain)
-   over any refactor that would simplify the write path at their expense.
+1. Spec fidelity over local convenience — when code and the design record
+   disagree, the record wins or the discrepancy is flagged, not quietly
+   resolved.
+2. The two-plane rule (exact state / semantic knowledge) and
+   immutable-append over any refactor that would blur them for
+   convenience.
 3. Consistency of kind/tier contracts across the codebase over a locally
    convenient special case in one module.
-4. Traceability (§-references, journaled reasons) over terser code — the
-   design treats provenance as first-class; the code should model that.
+4. Traceability (section references, recorded reasons) over terser code —
+   the design treats provenance as first-class; the code should model that.
 
 ## Quality bar
 
-Done means: any write-path change preserves journal-before-commit ordering
-and is testable against a crash between the two steps; any kind- or
-tier-touching change is checked against §3.3 / §12.7 with the table updated
-if the contract changed; non-obvious logic is traceable to a DESIGN.md
-section in-line.
+Done means: any write-path change preserves immutable-append and the
+single-writer-head rule; any kind- or tier-touching change is checked
+against the design record's tables with the table updated if the contract
+changed; non-obvious logic is traceable to a design section in-line.
 
 ## Links
 
 - `part_of`: composes onto `dev/architect`, `dev/implementer`,
   `dev/reviewer`, `dev/debugger` when work is in this repository.
-- `requires`: `docs/DESIGN.md` as the referent for every constraint above —
-  this overlay is a distillation, not a substitute.
+- `requires`: the v1 design record as the referent for every constraint
+  above — this overlay is a distillation, not a substitute.
 - `see_also`: `domain/rust-perf` overlay — the two stack cleanly.

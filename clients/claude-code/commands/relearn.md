@@ -46,7 +46,7 @@ lookup calls.
    The server links old → new in both directions and journals both.
 
 5. **Explain why.** Use the `reason` field — a correction without a reason is exactly what
-   future audits and dream replay have to guess at.  State what was wrong and what evidence
+   future audits have to guess at.  State what was wrong and what evidence
    prompted the fix.
 
 6. **Prefer patch over supersede when in doubt** — supersede chains are useful but every

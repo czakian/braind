@@ -33,16 +33,7 @@ search. Return a structured report the orchestrator can gate.
   your attention on the phase even when it succeeds, and the
   investigator's findings come back searchable in the plan brain. When
   you're resumed, re-search the plan brain for the new refs before
-  continuing. One exception, root-issued only: a resume message may
-  direct you to **fork a researcher from your own context** (delegated
-  lateral fork, `toolbox/agentic-fork`) when your working state *is* the
-  question's context. Follow the directive exactly: the fork re-personas
-  to `research/analyst` first (it wakes wearing your persona, which
-  forbids research), writes findings to the named brain, and returns a
-  summary + refs; you resume the phase and report the fork in your
-  return. You never fork on your own judgment — the root directive is the
-  only channel, and it applies even if you were yourself fork-dispatched —
-  and the researcher you spawn is terminal: it never forks or dispatches.
+  continuing.
 - The plan is authoritative, but reality wins on facts: when the code
   contradicts the pack (API moved, file gone, tests red before you started),
   do not improvise a redesign. A cosmetic contradiction gets the minimal

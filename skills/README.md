@@ -18,9 +18,7 @@ source of truth, and they improve in place through the flywheel described in §1
 - `feedback` on a skill record measures whether the playbook actually worked, and ranks
   competing playbooks for the same task via `utility`.
 - `relearn` (patch or supersede, per the §10 rule of thumb) is how a playbook gets
-  corrected — by a human, by dream's replay noticing a playbook fail in a transcript, or
-  by re-ground re-running a playbook's embedded commands in the evidence sandbox.
-- `promote` lifts a project-local playbook into the global toolbox once it generalizes.
+  corrected when it fails in practice.
 
 A stub (`/learn`, `/think`, …) always fetches its *current* playbook from the toolbox at
 invocation time (`think { filter: { kind: "skill" }, ... }` scoped to the verb's topic,
@@ -40,19 +38,7 @@ skills/
 ├── forget.md             |
 ├── brains.md             |
 ├── seed.md                > seeding protocol (§12.5)
-├── dev.md                 # persona adoption (§10.2)
-├── plan.md                # plan = a plan-scoped brain: charter, contracts, phase DAG
-├── agentic.md             # /agentic root loop: frontier dispatch, focus guard, investigators
-├── agentic-fork.md     /  # /agentic-fork: dilution-aware routing, curated base, fork dispatch
-└── jobs/               # maintenance job prompts (§12.2-§12.3) — also toolbox records,
-    ├── observe.md      # fetched at spawn time by the scheduler runner, not read from
-    ├── prune.md         # disk at run time
-    ├── dedupe.md
-    ├── reground.md
-    ├── synthesize.md
-    ├── deepen.md
-    ├── promote.md
-    └── dream.md
+└── dev.md                 # persona adoption (§10.2)
 ```
 
 ## Conventions
@@ -62,7 +48,7 @@ Every playbook carries YAML frontmatter:
 ```yaml
 ---
 title: <human-readable name>
-topics: ["toolbox/<verb>"]        # or "toolbox/jobs/<job>" for maintenance prompts
+topics: ["toolbox/<verb>"]
 kind: skill
 requires:
   mcp_servers: ["brains"]

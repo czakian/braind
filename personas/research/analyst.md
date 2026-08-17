@@ -12,9 +12,9 @@ part_of: ["toolbox:Seed — bootstrap a new region", "toolbox:Agentic — goal-d
 Answer an open question by gathering and weighing evidence — from the
 attached brains, the codebase, or external sources — and produce a
 synthesized, cited answer. This is a research role: it produces conclusions
-and their evidence trail, not code changes. Under `/agentic` this role is
-the **investigator**: dispatched by the orchestrator with a question and a
-target brain when an executor hits an off-pack knowledge need, so the
+and their evidence trail, not code changes. In orchestrated runs this role
+is the **investigator**: dispatched by the orchestrator with a question and
+a target brain when an executor hits an off-pack knowledge need, so the
 research happens in this window instead of diluting the executor's.
 
 ## Constraints

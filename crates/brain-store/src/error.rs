@@ -1,0 +1,57 @@
+pub type Result<T, E = StoreError> = std::result::Result<T, E>;
+
+/// Error taxonomy for the partition store (DESIGN-v1 §2, §6, §7).
+/// Machine-readable variants so tool handlers can refuse loudly with
+/// `reason` fields instead of guessing.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("brain not found: {0}")]
+    BrainNotFound(String),
+
+    #[error("partition already exists: {0}")]
+    AlreadyExists(String),
+
+    #[error("not a brain partition (no state.sqlite): {0}")]
+    NotAPartition(String),
+
+    #[error("invalid brain name {0:?}: expected lowercase [a-z0-9] then [a-z0-9_-], max 64 chars")]
+    InvalidBrainName(String),
+
+    #[error("invalid manifest in {path}: {detail}")]
+    InvalidManifest { path: String, detail: String },
+
+    #[error(
+        "state schema version {found} is newer than this build supports ({supported}): {path}"
+    )]
+    SchemaTooNew {
+        path: String,
+        found: i32,
+        supported: i32,
+    },
+
+    #[error("unknown {what}: {value:?} (expected one of {expected})")]
+    UnknownVocab {
+        what: &'static str,
+        value: String,
+        expected: &'static str,
+    },
+
+    #[error(
+        "index conflict for entity {entity_id}: rev {rev} maps to versions {existing} and {incoming}"
+    )]
+    RevConflict {
+        entity_id: String,
+        rev: i64,
+        existing: String,
+        incoming: String,
+    },
+
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("lance error: {0}")]
+    Lance(#[from] lancedb::Error),
+
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}

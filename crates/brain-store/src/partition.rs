@@ -1,0 +1,752 @@
+//! One brain partition: a self-contained directory of `state.sqlite`
+//! (exact plane) + `knowledge.lance/` (semantic plane) — DESIGN-v1 §2.
+//!
+//! This module owns the SQLite side: the manifest, the ledger schema, and
+//! the derived shadow/link indexes. The Lance side feeds it through
+//! [`VersionMeta`] scans so the index-maintenance logic is testable without
+//! a Lance dataset (and the daemon wires the real scan in).
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Mutex;
+
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+
+use crate::error::{Result, StoreError};
+use crate::schema;
+
+pub const STATE_DB: &str = "state.sqlite";
+pub const LANCE_DIR: &str = "knowledge.lance";
+
+/// Brain scope: where a partition sits in the host/project/plan hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Host,
+    Project,
+    Plan,
+}
+
+impl fmt::Display for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Scope::Host => "host",
+            Scope::Project => "project",
+            Scope::Plan => "plan",
+        })
+    }
+}
+
+impl FromStr for Scope {
+    type Err = StoreError;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "host" => Ok(Scope::Host),
+            "project" => Ok(Scope::Project),
+            "plan" => Ok(Scope::Plan),
+            other => Err(StoreError::UnknownVocab {
+                what: "scope",
+                value: other.to_string(),
+                expected: "host | project | plan",
+            }),
+        }
+    }
+}
+
+/// Feedback outcomes — closed vocabulary (DESIGN-v1 §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Used,
+    Misleading,
+    Stale,
+}
+
+impl Outcome {
+    /// Blend contribution before the tanh squash (DESIGN-v1 §11).
+    pub fn weight(self) -> f32 {
+        match self {
+            Outcome::Used => 1.0,
+            Outcome::Misleading => -2.0,
+            Outcome::Stale => -1.0,
+        }
+    }
+}
+
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Outcome::Used => "used",
+            Outcome::Misleading => "misleading",
+            Outcome::Stale => "stale",
+        })
+    }
+}
+
+impl FromStr for Outcome {
+    type Err = StoreError;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "used" => Ok(Outcome::Used),
+            "misleading" => Ok(Outcome::Misleading),
+            "stale" => Ok(Outcome::Stale),
+            other => Err(StoreError::UnknownVocab {
+                what: "outcome",
+                value: other.to_string(),
+                expected: "used | misleading | stale",
+            }),
+        }
+    }
+}
+
+/// The partition's self-description, stored as manifest key/value rows.
+/// The catalog is rebuilt by scanning these — the partition is the truth.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Manifest {
+    pub brain: String,
+    pub description: String,
+    pub scope: Scope,
+    pub parent: Option<String>,
+    pub model: String,
+    pub model_revision: String,
+    pub model_dim: usize,
+    pub pinned: bool,
+    pub default_window_days: Option<u32>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// What the semantic plane tells the exact plane about one record version:
+/// exactly the fields the derived indexes need (DESIGN-v1 §3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VersionMeta {
+    pub entity_id: String,
+    pub version_id: String,
+    /// Per-entity revision counter — THE order key; newest-wins = max(rev).
+    pub rev: i64,
+    pub tombstone: bool,
+    /// (rel, to_ref) edges of this version; to_ref is brain-qualified.
+    pub links: Vec<(String, String)>,
+}
+
+/// A shadow-index row: the current version of one entity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadowEntry {
+    pub entity_id: String,
+    pub current_version_id: String,
+    pub current_rev: i64,
+    pub tombstoned: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RebuildStats {
+    pub entities: usize,
+    pub tombstoned: usize,
+    pub links: usize,
+}
+
+/// An open partition. The daemon holds exactly one `Partition` per brain
+/// and shares it across sessions; the connection mutex serializes SQLite
+/// access (writers are additionally serialized by the daemon's per-brain
+/// write mutex, one level up).
+pub struct Partition {
+    dir: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl fmt::Debug for Partition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Partition").field("dir", &self.dir).finish()
+    }
+}
+
+impl Partition {
+    /// Create a new partition directory with a fresh state.sqlite carrying
+    /// the manifest. Refuses a directory that already holds a partition.
+    pub fn create(dir: &Path, manifest: &Manifest) -> Result<Self> {
+        let state_path = dir.join(STATE_DB);
+        if state_path.exists() {
+            return Err(StoreError::AlreadyExists(dir.display().to_string()));
+        }
+        std::fs::create_dir_all(dir)?;
+        let conn = Connection::open(&state_path)?;
+        schema::init_state(&conn, &state_path.display().to_string())?;
+        let p = Partition {
+            dir: dir.to_path_buf(),
+            conn: Mutex::new(conn),
+        };
+        p.write_manifest(manifest)?;
+        Ok(p)
+    }
+
+    /// Open an existing partition. Never mutates: there is no crash repair
+    /// because nothing tears (DESIGN-v1 §2).
+    pub fn open(dir: &Path) -> Result<Self> {
+        let state_path = dir.join(STATE_DB);
+        if !state_path.is_file() {
+            return Err(StoreError::NotAPartition(dir.display().to_string()));
+        }
+        let conn = Connection::open(&state_path)?;
+        schema::init_state(&conn, &state_path.display().to_string())?;
+        let p = Partition {
+            dir: dir.to_path_buf(),
+            conn: Mutex::new(conn),
+        };
+        p.manifest()?; // validate completeness on open — refuse a hollow partition loudly
+        Ok(p)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn lance_dir(&self) -> PathBuf {
+        self.dir.join(LANCE_DIR)
+    }
+
+    fn invalid(&self, detail: impl Into<String>) -> StoreError {
+        StoreError::InvalidManifest {
+            path: self.dir.join(STATE_DB).display().to_string(),
+            detail: detail.into(),
+        }
+    }
+
+    // ── manifest ────────────────────────────────────────────────────────
+
+    fn write_manifest(&self, m: &Manifest) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut put = tx.prepare(
+                "INSERT INTO manifest (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?;
+            let pairs: Vec<(&str, String)> = vec![
+                ("schema_version", schema::STATE_SCHEMA_VERSION.to_string()),
+                ("brain", m.brain.clone()),
+                ("description", m.description.clone()),
+                ("scope", m.scope.to_string()),
+                ("parent", m.parent.clone().unwrap_or_default()),
+                ("model", m.model.clone()),
+                ("model_revision", m.model_revision.clone()),
+                ("model_dim", m.model_dim.to_string()),
+                ("pinned", if m.pinned { "1" } else { "0" }.to_string()),
+                (
+                    "default_window_days",
+                    m.default_window_days
+                        .map(|d| d.to_string())
+                        .unwrap_or_default(),
+                ),
+                ("created_at", m.created_at.to_rfc3339()),
+            ];
+            for (k, v) in pairs {
+                put.execute(params![k, v])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn manifest_get(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT value FROM manifest WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    fn manifest_require(&self, key: &str) -> Result<String> {
+        self.manifest_get(key)?
+            .ok_or_else(|| self.invalid(format!("missing manifest key {key:?}")))
+    }
+
+    pub fn manifest(&self) -> Result<Manifest> {
+        let parent = self.manifest_require("parent")?;
+        let window = self.manifest_require("default_window_days")?;
+        Ok(Manifest {
+            brain: self.manifest_require("brain")?,
+            description: self.manifest_require("description")?,
+            scope: self.manifest_require("scope")?.parse()?,
+            parent: (!parent.is_empty()).then_some(parent),
+            model: self.manifest_require("model")?,
+            model_revision: self.manifest_require("model_revision")?,
+            model_dim: self
+                .manifest_require("model_dim")?
+                .parse()
+                .map_err(|e| self.invalid(format!("model_dim: {e}")))?,
+            pinned: self.manifest_require("pinned")? == "1",
+            default_window_days: if window.is_empty() {
+                None
+            } else {
+                Some(
+                    window
+                        .parse()
+                        .map_err(|e| self.invalid(format!("default_window_days: {e}")))?,
+                )
+            },
+            created_at: DateTime::parse_from_rfc3339(&self.manifest_require("created_at")?)
+                .map_err(|e| self.invalid(format!("created_at: {e}")))?
+                .with_timezone(&Utc),
+        })
+    }
+
+    fn manifest_set(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO manifest (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_description(&self, description: &str) -> Result<()> {
+        self.manifest_set("description", description)
+    }
+
+    pub fn set_pinned(&self, pinned: bool) -> Result<()> {
+        self.manifest_set("pinned", if pinned { "1" } else { "0" })
+    }
+
+    pub fn set_default_window_days(&self, days: Option<u32>) -> Result<()> {
+        self.manifest_set(
+            "default_window_days",
+            &days.map(|d| d.to_string()).unwrap_or_default(),
+        )
+    }
+
+    /// The Lance dataset version the derived indexes were built against
+    /// (freshness stamp — DESIGN-v1 §3).
+    pub fn lance_version(&self) -> Result<Option<u64>> {
+        self.manifest_get("lance_version")?
+            .filter(|v| !v.is_empty())
+            .map(|v| v.parse())
+            .transpose()
+            .map_err(|e| self.invalid(format!("lance_version: {e}")))
+    }
+
+    pub fn set_lance_version(&self, v: u64) -> Result<()> {
+        self.manifest_set("lance_version", &v.to_string())
+    }
+
+    // ── derived indexes: shadow + link_index ────────────────────────────
+
+    /// Apply one version's index update (the write path's step 4, and the
+    /// incremental catch-up's unit). Idempotent under replay: a `rev` at or
+    /// below the current one with the same version id is a no-op; the same
+    /// `rev` under a DIFFERENT version id is a corruption signal, refused.
+    pub fn apply_version(&self, meta: &VersionMeta) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        apply_version_tx(&tx, meta)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Rebuild shadow + link_index from a full scan of record versions,
+    /// stamping the Lance version they came from. Equivalent to replaying
+    /// every version through [`Partition::apply_version`] in any order.
+    pub fn rebuild_indexes<I>(&self, scan: I, lance_version: Option<u64>) -> Result<RebuildStats>
+    where
+        I: IntoIterator<Item = VersionMeta>,
+    {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM shadow", [])?;
+        tx.execute("DELETE FROM link_index", [])?;
+        for meta in scan {
+            apply_version_tx(&tx, &meta)?;
+        }
+        if let Some(v) = lance_version {
+            tx.execute(
+                "INSERT INTO manifest (key, value) VALUES ('lance_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![v.to_string()],
+            )?;
+        }
+        let stats = RebuildStats {
+            entities: tx.query_row("SELECT COUNT(*) FROM shadow", [], |r| r.get::<_, i64>(0))?
+                as usize,
+            tombstoned: tx.query_row(
+                "SELECT COUNT(*) FROM shadow WHERE tombstoned = 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? as usize,
+            links: tx.query_row("SELECT COUNT(*) FROM link_index", [], |r| {
+                r.get::<_, i64>(0)
+            })? as usize,
+        };
+        tx.commit()?;
+        Ok(stats)
+    }
+
+    /// Resolve an id to its shadow entry, falling back to the migration
+    /// alias table so v0-era refs keep resolving (DESIGN-v1 §11).
+    pub fn resolve(&self, id: &str) -> Result<Option<ShadowEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let direct = shadow_get(&conn, id)?;
+        if direct.is_some() {
+            return Ok(direct);
+        }
+        let aliased: Option<String> = conn
+            .query_row(
+                "SELECT entity_id FROM aliases WHERE old_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match aliased {
+            Some(entity) => shadow_get(&conn, &entity),
+            None => Ok(None),
+        }
+    }
+
+    /// Entities whose current version links to `to_ref` — the backlink leads.
+    pub fn backlinks(&self, to_ref: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT from_entity, rel FROM link_index WHERE to_ref = ?1 ORDER BY from_entity",
+        )?;
+        let rows = stmt.query_map(params![to_ref], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.map(|r| Ok(r?)).collect()
+    }
+
+    pub fn add_alias(&self, old_id: &str, entity_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO aliases (old_id, entity_id) VALUES (?1, ?2)
+             ON CONFLICT(old_id) DO UPDATE SET entity_id = excluded.entity_id",
+            params![old_id, entity_id],
+        )?;
+        Ok(())
+    }
+
+    /// Live (non-tombstoned) entity count — the catalog's record_count.
+    pub fn live_entity_count(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM shadow WHERE tombstoned = 0",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? as usize)
+    }
+
+    pub fn item_count(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    // ── feedback → utility ──────────────────────────────────────────────
+
+    pub fn record_feedback(
+        &self,
+        entity_id: &str,
+        outcome: Outcome,
+        actor: &str,
+        note: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO feedback (entity_id, outcome, at, actor, note)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                entity_id,
+                outcome.to_string(),
+                Utc::now().to_rfc3339(),
+                actor,
+                note
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Utility term for the §5.3 blend: saturating tanh fold of feedback
+    /// events (used +1, misleading −2, stale −1) — DESIGN-v1 §11.
+    pub fn utility(&self, entity_id: &str) -> Result<f32> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT outcome FROM feedback WHERE entity_id = ?1")?;
+        let mut sum = 0.0f32;
+        let rows = stmt.query_map(params![entity_id], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            sum += row?.parse::<Outcome>()?.weight();
+        }
+        Ok(sum.tanh())
+    }
+}
+
+fn shadow_get(conn: &Connection, entity_id: &str) -> Result<Option<ShadowEntry>> {
+    Ok(conn
+        .query_row(
+            "SELECT entity_id, current_version_id, current_rev, tombstoned
+             FROM shadow WHERE entity_id = ?1",
+            params![entity_id],
+            |r| {
+                Ok(ShadowEntry {
+                    entity_id: r.get(0)?,
+                    current_version_id: r.get(1)?,
+                    current_rev: r.get(2)?,
+                    tombstoned: r.get::<_, i64>(3)? != 0,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Newest-wins fold of one version into shadow + link_index, inside the
+/// caller's transaction. Order-independent: replaying versions in any order
+/// converges on max(rev) per entity.
+fn apply_version_tx(tx: &Connection, meta: &VersionMeta) -> Result<()> {
+    let current = shadow_get(tx, &meta.entity_id)?;
+    if let Some(cur) = &current {
+        if cur.current_rev == meta.rev && cur.current_version_id != meta.version_id {
+            return Err(StoreError::RevConflict {
+                entity_id: meta.entity_id.clone(),
+                rev: meta.rev,
+                existing: cur.current_version_id.clone(),
+                incoming: meta.version_id.clone(),
+            });
+        }
+        if cur.current_rev >= meta.rev {
+            return Ok(()); // stale or idempotent replay
+        }
+    }
+    tx.execute(
+        "INSERT INTO shadow (entity_id, current_version_id, current_rev, tombstoned)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(entity_id) DO UPDATE SET
+           current_version_id = excluded.current_version_id,
+           current_rev = excluded.current_rev,
+           tombstoned = excluded.tombstoned",
+        params![
+            meta.entity_id,
+            meta.version_id,
+            meta.rev,
+            meta.tombstone as i64
+        ],
+    )?;
+    // link_index reflects the CURRENT version only; a tombstone clears it.
+    tx.execute(
+        "DELETE FROM link_index WHERE from_entity = ?1",
+        params![meta.entity_id],
+    )?;
+    if !meta.tombstone {
+        let mut put = tx.prepare(
+            "INSERT OR IGNORE INTO link_index (from_entity, rel, to_ref) VALUES (?1, ?2, ?3)",
+        )?;
+        for (rel, to_ref) in &meta.links {
+            put.execute(params![meta.entity_id, rel, to_ref])?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(brain: &str) -> Manifest {
+        Manifest {
+            brain: brain.to_string(),
+            description: format!("test brain {brain}"),
+            scope: Scope::Project,
+            parent: None,
+            model: "BAAI/bge-m3".to_string(),
+            model_revision: "abc123".to_string(),
+            model_dim: 1024,
+            pinned: false,
+            default_window_days: Some(90),
+            created_at: Utc::now(),
+        }
+    }
+
+    fn meta(entity: &str, version: &str, rev: i64) -> VersionMeta {
+        VersionMeta {
+            entity_id: entity.to_string(),
+            version_id: version.to_string(),
+            rev,
+            tombstone: false,
+            links: vec![],
+        }
+    }
+
+    #[test]
+    fn create_open_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alpha");
+        let m = manifest("alpha");
+        Partition::create(&path, &m).unwrap();
+        let p = Partition::open(&path).unwrap();
+        let got = p.manifest().unwrap();
+        assert_eq!(got.brain, "alpha");
+        assert_eq!(got.scope, Scope::Project);
+        assert_eq!(got.default_window_days, Some(90));
+        assert_eq!(got.model_dim, 1024);
+        assert!(!got.pinned);
+    }
+
+    #[test]
+    fn double_create_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alpha");
+        Partition::create(&path, &manifest("alpha")).unwrap();
+        let err = Partition::create(&path, &manifest("alpha")).unwrap_err();
+        assert!(matches!(err, StoreError::AlreadyExists(_)), "{err}");
+    }
+
+    #[test]
+    fn open_non_partition_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = Partition::open(dir.path()).unwrap_err();
+        assert!(matches!(err, StoreError::NotAPartition(_)), "{err}");
+    }
+
+    #[test]
+    fn newest_wins_in_any_replay_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
+        // Apply out of order: rev 3, then 1, then 2.
+        p.apply_version(&meta("e1", "v3", 3)).unwrap();
+        p.apply_version(&meta("e1", "v1", 1)).unwrap();
+        p.apply_version(&meta("e1", "v2", 2)).unwrap();
+        let s = p.resolve("e1").unwrap().unwrap();
+        assert_eq!(s.current_version_id, "v3");
+        assert_eq!(s.current_rev, 3);
+        assert!(!s.tombstoned);
+    }
+
+    #[test]
+    fn same_rev_different_version_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
+        p.apply_version(&meta("e1", "v1", 1)).unwrap();
+        p.apply_version(&meta("e1", "v1", 1)).unwrap(); // idempotent replay ok
+        let err = p.apply_version(&meta("e1", "vX", 1)).unwrap_err();
+        assert!(matches!(err, StoreError::RevConflict { .. }), "{err}");
+    }
+
+    #[test]
+    fn tombstone_clears_links_and_marks_shadow() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
+        let mut v1 = meta("e1", "v1", 1);
+        v1.links = vec![("supports".into(), "other:e9".into())];
+        p.apply_version(&v1).unwrap();
+        assert_eq!(p.backlinks("other:e9").unwrap().len(), 1);
+
+        let mut tomb = meta("e1", "v2", 2);
+        tomb.tombstone = true;
+        p.apply_version(&tomb).unwrap();
+        let s = p.resolve("e1").unwrap().unwrap();
+        assert!(s.tombstoned);
+        assert!(p.backlinks("other:e9").unwrap().is_empty());
+        assert_eq!(p.live_entity_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn links_reflect_current_version_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
+        let mut v1 = meta("e1", "v1", 1);
+        v1.links = vec![("supports".into(), "x:a".into())];
+        let mut v2 = meta("e1", "v2", 2);
+        v2.links = vec![("supports".into(), "x:b".into())];
+        p.apply_version(&v1).unwrap();
+        p.apply_version(&v2).unwrap();
+        assert!(p.backlinks("x:a").unwrap().is_empty());
+        assert_eq!(p.backlinks("x:b").unwrap().len(), 1);
+        // Stale replay of v1 must not resurrect its links.
+        p.apply_version(&v1).unwrap();
+        assert!(p.backlinks("x:a").unwrap().is_empty());
+    }
+
+    #[test]
+    fn rebuild_equals_incremental_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
+        let mut versions = vec![
+            meta("e1", "v1", 1),
+            meta("e1", "v2", 2),
+            meta("e2", "w1", 1),
+        ];
+        versions[1].links = vec![("depends_on".into(), "x:q".into())];
+        let mut tomb = meta("e3", "t2", 2);
+        tomb.tombstone = true;
+        versions.push(meta("e3", "t1", 1));
+        versions.push(tomb);
+
+        for v in &versions {
+            p.apply_version(v).unwrap();
+        }
+        let incremental = (
+            p.resolve("e1").unwrap(),
+            p.resolve("e2").unwrap(),
+            p.resolve("e3").unwrap(),
+            p.backlinks("x:q").unwrap(),
+        );
+
+        // Rebuild from the same scan, reversed to prove order independence.
+        versions.reverse();
+        let stats = p.rebuild_indexes(versions, Some(42)).unwrap();
+        assert_eq!(stats.entities, 3);
+        assert_eq!(stats.tombstoned, 1);
+        assert_eq!(stats.links, 1);
+        assert_eq!(p.lance_version().unwrap(), Some(42));
+        let rebuilt = (
+            p.resolve("e1").unwrap(),
+            p.resolve("e2").unwrap(),
+            p.resolve("e3").unwrap(),
+            p.backlinks("x:q").unwrap(),
+        );
+        assert_eq!(incremental, rebuilt);
+    }
+
+    #[test]
+    fn alias_resolution_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
+        p.apply_version(&meta("e-new", "v1", 1)).unwrap();
+        p.add_alias("old-v0-id", "e-new").unwrap();
+        let s = p.resolve("old-v0-id").unwrap().unwrap();
+        assert_eq!(s.entity_id, "e-new");
+        assert!(p.resolve("never-existed").unwrap().is_none());
+    }
+
+    #[test]
+    fn feedback_folds_into_saturating_utility() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
+        assert_eq!(p.utility("e1").unwrap(), 0.0);
+        p.record_feedback("e1", Outcome::Used, "test", None)
+            .unwrap();
+        let one = p.utility("e1").unwrap();
+        assert!((one - 1.0f32.tanh()).abs() < 1e-6);
+        p.record_feedback("e1", Outcome::Misleading, "test", Some("wrong"))
+            .unwrap();
+        let net = p.utility("e1").unwrap();
+        assert!((net - (-1.0f32).tanh()).abs() < 1e-6);
+        // Saturation: any number of events stays bounded in [-1, 1].
+        for _ in 0..50 {
+            p.record_feedback("e1", Outcome::Misleading, "test", None)
+                .unwrap();
+        }
+        let saturated = p.utility("e1").unwrap();
+        assert!((-1.0..=1.0).contains(&saturated));
+    }
+
+    #[test]
+    fn unknown_vocab_is_refused() {
+        assert!("weird".parse::<Outcome>().is_err());
+        assert!("global".parse::<Scope>().is_err());
+    }
+
+    #[test]
+    fn lance_version_stamp_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
+        assert_eq!(p.lance_version().unwrap(), None);
+        p.set_lance_version(7).unwrap();
+        assert_eq!(p.lance_version().unwrap(), Some(7));
+    }
+}

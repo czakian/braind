@@ -74,6 +74,16 @@ CREATE TABLE feedback (
 );
 CREATE INDEX idx_feedback_entity ON feedback(entity_id);
 
+-- Write-intent markers (DESIGN-v1 §8): recorded before a version's chunk
+-- rows are appended, cleared in the same transaction that updates the
+-- derived indexes. A leftover row identifies a crashed write's orphan
+-- chunks exactly, so open/catch-up deletes them by version_id.
+CREATE TABLE pending_writes (
+  version_id TEXT PRIMARY KEY,
+  entity_id  TEXT NOT NULL,
+  at         TEXT NOT NULL
+);
+
 -- Migration-written, durable (NOT derivable from v1 data): v0 record ids
 -- that collapsed into an entity; ref resolution falls back to this.
 CREATE TABLE aliases (
@@ -136,32 +146,55 @@ fn user_version(conn: &Connection) -> Result<i32> {
     Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
 }
 
-fn migrate(conn: &Connection, path: &str, ddl: &str, supported: i32) -> Result<()> {
-    apply_pragmas(conn)?;
+/// Shared version-gate. The user_version read happens BEFORE any pragma so
+/// the check itself never mutates a foreign database (`journal_mode = WAL`
+/// would). `create_if_empty` distinguishes the create path (version 0 gets
+/// the full DDL, transactionally — a crash mid-init rolls back to an empty
+/// database instead of stranding half a schema under user_version 0) from
+/// the open path (version 0 means "not one of ours": refused untouched).
+fn ensure(
+    conn: &Connection,
+    path: &str,
+    ddl: &str,
+    supported: i32,
+    create_if_empty: bool,
+) -> Result<()> {
     let found = user_version(conn)?;
-    if found == supported {
-        return Ok(());
-    }
-    if found > supported {
-        return Err(StoreError::SchemaTooNew {
+    match found {
+        0 if create_if_empty => {
+            apply_pragmas(conn)?;
+            conn.execute_batch(&format!(
+                "BEGIN;\n{ddl}\nPRAGMA user_version = {supported};\nCOMMIT;"
+            ))?;
+            Ok(())
+        }
+        0 => Err(StoreError::NotAPartition(path.to_string())),
+        v if v == supported => apply_pragmas(conn),
+        v if v > supported => Err(StoreError::SchemaTooNew {
             path: path.to_string(),
-            found,
+            found: v,
             supported,
-        });
+        }),
+        // Future stepwise migrations (1 -> 2, ...) land here, on an
+        // explicit migration path — never as a side effect of open.
+        v => unreachable!("no migration path from schema v{v}"),
     }
-    if found == 0 {
-        conn.execute_batch(ddl)?;
-        conn.pragma_update(None, "user_version", supported)?;
-        return Ok(());
-    }
-    // Future stepwise migrations (1 -> 2, ...) land here.
-    unreachable!("no migration path from state schema v{found}");
 }
 
+/// Create-path initialization: builds the full schema on a fresh database.
 pub fn init_state(conn: &Connection, path: &str) -> Result<()> {
-    migrate(conn, path, STATE_DDL, STATE_SCHEMA_VERSION)
+    ensure(conn, path, STATE_DDL, STATE_SCHEMA_VERSION, true)
 }
 
+/// Open-path validation: never mutates. An uninitialized or foreign
+/// database (user_version 0) is refused as not-a-partition, untouched.
+pub fn check_state(conn: &Connection, path: &str) -> Result<()> {
+    ensure(conn, path, STATE_DDL, STATE_SCHEMA_VERSION, false)
+}
+
+/// The catalog is create-or-open: it lives at a fixed path under the
+/// braind home and is derived data (rebuildable by rescan), so
+/// initializing an empty file there is always correct.
 pub fn init_catalog(conn: &Connection, path: &str) -> Result<()> {
-    migrate(conn, path, CATALOG_DDL, CATALOG_SCHEMA_VERSION)
+    ensure(conn, path, CATALOG_DDL, CATALOG_SCHEMA_VERSION, true)
 }

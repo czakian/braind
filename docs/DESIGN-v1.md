@@ -263,6 +263,16 @@ CREATE TABLE feedback (
   note      TEXT
 );
 
+-- Write-intent markers (§8): recorded before a version's chunk rows are
+-- appended, cleared in the same transaction that updates the derived
+-- indexes. A leftover row identifies a crashed write's orphan chunks
+-- exactly, so open/catch-up deletes them by version_id.
+CREATE TABLE pending_writes (
+  version_id TEXT PRIMARY KEY,
+  entity_id  TEXT NOT NULL,
+  at         TEXT NOT NULL
+);
+
 -- Migration-written, durable (NOT derivable from v1 data): v0 record ids
 -- that collapsed into an entity; ref resolution falls back to this so
 -- external `brain:ulid` refs (memories, docs) still resolve.
@@ -442,20 +452,31 @@ Everything after Lance candidate fetch is the surviving v0 code in
 `brain-embed/retrieval.rs`, minus the in-memory corpus index.
 
 **learn pipeline — ordered so the `records` append is the publication
-point:** take the brain's in-process write mutex → chunk → embed
-(isolation semantics per §5) → **(1)** append `chunks` rows → **(2)**
-append the `records` row (`rev` = shadow rev + 1) — the version now
-exists → **(3)** delete the shadowed prior version's `chunks` rows →
-**(4)** update `shadow` + `link_index` + manifest `lance_version` in one
-SQLite transaction → release. The write is immediately visible to every
-session (shared handles, §2). Lance commits are atomic per table, not
-across tables, so crash windows are made harmless by the ordering: dying
-after (1) leaves orphan chunks whose version is absent from `records` —
-invisible to every read path, swept at compaction; dying after (2)
-leaves the old version's chunks searchable until the freshness check
-runs the residual shadow filter's cleanup; dying after (3) leaves stale
-derived indexes that the `lance_version` mismatch heals on next open.
-No ordering loses data or publishes a chunkless current version.
+point:** take the brain's in-process write mutex → derive `rev` from
+`records.lance` (max rev for the entity, read from the **authoritative
+table** — never from the shadow cache, which a prior partial failure
+could have left one step behind) → chunk → embed (isolation semantics
+per §5) → **(0)** record a write intent — a `pending_writes` row keyed
+by the new version_id — in state.sqlite → **(1)** append `chunks` rows →
+**(2)** append the `records` row — the version now exists → **(3)**
+delete the shadowed prior version's `chunks` rows → **(4)** update
+`shadow` + `link_index` + manifest `lance_version` and clear the intent
+in one SQLite transaction → release. The write is immediately visible to
+every session (shared handles, §2). Lance commits are atomic per table,
+not across tables; the ordering plus the intent marker makes every
+window harmless: dying after (1) leaves orphan chunks that never
+surface (no `records` row), and the leftover intent identifies them
+*exactly*, so open/catch-up deletes them by version_id instead of
+letting repeated interrupted writes occupy top-K candidate slots until
+an optional compaction; dying after (2) leaves the old version's chunks
+searchable until catch-up completes the delete; dying after (3) leaves
+stale derived indexes that the `lance_version` mismatch heals on next
+open. If a post-publication step — (3) or (4) — errors *without killing
+the daemon*, the writer runs inline catch-up for that entity before
+releasing the mutex, and poisons the partition handle (further writes
+refuse until reopen) if the catch-up itself fails — so a subsequent
+write can never mint a duplicate `rev`. No path loses data or publishes
+a chunkless current version.
 
 ## 9. Removed, and why
 
@@ -519,8 +540,10 @@ first if version churn bites.
 
 - ColBERT matrices stored **f16** (space halves; MaxSim delta negligible).
 - **Flat scan** below ~50k chunks; IVF at compaction beyond that.
-- Ledger `status` vocabulary is closed at six values; `item_type` is a
-  free slug; `data` JSON is the escape hatch until a field earns a column.
+- Ledger `status` vocabulary is closed at five values (`open`,
+  `in_progress`, `blocked`, `done`, `dropped` — readiness is derived,
+  never stored); `item_type` is a free slug; `data` JSON is the escape
+  hatch until a field earns a column.
 - Plan = its own brain partition (scope `plan`, parent = project brain):
   retiring a plan drops its ledger *and* its vector space together.
 - No `suggest_brains` replacement in v1.0 — `discover` + descriptions

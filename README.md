@@ -58,10 +58,11 @@ The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)):
 
 ## Development
 
-Build prerequisite: `protoc` (the lance crates generate prost code at
-build time) — any protobuf ≥ 3 works, e.g. `~/.local/bin/protoc` from a
-[protobuf release](https://github.com/protocolbuffers/protobuf/releases);
-set `PROTOC=` if it's not on PATH.
+Build prerequisite: `protoc` **≥ 3.12** (the lance crates generate prost
+code at build time and their protos use proto3 `optional`) — install the
+binary + `include/` tree from a
+[protobuf release](https://github.com/protocolbuffers/protobuf/releases)
+into `~/.local`; set `PROTOC=` if it's not on PATH.
 
 `cargo test --workspace` · `cargo clippy --workspace --all-targets` ·
 candle: `cargo test -p brain-embed --features candle -- --ignored --test-threads=1`

@@ -178,7 +178,9 @@ impl Partition {
         Ok(p)
     }
 
-    /// Open an existing partition. Never mutates: there is no crash repair
+    /// Open an existing partition. Never mutates: an uninitialized or
+    /// foreign SQLite file is refused untouched (`check_state` reads the
+    /// version before applying any pragma), and there is no crash repair
     /// because nothing tears (DESIGN-v1 §2).
     pub fn open(dir: &Path) -> Result<Self> {
         let state_path = dir.join(STATE_DB);
@@ -186,7 +188,7 @@ impl Partition {
             return Err(StoreError::NotAPartition(dir.display().to_string()));
         }
         let conn = Connection::open(&state_path)?;
-        schema::init_state(&conn, &state_path.display().to_string())?;
+        schema::check_state(&conn, &state_path.display().to_string())?;
         let p = Partition {
             dir: dir.to_path_buf(),
             conn: Mutex::new(conn),
@@ -276,7 +278,15 @@ impl Partition {
                 .manifest_require("model_dim")?
                 .parse()
                 .map_err(|e| self.invalid(format!("model_dim: {e}")))?,
-            pinned: self.manifest_require("pinned")? == "1",
+            pinned: match self.manifest_require("pinned")?.as_str() {
+                "1" => true,
+                "0" => false,
+                other => {
+                    // Pinning decides window bypass — a typo silently read
+                    // as false would quietly age out a curated brain.
+                    return Err(self.invalid(format!("pinned: expected 0|1, got {other:?}")));
+                }
+            },
             default_window_days: if window.is_empty() {
                 None
             } else {
@@ -356,15 +366,44 @@ impl Partition {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM shadow", [])?;
         tx.execute("DELETE FROM link_index", [])?;
+        // Conflict detection must be order-independent: a duplicate rev
+        // hiding behind an already-applied newer rev would slip past the
+        // shadow-based check in apply_version_tx, so a full rebuild tracks
+        // every (entity, rev) -> version mapping it has seen.
+        let mut seen: std::collections::HashMap<(String, i64), String> =
+            std::collections::HashMap::new();
         for meta in scan {
+            match seen.entry((meta.entity_id.clone(), meta.rev)) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    if e.get() != &meta.version_id {
+                        return Err(StoreError::RevConflict {
+                            entity_id: meta.entity_id.clone(),
+                            rev: meta.rev,
+                            existing: e.get().clone(),
+                            incoming: meta.version_id.clone(),
+                        });
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(meta.version_id.clone());
+                }
+            }
             apply_version_tx(&tx, &meta)?;
         }
-        if let Some(v) = lance_version {
-            tx.execute(
-                "INSERT INTO manifest (key, value) VALUES ('lance_version', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![v.to_string()],
-            )?;
+        match lance_version {
+            Some(v) => {
+                tx.execute(
+                    "INSERT INTO manifest (key, value) VALUES ('lance_version', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![v.to_string()],
+                )?;
+            }
+            // An unstamped rebuild must not leave an earlier stamp lying:
+            // the freshness check would treat unknown-provenance indexes
+            // as aligned with that stale version.
+            None => {
+                tx.execute("DELETE FROM manifest WHERE key = 'lance_version'", [])?;
+            }
         }
         let stats = RebuildStats {
             entities: tx.query_row("SELECT COUNT(*) FROM shadow", [], |r| r.get::<_, i64>(0))?
@@ -421,6 +460,39 @@ impl Partition {
             params![old_id, entity_id],
         )?;
         Ok(())
+    }
+
+    // ── write-intent markers (DESIGN-v1 §8) ─────────────────────────────
+
+    /// Record intent before a version's chunk rows are appended. A crash
+    /// leaves the row behind, identifying the orphan chunks exactly.
+    pub fn begin_pending(&self, version_id: &str, entity_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO pending_writes (version_id, entity_id, at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(version_id) DO UPDATE SET at = excluded.at",
+            params![version_id, entity_id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_pending(&self, version_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM pending_writes WHERE version_id = ?1",
+            params![version_id],
+        )?;
+        Ok(())
+    }
+
+    /// Leftover intents from crashed writes: (version_id, entity_id).
+    /// The daemon's open/catch-up deletes these versions' chunk rows.
+    pub fn pending_writes(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT version_id, entity_id FROM pending_writes ORDER BY at")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.map(|r| Ok(r?)).collect()
     }
 
     /// Live (non-tombstoned) entity count — the catalog's record_count.
@@ -748,5 +820,112 @@ mod tests {
         assert_eq!(p.lance_version().unwrap(), None);
         p.set_lance_version(7).unwrap();
         assert_eq!(p.lance_version().unwrap(), Some(7));
+    }
+
+    #[test]
+    fn open_refuses_foreign_sqlite_without_mutating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stray");
+        std::fs::create_dir_all(&path).unwrap();
+        // A foreign SQLite database: some other tool's file, user_version 0.
+        let foreign = Connection::open(path.join(STATE_DB)).unwrap();
+        foreign
+            .execute_batch("CREATE TABLE other_tool (x TEXT);")
+            .unwrap();
+        drop(foreign);
+
+        let err = Partition::open(&path).unwrap_err();
+        assert!(matches!(err, StoreError::NotAPartition(_)), "{err}");
+
+        // The refusal must not have initialized our schema into it.
+        let check = Connection::open(path.join(STATE_DB)).unwrap();
+        let v: i32 = check
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 0);
+        let manifest_exists: i64 = check
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='manifest'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(manifest_exists, 0, "open must not create tables");
+    }
+
+    #[test]
+    fn malformed_pinned_is_refused_not_defaulted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b");
+        Partition::create(&path, &manifest("b")).unwrap();
+        let raw = Connection::open(path.join(STATE_DB)).unwrap();
+        raw.execute(
+            "UPDATE manifest SET value = 'true' WHERE key = 'pinned'",
+            [],
+        )
+        .unwrap();
+        drop(raw);
+        let err = Partition::open(&path).unwrap_err();
+        assert!(matches!(err, StoreError::InvalidManifest { .. }), "{err}");
+    }
+
+    #[test]
+    fn unstamped_rebuild_clears_prior_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
+        p.rebuild_indexes(vec![meta("e1", "v1", 1)], Some(42))
+            .unwrap();
+        assert_eq!(p.lance_version().unwrap(), Some(42));
+        p.rebuild_indexes(vec![meta("e1", "v1", 1)], None).unwrap();
+        assert_eq!(
+            p.lance_version().unwrap(),
+            None,
+            "unknown-provenance indexes must not claim alignment with v42"
+        );
+    }
+
+    #[test]
+    fn rebuild_detects_rev_conflict_in_any_scan_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
+        // The conflict (two versions at rev 1) hides BEHIND rev 2 in this
+        // order — the shadow-based check alone would take the stale-replay
+        // path for both rev-1 rows and accept the corruption silently.
+        let scan = vec![
+            meta("e1", "v2", 2),
+            meta("e1", "v1a", 1),
+            meta("e1", "v1b", 1),
+        ];
+        let err = p.rebuild_indexes(scan, None).unwrap_err();
+        assert!(matches!(err, StoreError::RevConflict { .. }), "{err}");
+        // And in the front-loaded order too.
+        let scan = vec![
+            meta("e1", "v1a", 1),
+            meta("e1", "v1b", 1),
+            meta("e1", "v2", 2),
+        ];
+        let err = p.rebuild_indexes(scan, None).unwrap_err();
+        assert!(matches!(err, StoreError::RevConflict { .. }), "{err}");
+        // Duplicate identical rows stay idempotent.
+        let scan = vec![
+            meta("e1", "v1a", 1),
+            meta("e1", "v1a", 1),
+            meta("e1", "v2", 2),
+        ];
+        p.rebuild_indexes(scan, None).unwrap();
+    }
+
+    #[test]
+    fn pending_write_intents_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
+        assert!(p.pending_writes().unwrap().is_empty());
+        p.begin_pending("v9", "e1").unwrap();
+        assert_eq!(
+            p.pending_writes().unwrap(),
+            vec![("v9".to_string(), "e1".to_string())]
+        );
+        p.clear_pending("v9").unwrap();
+        assert!(p.pending_writes().unwrap().is_empty());
     }
 }

@@ -62,7 +62,6 @@ impl Catalog {
     pub fn rescan(&self, brains_dir: &Path) -> Result<ScanReport> {
         let mut report = ScanReport::default();
         let now = Utc::now().to_rfc3339();
-        let mut seen: Vec<String> = Vec::new();
 
         let entries = match std::fs::read_dir(brains_dir) {
             Ok(rd) => rd.collect::<std::io::Result<Vec<_>>>()?,
@@ -70,6 +69,12 @@ impl Catalog {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };
+
+        // Every directory that is PRESENT, whether or not it opened: a
+        // transient failure (lock, permissions, half-finished copy) must
+        // keep its existing catalog row, never delete it — only a missing
+        // directory removes a brain from discovery.
+        let mut present: Vec<String> = Vec::new();
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -79,6 +84,7 @@ impl Catalog {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
+            present.push(name.clone());
             let summary = Partition::open(&dir).and_then(|p| {
                 let m = p.manifest()?;
                 let records = p.live_entity_count()?;
@@ -122,7 +128,6 @@ impl Catalog {
                             now,
                         ],
                     )?;
-                    seen.push(name);
                     report.scanned += 1;
                 }
                 Err(e) => {
@@ -132,12 +137,13 @@ impl Catalog {
             }
         }
 
-        // Drop rows whose directories are gone (rm + rescan = delete).
+        // Drop rows whose directories are GONE (rm + rescan = delete) —
+        // present-but-skipped directories keep their existing rows.
         let stale: Vec<String> = {
             let mut stmt = tx.prepare("SELECT name FROM brains")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             rows.filter_map(|r| r.ok())
-                .filter(|n| !seen.contains(n))
+                .filter(|n| !present.contains(n))
                 .collect()
         };
         for name in &stale {
@@ -255,6 +261,27 @@ mod tests {
         let report = catalog.rescan(&brains).unwrap();
         assert_eq!(report.removed, vec!["alpha".to_string()]);
         assert!(catalog.get("alpha").unwrap().is_none());
+    }
+
+    #[test]
+    fn transiently_unopenable_partition_keeps_its_row() {
+        let home = tempfile::tempdir().unwrap();
+        let brains = home.path().join("brains");
+        let catalog = Catalog::open(&home.path().join("catalog.sqlite")).unwrap();
+        Partition::create(&brains.join("alpha"), &manifest("alpha", false)).unwrap();
+        catalog.rescan(&brains).unwrap();
+        assert!(catalog.get("alpha").unwrap().is_some());
+
+        // Corrupt the state db: the directory is still PRESENT, so the
+        // brain must stay discoverable — skipped, never removed.
+        std::fs::write(brains.join("alpha").join("state.sqlite"), b"garbage").unwrap();
+        let report = catalog.rescan(&brains).unwrap();
+        assert_eq!(report.skipped, vec!["alpha".to_string()]);
+        assert!(report.removed.is_empty());
+        assert!(
+            catalog.get("alpha").unwrap().is_some(),
+            "transient open failure must not delete the catalog row"
+        );
     }
 
     #[test]

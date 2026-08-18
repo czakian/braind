@@ -12,7 +12,7 @@ dispatch-contract guard).
 > retired (see the repo README); the v1 daemon (thin, one per host,
 > SQLite + Lance partitions) is forthcoming. Sessions will ride the MCP
 > transport's own `Mcp-Session-Id`, so the v0 static-header workaround and
-> SessionStart bootstrap hook do not return — `attach_brains` binds each
+> SessionStart bootstrap hook do not return — `braind:attach` binds each
 > session's merged search space directly. Until it lands, the stubs'
 > embedded fallback playbooks still document each verb's protocol.
 

@@ -79,12 +79,16 @@ owns its own WAL.
 
 ## 3. Identity, versions, shadowing
 
-Every record has two ids, both ULIDs:
+Every record has two ids (ULIDs) and an explicit order key:
 
 - **`entity_id`** — stable across the record's whole life. Assigned at
   first `learn`, shared by every later revision and by the tombstone.
-- **`version_id`** — unique per write; ULIDs are time-ordered, so
-  *newest-wins is a max() over version_id within an entity*.
+- **`version_id`** — unique per write. ULIDs are *not* the ordering key:
+  their timestamp is millisecond-granular, so same-ms writes (rapid
+  revisions, bulk migration) would make `max(version_id)` ambiguous.
+- **`rev`** — a per-entity integer revision counter (1, 2, 3, …),
+  assigned under the brain's write mutex. *Newest-wins is `max(rev)`
+  within an entity* — deterministic and human-readable.
 
 **All mutation verbs become appends:**
 
@@ -95,12 +99,14 @@ Every record has two ids, both ULIDs:
 | `feedback` (rides `relearn {ref, outcome}`) | append a row to `state.sqlite feedback`; folded into the utility term at read time — records are never touched |
 
 **The shadow index** (`state.sqlite shadow`) maps `entity_id → (current
-version_id, tombstoned)`. It is *derived*: rebuildable by a single scan of
-`records.lance` (group by entity, max version). `think` applies it as a
-post-filter; `expand`/`relearn`/`forget` use it to resolve refs. It exists
-so Lance stays pure-append (no `is_current` flag mutation) while reads stay
-exact. Freshness: state.sqlite stores the Lance dataset version it was
-built against; a mismatch on open triggers an incremental catch-up scan.
+version_id, current rev, tombstoned)`. It is *derived*: rebuildable by a
+single scan of `records.lance` (group by entity, max rev). `think`
+applies it as a residual post-filter (§8 — the searchable chunk set is
+already pruned to current versions, so this only covers the crash
+window); `expand`/`relearn`/`forget` use it to resolve refs. It exists so
+`records.lance` stays pure-append while reads stay exact. Freshness:
+state.sqlite stores the Lance dataset version it was built against; a
+mismatch on open triggers an incremental catch-up scan.
 
 ## 4. Time windows and pinning
 
@@ -126,17 +132,23 @@ is correct without it, just fatter.
 
 ## 5. Lance schemas (semantic plane)
 
-All tables append-only. `DIM` and the ColBERT dim come from the model pin
-in the brain manifest; **vectors from different models never mix** — a
-model migration is a rebuild of the Lance tables (nothing authoritative is
-lost; bodies re-embed).
+`records` is append-only history — the truth of the semantic plane.
+`chunks` and `state_index` are **searchable indexes of the current
+versions only**: a revision write deletes the shadowed version's chunk
+rows, and a description re-embed deletes the item's old projection
+(principled by "nothing authoritative in an index" — and it keeps stale
+versions from ever crowding a top-K pool; see §8). `DIM` and the ColBERT
+dim come from the model pin in the brain manifest; **vectors from
+different models never mix** — a model migration is a rebuild of the
+Lance tables (nothing authoritative is lost; bodies re-embed).
 
-**`records`** — one row per version:
+**`records`** — one row per version, never deleted outside compaction:
 
 | column | type | notes |
 |---|---|---|
 | entity_id | string | ULID, stable |
-| version_id | string | ULID, PK-ish, time-ordered |
+| version_id | string | ULID, unique per write (not the order key) |
+| rev | int64 | per-entity revision counter — **the order key**: newest-wins = max(rev) |
 | created_at | timestamp | version write time (windowing key) |
 | kind | string | closed vocab (fact, procedure, insight, decision, metric, episode, source, skill, persona) |
 | tier | string | `seed` \| `learned` |
@@ -152,8 +164,10 @@ lost; bodies re-embed).
 | tombstone | bool | tombstone versions retire the entity |
 | reason | string | why this version exists (required for revisions/tombstones) |
 
-**`chunks`** — one row per embedded chunk (the retrieval unit; the v0
-chunker is reused unchanged — ~300 tok, structure-aware, breadcrumbs):
+**`chunks`** — one row per embedded chunk of a **current** version (the
+retrieval unit; the v0 chunker is reused unchanged — ~300 tok,
+structure-aware, breadcrumbs). Revision writes delete the prior version's
+rows; tombstones delete the entity's rows:
 
 | column | type | notes |
 |---|---|---|
@@ -165,15 +179,17 @@ chunker is reused unchanged — ~300 tok, structure-aware, breadcrumbs):
 | colbert_tokens | int32 | row count of the matrix |
 | created_at, tier, kind | (denorm) | predicate pushdown for window/pin/filter |
 | topics, tags | list\<string\> (denorm) | filter pushdown |
+| confidence | float32 (denorm) | pushes `filter.min_confidence` into candidate selection — sound because confidence only changes via revision, so it is version-static |
 
-**`state_index`** — projections of ledger rows (§6):
+**`state_index`** — projections of ledger rows (§6); one row per item,
+the old row deleted whenever a description edit re-embeds:
 
 | column | type | notes |
 |---|---|---|
 | item_ref | string | `items:<id>` back-reference — **the row answers** |
 | text | string | the embedded description (stable part only) |
 | dense / colbert / colbert_tokens | as chunks | |
-| description_hash | string | re-embed only when the description changes |
+| description_hash | string | re-embed only when the description changes; envelope assembly cross-checks it as a residual staleness guard |
 | embedded_at | timestamp | |
 
 Search mode: **flat scan** until a partition exceeds ~50k chunks (v0's §4
@@ -204,8 +220,10 @@ CREATE TABLE items (
   item_type   TEXT NOT NULL,
   title       TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',   -- the (only) embedded part
+  -- No stored 'ready': readiness is DERIVED (deps done — the frontier
+  -- query), and storing it would invite drift between flag and fact.
   status      TEXT NOT NULL DEFAULT 'open'
-              CHECK (status IN ('open','ready','in_progress','blocked','done','dropped')),
+              CHECK (status IN ('open','in_progress','blocked','done','dropped')),
   priority    INTEGER NOT NULL DEFAULT 0,
   data        TEXT NOT NULL DEFAULT '{}', -- JSON escape hatch (typed fields win over time)
   created_at  TEXT NOT NULL,
@@ -245,10 +263,19 @@ CREATE TABLE feedback (
   note      TEXT
 );
 
+-- Migration-written, durable (NOT derivable from v1 data): v0 record ids
+-- that collapsed into an entity; ref resolution falls back to this so
+-- external `brain:ulid` refs (memories, docs) still resolve.
+CREATE TABLE aliases (
+  old_id    TEXT PRIMARY KEY,
+  entity_id TEXT NOT NULL
+);
+
 -- DERIVED (rebuildable by scanning knowledge.lance — never authoritative):
 CREATE TABLE shadow (
   entity_id          TEXT PRIMARY KEY,
   current_version_id TEXT NOT NULL,
+  current_rev        INTEGER NOT NULL,
   tombstoned         INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE link_index (                 -- backlinks + topic-neighbor leads
@@ -330,15 +357,21 @@ the session, composing its **merged search space** — `think` searches the
 union, `learn` targets the session's write brain, and explicit
 `brains`/`brain` args always override. This deletes v0's entire
 static-header apparatus: no custom `X-Braind-Session`, no SessionStart
-bootstrap hook injecting the attach set, no explicit-args-only fallback.
-Sessions are ephemeral process memory — idle ones expire, and a daemon
-restart simply means clients re-initialize and re-attach (nothing durable
-lives in a session).
+bootstrap hook injecting the attach set. Sessions are ephemeral process
+memory — idle ones expire, and a daemon restart simply means clients
+re-initialize and re-attach (nothing durable lives in a session).
 
-Sub-agent dispatch is unchanged in spirit: each sub-agent's MCP
-connection is its own session with its own attach set — **fresh session +
-search is the only dispatch model**; what's shared is the daemon's warm
-partitions, never conversational context.
+**The transport session is a *default scope*, not an isolation
+guarantee.** Claude Code sub-agents inherit the parent's MCP client — no
+fresh `initialize` — so a root session and its dispatched agents can
+share one `Mcp-Session-Id`, and an `attach` by one would reshape the
+space of all. The contract therefore is: interactive sessions lean on
+the transport-session attach set for convenience; **dispatched agents
+always pass explicit `brains`/`brain` args** (the braind-agent dispatch
+contract mandates it, and every tool honors explicit args over session
+state). Fresh session + search stays the only dispatch model; what's
+shared is the daemon's warm partitions, never conversational context —
+and never, implicitly, the parent's attach set.
 
 **The agent-facing API is eight skills; the wire API is nine MCP tools.**
 
@@ -395,23 +428,34 @@ the `sqlite3` CLI freely; agents go through the typed surface.
 
 **think pipeline (v1):** encode query (dense + ColBERT, `tokio::join!`) →
 per attached brain, Lance search on `chunks.dense` with pushed-down
-predicates (window ∪ pinned, kind/topics/tags) → union top-K → shadow
-post-filter (current versions only, no tombstoned entities) → parallel
-small-K search of `state_index` tables → MaxSim rerank (existing
-`Reranker`, f16 matrices decoded) → blend `0.7·z(MaxSim) + 0.1·conf +
-0.1·recency + 0.1·utility` (utility now derived from feedback events) →
-envelope assembly under token budget with cursor paging and leads from
-`link_index` + topic neighbors. Everything after Lance candidate fetch is
-the surviving v0 code in `brain-embed/retrieval.rs`, minus the in-memory
-corpus index.
+predicates (window ∪ pinned, kind/topics/tags, min_confidence — all
+denormalized on chunks) → union top-K. The chunk set contains only
+current versions by construction (§5), so the top-K pool cannot be
+crowded by obsolete revisions; the shadow index is applied as a cheap
+residual filter covering only the crash window between a `records`
+append and its chunk delete → parallel small-K search of `state_index`
+tables → MaxSim rerank (existing `Reranker`, f16 matrices decoded) →
+blend `0.7·z(MaxSim) + 0.1·conf + 0.1·recency + 0.1·utility` (utility
+now derived from feedback events) → envelope assembly under token budget
+with cursor paging and leads from `link_index` + topic neighbors.
+Everything after Lance candidate fetch is the surviving v0 code in
+`brain-embed/retrieval.rs`, minus the in-memory corpus index.
 
-**learn pipeline:** take the brain's in-process write mutex → chunk →
-embed (isolation semantics per §5) → append `records` + `chunks` rows →
-update `shadow` + `link_index` + manifest `lance_version` in one SQLite
-transaction → release. The write is immediately visible to every session
-(shared handles, §2). A crash between Lance append and SQLite update
-leaves derived indexes stale, which the freshness check heals on next
-open — no data loss possible by construction.
+**learn pipeline — ordered so the `records` append is the publication
+point:** take the brain's in-process write mutex → chunk → embed
+(isolation semantics per §5) → **(1)** append `chunks` rows → **(2)**
+append the `records` row (`rev` = shadow rev + 1) — the version now
+exists → **(3)** delete the shadowed prior version's `chunks` rows →
+**(4)** update `shadow` + `link_index` + manifest `lance_version` in one
+SQLite transaction → release. The write is immediately visible to every
+session (shared handles, §2). Lance commits are atomic per table, not
+across tables, so crash windows are made harmless by the ordering: dying
+after (1) leaves orphan chunks whose version is absent from `records` —
+invisible to every read path, swept at compaction; dying after (2)
+leaves the old version's chunks searchable until the freshness check
+runs the residual shadow filter's cleanup; dying after (3) leaves stale
+derived indexes that the `lance_version` mismatch heals on next open.
+No ordering loses data or publishes a chunkless current version.
 
 ## 9. Removed, and why
 
@@ -505,10 +549,14 @@ first if version churn bites.
   partition's Lance tables under the host model (also the general
   model-migration path).
 - **v0 migration mapping** (P5): each v0 supersede chain collapses into
-  one v1 entity — versions in chain order, newest current; tombstones
-  carry; standalone records become single-version entities keeping their
-  v0 record id as `entity_id`, so existing `brain:ulid` refs in link
-  fields survive verbatim.
+  one v1 entity — versions in chain order (`rev` 1..n), newest current;
+  tombstones carry; standalone records become single-version entities
+  keeping their v0 record id as `entity_id`. Chain members' ids cannot
+  all survive as the one `entity_id`, so migration runs a **link rewrite
+  pass** (every internal `brain:ulid` ref is mapped through the chain
+  table) and writes the leftovers into the partition's `aliases` table —
+  external refs (memories, docs, other hosts) resolve through it at
+  `think`/`expand` time.
 - **Ledger concurrency**: last-write-wins on fields (SQLite serializes;
   the event log makes conflicts visible), with an optional
   `expect_status` CAS arg on `plan update` for transitions that must not

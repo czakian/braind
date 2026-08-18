@@ -21,9 +21,10 @@ The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)):
 - **One thin daemon per host, no lifecycle freight.** A single `braind`
   serves every session over MCP; partitions load once and are shared, so
   writes are read-after-write visible to every session on the host.
-  Sessions ride the MCP transport's own `Mcp-Session-Id` — `attach_brains`
+  Sessions ride the MCP transport's own `Mcp-Session-Id` — `braind:attach`
   composes each session's merged search space, with no custom headers and
-  no bootstrap hooks. The daemon carries no scheduler, jobs, or telemetry;
+  no bootstrap hooks (dispatched sub-agents pass explicit brains args;
+  the transport session is a default scope, not isolation). The daemon carries no scheduler, jobs, or telemetry;
   its stores are crash-safe by construction, so restarts are boring.
 - **A brain partition = one directory**: `state.sqlite` (exact,
   enumerable operational state — plan ledgers, bug lists, the partition's
@@ -56,6 +57,11 @@ The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)):
 | Storage (SQLite + Lance), catalog, thin daemon runtime, plan ledger | 🔜 v1 |
 
 ## Development
+
+Build prerequisite: `protoc` (the lance crates generate prost code at
+build time) — any protobuf ≥ 3 works, e.g. `~/.local/bin/protoc` from a
+[protobuf release](https://github.com/protocolbuffers/protobuf/releases);
+set `PROTOC=` if it's not on PATH.
 
 `cargo test --workspace` · `cargo clippy --workspace --all-targets` ·
 candle: `cargo test -p brain-embed --features candle -- --ignored --test-threads=1`

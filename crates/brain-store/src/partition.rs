@@ -151,6 +151,11 @@ pub struct RebuildStats {
 pub struct Partition {
     dir: PathBuf,
     conn: Mutex<Connection>,
+    /// Set when a post-publication failure could not be healed inline
+    /// (DESIGN-v1 §8): further writes refuse until the partition is
+    /// reopened, so a duplicate `rev` can never be minted on top of an
+    /// unknown state. Reads stay available.
+    poisoned: std::sync::atomic::AtomicBool,
 }
 
 impl fmt::Debug for Partition {
@@ -173,6 +178,7 @@ impl Partition {
         let p = Partition {
             dir: dir.to_path_buf(),
             conn: Mutex::new(conn),
+            poisoned: std::sync::atomic::AtomicBool::new(false),
         };
         p.write_manifest(manifest)?;
         Ok(p)
@@ -192,6 +198,7 @@ impl Partition {
         let p = Partition {
             dir: dir.to_path_buf(),
             conn: Mutex::new(conn),
+            poisoned: std::sync::atomic::AtomicBool::new(false),
         };
         p.manifest()?; // validate completeness on open — refuse a hollow partition loudly
         Ok(p)
@@ -466,7 +473,9 @@ impl Partition {
 
     /// Record intent before a version's chunk rows are appended. A crash
     /// leaves the row behind, identifying the orphan chunks exactly.
+    /// Refuses on a poisoned handle — this is the write entry point.
     pub fn begin_pending(&self, version_id: &str, entity_id: &str) -> Result<()> {
+        self.check_writable()?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO pending_writes (version_id, entity_id, at) VALUES (?1, ?2, ?3)
@@ -493,6 +502,50 @@ impl Partition {
             conn.prepare("SELECT version_id, entity_id FROM pending_writes ORDER BY at")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.map(|r| Ok(r?)).collect()
+    }
+
+    // ── publication (DESIGN-v1 §8 step 4) ───────────────────────────────
+
+    /// Mark the partition unwritable after an unhealable post-publication
+    /// failure. Reads stay available; writes refuse until reopen.
+    pub fn poison(&self) {
+        self.poisoned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Public so daemons in other crates can gate their own write paths.
+    pub fn check_writable(&self) -> Result<()> {
+        if self.is_poisoned() {
+            Err(StoreError::Poisoned(self.dir.display().to_string()))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The write path's step (4): fold the published version into the
+    /// derived indexes, clear its write intent, and stamp the Lance
+    /// version — one SQLite transaction, so the intent survives exactly
+    /// until the indexes reflect the publication.
+    pub fn finish_publish(&self, meta: &VersionMeta, lance_version: u64) -> Result<()> {
+        self.check_writable()?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        apply_version_tx(&tx, meta)?;
+        tx.execute(
+            "DELETE FROM pending_writes WHERE version_id = ?1",
+            params![meta.version_id],
+        )?;
+        tx.execute(
+            "INSERT INTO manifest (key, value) VALUES ('lance_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![lance_version.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Live (non-tombstoned) entity count — the catalog's record_count.
@@ -927,5 +980,80 @@ mod tests {
         );
         p.clear_pending("v9").unwrap();
         assert!(p.pending_writes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn poison_blocks_the_write_entry_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
+        p.poison();
+        let err = p.begin_pending("v1", "e1").unwrap_err();
+        assert!(matches!(err, StoreError::Poisoned(_)), "{err}");
+        let err = p.finish_publish(&meta("e1", "v1", 1), 1).unwrap_err();
+        assert!(matches!(err, StoreError::Poisoned(_)), "{err}");
+        // Reads stay available on a poisoned handle.
+        assert!(p.resolve("e1").unwrap().is_none());
+        // Reopen recovers writability.
+        drop(p);
+        let p = Partition::open(&dir.path().join("b")).unwrap();
+        p.begin_pending("v1", "e1").unwrap();
+    }
+
+    #[test]
+    fn foreign_db_with_colliding_version_is_refused_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("imposter");
+        std::fs::create_dir_all(&path).unwrap();
+        let foreign = Connection::open(path.join(STATE_DB)).unwrap();
+        foreign
+            .execute_batch(&format!(
+                "CREATE TABLE other_tool (x TEXT); PRAGMA user_version = {};",
+                schema::STATE_SCHEMA_VERSION
+            ))
+            .unwrap();
+        drop(foreign);
+
+        let err = Partition::open(&path).unwrap_err();
+        assert!(matches!(err, StoreError::NotAPartition(_)), "{err}");
+
+        // Untouched: still in the default rollback-journal mode, not WAL.
+        let check = Connection::open(path.join(STATE_DB)).unwrap();
+        let mode: String = check
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(
+            mode.to_lowercase(),
+            "wal",
+            "pragmas must not touch a foreign db"
+        );
+    }
+
+    #[test]
+    fn v1_partition_migrates_forward_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b");
+        Partition::create(&path, &manifest("b")).unwrap();
+
+        // Fabricate a pre-release v1 partition: no pending_writes table,
+        // user_version 1, no ownership stamp.
+        let raw = Connection::open(path.join(STATE_DB)).unwrap();
+        raw.execute_batch(
+            "DROP TABLE pending_writes; PRAGMA user_version = 1; PRAGMA application_id = 0;",
+        )
+        .unwrap();
+        drop(raw);
+
+        let p = Partition::open(&path).unwrap();
+        // Migration 1 -> 2 restored the table and stamped ownership.
+        p.begin_pending("v1", "e1").unwrap();
+        let raw = Connection::open(path.join(STATE_DB)).unwrap();
+        let v: i32 = raw
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, schema::STATE_SCHEMA_VERSION);
+        let app: i32 = raw
+            .query_row("PRAGMA application_id", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(app, schema::STATE_APP_ID);
     }
 }

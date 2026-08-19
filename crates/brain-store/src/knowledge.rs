@@ -1,0 +1,878 @@
+//! The semantic plane of one partition: `knowledge.lance/` (DESIGN-v1 §5)
+//! and the ordered write pipeline over it (§8).
+//!
+//! `records` is append-only history — the truth. `chunks` is a searchable
+//! index of CURRENT versions only (revision writes delete the shadowed
+//! version's rows). `state_index` holds ledger-row projections (P4).
+//!
+//! Timestamps are RFC3339 UTC with fixed-width microseconds, so
+//! lexicographic string comparison equals chronological comparison and
+//! window predicates push down as plain string comparisons.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use futures::TryStreamExt;
+use lancedb::arrow::arrow_array::builder::{
+    BinaryBuilder, BooleanBuilder, FixedSizeListBuilder, Float32Builder, Int32Builder,
+    Int64Builder, ListBuilder, StringBuilder,
+};
+use lancedb::arrow::arrow_array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray};
+use lancedb::arrow::arrow_schema::{DataType, Field, Schema};
+use lancedb::query::{ExecutableQuery, QueryBase, Select};
+use lancedb::Table;
+
+use crate::error::{Result, StoreError};
+use crate::partition::{Partition, VersionMeta};
+
+/// One record version, as stored in `records` (DESIGN-v1 §5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordRow {
+    pub entity_id: String,
+    pub version_id: String,
+    /// Assigned by [`publish`] from the authoritative records table.
+    pub rev: i64,
+    pub created_at: String,
+    pub kind: String,
+    pub tier: String,
+    pub title: String,
+    pub body: String,
+    pub topics: Vec<String>,
+    pub tags: Vec<String>,
+    pub confidence: f32,
+    pub needs_evidence: bool,
+    /// JSON array, v0 shape.
+    pub evidence: String,
+    /// (rel, to_ref) edges; serialized as JSON in the column.
+    pub links: Vec<(String, String)>,
+    /// JSON: host, session, actor.
+    pub origin: String,
+    pub tombstone: bool,
+    pub reason: Option<String>,
+}
+
+impl RecordRow {
+    pub fn version_meta(&self) -> VersionMeta {
+        VersionMeta {
+            entity_id: self.entity_id.clone(),
+            version_id: self.version_id.clone(),
+            rev: self.rev,
+            tombstone: self.tombstone,
+            links: self.links.clone(),
+        }
+    }
+}
+
+/// One embedded chunk of a current version, as stored in `chunks`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChunkRow {
+    pub version_id: String,
+    pub entity_id: String,
+    pub chunk_index: i32,
+    pub breadcrumb: String,
+    pub text: String,
+    /// `None` = embedding failed for this text (isolation semantics §5):
+    /// the chunk row exists but never matches stage-1 search.
+    pub dense: Option<Vec<f32>>,
+    /// f16 little-endian row-major token matrix.
+    pub colbert: Vec<u8>,
+    pub colbert_tokens: i32,
+    pub created_at: String,
+    pub tier: String,
+    pub kind: String,
+    pub topics: Vec<String>,
+    pub tags: Vec<String>,
+    pub confidence: f32,
+}
+
+/// RFC3339 UTC with fixed-width microseconds — the canonical timestamp
+/// format for Lance columns (lexicographic == chronological).
+pub fn now_ts() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+fn list_field(name: &str) -> Field {
+    Field::new_list(name, Field::new("item", DataType::Utf8, true), false)
+}
+
+fn dense_field(dim: usize) -> Field {
+    Field::new(
+        "dense",
+        DataType::FixedSizeList(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            dim as i32,
+        ),
+        true,
+    )
+}
+
+fn records_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("entity_id", DataType::Utf8, false),
+        Field::new("version_id", DataType::Utf8, false),
+        Field::new("rev", DataType::Int64, false),
+        Field::new("created_at", DataType::Utf8, false),
+        Field::new("kind", DataType::Utf8, false),
+        Field::new("tier", DataType::Utf8, false),
+        Field::new("title", DataType::Utf8, false),
+        Field::new("body", DataType::Utf8, false),
+        list_field("topics"),
+        list_field("tags"),
+        Field::new("confidence", DataType::Float32, false),
+        Field::new("needs_evidence", DataType::Boolean, false),
+        Field::new("evidence", DataType::Utf8, false),
+        Field::new("links", DataType::Utf8, false),
+        Field::new("origin", DataType::Utf8, false),
+        Field::new("tombstone", DataType::Boolean, false),
+        Field::new("reason", DataType::Utf8, true),
+    ]))
+}
+
+fn chunks_schema(dim: usize) -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("version_id", DataType::Utf8, false),
+        Field::new("entity_id", DataType::Utf8, false),
+        Field::new("chunk_index", DataType::Int32, false),
+        Field::new("breadcrumb", DataType::Utf8, false),
+        Field::new("text", DataType::Utf8, false),
+        dense_field(dim),
+        Field::new("colbert", DataType::Binary, false),
+        Field::new("colbert_tokens", DataType::Int32, false),
+        Field::new("created_at", DataType::Utf8, false),
+        Field::new("tier", DataType::Utf8, false),
+        Field::new("kind", DataType::Utf8, false),
+        list_field("topics"),
+        list_field("tags"),
+        Field::new("confidence", DataType::Float32, false),
+    ]))
+}
+
+fn state_index_schema(dim: usize) -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("item_ref", DataType::Utf8, false),
+        Field::new("text", DataType::Utf8, false),
+        dense_field(dim),
+        Field::new("colbert", DataType::Binary, false),
+        Field::new("colbert_tokens", DataType::Int32, false),
+        Field::new("description_hash", DataType::Utf8, false),
+        Field::new("embedded_at", DataType::Utf8, false),
+    ]))
+}
+
+/// Ids ride inside SQL predicates, so only the ULID charset (plus - and _)
+/// is accepted — anything else is refused, never escaped.
+fn safe_id(id: &str) -> Result<&str> {
+    let ok = !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if ok {
+        Ok(id)
+    } else {
+        Err(StoreError::InvalidId(id.to_string()))
+    }
+}
+
+fn arrow_err(e: impl std::fmt::Display) -> StoreError {
+    StoreError::Arrow(e.to_string())
+}
+
+fn records_batch(rows: &[RecordRow]) -> Result<RecordBatch> {
+    let mut entity_id = StringBuilder::new();
+    let mut version_id = StringBuilder::new();
+    let mut rev = Int64Builder::new();
+    let mut created_at = StringBuilder::new();
+    let mut kind = StringBuilder::new();
+    let mut tier = StringBuilder::new();
+    let mut title = StringBuilder::new();
+    let mut body = StringBuilder::new();
+    let mut topics = ListBuilder::new(StringBuilder::new());
+    let mut tags = ListBuilder::new(StringBuilder::new());
+    let mut confidence = Float32Builder::new();
+    let mut needs_evidence = BooleanBuilder::new();
+    let mut evidence = StringBuilder::new();
+    let mut links = StringBuilder::new();
+    let mut origin = StringBuilder::new();
+    let mut tombstone = BooleanBuilder::new();
+    let mut reason = StringBuilder::new();
+
+    for r in rows {
+        entity_id.append_value(&r.entity_id);
+        version_id.append_value(&r.version_id);
+        rev.append_value(r.rev);
+        created_at.append_value(&r.created_at);
+        kind.append_value(&r.kind);
+        tier.append_value(&r.tier);
+        title.append_value(&r.title);
+        body.append_value(&r.body);
+        for t in &r.topics {
+            topics.values().append_value(t);
+        }
+        topics.append(true);
+        for t in &r.tags {
+            tags.values().append_value(t);
+        }
+        tags.append(true);
+        confidence.append_value(r.confidence);
+        needs_evidence.append_value(r.needs_evidence);
+        evidence.append_value(&r.evidence);
+        links.append_value(serde_json::to_string(&r.links).map_err(arrow_err)?);
+        origin.append_value(&r.origin);
+        tombstone.append_value(r.tombstone);
+        reason.append_option(r.reason.as_deref());
+    }
+
+    RecordBatch::try_new(
+        records_schema(),
+        vec![
+            Arc::new(entity_id.finish()),
+            Arc::new(version_id.finish()),
+            Arc::new(rev.finish()),
+            Arc::new(created_at.finish()),
+            Arc::new(kind.finish()),
+            Arc::new(tier.finish()),
+            Arc::new(title.finish()),
+            Arc::new(body.finish()),
+            Arc::new(topics.finish()),
+            Arc::new(tags.finish()),
+            Arc::new(confidence.finish()),
+            Arc::new(needs_evidence.finish()),
+            Arc::new(evidence.finish()),
+            Arc::new(links.finish()),
+            Arc::new(origin.finish()),
+            Arc::new(tombstone.finish()),
+            Arc::new(reason.finish()),
+        ],
+    )
+    .map_err(arrow_err)
+}
+
+fn chunks_batch(rows: &[ChunkRow], dim: usize) -> Result<RecordBatch> {
+    let mut version_id = StringBuilder::new();
+    let mut entity_id = StringBuilder::new();
+    let mut chunk_index = Int32Builder::new();
+    let mut breadcrumb = StringBuilder::new();
+    let mut text = StringBuilder::new();
+    let mut dense = FixedSizeListBuilder::new(Float32Builder::new(), dim as i32);
+    let mut colbert = BinaryBuilder::new();
+    let mut colbert_tokens = Int32Builder::new();
+    let mut created_at = StringBuilder::new();
+    let mut tier = StringBuilder::new();
+    let mut kind = StringBuilder::new();
+    let mut topics = ListBuilder::new(StringBuilder::new());
+    let mut tags = ListBuilder::new(StringBuilder::new());
+    let mut confidence = Float32Builder::new();
+
+    for c in rows {
+        version_id.append_value(&c.version_id);
+        entity_id.append_value(&c.entity_id);
+        chunk_index.append_value(c.chunk_index);
+        breadcrumb.append_value(&c.breadcrumb);
+        text.append_value(&c.text);
+        match &c.dense {
+            Some(v) => {
+                if v.len() != dim {
+                    return Err(StoreError::Arrow(format!(
+                        "dense vector has {} dims, partition model is {dim}",
+                        v.len()
+                    )));
+                }
+                dense.values().append_slice(v);
+                dense.append(true);
+            }
+            None => {
+                dense.values().append_nulls(dim);
+                dense.append(false);
+            }
+        }
+        colbert.append_value(&c.colbert);
+        colbert_tokens.append_value(c.colbert_tokens);
+        created_at.append_value(&c.created_at);
+        tier.append_value(&c.tier);
+        kind.append_value(&c.kind);
+        for t in &c.topics {
+            topics.values().append_value(t);
+        }
+        topics.append(true);
+        for t in &c.tags {
+            tags.values().append_value(t);
+        }
+        tags.append(true);
+        confidence.append_value(c.confidence);
+    }
+
+    RecordBatch::try_new(
+        chunks_schema(dim),
+        vec![
+            Arc::new(version_id.finish()),
+            Arc::new(entity_id.finish()),
+            Arc::new(chunk_index.finish()),
+            Arc::new(breadcrumb.finish()),
+            Arc::new(text.finish()),
+            Arc::new(dense.finish()),
+            Arc::new(colbert.finish()),
+            Arc::new(colbert_tokens.finish()),
+            Arc::new(created_at.finish()),
+            Arc::new(tier.finish()),
+            Arc::new(kind.finish()),
+            Arc::new(topics.finish()),
+            Arc::new(tags.finish()),
+            Arc::new(confidence.finish()),
+        ],
+    )
+    .map_err(arrow_err)
+}
+
+fn column<'a, T: 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
+    batch
+        .column_by_name(name)
+        .and_then(|c| c.as_any().downcast_ref::<T>())
+        .ok_or_else(|| StoreError::Arrow(format!("missing or mistyped column {name:?}")))
+}
+
+/// The open semantic plane of one partition: shared Lance table handles.
+pub struct Knowledge {
+    records: Table,
+    chunks: Table,
+    state_index: Table,
+    dim: usize,
+}
+
+impl Knowledge {
+    /// Open the partition's Lance database, creating any missing tables.
+    /// Idempotent; safe on both fresh and existing partitions.
+    pub async fn open_or_create(lance_dir: &Path, dim: usize) -> Result<Self> {
+        let uri = lance_dir.to_str().ok_or_else(|| {
+            StoreError::Arrow(format!("non-UTF-8 partition path: {}", lance_dir.display()))
+        })?;
+        let conn = lancedb::connect(uri).execute().await?;
+        let names = conn.table_names().execute().await?;
+        let open = |name: &'static str, schema: Arc<Schema>| {
+            let conn = conn.clone();
+            let exists = names.iter().any(|n| n == name);
+            async move {
+                if exists {
+                    conn.open_table(name).execute().await
+                } else {
+                    conn.create_empty_table(name, schema).execute().await
+                }
+            }
+        };
+        let records = open("records", records_schema()).await?;
+        let chunks = open("chunks", chunks_schema(dim)).await?;
+        let state_index = open("state_index", state_index_schema(dim)).await?;
+        Ok(Knowledge {
+            records,
+            chunks,
+            state_index,
+            dim,
+        })
+    }
+
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    pub fn state_index(&self) -> &Table {
+        &self.state_index
+    }
+
+    pub fn chunks(&self) -> &Table {
+        &self.chunks
+    }
+
+    /// The records-table dataset version: the freshness stamp source.
+    /// `records` is the publication table, so derived indexes are aligned
+    /// iff they were built against this version.
+    pub async fn records_version(&self) -> Result<u64> {
+        Ok(self.records.version().await?)
+    }
+
+    /// Highest revision of an entity in the AUTHORITATIVE table (§8: rev
+    /// is never derived from the shadow cache). 0 if the entity is new.
+    pub async fn max_rev(&self, entity_id: &str) -> Result<i64> {
+        let pred = format!("entity_id = '{}'", safe_id(entity_id)?);
+        let mut stream = self
+            .records
+            .query()
+            .only_if(pred)
+            .select(Select::columns(&["rev"]))
+            .execute()
+            .await?;
+        let mut max = 0i64;
+        while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+            let revs = column::<Int64Array>(&batch, "rev")?;
+            for i in 0..revs.len() {
+                max = max.max(revs.value(i));
+            }
+        }
+        Ok(max)
+    }
+
+    pub async fn append_record(&self, row: &RecordRow) -> Result<()> {
+        let batch = records_batch(std::slice::from_ref(row))?;
+        self.records.add(batch).execute().await?;
+        Ok(())
+    }
+
+    pub async fn append_chunks(&self, rows: &[ChunkRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let batch = chunks_batch(rows, self.dim)?;
+        self.chunks.add(batch).execute().await?;
+        Ok(())
+    }
+
+    pub async fn delete_version_chunks(&self, version_id: &str) -> Result<()> {
+        self.chunks
+            .delete(format!("version_id = '{}'", safe_id(version_id)?).as_str())
+            .await?;
+        Ok(())
+    }
+
+    /// Step (3) of the write path: drop every chunk of the entity except
+    /// the (newly current) kept version's.
+    pub async fn delete_entity_chunks_except(
+        &self,
+        entity_id: &str,
+        keep_version: &str,
+    ) -> Result<()> {
+        self.chunks
+            .delete(
+                format!(
+                    "entity_id = '{}' AND version_id != '{}'",
+                    safe_id(entity_id)?,
+                    safe_id(keep_version)?
+                )
+                .as_str(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn chunk_count(&self, filter: Option<String>) -> Result<usize> {
+        Ok(self.chunks.count_rows(filter).await?)
+    }
+
+    pub async fn record_count(&self) -> Result<usize> {
+        Ok(self.records.count_rows(None).await?)
+    }
+
+    /// Index-relevant fields of one version, if it was published.
+    pub async fn get_version_meta(&self, version_id: &str) -> Result<Option<VersionMeta>> {
+        let pred = format!("version_id = '{}'", safe_id(version_id)?);
+        let mut metas = self.scan_meta_filtered(Some(pred)).await?;
+        Ok(metas.pop())
+    }
+
+    /// Full scan of every version's index-relevant fields — the rebuild
+    /// feed for [`Partition::rebuild_indexes`].
+    pub async fn scan_version_meta(&self) -> Result<Vec<VersionMeta>> {
+        self.scan_meta_filtered(None).await
+    }
+
+    async fn scan_meta_filtered(&self, pred: Option<String>) -> Result<Vec<VersionMeta>> {
+        let mut query = self.records.query().select(Select::columns(&[
+            "entity_id",
+            "version_id",
+            "rev",
+            "tombstone",
+            "links",
+        ]));
+        if let Some(p) = pred {
+            query = query.only_if(p);
+        }
+        let mut stream = query.execute().await?;
+        let mut out = Vec::new();
+        while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+            let entity = column::<StringArray>(&batch, "entity_id")?;
+            let version = column::<StringArray>(&batch, "version_id")?;
+            let rev = column::<Int64Array>(&batch, "rev")?;
+            let tomb = column::<BooleanArray>(&batch, "tombstone")?;
+            let links = column::<StringArray>(&batch, "links")?;
+            for i in 0..batch.num_rows() {
+                out.push(VersionMeta {
+                    entity_id: entity.value(i).to_string(),
+                    version_id: version.value(i).to_string(),
+                    rev: rev.value(i),
+                    tombstone: tomb.value(i),
+                    links: serde_json::from_str(links.value(i)).map_err(arrow_err)?,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The ordered write pipeline (DESIGN-v1 §8): the `records` append is the
+/// publication point; the intent marker makes every crash window exactly
+/// recoverable. The caller (daemon) holds the brain's write mutex.
+pub async fn publish(
+    partition: &Partition,
+    knowledge: &Knowledge,
+    mut record: RecordRow,
+    chunks: Vec<ChunkRow>,
+) -> Result<VersionMeta> {
+    partition.check_writable()?;
+    // rev from the authoritative table — never the shadow cache.
+    record.rev = knowledge.max_rev(&record.entity_id).await? + 1;
+    let meta = record.version_meta();
+
+    partition.begin_pending(&record.version_id, &record.entity_id)?; // (0)
+    knowledge.append_chunks(&chunks).await?; // (1)
+    knowledge.append_record(&record).await?; // (2) — published
+
+    let post = async {
+        knowledge
+            .delete_entity_chunks_except(&record.entity_id, &record.version_id)
+            .await?; // (3)
+        let lv = knowledge.records_version().await?;
+        partition.finish_publish(&meta, lv) // (4)
+    };
+    if let Err(e) = post.await {
+        tracing::warn!(error = %e, version = %record.version_id,
+            "post-publication step failed; attempting inline catch-up");
+        if let Err(heal_err) = heal(partition, knowledge).await {
+            partition.poison();
+            tracing::error!(error = %heal_err,
+                "inline catch-up failed; partition poisoned until reopen");
+            return Err(heal_err);
+        }
+    }
+    Ok(meta)
+}
+
+/// Crash/error recovery (DESIGN-v1 §8), run at open and after a failed
+/// post-publication step. A pending intent is NOT assumed to be an orphan:
+/// the authoritative records table decides — a published version has its
+/// publication completed; only an unpublished one has its chunks deleted.
+pub async fn heal(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
+    for (version_id, entity_id) in partition.pending_writes()? {
+        match knowledge.get_version_meta(&version_id).await? {
+            Some(meta) => {
+                // Published. Only newest-for-its-entity may claim the
+                // current chunk set — an older pending version (possible
+                // only if later writes superseded it before heal ran) is
+                // already shadowed: its chunks just get dropped.
+                let newest = knowledge.max_rev(&entity_id).await?;
+                if meta.rev == newest {
+                    knowledge
+                        .delete_entity_chunks_except(&entity_id, &version_id)
+                        .await?;
+                } else {
+                    knowledge.delete_version_chunks(&version_id).await?;
+                }
+                let lv = knowledge.records_version().await?;
+                partition.finish_publish(&meta, lv)?;
+            }
+            None => {
+                // Never published: the chunks (if any landed) are orphans.
+                knowledge.delete_version_chunks(&version_id).await?;
+                partition.clear_pending(&version_id)?;
+            }
+        }
+    }
+
+    // Freshness: derived indexes must match the records-table version.
+    let lv = knowledge.records_version().await?;
+    if partition.lance_version()? != Some(lv) {
+        let scan = knowledge.scan_version_meta().await?;
+        partition.rebuild_indexes(scan, Some(lv))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::partition::{Manifest, Scope};
+    use chrono::Utc;
+
+    const DIM: usize = 8;
+
+    fn manifest(brain: &str) -> Manifest {
+        Manifest {
+            brain: brain.to_string(),
+            description: String::new(),
+            scope: Scope::Project,
+            parent: None,
+            model: "test-model".into(),
+            model_revision: "rev0".into(),
+            model_dim: DIM,
+            pinned: false,
+            default_window_days: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    fn record(entity: &str, version: &str, title: &str) -> RecordRow {
+        RecordRow {
+            entity_id: entity.into(),
+            version_id: version.into(),
+            rev: 0,
+            created_at: now_ts(),
+            kind: "insight".into(),
+            tier: "learned".into(),
+            title: title.into(),
+            body: format!("{title} body"),
+            topics: vec!["test/topic".into()],
+            tags: vec![],
+            confidence: 0.8,
+            needs_evidence: false,
+            evidence: "[]".into(),
+            links: vec![("supports".into(), "other:e9".into())],
+            origin: "{}".into(),
+            tombstone: false,
+            reason: None,
+        }
+    }
+
+    fn chunk(entity: &str, version: &str, idx: i32) -> ChunkRow {
+        ChunkRow {
+            version_id: version.into(),
+            entity_id: entity.into(),
+            chunk_index: idx,
+            breadcrumb: String::new(),
+            text: format!("chunk {idx}"),
+            dense: Some(vec![0.1; DIM]),
+            colbert: vec![0u8; 4],
+            colbert_tokens: 1,
+            created_at: now_ts(),
+            tier: "learned".into(),
+            kind: "insight".into(),
+            topics: vec!["test/topic".into()],
+            tags: vec![],
+            confidence: 0.8,
+        }
+    }
+
+    async fn setup(dir: &Path) -> (Partition, Knowledge) {
+        let p = Partition::create(dir, &manifest("b")).unwrap();
+        let k = Knowledge::open_or_create(&p.lance_dir(), DIM)
+            .await
+            .unwrap();
+        (p, k)
+    }
+
+    #[tokio::test]
+    async fn open_or_create_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        assert_eq!(k.record_count().await.unwrap(), 0);
+        drop(k);
+        let again = Knowledge::open_or_create(&p.lance_dir(), DIM)
+            .await
+            .unwrap();
+        assert_eq!(again.record_count().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn publish_revise_tombstone_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+
+        // v1: two chunks.
+        let meta = publish(
+            &p,
+            &k,
+            record("e1", "v1", "first"),
+            vec![chunk("e1", "v1", 0), chunk("e1", "v1", 1)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(meta.rev, 1);
+        assert_eq!(k.chunk_count(None).await.unwrap(), 2);
+        let s = p.resolve("e1").unwrap().unwrap();
+        assert_eq!((s.current_version_id.as_str(), s.current_rev), ("v1", 1));
+        assert!(p.pending_writes().unwrap().is_empty());
+        assert_eq!(p.backlinks("other:e9").unwrap().len(), 1);
+
+        // Revision: one chunk; the old version's chunks must be gone.
+        let meta = publish(
+            &p,
+            &k,
+            record("e1", "v2", "second"),
+            vec![chunk("e1", "v2", 0)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(meta.rev, 2);
+        assert_eq!(k.chunk_count(None).await.unwrap(), 1);
+        assert_eq!(
+            k.chunk_count(Some("version_id = 'v2'".into()))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(p.resolve("e1").unwrap().unwrap().current_rev, 2);
+        // records keeps full history.
+        assert_eq!(k.record_count().await.unwrap(), 2);
+
+        // Tombstone: no chunks remain, shadow marks it.
+        let mut tomb = record("e1", "v3", "tomb");
+        tomb.tombstone = true;
+        tomb.links = vec![];
+        tomb.reason = Some("test retire".into());
+        publish(&p, &k, tomb, vec![]).await.unwrap();
+        assert_eq!(k.chunk_count(None).await.unwrap(), 0);
+        let s = p.resolve("e1").unwrap().unwrap();
+        assert!(s.tombstoned);
+        assert_eq!(s.current_rev, 3);
+        assert!(p.backlinks("other:e9").unwrap().is_empty());
+
+        // Freshness stamp aligned.
+        assert_eq!(
+            p.lance_version().unwrap(),
+            Some(k.records_version().await.unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn rev_comes_from_records_not_shadow() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b");
+        let (p, k) = setup(&path).await;
+        publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+        publish(&p, &k, record("e1", "v2", "b"), vec![chunk("e1", "v2", 0)])
+            .await
+            .unwrap();
+
+        // Sabotage the shadow cache (simulates it lagging the records
+        // table after a partial failure): rev must still come out 3.
+        let raw = rusqlite::Connection::open(path.join(crate::partition::STATE_DB)).unwrap();
+        raw.execute("DELETE FROM shadow", []).unwrap();
+        drop(raw);
+
+        let meta = publish(&p, &k, record("e1", "v3", "c"), vec![chunk("e1", "v3", 0)])
+            .await
+            .unwrap();
+        assert_eq!(meta.rev, 3, "rev must derive from the authoritative table");
+    }
+
+    #[tokio::test]
+    async fn heal_deletes_true_orphans_and_completes_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+
+        // Window A — died after (1): intent + chunks, no records row.
+        p.begin_pending("vA", "e1").unwrap();
+        k.append_chunks(&[chunk("e1", "vA", 0)]).await.unwrap();
+
+        heal(&p, &k).await.unwrap();
+        assert_eq!(
+            k.chunk_count(Some("version_id = 'vA'".into()))
+                .await
+                .unwrap(),
+            0,
+            "orphan chunks deleted"
+        );
+        assert!(p.pending_writes().unwrap().is_empty());
+        // The published record's chunks are untouched.
+        assert_eq!(
+            k.chunk_count(Some("version_id = 'v1'".into()))
+                .await
+                .unwrap(),
+            1,
+            "published chunks must survive heal"
+        );
+        assert_eq!(p.resolve("e1").unwrap().unwrap().current_rev, 1);
+
+        // Window B — died after (2): intent + chunks + records row, but no
+        // step 3/4. Heal must COMPLETE the publication, not orphan it.
+        let mut rec = record("e1", "vB", "b");
+        rec.rev = k.max_rev("e1").await.unwrap() + 1;
+        p.begin_pending("vB", "e1").unwrap();
+        k.append_chunks(&[chunk("e1", "vB", 0)]).await.unwrap();
+        k.append_record(&rec).await.unwrap();
+
+        heal(&p, &k).await.unwrap();
+        let s = p.resolve("e1").unwrap().unwrap();
+        assert_eq!((s.current_version_id.as_str(), s.current_rev), ("vB", 2));
+        assert_eq!(
+            k.chunk_count(Some("version_id = 'vB'".into()))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            k.chunk_count(Some("version_id = 'v1'".into()))
+                .await
+                .unwrap(),
+            0,
+            "superseded version's chunks removed by completion"
+        );
+        assert!(p.pending_writes().unwrap().is_empty());
+        assert_eq!(
+            p.lance_version().unwrap(),
+            Some(k.records_version().await.unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn heal_rebuilds_on_stamp_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+        publish(&p, &k, record("e2", "w1", "b"), vec![chunk("e2", "w1", 0)])
+            .await
+            .unwrap();
+
+        // Wipe the derived indexes and the stamp entirely.
+        p.rebuild_indexes(std::iter::empty(), None).unwrap();
+        assert!(p.resolve("e1").unwrap().is_none());
+
+        heal(&p, &k).await.unwrap();
+        assert_eq!(p.resolve("e1").unwrap().unwrap().current_rev, 1);
+        assert_eq!(p.resolve("e2").unwrap().unwrap().current_rev, 1);
+        assert_eq!(p.live_entity_count().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn embed_failure_chunks_are_stored_nullable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let mut c = chunk("e1", "v1", 0);
+        c.dense = None; // embedding failed — isolation semantics
+        publish(&p, &k, record("e1", "v1", "a"), vec![c])
+            .await
+            .unwrap();
+        assert_eq!(k.chunk_count(None).await.unwrap(), 1);
+        assert_eq!(
+            k.chunk_count(Some("dense IS NULL".into())).await.unwrap(),
+            1,
+            "null dense is queryable (stage 1 skips it)"
+        );
+    }
+
+    #[tokio::test]
+    async fn malicious_ids_are_refused_not_escaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_p, k) = setup(&dir.path().join("b")).await;
+        let err = k.max_rev("x' OR '1'='1").await.unwrap_err();
+        assert!(matches!(err, StoreError::InvalidId(_)), "{err}");
+        let err = k
+            .delete_version_chunks("a; DROP TABLE chunks")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidId(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn poisoned_partition_refuses_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        p.poison();
+        let err = publish(&p, &k, record("e1", "v1", "a"), vec![])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Poisoned(_)), "{err}");
+    }
+}

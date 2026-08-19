@@ -9,8 +9,27 @@ use rusqlite::Connection;
 
 use crate::error::{Result, StoreError};
 
-pub const STATE_SCHEMA_VERSION: i32 = 1;
+pub const STATE_SCHEMA_VERSION: i32 = 2;
 pub const CATALOG_SCHEMA_VERSION: i32 = 1;
+
+/// SQLite `application_id` magics: ownership markers checked read-only
+/// BEFORE any pragma touches an opened database, so a foreign file that
+/// happens to share our `user_version` is refused untouched ("BND1" /
+/// "BNDC" as big-endian ASCII).
+pub const STATE_APP_ID: i32 = 0x424E4431;
+pub const CATALOG_APP_ID: i32 = 0x424E4443;
+
+/// Stepwise migrations: `STATE_MIGRATIONS[v - 1]` upgrades an owned
+/// partition from version `v` to `v + 1`, transactionally, on open.
+const STATE_MIGRATIONS: &[&str] = &[
+    // 1 -> 2: pending_writes write-intent markers (DESIGN-v1 §8).
+    "CREATE TABLE pending_writes (
+      version_id TEXT PRIMARY KEY,
+      entity_id  TEXT NOT NULL,
+      at         TEXT NOT NULL
+    );",
+];
+const CATALOG_MIGRATIONS: &[&str] = &[];
 
 /// Per-brain state.sqlite: the exact plane plus derived indexes.
 const STATE_DDL: &str = r#"
@@ -146,55 +165,100 @@ fn user_version(conn: &Connection) -> Result<i32> {
     Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
 }
 
-/// Shared version-gate. The user_version read happens BEFORE any pragma so
-/// the check itself never mutates a foreign database (`journal_mode = WAL`
-/// would). `create_if_empty` distinguishes the create path (version 0 gets
-/// the full DDL, transactionally — a crash mid-init rolls back to an empty
-/// database instead of stranding half a schema under user_version 0) from
-/// the open path (version 0 means "not one of ours": refused untouched).
+/// Shared version-and-ownership gate. Both the `user_version` and the
+/// `application_id` reads happen BEFORE any pragma, so a foreign database
+/// — uninitialized OR colliding on version — is refused untouched
+/// (`journal_mode = WAL` would persistently mutate it). `create_if_empty`
+/// distinguishes the create path (version 0 gets the full DDL + ownership
+/// stamp, transactionally — a crash mid-init rolls back to an empty
+/// database instead of stranding half a schema) from the open path
+/// (version 0 means "not one of ours"). Owned partitions BEHIND the
+/// supported version are migrated forward stepwise and transactionally —
+/// the one deliberate mutation open performs, gated on proven ownership.
 fn ensure(
     conn: &Connection,
     path: &str,
     ddl: &str,
+    migrations: &[&str],
     supported: i32,
+    app_id: i32,
     create_if_empty: bool,
 ) -> Result<()> {
     let found = user_version(conn)?;
-    match found {
-        0 if create_if_empty => {
-            apply_pragmas(conn)?;
-            conn.execute_batch(&format!(
-                "BEGIN;\n{ddl}\nPRAGMA user_version = {supported};\nCOMMIT;"
-            ))?;
-            Ok(())
+    if found == 0 {
+        if !create_if_empty {
+            return Err(StoreError::NotAPartition(path.to_string()));
         }
-        0 => Err(StoreError::NotAPartition(path.to_string())),
-        v if v == supported => apply_pragmas(conn),
-        v if v > supported => Err(StoreError::SchemaTooNew {
-            path: path.to_string(),
-            found: v,
-            supported,
-        }),
-        // Future stepwise migrations (1 -> 2, ...) land here, on an
-        // explicit migration path — never as a side effect of open.
-        v => unreachable!("no migration path from schema v{v}"),
+        apply_pragmas(conn)?;
+        conn.execute_batch(&format!(
+            "BEGIN;\n{ddl}\nPRAGMA application_id = {app_id};\nPRAGMA user_version = {supported};\nCOMMIT;"
+        ))?;
+        return Ok(());
     }
+    if found > supported {
+        return Err(StoreError::SchemaTooNew {
+            path: path.to_string(),
+            found,
+            supported,
+        });
+    }
+    let actual_app: i32 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    // Pre-release v1 partitions predate the ownership stamp (app_id 0);
+    // their 1 -> 2 migration stamps it. Remove this escape at release.
+    let legacy_v1 = found == 1 && actual_app == 0;
+    if actual_app != app_id && !legacy_v1 {
+        return Err(StoreError::NotAPartition(path.to_string()));
+    }
+    apply_pragmas(conn)?;
+    for v in found..supported {
+        let step = migrations[(v - 1) as usize];
+        conn.execute_batch(&format!(
+            "BEGIN;\n{step}\nPRAGMA application_id = {app_id};\nPRAGMA user_version = {};\nCOMMIT;",
+            v + 1
+        ))?;
+    }
+    Ok(())
 }
 
 /// Create-path initialization: builds the full schema on a fresh database.
 pub fn init_state(conn: &Connection, path: &str) -> Result<()> {
-    ensure(conn, path, STATE_DDL, STATE_SCHEMA_VERSION, true)
+    ensure(
+        conn,
+        path,
+        STATE_DDL,
+        STATE_MIGRATIONS,
+        STATE_SCHEMA_VERSION,
+        STATE_APP_ID,
+        true,
+    )
 }
 
-/// Open-path validation: never mutates. An uninitialized or foreign
-/// database (user_version 0) is refused as not-a-partition, untouched.
+/// Open-path validation: never initializes, and refuses foreign databases
+/// untouched (version and ownership checked before any pragma). Owned
+/// partitions behind the current version are migrated forward.
 pub fn check_state(conn: &Connection, path: &str) -> Result<()> {
-    ensure(conn, path, STATE_DDL, STATE_SCHEMA_VERSION, false)
+    ensure(
+        conn,
+        path,
+        STATE_DDL,
+        STATE_MIGRATIONS,
+        STATE_SCHEMA_VERSION,
+        STATE_APP_ID,
+        false,
+    )
 }
 
 /// The catalog is create-or-open: it lives at a fixed path under the
 /// braind home and is derived data (rebuildable by rescan), so
 /// initializing an empty file there is always correct.
 pub fn init_catalog(conn: &Connection, path: &str) -> Result<()> {
-    ensure(conn, path, CATALOG_DDL, CATALOG_SCHEMA_VERSION, true)
+    ensure(
+        conn,
+        path,
+        CATALOG_DDL,
+        CATALOG_MIGRATIONS,
+        CATALOG_SCHEMA_VERSION,
+        CATALOG_APP_ID,
+        true,
+    )
 }

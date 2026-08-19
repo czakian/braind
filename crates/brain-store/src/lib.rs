@@ -8,6 +8,7 @@
 
 pub mod catalog;
 pub mod error;
+pub mod knowledge;
 pub mod partition;
 pub mod schema;
 
@@ -15,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 pub use catalog::{BrainEntry, Catalog, ScanReport};
 pub use error::{Result, StoreError};
+pub use knowledge::{heal, publish, ChunkRow, Knowledge, RecordRow};
 pub use partition::{Manifest, Outcome, Partition, RebuildStats, Scope, ShadowEntry, VersionMeta};
 
 /// Brain names become directory names, so they are validated before any

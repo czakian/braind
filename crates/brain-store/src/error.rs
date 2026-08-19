@@ -46,11 +46,22 @@ pub enum StoreError {
         incoming: String,
     },
 
+    #[error(
+        "partition {0} is poisoned: a post-publication failure could not be healed — reopen to recover"
+    )]
+    Poisoned(String),
+
+    #[error("invalid id {0:?}: expected [A-Za-z0-9_-]+ (ULID charset)")]
+    InvalidId(String),
+
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
     #[error("lance error: {0}")]
     Lance(#[from] lancedb::Error),
+
+    #[error("arrow/query error: {0}")]
+    Arrow(String),
 
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

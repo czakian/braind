@@ -17,7 +17,9 @@ use lancedb::arrow::arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, FixedSizeListBuilder, Float32Builder, Int32Builder,
     Int64Builder, ListBuilder, StringBuilder,
 };
-use lancedb::arrow::arrow_array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray};
+use lancedb::arrow::arrow_array::{
+    Array, BooleanArray, Int64Array, ListArray, RecordBatch, StringArray,
+};
 use lancedb::arrow::arrow_schema::{DataType, Field, Schema};
 use lancedb::query::{ExecutableQuery, QueryBase, Select};
 use lancedb::Table;
@@ -59,6 +61,7 @@ impl RecordRow {
             rev: self.rev,
             tombstone: self.tombstone,
             links: self.links.clone(),
+            topics: self.topics.clone(),
         }
     }
 }
@@ -175,6 +178,15 @@ fn safe_id(id: &str) -> Result<&str> {
 
 fn arrow_err(e: impl std::fmt::Display) -> StoreError {
     StoreError::Arrow(e.to_string())
+}
+
+fn list_strings(arr: &ListArray, i: usize) -> Result<Vec<String>> {
+    let v = arr.value(i);
+    let s = v
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or_else(|| StoreError::Arrow("list item column is not Utf8".into()))?;
+    Ok((0..s.len()).map(|j| s.value(j).to_string()).collect())
 }
 
 fn records_batch(rows: &[RecordRow]) -> Result<RecordBatch> {
@@ -479,6 +491,7 @@ impl Knowledge {
             "rev",
             "tombstone",
             "links",
+            "topics",
         ]));
         if let Some(p) = pred {
             query = query.only_if(p);
@@ -491,6 +504,7 @@ impl Knowledge {
             let rev = column::<Int64Array>(&batch, "rev")?;
             let tomb = column::<BooleanArray>(&batch, "tombstone")?;
             let links = column::<StringArray>(&batch, "links")?;
+            let topics = column::<ListArray>(&batch, "topics")?;
             for i in 0..batch.num_rows() {
                 out.push(VersionMeta {
                     entity_id: entity.value(i).to_string(),
@@ -498,6 +512,209 @@ impl Knowledge {
                     rev: rev.value(i),
                     tombstone: tomb.value(i),
                     links: serde_json::from_str(links.value(i)).map_err(arrow_err)?,
+                    topics: list_strings(topics, i)?,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Filters for stage-1 candidate selection, pushed down into the Lance
+/// query as predicates (DESIGN-v1 §8) so obsolete or filtered rows never
+/// occupy top-K slots.
+#[derive(Debug, Default, Clone)]
+pub struct SearchSpec {
+    pub k: usize,
+    /// RFC3339 floor for `learned`-tier rows; `seed` is always in scope
+    /// (pinned). `None` = unbounded (or a pinned brain).
+    pub window_floor: Option<String>,
+    pub kind: Option<String>,
+    /// Any-of matches over the denormalized list columns.
+    pub topics: Vec<String>,
+    pub tags: Vec<String>,
+    pub min_confidence: Option<f32>,
+}
+
+/// One stage-1 candidate: a chunk row plus its query distance. Carries
+/// everything MaxSim rerank and the blend need without a second fetch.
+#[derive(Debug, Clone)]
+pub struct ChunkHit {
+    pub entity_id: String,
+    pub version_id: String,
+    pub chunk_index: i32,
+    pub breadcrumb: String,
+    pub text: String,
+    pub colbert: Vec<u8>,
+    pub colbert_tokens: i32,
+    pub created_at: String,
+    pub tier: String,
+    pub kind: String,
+    pub confidence: f32,
+    /// Cosine distance (smaller = closer).
+    pub distance: f32,
+}
+
+/// A string literal for a Lance predicate: only the trusted vocabularies
+/// and the fixed timestamp format may pass; quotes are refused, never
+/// escaped.
+fn safe_literal(s: &str) -> Result<&str> {
+    let ok = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.' | ':' | '+'));
+    if ok {
+        Ok(s)
+    } else {
+        Err(StoreError::InvalidId(s.to_string()))
+    }
+}
+
+fn build_predicate(spec: &SearchSpec) -> Result<Option<String>> {
+    let mut clauses: Vec<String> = Vec::new();
+    if let Some(floor) = &spec.window_floor {
+        clauses.push(format!(
+            "(tier = 'seed' OR created_at >= '{}')",
+            safe_literal(floor)?
+        ));
+    }
+    if let Some(kind) = &spec.kind {
+        clauses.push(format!("kind = '{}'", safe_literal(kind)?));
+    }
+    if let Some(min) = spec.min_confidence {
+        if !min.is_finite() {
+            return Err(StoreError::InvalidId(format!("min_confidence {min}")));
+        }
+        clauses.push(format!("confidence >= {min}"));
+    }
+    for (col, values) in [("topics", &spec.topics), ("tags", &spec.tags)] {
+        if !values.is_empty() {
+            let alts: Vec<String> = values
+                .iter()
+                .map(|v| Ok(format!("array_has({col}, '{}')", safe_literal(v)?)))
+                .collect::<Result<_>>()?;
+            clauses.push(format!("({})", alts.join(" OR ")));
+        }
+    }
+    Ok(if clauses.is_empty() {
+        None
+    } else {
+        Some(clauses.join(" AND "))
+    })
+}
+
+impl Knowledge {
+    /// Stage 1: dense cosine top-K over current-version chunks with the
+    /// spec's predicates pushed down. Null-dense rows (embed failures)
+    /// never match.
+    pub async fn search_chunks(&self, query: &[f32], spec: &SearchSpec) -> Result<Vec<ChunkHit>> {
+        if query.len() != self.dim {
+            return Err(StoreError::Arrow(format!(
+                "query vector has {} dims, partition model is {}",
+                query.len(),
+                self.dim
+            )));
+        }
+        let mut q = self
+            .chunks
+            .query()
+            .nearest_to(query)?
+            .distance_type(lancedb::DistanceType::Cosine)
+            .limit(spec.k.max(1));
+        if let Some(pred) = build_predicate(spec)? {
+            q = q.only_if(pred);
+        }
+        let mut stream = q.execute().await?;
+        let mut out = Vec::new();
+        while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+            let entity = column::<StringArray>(&batch, "entity_id")?;
+            let version = column::<StringArray>(&batch, "version_id")?;
+            let idx = column::<lancedb::arrow::arrow_array::Int32Array>(&batch, "chunk_index")?;
+            let breadcrumb = column::<StringArray>(&batch, "breadcrumb")?;
+            let text = column::<StringArray>(&batch, "text")?;
+            let colbert = column::<lancedb::arrow::arrow_array::BinaryArray>(&batch, "colbert")?;
+            let tokens =
+                column::<lancedb::arrow::arrow_array::Int32Array>(&batch, "colbert_tokens")?;
+            let created = column::<StringArray>(&batch, "created_at")?;
+            let tier = column::<StringArray>(&batch, "tier")?;
+            let kind = column::<StringArray>(&batch, "kind")?;
+            let confidence =
+                column::<lancedb::arrow::arrow_array::Float32Array>(&batch, "confidence")?;
+            let distance =
+                column::<lancedb::arrow::arrow_array::Float32Array>(&batch, "_distance")?;
+            for i in 0..batch.num_rows() {
+                out.push(ChunkHit {
+                    entity_id: entity.value(i).to_string(),
+                    version_id: version.value(i).to_string(),
+                    chunk_index: idx.value(i),
+                    breadcrumb: breadcrumb.value(i).to_string(),
+                    text: text.value(i).to_string(),
+                    colbert: colbert.value(i).to_vec(),
+                    colbert_tokens: tokens.value(i),
+                    created_at: created.value(i).to_string(),
+                    tier: tier.value(i).to_string(),
+                    kind: kind.value(i).to_string(),
+                    confidence: confidence.value(i),
+                    distance: distance.value(i),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Full rows for envelope assembly, by version id.
+    pub async fn fetch_records(&self, version_ids: &[String]) -> Result<Vec<RecordRow>> {
+        if version_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<String> = version_ids
+            .iter()
+            .map(|v| Ok(format!("'{}'", safe_id(v)?)))
+            .collect::<Result<_>>()?;
+        let pred = format!("version_id IN ({})", ids.join(", "));
+        let mut stream = self.records.query().only_if(pred).execute().await?;
+        let mut out = Vec::new();
+        while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+            let entity = column::<StringArray>(&batch, "entity_id")?;
+            let version = column::<StringArray>(&batch, "version_id")?;
+            let rev = column::<Int64Array>(&batch, "rev")?;
+            let created = column::<StringArray>(&batch, "created_at")?;
+            let kind = column::<StringArray>(&batch, "kind")?;
+            let tier = column::<StringArray>(&batch, "tier")?;
+            let title = column::<StringArray>(&batch, "title")?;
+            let body = column::<StringArray>(&batch, "body")?;
+            let topics = column::<ListArray>(&batch, "topics")?;
+            let tags = column::<ListArray>(&batch, "tags")?;
+            let confidence =
+                column::<lancedb::arrow::arrow_array::Float32Array>(&batch, "confidence")?;
+            let needs = column::<BooleanArray>(&batch, "needs_evidence")?;
+            let evidence = column::<StringArray>(&batch, "evidence")?;
+            let links = column::<StringArray>(&batch, "links")?;
+            let origin = column::<StringArray>(&batch, "origin")?;
+            let tomb = column::<BooleanArray>(&batch, "tombstone")?;
+            let reason = column::<StringArray>(&batch, "reason")?;
+            for i in 0..batch.num_rows() {
+                out.push(RecordRow {
+                    entity_id: entity.value(i).to_string(),
+                    version_id: version.value(i).to_string(),
+                    rev: rev.value(i),
+                    created_at: created.value(i).to_string(),
+                    kind: kind.value(i).to_string(),
+                    tier: tier.value(i).to_string(),
+                    title: title.value(i).to_string(),
+                    body: body.value(i).to_string(),
+                    topics: list_strings(topics, i)?,
+                    tags: list_strings(tags, i)?,
+                    confidence: confidence.value(i),
+                    needs_evidence: needs.value(i),
+                    evidence: evidence.value(i).to_string(),
+                    links: serde_json::from_str(links.value(i)).map_err(arrow_err)?,
+                    origin: origin.value(i).to_string(),
+                    tombstone: tomb.value(i),
+                    reason: if reason.is_null(i) {
+                        None
+                    } else {
+                        Some(reason.value(i).to_string())
+                    },
                 });
             }
         }
@@ -512,11 +729,24 @@ pub async fn publish(
     partition: &Partition,
     knowledge: &Knowledge,
     mut record: RecordRow,
-    chunks: Vec<ChunkRow>,
+    mut chunks: Vec<ChunkRow>,
 ) -> Result<VersionMeta> {
     partition.check_writable()?;
     // rev from the authoritative table — never the shadow cache.
     record.rev = knowledge.max_rev(&record.entity_id).await? + 1;
+    // publish OWNS denormalization: every predicate-pushdown field on the
+    // chunk rows is overwritten from the record, so a caller can never
+    // desynchronize the search index from the published version.
+    for c in &mut chunks {
+        c.version_id = record.version_id.clone();
+        c.entity_id = record.entity_id.clone();
+        c.created_at = record.created_at.clone();
+        c.tier = record.tier.clone();
+        c.kind = record.kind.clone();
+        c.topics = record.topics.clone();
+        c.tags = record.tags.clone();
+        c.confidence = record.confidence;
+    }
     let meta = record.version_meta();
 
     partition.begin_pending(&record.version_id, &record.entity_id)?; // (0)
@@ -874,5 +1104,235 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, StoreError::Poisoned(_)), "{err}");
+    }
+    #[tokio::test]
+    async fn search_ranks_by_cosine_and_pushes_predicates_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+
+        // Three near-orthogonal directions; e1 is the target.
+        let mut c1 = chunk("e1", "v1", 0);
+        c1.dense = Some(unit(0));
+        let mut c2 = chunk("e2", "w1", 0);
+        c2.dense = Some(unit(1));
+        let mut c3 = chunk("e3", "x1", 0);
+        c3.dense = Some(unit(2));
+
+        let mut r1 = record("e1", "v1", "target");
+        r1.confidence = 0.9;
+        let mut r2 = record("e2", "w1", "insight-two");
+        r2.confidence = 0.2;
+        let mut r3 = record("e3", "x1", "old-decision");
+        r3.kind = "decision".into();
+        let old_ts = "2020-01-01T00:00:00.000000Z".to_string();
+        r3.created_at = old_ts.clone();
+        let mut c3_old = c3.clone();
+        c3_old.created_at = old_ts;
+        c3_old.kind = "decision".into();
+        c3_old.confidence = r3.confidence;
+
+        publish(&p, &k, r1, vec![c1]).await.unwrap();
+        publish(&p, &k, r2, vec![c2]).await.unwrap();
+        publish(&p, &k, r3, vec![c3_old]).await.unwrap();
+
+        // Unfiltered: e1 closest to its own direction.
+        let hits = k
+            .search_chunks(
+                &unit(0),
+                &SearchSpec {
+                    k: 10,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].entity_id, "e1");
+        assert!(hits[0].distance <= hits[1].distance);
+
+        // kind filter.
+        let hits = k
+            .search_chunks(
+                &unit(0),
+                &SearchSpec {
+                    k: 10,
+                    kind: Some("decision".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter()
+                .map(|h| h.entity_id.as_str())
+                .collect::<Vec<_>>(),
+            ["e3"]
+        );
+
+        // min_confidence pushdown excludes the 0.2 record.
+        let hits = k
+            .search_chunks(
+                &unit(1),
+                &SearchSpec {
+                    k: 10,
+                    min_confidence: Some(0.5),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(hits.iter().all(|h| h.confidence >= 0.5));
+        assert!(!hits.iter().any(|h| h.entity_id == "e2"));
+
+        // Window floor drops the old learned record...
+        let floor = "2025-01-01T00:00:00.000000Z".to_string();
+        let hits = k
+            .search_chunks(
+                &unit(2),
+                &SearchSpec {
+                    k: 10,
+                    window_floor: Some(floor.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !hits.iter().any(|h| h.entity_id == "e3"),
+            "old learned record aged out"
+        );
+
+        // ...but a seed-tier version of it stays in scope (pinned).
+        let mut seed = record("e4", "s1", "seed-record");
+        seed.tier = "seed".into();
+        seed.created_at = "2020-01-01T00:00:00.000000Z".into();
+        let mut cs = chunk("e4", "s1", 0);
+        cs.dense = Some(unit(3));
+        cs.tier = "seed".into();
+        cs.created_at = "2020-01-01T00:00:00.000000Z".into();
+        publish(&p, &k, seed, vec![cs]).await.unwrap();
+        let hits = k
+            .search_chunks(
+                &unit(3),
+                &SearchSpec {
+                    k: 10,
+                    window_floor: Some(floor),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.entity_id == "e4"),
+            "seed tier bypasses the window"
+        );
+
+        // Topic filter (array_has pushdown).
+        let hits = k
+            .search_chunks(
+                &unit(0),
+                &SearchSpec {
+                    k: 10,
+                    topics: vec!["no/such/topic".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(hits.is_empty());
+        let hits = k
+            .search_chunks(
+                &unit(0),
+                &SearchSpec {
+                    k: 10,
+                    topics: vec!["test/topic".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!hits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn null_dense_chunks_never_match_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let mut c = chunk("e1", "v1", 0);
+        c.dense = None;
+        publish(&p, &k, record("e1", "v1", "unembeddable"), vec![c])
+            .await
+            .unwrap();
+        let hits = k
+            .search_chunks(
+                &unit(0),
+                &SearchSpec {
+                    k: 10,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            hits.is_empty(),
+            "embed-failure chunks are stored but unsearchable"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_records_roundtrips_all_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let mut r = record("e1", "v1", "full");
+        r.tags = vec!["code".into()];
+        r.reason = Some("because".into());
+        r.needs_evidence = true;
+        publish(&p, &k, r.clone(), vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+        let got = k.fetch_records(&["v1".to_string()]).await.unwrap();
+        assert_eq!(got.len(), 1);
+        let g = &got[0];
+        assert_eq!((g.title.as_str(), g.rev), ("full", 1));
+        assert_eq!(g.topics, vec!["test/topic".to_string()]);
+        assert_eq!(g.tags, vec!["code".to_string()]);
+        assert_eq!(g.reason.as_deref(), Some("because"));
+        assert!(g.needs_evidence);
+        assert_eq!(g.links, r.links);
+    }
+
+    #[tokio::test]
+    async fn topic_members_track_current_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+        publish(&p, &k, record("e2", "w1", "b"), vec![chunk("e2", "w1", 0)])
+            .await
+            .unwrap();
+        assert_eq!(p.topic_members("test/topic").unwrap(), vec!["e1", "e2"]);
+
+        // A revision that drops the topic leaves the index.
+        let mut r = record("e1", "v2", "a2");
+        r.topics = vec!["other/topic".into()];
+        let mut c = chunk("e1", "v2", 0);
+        c.topics = vec!["other/topic".into()];
+        publish(&p, &k, r, vec![c]).await.unwrap();
+        assert_eq!(p.topic_members("test/topic").unwrap(), vec!["e2"]);
+        assert_eq!(p.topic_members("other/topic").unwrap(), vec!["e1"]);
+
+        // Tombstoned entities leave every topic.
+        let mut tomb = record("e2", "w2", "gone");
+        tomb.tombstone = true;
+        tomb.links = vec![];
+        publish(&p, &k, tomb, vec![]).await.unwrap();
+        assert!(p.topic_members("test/topic").unwrap().is_empty());
+    }
+
+    fn unit(axis: usize) -> Vec<f32> {
+        let mut v = vec![0.0; DIM];
+        v[axis % DIM] = 1.0;
+        v
     }
 }

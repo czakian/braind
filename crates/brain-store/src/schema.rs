@@ -9,7 +9,7 @@ use rusqlite::Connection;
 
 use crate::error::{Result, StoreError};
 
-pub const STATE_SCHEMA_VERSION: i32 = 2;
+pub const STATE_SCHEMA_VERSION: i32 = 3;
 pub const CATALOG_SCHEMA_VERSION: i32 = 1;
 
 /// SQLite `application_id` magics: ownership markers checked read-only
@@ -28,6 +28,16 @@ const STATE_MIGRATIONS: &[&str] = &[
       entity_id  TEXT NOT NULL,
       at         TEXT NOT NULL
     );",
+    // 2 -> 3: topic_index (topic-neighbor leads). Derived data: create
+    // empty and clear the freshness stamp — the next heal() rebuilds all
+    // derived indexes from the records scan, filling it.
+    "CREATE TABLE topic_index (
+      topic     TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      PRIMARY KEY (topic, entity_id)
+    );
+    CREATE INDEX idx_topic_entity ON topic_index(entity_id);
+    DELETE FROM manifest WHERE key = 'lance_version';",
 ];
 const CATALOG_MIGRATIONS: &[&str] = &[];
 
@@ -125,6 +135,13 @@ CREATE TABLE link_index (
   PRIMARY KEY (from_entity, rel, to_ref)
 );
 CREATE INDEX idx_link_to ON link_index(to_ref);
+
+CREATE TABLE topic_index (
+  topic     TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  PRIMARY KEY (topic, entity_id)
+);
+CREATE INDEX idx_topic_entity ON topic_index(entity_id);
 "#;
 
 /// Global catalog.sqlite: strictly an index over partition manifests.

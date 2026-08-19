@@ -126,6 +126,8 @@ pub struct VersionMeta {
     pub tombstone: bool,
     /// (rel, to_ref) edges of this version; to_ref is brain-qualified.
     pub links: Vec<(String, String)>,
+    /// Topics of this version — feeds the derived topic_index.
+    pub topics: Vec<String>,
 }
 
 /// A shadow-index row: the current version of one entity.
@@ -373,6 +375,7 @@ impl Partition {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM shadow", [])?;
         tx.execute("DELETE FROM link_index", [])?;
+        tx.execute("DELETE FROM topic_index", [])?;
         // Conflict detection must be order-independent: a duplicate rev
         // hiding behind an already-applied newer rev would slip past the
         // shadow-based check in apply_version_tx, so a full rebuild tracks
@@ -456,6 +459,19 @@ impl Partition {
             "SELECT from_entity, rel FROM link_index WHERE to_ref = ?1 ORDER BY from_entity",
         )?;
         let rows = stmt.query_map(params![to_ref], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.map(|r| Ok(r?)).collect()
+    }
+
+    /// Live entities whose current version carries `topic` — the
+    /// topic-neighbor leads.
+    pub fn topic_members(&self, topic: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT t.entity_id FROM topic_index t
+             JOIN shadow s ON s.entity_id = t.entity_id AND s.tombstoned = 0
+             WHERE t.topic = ?1 ORDER BY t.entity_id",
+        )?;
+        let rows = stmt.query_map(params![topic], |r| r.get::<_, String>(0))?;
         rows.map(|r| Ok(r?)).collect()
     }
 
@@ -651,9 +667,14 @@ fn apply_version_tx(tx: &Connection, meta: &VersionMeta) -> Result<()> {
             meta.tombstone as i64
         ],
     )?;
-    // link_index reflects the CURRENT version only; a tombstone clears it.
+    // link_index and topic_index reflect the CURRENT version only; a
+    // tombstone clears both.
     tx.execute(
         "DELETE FROM link_index WHERE from_entity = ?1",
+        params![meta.entity_id],
+    )?;
+    tx.execute(
+        "DELETE FROM topic_index WHERE entity_id = ?1",
         params![meta.entity_id],
     )?;
     if !meta.tombstone {
@@ -662,6 +683,11 @@ fn apply_version_tx(tx: &Connection, meta: &VersionMeta) -> Result<()> {
         )?;
         for (rel, to_ref) in &meta.links {
             put.execute(params![meta.entity_id, rel, to_ref])?;
+        }
+        let mut put =
+            tx.prepare("INSERT OR IGNORE INTO topic_index (topic, entity_id) VALUES (?1, ?2)")?;
+        for topic in &meta.topics {
+            put.execute(params![topic, meta.entity_id])?;
         }
     }
     Ok(())
@@ -693,6 +719,7 @@ mod tests {
             rev,
             tombstone: false,
             links: vec![],
+            topics: vec![],
         }
     }
 
@@ -1034,11 +1061,12 @@ mod tests {
         let path = dir.path().join("b");
         Partition::create(&path, &manifest("b")).unwrap();
 
-        // Fabricate a pre-release v1 partition: no pending_writes table,
-        // user_version 1, no ownership stamp.
+        // Fabricate a pre-release v1 partition: no pending_writes or
+        // topic_index tables, user_version 1, no ownership stamp.
         let raw = Connection::open(path.join(STATE_DB)).unwrap();
         raw.execute_batch(
-            "DROP TABLE pending_writes; PRAGMA user_version = 1; PRAGMA application_id = 0;",
+            "DROP TABLE pending_writes; DROP TABLE topic_index;
+             PRAGMA user_version = 1; PRAGMA application_id = 0;",
         )
         .unwrap();
         drop(raw);

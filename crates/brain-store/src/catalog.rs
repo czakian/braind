@@ -239,6 +239,7 @@ mod tests {
                 rev: 1,
                 tombstone: false,
                 links: vec![],
+                topics: vec![],
             })
             .unwrap();
         Partition::create(&brains.join("toolbox"), &manifest("toolbox", true)).unwrap();

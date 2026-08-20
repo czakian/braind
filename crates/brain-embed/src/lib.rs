@@ -11,6 +11,7 @@ use async_trait::async_trait;
 pub mod candle_embed;
 pub mod hash_embed;
 pub mod retrieval;
+pub mod store_search;
 
 /// Model identity stamped into partition manifests (§5.1): vectors from
 /// different models never mix, so every stored vector space records exactly

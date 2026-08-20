@@ -11,9 +11,11 @@ use std::path::{Path, PathBuf};
 
 use brain_embed::hash_embed::HashEmbedder;
 use brain_embed::retrieval::Index;
+use brain_embed::store_search::{colbert_to_f16_bytes, StorePartition};
+use brain_embed::{Embedder, LateInteractionEncoder};
 use serde::Serialize;
 
-use crate::eval::{agg, run_query, AggMetrics, QueryResult, QuerySpec};
+use crate::eval::{agg, run_query, run_query_store, AggMetrics, QueryResult, QuerySpec};
 
 #[derive(Serialize)]
 struct Output {
@@ -75,6 +77,7 @@ async fn main() {
     // Parse --gate <f64> and --fixtures.
     let mut gate: Option<f64> = None;
     let mut fixtures = false;
+    let mut lance = false;
     let mut args_iter = std::env::args().skip(1);
     while let Some(arg) = args_iter.next() {
         match arg.as_str() {
@@ -94,6 +97,9 @@ async fn main() {
             // of the live corpus, so the retrieval-code gate is stable across
             // prompt edits (§1f).
             "--fixtures" => fixtures = true,
+            // Run the same corpus + queries through the v1 partition store
+            // (Lance + SQLite) instead of the in-memory index.
+            "--lance" => lance = true,
             _ => {}
         }
     }
@@ -122,11 +128,6 @@ async fn main() {
         .collect();
 
     let embedder = HashEmbedder::new(64);
-    let records = entries.into_iter().map(|e| ("eval".to_string(), e.record));
-    let index = Index::build(records, Some(&embedder), Some(&embedder))
-        .await
-        .expect("index build");
-    println!("index built: {} chunks", index.chunks.len());
 
     let queries_path = corpus_root.join("evals/queries.jsonl");
     let queries = load_queries(&queries_path);
@@ -138,12 +139,39 @@ async fn main() {
         );
         std::process::exit(1);
     }
-    println!("running {} queries…\n", queries.len());
 
     let mut results = Vec::with_capacity(queries.len());
-    for spec in &queries {
-        let r = run_query(&index, &embedder, &embedder, spec, &title_to_stem).await;
-        results.push(r);
+    if lance {
+        // v1 store mode: publish the corpus into a temp partition, then run
+        // the identical query set through think_stores.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (partition, knowledge) = build_partition(tmp.path(), entries, &embedder).await;
+        println!(
+            "partition built: {} records",
+            knowledge.record_count().await.expect("count")
+        );
+        let stores = [StorePartition {
+            brain: "eval".to_string(),
+            partition: &partition,
+            knowledge: &knowledge,
+            window_floor: None,
+        }];
+        println!("running {} queries (lance)…\n", queries.len());
+        for spec in &queries {
+            let r = run_query_store(&stores, &embedder, &embedder, spec, &title_to_stem).await;
+            results.push(r);
+        }
+    } else {
+        let records = entries.into_iter().map(|e| ("eval".to_string(), e.record));
+        let index = Index::build(records, Some(&embedder), Some(&embedder))
+            .await
+            .expect("index build");
+        println!("index built: {} chunks", index.chunks.len());
+        println!("running {} queries…\n", queries.len());
+        for spec in &queries {
+            let r = run_query(&index, &embedder, &embedder, spec, &title_to_stem).await;
+            results.push(r);
+        }
     }
 
     let hash_agg = agg(&results);
@@ -170,4 +198,124 @@ async fn main() {
         }
         println!("gate passed: nDCG@10 {ndcg:.4} >= {floor:.4}");
     }
+}
+
+/// Publish the eval corpus into a fresh v1 partition, replicating the write
+/// path a daemon `learn` performs: chunk, embed (hash), f16-encode, publish.
+async fn build_partition(
+    dir: &std::path::Path,
+    entries: Vec<corpus::CorpusEntry>,
+    embedder: &HashEmbedder,
+) -> (brain_store::Partition, brain_store::Knowledge) {
+    use brain_core::chunk::{chunk, est_tokens, Chunk, ContentType, DEFAULT_MAX_TOKENS};
+    use brain_core::record::Kind;
+    use brain_store::knowledge::now_ts;
+    use brain_store::{ChunkRow, Knowledge, Manifest, Partition, RecordRow, Scope};
+
+    let manifest = Manifest {
+        brain: "eval".into(),
+        description: "eval corpus".into(),
+        scope: Scope::Project,
+        parent: None,
+        model: "hash-64".into(),
+        model_revision: "r0".into(),
+        model_dim: embedder.dim(),
+        pinned: false,
+        default_window_days: None,
+        created_at: chrono::Utc::now(),
+    };
+    let partition = Partition::create(&dir.join("eval"), &manifest).expect("create partition");
+    let knowledge = Knowledge::open_or_create(&partition.lance_dir(), embedder.dim())
+        .await
+        .expect("open knowledge");
+
+    for entry in entries {
+        let r = entry.record;
+        let pieces: Vec<Chunk> =
+            if r.kind == Kind::Source || est_tokens(&r.body) > DEFAULT_MAX_TOKENS {
+                chunk(&r.body, ContentType::Markdown, DEFAULT_MAX_TOKENS)
+            } else {
+                vec![Chunk {
+                    index: 0,
+                    breadcrumb: String::new(),
+                    text: r.body.clone(),
+                }]
+            };
+        let texts: Vec<String> = pieces
+            .iter()
+            .map(|c| brain_embed::retrieval::embed_text(&r.title, &c.text))
+            .collect();
+        let dense = embedder.embed_docs(&texts).await.expect("embed");
+        let mats = embedder.encode_docs(&texts).await.expect("encode");
+
+        let entity_id = r.id.to_string();
+        let version_id = ulid::Ulid::new().to_string();
+        let kind = serde_json::to_value(r.kind)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let tier = serde_json::to_value(r.tier)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let record_row = RecordRow {
+            entity_id: entity_id.clone(),
+            version_id: version_id.clone(),
+            rev: 0,
+            created_at: now_ts(),
+            kind: kind.clone(),
+            tier: tier.clone(),
+            title: r.title.clone(),
+            body: r.body.clone(),
+            topics: r.topics.clone(),
+            tags: r.tags.clone(),
+            confidence: r.confidence,
+            needs_evidence: r.needs_evidence,
+            evidence: serde_json::to_string(&r.evidence).unwrap(),
+            links: r
+                .links
+                .iter()
+                .map(|l| {
+                    (
+                        serde_json::to_value(l.rel)
+                            .unwrap()
+                            .as_str()
+                            .unwrap()
+                            .to_string(),
+                        l.to.to_string(),
+                    )
+                })
+                .collect(),
+            origin: serde_json::to_string(&r.origin).unwrap(),
+            tombstone: false,
+            reason: None,
+        };
+        let chunks: Vec<ChunkRow> = pieces
+            .into_iter()
+            .zip(dense)
+            .zip(mats)
+            .map(|((c, d), m)| ChunkRow {
+                version_id: version_id.clone(),
+                entity_id: entity_id.clone(),
+                chunk_index: c.index as i32,
+                breadcrumb: c.breadcrumb,
+                text: c.text,
+                dense: Some(d),
+                colbert: colbert_to_f16_bytes(&m),
+                colbert_tokens: m.tokens() as i32,
+                created_at: now_ts(),
+                tier: tier.clone(),
+                kind: kind.clone(),
+                topics: vec![],
+                tags: vec![],
+                confidence: r.confidence,
+            })
+            .collect();
+        brain_store::publish(&partition, &knowledge, record_row, chunks)
+            .await
+            .expect("publish");
+    }
+    (partition, knowledge)
 }

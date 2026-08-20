@@ -514,12 +514,15 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "brain-core",
+ "brain-store",
  "candle-core",
  "candle-nn",
  "candle-transformers",
  "chrono",
+ "half",
  "hf-hub",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
@@ -534,10 +537,13 @@ version = "0.1.0"
 dependencies = [
  "brain-core",
  "brain-embed",
+ "brain-store",
  "chrono",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "ulid",
 ]
 
 [[package]]

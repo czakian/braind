@@ -17,6 +17,7 @@ repository = "https://github.com/czakian/braind"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"
+half = "2"
 lancedb = "0.37"
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -31,3 +32,4 @@ ulid = { version = "1", features = ["serde"] }
 
 brain-core = { path = "crates/brain-core" }
 brain-embed = { path = "crates/brain-embed" }
+brain-store = { path = "crates/brain-store" }

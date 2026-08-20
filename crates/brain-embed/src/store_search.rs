@@ -64,7 +64,7 @@ pub fn colbert_to_f16_bytes(m: &TokenMatrix) -> Vec<u8> {
 /// Decode the chunk column back into a token matrix. `tokens` comes from
 /// the stored row; the dimension falls out of the byte length.
 pub fn colbert_from_f16_bytes(bytes: &[u8], tokens: usize) -> Result<TokenMatrix> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err(EmbedError::Backend("colbert blob has odd length".into()));
     }
     let n = bytes.len() / 2;
@@ -389,6 +389,7 @@ mod tests {
         (p, k)
     }
 
+    #[allow(clippy::too_many_arguments)] // test fixture, clarity over grouping
     async fn learn(
         p: &Partition,
         k: &Knowledge,
@@ -402,7 +403,7 @@ mod tests {
     ) {
         let text = format!("{title} {body}");
         let dense = embedder
-            .embed_docs(&[text.clone()])
+            .embed_docs(std::slice::from_ref(&text))
             .await
             .unwrap()
             .remove(0);

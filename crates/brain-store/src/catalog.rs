@@ -49,7 +49,32 @@ impl Catalog {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
-        schema::init_catalog(&conn, &path.display().to_string())?;
+        match schema::init_catalog(&conn, &path.display().to_string()) {
+            Ok(()) => {}
+            // The catalog is DERIVED (rebuildable by rescan), so a foreign
+            // or unowned file at its fixed path is not worth refusing over:
+            // warn, replace, rescan rebuilds. A NEWER catalog (SchemaTooNew)
+            // is never clobbered — that daemon owns it.
+            Err(crate::error::StoreError::NotAPartition(_)) => {
+                tracing::warn!(path = %path.display(),
+                    "replacing unowned file at the catalog path (catalog is derived; rescan rebuilds it)");
+                drop(conn);
+                std::fs::remove_file(path)?;
+                for suffix in ["-wal", "-shm"] {
+                    let side = path.with_file_name(format!(
+                        "{}{suffix}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    let _ = std::fs::remove_file(side);
+                }
+                let conn = Connection::open(path)?;
+                schema::init_catalog(&conn, &path.display().to_string())?;
+                return Ok(Catalog {
+                    conn: Mutex::new(conn),
+                });
+            }
+            Err(e) => return Err(e),
+        }
         Ok(Catalog {
             conn: Mutex::new(conn),
         })
@@ -283,6 +308,20 @@ mod tests {
             catalog.get("alpha").unwrap().is_some(),
             "transient open failure must not delete the catalog row"
         );
+    }
+
+    #[test]
+    fn catalog_self_heals_over_a_foreign_file() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("catalog.sqlite");
+        let foreign = Connection::open(&path).unwrap();
+        foreign
+            .execute_batch("CREATE TABLE other_tool (x TEXT); PRAGMA user_version = 1;")
+            .unwrap();
+        drop(foreign);
+        // Derived data: the unowned file is replaced, not refused.
+        let catalog = Catalog::open(&path).unwrap();
+        assert!(catalog.list().unwrap().is_empty());
     }
 
     #[test]

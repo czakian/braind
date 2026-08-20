@@ -1027,6 +1027,28 @@ mod tests {
     }
 
     #[test]
+    fn foreign_v1_without_signature_is_refused_untouched() {
+        // user_version = 1 + app_id 0 matches the legacy escape's surface,
+        // but the schema signature (manifest/shadow/items) is absent — the
+        // escape must not fire, and no pragma may touch the file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("imposter1");
+        std::fs::create_dir_all(&path).unwrap();
+        let foreign = Connection::open(path.join(STATE_DB)).unwrap();
+        foreign
+            .execute_batch("CREATE TABLE other_tool (x TEXT); PRAGMA user_version = 1;")
+            .unwrap();
+        drop(foreign);
+        let err = Partition::open(&path).unwrap_err();
+        assert!(matches!(err, StoreError::NotAPartition(_)), "{err}");
+        let check = Connection::open(path.join(STATE_DB)).unwrap();
+        let mode: String = check
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(mode.to_lowercase(), "wal");
+    }
+
+    #[test]
     fn foreign_db_with_colliding_version_is_refused_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("imposter");
@@ -1061,11 +1083,13 @@ mod tests {
         let path = dir.path().join("b");
         Partition::create(&path, &manifest("b")).unwrap();
 
-        // Fabricate a pre-release v1 partition: no pending_writes or
-        // topic_index tables, user_version 1, no ownership stamp.
+        // Fabricate the REAL merge-base v1 shape: pending_writes already
+        // present (it entered the DDL before versioning did), topic_index
+        // absent, user_version 1, no ownership stamp. The migration must
+        // tolerate the existing table (idempotent DDL).
         let raw = Connection::open(path.join(STATE_DB)).unwrap();
         raw.execute_batch(
-            "DROP TABLE pending_writes; DROP TABLE topic_index;
+            "DROP TABLE topic_index;
              PRAGMA user_version = 1; PRAGMA application_id = 0;",
         )
         .unwrap();

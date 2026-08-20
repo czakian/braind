@@ -180,6 +180,32 @@ fn arrow_err(e: impl std::fmt::Display) -> StoreError {
     StoreError::Arrow(e.to_string())
 }
 
+/// Escape a free-form string for a single-quoted SQL literal: quote
+/// doubling, with NUL refused (it cannot survive the C string boundary).
+fn escape_literal(s: &str) -> Result<String> {
+    if s.contains('\0') {
+        return Err(StoreError::InvalidId(s.to_string()));
+    }
+    Ok(s.replace('\'', "''"))
+}
+
+/// Ancestor-expand taxonomy paths so exact `array_has` matches subtrees:
+/// `rust/async/channels` -> [rust, rust/async, rust/async/channels].
+fn expand_topics(topics: &[String]) -> Vec<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for t in topics {
+        let mut prefix = String::new();
+        for seg in t.split('/').filter(|s| !s.is_empty()) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            out.insert(prefix.clone());
+        }
+    }
+    out.into_iter().collect()
+}
+
 fn list_strings(arr: &ListArray, i: usize) -> Result<Vec<String>> {
     let v = arr.value(i);
     let s = v
@@ -586,14 +612,24 @@ fn build_predicate(spec: &SearchSpec) -> Result<Option<String>> {
         }
         clauses.push(format!("confidence >= {min}"));
     }
-    for (col, values) in [("topics", &spec.topics), ("tags", &spec.tags)] {
-        if !values.is_empty() {
-            let alts: Vec<String> = values
-                .iter()
-                .map(|v| Ok(format!("array_has({col}, '{}')", safe_literal(v)?)))
-                .collect::<Result<_>>()?;
-            clauses.push(format!("({})", alts.join(" OR ")));
-        }
+    // Topics are taxonomy paths (strict charset); a parent topic matches
+    // its whole subtree because publish ancestor-expands the chunk denorm.
+    if !spec.topics.is_empty() {
+        let alts: Vec<String> = spec
+            .topics
+            .iter()
+            .map(|v| Ok(format!("array_has(topics, '{}')", safe_literal(v)?)))
+            .collect::<Result<_>>()?;
+        clauses.push(format!("({})", alts.join(" OR ")));
+    }
+    // Tags are FREE-FORM by contract (record.rs): escape, never gate.
+    if !spec.tags.is_empty() {
+        let alts: Vec<String> = spec
+            .tags
+            .iter()
+            .map(|v| Ok(format!("array_has(tags, '{}')", escape_literal(v)?)))
+            .collect::<Result<_>>()?;
+        clauses.push(format!("({})", alts.join(" OR ")));
     }
     Ok(if clauses.is_empty() {
         None
@@ -732,26 +768,53 @@ pub async fn publish(
     mut chunks: Vec<ChunkRow>,
 ) -> Result<VersionMeta> {
     partition.check_writable()?;
+    // Ids ride in predicates and intent rows: validate BEFORE any state
+    // lands, or a bad id becomes a durable, unhealable intent.
+    safe_id(&record.entity_id)?;
+    safe_id(&record.version_id)?;
+    // A tombstone retires the entity from search entirely; chunks under
+    // the tombstone's own version id would survive step (3) forever.
+    if record.tombstone && !chunks.is_empty() {
+        return Err(StoreError::InvalidPublication(
+            "a tombstone publication must not carry chunks".into(),
+        ));
+    }
     // rev from the authoritative table — never the shadow cache.
     record.rev = knowledge.max_rev(&record.entity_id).await? + 1;
     // publish OWNS denormalization: every predicate-pushdown field on the
     // chunk rows is overwritten from the record, so a caller can never
-    // desynchronize the search index from the published version.
+    // desynchronize the search index from the published version. Topics
+    // are ancestor-expanded so parent-topic filters match subtrees.
+    let expanded_topics = expand_topics(&record.topics);
     for c in &mut chunks {
         c.version_id = record.version_id.clone();
         c.entity_id = record.entity_id.clone();
         c.created_at = record.created_at.clone();
         c.tier = record.tier.clone();
         c.kind = record.kind.clone();
-        c.topics = record.topics.clone();
+        c.topics = expanded_topics.clone();
         c.tags = record.tags.clone();
         c.confidence = record.confidence;
     }
     let meta = record.version_meta();
 
-    partition.begin_pending(&record.version_id, &record.entity_id)?; // (0)
-    knowledge.append_chunks(&chunks).await?; // (1)
-    knowledge.append_record(&record).await?; // (2) — published
+    // Pre-publication window: an error after chunks landed but before the
+    // records row would otherwise leave live orphans in the search table.
+    let pre = async {
+        partition.begin_pending(&record.version_id, &record.entity_id)?; // (0)
+        knowledge.append_chunks(&chunks).await?; // (1)
+        knowledge.append_record(&record).await // (2) — published
+    };
+    if let Err(e) = pre.await {
+        tracing::warn!(error = %e, version = %record.version_id,
+            "publication failed before/at the records append; healing");
+        if let Err(heal_err) = heal(partition, knowledge).await {
+            partition.poison();
+            tracing::error!(error = %heal_err,
+                "heal after failed publication also failed; partition poisoned until reopen");
+        }
+        return Err(e);
+    }
 
     let post = async {
         knowledge
@@ -1093,6 +1156,112 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, StoreError::InvalidId(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn tombstone_with_chunks_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let mut tomb = record("e1", "v1", "t");
+        tomb.tombstone = true;
+        let err = publish(&p, &k, tomb, vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidPublication(_)), "{err}");
+        assert!(
+            p.pending_writes().unwrap().is_empty(),
+            "refused before any state"
+        );
+        assert_eq!(k.record_count().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_ids_are_refused_before_any_state_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let err = publish(&p, &k, record("e1", "bad id!", "t"), vec![])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidId(_)), "{err}");
+        assert!(p.pending_writes().unwrap().is_empty());
+        assert_eq!(k.record_count().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn free_form_tags_are_searchable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let mut r = record("e1", "v1", "tagged");
+        r.tags = vec!["needs review".into(), "o'brien's".into()];
+        publish(&p, &k, r, vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+
+        for tag in ["needs review", "o'brien's"] {
+            let hits = k
+                .search_chunks(
+                    &unit(0),
+                    &SearchSpec {
+                        k: 10,
+                        tags: vec![tag.into()],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1, "tag {tag:?} must match");
+        }
+        // A non-matching quoted tag is escaped, not an error or injection.
+        let hits = k
+            .search_chunks(
+                &unit(0),
+                &SearchSpec {
+                    k: 10,
+                    tags: vec!["x') OR ('1'='1".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(hits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn parent_topic_filters_match_the_subtree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let mut r = record("e1", "v1", "deep");
+        r.topics = vec!["rust/async/channels".into()];
+        publish(&p, &k, r, vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+
+        for parent in ["rust", "rust/async", "rust/async/channels"] {
+            let hits = k
+                .search_chunks(
+                    &unit(0),
+                    &SearchSpec {
+                        k: 10,
+                        topics: vec![parent.into()],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1, "topic {parent:?} must match the subtree");
+        }
+        let hits = k
+            .search_chunks(
+                &unit(0),
+                &SearchSpec {
+                    k: 10,
+                    topics: vec!["rust/sync".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(hits.is_empty(), "sibling topic must not match");
     }
 
     #[tokio::test]

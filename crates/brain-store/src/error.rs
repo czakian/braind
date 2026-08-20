@@ -54,6 +54,9 @@ pub enum StoreError {
     #[error("invalid id {0:?}: expected [A-Za-z0-9_-]+ (ULID charset)")]
     InvalidId(String),
 
+    #[error("invalid publication: {0}")]
+    InvalidPublication(String),
+
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 

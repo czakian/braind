@@ -27,6 +27,13 @@ use lancedb::Table;
 use crate::error::{Result, StoreError};
 use crate::partition::{Partition, VersionMeta};
 
+/// Chunk-table denorm format (stamped in the manifest): bump whenever the
+/// pushdown denorm changes shape (v2 = ancestor-expanded topics). Chunks
+/// are derived data, so the migration path for a stale format is
+/// `braind reembed` — the rebuilder that owns an encoder — never an
+/// in-place rewrite that could lose vectors on a crash.
+pub const CHUNK_FORMAT: i32 = 2;
+
 /// One record version, as stored in `records` (DESIGN-v1 §5).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordRow {
@@ -873,6 +880,39 @@ pub async fn heal(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
         let scan = knowledge.scan_version_meta().await?;
         partition.rebuild_indexes(scan, Some(lv))?;
     }
+
+    // Tombstone sweep: chunk rows carrying a tombstoned entity (pre-guard
+    // writes, crash windows, any future bug of the same shape) are dead
+    // weight in the candidate pool — remove them physically.
+    let tombs = partition.tombstoned_entities()?;
+    for batch in tombs.chunks(100) {
+        let ids: Vec<String> = batch
+            .iter()
+            .map(|e| Ok(format!("'{}'", safe_id(e)?)))
+            .collect::<Result<_>>()?;
+        knowledge
+            .chunks
+            .delete(format!("entity_id IN ({})", ids.join(", ")).as_str())
+            .await?;
+    }
+
+    // Chunk denorm format: a fresh partition (empty records) is stamped
+    // current; a populated one on an older format keeps working but its
+    // pre-upgrade rows can miss the newer pushdown predicates — warn and
+    // direct to the rebuilder instead of attempting a lossy in-place fix.
+    match partition.chunk_format()? {
+        Some(v) if v == CHUNK_FORMAT => {}
+        None if knowledge.record_count().await? == 0 => {
+            partition.set_chunk_format(CHUNK_FORMAT)?;
+        }
+        stored => {
+            tracing::warn!(
+                ?stored,
+                current = CHUNK_FORMAT,
+                "chunk denorm format is stale; run `braind reembed` — newer search predicates (e.g. topic subtrees) may miss pre-upgrade rows until then"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1156,6 +1196,40 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, StoreError::InvalidId(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn heal_sweeps_pre_guard_tombstone_chunks_and_stamps_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+        assert_eq!(k.chunk_count(None).await.unwrap(), 1);
+
+        // Simulate a pre-guard tombstone write: the records row lands and
+        // the shadow marks it, but v1's chunks were never deleted.
+        let mut tomb = record("e1", "v2", "tomb");
+        tomb.tombstone = true;
+        tomb.links = vec![];
+        tomb.rev = 2;
+        k.append_record(&tomb).await.unwrap();
+        p.apply_version(&tomb.version_meta()).unwrap();
+        assert_eq!(k.chunk_count(None).await.unwrap(), 1, "stale chunks linger");
+
+        heal(&p, &k).await.unwrap();
+        assert_eq!(
+            k.chunk_count(None).await.unwrap(),
+            0,
+            "heal must sweep chunks of tombstoned entities"
+        );
+
+        // Fresh-partition format stamping happened along the way; a stale
+        // stamp survives heal (warn-only — reembed is the migration path).
+        assert_eq!(p.chunk_format().unwrap(), Some(CHUNK_FORMAT));
+        p.set_chunk_format(1).unwrap();
+        heal(&p, &k).await.unwrap();
+        assert_eq!(p.chunk_format().unwrap(), Some(1));
     }
 
     #[tokio::test]

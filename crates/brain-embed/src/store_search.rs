@@ -163,6 +163,13 @@ pub async fn think_stores(
         }
     }
 
+    // One GLOBAL top-K pool: each partition contributed up to TOP_K, and
+    // reranking the whole union would let an attached-but-irrelevant brain
+    // shift the z-score statistics (and never read `absent` in the focus
+    // report). Merge by stage-1 distance, then truncate.
+    candidates.sort_by(|a, b| a.hit.distance.total_cmp(&b.hit.distance));
+    candidates.truncate(TOP_K);
+
     // Stage 2: MaxSim rerank over the pooled candidates.
     let mats: Vec<TokenMatrix> = candidates
         .iter()
@@ -175,9 +182,20 @@ pub async fn think_stores(
     }
 
     // §5.3 blend: z-scored MaxSim + confidence + recency + utility.
+    // Statistics run over FINITE scores only — one malformed f16 matrix
+    // must sink itself, not poison the mean and flatten every z to zero.
     let now = chrono::Utc::now();
-    let (mean, sd) = mean_sd(candidates.iter().map(|c| &c.maxsim));
+    let finite: Vec<f32> = candidates
+        .iter()
+        .map(|c| c.maxsim)
+        .filter(|s| s.is_finite())
+        .collect();
+    let (mean, sd) = mean_sd(finite.iter());
     for c in &mut candidates {
+        if !c.maxsim.is_finite() {
+            c.blended = f32::NEG_INFINITY;
+            continue;
+        }
         let z = if sd > 1e-6 {
             (c.maxsim - mean) / sd
         } else {
@@ -275,7 +293,7 @@ pub async fn think_stores(
             .next()
             .ok_or_else(|| EmbedError::Backend(format!("version {} vanished", c.hit.version_id)))?;
 
-        let leads = leads_for(store, &record).map_err(store_err)?;
+        let leads = leads_for(stores, c.brain_idx, &record).map_err(store_err)?;
         let leads_tokens: usize = leads.iter().map(lead_cost).sum();
         let cost = est_tokens(&c.hit.text) + 60 + leads_tokens;
         if spent + cost > budget && !results.is_empty() {
@@ -313,9 +331,12 @@ pub async fn think_stores(
 }
 
 /// Leads from the derived indexes (§5.5): outgoing links, backlinks, and
-/// shared-topic neighbors — refs only; titles are one expand away.
+/// shared-topic neighbors — refs only; titles are one expand away. Every
+/// ATTACHED partition's indexes are consulted: a record in brain B that
+/// links to an A result is a lead the merged response must carry.
 fn leads_for(
-    store: &StorePartition<'_>,
+    stores: &[StorePartition<'_>],
+    store_idx: usize,
     record: &brain_store::RecordRow,
 ) -> std::result::Result<Vec<Lead>, StoreError> {
     let mut leads = Vec::new();
@@ -326,32 +347,41 @@ fn leads_for(
             note: rel.clone(),
         });
     }
-    let self_ref = format!("{}:{}", store.brain, record.entity_id);
-    for (from_entity, rel) in store
-        .partition
-        .backlinks(&self_ref)?
-        .into_iter()
-        .take(MAX_BACKLINKS)
-    {
-        leads.push(Lead {
-            kind: "backlink",
-            target: format!("{}:{}", store.brain, from_entity),
-            note: rel,
-        });
-    }
-    'topics: for topic in &record.topics {
-        for member in store.partition.topic_members(topic)? {
-            if member == record.entity_id {
-                continue;
-            }
-            if leads.iter().filter(|l| l.kind == "topic-neighbor").count() >= MAX_TOPIC_NEIGHBORS {
-                break 'topics;
+    let self_ref = format!("{}:{}", stores[store_idx].brain, record.entity_id);
+    let mut back_count = 0usize;
+    'back: for s in stores {
+        for (from_entity, rel) in s.partition.backlinks(&self_ref)? {
+            if back_count >= MAX_BACKLINKS {
+                break 'back;
             }
             leads.push(Lead {
-                kind: "topic-neighbor",
-                target: format!("{}:{}", store.brain, member),
-                note: topic.clone(),
+                kind: "backlink",
+                target: format!("{}:{}", s.brain, from_entity),
+                note: rel,
             });
+            back_count += 1;
+        }
+    }
+    // Topic neighbors dedup by target BEFORE the cap: two shared topics
+    // must not let one neighbor consume two slots.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    'topics: for topic in &record.topics {
+        for s in stores {
+            for member in s.partition.topic_members(topic)? {
+                let target = format!("{}:{}", s.brain, member);
+                if target == self_ref || seen.contains(&target) {
+                    continue;
+                }
+                if seen.len() >= MAX_TOPIC_NEIGHBORS {
+                    break 'topics;
+                }
+                seen.insert(target.clone());
+                leads.push(Lead {
+                    kind: "topic-neighbor",
+                    target,
+                    note: topic.clone(),
+                });
+            }
         }
     }
     Ok(leads)
@@ -711,5 +741,285 @@ mod tests {
         // Pages must not overlap.
         let p1: Vec<_> = page1.results.iter().map(|r| r.record.clone()).collect();
         assert!(page2.results.iter().all(|r| !p1.contains(&r.record)));
+    }
+
+    #[tokio::test]
+    async fn leads_cross_partitions_and_dedup_topic_neighbors() {
+        let dir = tempfile::tempdir().unwrap();
+        let pa = Partition::create(&dir.path().join("a"), &manifest("a")).unwrap();
+        let ka = Knowledge::open_or_create(&pa.lance_dir(), DIM)
+            .await
+            .unwrap();
+        let pb = Partition::create(&dir.path().join("bb"), &manifest("bb")).unwrap();
+        let kb = Knowledge::open_or_create(&pb.lance_dir(), DIM)
+            .await
+            .unwrap();
+        let e = HashEmbedder::new(DIM);
+
+        // a:e1 is the target; a:e2 shares TWO topics with it (must appear
+        // once); bb:e9 links to "a:e1" from the other partition.
+        learn(
+            &pa,
+            &ka,
+            &e,
+            "e1",
+            "v1",
+            "target",
+            "unique sentinel phrase",
+            &["t/one", "t/two"],
+            &[],
+        )
+        .await;
+        learn(
+            &pa,
+            &ka,
+            &e,
+            "e2",
+            "w1",
+            "sibling",
+            "unrelated words",
+            &["t/one", "t/two"],
+            &[],
+        )
+        .await;
+        learn(
+            &pb,
+            &kb,
+            &e,
+            "e9",
+            "x1",
+            "cross linker",
+            "other content",
+            &[],
+            &[("depends_on", "a:e1")],
+        )
+        .await;
+
+        let stores = [
+            StorePartition {
+                brain: "a".to_string(),
+                partition: &pa,
+                knowledge: &ka,
+                window_floor: None,
+            },
+            StorePartition {
+                brain: "bb".to_string(),
+                partition: &pb,
+                knowledge: &kb,
+                window_floor: None,
+            },
+        ];
+        let resp = think_stores(
+            &stores,
+            &e,
+            &e,
+            &StoreThinkArgs {
+                query: "unique sentinel phrase".into(),
+                n: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let top = &resp.results[0];
+        assert_eq!(top.record, "a:e1");
+        let backs: Vec<&str> = top
+            .leads
+            .iter()
+            .filter(|l| l.kind == "backlink")
+            .map(|l| l.target.as_str())
+            .collect();
+        assert_eq!(backs, ["bb:e9"], "cross-partition backlink must surface");
+        let neighbors: Vec<&str> = top
+            .leads
+            .iter()
+            .filter(|l| l.kind == "topic-neighbor")
+            .map(|l| l.target.as_str())
+            .collect();
+        assert_eq!(
+            neighbors,
+            ["a:e2"],
+            "two shared topics must yield ONE deduped neighbor"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_colbert_sinks_without_poisoning_statistics() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        learn(
+            &p,
+            &k,
+            &e,
+            "e1",
+            "v1",
+            "relevant",
+            "query words match here",
+            &[],
+            &[],
+        )
+        .await;
+        learn(
+            &p,
+            &k,
+            &e,
+            "e2",
+            "w1",
+            "other",
+            "different content",
+            &[],
+            &[],
+        )
+        .await;
+
+        // A corrupted row: colbert full of f16 infinities.
+        let inf = half::f16::INFINITY.to_le_bytes();
+        let mut blob = Vec::new();
+        for _ in 0..DIM {
+            blob.extend_from_slice(&inf);
+        }
+        let dense = e
+            .embed_docs(&["query words match here".to_string()])
+            .await
+            .unwrap()
+            .remove(0);
+        let record_row = RecordRow {
+            entity_id: "e3".into(),
+            version_id: "x1".into(),
+            rev: 0,
+            created_at: now_ts(),
+            kind: "insight".into(),
+            tier: "learned".into(),
+            title: "corrupted".into(),
+            body: "query words match here".into(),
+            topics: vec![],
+            tags: vec![],
+            confidence: 1.0,
+            needs_evidence: false,
+            evidence: "[]".into(),
+            links: vec![],
+            origin: "{}".into(),
+            tombstone: false,
+            reason: None,
+        };
+        let chunk_row = ChunkRow {
+            version_id: "x1".into(),
+            entity_id: "e3".into(),
+            chunk_index: 0,
+            breadcrumb: String::new(),
+            text: "query words match here".into(),
+            dense: Some(dense),
+            colbert: blob,
+            colbert_tokens: 1,
+            created_at: now_ts(),
+            tier: "learned".into(),
+            kind: "insight".into(),
+            topics: vec![],
+            tags: vec![],
+            confidence: 1.0,
+        };
+        publish(&p, &k, record_row, vec![chunk_row]).await.unwrap();
+
+        let stores = [store(&p, &k)];
+        let resp = think_stores(
+            &stores,
+            &e,
+            &e,
+            &StoreThinkArgs {
+                query: "query words match here".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.results.len(), 3);
+        assert_eq!(
+            resp.results[0].record, "b:e1",
+            "finite scores must still rank normally"
+        );
+        assert_eq!(
+            resp.results.last().unwrap().record,
+            "b:e3",
+            "the corrupted candidate must sink to the bottom"
+        );
+    }
+
+    #[tokio::test]
+    async fn irrelevant_brain_truncates_out_and_reads_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let pa = Partition::create(&dir.path().join("a"), &manifest("a")).unwrap();
+        let ka = Knowledge::open_or_create(&pa.lance_dir(), DIM)
+            .await
+            .unwrap();
+        let pb = Partition::create(&dir.path().join("bb"), &manifest("bb")).unwrap();
+        let kb = Knowledge::open_or_create(&pb.lance_dir(), DIM)
+            .await
+            .unwrap();
+        let e = HashEmbedder::new(DIM);
+
+        // Brain a: more on-theme records than the global pool holds.
+        for i in 0..105 {
+            learn(
+                &pa,
+                &ka,
+                &e,
+                &format!("e{i}"),
+                &format!("v{i}"),
+                &format!("theme {i}"),
+                &format!("shared theme words appear variant {i}"),
+                &[],
+                &[],
+            )
+            .await;
+        }
+        // Brain bb: a few records with fully disjoint vocabulary.
+        for i in 0..3 {
+            learn(
+                &pb,
+                &kb,
+                &e,
+                &format!("z{i}"),
+                &format!("y{i}"),
+                &format!("offtopic {i}"),
+                &format!("completely unrelated botanical trivia {i}"),
+                &[],
+                &[],
+            )
+            .await;
+        }
+
+        let stores = [
+            StorePartition {
+                brain: "a".to_string(),
+                partition: &pa,
+                knowledge: &ka,
+                window_floor: None,
+            },
+            StorePartition {
+                brain: "bb".to_string(),
+                partition: &pb,
+                knowledge: &kb,
+                window_floor: None,
+            },
+        ];
+        let resp = think_stores(
+            &stores,
+            &e,
+            &e,
+            &StoreThinkArgs {
+                query: "shared theme words appear".into(),
+                focus_brain: Some("bb".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let focus = resp.focus.as_ref().unwrap();
+        assert_eq!(
+            focus.signal, "absent",
+            "an attached-but-irrelevant brain must truncate out of the global pool"
+        );
+        assert!(!resp.coverage.contains_key("bb"));
     }
 }

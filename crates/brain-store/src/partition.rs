@@ -183,6 +183,9 @@ impl Partition {
             poisoned: std::sync::atomic::AtomicBool::new(false),
         };
         p.write_manifest(manifest)?;
+        // A freshly created partition is, definitionally, on the current
+        // chunk denorm format.
+        p.set_chunk_format(crate::knowledge::CHUNK_FORMAT)?;
         Ok(p)
     }
 
@@ -562,6 +565,31 @@ impl Partition {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Entities whose current version is a tombstone — heal() sweeps any
+    /// chunk rows still carrying them (pre-guard writes, crash windows).
+    pub fn tombstoned_entities(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT entity_id FROM shadow WHERE tombstoned = 1 ORDER BY entity_id")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|r| Ok(r?)).collect()
+    }
+
+    /// The chunk-table denorm format this partition was written with
+    /// (DESIGN-v1 §5): bumped whenever the pushdown denorm changes shape;
+    /// a stale format means `braind reembed` must rebuild the chunk table.
+    pub fn chunk_format(&self) -> Result<Option<i32>> {
+        self.manifest_get("chunk_format")?
+            .filter(|v| !v.is_empty())
+            .map(|v| v.parse())
+            .transpose()
+            .map_err(|e| self.invalid(format!("chunk_format: {e}")))
+    }
+
+    pub fn set_chunk_format(&self, v: i32) -> Result<()> {
+        self.manifest_set("chunk_format", &v.to_string())
     }
 
     /// Live (non-tombstoned) entity count — the catalog's record_count.

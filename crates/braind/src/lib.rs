@@ -1,0 +1,61 @@
+//! braind v1: one thin daemon per host serving brain partitions over MCP
+//! (DESIGN-v1 §8). A serving layer only — no scheduler, no maintenance
+//! jobs, no telemetry sidecars; its stores are crash-safe by construction,
+//! so killing it at any moment loses nothing.
+
+pub mod config;
+pub mod mcp;
+pub mod state;
+pub mod tools;
+
+use std::fs::File;
+use std::path::Path;
+
+/// One daemon per host (DESIGN-v1 §2): a real exclusive flock on
+/// `braind.lock`, held for the process lifetime, taken BEFORE any state
+/// opens. Returns the held lock file; dropping it releases the lock.
+pub fn acquire_daemon_lock(home: &Path) -> std::io::Result<File> {
+    std::fs::create_dir_all(home)?;
+    let path = home.join("braind.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)?;
+    file.try_lock().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!(
+                "another daemon holds {} — refusing a second writer",
+                path.display()
+            ),
+        )
+    })?;
+    // Diagnostics only; the flock is the exclusion.
+    let _ = std::fs::write(&path, std::process::id().to_string());
+    Ok(file)
+}
+
+/// Ensure the bearer token exists (0600, created atomically) and return it.
+pub fn ensure_token(home: &Path) -> std::io::Result<String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = home.join("token");
+    match std::fs::read_to_string(&path) {
+        Ok(t) if !t.trim().is_empty() => Ok(t.trim().to_string()),
+        _ => {
+            let token = format!(
+                "{}{}",
+                ulid::Ulid::new().to_string().to_lowercase(),
+                ulid::Ulid::new().to_string().to_lowercase()
+            );
+            let mut f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)?;
+            f.write_all(token.as_bytes())?;
+            Ok(token)
+        }
+    }
+}

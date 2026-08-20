@@ -704,6 +704,28 @@ impl Knowledge {
         Ok(out)
     }
 
+    /// (entity_id, version_id) of every version carrying this exact title —
+    /// the learn dup-gate resolves which of those are CURRENT via shadow.
+    pub async fn find_by_title(&self, title: &str) -> Result<Vec<(String, String)>> {
+        let pred = format!("title = '{}'", escape_literal(title)?);
+        let mut stream = self
+            .records
+            .query()
+            .only_if(pred)
+            .select(Select::columns(&["entity_id", "version_id"]))
+            .execute()
+            .await?;
+        let mut out = Vec::new();
+        while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+            let entity = column::<StringArray>(&batch, "entity_id")?;
+            let version = column::<StringArray>(&batch, "version_id")?;
+            for i in 0..batch.num_rows() {
+                out.push((entity.value(i).to_string(), version.value(i).to_string()));
+            }
+        }
+        Ok(out)
+    }
+
     /// Full rows for envelope assembly, by version id.
     pub async fn fetch_records(&self, version_ids: &[String]) -> Result<Vec<RecordRow>> {
         if version_ids.is_empty() {

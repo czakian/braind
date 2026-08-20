@@ -1,0 +1,201 @@
+//! Shared daemon state (DESIGN-v1 §8): one set of partition handles per
+//! host, sessions keyed to the MCP transport session id.
+//!
+//! Partitions load once and are shared — every read and write flows
+//! through the same handles, so writes are read-after-write visible to
+//! all sessions on the host with no invalidation protocol (§2).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use brain_embed::{Embedder, LateInteractionEncoder};
+use brain_store::{heal, BraindHome, Catalog, Knowledge, Manifest, Partition, Scope, StoreError};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
+
+use crate::config::Config;
+
+/// One open brain: the shared handles plus the per-brain write mutex —
+/// writer exclusion is in-process because the daemon is the only writer
+/// on the host (§2).
+pub struct OpenBrain {
+    pub partition: Partition,
+    pub knowledge: Knowledge,
+    write: Arc<Mutex<()>>,
+}
+
+impl OpenBrain {
+    pub async fn write_lock(&self) -> OwnedMutexGuard<()> {
+        self.write.clone().lock_owned().await
+    }
+}
+
+/// A transport session's attach state (§8): a DEFAULT scope, not an
+/// isolation guarantee — explicit args always override.
+#[derive(Debug, Clone, Default)]
+pub struct Session {
+    /// (brain, per-attach window override in days; None = manifest default).
+    pub brains: Vec<(String, Option<Option<u32>>)>,
+    pub write_target: Option<String>,
+    pub last_seen: Option<Instant>,
+}
+
+pub struct AppState {
+    pub home: BraindHome,
+    pub config: Config,
+    pub catalog: Catalog,
+    pub embedder: Arc<dyn Embedder>,
+    pub encoder: Arc<dyn LateInteractionEncoder>,
+    pub hostname: String,
+    open: RwLock<HashMap<String, Arc<OpenBrain>>>,
+    sessions: std::sync::Mutex<HashMap<String, Session>>,
+}
+
+fn resolve_hostname() -> String {
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        if !h.is_empty() {
+            return h;
+        }
+    }
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "localhost".to_string())
+}
+
+impl AppState {
+    pub fn open(
+        home: BraindHome,
+        config: Config,
+        embedder: Arc<dyn Embedder>,
+        encoder: Arc<dyn LateInteractionEncoder>,
+    ) -> Result<Arc<Self>, StoreError> {
+        let catalog = Catalog::open(&home.catalog_path())?;
+        // The catalog is a rebuildable index: refresh it at startup so
+        // copied-in partitions are attachable without a manual rescan.
+        catalog.rescan(&home.brains_dir())?;
+        Ok(Arc::new(AppState {
+            home,
+            config,
+            catalog,
+            embedder,
+            encoder,
+            hostname: resolve_hostname(),
+            open: RwLock::new(HashMap::new()),
+            sessions: std::sync::Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// The shared handle for a brain, opening (and healing) it on first
+    /// use. Model-pin mismatches refuse at this seam (§11: one model pin
+    /// per host; the fix is `braind reembed`).
+    pub async fn brain(&self, name: &str) -> Result<Arc<OpenBrain>, StoreError> {
+        if let Some(b) = self.open.read().await.get(name) {
+            return Ok(b.clone());
+        }
+        let dir = self.home.brain_dir(name)?;
+        let partition = Partition::open(&dir)?;
+        let manifest = partition.manifest()?;
+        let host_model = &self.embedder.id().model;
+        if &manifest.model != host_model {
+            return Err(StoreError::InvalidManifest {
+                path: dir.display().to_string(),
+                detail: format!(
+                    "model pin mismatch: partition has {:?}, host pin is {host_model:?} — run `braind reembed {name}`",
+                    manifest.model
+                ),
+            });
+        }
+        let knowledge =
+            Knowledge::open_or_create(&partition.lance_dir(), manifest.model_dim).await?;
+        heal(&partition, &knowledge).await?;
+        let brain = Arc::new(OpenBrain {
+            partition,
+            knowledge,
+            write: Arc::new(Mutex::new(())),
+        });
+        let mut open = self.open.write().await;
+        // A racing opener may have won; share theirs.
+        Ok(open.entry(name.to_string()).or_insert(brain).clone())
+    }
+
+    /// Create-and-open (attach {create: true}).
+    pub async fn create_brain(
+        &self,
+        name: &str,
+        scope: Scope,
+        description: &str,
+        parent: Option<String>,
+    ) -> Result<Arc<OpenBrain>, StoreError> {
+        let dir = self.home.brain_dir(name)?;
+        let id = self.embedder.id();
+        let manifest = Manifest {
+            brain: name.to_string(),
+            description: description.to_string(),
+            scope,
+            parent,
+            model: id.model.clone(),
+            model_revision: id.revision.clone(),
+            model_dim: id.dim,
+            pinned: false,
+            default_window_days: None,
+            created_at: chrono::Utc::now(),
+        };
+        Partition::create(&dir, &manifest)?;
+        self.catalog.rescan(&self.home.brains_dir())?;
+        self.brain(name).await
+    }
+
+    /// Retire a partition (§8 `delete`): drop the shared handles, remove
+    /// the directory, update the catalog.
+    pub async fn delete_brain(&self, name: &str) -> Result<(), StoreError> {
+        let dir = self.home.brain_dir(name)?;
+        if !dir.join(brain_store::partition::STATE_DB).is_file() {
+            return Err(StoreError::BrainNotFound(name.to_string()));
+        }
+        self.open.write().await.remove(name);
+        // Detach it from every session so a stale default scope can't
+        // resurrect the name.
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            for s in sessions.values_mut() {
+                s.brains.retain(|(b, _)| b != name);
+                if s.write_target.as_deref() == Some(name) {
+                    s.write_target = None;
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir)?;
+        self.catalog.rescan(&self.home.brains_dir())?;
+        Ok(())
+    }
+
+    // ── sessions (transport-keyed default scope, §8) ────────────────────
+
+    pub fn session(&self, id: &str) -> Session {
+        let mut sessions = self.sessions.lock().unwrap();
+        self.expire_locked(&mut sessions);
+        sessions
+            .get_mut(id)
+            .map(|s| {
+                s.last_seen = Some(Instant::now());
+                s.clone()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn update_session(&self, id: &str, f: impl FnOnce(&mut Session)) -> Session {
+        let mut sessions = self.sessions.lock().unwrap();
+        self.expire_locked(&mut sessions);
+        let s = sessions.entry(id.to_string()).or_default();
+        f(s);
+        s.last_seen = Some(Instant::now());
+        s.clone()
+    }
+
+    fn expire_locked(&self, sessions: &mut HashMap<String, Session>) {
+        let ttl = Duration::from_secs(self.config.daemon.session_ttl_secs);
+        sessions.retain(|_, s| s.last_seen.is_none_or(|t| t.elapsed() < ttl));
+    }
+}

@@ -63,6 +63,23 @@ fn check_tier(tier: &str) -> Result<()> {
     }
 }
 
+/// Evidence is TYPED (§3.3): malformed entries refuse loudly rather than
+/// silently counting as grounding.
+fn parse_evidence(v: &Option<Value>) -> Result<Vec<brain_core::record::Evidence>> {
+    match v {
+        None => Ok(vec![]),
+        Some(val) => serde_json::from_value(val.clone())
+            .map_err(|e| refuse(format!("invalid evidence: {e}"))),
+    }
+}
+
+/// The kind's evidence contract is satisfied by any one entry of an
+/// allowed type; an empty contract never flags.
+fn evidence_unmet(kind: Kind, evidence: &[brain_core::record::Evidence]) -> bool {
+    let contract = kind.semantics().evidence_contract;
+    !contract.is_empty() && !evidence.iter().any(|e| contract.contains(&e.etype))
+}
+
 fn origin_json(state: &AppState, session_id: &str) -> String {
     json!({ "host": state.hostname, "session": session_id, "actor": "agent" }).to_string()
 }
@@ -186,20 +203,6 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
         attached.push(name.clone());
     }
 
-    // Write target: explicit wins; auto-attach defaults it to the
-    // cwd-mapped project brain. Never guessed beyond that (§11).
-    let write = match &a.write {
-        Some(w) => {
-            if !attached.contains(w) {
-                return Err(refuse(format!(
-                    "write target {w:?} is not in the attached set {attached:?}"
-                )));
-            }
-            Some(w.clone())
-        }
-        None => cwd_brain.clone(),
-    };
-
     let session = state.update_session(session_id, |s| {
         for name in &attached {
             if !s.brains.iter().any(|(b, _)| b == name) {
@@ -210,10 +213,28 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
                 }
             }
         }
-        if write.is_some() {
-            s.write_target = write.clone();
-        }
     });
+
+    // Write target: explicit wins and is validated against the UNION of
+    // prior and new attachments (incremental attach may name an earlier
+    // one); the auto-attach cwd default never clobbers an explicit choice.
+    let session = match &a.write {
+        Some(w) => {
+            if !session.brains.iter().any(|(b, _)| b == w) {
+                return Err(refuse(format!(
+                    "write target {w:?} is not attached to this session"
+                )));
+            }
+            state.update_session(session_id, |s| s.write_target = Some(w.clone()))
+        }
+        None => match &cwd_brain {
+            Some(b) if session.write_target.is_none() => {
+                let b = b.clone();
+                state.update_session(session_id, move |s| s.write_target = Some(b))
+            }
+            _ => session,
+        },
+    };
 
     Ok(json!({
         "attached": session.brains.iter().map(|(b, _)| b.clone()).collect::<Vec<_>>(),
@@ -607,7 +628,11 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
     check_tier(tier)?;
     let session = state.session(session_id);
     let (brain_name, brain) = write_target(state, &session, a.brain.as_deref()).await?;
+    let evidence = parse_evidence(&a.evidence)?;
 
+    // The title gate runs UNDER the write mutex: two concurrent learns
+    // with the same title must serialize, not both pass.
+    let _guard = brain.write_lock().await;
     if title_is_taken(&brain, &a.title).await? {
         return Err(refuse(format!(
             "a current record titled {:?} already exists in {brain_name:?} — relearn it instead",
@@ -630,25 +655,14 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
         topics: a.topics.clone(),
         tags: a.tags.clone(),
         confidence: a.confidence.unwrap_or(0.7).clamp(0.0, 1.0),
-        // Set when the kind's evidence contract was not met at write time
-        // (§3.3): an empty contract never flags; otherwise absent or empty
-        // evidence does.
-        needs_evidence: !kind.semantics().evidence_contract.is_empty()
-            && a.evidence
-                .as_ref()
-                .is_none_or(|e| e.as_array().is_none_or(|arr| arr.is_empty())),
-        evidence: a
-            .evidence
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "[]".to_string()),
+        needs_evidence: evidence_unmet(kind, &evidence),
+        evidence: serde_json::to_string(&evidence).map_err(|e| refuse(e.to_string()))?,
         links: a.links.clone(),
         origin: origin_json(state, session_id),
         tombstone: false,
         reason: None,
     };
     let chunks = build_chunk_rows(&record, embedded);
-
-    let _guard = brain.write_lock().await;
     let meta = brain_store::publish(&brain.partition, &brain.knowledge, record, chunks).await?;
     Ok(json!({
         "ref": format!("{brain_name}:{entity_id}"),
@@ -742,6 +756,11 @@ pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<
                 .as_deref()
                 .filter(|r| !r.trim().is_empty())
                 .ok_or_else(|| refuse("a revision requires a reason"))?;
+            // Lock BEFORE reading the current version: overlapping
+            // revisions (or a forget) must serialize, or the later
+            // publication silently discards the earlier one — v0's
+            // find->mutate->apply lesson, kept.
+            let _guard = brain.write_lock().await;
             let shadow = brain
                 .partition
                 .resolve(&entity)?
@@ -761,6 +780,12 @@ pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<
             next.origin = origin_json(state, session_id);
             next.reason = Some(reason.to_string());
             if let Some(t) = &changes.title {
+                // A rename is a new current title: same dup-gate as learn.
+                if t != &current.title && title_is_taken(&brain, t).await? {
+                    return Err(refuse(format!(
+                        "a current record titled {t:?} already exists in {brain_name:?}"
+                    )));
+                }
                 next.title = t.clone();
             }
             if let Some(b) = &changes.body {
@@ -776,16 +801,22 @@ pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<
                 next.confidence = c.clamp(0.0, 1.0);
             }
             if let Some(e) = &changes.evidence {
-                next.evidence = e.to_string();
+                let typed = parse_evidence(&Some(e.clone()))?;
+                next.evidence =
+                    serde_json::to_string(&typed).map_err(|er| refuse(er.to_string()))?;
             }
             if let Some(l) = &changes.links {
                 next.links = l.clone();
             }
 
             let kind = parse_kind(&next.kind)?;
+            // needs_evidence is DERIVED: recompute it from the revision's
+            // actual evidence, never copy it from the prior version.
+            let typed: Vec<brain_core::record::Evidence> =
+                serde_json::from_str(&next.evidence).unwrap_or_default();
+            next.needs_evidence = evidence_unmet(kind, &typed);
             let embedded = embed_chunks(state, &next.title, &next.body, kind).await?;
             let chunks = build_chunk_rows(&next, embedded);
-            let _guard = brain.write_lock().await;
             let meta =
                 brain_store::publish(&brain.partition, &brain.knowledge, next, chunks).await?;
             Ok(json!({ "ref": a.r#ref, "rev": meta.rev }))
@@ -809,6 +840,9 @@ pub async fn forget(state: &AppState, session_id: &str, args: Value) -> Result<V
     }
     let (brain_name, entity) = parse_ref(&a.r#ref)?;
     let brain = state.brain(&brain_name).await?;
+    // Lock before resolve: a forget racing a relearn must serialize, or a
+    // late revision could resurrect the entity after this tombstone.
+    let _guard = brain.write_lock().await;
     let shadow = brain
         .partition
         .resolve(&entity)?
@@ -830,12 +864,11 @@ pub async fn forget(state: &AppState, session_id: &str, args: Value) -> Result<V
     tomb.reason = Some(a.reason.clone());
     tomb.links = vec![];
 
-    let _guard = brain.write_lock().await;
     brain_store::publish(&brain.partition, &brain.knowledge, tomb, vec![]).await?;
     if a.hard {
-        // Physical reclamation happens at compaction (§4); the flag is
-        // acknowledged so callers know the contract.
-        tracing::info!(r#ref = %a.r#ref, "hard forget: physical drop deferred to compaction");
+        // Durable intent: compaction performs the physical drop and
+        // clears the marker (§4) — a log line alone would evaporate.
+        brain.partition.mark_hard_forget(&entity)?;
     }
     Ok(json!({ "ref": a.r#ref, "tombstoned": true, "hard": a.hard }))
 }

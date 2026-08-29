@@ -522,6 +522,217 @@ async fn discover_and_delete_flow() {
     assert!(!msg.is_empty());
 }
 
+#[tokio::test]
+async fn incremental_attach_accepts_prior_brain_as_write_target() {
+    let h = harness();
+    let s = "session-u";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["first"], "create": true }),
+    )
+    .await;
+    // A later attach may bind write to the EARLIER attachment.
+    let resp = call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["second"], "create": true, "write": "first" }),
+    )
+    .await;
+    assert_eq!(resp["write"], "first");
+    call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "landed", "body": "in the first brain", "kind": "fact" }),
+    )
+    .await;
+    let resp = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "first brain", "brains": ["first"] }),
+    )
+    .await;
+    assert_eq!(resp["results"][0]["title"], "landed");
+    // A never-attached write target still refuses.
+    let msg = call_err(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["third"], "create": true, "write": "nowhere" }),
+    )
+    .await;
+    assert!(msg.contains("not attached"), "{msg}");
+}
+
+#[tokio::test]
+async fn rename_revisions_hit_the_title_gate() {
+    let h = harness();
+    let s = "session-t";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["t"], "create": true, "write": "t" }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "one", "body": "first body", "kind": "fact" }),
+    )
+    .await;
+    let two = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "two", "body": "second body", "kind": "fact" }),
+    )
+    .await;
+    let r2 = two["ref"].as_str().unwrap().to_string();
+    let msg = call_err(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": r2, "changes": { "title": "one" }, "reason": "collide" }),
+    )
+    .await;
+    assert!(msg.contains("already exists"), "{msg}");
+    // Renaming to itself is fine.
+    call(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": r2, "changes": { "title": "two", "body": "revised" }, "reason": "self-rename ok" }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn evidence_is_typed_and_needs_evidence_is_derived() {
+    let h = harness();
+    let s = "session-e";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["e"], "create": true, "write": "e" }),
+    )
+    .await;
+
+    // Malformed evidence refuses loudly.
+    let msg = call_err(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "bad", "body": "b", "kind": "fact", "evidence": [{"weird": true}] }),
+    )
+    .await;
+    assert!(msg.contains("invalid evidence"), "{msg}");
+
+    // A fact without evidence is flagged...
+    let learned = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "ungrounded", "body": "claim", "kind": "fact" }),
+    )
+    .await;
+    let r = learned["ref"].as_str().unwrap().to_string();
+    let rec = call(&h, s, "think", json!({ "ref": r })).await;
+    assert_eq!(rec["needs_evidence"], true);
+
+    // ...and a revision ADDING contract-satisfying evidence clears the flag.
+    call(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": r, "changes": { "evidence": [{"type": "file", "ref": "src/lib.rs@abc123"}] }, "reason": "ground it" }),
+    )
+    .await;
+    let rec = call(&h, s, "think", json!({ "ref": r })).await;
+    assert_eq!(rec["needs_evidence"], false);
+
+    // Removing the evidence sets it again (derived, never copied).
+    call(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": r, "changes": { "evidence": [] }, "reason": "lost it" }),
+    )
+    .await;
+    let rec = call(&h, s, "think", json!({ "ref": r })).await;
+    assert_eq!(rec["needs_evidence"], true);
+}
+
+#[tokio::test]
+async fn full_model_pin_is_checked_on_open() {
+    let h = harness();
+    let s = "session-p";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["pinned"], "create": true }),
+    )
+    .await;
+    // Corrupt the revision in the partition manifest, then force a fresh
+    // open by building a NEW state over the same home (the old one caches).
+    // Keep the TempDir guard alive — dropping the harness must not delete
+    // the home out from under the second state.
+    let Harness {
+        router: _,
+        _home: home_guard,
+    } = h;
+    let home = home_guard.path().to_path_buf();
+    let db = home.join("brains/pinned/state.sqlite");
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    raw.execute(
+        "UPDATE manifest SET value = 'other-revision' WHERE key = 'model_revision'",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+
+    let embedder = Arc::new(HashEmbedder::new(64));
+    let state = AppState::open(
+        BraindHome::new(&home),
+        Config::default(),
+        embedder.clone(),
+        embedder,
+    )
+    .unwrap();
+    let h2 = Harness {
+        router: braind::mcp::router(state, TOKEN.to_string()),
+        _home: home_guard,
+    };
+    let msg = call_err(
+        &h2,
+        s,
+        "think",
+        json!({ "query": "x", "brains": ["pinned"] }),
+    )
+    .await;
+    assert!(msg.contains("model pin mismatch"), "{msg}");
+}
+
+#[test]
+fn token_permissions_are_enforced_on_existing_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("token");
+    std::fs::write(&path, "leaky-token").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let token = braind::ensure_token(home.path()).unwrap();
+    assert_eq!(token, "leaky-token");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "existing token must be tightened");
+}
+
 #[test]
 fn two_daemons_are_mutually_exclusive() {
     let home = tempfile::tempdir().unwrap();

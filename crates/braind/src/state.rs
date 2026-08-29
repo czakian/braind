@@ -94,16 +94,34 @@ impl AppState {
         if let Some(b) = self.open.read().await.get(name) {
             return Ok(b.clone());
         }
+        // Opens are serialized under the map's WRITE lock (and so are
+        // deletes): an opener can never race a delete into caching a
+        // handle for a removed directory.
+        let mut open = self.open.write().await;
+        if let Some(b) = open.get(name) {
+            return Ok(b.clone());
+        }
         let dir = self.home.brain_dir(name)?;
         let partition = Partition::open(&dir)?;
         let manifest = partition.manifest()?;
-        let host_model = &self.embedder.id().model;
-        if &manifest.model != host_model {
+        // The COMPLETE model pin must match (§11): same model name with a
+        // different revision would silently mix incompatible embeddings;
+        // a different dim would fail every operation confusingly later.
+        let host = self.embedder.id();
+        if manifest.model != host.model
+            || manifest.model_revision != host.revision
+            || manifest.model_dim != host.dim
+        {
             return Err(StoreError::InvalidManifest {
                 path: dir.display().to_string(),
                 detail: format!(
-                    "model pin mismatch: partition has {:?}, host pin is {host_model:?} — run `braind reembed {name}`",
-                    manifest.model
+                    "model pin mismatch: partition has {}@{} dim {}, host pin is {}@{} dim {} — run `braind reembed {name}`",
+                    manifest.model,
+                    manifest.model_revision,
+                    manifest.model_dim,
+                    host.model,
+                    host.revision,
+                    host.dim
                 ),
             });
         }
@@ -115,9 +133,8 @@ impl AppState {
             knowledge,
             write: Arc::new(Mutex::new(())),
         });
-        let mut open = self.open.write().await;
-        // A racing opener may have won; share theirs.
-        Ok(open.entry(name.to_string()).or_insert(brain).clone())
+        open.insert(name.to_string(), brain.clone());
+        Ok(brain)
     }
 
     /// Create-and-open (attach {create: true}).
@@ -154,7 +171,13 @@ impl AppState {
         if !dir.join(brain_store::partition::STATE_DB).is_file() {
             return Err(StoreError::BrainNotFound(name.to_string()));
         }
-        self.open.write().await.remove(name);
+        // Hold the map's write lock across removal + fs delete: a
+        // concurrent open serializes behind us and fails cleanly on the
+        // missing directory instead of caching a deleted partition.
+        // In-flight operations on already-shared Arc handles fail benignly
+        // (POSIX keeps their open fds valid until dropped).
+        let mut open = self.open.write().await;
+        open.remove(name);
         // Detach it from every session so a stale default scope can't
         // resurrect the name.
         {
@@ -168,6 +191,7 @@ impl AppState {
         }
         std::fs::remove_dir_all(&dir)?;
         self.catalog.rescan(&self.home.brains_dir())?;
+        drop(open);
         Ok(())
     }
 

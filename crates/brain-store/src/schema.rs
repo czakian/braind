@@ -9,7 +9,7 @@ use rusqlite::Connection;
 
 use crate::error::{Result, StoreError};
 
-pub const STATE_SCHEMA_VERSION: i32 = 3;
+pub const STATE_SCHEMA_VERSION: i32 = 4;
 pub const CATALOG_SCHEMA_VERSION: i32 = 1;
 
 /// SQLite `application_id` magics: ownership markers checked read-only
@@ -41,6 +41,11 @@ const STATE_MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX IF NOT EXISTS idx_topic_entity ON topic_index(entity_id);
     DELETE FROM manifest WHERE key = 'lance_version';",
+    // 3 -> 4: durable hard-forget intents, consumed by compaction.
+    "CREATE TABLE IF NOT EXISTS pending_hard_forgets (
+      entity_id TEXT PRIMARY KEY,
+      at        TEXT NOT NULL
+    );",
 ];
 const CATALOG_MIGRATIONS: &[&str] = &[];
 
@@ -118,6 +123,13 @@ CREATE TABLE pending_writes (
   version_id TEXT PRIMARY KEY,
   entity_id  TEXT NOT NULL,
   at         TEXT NOT NULL
+);
+
+-- Durable hard-forget intents (§8): a `forget {hard: true}` records the
+-- request here; compaction consumes it with the physical drop.
+CREATE TABLE pending_hard_forgets (
+  entity_id TEXT PRIMARY KEY,
+  at        TEXT NOT NULL
 );
 
 -- Migration-written, durable (NOT derivable from v1 data): v0 record ids

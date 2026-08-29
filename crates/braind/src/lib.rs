@@ -39,10 +39,20 @@ pub fn acquire_daemon_lock(home: &Path) -> std::io::Result<File> {
 /// Ensure the bearer token exists (0600, created atomically) and return it.
 pub fn ensure_token(home: &Path) -> std::io::Result<String> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let path = home.join("token");
     match std::fs::read_to_string(&path) {
-        Ok(t) if !t.trim().is_empty() => Ok(t.trim().to_string()),
+        Ok(t) if !t.trim().is_empty() => {
+            // The 0600 guarantee applies to pre-existing files too: a
+            // group/world-readable token is a bearer credential leak.
+            let mode = std::fs::metadata(&path)?.permissions().mode();
+            if mode & 0o077 != 0 {
+                tracing::warn!(path = %path.display(), mode = format!("{:o}", mode & 0o777),
+                    "token file was too permissive; tightening to 0600");
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(t.trim().to_string())
+        }
         _ => {
             let token = format!(
                 "{}{}",

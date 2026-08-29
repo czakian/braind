@@ -626,6 +626,7 @@ dependencies = [
  "brain-store",
  "chrono",
  "http-body-util",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

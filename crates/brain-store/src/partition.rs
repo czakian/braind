@@ -592,6 +592,34 @@ impl Partition {
         self.manifest_set("chunk_format", &v.to_string())
     }
 
+    /// Record a durable hard-forget intent (§8): compaction performs the
+    /// physical drop and clears the marker.
+    pub fn mark_hard_forget(&self, entity_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO pending_hard_forgets (entity_id, at) VALUES (?1, ?2)
+             ON CONFLICT(entity_id) DO UPDATE SET at = excluded.at",
+            params![entity_id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn hard_forgets(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT entity_id FROM pending_hard_forgets ORDER BY at")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|r| Ok(r?)).collect()
+    }
+
+    pub fn clear_hard_forget(&self, entity_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM pending_hard_forgets WHERE entity_id = ?1",
+            params![entity_id],
+        )?;
+        Ok(())
+    }
+
     /// Live (non-tombstoned) entity count — the catalog's record_count.
     pub fn live_entity_count(&self) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
@@ -1038,6 +1066,20 @@ mod tests {
     }
 
     #[test]
+    fn hard_forget_intents_are_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
+        assert!(p.hard_forgets().unwrap().is_empty());
+        p.mark_hard_forget("e1").unwrap();
+        p.mark_hard_forget("e1").unwrap(); // idempotent
+        drop(p);
+        let p = Partition::open(&dir.path().join("b")).unwrap();
+        assert_eq!(p.hard_forgets().unwrap(), vec!["e1".to_string()]);
+        p.clear_hard_forget("e1").unwrap();
+        assert!(p.hard_forgets().unwrap().is_empty());
+    }
+
+    #[test]
     fn poison_blocks_the_write_entry_points() {
         let dir = tempfile::tempdir().unwrap();
         let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
@@ -1117,7 +1159,7 @@ mod tests {
         // tolerate the existing table (idempotent DDL).
         let raw = Connection::open(path.join(STATE_DB)).unwrap();
         raw.execute_batch(
-            "DROP TABLE topic_index;
+            "DROP TABLE topic_index; DROP TABLE pending_hard_forgets;
              PRAGMA user_version = 1; PRAGMA application_id = 0;",
         )
         .unwrap();

@@ -178,24 +178,27 @@ pub async fn think_stores(
     let mat_refs: Vec<&TokenMatrix> = mats.iter().collect();
     let scores = NaiveMaxSim.maxsim(&query_tokens, &mat_refs);
     for (c, s) in candidates.iter_mut().zip(&scores) {
-        c.maxsim = if s.is_finite() { *s } else { f32::NEG_INFINITY };
+        c.maxsim = *s;
     }
+    // A non-finite MaxSim means a corrupted stored matrix: drop the
+    // candidate entirely (embed-isolation semantics — skip, warn). A
+    // sentinel score would leak into serde_json as null (non-finite
+    // floats have no JSON representation) and break the response shape.
+    candidates.retain(|c| {
+        if c.maxsim.is_finite() {
+            true
+        } else {
+            tracing::warn!(entity = %c.hit.entity_id, version = %c.hit.version_id,
+                "dropping candidate with non-finite MaxSim (corrupted colbert blob)");
+            false
+        }
+    });
 
     // §5.3 blend: z-scored MaxSim + confidence + recency + utility.
-    // Statistics run over FINITE scores only — one malformed f16 matrix
-    // must sink itself, not poison the mean and flatten every z to zero.
     let now = chrono::Utc::now();
-    let finite: Vec<f32> = candidates
-        .iter()
-        .map(|c| c.maxsim)
-        .filter(|s| s.is_finite())
-        .collect();
+    let finite: Vec<f32> = candidates.iter().map(|c| c.maxsim).collect();
     let (mean, sd) = mean_sd(finite.iter());
     for c in &mut candidates {
-        if !c.maxsim.is_finite() {
-            c.blended = f32::NEG_INFINITY;
-            continue;
-        }
         let z = if sd > 1e-6 {
             (c.maxsim - mean) / sd
         } else {
@@ -873,11 +876,22 @@ mod tests {
         )
         .await;
 
-        // A corrupted row: colbert full of f16 infinities.
-        let inf = half::f16::INFINITY.to_le_bytes();
+        // A corrupted row whose MaxSim is guaranteed non-finite: for every
+        // dimension d, one token row with +inf at d and one with -inf at d
+        // (zeros elsewhere). Any nonzero query component then produces a
+        // +inf dot on one of the pair, which the zero-floor keeps.
+        let zero = half::f16::ZERO.to_le_bytes();
         let mut blob = Vec::new();
-        for _ in 0..DIM {
-            blob.extend_from_slice(&inf);
+        for d in 0..DIM {
+            for inf in [half::f16::INFINITY, half::f16::NEG_INFINITY] {
+                for j in 0..DIM {
+                    if j == d {
+                        blob.extend_from_slice(&inf.to_le_bytes());
+                    } else {
+                        blob.extend_from_slice(&zero);
+                    }
+                }
+            }
         }
         let dense = e
             .embed_docs(&["query words match here".to_string()])
@@ -911,7 +925,7 @@ mod tests {
             text: "query words match here".into(),
             dense: Some(dense),
             colbert: blob,
-            colbert_tokens: 1,
+            colbert_tokens: (2 * DIM) as i32,
             created_at: now_ts(),
             tier: "learned".into(),
             kind: "insight".into(),
@@ -933,16 +947,16 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(resp.results.len(), 3);
+        assert_eq!(
+            resp.results.len(),
+            2,
+            "the corrupted candidate is dropped, not ranked"
+        );
         assert_eq!(
             resp.results[0].record, "b:e1",
             "finite scores must still rank normally"
         );
-        assert_eq!(
-            resp.results.last().unwrap().record,
-            "b:e3",
-            "the corrupted candidate must sink to the bottom"
-        );
+        assert!(resp.results.iter().all(|r| r.record != "b:e3"));
     }
 
     #[tokio::test]

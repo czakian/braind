@@ -33,24 +33,18 @@ impl Default for DaemonConfig {
     }
 }
 
-/// The host model pin (§5.1): one geometry per host; every attached
-/// partition must match it.
-#[derive(Debug, Clone, Deserialize)]
+/// The host model pin (§5.1). The daemon serves its BUILT-IN pinned
+/// models; setting any field here asserts what the operator expects —
+/// a mismatch with the built-in pin refuses to start rather than being
+/// silently ignored. `device` selects the compute device ("cpu",
+/// "cuda:0", ...); unset defaults to cuda when compiled in, else cpu.
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct ModelConfig {
-    pub model: String,
-    pub revision: String,
-    pub dim: usize,
-}
-
-impl Default for ModelConfig {
-    fn default() -> Self {
-        ModelConfig {
-            model: "BAAI/bge-m3".into(),
-            revision: "main".into(),
-            dim: 1024,
-        }
-    }
+    pub model: Option<String>,
+    pub revision: Option<String>,
+    pub dim: Option<usize>,
+    pub device: Option<String>,
 }
 
 impl Config {

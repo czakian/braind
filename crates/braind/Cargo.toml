@@ -26,6 +26,7 @@ candle = ["brain-embed/candle"]
 cuda = ["brain-embed/cuda"]
 
 [dev-dependencies]
+rusqlite.workspace = true
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

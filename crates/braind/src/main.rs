@@ -63,13 +63,49 @@ async fn main() {
     #[cfg(feature = "candle")]
     {
         let cache_dir = home_path.join("models");
-        let models = match brain_embed::candle_embed::load(&cache_dir, None).await {
+        // Device: config override, else cuda when compiled in, else cpu —
+        // a candle,cuda build must actually use the GPU it was built for.
+        let device = config.model.device.clone().or_else(|| {
+            if cfg!(feature = "cuda") {
+                Some("cuda:0".to_string())
+            } else {
+                None
+            }
+        });
+        let models = match brain_embed::candle_embed::load(&cache_dir, device.as_deref()).await {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("braind: encoder failed to load: {e}");
                 std::process::exit(2);
             }
         };
+        // Honor-or-refuse the operator's pin assertions (§11): the daemon
+        // serves its built-in pinned models; a mismatch never passes
+        // silently.
+        let id = models.embedder.id();
+        let mismatch = [
+            config
+                .model
+                .model
+                .as_ref()
+                .filter(|m| **m != id.model)
+                .map(|m| format!("model {m:?} != {:?}", id.model)),
+            config
+                .model
+                .revision
+                .as_ref()
+                .filter(|r| **r != id.revision)
+                .map(|r| format!("revision {r:?} != {:?}", id.revision)),
+            config
+                .model
+                .dim
+                .filter(|d| *d != id.dim)
+                .map(|d| format!("dim {d} != {}", id.dim)),
+        ];
+        if let Some(msg) = mismatch.into_iter().flatten().next() {
+            eprintln!("braind: config.model does not match the built-in pin ({msg}); fix or remove the assertion");
+            std::process::exit(2);
+        }
         serve(home_path, config, token, models.embedder, models.encoder).await;
     }
 }

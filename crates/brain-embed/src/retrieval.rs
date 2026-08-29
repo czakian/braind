@@ -261,6 +261,10 @@ pub struct Envelope {
     pub breadcrumb: String,
     pub chunk_index: usize,
     pub leads: Vec<Lead>,
+    /// Present on STATE hits (§6): the live ledger row, read at assembly
+    /// time — the vector space finds, SQL answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<serde_json::Value>,
 }
 
 /// Rank-based focus telemetry (§5.5). Deliberately threshold-free: signals
@@ -539,6 +543,7 @@ fn assemble(
             breadcrumb: c.chunk.breadcrumb.clone(),
             chunk_index: c.chunk.index,
             leads,
+            item: None,
         });
     }
 
@@ -775,6 +780,7 @@ pub fn expand_dependencies(index: &Index, id: RecordId) -> ExpandView {
                         breadcrumb: excerpt_chunk.1,
                         chunk_index: excerpt_chunk.2,
                         leads: Vec::new(),
+                        item: None,
                     });
                 }
                 // Never silently dropped (§5.6): the full ref — its prefix

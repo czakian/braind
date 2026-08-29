@@ -7,10 +7,12 @@ use std::sync::Arc;
 use brain_core::chunk::{chunk, est_tokens, Chunk, ContentType, DEFAULT_MAX_TOKENS};
 use brain_core::record::Kind;
 use brain_embed::store_search::{
-    colbert_to_f16_bytes, think_stores, StorePartition, StoreThinkArgs,
+    colbert_to_f16_bytes, content_hash, think_stores, StorePartition, StoreThinkArgs,
 };
 use brain_store::knowledge::now_ts;
-use brain_store::{validate_brain_name, ChunkRow, RecordRow, Scope, StoreError};
+use brain_store::{
+    validate_brain_name, ChunkRow, ItemFilter, ItemUpdate, RecordRow, Scope, StateRow, StoreError,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -871,4 +873,165 @@ pub async fn forget(state: &AppState, session_id: &str, args: Value) -> Result<V
         brain.partition.mark_hard_forget(&entity)?;
     }
     Ok(json!({ "ref": a.r#ref, "tombstoned": true, "hard": a.hard }))
+}
+
+// ── plan: the ledger, one verb (DESIGN-v1 §6, §8) ───────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanArgs {
+    brain: String,
+    op: String,
+    #[serde(default)]
+    item_type: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    priority: Option<i64>,
+    #[serde(default)]
+    requires: Vec<i64>,
+    #[serde(default)]
+    data: Option<Value>,
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    add_refs: Vec<(String, String)>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    expect_status: Option<String>,
+    #[serde(default)]
+    ready: Option<bool>,
+}
+
+fn require<T>(v: Option<T>, what: &str, op: &str) -> Result<T> {
+    v.ok_or_else(|| refuse(format!("plan {op} requires {what}")))
+}
+
+/// Project an item's DESCRIPTION into the brain's vector space (§6): the
+/// stable part only — volatile fields are never embedded, so a status
+/// flip costs zero re-embeds and search can never surface a stale status.
+async fn project_item(
+    state: &AppState,
+    brain: &OpenBrain,
+    id: i64,
+    description: &str,
+) -> Result<()> {
+    let item_ref = format!("items:{id}");
+    if description.trim().is_empty() {
+        brain.knowledge.delete_state_projection(&item_ref).await?;
+        return Ok(());
+    }
+    let dense = match state
+        .embedder
+        .embed_docs(std::slice::from_ref(&description.to_string()))
+        .await
+    {
+        Ok(mut d) => Some(d.remove(0)),
+        Err(e) => {
+            tracing::warn!(error = %e, item = id, "item description unembeddable; projection skipped");
+            None
+        }
+    };
+    let mat = state
+        .encoder
+        .encode_docs(std::slice::from_ref(&description.to_string()))
+        .await
+        .unwrap_or_else(|_| {
+            vec![brain_embed::TokenMatrix {
+                dim: 0,
+                data: vec![],
+            }]
+        })
+        .remove(0);
+    brain
+        .knowledge
+        .upsert_state_projection(&StateRow {
+            item_ref,
+            text: description.to_string(),
+            dense,
+            colbert: colbert_to_f16_bytes(&mat),
+            colbert_tokens: mat.tokens() as i32,
+            description_hash: content_hash(description),
+            embedded_at: now_ts(),
+        })
+        .await?;
+    Ok(())
+}
+
+pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
+    let a: PlanArgs = parse_args(args)?;
+    validate_brain_name(&a.brain)?;
+    let brain = state.brain(&a.brain).await?;
+    let actor = origin_json(state, session_id);
+    match a.op.as_str() {
+        "add" => {
+            let item_type = require(a.item_type, "item_type", "add")?;
+            let title = require(a.title, "title", "add")?;
+            let description = a.description.unwrap_or_default();
+            let item = brain.partition.item_add(
+                &brain_store::ledger::NewItem {
+                    item_type,
+                    title,
+                    description: description.clone(),
+                    priority: a.priority.unwrap_or(0),
+                    requires: a.requires,
+                    data: a.data.map(|d| d.to_string()),
+                },
+                &actor,
+            )?;
+            project_item(state, &brain, item.id, &description).await?;
+            Ok(serde_json::to_value(&item).map_err(|e| refuse(e.to_string()))?)
+        }
+        "update" => {
+            let id = require(a.id, "id", "update")?;
+            let (item, reproject) = brain.partition.item_update(
+                id,
+                &ItemUpdate {
+                    status: a.status,
+                    title: a.title,
+                    description: a.description,
+                    priority: a.priority,
+                    data: a.data.map(|d| d.to_string()),
+                    add_refs: a.add_refs,
+                    note: a.note,
+                    expect_status: a.expect_status,
+                    actor,
+                },
+            )?;
+            if reproject {
+                project_item(state, &brain, item.id, &item.description).await?;
+            }
+            Ok(serde_json::to_value(&item).map_err(|e| refuse(e.to_string()))?)
+        }
+        "get" => {
+            let id = require(a.id, "id", "get")?;
+            let detail = brain.partition.item_get(id)?;
+            Ok(serde_json::to_value(&detail).map_err(|e| refuse(e.to_string()))?)
+        }
+        "list" => {
+            let items = brain.partition.item_list(&ItemFilter {
+                item_type: a.item_type,
+                status: a.status,
+                ready: a.ready.unwrap_or(false),
+            })?;
+            Ok(json!({ "items": items }))
+        }
+        "link" => {
+            let id = require(a.id, "id", "link")?;
+            if a.requires.is_empty() {
+                return Err(refuse("plan link requires a non-empty requires list"));
+            }
+            brain.partition.item_link(id, &a.requires)?;
+            Ok(serde_json::to_value(&brain.partition.item_get(id)?)
+                .map_err(|e| refuse(e.to_string()))?)
+        }
+        other => Err(refuse(format!(
+            "unknown plan op {other:?}: expected add | update | get | list | link"
+        ))),
+    }
 }

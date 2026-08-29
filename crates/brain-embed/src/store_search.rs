@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use brain_core::chunk::est_tokens;
 use brain_core::record::{BrainId, Kind};
-use brain_store::{ChunkHit, Knowledge, Partition, SearchSpec, StoreError};
+use brain_store::{ChunkHit, Knowledge, Partition, SearchSpec, StateHit, StoreError};
 
 use crate::retrieval::{
     lead_cost, Envelope, FocusReport, Lead, ThinkResponse, MAX_BACKLINKS, MAX_TOPIC_NEIGHBORS,
@@ -83,6 +83,15 @@ pub fn colbert_from_f16_bytes(bytes: &[u8], tokens: usize) -> Result<TokenMatrix
     })
 }
 
+/// The projection hash contract (§6): sha-256 hex of the description —
+/// ONE definition shared by the writer (daemon) and the staleness check.
+pub fn content_hash(text: &str) -> String {
+    use sha2::Digest as _;
+    let mut h = sha2::Sha256::new();
+    h.update(text.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
 fn store_err(e: StoreError) -> EmbedError {
     EmbedError::Backend(e.to_string())
 }
@@ -109,12 +118,50 @@ fn kind_flagged_raw(kind: &str) -> bool {
         .unwrap_or(true)
 }
 
+enum Hit {
+    Chunk(ChunkHit),
+    /// A ledger projection (§6): found by the vector space, answered by
+    /// SQL at assembly time.
+    Item(StateHit),
+}
+
+impl Hit {
+    fn distance(&self) -> f32 {
+        match self {
+            Hit::Chunk(c) => c.distance,
+            Hit::Item(i) => i.distance,
+        }
+    }
+    fn colbert(&self) -> (&[u8], i32) {
+        match self {
+            Hit::Chunk(c) => (&c.colbert, c.colbert_tokens),
+            Hit::Item(i) => (&i.colbert, i.colbert_tokens),
+        }
+    }
+    fn group_key(&self) -> String {
+        match self {
+            Hit::Chunk(c) => c.entity_id.clone(),
+            Hit::Item(i) => i.item_ref.clone(),
+        }
+    }
+    fn created_at(&self) -> &str {
+        match self {
+            Hit::Chunk(c) => &c.created_at,
+            Hit::Item(i) => &i.embedded_at,
+        }
+    }
+}
+
 struct Candidate {
     brain_idx: usize,
-    hit: ChunkHit,
+    hit: Hit,
     maxsim: f32,
     blended: f32,
 }
+
+/// State-index pool size per partition: small — plans hold few items and
+/// knowledge should dominate a mixed page.
+const STATE_K: usize = 8;
 
 /// Two-stage think over attached partitions, returning §5.6 envelopes.
 pub async fn think_stores(
@@ -153,7 +200,7 @@ pub async fn think_stores(
                 Some(s) if !s.tombstoned && s.current_version_id == hit.version_id => {
                     candidates.push(Candidate {
                         brain_idx,
-                        hit,
+                        hit: Hit::Chunk(hit),
                         maxsim: 0.0,
                         blended: 0.0,
                     });
@@ -161,19 +208,37 @@ pub async fn think_stores(
                 _ => {}
             }
         }
+        // Ledger projections join the same pool (§8): the vector space
+        // finds, SQL answers at assembly.
+        for hit in store
+            .knowledge
+            .search_state(&query_dense, STATE_K)
+            .await
+            .map_err(store_err)?
+        {
+            candidates.push(Candidate {
+                brain_idx,
+                hit: Hit::Item(hit),
+                maxsim: 0.0,
+                blended: 0.0,
+            });
+        }
     }
 
     // One GLOBAL top-K pool: each partition contributed up to TOP_K, and
     // reranking the whole union would let an attached-but-irrelevant brain
     // shift the z-score statistics (and never read `absent` in the focus
     // report). Merge by stage-1 distance, then truncate.
-    candidates.sort_by(|a, b| a.hit.distance.total_cmp(&b.hit.distance));
+    candidates.sort_by(|a, b| a.hit.distance().total_cmp(&b.hit.distance()));
     candidates.truncate(TOP_K);
 
     // Stage 2: MaxSim rerank over the pooled candidates.
     let mats: Vec<TokenMatrix> = candidates
         .iter()
-        .map(|c| colbert_from_f16_bytes(&c.hit.colbert, c.hit.colbert_tokens.max(0) as usize))
+        .map(|c| {
+            let (bytes, tokens) = c.hit.colbert();
+            colbert_from_f16_bytes(bytes, tokens.max(0) as usize)
+        })
         .collect::<Result<_>>()?;
     let mat_refs: Vec<&TokenMatrix> = mats.iter().collect();
     let scores = NaiveMaxSim.maxsim(&query_tokens, &mat_refs);
@@ -188,7 +253,7 @@ pub async fn think_stores(
         if c.maxsim.is_finite() {
             true
         } else {
-            tracing::warn!(entity = %c.hit.entity_id, version = %c.hit.version_id,
+            tracing::warn!(key = %c.hit.group_key(),
                 "dropping candidate with non-finite MaxSim (corrupted colbert blob)");
             false
         }
@@ -204,20 +269,28 @@ pub async fn think_stores(
         } else {
             0.0
         };
-        let utility = stores[c.brain_idx]
-            .partition
-            .utility(&c.hit.entity_id)
-            .map_err(store_err)?;
+        let (confidence, utility) = match &c.hit {
+            Hit::Chunk(ch) => (
+                ch.confidence,
+                stores[c.brain_idx]
+                    .partition
+                    .utility(&ch.entity_id)
+                    .map_err(store_err)?,
+            ),
+            // Ledger rows carry no confidence/feedback machinery; they
+            // compete on semantic match + freshness alone.
+            Hit::Item(_) => (1.0, 0.0),
+        };
         c.blended = W_MAXSIM * z
-            + W_CONF * c.hit.confidence
-            + W_RECENCY * recency(&c.hit.created_at, now)
+            + W_CONF * confidence
+            + W_RECENCY * recency(c.hit.created_at(), now)
             + W_UTILITY * utility;
     }
 
     // Best chunk per (brain, entity), then rank.
     let mut best: BTreeMap<(usize, String), usize> = BTreeMap::new();
     for (i, c) in candidates.iter().enumerate() {
-        let key = (c.brain_idx, c.hit.entity_id.clone());
+        let key = (c.brain_idx, c.hit.group_key());
         match best.get(&key) {
             Some(&j) if candidates[j].blended >= c.blended => {}
             _ => {
@@ -287,41 +360,91 @@ pub async fn think_stores(
         }
         let c = &candidates[i];
         let store = &stores[c.brain_idx];
-        let record = store
-            .knowledge
-            .fetch_records(std::slice::from_ref(&c.hit.version_id))
-            .await
-            .map_err(store_err)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| EmbedError::Backend(format!("version {} vanished", c.hit.version_id)))?;
-
-        let leads = leads_for(stores, c.brain_idx, &record).map_err(store_err)?;
-        let leads_tokens: usize = leads.iter().map(lead_cost).sum();
-        let cost = est_tokens(&c.hit.text) + 60 + leads_tokens;
+        let envelope = match &c.hit {
+            Hit::Chunk(hit) => {
+                let record = store
+                    .knowledge
+                    .fetch_records(std::slice::from_ref(&hit.version_id))
+                    .await
+                    .map_err(store_err)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        EmbedError::Backend(format!("version {} vanished", hit.version_id))
+                    })?;
+                let leads = leads_for(stores, c.brain_idx, &record).map_err(store_err)?;
+                Envelope {
+                    record: format!("{}:{}", store.brain, record.entity_id),
+                    brain: store.brain.clone(),
+                    title: record.title.clone(),
+                    kind: record.kind.clone(),
+                    topics: record.topics.clone(),
+                    score: c.blended,
+                    confidence: record.confidence,
+                    // v1 has no decay staleness: windows retire knowledge.
+                    stale: false,
+                    raw: kind_flagged_raw(&record.kind),
+                    needs_evidence: record.needs_evidence,
+                    excerpt: hit.text.clone(),
+                    breadcrumb: hit.breadcrumb.clone(),
+                    chunk_index: hit.chunk_index.max(0) as usize,
+                    leads,
+                    item: None,
+                }
+            }
+            Hit::Item(hit) => {
+                // The projection FOUND it; the LIVE row answers (§6). A
+                // deleted item just drops out of the page.
+                let Some(id) = hit
+                    .item_ref
+                    .strip_prefix("items:")
+                    .and_then(|v| v.parse::<i64>().ok())
+                else {
+                    continue;
+                };
+                let Ok(detail) = store.partition.item_get(id) else {
+                    continue;
+                };
+                let row = &detail.item;
+                Envelope {
+                    record: format!("{}:{}", store.brain, hit.item_ref),
+                    brain: store.brain.clone(),
+                    title: row.title.clone(),
+                    kind: "item".to_string(),
+                    topics: vec![],
+                    score: c.blended,
+                    confidence: 1.0,
+                    stale: false,
+                    raw: false,
+                    needs_evidence: false,
+                    excerpt: row.description.clone(),
+                    breadcrumb: String::new(),
+                    chunk_index: 0,
+                    leads: vec![],
+                    item: Some(serde_json::json!({
+                        "id": row.id,
+                        "item_type": row.item_type,
+                        "status": row.status,
+                        "priority": row.priority,
+                        "data": serde_json::from_str::<serde_json::Value>(&row.data)
+                            .unwrap_or(serde_json::Value::Null),
+                        "updated_at": row.updated_at,
+                        // The projection lags the row iff the description
+                        // changed and re-embed hasn't landed yet.
+                        "projection_stale": hit.description_hash != content_hash(&row.description),
+                    })),
+                }
+            }
+        };
+        let leads_tokens: usize = envelope.leads.iter().map(lead_cost).sum();
+        let cost = est_tokens(&envelope.excerpt) + 60 + leads_tokens;
         if spent + cost > budget && !results.is_empty() {
             truncated = true;
             next_offset = Some(rank);
             break;
         }
         spent += cost;
-        results.push(Envelope {
-            record: format!("{}:{}", store.brain, record.entity_id),
-            brain: store.brain.clone(),
-            title: record.title.clone(),
-            kind: record.kind.clone(),
-            topics: record.topics.clone(),
-            score: c.blended,
-            confidence: record.confidence,
-            // v1 has no decay staleness: windows retire knowledge instead.
-            stale: false,
-            raw: kind_flagged_raw(&record.kind),
-            needs_evidence: record.needs_evidence,
-            excerpt: c.hit.text.clone(),
-            breadcrumb: c.hit.breadcrumb.clone(),
-            chunk_index: c.hit.chunk_index.max(0) as usize,
-            leads,
-        });
+        results.push(envelope);
     }
 
     Ok(ThinkResponse {

@@ -57,6 +57,19 @@ pub enum StoreError {
     #[error("invalid publication: {0}")]
     InvalidPublication(String),
 
+    #[error("item not found: {0}")]
+    ItemNotFound(i64),
+
+    #[error("status conflict on item {id}: expected {expected:?}, is {actual:?}")]
+    StatusConflict {
+        id: i64,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("dependency cycle: item {item} cannot require {requires}")]
+    DependencyCycle { item: i64, requires: i64 },
+
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 

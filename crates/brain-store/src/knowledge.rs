@@ -95,6 +95,33 @@ pub struct ChunkRow {
     pub confidence: f32,
 }
 
+/// A ledger-row projection into the vector space (§6): only the STABLE
+/// description is embedded; volatile fields live in SQL and are read at
+/// assembly time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateRow {
+    /// `items:<id>` back-reference — the row answers.
+    pub item_ref: String,
+    pub text: String,
+    pub dense: Option<Vec<f32>>,
+    pub colbert: Vec<u8>,
+    pub colbert_tokens: i32,
+    pub description_hash: String,
+    pub embedded_at: String,
+}
+
+/// One state-index search hit.
+#[derive(Debug, Clone)]
+pub struct StateHit {
+    pub item_ref: String,
+    pub text: String,
+    pub colbert: Vec<u8>,
+    pub colbert_tokens: i32,
+    pub description_hash: String,
+    pub embedded_at: String,
+    pub distance: f32,
+}
+
 /// RFC3339 UTC with fixed-width microseconds — the canonical timestamp
 /// format for Lance columns (lexicographic == chronological).
 pub fn now_ts() -> String {
@@ -363,6 +390,53 @@ fn chunks_batch(rows: &[ChunkRow], dim: usize) -> Result<RecordBatch> {
             Arc::new(topics.finish()),
             Arc::new(tags.finish()),
             Arc::new(confidence.finish()),
+        ],
+    )
+    .map_err(arrow_err)
+}
+
+fn state_batch(rows: &[StateRow], dim: usize) -> Result<RecordBatch> {
+    let mut item_ref = StringBuilder::new();
+    let mut text = StringBuilder::new();
+    let mut dense = FixedSizeListBuilder::new(Float32Builder::new(), dim as i32);
+    let mut colbert = BinaryBuilder::new();
+    let mut colbert_tokens = Int32Builder::new();
+    let mut hash = StringBuilder::new();
+    let mut embedded_at = StringBuilder::new();
+    for r in rows {
+        item_ref.append_value(&r.item_ref);
+        text.append_value(&r.text);
+        match &r.dense {
+            Some(v) => {
+                if v.len() != dim {
+                    return Err(StoreError::Arrow(format!(
+                        "state dense vector has {} dims, partition model is {dim}",
+                        v.len()
+                    )));
+                }
+                dense.values().append_slice(v);
+                dense.append(true);
+            }
+            None => {
+                dense.values().append_nulls(dim);
+                dense.append(false);
+            }
+        }
+        colbert.append_value(&r.colbert);
+        colbert_tokens.append_value(r.colbert_tokens);
+        hash.append_value(&r.description_hash);
+        embedded_at.append_value(&r.embedded_at);
+    }
+    RecordBatch::try_new(
+        state_index_schema(dim),
+        vec![
+            Arc::new(item_ref.finish()),
+            Arc::new(text.finish()),
+            Arc::new(dense.finish()),
+            Arc::new(colbert.finish()),
+            Arc::new(colbert_tokens.finish()),
+            Arc::new(hash.finish()),
+            Arc::new(embedded_at.finish()),
         ],
     )
     .map_err(arrow_err)
@@ -697,6 +771,71 @@ impl Knowledge {
                     tier: tier.value(i).to_string(),
                     kind: kind.value(i).to_string(),
                     confidence: confidence.value(i),
+                    distance: distance.value(i),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Replace an item's projection in `state_index` (§6): the old row is
+    /// deleted whenever a description edit re-embeds — one row per item,
+    /// never a history.
+    pub async fn upsert_state_projection(&self, row: &StateRow) -> Result<()> {
+        safe_id(&row.item_ref.replace(':', "_"))
+            .map_err(|_| StoreError::InvalidId(row.item_ref.clone()))?;
+        self.state_index
+            .delete(format!("item_ref = '{}'", escape_literal(&row.item_ref)?).as_str())
+            .await?;
+        let batch = state_batch(std::slice::from_ref(row), self.dim)?;
+        self.state_index.add(batch).execute().await?;
+        Ok(())
+    }
+
+    pub async fn delete_state_projection(&self, item_ref: &str) -> Result<()> {
+        self.state_index
+            .delete(format!("item_ref = '{}'", escape_literal(item_ref)?).as_str())
+            .await?;
+        Ok(())
+    }
+
+    /// Parallel small-K search of the ledger projections (§8): the vector
+    /// space finds, SQL answers — hits carry the back-reference and the
+    /// hash so assembly can spot a stale projection.
+    pub async fn search_state(&self, query: &[f32], k: usize) -> Result<Vec<StateHit>> {
+        if query.len() != self.dim {
+            return Err(StoreError::Arrow(format!(
+                "query vector has {} dims, partition model is {}",
+                query.len(),
+                self.dim
+            )));
+        }
+        let q = self
+            .state_index
+            .query()
+            .nearest_to(query)?
+            .distance_type(lancedb::DistanceType::Cosine)
+            .limit(k.max(1));
+        let mut stream = q.execute().await?;
+        let mut out = Vec::new();
+        while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+            let item_ref = column::<StringArray>(&batch, "item_ref")?;
+            let text = column::<StringArray>(&batch, "text")?;
+            let colbert = column::<lancedb::arrow::arrow_array::BinaryArray>(&batch, "colbert")?;
+            let tokens =
+                column::<lancedb::arrow::arrow_array::Int32Array>(&batch, "colbert_tokens")?;
+            let hash = column::<StringArray>(&batch, "description_hash")?;
+            let embedded = column::<StringArray>(&batch, "embedded_at")?;
+            let distance =
+                column::<lancedb::arrow::arrow_array::Float32Array>(&batch, "_distance")?;
+            for i in 0..batch.num_rows() {
+                out.push(StateHit {
+                    item_ref: item_ref.value(i).to_string(),
+                    text: text.value(i).to_string(),
+                    colbert: colbert.value(i).to_vec(),
+                    colbert_tokens: tokens.value(i),
+                    description_hash: hash.value(i).to_string(),
+                    embedded_at: embedded.value(i).to_string(),
                     distance: distance.value(i),
                 });
             }

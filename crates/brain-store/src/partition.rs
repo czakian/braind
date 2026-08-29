@@ -217,6 +217,11 @@ impl Partition {
         self.dir.join(LANCE_DIR)
     }
 
+    /// Ledger module access to the connection (same crate).
+    pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap()
+    }
+
     fn invalid(&self, detail: impl Into<String>) -> StoreError {
         StoreError::InvalidManifest {
             path: self.dir.join(STATE_DB).display().to_string(),

@@ -1,0 +1,648 @@
+//! The ledger (DESIGN-v1 §6): exact operational state — items, the
+//! dependency DAG, append-only events, and the task↔artifact refs that
+//! wire code to the task deterministically. Readiness is DERIVED (deps
+//! done), never stored.
+
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::Serialize;
+
+use crate::error::{Result, StoreError};
+use crate::partition::Partition;
+
+pub const STATUSES: &[&str] = &["open", "in_progress", "blocked", "done", "dropped"];
+pub const REF_TYPES: &[&str] = &["commit", "record", "file"];
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Item {
+    pub id: i64,
+    pub item_type: String,
+    pub title: String,
+    pub description: String,
+    pub status: String,
+    pub priority: i64,
+    /// JSON escape hatch until a field earns a column.
+    pub data: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ItemEvent {
+    pub at: String,
+    pub actor: String,
+    pub from_status: Option<String>,
+    pub to_status: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ItemRef {
+    pub ref_type: String,
+    pub r#ref: String,
+    pub at: String,
+}
+
+/// The dispatch contract (§6): everything an assignment is, fetched exact.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ItemDetail {
+    #[serde(flatten)]
+    pub item: Item,
+    pub requires: Vec<i64>,
+    pub refs: Vec<ItemRef>,
+    pub events: Vec<ItemEvent>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ItemUpdate {
+    pub status: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub priority: Option<i64>,
+    pub data: Option<String>,
+    pub add_refs: Vec<(String, String)>,
+    pub note: Option<String>,
+    /// Optional CAS guard (§11): the update refuses unless the current
+    /// status matches — for transitions that must not race.
+    pub expect_status: Option<String>,
+    pub actor: String,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ItemFilter {
+    pub item_type: Option<String>,
+    pub status: Option<String>,
+    /// Derived readiness: open items whose every dependency is done.
+    pub ready: bool,
+}
+
+fn check_status(s: &str) -> Result<()> {
+    if STATUSES.contains(&s) {
+        Ok(())
+    } else {
+        Err(StoreError::UnknownVocab {
+            what: "status",
+            value: s.to_string(),
+            expected: "open | in_progress | blocked | done | dropped",
+        })
+    }
+}
+
+fn check_ref_type(s: &str) -> Result<()> {
+    if REF_TYPES.contains(&s) {
+        Ok(())
+    } else {
+        Err(StoreError::UnknownVocab {
+            what: "ref_type",
+            value: s.to_string(),
+            expected: "commit | record | file",
+        })
+    }
+}
+
+fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
+    Ok(Item {
+        id: r.get(0)?,
+        item_type: r.get(1)?,
+        title: r.get(2)?,
+        description: r.get(3)?,
+        status: r.get(4)?,
+        priority: r.get(5)?,
+        data: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+    })
+}
+
+const ITEM_COLS: &str =
+    "id, item_type, title, description, status, priority, data, created_at, updated_at";
+
+fn get_item_tx(conn: &Connection, id: i64) -> Result<Option<Item>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {ITEM_COLS} FROM items WHERE id = ?1"),
+            params![id],
+            row_to_item,
+        )
+        .optional()?)
+}
+
+/// Would adding edge `item -> requires` close a cycle? True iff `item` is
+/// reachable FROM `requires` along existing dependency edges.
+fn creates_cycle(conn: &Connection, item: i64, requires: i64) -> Result<bool> {
+    if item == requires {
+        return Ok(true);
+    }
+    let mut stack = vec![requires];
+    let mut seen = std::collections::HashSet::new();
+    let mut stmt = conn.prepare("SELECT requires_id FROM item_deps WHERE item_id = ?1")?;
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        let next: Vec<i64> = stmt
+            .query_map(params![cur], |r| r.get(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        for n in next {
+            if n == item {
+                return Ok(true);
+            }
+            stack.push(n);
+        }
+    }
+    Ok(false)
+}
+
+/// Everything a new item is (grouped so the call sites stay readable and
+/// clippy's argument budget stays intact).
+#[derive(Debug, Default, Clone)]
+pub struct NewItem {
+    pub item_type: String,
+    pub title: String,
+    pub description: String,
+    pub priority: i64,
+    pub requires: Vec<i64>,
+    pub data: Option<String>,
+}
+
+impl Partition {
+    pub fn item_add(&self, new: &NewItem, actor: &str) -> Result<Item> {
+        let NewItem {
+            item_type,
+            title,
+            description,
+            priority,
+            requires,
+            data,
+        } = new;
+        if item_type.trim().is_empty() || title.trim().is_empty() {
+            return Err(StoreError::UnknownVocab {
+                what: "item",
+                value: format!("{item_type:?}/{title:?}"),
+                expected: "non-empty item_type and title",
+            });
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for dep in requires {
+            if get_item_tx(&tx, *dep)?.is_none() {
+                return Err(StoreError::ItemNotFound(*dep));
+            }
+        }
+        tx.execute(
+            "INSERT INTO items (item_type, title, description, status, priority, data, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?6, ?6)",
+            params![item_type, title, description, priority, data.as_deref().unwrap_or("{}"), now],
+        )?;
+        let id = tx.last_insert_rowid();
+        for dep in requires {
+            tx.execute(
+                "INSERT OR IGNORE INTO item_deps (item_id, requires_id) VALUES (?1, ?2)",
+                params![id, dep],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO item_events (item_id, at, actor, from_status, to_status, note)
+             VALUES (?1, ?2, ?3, NULL, 'open', 'created')",
+            params![id, now, actor],
+        )?;
+        let item = get_item_tx(&tx, id)?.expect("just inserted");
+        tx.commit()?;
+        Ok(item)
+    }
+
+    /// Last-write-wins field updates with an optional `expect_status` CAS;
+    /// a status change appends an event. Returns the updated item plus
+    /// whether the DESCRIPTION changed (the caller re-projects it).
+    pub fn item_update(&self, id: i64, u: &ItemUpdate) -> Result<(Item, bool)> {
+        if let Some(s) = &u.status {
+            check_status(s)?;
+        }
+        if let Some(s) = &u.expect_status {
+            check_status(s)?;
+        }
+        for (t, _) in &u.add_refs {
+            check_ref_type(t)?;
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = get_item_tx(&tx, id)?.ok_or(StoreError::ItemNotFound(id))?;
+        if let Some(expected) = &u.expect_status {
+            if &current.status != expected {
+                return Err(StoreError::StatusConflict {
+                    id,
+                    expected: expected.clone(),
+                    actual: current.status.clone(),
+                });
+            }
+        }
+        let description_changed = u
+            .description
+            .as_ref()
+            .is_some_and(|d| d != &current.description);
+        tx.execute(
+            "UPDATE items SET
+               title = COALESCE(?2, title),
+               description = COALESCE(?3, description),
+               status = COALESCE(?4, status),
+               priority = COALESCE(?5, priority),
+               data = COALESCE(?6, data),
+               updated_at = ?7
+             WHERE id = ?1",
+            params![
+                id,
+                u.title,
+                u.description,
+                u.status,
+                u.priority,
+                u.data,
+                now
+            ],
+        )?;
+        if let Some(next) = &u.status {
+            if next != &current.status {
+                tx.execute(
+                    "INSERT INTO item_events (item_id, at, actor, from_status, to_status, note)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![id, now, u.actor, current.status, next, u.note],
+                )?;
+            }
+        }
+        for (t, r) in &u.add_refs {
+            tx.execute(
+                "INSERT OR IGNORE INTO item_refs (item_id, ref_type, ref, at) VALUES (?1, ?2, ?3, ?4)",
+                params![id, t, r, now],
+            )?;
+        }
+        let item = get_item_tx(&tx, id)?.expect("updated");
+        tx.commit()?;
+        Ok((item, description_changed))
+    }
+
+    /// The dispatch contract: row + deps + refs + recent events, exact.
+    pub fn item_get(&self, id: i64) -> Result<ItemDetail> {
+        let conn = self.conn();
+        let item = get_item_tx(&conn, id)?.ok_or(StoreError::ItemNotFound(id))?;
+        let mut stmt = conn
+            .prepare("SELECT requires_id FROM item_deps WHERE item_id = ?1 ORDER BY requires_id")?;
+        let requires: Vec<i64> = stmt
+            .query_map(params![id], |r| r.get(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        let mut stmt =
+            conn.prepare("SELECT ref_type, ref, at FROM item_refs WHERE item_id = ?1 ORDER BY at")?;
+        let refs: Vec<ItemRef> = stmt
+            .query_map(params![id], |r| {
+                Ok(ItemRef {
+                    ref_type: r.get(0)?,
+                    r#ref: r.get(1)?,
+                    at: r.get(2)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        let mut stmt = conn.prepare(
+            "SELECT at, actor, from_status, to_status, note FROM item_events
+             WHERE item_id = ?1 ORDER BY id DESC LIMIT 20",
+        )?;
+        let events: Vec<ItemEvent> = stmt
+            .query_map(params![id], |r| {
+                Ok(ItemEvent {
+                    at: r.get(0)?,
+                    actor: r.get(1)?,
+                    from_status: r.get(2)?,
+                    to_status: r.get(3)?,
+                    note: r.get(4)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(ItemDetail {
+            item,
+            requires,
+            refs,
+            events,
+        })
+    }
+
+    pub fn item_list(&self, f: &ItemFilter) -> Result<Vec<Item>> {
+        if let Some(s) = &f.status {
+            check_status(s)?;
+        }
+        let conn = self.conn();
+        let mut sql = format!("SELECT {ITEM_COLS} FROM items i WHERE 1=1");
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(t) = &f.item_type {
+            sql.push_str(" AND i.item_type = ?");
+            args.push(Box::new(t.clone()));
+        }
+        if let Some(s) = &f.status {
+            sql.push_str(" AND i.status = ?");
+            args.push(Box::new(s.clone()));
+        }
+        if f.ready {
+            // The frontier: open, with every dependency done (§6).
+            sql.push_str(
+                " AND i.status = 'open'
+                  AND NOT EXISTS (SELECT 1 FROM item_deps d JOIN items r ON r.id = d.requires_id
+                                  WHERE d.item_id = i.id AND r.status <> 'done')",
+            );
+        }
+        sql.push_str(" ORDER BY i.priority DESC, i.id");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(args.iter().map(|b| b.as_ref())),
+            row_to_item,
+        )?;
+        rows.map(|r| Ok(r?)).collect()
+    }
+
+    /// Add dependency edges; refuses cycles (the DAG is a correctness
+    /// constraint, not a suggestion).
+    pub fn item_link(&self, id: i64, requires: &[i64]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        get_item_tx(&tx, id)?.ok_or(StoreError::ItemNotFound(id))?;
+        for dep in requires {
+            get_item_tx(&tx, *dep)?.ok_or(StoreError::ItemNotFound(*dep))?;
+            if creates_cycle(&tx, id, *dep)? {
+                return Err(StoreError::DependencyCycle {
+                    item: id,
+                    requires: *dep,
+                });
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO item_deps (item_id, requires_id) VALUES (?1, ?2)",
+                params![id, dep],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::partition::{Manifest, Scope};
+
+    fn partition() -> (tempfile::TempDir, Partition) {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Manifest {
+            brain: "b".into(),
+            description: String::new(),
+            scope: Scope::Plan,
+            parent: None,
+            model: "m".into(),
+            model_revision: "r".into(),
+            model_dim: 8,
+            pinned: false,
+            default_window_days: None,
+            created_at: Utc::now(),
+        };
+        let p = Partition::create(&dir.path().join("b"), &m).unwrap();
+        (dir, p)
+    }
+
+    #[test]
+    fn add_get_update_with_events_and_refs() {
+        let (_d, p) = partition();
+        let a = p
+            .item_add(
+                &NewItem {
+                    item_type: "phase".into(),
+                    title: "build the thing".into(),
+                    description: "make it real".into(),
+                    priority: 5,
+                    requires: vec![],
+                    ..Default::default()
+                },
+                "test",
+            )
+            .unwrap();
+        assert_eq!((a.status.as_str(), a.priority), ("open", 5));
+
+        let (updated, reproject) = p
+            .item_update(
+                a.id,
+                &ItemUpdate {
+                    status: Some("in_progress".into()),
+                    add_refs: vec![("commit".into(), "abc123".into())],
+                    note: Some("dispatched".into()),
+                    actor: "orchestrator".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.status, "in_progress");
+        assert!(!reproject, "status flips never re-project");
+
+        let detail = p.item_get(a.id).unwrap();
+        assert_eq!(detail.refs.len(), 1);
+        assert_eq!(detail.refs[0].r#ref, "abc123");
+        // created + transition events, newest first.
+        assert_eq!(detail.events.len(), 2);
+        assert_eq!(detail.events[0].to_status.as_deref(), Some("in_progress"));
+        assert_eq!(detail.events[0].note.as_deref(), Some("dispatched"));
+
+        // Description change flags re-projection.
+        let (_, reproject) = p
+            .item_update(
+                a.id,
+                &ItemUpdate {
+                    description: Some("make it real, but better".into()),
+                    actor: "test".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(reproject);
+    }
+
+    #[test]
+    fn cas_guard_refuses_racing_transitions() {
+        let (_d, p) = partition();
+        let a = p
+            .item_add(
+                &NewItem {
+                    item_type: "task".into(),
+                    title: "t".into(),
+                    description: "".into(),
+                    priority: 0,
+                    requires: vec![],
+                    ..Default::default()
+                },
+                "test",
+            )
+            .unwrap();
+        p.item_update(
+            a.id,
+            &ItemUpdate {
+                status: Some("in_progress".into()),
+                actor: "one".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let err = p
+            .item_update(
+                a.id,
+                &ItemUpdate {
+                    status: Some("in_progress".into()),
+                    expect_status: Some("open".into()),
+                    actor: "two".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::StatusConflict { .. }), "{err}");
+    }
+
+    #[test]
+    fn frontier_is_derived_from_deps() {
+        let (_d, p) = partition();
+        let a = p
+            .item_add(
+                &NewItem {
+                    item_type: "phase".into(),
+                    title: "a".into(),
+                    description: "".into(),
+                    priority: 2,
+                    requires: vec![],
+                    ..Default::default()
+                },
+                "t",
+            )
+            .unwrap();
+        let b = p
+            .item_add(
+                &NewItem {
+                    item_type: "phase".into(),
+                    title: "b".into(),
+                    description: "".into(),
+                    priority: 1,
+                    requires: vec![a.id],
+                    ..Default::default()
+                },
+                "t",
+            )
+            .unwrap();
+        let c = p
+            .item_add(
+                &NewItem {
+                    item_type: "phase".into(),
+                    title: "c".into(),
+                    description: "".into(),
+                    priority: 3,
+                    requires: vec![],
+                    ..Default::default()
+                },
+                "t",
+            )
+            .unwrap();
+
+        let ready = p
+            .item_list(&ItemFilter {
+                ready: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let ids: Vec<i64> = ready.iter().map(|i| i.id).collect();
+        assert_eq!(ids, vec![c.id, a.id], "priority order; b blocked by a");
+
+        p.item_update(
+            a.id,
+            &ItemUpdate {
+                status: Some("done".into()),
+                actor: "t".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ready = p
+            .item_list(&ItemFilter {
+                ready: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let ids: Vec<i64> = ready.iter().map(|i| i.id).collect();
+        assert_eq!(ids, vec![c.id, b.id], "b unblocked once a is done");
+    }
+
+    #[test]
+    fn cycles_and_unknown_vocab_are_refused() {
+        let (_d, p) = partition();
+        let a = p
+            .item_add(
+                &NewItem {
+                    item_type: "t".into(),
+                    title: "a".into(),
+                    description: "".into(),
+                    priority: 0,
+                    requires: vec![],
+                    ..Default::default()
+                },
+                "t",
+            )
+            .unwrap();
+        let b = p
+            .item_add(
+                &NewItem {
+                    item_type: "t".into(),
+                    title: "b".into(),
+                    description: "".into(),
+                    priority: 0,
+                    requires: vec![a.id],
+                    ..Default::default()
+                },
+                "t",
+            )
+            .unwrap();
+        let c = p
+            .item_add(
+                &NewItem {
+                    item_type: "t".into(),
+                    title: "c".into(),
+                    description: "".into(),
+                    priority: 0,
+                    requires: vec![b.id],
+                    ..Default::default()
+                },
+                "t",
+            )
+            .unwrap();
+        // a -> b -> c exists as deps of; adding a requires c closes the loop.
+        let err = p.item_link(a.id, &[c.id]).unwrap_err();
+        assert!(matches!(err, StoreError::DependencyCycle { .. }), "{err}");
+        let err = p.item_link(a.id, &[a.id]).unwrap_err();
+        assert!(matches!(err, StoreError::DependencyCycle { .. }), "{err}");
+
+        let err = p
+            .item_update(
+                a.id,
+                &ItemUpdate {
+                    status: Some("ready".into()),
+                    actor: "t".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::UnknownVocab { .. }), "{err}");
+        let err = p
+            .item_update(
+                a.id,
+                &ItemUpdate {
+                    add_refs: vec![("branch".into(), "x".into())],
+                    actor: "t".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::UnknownVocab { .. }), "{err}");
+        let err = p.item_get(999).unwrap_err();
+        assert!(matches!(err, StoreError::ItemNotFound(999)), "{err}");
+    }
+}

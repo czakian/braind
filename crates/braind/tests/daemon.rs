@@ -720,6 +720,237 @@ async fn full_model_pin_is_checked_on_open() {
     assert!(msg.contains("model pin mismatch"), "{msg}");
 }
 
+#[tokio::test]
+async fn dispatch_contract_roundtrip_through_the_ledger() {
+    let h = harness();
+    let s = "orchestrator";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan"], "create": true, "write": "plan" }),
+    )
+    .await;
+
+    // Build a small DAG: research -> build -> verify, plus an independent doc task.
+    let research = call(
+        &h,
+        s,
+        "plan",
+        json!({
+            "brain": "plan", "op": "add", "item_type": "phase",
+            "title": "research the wire format",
+            "description": "survey the existing mcp session transports and pick one",
+            "priority": 2,
+        }),
+    )
+    .await;
+    let research_id = research["id"].as_i64().unwrap();
+    let build = call(
+        &h,
+        s,
+        "plan",
+        json!({
+            "brain": "plan", "op": "add", "item_type": "phase",
+            "title": "build the daemon",
+            "description": "implement the transport chosen by research",
+            "requires": [research_id],
+        }),
+    )
+    .await;
+    let build_id = build["id"].as_i64().unwrap();
+    let docs = call(
+        &h,
+        s,
+        "plan",
+        json!({
+            "brain": "plan", "op": "add", "item_type": "task",
+            "title": "write the readme", "description": "user facing documentation for setup",
+        }),
+    )
+    .await;
+
+    // The frontier is DERIVED: build is blocked behind research.
+    let ready = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan", "op": "list", "ready": true }),
+    )
+    .await;
+    let ids: Vec<i64> = ready["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_i64().unwrap())
+        .collect();
+    assert!(ids.contains(&research_id) && !ids.contains(&build_id));
+
+    // Dispatch = brain + id, fetched EXACT (the contract).
+    let detail = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan", "op": "get", "id": research_id }),
+    )
+    .await;
+    assert_eq!(detail["title"], "research the wire format");
+    assert_eq!(detail["status"], "open");
+    assert_eq!(detail["events"].as_array().unwrap().len(), 1);
+
+    // The executor claims it with a CAS guard, wires its commit + record.
+    call(
+        &h,
+        s,
+        "plan",
+        json!({
+            "brain": "plan", "op": "update", "id": research_id,
+            "status": "in_progress", "expect_status": "open", "note": "dispatched to executor-1",
+        }),
+    )
+    .await;
+    let msg = call_err(
+        &h,
+        s,
+        "plan",
+        json!({
+            "brain": "plan", "op": "update", "id": research_id,
+            "status": "in_progress", "expect_status": "open",
+        }),
+    )
+    .await;
+    assert!(msg.contains("status conflict"), "{msg}");
+    call(
+        &h,
+        s,
+        "plan",
+        json!({
+            "brain": "plan", "op": "update", "id": research_id, "status": "done",
+            "add_refs": [["commit", "abc1234"], ["record", "plan:01ARZ"]],
+        }),
+    )
+    .await;
+
+    // Both directions of the wiring are one query away.
+    let detail = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan", "op": "get", "id": research_id }),
+    )
+    .await;
+    let refs: Vec<&str> = detail["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["ref"].as_str().unwrap())
+        .collect();
+    assert_eq!(refs, ["abc1234", "plan:01ARZ"]);
+
+    // The frontier advanced.
+    let ready = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan", "op": "list", "ready": true }),
+    )
+    .await;
+    let ids: Vec<i64> = ready["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_i64().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&build_id),
+        "build unblocked once research is done"
+    );
+
+    // STATE HITS: the vector space finds the item; SQL answers with the
+    // LIVE status — search can never surface a stale one.
+    let resp = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "mcp session transports survey" }),
+    )
+    .await;
+    let hit = resp["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "item")
+        .expect("a state hit for the research item");
+    assert_eq!(hit["title"], "research the wire format");
+    assert_eq!(hit["item"]["status"], "done");
+    assert_eq!(hit["item"]["projection_stale"], false);
+
+    // A description edit re-projects; the new wording finds it.
+    let docs_id = docs["id"].as_i64().unwrap();
+    call(
+        &h,
+        s,
+        "plan",
+        json!({
+            "brain": "plan", "op": "update", "id": docs_id,
+            "description": "quickstart guide covering tokens and attachment",
+        }),
+    )
+    .await;
+    let resp = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "quickstart guide tokens attachment" }),
+    )
+    .await;
+    let hit = resp["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "item")
+        .expect("re-projected item is searchable");
+    assert_eq!(hit["item"]["id"], docs_id);
+
+    // Cycle and vocabulary refusals stay loud.
+    let msg = call_err(
+        &h,
+        s,
+        "plan",
+        json!({
+            "brain": "plan", "op": "link", "id": research_id, "requires": [build_id],
+        }),
+    )
+    .await;
+    assert!(msg.contains("cycle"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "plan",
+        json!({
+            "brain": "plan", "op": "update", "id": build_id, "status": "ready",
+        }),
+    )
+    .await;
+    assert!(msg.contains("unknown status"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan", "op": "reticulate" }),
+    )
+    .await;
+    assert!(msg.contains("unknown plan op"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan", "op": "add", "title": "x" }),
+    )
+    .await;
+    assert!(msg.contains("requires item_type"), "{msg}");
+}
+
 #[test]
 fn token_permissions_are_enforced_on_existing_files() {
     use std::os::unix::fs::PermissionsExt;

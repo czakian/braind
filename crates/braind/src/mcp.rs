@@ -148,7 +148,7 @@ async fn dispatch(
         "learn" => tools::learn(app, session_id, args).await,
         "relearn" => tools::relearn(app, session_id, args).await,
         "forget" => tools::forget(app, session_id, args).await,
-        // `plan` (the ledger) lands in P4 with its typed ops.
+        "plan" => tools::plan(app, session_id, args).await,
         other => Err(tools::ToolError::Refused(format!("unknown tool {other:?}"))),
     }
 }
@@ -244,6 +244,26 @@ fn tool_schemas() -> Value {
                 "reason": str_ty("why this revision exists (required with changes)"),
                 "outcome": str_ty("used | misleading | stale"),
             }, "required": ["ref"], "additionalProperties": false }
+        },
+        {
+            "name": "plan",
+            "description": "The plan ledger, one verb: exact operational state (items, deps, events, refs). An assignment is brain + id, fetched exact via get — the dispatch contract.",
+            "inputSchema": { "type": "object", "properties": {
+                "brain": str_ty("the plan's brain"),
+                "op": str_ty("add | update | get | list | link"),
+                "item_type": str_ty("short slug (phase, bug, task, ...)"),
+                "title": str_ty("item title"),
+                "description": str_ty("the embedded, searchable part"),
+                "priority": { "type": "integer" },
+                "requires": { "type": "array", "items": { "type": "integer" }, "description": "dependency item ids" },
+                "data": { "type": "object", "description": "JSON escape hatch" },
+                "id": { "type": "integer" },
+                "status": str_ty("open | in_progress | blocked | done | dropped"),
+                "add_refs": { "type": "array", "description": "[type, ref] pairs wiring commits/records/files to the task" },
+                "note": str_ty("event note on a status change"),
+                "expect_status": str_ty("CAS guard: refuse unless current status matches"),
+                "ready": { "type": "boolean", "description": "list only the derived frontier (open, deps done)" },
+            }, "required": ["brain", "op"], "additionalProperties": false }
         },
         {
             "name": "forget",

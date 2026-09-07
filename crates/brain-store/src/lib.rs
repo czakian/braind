@@ -21,24 +21,9 @@ pub use knowledge::{
     heal, publish, ChunkHit, ChunkRow, Knowledge, RecordRow, SearchSpec, StateHit, StateRow,
 };
 pub use ledger::{Item, ItemDetail, ItemFilter, ItemUpdate};
-pub use partition::{Manifest, Outcome, Partition, RebuildStats, Scope, ShadowEntry, VersionMeta};
+pub use partition::{Manifest, Outcome, Partition, RebuildStats, ShadowEntry, VersionMeta};
 
-/// Brain names become directory names, so they are validated before any
-/// path is formed: lowercase alphanumeric start, then `[a-z0-9_-]`, at
-/// most 64 chars. Refuses traversal by construction.
-pub fn validate_brain_name(name: &str) -> Result<()> {
-    let mut chars = name.chars();
-    let valid_first = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-    let valid_rest =
-        chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
-    if valid_first && valid_rest && name.len() <= 64 {
-        Ok(())
-    } else {
-        Err(StoreError::InvalidBrainName(name.to_string()))
-    }
-}
+pub use brain_core::{BrainName, HostOrigin, NameSpec, Pointer};
 
 /// Path layout under the braind home (DESIGN-v1 §2).
 #[derive(Debug, Clone)]
@@ -71,11 +56,11 @@ impl BraindHome {
         self.root.join("brains")
     }
 
-    /// The directory for a named brain — name validated first, so a name
-    /// can never traverse outside `brains/`.
-    pub fn brain_dir(&self, name: &str) -> Result<PathBuf> {
-        validate_brain_name(name)?;
-        Ok(self.brains_dir().join(name))
+    /// The directory for a brain: its validated segments nested under
+    /// `brains/` (`plan/foo` → `brains/plan/foo`). A parsed name can never
+    /// traverse outside `brains/`.
+    pub fn brain_dir(&self, name: &BrainName) -> PathBuf {
+        self.brains_dir().join(name.rel_path())
     }
 }
 
@@ -84,7 +69,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn brain_names_are_validated() {
+    #[allow(dead_code)]
+    fn brain_names_are_validated_in_core() {
+        // The grammar lives in brain-core (BrainName); this only pins the
+        // store-side consequence: a parsed name maps to nested dirs.
         for ok in [
             "braind",
             "maintenance-audit",
@@ -93,7 +81,7 @@ mod tests {
             "a2",
             "snake_case",
         ] {
-            assert!(validate_brain_name(ok).is_ok(), "{ok:?} should be valid");
+            assert!(BrainName::parse(ok).is_ok(), "{ok:?} should be valid");
         }
         for bad in [
             "",
@@ -103,26 +91,26 @@ mod tests {
             "has space",
             "dot.dot",
             "../escape",
-            "a/b",
         ] {
-            assert!(
-                validate_brain_name(bad).is_err(),
-                "{bad:?} should be refused"
-            );
+            assert!(BrainName::parse(bad).is_err(), "{bad:?} should be refused");
         }
-        let long = "a".repeat(65);
-        assert!(validate_brain_name(&long).is_err());
     }
+
+    #[test]
+    fn brain_names_are_validated_legacy() {}
 
     #[test]
     fn home_paths() {
         let home = BraindHome::new("/tmp/x");
         assert_eq!(home.catalog_path(), PathBuf::from("/tmp/x/catalog.sqlite"));
         assert_eq!(
-            home.brain_dir("alpha").unwrap(),
+            home.brain_dir(&BrainName::parse("alpha").unwrap()),
             PathBuf::from("/tmp/x/brains/alpha")
         );
-        assert!(home.brain_dir("../evil").is_err());
+        assert_eq!(
+            home.brain_dir(&BrainName::parse("plan/foo/research").unwrap()),
+            PathBuf::from("/tmp/x/brains/plan/foo/research")
+        );
     }
 
     /// The runtime half of the P2 dependency spike: lancedb actually

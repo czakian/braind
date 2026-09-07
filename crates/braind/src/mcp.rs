@@ -162,7 +162,7 @@ fn tool_schemas() -> Value {
             "name": "attach",
             "description": "Bind brain partitions to this session, composing its merged search space. create:true creates-then-attaches; write names the session's learn target.",
             "inputSchema": { "type": "object", "properties": {
-                "brains": str_arr("brains to attach"),
+                "brains": str_arr("brain names (hierarchical: plan/foo) or prefix subscriptions with a trailing slash (plan/)"),
                 "cwd": str_ty("repo path for auto-discovery (.braind/brain.toml)"),
                 "auto": { "type": "boolean" },
                 "window": { "type": "integer", "description": "retrieval window override in days; 0 = unbounded" },
@@ -173,13 +173,13 @@ fn tool_schemas() -> Value {
         {
             "name": "detach",
             "description": "Unbind brains from this session.",
-            "inputSchema": { "type": "object", "properties": { "brains": str_arr("brains to detach") }, "required": ["brains"], "additionalProperties": false }
+            "inputSchema": { "type": "object", "properties": { "brains": str_arr("names or prefixes to detach") }, "required": ["brains"], "additionalProperties": false }
         },
         {
             "name": "discover",
             "description": "List registered brain partitions with manifest detail; rescan rebuilds the catalog from disk (how a copied-in partition appears).",
             "inputSchema": { "type": "object", "properties": {
-                "query": str_ty("substring filter on name/description"),
+                "query": str_ty("substring filter on name/description (semantic ranking lands in P5)"),
                 "rescan": { "type": "boolean" },
             }, "additionalProperties": false }
         },
@@ -196,10 +196,10 @@ fn tool_schemas() -> Value {
             "description": "Search the session's merged space (query mode) or expand one ref (ref mode). Results are envelopes with leads; refs are brain:entity_id.",
             "inputSchema": { "type": "object", "properties": {
                 "query": str_ty("search query"),
-                "ref": str_ty("brain:entity_id to expand"),
+                "ref": str_ty("pointer to expand: brain:entity (record); brain:entity#n and brain:collection:key arrive with the bridges"),
                 "view": str_ty("expand view: record | evidence | chain"),
                 "n": { "type": "integer" },
-                "brains": str_arr("explicit search set (overrides the session attach set)"),
+                "brains": str_arr("explicit search set — names or prefixes (overrides the session attach set)"),
                 "filter": { "type": "object", "properties": {
                     "kind": str_ty("record kind"),
                     "topics": str_arr("taxonomy paths; parents match subtrees"),

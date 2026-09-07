@@ -14,45 +14,13 @@ use std::sync::Mutex;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
+use brain_core::{BrainName, HostOrigin};
+
 use crate::error::{Result, StoreError};
 use crate::schema;
 
 pub const STATE_DB: &str = "state.sqlite";
 pub const LANCE_DIR: &str = "knowledge.lance";
-
-/// Brain scope: where a partition sits in the host/project/plan hierarchy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scope {
-    Host,
-    Project,
-    Plan,
-}
-
-impl fmt::Display for Scope {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Scope::Host => "host",
-            Scope::Project => "project",
-            Scope::Plan => "plan",
-        })
-    }
-}
-
-impl FromStr for Scope {
-    type Err = StoreError;
-    fn from_str(s: &str) -> Result<Self> {
-        match s {
-            "host" => Ok(Scope::Host),
-            "project" => Ok(Scope::Project),
-            "plan" => Ok(Scope::Plan),
-            other => Err(StoreError::UnknownVocab {
-                what: "scope",
-                value: other.to_string(),
-                expected: "host | project | plan",
-            }),
-        }
-    }
-}
 
 /// Feedback outcomes — closed vocabulary (DESIGN-v1 §6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,10 +71,11 @@ impl FromStr for Outcome {
 /// The catalog is rebuilt by scanning these — the partition is the truth.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Manifest {
-    pub brain: String,
+    /// The LOCAL hierarchical name (`plan/foo`); the canonical name is
+    /// `origin.user/origin.host/brain` (DESIGN-v1 §2).
+    pub brain: BrainName,
     pub description: String,
-    pub scope: Scope,
-    pub parent: Option<String>,
+    pub origin: HostOrigin,
     pub model: String,
     pub model_revision: String,
     pub model_dim: usize,
@@ -241,10 +210,10 @@ impl Partition {
             )?;
             let pairs: Vec<(&str, String)> = vec![
                 ("schema_version", schema::STATE_SCHEMA_VERSION.to_string()),
-                ("brain", m.brain.clone()),
+                ("brain", m.brain.to_string()),
                 ("description", m.description.clone()),
-                ("scope", m.scope.to_string()),
-                ("parent", m.parent.clone().unwrap_or_default()),
+                ("origin_user", m.origin.user.clone()),
+                ("origin_host", m.origin.host.clone()),
                 ("model", m.model.clone()),
                 ("model_revision", m.model_revision.clone()),
                 ("model_dim", m.model_dim.to_string()),
@@ -282,13 +251,18 @@ impl Partition {
     }
 
     pub fn manifest(&self) -> Result<Manifest> {
-        let parent = self.manifest_require("parent")?;
         let window = self.manifest_require("default_window_days")?;
+        let brain = BrainName::parse(&self.manifest_require("brain")?)
+            .map_err(|e| self.invalid(format!("brain: {e}")))?;
+        let origin = HostOrigin::new(
+            &self.manifest_require("origin_user")?,
+            &self.manifest_require("origin_host")?,
+        )
+        .map_err(|e| self.invalid(format!("origin: {e}")))?;
         Ok(Manifest {
-            brain: self.manifest_require("brain")?,
+            brain,
             description: self.manifest_require("description")?,
-            scope: self.manifest_require("scope")?.parse()?,
-            parent: (!parent.is_empty()).then_some(parent),
+            origin,
             model: self.manifest_require("model")?,
             model_revision: self.manifest_require("model_revision")?,
             model_dim: self
@@ -760,10 +734,9 @@ mod tests {
 
     fn manifest(brain: &str) -> Manifest {
         Manifest {
-            brain: brain.to_string(),
+            brain: BrainName::parse(brain).unwrap(),
             description: format!("test brain {brain}"),
-            scope: Scope::Project,
-            parent: None,
+            origin: HostOrigin::new("tester", "testhost").unwrap(),
             model: "BAAI/bge-m3".to_string(),
             model_revision: "abc123".to_string(),
             model_dim: 1024,
@@ -792,8 +765,9 @@ mod tests {
         Partition::create(&path, &m).unwrap();
         let p = Partition::open(&path).unwrap();
         let got = p.manifest().unwrap();
-        assert_eq!(got.brain, "alpha");
-        assert_eq!(got.scope, Scope::Project);
+        assert_eq!(got.brain.as_str(), "alpha");
+        assert_eq!(got.origin.host, "testhost");
+        assert_eq!(got.brain.canonical(&got.origin), "tester/testhost/alpha");
         assert_eq!(got.default_window_days, Some(90));
         assert_eq!(got.model_dim, 1024);
         assert!(!got.pinned);
@@ -951,7 +925,6 @@ mod tests {
     #[test]
     fn unknown_vocab_is_refused() {
         assert!("weird".parse::<Outcome>().is_err());
-        assert!("global".parse::<Scope>().is_err());
     }
 
     #[test]
@@ -1102,28 +1075,6 @@ mod tests {
     }
 
     #[test]
-    fn foreign_v1_without_signature_is_refused_untouched() {
-        // user_version = 1 + app_id 0 matches the legacy escape's surface,
-        // but the schema signature (manifest/shadow/items) is absent — the
-        // escape must not fire, and no pragma may touch the file.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("imposter1");
-        std::fs::create_dir_all(&path).unwrap();
-        let foreign = Connection::open(path.join(STATE_DB)).unwrap();
-        foreign
-            .execute_batch("CREATE TABLE other_tool (x TEXT); PRAGMA user_version = 1;")
-            .unwrap();
-        drop(foreign);
-        let err = Partition::open(&path).unwrap_err();
-        assert!(matches!(err, StoreError::NotAPartition(_)), "{err}");
-        let check = Connection::open(path.join(STATE_DB)).unwrap();
-        let mode: String = check
-            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-            .unwrap();
-        assert_ne!(mode.to_lowercase(), "wal");
-    }
-
-    #[test]
     fn foreign_db_with_colliding_version_is_refused_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("imposter");
@@ -1153,34 +1104,15 @@ mod tests {
     }
 
     #[test]
-    fn v1_partition_migrates_forward_on_open() {
+    fn owned_db_behind_the_build_is_refused_not_reinterpreted() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("b");
         Partition::create(&path, &manifest("b")).unwrap();
-
-        // Fabricate the REAL merge-base v1 shape: pending_writes already
-        // present (it entered the DDL before versioning did), topic_index
-        // absent, user_version 1, no ownership stamp. The migration must
-        // tolerate the existing table (idempotent DDL).
         let raw = Connection::open(path.join(STATE_DB)).unwrap();
-        raw.execute_batch(
-            "DROP TABLE topic_index; DROP TABLE pending_hard_forgets;
-             PRAGMA user_version = 1; PRAGMA application_id = 0;",
-        )
-        .unwrap();
+        raw.execute_batch("PRAGMA user_version = 0;").unwrap();
         drop(raw);
-
-        let p = Partition::open(&path).unwrap();
-        // Migration 1 -> 2 restored the table and stamped ownership.
-        p.begin_pending("v1", "e1").unwrap();
-        let raw = Connection::open(path.join(STATE_DB)).unwrap();
-        let v: i32 = raw
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(v, schema::STATE_SCHEMA_VERSION);
-        let app: i32 = raw
-            .query_row("PRAGMA application_id", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(app, schema::STATE_APP_ID);
+        // Version 0 on open means "not one of ours" (never initializes).
+        let err = Partition::open(&path).unwrap_err();
+        assert!(matches!(err, StoreError::NotAPartition(_)), "{err}");
     }
 }

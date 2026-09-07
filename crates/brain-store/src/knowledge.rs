@@ -1116,17 +1116,17 @@ pub async fn heal(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::partition::{Manifest, Scope};
+    use crate::partition::Manifest;
+    use brain_core::{BrainName, HostOrigin};
     use chrono::Utc;
 
     const DIM: usize = 8;
 
     fn manifest(brain: &str) -> Manifest {
         Manifest {
-            brain: brain.to_string(),
+            brain: BrainName::parse(brain).unwrap(),
             description: String::new(),
-            scope: Scope::Project,
-            parent: None,
+            origin: HostOrigin::new("tester", "testhost").unwrap(),
             model: "test-model".into(),
             model_revision: "rev0".into(),
             model_dim: DIM,

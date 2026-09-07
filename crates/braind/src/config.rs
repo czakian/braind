@@ -11,6 +11,17 @@ use serde::Deserialize;
 pub struct Config {
     pub daemon: DaemonConfig,
     pub model: ModelConfig,
+    pub origin: OriginConfig,
+}
+
+/// This host's origin (DESIGN-v1 §2): the first two segments of every
+/// partition's canonical name. Unset fields derive from the environment
+/// (`$USER`, the kernel hostname), sanitized into name segments.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct OriginConfig {
+    pub user: Option<String>,
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

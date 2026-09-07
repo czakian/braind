@@ -1,26 +1,33 @@
 //! The global catalog (DESIGN-v1 §7): strictly a rebuildable index over
-//! `brains/*/state.sqlite` manifests. Dropping a partition directory and
-//! rescanning IS the delete flow; copying one in and rescanning IS the
-//! import flow. A corrupted catalog costs a rescan, never data.
+//! every `state.sqlite` found by a RECURSIVE walk of `brains/`. Names are
+//! hierarchical paths; a partition may be an interior node (`skills` above
+//! `skills/rust`); a directory without a `state.sqlite` is a namespace.
+//! Dropping a partition directory and rescanning IS the delete flow;
+//! copying one in and rescanning IS the import flow. A corrupted or
+//! outdated catalog costs a rescan, never data.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use brain_core::{BrainName, HostOrigin};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
-use crate::error::Result;
-use crate::partition::Partition;
+use crate::error::{Result, StoreError};
+use crate::partition::{Partition, LANCE_DIR, STATE_DB};
 use crate::schema;
 
 /// One catalog row — a partition's manifest summary plus counts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrainEntry {
-    pub name: String,
+    /// The local hierarchical name (the directory path under `brains/`).
+    pub name: BrainName,
     pub path: PathBuf,
     pub description: String,
-    pub scope: String,
-    pub parent: Option<String>,
+    pub origin: HostOrigin,
+    /// The name one level up, if any (`plan/foo` → `plan`), whether or
+    /// not that level is itself a partition.
+    pub parent: Option<BrainName>,
     pub pinned: bool,
     pub model: String,
     pub model_dim: usize,
@@ -51,13 +58,13 @@ impl Catalog {
         let conn = Connection::open(path)?;
         match schema::init_catalog(&conn, &path.display().to_string()) {
             Ok(()) => {}
-            // The catalog is DERIVED (rebuildable by rescan), so a foreign
-            // or unowned file at its fixed path is not worth refusing over:
-            // warn, replace, rescan rebuilds. A NEWER catalog (SchemaTooNew)
-            // is never clobbered — that daemon owns it.
-            Err(crate::error::StoreError::NotAPartition(_)) => {
+            // The catalog is DERIVED (rebuildable by rescan), so a foreign,
+            // unowned, or OUTDATED file at its fixed path is not worth
+            // refusing over: warn, replace, rescan rebuilds. A NEWER catalog
+            // (SchemaTooNew) is never clobbered — that daemon owns it.
+            Err(StoreError::NotAPartition(_)) | Err(StoreError::SchemaBehind { .. }) => {
                 tracing::warn!(path = %path.display(),
-                    "replacing unowned file at the catalog path (catalog is derived; rescan rebuilds it)");
+                    "replacing unowned or outdated file at the catalog path (catalog is derived; rescan rebuilds it)");
                 drop(conn);
                 std::fs::remove_file(path)?;
                 for suffix in ["-wal", "-shm"] {
@@ -80,36 +87,30 @@ impl Catalog {
         })
     }
 
-    /// Rebuild the catalog from the partition directories. The directory
-    /// name is the registry identity (rename-by-mv works); a differing
-    /// manifest `brain` value is tolerated with a warning — the partition
-    /// stays self-describing, the directory stays authoritative.
+    /// Rebuild the catalog from the partition directories, walking
+    /// `brains/` recursively. The directory path is the registry identity
+    /// (rename-by-mv works); a differing manifest `brain` value is
+    /// tolerated with a warning — the partition stays self-describing, the
+    /// directory stays authoritative. A directory holding `state.sqlite`
+    /// is a partition AND is descended into (interior nodes); one without
+    /// is a namespace and is descended into silently.
     pub fn rescan(&self, brains_dir: &Path) -> Result<ScanReport> {
         let mut report = ScanReport::default();
         let now = Utc::now().to_rfc3339();
 
-        let entries = match std::fs::read_dir(brains_dir) {
-            Ok(rd) => rd.collect::<std::io::Result<Vec<_>>>()?,
-            // No brains directory yet = an empty registry, not an error.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e.into()),
-        };
+        let mut found: Vec<(BrainName, PathBuf)> = Vec::new();
+        walk(brains_dir, None, &mut found, &mut report)?;
 
-        // Every directory that is PRESENT, whether or not it opened: a
-        // transient failure (lock, permissions, half-finished copy) must
-        // keep its existing catalog row, never delete it — only a missing
-        // directory removes a brain from discovery.
+        // Every partition directory that is PRESENT, whether or not it
+        // opened: a transient failure (lock, permissions, half-finished
+        // copy) must keep its existing catalog row, never delete it — only
+        // a missing directory removes a brain from discovery.
         let mut present: Vec<String> = Vec::new();
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for entry in entries {
-            let dir = entry.path();
-            if !dir.is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            present.push(name.clone());
+        for (name, dir) in found {
+            present.push(name.to_string());
             let summary = Partition::open(&dir).and_then(|p| {
                 let m = p.manifest()?;
                 let records = p.live_entity_count()?;
@@ -121,17 +122,19 @@ impl Catalog {
                     if m.brain != name {
                         tracing::warn!(
                             dir = %name, manifest = %m.brain,
-                            "partition manifest brain differs from directory name; directory wins"
+                            "partition manifest brain differs from directory path; directory wins"
                         );
                     }
                     tx.execute(
-                        "INSERT INTO brains (name, path, description, scope, parent, pinned,
-                                             model, model_dim, record_count, item_count, last_scan_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                        "INSERT INTO brains (name, path, description, origin_user, origin_host,
+                                             parent, pinned, model, model_dim, record_count,
+                                             item_count, last_scan_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                          ON CONFLICT(name) DO UPDATE SET
                            path = excluded.path,
                            description = excluded.description,
-                           scope = excluded.scope,
+                           origin_user = excluded.origin_user,
+                           origin_host = excluded.origin_host,
                            parent = excluded.parent,
                            pinned = excluded.pinned,
                            model = excluded.model,
@@ -140,11 +143,12 @@ impl Catalog {
                            item_count = excluded.item_count,
                            last_scan_at = excluded.last_scan_at",
                         params![
-                            name,
+                            name.to_string(),
                             dir.display().to_string(),
                             m.description,
-                            m.scope.to_string(),
-                            m.parent,
+                            m.origin.user,
+                            m.origin.host,
+                            name.parent().map(|p| p.to_string()),
                             m.pinned as i64,
                             m.model,
                             m.model_dim as i64,
@@ -157,7 +161,7 @@ impl Catalog {
                 }
                 Err(e) => {
                     tracing::warn!(dir = %name, error = %e, "skipping unopenable partition");
-                    report.skipped.push(name);
+                    report.skipped.push(name.to_string());
                 }
             }
         }
@@ -184,59 +188,127 @@ impl Catalog {
         Ok(report)
     }
 
-    pub fn list(&self) -> Result<Vec<BrainEntry>> {
+    /// Every registered partition equal to or nested under `prefix` — the
+    /// subscription primitive behind prefix attach (§2).
+    pub fn expand_prefix(&self, prefix: &BrainName) -> Result<Vec<BrainName>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT name, path, description, scope, parent, pinned, model, model_dim,
-                    record_count, item_count, last_scan_at
-             FROM brains ORDER BY name",
+            "SELECT name FROM brains WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\' ORDER BY name",
         )?;
+        let like = format!("{}/%", escape_like(prefix.as_str()));
+        let rows = stmt.query_map(params![prefix.as_str(), like], |r| r.get::<_, String>(0))?;
+        rows.filter_map(|r| r.ok())
+            .map(|n| BrainName::parse(&n).map_err(StoreError::from))
+            .collect()
+    }
+
+    pub fn list(&self) -> Result<Vec<BrainEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("SELECT {ENTRY_COLS} FROM brains ORDER BY name"))?;
         let rows = stmt.query_map([], row_to_entry)?;
         rows.map(|r| Ok(r?)).collect()
     }
 
-    pub fn get(&self, name: &str) -> Result<Option<BrainEntry>> {
+    pub fn get(&self, name: &BrainName) -> Result<Option<BrainEntry>> {
         let conn = self.conn.lock().unwrap();
         Ok(conn
             .query_row(
-                "SELECT name, path, description, scope, parent, pinned, model, model_dim,
-                        record_count, item_count, last_scan_at
-                 FROM brains WHERE name = ?1",
-                params![name],
+                &format!("SELECT {ENTRY_COLS} FROM brains WHERE name = ?1"),
+                params![name.as_str()],
                 row_to_entry,
             )
             .optional()?)
     }
 }
 
+const ENTRY_COLS: &str = "name, path, description, origin_user, origin_host, parent, pinned, model,
+                          model_dim, record_count, item_count, last_scan_at";
+
 fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<BrainEntry> {
+    let bad = |e: brain_core::BrainError| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    };
+    let parent: Option<String> = r.get(5)?;
     Ok(BrainEntry {
-        name: r.get(0)?,
+        name: BrainName::parse(&r.get::<_, String>(0)?).map_err(bad)?,
         path: PathBuf::from(r.get::<_, String>(1)?),
         description: r.get(2)?,
-        scope: r.get(3)?,
-        parent: r.get(4)?,
-        pinned: r.get::<_, i64>(5)? != 0,
-        model: r.get(6)?,
-        model_dim: r.get::<_, i64>(7)? as usize,
-        record_count: r.get::<_, i64>(8)? as usize,
-        item_count: r.get::<_, i64>(9)? as usize,
-        last_scan_at: r.get(10)?,
+        origin: HostOrigin::new(&r.get::<_, String>(3)?, &r.get::<_, String>(4)?).map_err(bad)?,
+        parent: parent
+            .map(|p| BrainName::parse(&p).map_err(bad))
+            .transpose()?,
+        pinned: r.get::<_, i64>(6)? != 0,
+        model: r.get(7)?,
+        model_dim: r.get::<_, i64>(8)? as usize,
+        record_count: r.get::<_, i64>(9)? as usize,
+        item_count: r.get::<_, i64>(10)? as usize,
+        last_scan_at: r.get(11)?,
     })
+}
+
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+/// Recursive walk: collect (name, dir) for every directory holding a
+/// `state.sqlite`, descending through partitions and namespaces alike but
+/// never into `knowledge.lance/`. Directory names that are not valid name
+/// segments are skipped loudly (they can never be addressed).
+fn walk(
+    dir: &Path,
+    name: Option<&BrainName>,
+    found: &mut Vec<(BrainName, PathBuf)>,
+    report: &mut ScanReport,
+) -> Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd.collect::<std::io::Result<Vec<_>>>()?,
+        // No brains directory yet = an empty registry, not an error.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut entries: Vec<_> = entries.into_iter().filter(|e| e.path().is_dir()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let seg = entry.file_name().to_string_lossy().to_string();
+        if seg == LANCE_DIR {
+            continue;
+        }
+        let child = match name {
+            None => BrainName::parse(&seg),
+            Some(n) => n.join(&seg),
+        };
+        let Ok(child) = child else {
+            let shown = name.map(|n| format!("{n}/{seg}")).unwrap_or(seg);
+            tracing::warn!(dir = %shown, "skipping directory with an unaddressable name");
+            report.skipped.push(shown);
+            continue;
+        };
+        let path = entry.path();
+        if path.join(STATE_DB).is_file() {
+            found.push((child.clone(), path.clone()));
+        }
+        walk(&path, Some(&child), found, report)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::partition::{Manifest, Scope, VersionMeta};
+    use crate::partition::{Manifest, VersionMeta};
     use chrono::Utc;
+
+    fn n(s: &str) -> BrainName {
+        BrainName::parse(s).unwrap()
+    }
 
     fn manifest(brain: &str, pinned: bool) -> Manifest {
         Manifest {
-            brain: brain.to_string(),
+            brain: n(brain),
             description: format!("{brain} description"),
-            scope: Scope::Project,
-            parent: None,
+            origin: HostOrigin::new("tester", "testhost").unwrap(),
             model: "BAAI/bge-m3".into(),
             model_revision: "abc".into(),
             model_dim: 1024,
@@ -268,25 +340,29 @@ mod tests {
             })
             .unwrap();
         Partition::create(&brains.join("toolbox"), &manifest("toolbox", true)).unwrap();
-        // A stray non-partition directory is skipped loudly, not registered.
-        std::fs::create_dir_all(brains.join("not-a-brain")).unwrap();
+        // A bare directory is a namespace (nothing to register, nothing to
+        // complain about); an unaddressable one is skipped loudly.
+        std::fs::create_dir_all(brains.join("empty-namespace")).unwrap();
+        std::fs::create_dir_all(brains.join("Not A Brain")).unwrap();
 
         let report = catalog.rescan(&brains).unwrap();
         assert_eq!(report.scanned, 2);
-        assert_eq!(report.skipped, vec!["not-a-brain".to_string()]);
+        assert_eq!(report.skipped, vec!["Not A Brain".to_string()]);
 
         let list = catalog.list().unwrap();
         assert_eq!(list.len(), 2);
-        let alpha_entry = catalog.get("alpha").unwrap().unwrap();
+        let alpha_entry = catalog.get(&n("alpha")).unwrap().unwrap();
         assert_eq!(alpha_entry.record_count, 1);
         assert!(!alpha_entry.pinned);
-        assert!(catalog.get("toolbox").unwrap().unwrap().pinned);
+        assert_eq!(alpha_entry.origin.host, "testhost");
+        assert!(alpha_entry.parent.is_none());
+        assert!(catalog.get(&n("toolbox")).unwrap().unwrap().pinned);
 
         // rm + rescan = delete flow.
         std::fs::remove_dir_all(brains.join("alpha")).unwrap();
         let report = catalog.rescan(&brains).unwrap();
         assert_eq!(report.removed, vec!["alpha".to_string()]);
-        assert!(catalog.get("alpha").unwrap().is_none());
+        assert!(catalog.get(&n("alpha")).unwrap().is_none());
     }
 
     #[test]
@@ -296,7 +372,7 @@ mod tests {
         let catalog = Catalog::open(&home.path().join("catalog.sqlite")).unwrap();
         Partition::create(&brains.join("alpha"), &manifest("alpha", false)).unwrap();
         catalog.rescan(&brains).unwrap();
-        assert!(catalog.get("alpha").unwrap().is_some());
+        assert!(catalog.get(&n("alpha")).unwrap().is_some());
 
         // Corrupt the state db: the directory is still PRESENT, so the
         // brain must stay discoverable — skipped, never removed.
@@ -305,7 +381,7 @@ mod tests {
         assert_eq!(report.skipped, vec!["alpha".to_string()]);
         assert!(report.removed.is_empty());
         assert!(
-            catalog.get("alpha").unwrap().is_some(),
+            catalog.get(&n("alpha")).unwrap().is_some(),
             "transient open failure must not delete the catalog row"
         );
     }
@@ -337,7 +413,102 @@ mod tests {
         let report = catalog.rescan(&brains).unwrap();
         assert_eq!(report.scanned, 2);
         // Directory name wins as identity even though manifest says "original".
-        assert!(catalog.get("imported").unwrap().is_some());
+        assert!(catalog.get(&n("imported")).unwrap().is_some());
+    }
+
+    #[test]
+    fn walk_is_recursive_with_interior_nodes_and_prefix_expansion() {
+        let home = tempfile::tempdir().unwrap();
+        let brains = home.path().join("brains");
+        let catalog = Catalog::open(&home.path().join("catalog.sqlite")).unwrap();
+        // skills is a partition AND the parent of skills/rust; plan/ is a
+        // bare namespace holding two bundles, one with a sub-bundle.
+        Partition::create(&brains.join("skills"), &manifest("skills", true)).unwrap();
+        Partition::create(&brains.join("skills/rust"), &manifest("skills/rust", true)).unwrap();
+        Partition::create(&brains.join("plan/foo"), &manifest("plan/foo", false)).unwrap();
+        Partition::create(
+            &brains.join("plan/foo/research"),
+            &manifest("plan/foo/research", false),
+        )
+        .unwrap();
+        Partition::create(&brains.join("plan/bar"), &manifest("plan/bar", false)).unwrap();
+        Partition::create(&brains.join("planning"), &manifest("planning", false)).unwrap();
+
+        let report = catalog.rescan(&brains).unwrap();
+        assert_eq!(report.scanned, 6, "{report:?}");
+        assert!(report.skipped.is_empty(), "{report:?}");
+        let names: Vec<String> = catalog
+            .list()
+            .unwrap()
+            .iter()
+            .map(|b| b.name.to_string())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "plan/bar",
+                "plan/foo",
+                "plan/foo/research",
+                "planning",
+                "skills",
+                "skills/rust"
+            ]
+        );
+        assert_eq!(
+            catalog
+                .get(&n("plan/foo/research"))
+                .unwrap()
+                .unwrap()
+                .parent,
+            Some(n("plan/foo"))
+        );
+        assert_eq!(
+            catalog.get(&n("plan/foo")).unwrap().unwrap().parent,
+            Some(n("plan"))
+        );
+
+        // Prefix expansion is segment-aware: plan/ never captures planning.
+        let under = |p: &str| -> Vec<String> {
+            catalog
+                .expand_prefix(&n(p))
+                .unwrap()
+                .iter()
+                .map(|b| b.to_string())
+                .collect()
+        };
+        assert_eq!(under("plan"), ["plan/bar", "plan/foo", "plan/foo/research"]);
+        assert_eq!(under("skills"), ["skills", "skills/rust"]);
+        assert_eq!(under("plan/foo"), ["plan/foo", "plan/foo/research"]);
+        assert!(under("nothing").is_empty());
+
+        // Removing an interior node's own store keeps its children.
+        std::fs::remove_file(brains.join("skills/state.sqlite")).unwrap();
+        let report = catalog.rescan(&brains).unwrap();
+        assert_eq!(report.removed, vec!["skills".to_string()]);
+        assert_eq!(under("skills"), ["skills/rust"]);
+    }
+
+    #[test]
+    fn outdated_catalog_is_rebuilt_not_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("catalog.sqlite");
+        let brains = home.path().join("brains");
+        Partition::create(&brains.join("alpha"), &manifest("alpha", false)).unwrap();
+        {
+            let c = Catalog::open(&path).unwrap();
+            c.rescan(&brains).unwrap();
+        }
+        // Age the file: an owned catalog behind the build.
+        let raw = Connection::open(&path).unwrap();
+        raw.execute_batch("PRAGMA user_version = 1;").unwrap();
+        drop(raw);
+        let c = Catalog::open(&path).unwrap();
+        assert!(
+            c.list().unwrap().is_empty(),
+            "rebuilt empty; rescan refills"
+        );
+        c.rescan(&brains).unwrap();
+        assert!(c.get(&n("alpha")).unwrap().is_some());
     }
 
     fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {

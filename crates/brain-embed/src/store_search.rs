@@ -553,17 +553,18 @@ mod tests {
         assert!(colbert_from_f16_bytes(&[0, 0], 0).is_err());
         assert!(colbert_from_f16_bytes(&[], 3).is_err());
     }
-    use brain_store::{knowledge::now_ts, publish, ChunkRow, Manifest, RecordRow, Scope};
+    use brain_store::{
+        knowledge::now_ts, publish, BrainName, ChunkRow, HostOrigin, Manifest, RecordRow,
+    };
     use std::path::Path;
 
     const DIM: usize = 64;
 
     fn manifest(brain: &str) -> Manifest {
         Manifest {
-            brain: brain.to_string(),
+            brain: BrainName::parse(brain).unwrap(),
             description: String::new(),
-            scope: Scope::Project,
-            parent: None,
+            origin: HostOrigin::new("tester", "testhost").unwrap(),
             model: "hash-test".into(),
             model_revision: "r0".into(),
             model_dim: DIM,

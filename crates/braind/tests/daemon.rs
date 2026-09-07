@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use brain_core::BrainName;
 use brain_embed::hash_embed::HashEmbedder;
 use brain_embed::{EmbedError, Embedder, LateInteractionEncoder, ModelId, TokenMatrix};
 use brain_store::BraindHome;
@@ -39,13 +40,10 @@ fn harness_at(
     embedder: Arc<dyn Embedder>,
     encoder: Arc<dyn LateInteractionEncoder>,
 ) -> Harness {
-    let state = AppState::open(
-        BraindHome::new(home.path()),
-        Config::default(),
-        embedder,
-        encoder,
-    )
-    .unwrap();
+    let mut config = Config::default();
+    config.origin.user = Some("tester".into());
+    config.origin.host = Some("testhost".into());
+    let state = AppState::open(BraindHome::new(home.path()), config, embedder, encoder).unwrap();
     Harness {
         router: braind::mcp::router(state.clone(), TOKEN.to_string()),
         state,
@@ -1421,7 +1419,11 @@ async fn hard_forget_intent_is_marked_first_and_retryable() {
         json!({ "title": "b", "kind": "fact", "body": "beta" }),
     )
     .await;
-    let brain = h.state.brain("b").await.unwrap();
+    let brain = h
+        .state
+        .brain(&BrainName::parse("b").unwrap())
+        .await
+        .unwrap();
     let entity = |r: &Value| {
         r["ref"]
             .as_str()
@@ -1494,7 +1496,11 @@ async fn relearn_refuses_malformed_inherited_evidence() {
     .await;
     // A row whose evidence blob is not JSON (a corrupted import, a
     // hand-edited table) — reachable only below the wire layer.
-    let brain = h.state.brain("b").await.unwrap();
+    let brain = h
+        .state
+        .brain(&BrainName::parse("b").unwrap())
+        .await
+        .unwrap();
     let row = brain_store::RecordRow {
         entity_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
         version_id: "01ARZ3NDEKTSV4RRFFQ69G5FAW".into(),
@@ -1539,6 +1545,246 @@ async fn relearn_refuses_malformed_inherited_evidence() {
     assert_eq!(ok["rev"], 2);
     let rec = call(&h, s, "think", json!({ "ref": r, "view": "evidence" })).await;
     assert_eq!(rec["evidence"], json!([]));
+}
+
+// ── Step 1 of the refactor: identity spine (names, origin, prefixes, pointers) ──
+
+#[tokio::test]
+async fn hierarchical_names_and_prefix_subscriptions() {
+    let h = harness();
+    let s = "hier";
+    // Nested creation; the namespace dir (plan/) is made on the way.
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/foo"], "create": true, "write": "plan/foo" }),
+    )
+    .await;
+    let rec = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "foo transport", "kind": "fact",
+                "body": "plan foo settled on the streamable http transport" }),
+    )
+    .await;
+    assert!(
+        rec["ref"].as_str().unwrap().starts_with("plan/foo:"),
+        "refs carry the hierarchical name: {rec}"
+    );
+    assert!(h.home.path().join("brains/plan/foo/state.sqlite").is_file());
+
+    // A prefix subscription in another session: covers plan/foo now...
+    let sub = "subscriber";
+    let view = call(&h, sub, "attach", json!({ "brains": ["plan/"] })).await;
+    assert_eq!(view["attached"], json!(["plan/"]));
+    let page = call(
+        &h,
+        sub,
+        "think",
+        json!({ "query": "streamable http transport" }),
+    )
+    .await;
+    assert_eq!(page["results"][0]["brain"], "plan/foo");
+
+    // ...and plan/bar created LATER, with no re-attach (a subscription).
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/bar"], "create": true, "write": "plan/bar" }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "learn",
+        json!({ "brain": "plan/bar", "title": "bar ledger", "kind": "fact",
+                "body": "plan bar keeps its task ledger in sqlite" }),
+    )
+    .await;
+    let page = call(&h, sub, "think", json!({ "query": "task ledger sqlite" })).await;
+    assert_eq!(page["results"][0]["brain"], "plan/bar", "{page}");
+    // planning is not under plan/: segment-aware.
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["planning"], "create": true }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "learn",
+        json!({ "brain": "planning", "title": "decoy", "kind": "fact",
+                "body": "planning decoy about task ledger sqlite" }),
+    )
+    .await;
+    let page = call(&h, sub, "think", json!({ "query": "task ledger sqlite" })).await;
+    assert!(
+        page["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["brain"] != "planning"),
+        "{page}"
+    );
+
+    // Explicit brains args accept prefixes too; create refuses a prefix;
+    // the write target may sit under an attached prefix.
+    let page = call(
+        &h,
+        "nobody",
+        "think",
+        json!({ "query": "task ledger sqlite", "brains": ["plan/"] }),
+    )
+    .await;
+    assert_eq!(page["results"][0]["brain"], "plan/bar");
+    let msg = call_err(
+        &h,
+        sub,
+        "attach",
+        json!({ "brains": ["plan/"], "create": true }),
+    )
+    .await;
+    assert!(msg.contains("cannot create a prefix"), "{msg}");
+    let view = call(
+        &h,
+        sub,
+        "attach",
+        json!({ "brains": ["plan/"], "write": "plan/foo" }),
+    )
+    .await;
+    assert_eq!(view["write"], "plan/foo");
+    // Detaching the prefix uncovers the write target.
+    let view = call(&h, sub, "detach", json!({ "brains": ["plan/"] })).await;
+    assert_eq!(view["write"], Value::Null);
+    assert_eq!(view["attached"], json!([]));
+}
+
+#[tokio::test]
+async fn canonical_names_localize_and_discover_reports_origin() {
+    let h = harness();
+    let s = "canon";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["skills"], "create": true, "write": "tester/testhost/skills" }),
+    )
+    .await;
+    // The canonical form of a local brain resolves to the local brain.
+    let rec = call(
+        &h,
+        s,
+        "learn",
+        json!({ "brain": "tester/testhost/skills", "title": "eval gate", "kind": "skill",
+                "body": "run cargo run -p brain-evals -- --fixtures --lance --gate 0.746" }),
+    )
+    .await;
+    assert!(rec["ref"].as_str().unwrap().starts_with("skills:"), "{rec}");
+    let listed = call(&h, s, "discover", json!({})).await;
+    let entry = &listed["brains"][0];
+    assert_eq!(entry["name"], "skills");
+    assert_eq!(entry["canonical"], "tester/testhost/skills");
+    assert_eq!(entry["origin"]["host"], "testhost");
+    // Another origin's name is a literal (absent) path, not this brain.
+    let msg = call_err(
+        &h,
+        s,
+        "think",
+        json!({ "query": "x", "brains": ["tester/laptop/skills"] }),
+    )
+    .await;
+    assert!(msg.contains("not a brain partition"), "{msg}");
+}
+
+#[tokio::test]
+async fn deleting_an_interior_node_keeps_its_children() {
+    let h = harness();
+    let s = "interior";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["skills", "skills/rust"], "create": true, "write": "skills/rust" }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "borrow checker", "kind": "skill", "body": "clone less, borrow more" }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "delete",
+        json!({ "brain": "skills", "confirm": "skills" }),
+    )
+    .await;
+    assert!(!h.home.path().join("brains/skills/state.sqlite").exists());
+    assert!(h
+        .home
+        .path()
+        .join("brains/skills/rust/state.sqlite")
+        .is_file());
+    let names: Vec<String> = call(&h, s, "discover", json!({})).await["brains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, ["skills/rust"]);
+    // The child stays searchable; the parent left the session scope.
+    let page = call(&h, s, "think", json!({ "query": "borrow more" })).await;
+    assert_eq!(page["results"][0]["brain"], "skills/rust");
+    let view = call(&h, s, "detach", json!({ "brains": [] })).await;
+    assert_eq!(view["attached"], json!(["skills/rust"]));
+}
+
+#[tokio::test]
+async fn pointer_grammar_is_the_only_ref_shape() {
+    let h = harness();
+    let s = "pointers";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/foo"], "create": true, "write": "plan/foo" }),
+    )
+    .await;
+    for (tool, args) in [
+        ("think", json!({ "ref": "plan/foo:items:3" })),
+        (
+            "think",
+            json!({ "ref": "plan/foo:01ARZ3NDEKTSV4RRFFQ69G5FAV#2-4" }),
+        ),
+    ] {
+        let msg = call_err(&h, s, tool, args).await;
+        assert!(msg.contains("lands with the bridges"), "{msg}");
+    }
+    let msg = call_err(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": "plan/foo:items:3", "outcome": "used" }),
+    )
+    .await;
+    assert!(msg.contains("record ref"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "forget",
+        json!({ "ref": "not a pointer", "reason": "x" }),
+    )
+    .await;
+    assert!(msg.contains("invalid pointer"), "{msg}");
+    let msg = call_err(&h, s, "plan", json!({ "brain": "Plan/Foo", "op": "list" })).await;
+    assert!(msg.contains("invalid brain name"), "{msg}");
 }
 
 #[test]

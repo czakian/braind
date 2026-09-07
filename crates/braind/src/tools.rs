@@ -6,17 +6,16 @@ use std::sync::Arc;
 
 use brain_core::chunk::{chunk, est_tokens, Chunk, ContentType, DEFAULT_MAX_TOKENS};
 use brain_core::record::Kind;
+use brain_core::{BrainName, NameSpec, Pointer};
 use brain_embed::store_search::{
     colbert_to_f16_bytes, think_stores, StorePartition, StoreThinkArgs,
 };
 use brain_store::knowledge::now_ts;
-use brain_store::{
-    validate_brain_name, ChunkRow, ItemFilter, ItemUpdate, RecordRow, Scope, StoreError,
-};
+use brain_store::{ChunkRow, ItemFilter, ItemUpdate, RecordRow, StoreError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::state::{AppState, OpenBrain, Session};
+use crate::state::{AppState, Attachment, OpenBrain, Session};
 
 /// Tool-level errors surface as MCP `isError` results with a `reason`.
 #[derive(Debug, thiserror::Error)]
@@ -39,13 +38,40 @@ fn parse_args<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T> {
     serde_json::from_value(args).map_err(|e| refuse(format!("invalid arguments: {e}")))
 }
 
-/// `brain:entity_id` — the v1 ref shape.
-fn parse_ref(r: &str) -> Result<(String, String)> {
-    let (brain, entity) = r
-        .split_once(':')
-        .ok_or_else(|| refuse(format!("invalid ref {r:?}: expected brain:entity_id")))?;
-    validate_brain_name(brain)?;
-    Ok((brain.to_string(), entity.to_string()))
+/// A brain name as an agent wrote it: canonical (`user/host/x`) or
+/// local, resolved to this host's local form (§2).
+fn parse_name(state: &AppState, s: &str) -> Result<BrainName> {
+    Ok(BrainName::parse(s)
+        .map_err(|e| refuse(e.to_string()))?
+        .localize(&state.origin))
+}
+
+/// A name or a prefix subscription (`plan/`), localized.
+fn parse_spec(state: &AppState, s: &str) -> Result<NameSpec> {
+    Ok(
+        match NameSpec::parse(s).map_err(|e| refuse(e.to_string()))? {
+            NameSpec::Exact(n) => NameSpec::Exact(n.localize(&state.origin)),
+            NameSpec::Prefix(n) => NameSpec::Prefix(n.localize(&state.origin)),
+        },
+    )
+}
+
+/// A typed pointer (§8.2) with its brain localized.
+fn parse_ref(state: &AppState, r: &str) -> Result<Pointer> {
+    let p = Pointer::parse(r).map_err(|e| refuse(e.to_string()))?;
+    let brain = p.brain().localize(&state.origin);
+    Ok(match p {
+        Pointer::Record { entity, .. } => Pointer::record(brain, entity),
+        Pointer::Chunk { entity, range, .. } => Pointer::chunk(brain, entity, range),
+        Pointer::Row {
+            collection, key, ..
+        } => Pointer::row(brain, collection, key),
+    })
+}
+
+/// The record pointer a tool response echoes for an entity.
+fn record_ref(brain: &BrainName, entity: &str) -> String {
+    Pointer::record(brain.clone(), entity).to_string()
 }
 
 fn parse_kind(kind: &str) -> Result<Kind> {
@@ -83,7 +109,8 @@ fn evidence_unmet(kind: Kind, evidence: &[brain_core::record::Evidence]) -> bool
 }
 
 fn origin_json(state: &AppState, session_id: &str) -> String {
-    json!({ "host": state.hostname, "session": session_id, "actor": "agent" }).to_string()
+    json!({ "host": state.origin.host, "user": state.origin.user, "session": session_id, "actor": "agent" })
+        .to_string()
 }
 
 /// The retrieval window floor for one attached brain: attach override wins
@@ -106,25 +133,66 @@ fn window_floor(
     )
 }
 
+/// Expand attachments into concrete brains: exact names as they are,
+/// prefixes through the catalog AT QUERY TIME — a subscription, so a
+/// partition created after `attach plan/` is in the next think. First
+/// occurrence wins for the window override.
+fn expand_specs(
+    state: &AppState,
+    specs: &[Attachment],
+) -> Result<Vec<(BrainName, Option<Option<u32>>)>> {
+    let mut out: Vec<(BrainName, Option<Option<u32>>)> = Vec::new();
+    for a in specs {
+        let names = match &a.spec {
+            NameSpec::Exact(n) => vec![n.clone()],
+            NameSpec::Prefix(p) => state.catalog.expand_prefix(p)?,
+        };
+        for n in names {
+            if !out.iter().any(|(e, _)| e == &n) {
+                out.push((n, a.window));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Resolve the session's (or explicit) brain set into open handles with
-/// their window floors.
+/// their window floors. An empty EXPANSION (a prefix with nothing under
+/// it yet) is a valid empty search space; no attachments at all refuses.
 async fn resolve_read_set(
     state: &AppState,
     session: &Session,
     explicit: Option<&[String]>,
-) -> Result<Vec<(String, Arc<OpenBrain>, Option<String>)>> {
-    let set: Vec<(String, Option<Option<u32>>)> = match explicit {
-        Some(names) if !names.is_empty() => names.iter().map(|n| (n.clone(), None)).collect(),
-        _ => session.brains.clone(),
+) -> Result<Vec<(BrainName, Arc<OpenBrain>, Option<String>)>> {
+    let explicit_set = explicit.is_some_and(|e| !e.is_empty());
+    let specs: Vec<Attachment> = if explicit_set {
+        explicit
+            .unwrap_or_default()
+            .iter()
+            .map(|n| {
+                Ok(Attachment {
+                    spec: parse_spec(state, n)?,
+                    window: None,
+                })
+            })
+            .collect::<Result<_>>()?
+    } else {
+        session.attachments.clone()
     };
-    if set.is_empty() {
+    if specs.is_empty() {
         return Err(refuse(
             "no brains attached and none named: call attach first or pass brains explicitly",
         ));
     }
+    let set = expand_specs(state, &specs)?;
     let mut out = Vec::with_capacity(set.len());
     for (name, over) in set {
-        validate_brain_name(&name)?;
+        // Session-scoped queries honor the session's exact-over-prefix rule.
+        let over = if explicit_set {
+            over
+        } else {
+            session.window_for(&name)
+        };
         let brain = state.brain(&name).await?;
         let m = brain.partition.manifest()?;
         let floor = window_floor(m.pinned, m.default_window_days, over);
@@ -171,53 +239,80 @@ fn discover_cwd_brain(cwd: &str) -> Option<String> {
     }
 }
 
+fn attachment_json(session: &Session) -> Value {
+    json!({
+        "attached": session.attachments.iter().map(|a| a.spec.to_string()).collect::<Vec<_>>(),
+        "write": session.write_target.as_ref().map(|w| w.to_string()),
+    })
+}
+
 pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
     let a: AttachArgs = parse_args(args)?;
-    let mut names: Vec<String> = a.brains.clone();
-    let mut cwd_brain = None;
+    let mut specs: Vec<NameSpec> = a
+        .brains
+        .iter()
+        .map(|n| parse_spec(state, n))
+        .collect::<Result<_>>()?;
+    let mut cwd_brain: Option<BrainName> = None;
     if a.auto {
         if let Some(cwd) = &a.cwd {
-            cwd_brain = discover_cwd_brain(cwd);
-            if let Some(b) = &cwd_brain {
-                if !names.contains(b) {
-                    names.push(b.clone());
+            if let Some(b) = discover_cwd_brain(cwd) {
+                let b = parse_name(state, &b)?;
+                let spec = NameSpec::Exact(b.clone());
+                if !specs.contains(&spec) {
+                    specs.push(spec);
                 }
+                cwd_brain = Some(b);
             }
         }
     }
-    if names.is_empty() {
+    if specs.is_empty() {
         return Err(refuse(
-            "nothing to attach: name brains, or pass auto with a cwd that has a .braind/brain.toml marker",
+            "nothing to attach: name brains (or prefixes like plan/), or pass auto with a cwd that has a .braind/brain.toml marker",
         ));
     }
     let override_days = a.window.map(|w| if w == 0 { None } else { Some(w) });
-    for name in &names {
-        validate_brain_name(name)?;
-    }
-    let write_target_refusal = |w: &str| {
-        refuse(format!(
-            "write target {w:?} is not attached to this session"
-        ))
-    };
+    let write_target_refusal =
+        |w: &BrainName| refuse(format!("write target {w} is not attached to this session"));
 
     // The write target is validated against the PROSPECTIVE union of prior
     // and new attachments BEFORE anything is opened, created, or attached:
     // a refusal must leave the session exactly as it found it.
-    if let Some(w) = &a.write {
-        validate_brain_name(w)?;
+    let write = a
+        .write
+        .as_deref()
+        .map(|w| parse_name(state, w))
+        .transpose()?;
+    if let Some(w) = &write {
         let current = state.session(session_id);
-        if !names.contains(w) && !current.brains.iter().any(|(b, _)| b == w) {
+        if !specs.iter().any(|sp| sp.covers(w)) && !current.covers(w) {
             return Err(write_target_refusal(w));
         }
     }
 
-    for name in &names {
-        match state.brain(name).await {
-            Ok(_) => {}
-            Err(StoreError::NotAPartition(_)) | Err(StoreError::BrainNotFound(_)) if a.create => {
-                state.create_brain(name, Scope::Project, "", None).await?;
+    for spec in &specs {
+        match spec {
+            NameSpec::Exact(name) => match state.brain(name).await {
+                Ok(_) => {}
+                Err(StoreError::NotAPartition(_)) | Err(StoreError::BrainNotFound(_))
+                    if a.create =>
+                {
+                    state.create_brain(name, "").await?;
+                }
+                Err(e) => return Err(e.into()),
+            },
+            NameSpec::Prefix(p) => {
+                if a.create {
+                    return Err(refuse(format!(
+                        "cannot create a prefix ({p}/): name the brain to create"
+                    )));
+                }
+                // A prefix is a subscription: it need not match anything yet,
+                // but everything it matches now must open.
+                for name in state.catalog.expand_prefix(p)? {
+                    state.brain(&name).await?;
+                }
             }
-            Err(e) => return Err(e.into()),
         }
     }
 
@@ -227,20 +322,24 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
     // earlier snapshot let a concurrent explicit choice be clobbered.
     let mut union_ok = true;
     let session = state.update_session(session_id, |s| {
-        for name in &names {
-            if !s.brains.iter().any(|(b, _)| b == name) {
-                s.brains.push((name.clone(), override_days));
-            } else if override_days.is_some() {
-                for entry in s.brains.iter_mut().filter(|(b, _)| b == name) {
-                    entry.1 = override_days;
+        for spec in &specs {
+            match s.attachments.iter_mut().find(|x| &x.spec == spec) {
+                Some(existing) => {
+                    if override_days.is_some() {
+                        existing.window = override_days;
+                    }
                 }
+                None => s.attachments.push(Attachment {
+                    spec: spec.clone(),
+                    window: override_days,
+                }),
             }
         }
-        match (&a.write, &cwd_brain) {
+        match (&write, &cwd_brain) {
             (Some(w), _) => {
                 // Re-checked under the session lock: a detach racing in
                 // between the pre-check and here must not slip through.
-                if s.brains.iter().any(|(b, _)| b == w) {
+                if s.covers(w) {
                     s.write_target = Some(w.clone());
                 } else {
                     union_ok = false;
@@ -251,13 +350,10 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
         }
     });
     if !union_ok {
-        return Err(write_target_refusal(a.write.as_deref().unwrap_or_default()));
+        return Err(write_target_refusal(write.as_ref().expect("checked")));
     }
 
-    Ok(json!({
-        "attached": session.brains.iter().map(|(b, _)| b.clone()).collect::<Vec<_>>(),
-        "write": session.write_target,
-    }))
+    Ok(attachment_json(&session))
 }
 
 #[derive(Deserialize)]
@@ -268,18 +364,21 @@ struct DetachArgs {
 
 pub async fn detach(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
     let a: DetachArgs = parse_args(args)?;
+    let specs: Vec<NameSpec> = a
+        .brains
+        .iter()
+        .map(|n| parse_spec(state, n))
+        .collect::<Result<_>>()?;
     let session = state.update_session(session_id, |s| {
-        s.brains.retain(|(b, _)| !a.brains.contains(b));
-        if let Some(w) = &s.write_target {
-            if a.brains.contains(w) {
+        s.attachments.retain(|x| !specs.contains(&x.spec));
+        // The write target must stay covered by what remains.
+        if let Some(w) = s.write_target.clone() {
+            if !s.covers(&w) {
                 s.write_target = None;
             }
         }
     });
-    Ok(json!({
-        "attached": session.brains.iter().map(|(b, _)| b.clone()).collect::<Vec<_>>(),
-        "write": session.write_target,
-    }))
+    Ok(attachment_json(&session))
 }
 
 #[derive(Deserialize)]
@@ -306,14 +405,15 @@ pub async fn discover(state: &AppState, _session_id: &str, args: Value) -> Resul
         .into_iter()
         .filter(|b| {
             needle.as_ref().is_none_or(|q| {
-                b.name.to_lowercase().contains(q) || b.description.to_lowercase().contains(q)
+                b.name.as_str().contains(q) || b.description.to_lowercase().contains(q)
             })
         })
         .map(|b| {
             json!({
                 "name": b.name,
+                "canonical": b.name.canonical(&b.origin),
+                "origin": { "user": b.origin.user, "host": b.origin.host },
                 "description": b.description,
-                "scope": b.scope,
                 "parent": b.parent,
                 "pinned": b.pinned,
                 "model": b.model,
@@ -334,15 +434,15 @@ struct DeleteArgs {
 
 pub async fn delete(state: &AppState, _session_id: &str, args: Value) -> Result<Value> {
     let a: DeleteArgs = parse_args(args)?;
-    validate_brain_name(&a.brain)?;
+    let name = parse_name(state, &a.brain)?;
     if a.confirm != a.brain {
         return Err(refuse(format!(
             "delete refused: confirm must echo the brain name {:?} exactly",
             a.brain
         )));
     }
-    state.delete_brain(&a.brain).await?;
-    Ok(json!({ "deleted": a.brain }))
+    state.delete_brain(&name).await?;
+    Ok(json!({ "deleted": name }))
 }
 
 // ── think (search mode + ref/expand mode) ───────────────────────────────
@@ -423,7 +523,7 @@ async fn think_search(state: &AppState, session_id: &str, a: ThinkArgs) -> Resul
                 None => floor.clone(),
             };
             StorePartition {
-                brain: name.clone(),
+                brain: name.to_string(),
                 partition: &brain.partition,
                 knowledge: &brain.knowledge,
                 window_floor: floor,
@@ -453,7 +553,15 @@ async fn think_search(state: &AppState, session_id: &str, a: ThinkArgs) -> Resul
 
 async fn think_expand(state: &AppState, _session_id: &str, a: ThinkArgs) -> Result<Value> {
     let r = a.r#ref.as_deref().unwrap_or_default();
-    let (brain_name, entity) = parse_ref(r)?;
+    let (brain_name, entity) = match parse_ref(state, r)? {
+        Pointer::Record { brain, entity } => (brain, entity),
+        other => {
+            return Err(refuse(format!(
+                "follow for {} pointers ({other}) lands with the bridges (DESIGN-v1 §9); pass a record ref",
+                other.source()
+            )))
+        }
+    };
     let brain = state.brain(&brain_name).await?;
     let shadow = brain
         .partition
@@ -470,7 +578,7 @@ async fn think_expand(state: &AppState, _session_id: &str, a: ThinkArgs) -> Resu
                 .first()
                 .ok_or_else(|| refuse(format!("version {} vanished", shadow.current_version_id)))?;
             let mut out = json!({
-                "ref": format!("{brain_name}:{}", rec.entity_id),
+                "ref": record_ref(&brain_name, &rec.entity_id),
                 "title": rec.title,
                 "kind": rec.kind,
                 "tier": rec.tier,
@@ -507,7 +615,7 @@ async fn think_expand(state: &AppState, _session_id: &str, a: ThinkArgs) -> Resu
                 .collect();
             versions.sort_by_key(|v| v["rev"].as_i64().unwrap_or(0));
             Ok(json!({
-                "ref": format!("{brain_name}:{entity}"),
+                "ref": record_ref(&brain_name, &entity),
                 "current_rev": shadow.current_rev,
                 "versions": versions,
             }))
@@ -615,14 +723,13 @@ async fn write_target(
     state: &AppState,
     session: &Session,
     explicit: Option<&str>,
-) -> Result<(String, Arc<OpenBrain>)> {
-    let name = explicit
-        .map(|s| s.to_string())
-        .or_else(|| session.write_target.clone())
-        .ok_or_else(|| {
+) -> Result<(BrainName, Arc<OpenBrain>)> {
+    let name = match explicit {
+        Some(s) => parse_name(state, s)?,
+        None => session.write_target.clone().ok_or_else(|| {
             refuse("no write target: pass brain explicitly or bind one at attach (write: ...)")
-        })?;
-    validate_brain_name(&name)?;
+        })?,
+    };
     Ok((name.clone(), state.brain(&name).await?))
 }
 
@@ -683,7 +790,7 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
     let chunks = build_chunk_rows(&record, embedded);
     let meta = brain_store::publish(&brain.partition, &brain.knowledge, record, chunks).await?;
     Ok(json!({
-        "ref": format!("{brain_name}:{entity_id}"),
+        "ref": record_ref(&brain_name, &entity_id),
         "rev": meta.rev,
         "version_id": version_id,
     }))
@@ -744,7 +851,13 @@ struct RelearnArgs {
 
 pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
     let a: RelearnArgs = parse_args(args)?;
-    let (brain_name, entity) = parse_ref(&a.r#ref)?;
+    let Pointer::Record {
+        brain: brain_name,
+        entity,
+    } = parse_ref(state, &a.r#ref)?
+    else {
+        return Err(refuse("relearn takes a record ref (brain:entity)"));
+    };
     let brain = state.brain(&brain_name).await?;
 
     match (&a.changes, &a.outcome) {
@@ -864,7 +977,13 @@ pub async fn forget(state: &AppState, session_id: &str, args: Value) -> Result<V
     if a.reason.trim().is_empty() {
         return Err(refuse("forget requires a reason"));
     }
-    let (brain_name, entity) = parse_ref(&a.r#ref)?;
+    let Pointer::Record {
+        brain: brain_name,
+        entity,
+    } = parse_ref(state, &a.r#ref)?
+    else {
+        return Err(refuse("forget takes a record ref (brain:entity)"));
+    };
     let brain = state.brain(&brain_name).await?;
     // Lock before resolve: a forget racing a relearn must serialize, or a
     // late revision could resurrect the entity after this tombstone.
@@ -1011,8 +1130,8 @@ fn with_projection(item: &brain_store::Item, projection: &str) -> Result<Value> 
 
 pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
     let a: PlanArgs = parse_args(args)?;
-    validate_brain_name(&a.brain)?;
-    let brain = state.brain(&a.brain).await?;
+    let name = parse_name(state, &a.brain)?;
+    let brain = state.brain(&name).await?;
     let actor = origin_json(state, session_id);
     match a.op.as_str() {
         "add" => {

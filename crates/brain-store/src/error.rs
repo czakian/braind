@@ -14,8 +14,8 @@ pub enum StoreError {
     #[error("not a brain partition (no state.sqlite): {0}")]
     NotAPartition(String),
 
-    #[error("invalid brain name {0:?}: expected lowercase [a-z0-9] then [a-z0-9_-], max 64 chars")]
-    InvalidBrainName(String),
+    #[error(transparent)]
+    Core(#[from] brain_core::BrainError),
 
     #[error("invalid manifest in {path}: {detail}")]
     InvalidManifest { path: String, detail: String },
@@ -24,6 +24,15 @@ pub enum StoreError {
         "state schema version {found} is newer than this build supports ({supported}): {path}"
     )]
     SchemaTooNew {
+        path: String,
+        found: i32,
+        supported: i32,
+    },
+
+    #[error(
+        "schema version {found} is behind this build ({supported}) with no migration path: {path}"
+    )]
+    SchemaBehind {
         path: String,
         found: i32,
         supported: i32,

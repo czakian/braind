@@ -15,4 +15,14 @@ pub enum BrainError {
 
     #[error("invalid record ref {0:?}: expected `brain:record_id`")]
     InvalidRecordRef(String),
+
+    #[error(
+        "invalid brain name {0:?}: expected /-separated segments of [a-z0-9][a-z0-9_-]* (max 64 chars each)"
+    )]
+    InvalidBrainName(String),
+
+    #[error(
+        "invalid pointer {0:?}: expected brain:entity, brain:entity#chunk[-chunk], or brain:collection:key"
+    )]
+    InvalidPointer(String),
 }

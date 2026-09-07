@@ -210,13 +210,12 @@ async fn build_partition(
     use brain_core::chunk::{chunk, est_tokens, Chunk, ContentType, DEFAULT_MAX_TOKENS};
     use brain_core::record::Kind;
     use brain_store::knowledge::now_ts;
-    use brain_store::{ChunkRow, Knowledge, Manifest, Partition, RecordRow, Scope};
+    use brain_store::{BrainName, ChunkRow, HostOrigin, Knowledge, Manifest, Partition, RecordRow};
 
     let manifest = Manifest {
-        brain: "eval".into(),
+        brain: BrainName::parse("eval").unwrap(),
         description: "eval corpus".into(),
-        scope: Scope::Project,
-        parent: None,
+        origin: HostOrigin::new("evals", "local").unwrap(),
         model: "hash-64".into(),
         model_revision: "r0".into(),
         model_dim: embedder.dim(),

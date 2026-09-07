@@ -406,15 +406,15 @@ impl Partition {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::partition::{Manifest, Scope};
+    use crate::partition::Manifest;
+    use brain_core::{BrainName, HostOrigin};
 
     fn partition() -> (tempfile::TempDir, Partition) {
         let dir = tempfile::tempdir().unwrap();
         let m = Manifest {
-            brain: "b".into(),
+            brain: BrainName::parse("plan/b").unwrap(),
             description: String::new(),
-            scope: Scope::Plan,
-            parent: None,
+            origin: HostOrigin::new("tester", "testhost").unwrap(),
             model: "m".into(),
             model_revision: "r".into(),
             model_dim: 8,

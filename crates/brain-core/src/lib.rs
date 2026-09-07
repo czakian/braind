@@ -6,9 +6,13 @@
 
 pub mod chunk;
 pub mod error;
+pub mod name;
+pub mod pointer;
 pub mod record;
 
 pub use error::{BrainError, Result};
+pub use name::{BrainName, HostOrigin, NameSpec};
+pub use pointer::{ChunkRange, Pointer};
 pub use record::{
     BrainId, Evidence, EvidenceType, Kind, KindSemantics, Link, LinkRel, Origin, Record, RecordId,
     RecordRef, Tier,

@@ -9,8 +9,8 @@ use rusqlite::Connection;
 
 use crate::error::{Result, StoreError};
 
-pub const STATE_SCHEMA_VERSION: i32 = 4;
-pub const CATALOG_SCHEMA_VERSION: i32 = 1;
+pub const STATE_SCHEMA_VERSION: i32 = 1;
+pub const CATALOG_SCHEMA_VERSION: i32 = 2;
 
 /// SQLite `application_id` magics: ownership markers checked read-only
 /// BEFORE any pragma touches an opened database, so a foreign file that
@@ -19,39 +19,12 @@ pub const CATALOG_SCHEMA_VERSION: i32 = 1;
 pub const STATE_APP_ID: i32 = 0x424E4431;
 pub const CATALOG_APP_ID: i32 = 0x424E4443;
 
-/// Stepwise migrations: `STATE_MIGRATIONS[v - 1]` upgrades an owned
-/// partition from version `v` to `v + 1`, transactionally, on open.
-// Migrations are IDEMPOTENT (IF NOT EXISTS): pre-release v1 partitions
-// exist in two shapes (with and without pending_writes), and a re-run
-// after a mid-migration crash must converge, not fail.
-const STATE_MIGRATIONS: &[&str] = &[
-    // 1 -> 2: pending_writes write-intent markers (DESIGN-v1 §8).
-    "CREATE TABLE IF NOT EXISTS pending_writes (
-      version_id TEXT PRIMARY KEY,
-      entity_id  TEXT NOT NULL,
-      at         TEXT NOT NULL
-    );",
-    // 2 -> 3: topic_index (topic-neighbor leads). Derived data: create
-    // empty and clear the freshness stamp — the next heal() rebuilds all
-    // derived indexes from the records scan, filling it.
-    "CREATE TABLE IF NOT EXISTS topic_index (
-      topic     TEXT NOT NULL,
-      entity_id TEXT NOT NULL,
-      PRIMARY KEY (topic, entity_id)
-    );
-    CREATE INDEX IF NOT EXISTS idx_topic_entity ON topic_index(entity_id);
-    DELETE FROM manifest WHERE key = 'lance_version';",
-    // 3 -> 4: durable hard-forget intents, consumed by compaction.
-    "CREATE TABLE IF NOT EXISTS pending_hard_forgets (
-      entity_id TEXT PRIMARY KEY,
-      at        TEXT NOT NULL
-    );",
-];
+/// Stepwise migrations: `MIGRATIONS[v - 1]` upgrades an owned database
+/// from version `v` to `v + 1`, transactionally, on open. Empty at
+/// pre-launch: the schema history was collapsed into one DDL (nothing
+/// deployed carries an older shape). The mechanism stays for the future.
+const STATE_MIGRATIONS: &[&str] = &[];
 const CATALOG_MIGRATIONS: &[&str] = &[];
-
-/// Legacy-v1 signature tables — the read-only ownership proof for
-/// partitions that predate the application_id stamp.
-const STATE_SIGNATURE: &[&str] = &["manifest", "shadow", "items"];
 
 /// Per-brain state.sqlite: the exact plane plus derived indexes.
 const STATE_DDL: &str = r#"
@@ -166,11 +139,12 @@ CREATE INDEX idx_topic_entity ON topic_index(entity_id);
 /// Global catalog.sqlite: strictly an index over partition manifests.
 const CATALOG_DDL: &str = r#"
 CREATE TABLE brains (
-  name         TEXT PRIMARY KEY,
+  name         TEXT PRIMARY KEY,           -- local hierarchical path (plan/foo)
   path         TEXT NOT NULL,
   description  TEXT NOT NULL DEFAULT '',
-  scope        TEXT NOT NULL,
-  parent       TEXT,
+  origin_user  TEXT NOT NULL,              -- canonical name = origin_user/origin_host/name
+  origin_host  TEXT NOT NULL,
+  parent       TEXT,                       -- the name one level up, if any
   pinned       INTEGER NOT NULL DEFAULT 0,
   model        TEXT NOT NULL,
   model_dim    INTEGER NOT NULL,
@@ -211,25 +185,12 @@ fn user_version(conn: &Connection) -> Result<i32> {
 /// (version 0 means "not one of ours"). Owned partitions BEHIND the
 /// supported version are migrated forward stepwise and transactionally —
 /// the one deliberate mutation open performs, gated on proven ownership.
-/// Read-only schema signature: all named tables present in sqlite_master.
-fn tables_present(conn: &Connection, tables: &[&str]) -> Result<bool> {
-    let placeholders = vec!["?"; tables.len()].join(", ");
-    let sql = format!(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ({placeholders})"
-    );
-    let count: i64 = conn.query_row(&sql, rusqlite::params_from_iter(tables.iter()), |r| {
-        r.get(0)
-    })?;
-    Ok(count as usize == tables.len())
-}
-
 /// Everything that defines one of our database kinds.
 struct DbSpec {
     ddl: &'static str,
     migrations: &'static [&'static str],
     supported: i32,
     app_id: i32,
-    legacy_signature: Option<&'static [&'static str]>,
 }
 
 const STATE_SPEC: DbSpec = DbSpec {
@@ -237,7 +198,6 @@ const STATE_SPEC: DbSpec = DbSpec {
     migrations: STATE_MIGRATIONS,
     supported: STATE_SCHEMA_VERSION,
     app_id: STATE_APP_ID,
-    legacy_signature: Some(STATE_SIGNATURE),
 };
 
 const CATALOG_SPEC: DbSpec = DbSpec {
@@ -245,7 +205,6 @@ const CATALOG_SPEC: DbSpec = DbSpec {
     migrations: CATALOG_MIGRATIONS,
     supported: CATALOG_SCHEMA_VERSION,
     app_id: CATALOG_APP_ID,
-    legacy_signature: None,
 };
 
 fn ensure(conn: &Connection, path: &str, spec: &DbSpec, create_if_empty: bool) -> Result<()> {
@@ -254,7 +213,6 @@ fn ensure(conn: &Connection, path: &str, spec: &DbSpec, create_if_empty: bool) -
         migrations,
         supported,
         app_id,
-        legacy_signature,
     } = *spec;
     let found = user_version(conn)?;
     if found == 0 {
@@ -275,19 +233,18 @@ fn ensure(conn: &Connection, path: &str, spec: &DbSpec, create_if_empty: bool) -
         });
     }
     let actual_app: i32 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-    // Pre-release v1 STATE partitions predate the ownership stamp
-    // (app_id 0); their migration stamps it. The escape is gated on a
-    // read-only schema-signature check so an arbitrary foreign SQLite
-    // file with user_version = 1 never qualifies, and it exists only
-    // where a legacy shape exists (no catalog escape). Remove at release.
-    let legacy_v1 = found == 1
-        && actual_app == 0
-        && match legacy_signature {
-            Some(tables) => tables_present(conn, tables)?,
-            None => false,
-        };
-    if actual_app != app_id && !legacy_v1 {
+    if actual_app != app_id {
         return Err(StoreError::NotAPartition(path.to_string()));
+    }
+    // An owned database behind the build with no migration covering the
+    // gap is refused loudly rather than reinterpreted; derived databases
+    // (the catalog) rebuild on this error, authoritative ones never do.
+    if (migrations.len() as i32) < supported - found {
+        return Err(StoreError::SchemaBehind {
+            path: path.to_string(),
+            found,
+            supported,
+        });
     }
     apply_pragmas(conn)?;
     for v in found..supported {

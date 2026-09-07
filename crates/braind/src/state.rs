@@ -14,6 +14,7 @@ use brain_store::{heal, BraindHome, Catalog, Knowledge, Manifest, Partition, Sco
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 
 use crate::config::Config;
+use crate::projection::{ProjectionDirty, Projector};
 
 /// One open brain: the shared handles plus the per-brain write mutex —
 /// writer exclusion is in-process because the daemon is the only writer
@@ -21,6 +22,9 @@ use crate::config::Config;
 pub struct OpenBrain {
     pub partition: Partition,
     pub knowledge: Knowledge,
+    /// Set when an item projection failed; the next ledger write under
+    /// the write lock reconciles `state_index` against the rows.
+    pub projection_dirty: ProjectionDirty,
     write: Arc<Mutex<()>>,
 }
 
@@ -46,6 +50,7 @@ pub struct AppState {
     pub catalog: Catalog,
     pub embedder: Arc<dyn Embedder>,
     pub encoder: Arc<dyn LateInteractionEncoder>,
+    pub projector: Projector,
     pub hostname: String,
     open: RwLock<HashMap<String, Arc<OpenBrain>>>,
     sessions: std::sync::Mutex<HashMap<String, Session>>,
@@ -75,12 +80,17 @@ impl AppState {
         // The catalog is a rebuildable index: refresh it at startup so
         // copied-in partitions are attachable without a manual rescan.
         catalog.rescan(&home.brains_dir())?;
+        let projector = Projector {
+            embedder: embedder.clone(),
+            encoder: encoder.clone(),
+        };
         Ok(Arc::new(AppState {
             home,
             config,
             catalog,
             embedder,
             encoder,
+            projector,
             hostname: resolve_hostname(),
             open: RwLock::new(HashMap::new()),
             sessions: std::sync::Mutex::new(HashMap::new()),
@@ -128,9 +138,23 @@ impl AppState {
         let knowledge =
             Knowledge::open_or_create(&partition.lance_dir(), manifest.model_dim).await?;
         heal(&partition, &knowledge).await?;
+        // The ledger's projections are a derived index (§6): reconcile them
+        // against the rows by description hash so a crash or embed failure
+        // mid-projection heals here. An embed outage must not refuse the
+        // open — the brain stays readable and the next write retries.
+        let projection_dirty = ProjectionDirty::default();
+        match self.projector.reconcile(&partition, &knowledge).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(brain = name, changed = n, "reconciled item projections"),
+            Err(e) => {
+                tracing::warn!(brain = name, error = %e, "projection reconcile failed at open; deferred");
+                projection_dirty.mark();
+            }
+        }
         let brain = Arc::new(OpenBrain {
             partition,
             knowledge,
+            projection_dirty,
             write: Arc::new(Mutex::new(())),
         });
         open.insert(name.to_string(), brain.clone());

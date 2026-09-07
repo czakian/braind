@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod mcp;
+pub mod projection;
 pub mod state;
 pub mod tools;
 

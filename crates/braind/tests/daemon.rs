@@ -2,11 +2,13 @@
 //! against a hash-embedder AppState — refusal semantics, session
 //! isolation, cross-session read-after-write, two-daemon exclusion.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use brain_embed::hash_embed::HashEmbedder;
+use brain_embed::{EmbedError, Embedder, LateInteractionEncoder, ModelId, TokenMatrix};
 use brain_store::BraindHome;
 use braind::config::Config;
 use braind::state::AppState;
@@ -18,23 +20,103 @@ const TOKEN: &str = "test-token";
 
 struct Harness {
     router: axum::Router,
-    _home: tempfile::TempDir,
+    state: Arc<AppState>,
+    /// Shared so a second harness can reopen the same home (a "restart").
+    home: Arc<tempfile::TempDir>,
 }
 
 fn harness() -> Harness {
-    let home = tempfile::tempdir().unwrap();
     let embedder = Arc::new(HashEmbedder::new(64));
-    let state = AppState::open(
-        BraindHome::new(home.path()),
-        Config::default(),
+    harness_at(
+        Arc::new(tempfile::tempdir().unwrap()),
         embedder.clone(),
         embedder,
     )
+}
+
+fn harness_at(
+    home: Arc<tempfile::TempDir>,
+    embedder: Arc<dyn Embedder>,
+    encoder: Arc<dyn LateInteractionEncoder>,
+) -> Harness {
+    let state = AppState::open(
+        BraindHome::new(home.path()),
+        Config::default(),
+        embedder,
+        encoder,
+    )
     .unwrap();
     Harness {
-        router: braind::mcp::router(state, TOKEN.to_string()),
-        _home: home,
+        router: braind::mcp::router(state.clone(), TOKEN.to_string()),
+        state,
+        home,
     }
+}
+
+/// A hash embedder whose document-side calls fail on demand — the
+/// embed-isolation seams (§5) are exercised with real failures, not
+/// simulated ones. Query-side calls always work so `think` stays usable.
+struct Flaky {
+    inner: HashEmbedder,
+    fail_dense: Arc<AtomicBool>,
+    fail_colbert: Arc<AtomicBool>,
+}
+
+fn flaky() -> (Arc<Flaky>, Arc<AtomicBool>, Arc<AtomicBool>) {
+    let fail_dense = Arc::new(AtomicBool::new(false));
+    let fail_colbert = Arc::new(AtomicBool::new(false));
+    let f = Arc::new(Flaky {
+        inner: HashEmbedder::new(64),
+        fail_dense: fail_dense.clone(),
+        fail_colbert: fail_colbert.clone(),
+    });
+    (f, fail_dense, fail_colbert)
+}
+
+#[async_trait::async_trait]
+impl Embedder for Flaky {
+    fn id(&self) -> &ModelId {
+        Embedder::id(&self.inner)
+    }
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+    async fn embed_docs(&self, texts: &[String]) -> brain_embed::Result<Vec<Vec<f32>>> {
+        if self.fail_dense.load(Ordering::SeqCst) {
+            return Err(EmbedError::Backend("dense embedder down".into()));
+        }
+        self.inner.embed_docs(texts).await
+    }
+    async fn embed_query(&self, text: &str) -> brain_embed::Result<Vec<f32>> {
+        self.inner.embed_query(text).await
+    }
+}
+
+#[async_trait::async_trait]
+impl LateInteractionEncoder for Flaky {
+    fn id(&self) -> &ModelId {
+        LateInteractionEncoder::id(&self.inner)
+    }
+    async fn encode_doc(&self, text: &str) -> brain_embed::Result<TokenMatrix> {
+        if self.fail_colbert.load(Ordering::SeqCst) {
+            return Err(EmbedError::Backend("colbert encoder down".into()));
+        }
+        self.inner.encode_doc(text).await
+    }
+    async fn encode_query(&self, text: &str) -> brain_embed::Result<TokenMatrix> {
+        self.inner.encode_query(text).await
+    }
+}
+
+/// The `kind == "item"` envelopes on a think page, by item id.
+fn item_hits(resp: &Value) -> Vec<i64> {
+    resp["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "item")
+        .map(|e| e["item"]["id"].as_i64().unwrap())
+        .collect()
 }
 
 async fn raw(
@@ -684,12 +766,7 @@ async fn full_model_pin_is_checked_on_open() {
     // open by building a NEW state over the same home (the old one caches).
     // Keep the TempDir guard alive — dropping the harness must not delete
     // the home out from under the second state.
-    let Harness {
-        router: _,
-        _home: home_guard,
-    } = h;
-    let home = home_guard.path().to_path_buf();
-    let db = home.join("brains/pinned/state.sqlite");
+    let db = h.home.path().join("brains/pinned/state.sqlite");
     let raw = rusqlite::Connection::open(&db).unwrap();
     raw.execute(
         "UPDATE manifest SET value = 'other-revision' WHERE key = 'model_revision'",
@@ -699,17 +776,7 @@ async fn full_model_pin_is_checked_on_open() {
     drop(raw);
 
     let embedder = Arc::new(HashEmbedder::new(64));
-    let state = AppState::open(
-        BraindHome::new(&home),
-        Config::default(),
-        embedder.clone(),
-        embedder,
-    )
-    .unwrap();
-    let h2 = Harness {
-        router: braind::mcp::router(state, TOKEN.to_string()),
-        _home: home_guard,
-    };
+    let h2 = harness_at(h.home.clone(), embedder.clone(), embedder);
     let msg = call_err(
         &h2,
         s,
@@ -949,6 +1016,529 @@ async fn dispatch_contract_roundtrip_through_the_ledger() {
     )
     .await;
     assert!(msg.contains("requires item_type"), "{msg}");
+}
+
+// ── Codex rounds ten + eleven ────────────────────────────────────────────
+
+#[tokio::test]
+async fn record_filters_exclude_state_hits() {
+    let h = harness();
+    let s = "filters";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan"], "create": true, "write": "plan" }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "quickstart tokens", "kind": "fact",
+                "body": "the quickstart guide covers tokens and attachment" }),
+    )
+    .await;
+    let item = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan", "op": "add", "item_type": "doc", "title": "write quickstart",
+                "description": "quickstart guide covering tokens and attachment" }),
+    )
+    .await;
+    let id = item["id"].as_i64().unwrap();
+
+    let open = call(&h, s, "think", json!({ "query": "quickstart tokens" })).await;
+    assert_eq!(
+        item_hits(&open),
+        vec![id],
+        "unfiltered pages carry state hits"
+    );
+
+    for filter in [
+        json!({ "kind": "fact" }),
+        json!({ "topics": ["docs"] }),
+        json!({ "tags": ["x"] }),
+        json!({ "min_confidence": 0.1 }),
+    ] {
+        let resp = call(
+            &h,
+            s,
+            "think",
+            json!({ "query": "quickstart tokens", "filter": filter }),
+        )
+        .await;
+        assert!(
+            item_hits(&resp).is_empty(),
+            "filter {filter} must exclude ledger rows: {resp}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plan_responses_carry_json_data_and_refuse_blank_titles() {
+    let h = harness();
+    let s = "shape";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan"], "create": true }),
+    )
+    .await;
+    let item = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan", "op": "add", "item_type": "bug", "title": "flaky test",
+                "description": "the daemon test flakes under load",
+                "data": { "severity": "high", "count": 2 } }),
+    )
+    .await;
+    assert_eq!(
+        item["data"]["severity"], "high",
+        "data is a JSON value: {item}"
+    );
+    assert_eq!(item["data"]["count"], 2);
+    assert_eq!(item["projection"], "current");
+    let id = item["id"].as_i64().unwrap();
+
+    let detail = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan", "op": "get", "id": id }),
+    )
+    .await;
+    assert_eq!(detail["data"]["count"], 2);
+    let listed = call(&h, s, "plan", json!({ "brain": "plan", "op": "list" })).await;
+    assert_eq!(listed["items"][0]["data"]["severity"], "high");
+    let page = call(&h, s, "think", json!({ "query": "daemon test flakes" })).await;
+    let hit = &page["results"][0];
+    assert_eq!(hit["kind"], "item");
+    assert_eq!(hit["item"]["data"]["count"], 2, "{hit}");
+
+    for blank in ["", "   "] {
+        let msg = call_err(
+            &h,
+            s,
+            "plan",
+            json!({ "brain": "plan", "op": "update", "id": id, "title": blank }),
+        )
+        .await;
+        assert!(msg.contains("non-empty title"), "{msg}");
+    }
+    let detail = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan", "op": "get", "id": id }),
+    )
+    .await;
+    assert_eq!(detail["title"], "flaky test");
+}
+
+#[tokio::test]
+async fn colbert_encoder_failure_leaves_records_and_items_searchable() {
+    let (f, _dense, colbert) = flaky();
+    let h = harness_at(Arc::new(tempfile::tempdir().unwrap()), f.clone(), f);
+    let s = "colbert-down";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["b"], "create": true, "write": "b" }),
+    )
+    .await;
+    colbert.store(true, Ordering::SeqCst);
+    let rec = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "session ttl", "kind": "fact",
+                "body": "transport sessions expire after the configured ttl" }),
+    )
+    .await;
+    let item = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "b", "op": "add", "item_type": "phase", "title": "ttl sweep",
+                "description": "sweep expired transport sessions on every request" }),
+    )
+    .await;
+    assert_eq!(
+        item["projection"], "current",
+        "dense alone keeps the row findable"
+    );
+    colbert.store(false, Ordering::SeqCst);
+
+    // Zero-token matrices score 0 under MaxSim; they must not abort think.
+    let page = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "transport sessions expire" }),
+    )
+    .await;
+    let refs: Vec<&str> = page["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["record"].as_str().unwrap())
+        .collect();
+    assert!(refs.contains(&rec["ref"].as_str().unwrap()), "{page}");
+    assert_eq!(item_hits(&page), vec![item["id"].as_i64().unwrap()]);
+}
+
+#[tokio::test]
+async fn failed_projections_are_deferred_and_reconciled() {
+    let (f, dense, _colbert) = flaky();
+    let home = Arc::new(tempfile::tempdir().unwrap());
+    let h = harness_at(home.clone(), f.clone(), f.clone());
+    let s = "deferred";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan"], "create": true }),
+    )
+    .await;
+
+    // The SQL write commits even though the projection cannot be built:
+    // the caller gets its id (no duplicate-add temptation) and a marker.
+    dense.store(true, Ordering::SeqCst);
+    let item = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan", "op": "add", "item_type": "phase", "title": "migrate v0",
+                "description": "import the v0 snapshots with supersede chains" }),
+    )
+    .await;
+    let id = item["id"].as_i64().unwrap();
+    assert_eq!(item["projection"], "deferred", "{item}");
+    let page = call(&h, s, "think", json!({ "query": "import v0 snapshots" })).await;
+    assert!(item_hits(&page).is_empty(), "nothing projected yet: {page}");
+
+    // Embedder back: the NEXT ledger write reconciles by hash — even one
+    // that touches no description.
+    dense.store(false, Ordering::SeqCst);
+    let upd = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan", "op": "update", "id": id, "status": "in_progress" }),
+    )
+    .await;
+    assert_eq!(upd["projection"], "unchanged");
+    let page = call(&h, s, "think", json!({ "query": "import v0 snapshots" })).await;
+    assert_eq!(item_hits(&page), vec![id], "{page}");
+    let hit = &page["results"][0];
+    assert_eq!(hit["item"]["projection_stale"], false);
+    assert_eq!(hit["item"]["status"], "in_progress");
+
+    // A description edit whose re-projection fails, then a "restart": the
+    // open-time reconcile catches it with no marker at all.
+    dense.store(true, Ordering::SeqCst);
+    let upd = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan", "op": "update", "id": id,
+                "description": "rewrite every v0 link into the alias table" }),
+    )
+    .await;
+    assert_eq!(upd["projection"], "deferred");
+    let page = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "rewrite v0 links alias table" }),
+    )
+    .await;
+    let stale = page["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "item")
+        .map(|e| e["item"]["projection_stale"].clone());
+    assert_ne!(
+        stale,
+        Some(json!(false)),
+        "the old projection is flagged stale or gone"
+    );
+    dense.store(false, Ordering::SeqCst);
+    drop(h);
+
+    let (f2, _, _) = flaky();
+    let h2 = harness_at(home, f2.clone(), f2);
+    let page = call(
+        &h2,
+        s,
+        "think",
+        json!({ "query": "rewrite v0 links alias table", "brains": ["plan"] }),
+    )
+    .await;
+    assert_eq!(item_hits(&page), vec![id], "{page}");
+    assert_eq!(page["results"][0]["item"]["projection_stale"], false);
+}
+
+#[tokio::test]
+async fn concurrent_plan_updates_keep_the_projection_consistent() {
+    let h = harness();
+    let s = "racers";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan"], "create": true }),
+    )
+    .await;
+    let item = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan", "op": "add", "item_type": "phase", "title": "race",
+                "description": "initial" }),
+    )
+    .await;
+    let id = item["id"].as_i64().unwrap();
+
+    // Mutation + projection are one unit under the write lock: whichever
+    // description wins in SQL is the one the index holds.
+    let updates = (0..8).map(|i| {
+        call(
+            &h,
+            s,
+            "plan",
+            json!({ "brain": "plan", "op": "update", "id": id,
+                    "description": format!("description variant {i} about the daemon lock") }),
+        )
+    });
+    futures::future::join_all(updates).await;
+
+    let page = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "description variant daemon lock" }),
+    )
+    .await;
+    assert_eq!(item_hits(&page), vec![id], "{page}");
+    assert_eq!(
+        page["results"][0]["item"]["projection_stale"], false,
+        "{page}"
+    );
+}
+
+#[tokio::test]
+async fn attach_refuses_a_bad_write_target_without_side_effects() {
+    let h = harness();
+    let s = "no-side-effects";
+    let msg = call_err(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["fresh"], "create": true, "write": "elsewhere" }),
+    )
+    .await;
+    assert!(msg.contains("not attached"), "{msg}");
+    // Nothing attached, nothing created.
+    let msg = call_err(&h, s, "think", json!({ "query": "x" })).await;
+    assert!(msg.contains("no brains attached"), "{msg}");
+    let listed = call(&h, s, "discover", json!({})).await;
+    assert!(
+        listed["brains"].as_array().unwrap().is_empty(),
+        "a refused attach must not create the brain: {listed}"
+    );
+    // The prospective union counts brains named in THIS call.
+    let ok = call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["fresh"], "create": true, "write": "fresh" }),
+    )
+    .await;
+    assert_eq!(ok["write"], "fresh");
+}
+
+#[tokio::test]
+async fn cwd_default_never_clobbers_an_explicit_write_target() {
+    let h = harness();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo.path().join(".braind")).unwrap();
+    std::fs::write(repo.path().join(".braind/brain.toml"), "brain = \"proj\"\n").unwrap();
+    call(
+        &h,
+        "setup",
+        "attach",
+        json!({ "brains": ["proj", "notes"], "create": true }),
+    )
+    .await;
+    let cwd = repo.path().to_str().unwrap().to_string();
+
+    // Race the auto-attach (cwd default) against an explicit choice, many
+    // times over: the explicit target must win in every interleaving.
+    for i in 0..20 {
+        let s = format!("race-{i}");
+        let auto = call(&h, &s, "attach", json!({ "auto": true, "cwd": cwd }));
+        let explicit = call(
+            &h,
+            &s,
+            "attach",
+            json!({ "brains": ["notes"], "write": "notes" }),
+        );
+        futures::join!(auto, explicit);
+        let view = call(&h, &s, "detach", json!({ "brains": [] })).await;
+        assert_eq!(view["write"], "notes", "iteration {i}: {view}");
+    }
+}
+
+#[tokio::test]
+async fn hard_forget_intent_is_marked_first_and_retryable() {
+    let h = harness();
+    let s = "hard";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["b"], "create": true, "write": "b" }),
+    )
+    .await;
+    let a = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "a", "kind": "fact", "body": "alpha" }),
+    )
+    .await;
+    let b = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "b", "kind": "fact", "body": "beta" }),
+    )
+    .await;
+    let brain = h.state.brain("b").await.unwrap();
+    let entity = |r: &Value| {
+        r["ref"]
+            .as_str()
+            .unwrap()
+            .split_once(':')
+            .unwrap()
+            .1
+            .to_string()
+    };
+
+    // Soft forget, then a hard retry on the already-tombstoned entity:
+    // the durable intent lands instead of a "no live record" refusal.
+    call(
+        &h,
+        s,
+        "forget",
+        json!({ "ref": a["ref"], "reason": "retire" }),
+    )
+    .await;
+    let msg = call_err(
+        &h,
+        s,
+        "forget",
+        json!({ "ref": a["ref"], "reason": "again" }),
+    )
+    .await;
+    assert!(msg.contains("already tombstoned"), "{msg}");
+    let resp = call(
+        &h,
+        s,
+        "forget",
+        json!({ "ref": a["ref"], "reason": "purge", "hard": true }),
+    )
+    .await;
+    assert_eq!(resp["already_tombstoned"], true);
+    assert_eq!(brain.partition.hard_forgets().unwrap(), vec![entity(&a)]);
+
+    // The marker is written BEFORE the publish; when the publish fails the
+    // marker is rolled back, never left pointing at a live entity.
+    brain.partition.poison();
+    let msg = call_err(
+        &h,
+        s,
+        "forget",
+        json!({ "ref": b["ref"], "reason": "purge", "hard": true }),
+    )
+    .await;
+    assert!(msg.contains("poisoned"), "{msg}");
+    assert_eq!(brain.partition.hard_forgets().unwrap(), vec![entity(&a)]);
+    assert!(
+        !brain
+            .partition
+            .resolve(&entity(&b))
+            .unwrap()
+            .unwrap()
+            .tombstoned
+    );
+}
+
+#[tokio::test]
+async fn relearn_refuses_malformed_inherited_evidence() {
+    let h = harness();
+    let s = "evidence";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["b"], "create": true, "write": "b" }),
+    )
+    .await;
+    // A row whose evidence blob is not JSON (a corrupted import, a
+    // hand-edited table) — reachable only below the wire layer.
+    let brain = h.state.brain("b").await.unwrap();
+    let row = brain_store::RecordRow {
+        entity_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+        version_id: "01ARZ3NDEKTSV4RRFFQ69G5FAW".into(),
+        rev: 0,
+        created_at: brain_store::knowledge::now_ts(),
+        kind: "insight".into(),
+        tier: "learned".into(),
+        title: "corrupt evidence".into(),
+        body: "body".into(),
+        topics: vec![],
+        tags: vec![],
+        confidence: 0.7,
+        needs_evidence: false,
+        evidence: "not json at all".into(),
+        links: vec![],
+        origin: "{}".into(),
+        tombstone: false,
+        reason: None,
+    };
+    brain_store::publish(&brain.partition, &brain.knowledge, row, vec![])
+        .await
+        .unwrap();
+    let r = "b:01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+    let msg = call_err(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": r, "reason": "fix", "changes": { "body": "new body" } }),
+    )
+    .await;
+    assert!(msg.contains("malformed"), "{msg}");
+    // Replacing the evidence explicitly is the repair path.
+    let ok = call(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": r, "reason": "fix", "changes": { "body": "new body", "evidence": [] } }),
+    )
+    .await;
+    // publish derives rev from the records table: the seeded row took 1.
+    assert_eq!(ok["rev"], 2);
+    let rec = call(&h, s, "think", json!({ "ref": r, "view": "evidence" })).await;
+    assert_eq!(rec["evidence"], json!([]));
 }
 
 #[test]

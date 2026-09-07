@@ -620,11 +620,13 @@ dependencies = [
 name = "braind"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "brain-core",
  "brain-embed",
  "brain-store",
  "chrono",
+ "futures",
  "http-body-util",
  "rusqlite",
  "serde",

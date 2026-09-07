@@ -7,11 +7,11 @@ use std::sync::Arc;
 use brain_core::chunk::{chunk, est_tokens, Chunk, ContentType, DEFAULT_MAX_TOKENS};
 use brain_core::record::Kind;
 use brain_embed::store_search::{
-    colbert_to_f16_bytes, content_hash, think_stores, StorePartition, StoreThinkArgs,
+    colbert_to_f16_bytes, think_stores, StorePartition, StoreThinkArgs,
 };
 use brain_store::knowledge::now_ts;
 use brain_store::{
-    validate_brain_name, ChunkRow, ItemFilter, ItemUpdate, RecordRow, Scope, StateRow, StoreError,
+    validate_brain_name, ChunkRow, ItemFilter, ItemUpdate, RecordRow, Scope, StoreError,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -191,10 +191,27 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
         ));
     }
     let override_days = a.window.map(|w| if w == 0 { None } else { Some(w) });
-
-    let mut attached = Vec::new();
     for name in &names {
         validate_brain_name(name)?;
+    }
+    let write_target_refusal = |w: &str| {
+        refuse(format!(
+            "write target {w:?} is not attached to this session"
+        ))
+    };
+
+    // The write target is validated against the PROSPECTIVE union of prior
+    // and new attachments BEFORE anything is opened, created, or attached:
+    // a refusal must leave the session exactly as it found it.
+    if let Some(w) = &a.write {
+        validate_brain_name(w)?;
+        let current = state.session(session_id);
+        if !names.contains(w) && !current.brains.iter().any(|(b, _)| b == w) {
+            return Err(write_target_refusal(w));
+        }
+    }
+
+    for name in &names {
         match state.brain(name).await {
             Ok(_) => {}
             Err(StoreError::NotAPartition(_)) | Err(StoreError::BrainNotFound(_)) if a.create => {
@@ -202,11 +219,15 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
             }
             Err(e) => return Err(e.into()),
         }
-        attached.push(name.clone());
     }
 
+    // ONE session update: attachments and the write target land together.
+    // Explicit `write` wins; the auto-attach cwd default is conditional on
+    // the write target being unset AT THIS INSTANT — deciding it from an
+    // earlier snapshot let a concurrent explicit choice be clobbered.
+    let mut union_ok = true;
     let session = state.update_session(session_id, |s| {
-        for name in &attached {
+        for name in &names {
             if !s.brains.iter().any(|(b, _)| b == name) {
                 s.brains.push((name.clone(), override_days));
             } else if override_days.is_some() {
@@ -215,28 +236,23 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
                 }
             }
         }
-    });
-
-    // Write target: explicit wins and is validated against the UNION of
-    // prior and new attachments (incremental attach may name an earlier
-    // one); the auto-attach cwd default never clobbers an explicit choice.
-    let session = match &a.write {
-        Some(w) => {
-            if !session.brains.iter().any(|(b, _)| b == w) {
-                return Err(refuse(format!(
-                    "write target {w:?} is not attached to this session"
-                )));
+        match (&a.write, &cwd_brain) {
+            (Some(w), _) => {
+                // Re-checked under the session lock: a detach racing in
+                // between the pre-check and here must not slip through.
+                if s.brains.iter().any(|(b, _)| b == w) {
+                    s.write_target = Some(w.clone());
+                } else {
+                    union_ok = false;
+                }
             }
-            state.update_session(session_id, |s| s.write_target = Some(w.clone()))
+            (None, Some(b)) if s.write_target.is_none() => s.write_target = Some(b.clone()),
+            _ => {}
         }
-        None => match &cwd_brain {
-            Some(b) if session.write_target.is_none() => {
-                let b = b.clone();
-                state.update_session(session_id, move |s| s.write_target = Some(b))
-            }
-            _ => session,
-        },
-    };
+    });
+    if !union_ok {
+        return Err(write_target_refusal(a.write.as_deref().unwrap_or_default()));
+    }
 
     Ok(json!({
         "attached": session.brains.iter().map(|(b, _)| b.clone()).collect::<Vec<_>>(),
@@ -813,9 +829,17 @@ pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<
 
             let kind = parse_kind(&next.kind)?;
             // needs_evidence is DERIVED: recompute it from the revision's
-            // actual evidence, never copy it from the prior version.
-            let typed: Vec<brain_core::record::Evidence> =
-                serde_json::from_str(&next.evidence).unwrap_or_default();
+            // actual evidence, never copy it from the prior version. The
+            // inherited evidence must PARSE — a stored blob that doesn't
+            // is refused, not silently replaced with "no evidence" (which
+            // would launder a malformed row into a clean-looking one).
+            let typed: Vec<brain_core::record::Evidence> = serde_json::from_str(&next.evidence)
+                .map_err(|e| {
+                    refuse(format!(
+                        "stored evidence on {} is malformed ({e}); pass changes.evidence to replace it",
+                        a.r#ref
+                    ))
+                })?;
             next.needs_evidence = evidence_unmet(kind, &typed);
             let embedded = embed_chunks(state, &next.title, &next.body, kind).await?;
             let chunks = build_chunk_rows(&next, embedded);
@@ -848,8 +872,21 @@ pub async fn forget(state: &AppState, session_id: &str, args: Value) -> Result<V
     let shadow = brain
         .partition
         .resolve(&entity)?
-        .filter(|s| !s.tombstoned)
-        .ok_or_else(|| refuse(format!("no live record {entity:?} in {brain_name:?}")))?;
+        .ok_or_else(|| refuse(format!("no record {entity:?} in {brain_name:?}")))?;
+    if shadow.tombstoned {
+        if a.hard {
+            // Retry path: the soft half already landed (an earlier soft
+            // forget, or a crash after publish lost the marker) — only
+            // the durable hard intent is missing.
+            brain.partition.mark_hard_forget(&entity)?;
+            return Ok(json!({
+                "ref": a.r#ref, "tombstoned": true, "hard": true, "already_tombstoned": true,
+            }));
+        }
+        return Err(refuse(format!(
+            "record {entity:?} in {brain_name:?} is already tombstoned"
+        )));
+    }
     let rows = brain
         .knowledge
         .fetch_records(std::slice::from_ref(&shadow.current_version_id))
@@ -866,11 +903,21 @@ pub async fn forget(state: &AppState, session_id: &str, args: Value) -> Result<V
     tomb.reason = Some(a.reason.clone());
     tomb.links = vec![];
 
-    brain_store::publish(&brain.partition, &brain.knowledge, tomb, vec![]).await?;
     if a.hard {
-        // Durable intent: compaction performs the physical drop and
-        // clears the marker (§4) — a log line alone would evaporate.
+        // Durable intent, marked BEFORE the tombstone publishes: a crash
+        // between the two can only leave an intent on a live entity, which
+        // heal rolls back (§4) — the reverse order could lose a hard
+        // request the caller was told succeeded. Compaction performs the
+        // physical drop and clears the marker.
         brain.partition.mark_hard_forget(&entity)?;
+    }
+    if let Err(e) = brain_store::publish(&brain.partition, &brain.knowledge, tomb, vec![]).await {
+        if a.hard {
+            if let Err(c) = brain.partition.clear_hard_forget(&entity) {
+                tracing::warn!(error = %c, entity, "could not roll back hard-forget intent; heal will");
+            }
+        }
+        return Err(e.into());
     }
     Ok(json!({ "ref": a.r#ref, "tombstoned": true, "hard": a.hard }))
 }
@@ -912,55 +959,54 @@ fn require<T>(v: Option<T>, what: &str, op: &str) -> Result<T> {
     v.ok_or_else(|| refuse(format!("plan {op} requires {what}")))
 }
 
-/// Project an item's DESCRIPTION into the brain's vector space (§6): the
-/// stable part only — volatile fields are never embedded, so a status
-/// flip costs zero re-embeds and search can never surface a stale status.
-async fn project_item(
+/// Project one item, DEFERRING failure (§6): the SQL write is already
+/// committed and authoritative; a projection that could not be built is
+/// warned, flagged, and rebuilt by the hash-driven reconcile on the next
+/// ledger write (or at open). Failing the call here would tell the caller
+/// a committed write failed and invite a duplicate add.
+async fn project_deferred(
     state: &AppState,
     brain: &OpenBrain,
     id: i64,
     description: &str,
-) -> Result<()> {
-    let item_ref = format!("items:{id}");
-    if description.trim().is_empty() {
-        brain.knowledge.delete_state_projection(&item_ref).await?;
-        return Ok(());
-    }
-    let dense = match state
-        .embedder
-        .embed_docs(std::slice::from_ref(&description.to_string()))
+) -> &'static str {
+    match state
+        .projector
+        .project_item(&brain.knowledge, id, description)
         .await
     {
-        Ok(mut d) => Some(d.remove(0)),
+        Ok(()) => "current",
         Err(e) => {
-            tracing::warn!(error = %e, item = id, "item description unembeddable; projection skipped");
-            None
+            tracing::warn!(error = %e, item = id, "item projection failed; deferred to reconcile");
+            brain.projection_dirty.mark();
+            "deferred"
         }
-    };
-    let mat = state
-        .encoder
-        .encode_docs(std::slice::from_ref(&description.to_string()))
+    }
+}
+
+/// Under the write lock: if any projection is known stale, reconcile the
+/// whole index against the rows before this write's own projection.
+async fn reconcile_if_dirty(state: &AppState, brain: &OpenBrain) {
+    if !brain.projection_dirty.is_set() {
+        return;
+    }
+    match state
+        .projector
+        .reconcile(&brain.partition, &brain.knowledge)
         .await
-        .unwrap_or_else(|_| {
-            vec![brain_embed::TokenMatrix {
-                dim: 0,
-                data: vec![],
-            }]
-        })
-        .remove(0);
-    brain
-        .knowledge
-        .upsert_state_projection(&StateRow {
-            item_ref,
-            text: description.to_string(),
-            dense,
-            colbert: colbert_to_f16_bytes(&mat),
-            colbert_tokens: mat.tokens() as i32,
-            description_hash: content_hash(description),
-            embedded_at: now_ts(),
-        })
-        .await?;
-    Ok(())
+    {
+        Ok(n) => {
+            tracing::info!(changed = n, "reconciled item projections");
+            brain.projection_dirty.clear();
+        }
+        Err(e) => tracing::warn!(error = %e, "projection reconcile failed; still deferred"),
+    }
+}
+
+fn with_projection(item: &brain_store::Item, projection: &str) -> Result<Value> {
+    let mut v = serde_json::to_value(item).map_err(|e| refuse(e.to_string()))?;
+    v["projection"] = json!(projection);
+    Ok(v)
 }
 
 pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
@@ -973,6 +1019,12 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
             let item_type = require(a.item_type, "item_type", "add")?;
             let title = require(a.title, "title", "add")?;
             let description = a.description.unwrap_or_default();
+            // Ledger mutation + projection are ONE unit under the brain's
+            // write lock: interleaved writes could otherwise commit SQL in
+            // one order and embeddings in another, leaving the index
+            // holding an older description.
+            let _guard = brain.write_lock().await;
+            reconcile_if_dirty(state, &brain).await;
             let item = brain.partition.item_add(
                 &brain_store::ledger::NewItem {
                     item_type,
@@ -984,11 +1036,13 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
                 },
                 &actor,
             )?;
-            project_item(state, &brain, item.id, &description).await?;
-            Ok(serde_json::to_value(&item).map_err(|e| refuse(e.to_string()))?)
+            let projection = project_deferred(state, &brain, item.id, &description).await;
+            with_projection(&item, projection)
         }
         "update" => {
             let id = require(a.id, "id", "update")?;
+            let _guard = brain.write_lock().await;
+            reconcile_if_dirty(state, &brain).await;
             let (item, reproject) = brain.partition.item_update(
                 id,
                 &ItemUpdate {
@@ -1003,10 +1057,12 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
                     actor,
                 },
             )?;
-            if reproject {
-                project_item(state, &brain, item.id, &item.description).await?;
-            }
-            Ok(serde_json::to_value(&item).map_err(|e| refuse(e.to_string()))?)
+            let projection = if reproject {
+                project_deferred(state, &brain, item.id, &item.description).await
+            } else {
+                "unchanged"
+            };
+            with_projection(&item, projection)
         }
         "get" => {
             let id = require(a.id, "id", "get")?;

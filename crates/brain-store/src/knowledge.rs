@@ -799,6 +799,27 @@ impl Knowledge {
         Ok(())
     }
 
+    /// Every projection's `(item_ref, description_hash)` — the derived
+    /// side of the reconcile: a projection whose hash differs from the
+    /// live row's description (or has no row) is stale and gets rebuilt.
+    pub async fn state_projections(&self) -> Result<Vec<(String, String)>> {
+        let mut stream = self
+            .state_index
+            .query()
+            .select(Select::columns(&["item_ref", "description_hash"]))
+            .execute()
+            .await?;
+        let mut out = Vec::new();
+        while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+            let item_ref = column::<StringArray>(&batch, "item_ref")?;
+            let hash = column::<StringArray>(&batch, "description_hash")?;
+            for i in 0..batch.num_rows() {
+                out.push((item_ref.value(i).to_string(), hash.value(i).to_string()));
+            }
+        }
+        Ok(out)
+    }
+
     /// Parallel small-K search of the ledger projections (§8): the vector
     /// space finds, SQL answers — hits carry the back-reference and the
     /// hash so assembly can spot a stale projection.
@@ -1055,6 +1076,21 @@ pub async fn heal(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
             .chunks
             .delete(format!("entity_id IN ({})", ids.join(", ")).as_str())
             .await?;
+    }
+
+    // Hard-forget intents are marked BEFORE the tombstone publishes (so a
+    // crash between the two can't lose the intent); one whose entity is
+    // still live is the other half of that window — the forget never
+    // landed — and is rolled back, never acted on.
+    for entity in partition.hard_forgets()? {
+        let live = !matches!(partition.resolve(&entity)?, Some(s) if s.tombstoned);
+        if live {
+            tracing::warn!(
+                entity,
+                "clearing hard-forget intent on a live entity (forget never published)"
+            );
+            partition.clear_hard_forget(&entity)?;
+        }
     }
 
     // Chunk denorm format: a fresh partition (empty records) is stamped
@@ -1738,5 +1774,62 @@ mod tests {
         let mut v = vec![0.0; DIM];
         v[axis % DIM] = 1.0;
         v
+    }
+
+    #[tokio::test]
+    async fn heal_rolls_back_hard_forget_intents_on_live_entities() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+        publish(&p, &k, record("e2", "w1", "b"), vec![chunk("e2", "w1", 0)])
+            .await
+            .unwrap();
+        let mut tomb = record("e2", "w2", "gone");
+        tomb.tombstone = true;
+        tomb.links = vec![];
+        publish(&p, &k, tomb, vec![]).await.unwrap();
+
+        // e1: intent marked, tombstone never published (crash window).
+        // e2: intent marked on a tombstoned entity — a real pending drop.
+        p.mark_hard_forget("e1").unwrap();
+        p.mark_hard_forget("e2").unwrap();
+        heal(&p, &k).await.unwrap();
+        assert_eq!(p.hard_forgets().unwrap(), vec!["e2".to_string()]);
+        assert!(
+            !p.resolve("e1").unwrap().unwrap().tombstoned,
+            "heal never acts on an orphan intent"
+        );
+    }
+
+    #[tokio::test]
+    async fn state_projections_scan_tracks_upserts_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_p, k) = setup(&dir.path().join("b")).await;
+        assert!(k.state_projections().await.unwrap().is_empty());
+        let row = |id: i64, hash: &str| StateRow {
+            item_ref: format!("items:{id}"),
+            text: "t".into(),
+            dense: Some(unit(1)),
+            colbert: vec![],
+            colbert_tokens: 0,
+            description_hash: hash.into(),
+            embedded_at: now_ts(),
+        };
+        k.upsert_state_projection(&row(1, "h1")).await.unwrap();
+        k.upsert_state_projection(&row(2, "h2")).await.unwrap();
+        k.upsert_state_projection(&row(1, "h1b")).await.unwrap();
+        let mut got = k.state_projections().await.unwrap();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("items:1".to_string(), "h1b".to_string()),
+                ("items:2".to_string(), "h2".to_string())
+            ]
+        );
+        k.delete_state_projection("items:2").await.unwrap();
+        assert_eq!(k.state_projections().await.unwrap().len(), 1);
     }
 }

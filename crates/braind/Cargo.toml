@@ -26,6 +26,8 @@ candle = ["brain-embed/candle"]
 cuda = ["brain-embed/cuda"]
 
 [dev-dependencies]
+async-trait.workspace = true
+futures.workspace = true
 rusqlite.workspace = true
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

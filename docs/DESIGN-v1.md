@@ -313,6 +313,23 @@ re-embeds and search can never surface a stale status: *the vector space
 finds, SQL answers.* At envelope-assembly time a state hit re-reads its
 row and renders current truth.
 
+The projection is a **derived index, never a write**: the SQL row commits
+first and is authoritative; the projection is built under the brain's
+write lock in the same `plan` call (mutation + projection are one unit, so
+interleaved writes cannot leave the index holding an older description).
+A projection that cannot be built (embedder outage) is **deferred, not
+failed** — the caller gets its committed item with `projection:
+"deferred"` (else `"current"` / `"unchanged"`), never an error that
+invites a duplicate add. Recovery is **hash-driven and marker-free**: the
+daemon reconciles `state_index` against the rows (`description_hash` vs
+the live description; orphans dropped) at brain open and on the next
+ledger write after a deferral. Because ledger rows carry none of the
+record vocabulary, a `think` that filters on `kind`, `topics`, `tags` or
+`min_confidence` searches records only — a state hit would violate the
+filter it passed. `data` is stored as JSON text and returned as the JSON
+value it holds; `update` refuses a blank title (creation's invariant holds
+across updates).
+
 **Dispatch contract: the ledger wires the code to the task
 deterministically.** An assignment is never prose restated in a dispatch
 prompt — it is `brain` + item id, and the dispatched agent's first act is
@@ -411,14 +428,14 @@ knowledge and `brain:items:<id>` for ledger rows.
 |---|---|---|
 | `braind:think` | `{query, brains?, n?, filter?: {kind, topics, tags, min_confidence, window}, budget_tokens?, offset?, include_stale?, focus?}` **or** `{ref, view?}` | one verb, two modes: **search** (envelopes over the session's merged space, may include state hits rendered from live rows; rank-based `focus` report kept — no locus block) and **expand** (progressive disclosure of one ref: record, outline, evidence, chain) |
 | `braind:learn` | `{brain?, title, body, kind, topics?, tags?, evidence?, links?, confidence?, tier?}` | version 1 of a new entity; title dup-gated against current versions; `brain` defaults to the session's write target and **refuses** when neither is set — the write destination is never guessed |
-| `braind:relearn` | `{ref, changes?, reason?, outcome?}` | `changes` + `reason` appends a revision (newest wins — no patch/supersede split); `outcome` alone (`used` \| `misleading` \| `stale`) appends a feedback event; both at once is refused |
-| `braind:forget` | `{ref, reason, hard?}` | appends a tombstone version; `hard` schedules physical drop at next compaction |
+| `braind:relearn` | `{ref, changes?, reason?, outcome?}` | `changes` + `reason` appends a revision (newest wins — no patch/supersede split); `outcome` alone (`used` \| `misleading` \| `stale`) appends a feedback event; both at once is refused. A revision inherits the current version's evidence, which must PARSE — a malformed stored blob refuses (`changes.evidence` is the repair path), never launders into "no evidence" |
+| `braind:forget` | `{ref, reason, hard?}` | appends a tombstone version; `hard` records a durable drop intent (`pending_hard_forgets`) **before** the tombstone publishes — a crash between the two can only leave an intent on a live entity, which heal rolls back, never acts on; a failed publish rolls it back inline. `hard` on an already-tombstoned entity is the retry path (marks the intent, reports `already_tombstoned`); a soft forget on one refuses. Compaction performs the physical drop and clears the intent |
 
 *Partition plane:*
 
 | tool | shape | semantics |
 |---|---|---|
-| `braind:attach` | `{brains?, cwd?, auto?, window?, create?, write?}` | bind partitions to this MCP session, composing its merged search space; per-brain `window` override; `create: true` creates-then-attaches a named missing brain (subsumes v0 `create_brain`); `write` names the session's default `learn` target (auto-attach defaults it to the cwd-mapped project brain). Refuses a partition whose model pin differs from the host's (fix: `braind reembed <brain>`) |
+| `braind:attach` | `{brains?, cwd?, auto?, window?, create?, write?}` | bind partitions to this MCP session, composing its merged search space; per-brain `window` override; `create: true` creates-then-attaches a named missing brain (subsumes v0 `create_brain`); `write` names the session's default `learn` target, validated against the prospective union of prior + new attachments BEFORE anything is opened or created (a refusal leaves the session untouched); attachments and the write target land in ONE session update, and the auto-attach cwd default is decided under that same lock so it can never clobber a concurrent explicit choice. Refuses a partition whose model pin differs from the host's (fix: `braind reembed <brain>`) |
 | `braind:detach` | `{brains}` | unbind from the session |
 | `braind:discover` | `{query?, rescan?}` | the catalog verb: list partitions with manifest detail (description, scope, model, counts, pinned, windows); `query` filters; `rescan` rebuilds the catalog from `brains/` (how a copied-in partition appears) |
 | `braind:delete` | `{brain, confirm: "<brain name>"}` | retire a partition: daemon drains sessions, closes handles, removes the directory, updates the catalog; refuses without the echoed confirm |
@@ -444,7 +461,10 @@ current versions by construction (§5), so the top-K pool cannot be
 crowded by obsolete revisions; the shadow index is applied as a cheap
 residual filter covering only the crash window between a `records`
 append and its chunk delete → parallel small-K search of `state_index`
-tables → MaxSim rerank (existing `Reranker`, f16 matrices decoded) →
+tables (skipped when the query filters on record vocabulary, §6) →
+MaxSim rerank (existing `Reranker`, f16 matrices decoded; an **empty**
+matrix — the write path's encoder-failure isolation — is a valid shape
+scoring 0, never an abort) →
 blend `0.7·z(MaxSim) + 0.1·conf + 0.1·recency + 0.1·utility` (utility
 now derived from feedback events) → envelope assembly under token budget
 with cursor paging and leads from `link_index` + topic neighbors.

@@ -64,11 +64,20 @@ pub fn colbert_to_f16_bytes(m: &TokenMatrix) -> Vec<u8> {
 /// Decode the chunk column back into a token matrix. `tokens` comes from
 /// the stored row; the dimension falls out of the byte length.
 pub fn colbert_from_f16_bytes(bytes: &[u8], tokens: usize) -> Result<TokenMatrix> {
+    // An empty matrix is a VALID stored shape (the write path's
+    // encoder-failure isolation stores one rather than refusing the
+    // record); it scores 0 under MaxSim and must never abort a think.
+    if bytes.is_empty() && tokens == 0 {
+        return Ok(TokenMatrix {
+            dim: 0,
+            data: vec![],
+        });
+    }
     if !bytes.len().is_multiple_of(2) {
         return Err(EmbedError::Backend("colbert blob has odd length".into()));
     }
     let n = bytes.len() / 2;
-    if tokens == 0 || !n.is_multiple_of(tokens) {
+    if tokens == 0 || n == 0 || !n.is_multiple_of(tokens) {
         return Err(EmbedError::Backend(format!(
             "colbert blob of {n} values does not divide into {tokens} token rows"
         )));
@@ -176,6 +185,14 @@ pub async fn think_stores(
     );
     let (query_dense, query_tokens) = (dense?, tokens?);
 
+    // Ledger rows carry none of the record vocabulary (kind, topics, tags,
+    // confidence): a query that filters on any of it is asking for records
+    // only, and a state hit would violate the filter it just passed.
+    let record_filters_active = args.kind.is_some()
+        || !args.topics.is_empty()
+        || !args.tags.is_empty()
+        || args.min_confidence.is_some();
+
     // Stage 1: per-partition candidate fetch, predicates pushed down.
     let mut candidates: Vec<Candidate> = Vec::new();
     for (brain_idx, store) in stores.iter().enumerate() {
@@ -207,6 +224,9 @@ pub async fn think_stores(
                 }
                 _ => {}
             }
+        }
+        if record_filters_active {
+            continue;
         }
         // Ledger projections join the same pool (§8): the vector space
         // finds, SQL answers at assembly.
@@ -517,6 +537,22 @@ fn leads_for(
 mod tests {
     use super::*;
     use crate::hash_embed::HashEmbedder;
+
+    #[test]
+    fn empty_colbert_blob_decodes_to_a_zero_scoring_matrix() {
+        let m = colbert_from_f16_bytes(&[], 0).unwrap();
+        assert_eq!((m.dim, m.tokens()), (0, 0));
+        let q = TokenMatrix {
+            dim: 2,
+            data: vec![1.0, 0.0, 0.0, 1.0],
+        };
+        let scores = NaiveMaxSim.maxsim(&q, &[&m]);
+        assert_eq!(scores, vec![0.0]);
+        // Only the empty shape is exempt: a non-empty blob with zero
+        // tokens is still a corrupted row.
+        assert!(colbert_from_f16_bytes(&[0, 0], 0).is_err());
+        assert!(colbert_from_f16_bytes(&[], 3).is_err());
+    }
     use brain_store::{knowledge::now_ts, publish, ChunkRow, Manifest, RecordRow, Scope};
     use std::path::Path;
 

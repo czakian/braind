@@ -21,7 +21,10 @@ pub struct Item {
     pub description: String,
     pub status: String,
     pub priority: i64,
-    /// JSON escape hatch until a field earns a column.
+    /// JSON escape hatch until a field earns a column. Stored as text,
+    /// SERIALIZED as the JSON value it holds (never a double-encoded
+    /// string) — a row that somehow holds non-JSON degrades to a string.
+    #[serde(serialize_with = "json_text")]
     pub data: String,
     pub created_at: String,
     pub updated_at: String,
@@ -74,6 +77,14 @@ pub struct ItemFilter {
     pub status: Option<String>,
     /// Derived readiness: open items whose every dependency is done.
     pub ready: bool,
+}
+
+/// Emit stored JSON text as the value it encodes.
+fn json_text<S: serde::Serializer>(text: &str, ser: S) -> std::result::Result<S::Ok, S::Error> {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(v) => v.serialize(ser),
+        Err(_) => ser.serialize_str(text),
+    }
 }
 
 fn check_status(s: &str) -> Result<()> {
@@ -225,6 +236,14 @@ impl Partition {
         }
         for (t, _) in &u.add_refs {
             check_ref_type(t)?;
+        }
+        // Creation's non-empty invariant holds across updates too.
+        if u.title.as_ref().is_some_and(|t| t.trim().is_empty()) {
+            return Err(StoreError::UnknownVocab {
+                what: "title",
+                value: u.title.clone().unwrap_or_default(),
+                expected: "a non-empty title",
+            });
         }
         let now = Utc::now().to_rfc3339();
         let mut conn = self.conn();
@@ -405,6 +424,45 @@ mod tests {
         };
         let p = Partition::create(&dir.path().join("b"), &m).unwrap();
         (dir, p)
+    }
+
+    #[test]
+    fn update_refuses_blank_titles_and_data_serializes_as_json() {
+        let (_d, p) = partition();
+        let a = p
+            .item_add(
+                &NewItem {
+                    item_type: "bug".into(),
+                    title: "flaky test".into(),
+                    data: Some(r#"{"severity":"high","count":2}"#.into()),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .unwrap();
+        let v = serde_json::to_value(&a).unwrap();
+        assert_eq!(v["data"]["severity"], "high", "data is a JSON value: {v}");
+        assert_eq!(v["data"]["count"], 2);
+        let detail = serde_json::to_value(p.item_get(a.id).unwrap()).unwrap();
+        assert_eq!(detail["data"]["count"], 2, "flattened detail agrees");
+
+        for blank in ["", "   ", "\t"] {
+            let err = p
+                .item_update(
+                    a.id,
+                    &ItemUpdate {
+                        title: Some(blank.into()),
+                        actor: "test".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, StoreError::UnknownVocab { what: "title", .. }),
+                "{err}"
+            );
+        }
+        assert_eq!(p.item_get(a.id).unwrap().item.title, "flaky test");
     }
 
     #[test]

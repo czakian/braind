@@ -16,7 +16,20 @@ and bolted-on session plumbing — was retired after sustained use
 falsified its premises. The complete v0 implementation is preserved at
 the `v0-daemon-final` tag.
 
-The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)):
+The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)), revised 2026-09-07:
+
+- **An agentic search sidecar for any agent, shared across agents.** The
+  vector space *finds*; the source *answers*: the embedding index is a
+  projection of two backing sources — a text corpus (snippets inlined) and
+  SQL rows (never inlined; `view` descriptors say what a table holds and how
+  to ask it, and the daemon backfills the live answer). Bridges (§9) are the
+  device-driver seam to each source; three ship (corpus, row, view).
+- **Nine user-facing skills** — `/create-brain`, `/create-skill`, `/attach`,
+  `/detach`, `/learn`, `/relearn`, `/forget`, `/discover`, `/scheme` — over
+  eleven wire tools; their procedures live as records in `skills/braind`
+  and improve the way every other skill does. Brain names are hierarchical
+  paths (`plan/foo`, `skills/rust`) with an origin prefix reserved for
+  cross-host sharing.
 
 - **One thin daemon per host, no lifecycle freight.** A single `braind`
   serves every session over MCP; partitions load once and are shared, so

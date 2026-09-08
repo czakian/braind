@@ -112,8 +112,8 @@ fn item_hits(resp: &Value) -> Vec<i64> {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|e| e["kind"] == "item")
-        .map(|e| e["item"]["id"].as_i64().unwrap())
+        .filter(|e| e["source"] == "row")
+        .map(|e| e["row"]["id"].as_i64().unwrap())
         .collect()
 }
 
@@ -944,11 +944,11 @@ async fn dispatch_contract_roundtrip_through_the_ledger() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| e["kind"] == "item")
+        .find(|e| e["source"] == "row")
         .expect("a state hit for the research item");
     assert_eq!(hit["title"], "research the wire format");
-    assert_eq!(hit["item"]["status"], "done");
-    assert_eq!(hit["item"]["projection_stale"], false);
+    assert_eq!(hit["row"]["status"], "done");
+    assert_eq!(hit["projection_stale"], false);
 
     // A description edit re-projects; the new wording finds it.
     let docs_id = docs["id"].as_i64().unwrap();
@@ -973,9 +973,9 @@ async fn dispatch_contract_roundtrip_through_the_ledger() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| e["kind"] == "item")
+        .find(|e| e["source"] == "row")
         .expect("re-projected item is searchable");
-    assert_eq!(hit["item"]["id"], docs_id);
+    assert_eq!(hit["row"]["id"], docs_id);
 
     // Cycle and vocabulary refusals stay loud.
     let msg = call_err(
@@ -1114,8 +1114,8 @@ async fn plan_responses_carry_json_data_and_refuse_blank_titles() {
     assert_eq!(listed["items"][0]["data"]["severity"], "high");
     let page = call(&h, s, "think", json!({ "query": "daemon test flakes" })).await;
     let hit = &page["results"][0];
-    assert_eq!(hit["kind"], "item");
-    assert_eq!(hit["item"]["data"]["count"], 2, "{hit}");
+    assert_eq!(hit["source"], "row");
+    assert_eq!(hit["row"]["data"]["count"], 2, "{hit}");
 
     for blank in ["", "   "] {
         let msg = call_err(
@@ -1184,7 +1184,8 @@ async fn colbert_encoder_failure_leaves_records_and_items_searchable() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|e| e["record"].as_str().unwrap())
+        // Row envelopes carry no `record`; only chunk hits do.
+        .filter_map(|e| e["record"].as_str())
         .collect();
     assert!(refs.contains(&rec["ref"].as_str().unwrap()), "{page}");
     assert_eq!(item_hits(&page), vec![item["id"].as_i64().unwrap()]);
@@ -1234,8 +1235,8 @@ async fn failed_projections_are_deferred_and_reconciled() {
     let page = call(&h, s, "think", json!({ "query": "import v0 snapshots" })).await;
     assert_eq!(item_hits(&page), vec![id], "{page}");
     let hit = &page["results"][0];
-    assert_eq!(hit["item"]["projection_stale"], false);
-    assert_eq!(hit["item"]["status"], "in_progress");
+    assert_eq!(hit["projection_stale"], false);
+    assert_eq!(hit["row"]["status"], "in_progress");
 
     // A description edit whose re-projection fails, then a "restart": the
     // open-time reconcile catches it with no marker at all.
@@ -1260,8 +1261,8 @@ async fn failed_projections_are_deferred_and_reconciled() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| e["kind"] == "item")
-        .map(|e| e["item"]["projection_stale"].clone());
+        .find(|e| e["source"] == "row")
+        .map(|e| e["projection_stale"].clone());
     assert_ne!(
         stale,
         Some(json!(false)),
@@ -1280,7 +1281,7 @@ async fn failed_projections_are_deferred_and_reconciled() {
     )
     .await;
     assert_eq!(item_hits(&page), vec![id], "{page}");
-    assert_eq!(page["results"][0]["item"]["projection_stale"], false);
+    assert_eq!(page["results"][0]["projection_stale"], false);
 }
 
 #[tokio::test]
@@ -1325,10 +1326,7 @@ async fn concurrent_plan_updates_keep_the_projection_consistent() {
     )
     .await;
     assert_eq!(item_hits(&page), vec![id], "{page}");
-    assert_eq!(
-        page["results"][0]["item"]["projection_stale"], false,
-        "{page}"
-    );
+    assert_eq!(page["results"][0]["projection_stale"], false, "{page}");
 }
 
 #[tokio::test]

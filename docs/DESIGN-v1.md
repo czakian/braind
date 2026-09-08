@@ -702,8 +702,9 @@ envelope a typed pointer with a `follow` hint; `view` hits run their
 query and inline the bounded result (§8.3). A `where` clause pre-filters
 the SQL side before its projections join the pool; `where` without
 `query` skips embedding entirely and is an exact query in envelope
-clothing. Everything after Lance candidate fetch is the surviving v0 code
-in `brain-embed/retrieval.rs`, minus the in-memory corpus index.
+clothing. The pipeline lives in the `brain-search` crate (pool, rerank,
+blend, assembly, envelope types — the bridges' home); the v0 in-memory
+index is gone and the eval harness runs only through the store.
 
 **learn pipeline — ordered so the `records` append is the publication
 point:** apply the data standards (§8.4: body cap, evidence resolution,

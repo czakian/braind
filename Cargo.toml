@@ -4,6 +4,7 @@ members = [
     "crates/brain-core",
     "crates/brain-embed",
     "crates/brain-store",
+    "crates/brain-search",
     "crates/braind",
     "crates/brain-evals",
 ]
@@ -35,3 +36,4 @@ ulid = { version = "1", features = ["serde"] }
 brain-core = { path = "crates/brain-core" }
 brain-embed = { path = "crates/brain-embed" }
 brain-store = { path = "crates/brain-store" }
+brain-search = { path = "crates/brain-search" }

@@ -10,6 +10,7 @@ repository.workspace = true
 axum.workspace = true
 brain-core.workspace = true
 brain-embed.workspace = true
+brain-search.workspace = true
 brain-store.workspace = true
 chrono.workspace = true
 serde.workspace = true

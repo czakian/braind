@@ -85,7 +85,10 @@ pub struct ChunkRow {
     /// the chunk row exists but never matches stage-1 search.
     pub dense: Option<Vec<f32>>,
     /// f16 little-endian row-major token matrix.
-    pub colbert: Vec<u8>,
+    /// f16 token matrix (brain-embed codec); `None` when no late-
+    /// interaction matrix was produced — the row still finds by dense and
+    /// reranks neutrally (DESIGN-v1 §9: the matrix is optional per source).
+    pub colbert: Option<Vec<u8>>,
     pub colbert_tokens: i32,
     pub created_at: String,
     pub tier: String,
@@ -104,7 +107,10 @@ pub struct StateRow {
     pub item_ref: String,
     pub text: String,
     pub dense: Option<Vec<f32>>,
-    pub colbert: Vec<u8>,
+    /// f16 token matrix (brain-embed codec); `None` when no late-
+    /// interaction matrix was produced — the row still finds by dense and
+    /// reranks neutrally (DESIGN-v1 §9: the matrix is optional per source).
+    pub colbert: Option<Vec<u8>>,
     pub colbert_tokens: i32,
     pub description_hash: String,
     pub embedded_at: String,
@@ -115,7 +121,10 @@ pub struct StateRow {
 pub struct StateHit {
     pub item_ref: String,
     pub text: String,
-    pub colbert: Vec<u8>,
+    /// f16 token matrix (brain-embed codec); `None` when no late-
+    /// interaction matrix was produced — the row still finds by dense and
+    /// reranks neutrally (DESIGN-v1 §9: the matrix is optional per source).
+    pub colbert: Option<Vec<u8>>,
     pub colbert_tokens: i32,
     pub description_hash: String,
     pub embedded_at: String,
@@ -173,7 +182,7 @@ fn chunks_schema(dim: usize) -> Arc<Schema> {
         Field::new("breadcrumb", DataType::Utf8, false),
         Field::new("text", DataType::Utf8, false),
         dense_field(dim),
-        Field::new("colbert", DataType::Binary, false),
+        Field::new("colbert", DataType::Binary, true),
         Field::new("colbert_tokens", DataType::Int32, false),
         Field::new("created_at", DataType::Utf8, false),
         Field::new("tier", DataType::Utf8, false),
@@ -189,7 +198,7 @@ fn state_index_schema(dim: usize) -> Arc<Schema> {
         Field::new("item_ref", DataType::Utf8, false),
         Field::new("text", DataType::Utf8, false),
         dense_field(dim),
-        Field::new("colbert", DataType::Binary, false),
+        Field::new("colbert", DataType::Binary, true),
         Field::new("colbert_tokens", DataType::Int32, false),
         Field::new("description_hash", DataType::Utf8, false),
         Field::new("embedded_at", DataType::Utf8, false),
@@ -357,7 +366,7 @@ fn chunks_batch(rows: &[ChunkRow], dim: usize) -> Result<RecordBatch> {
                 dense.append(false);
             }
         }
-        colbert.append_value(&c.colbert);
+        colbert.append_option(c.colbert.as_deref());
         colbert_tokens.append_value(c.colbert_tokens);
         created_at.append_value(&c.created_at);
         tier.append_value(&c.tier);
@@ -422,7 +431,7 @@ fn state_batch(rows: &[StateRow], dim: usize) -> Result<RecordBatch> {
                 dense.append(false);
             }
         }
-        colbert.append_value(&r.colbert);
+        colbert.append_option(r.colbert.as_deref());
         colbert_tokens.append_value(r.colbert_tokens);
         hash.append_value(&r.description_hash);
         embedded_at.append_value(&r.embedded_at);
@@ -652,7 +661,10 @@ pub struct ChunkHit {
     pub chunk_index: i32,
     pub breadcrumb: String,
     pub text: String,
-    pub colbert: Vec<u8>,
+    /// f16 token matrix (brain-embed codec); `None` when no late-
+    /// interaction matrix was produced — the row still finds by dense and
+    /// reranks neutrally (DESIGN-v1 §9: the matrix is optional per source).
+    pub colbert: Option<Vec<u8>>,
     pub colbert_tokens: i32,
     pub created_at: String,
     pub tier: String,
@@ -765,7 +777,7 @@ impl Knowledge {
                     chunk_index: idx.value(i),
                     breadcrumb: breadcrumb.value(i).to_string(),
                     text: text.value(i).to_string(),
-                    colbert: colbert.value(i).to_vec(),
+                    colbert: (!colbert.is_null(i)).then(|| colbert.value(i).to_vec()),
                     colbert_tokens: tokens.value(i),
                     created_at: created.value(i).to_string(),
                     tier: tier.value(i).to_string(),
@@ -853,7 +865,7 @@ impl Knowledge {
                 out.push(StateHit {
                     item_ref: item_ref.value(i).to_string(),
                     text: text.value(i).to_string(),
-                    colbert: colbert.value(i).to_vec(),
+                    colbert: (!colbert.is_null(i)).then(|| colbert.value(i).to_vec()),
                     colbert_tokens: tokens.value(i),
                     description_hash: hash.value(i).to_string(),
                     embedded_at: embedded.value(i).to_string(),
@@ -1166,7 +1178,7 @@ mod tests {
             breadcrumb: String::new(),
             text: format!("chunk {idx}"),
             dense: Some(vec![0.1; DIM]),
-            colbert: vec![0u8; 4],
+            colbert: Some(vec![0u8; 4]),
             colbert_tokens: 1,
             created_at: now_ts(),
             tier: "learned".into(),
@@ -1812,7 +1824,7 @@ mod tests {
             item_ref: format!("items:{id}"),
             text: "t".into(),
             dense: Some(unit(1)),
-            colbert: vec![],
+            colbert: None,
             colbert_tokens: 0,
             description_hash: hash.into(),
             embedded_at: now_ts(),

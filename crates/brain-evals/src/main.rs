@@ -9,13 +9,13 @@ mod metrics;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use brain_embed::codec::colbert_to_f16_bytes;
 use brain_embed::hash_embed::HashEmbedder;
-use brain_embed::retrieval::Index;
-use brain_embed::store_search::{colbert_to_f16_bytes, StorePartition};
 use brain_embed::{Embedder, LateInteractionEncoder};
+use brain_search::AttachedBrain;
 use serde::Serialize;
 
-use crate::eval::{agg, run_query, run_query_store, AggMetrics, QueryResult, QuerySpec};
+use crate::eval::{agg, run_query, AggMetrics, QueryResult, QuerySpec};
 
 #[derive(Serialize)]
 struct Output {
@@ -77,7 +77,6 @@ async fn main() {
     // Parse --gate <f64> and --fixtures.
     let mut gate: Option<f64> = None;
     let mut fixtures = false;
-    let mut lance = false;
     let mut args_iter = std::env::args().skip(1);
     while let Some(arg) = args_iter.next() {
         match arg.as_str() {
@@ -97,9 +96,10 @@ async fn main() {
             // of the live corpus, so the retrieval-code gate is stable across
             // prompt edits (§1f).
             "--fixtures" => fixtures = true,
-            // Run the same corpus + queries through the v1 partition store
-            // (Lance + SQLite) instead of the in-memory index.
-            "--lance" => lance = true,
+            // The v0 in-memory index and its --lance switch are gone: the
+            // partition store is the only retrieval path (matched v0 to
+            // four decimals before the switch; that number is the floor).
+            "--lance" => {}
             _ => {}
         }
     }
@@ -141,37 +141,24 @@ async fn main() {
     }
 
     let mut results = Vec::with_capacity(queries.len());
-    if lance {
-        // v1 store mode: publish the corpus into a temp partition, then run
-        // the identical query set through think_stores.
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let (partition, knowledge) = build_partition(tmp.path(), entries, &embedder).await;
-        println!(
-            "partition built: {} records",
-            knowledge.record_count().await.expect("count")
-        );
-        let stores = [StorePartition {
-            brain: "eval".to_string(),
-            partition: &partition,
-            knowledge: &knowledge,
-            window_floor: None,
-        }];
-        println!("running {} queries (lance)…\n", queries.len());
-        for spec in &queries {
-            let r = run_query_store(&stores, &embedder, &embedder, spec, &title_to_stem).await;
-            results.push(r);
-        }
-    } else {
-        let records = entries.into_iter().map(|e| ("eval".to_string(), e.record));
-        let index = Index::build(records, Some(&embedder), Some(&embedder))
-            .await
-            .expect("index build");
-        println!("index built: {} chunks", index.chunks.len());
-        println!("running {} queries…\n", queries.len());
-        for spec in &queries {
-            let r = run_query(&index, &embedder, &embedder, spec, &title_to_stem).await;
-            results.push(r);
-        }
+    // Publish the corpus into a temp partition — the daemon's write path —
+    // then run the query set through the daemon's think.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (partition, knowledge) = build_partition(tmp.path(), entries, &embedder).await;
+    println!(
+        "partition built: {} records",
+        knowledge.record_count().await.expect("count")
+    );
+    let stores = [AttachedBrain {
+        brain: brain_store::BrainName::parse("eval").unwrap(),
+        partition: &partition,
+        knowledge: &knowledge,
+        window_floor: None,
+    }];
+    println!("running {} queries…\n", queries.len());
+    for spec in &queries {
+        let r = run_query(&stores, &embedder, &embedder, spec, &title_to_stem).await;
+        results.push(r);
     }
 
     let hash_agg = agg(&results);
@@ -242,7 +229,7 @@ async fn build_partition(
             };
         let texts: Vec<String> = pieces
             .iter()
-            .map(|c| brain_embed::retrieval::embed_text(&r.title, &c.text))
+            .map(|c| brain_embed::embed_text(&r.title, &c.text))
             .collect();
         let dense = embedder.embed_docs(&texts).await.expect("embed");
         let mats = embedder.encode_docs(&texts).await.expect("encode");
@@ -302,7 +289,7 @@ async fn build_partition(
                 breadcrumb: c.breadcrumb,
                 text: c.text,
                 dense: Some(d),
-                colbert: colbert_to_f16_bytes(&m),
+                colbert: Some(colbert_to_f16_bytes(&m)),
                 colbert_tokens: m.tokens() as i32,
                 created_at: now_ts(),
                 tier: tier.clone(),

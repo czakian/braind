@@ -80,9 +80,12 @@ into `~/.local`; set `PROTOC=` if it's not on PATH.
 `cargo test --workspace` · `cargo clippy --workspace --all-targets` ·
 candle: `cargo test -p brain-embed --features candle -- --ignored --test-threads=1`
 (downloads ~2.3GB of models) · evals: `cargo run -p brain-evals`
-(`-- --fixtures --gate 0.55` for the frozen retrieval floor) ·
-crates: `brain-core` (record model + chunker), `brain-embed`
-(encoders + retrieval), `brain-evals` (retrieval eval harness).
+(`-- --fixtures --gate 0.746` for the frozen retrieval floor — the
+partition store is the only retrieval path) · crates: `brain-core`
+(record model, chunker, names, pointers), `brain-embed` (encoders +
+the f16 codec), `brain-store` (partitions + catalog), `brain-search`
+(the think pipeline: pool, rerank, blend, typed envelopes), `braind`
+(the daemon), `brain-evals` (retrieval eval harness).
 
 Research notes: [docs/research/fragmentation.md](docs/research/fragmentation.md).
 The v0 design documents remain in [docs/](docs/) as source material for the

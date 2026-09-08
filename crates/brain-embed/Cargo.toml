@@ -9,15 +9,11 @@ repository.workspace = true
 [dependencies]
 async-trait.workspace = true
 brain-core.workspace = true
-brain-store.workspace = true
 chrono.workspace = true
 half.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
-# Retrieval overlaps its two query-encoder calls (join!) and the build path
-# warns on isolated embed failures — both are core, not candle-only.
 tokio.workspace = true
 tracing.workspace = true
 

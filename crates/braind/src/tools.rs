@@ -7,9 +7,8 @@ use std::sync::Arc;
 use brain_core::chunk::{chunk, est_tokens, Chunk, ContentType, DEFAULT_MAX_TOKENS};
 use brain_core::record::Kind;
 use brain_core::{BrainName, NameSpec, Pointer};
-use brain_embed::store_search::{
-    colbert_to_f16_bytes, think_stores, StorePartition, StoreThinkArgs,
-};
+use brain_embed::codec::colbert_to_f16_bytes;
+use brain_search::{think as think_over, AttachedBrain, ThinkArgs as SearchArgs};
 use brain_store::knowledge::now_ts;
 use brain_store::{ChunkRow, ItemFilter, ItemUpdate, RecordRow, StoreError};
 use serde::Deserialize;
@@ -509,7 +508,7 @@ async fn think_search(state: &AppState, session_id: &str, a: ThinkArgs) -> Resul
     let set = resolve_read_set(state, &session, Some(&a.brains)).await?;
 
     let query_override = a.filter.window.map(|w| if w == 0 { None } else { Some(w) });
-    let stores: Vec<StorePartition<'_>> = set
+    let stores: Vec<AttachedBrain<'_>> = set
         .iter()
         .map(|(name, brain, floor)| {
             let floor = match query_override {
@@ -522,8 +521,8 @@ async fn think_search(state: &AppState, session_id: &str, a: ThinkArgs) -> Resul
                 }
                 None => floor.clone(),
             };
-            StorePartition {
-                brain: name.to_string(),
+            AttachedBrain {
+                brain: name.clone(),
                 partition: &brain.partition,
                 knowledge: &brain.knowledge,
                 window_floor: floor,
@@ -531,11 +530,16 @@ async fn think_search(state: &AppState, session_id: &str, a: ThinkArgs) -> Resul
         })
         .collect();
 
-    let resp = think_stores(
+    let focus_brain = a
+        .focus
+        .as_deref()
+        .map(|f| parse_name(state, f))
+        .transpose()?;
+    let resp = think_over(
         &stores,
         state.embedder.as_ref(),
         state.encoder.as_ref(),
-        &StoreThinkArgs {
+        &SearchArgs {
             query: a.query.unwrap_or_default(),
             n: a.n,
             kind: a.filter.kind.clone(),
@@ -544,7 +548,7 @@ async fn think_search(state: &AppState, session_id: &str, a: ThinkArgs) -> Resul
             min_confidence: a.filter.min_confidence,
             budget_tokens: a.budget_tokens,
             offset: a.offset,
-            focus_brain: a.focus.clone(),
+            focus_brain,
         },
     )
     .await?;
@@ -650,9 +654,9 @@ struct LearnArgs {
     tier: Option<String>,
 }
 
-/// One embedded chunk ready for a ChunkRow: (chunk, dense-or-None, f16
-/// colbert bytes, token count).
-type EmbeddedChunk = (Chunk, Option<Vec<f32>>, Vec<u8>, i32);
+/// One embedded chunk ready for a ChunkRow: (chunk, dense-or-None,
+/// optional f16 colbert bytes, token count).
+type EmbeddedChunk = (Chunk, Option<Vec<f32>>, Option<Vec<u8>>, i32);
 
 /// Chunk + embed one record body with the §5 isolation semantics: batch
 /// first, per-text retry, empty vector + warn — one unembeddable record
@@ -674,7 +678,7 @@ async fn embed_chunks(
     };
     let texts: Vec<String> = pieces
         .iter()
-        .map(|c| brain_embed::retrieval::embed_text(title, &c.text))
+        .map(|c| brain_embed::embed_text(title, &c.text))
         .collect();
 
     let dense = match state.embedder.embed_docs(&texts).await {
@@ -694,17 +698,14 @@ async fn embed_chunks(
             out
         }
     };
-    let mats = match state.encoder.encode_docs(&texts).await {
-        Ok(m) => m,
+    // The matrix is optional per source (§9): an encoder failure stores
+    // no matrix and the chunks rerank neutrally on dense alone.
+    let mats: Vec<Option<brain_embed::TokenMatrix>> = match state.encoder.encode_docs(&texts).await
+    {
+        Ok(m) => m.into_iter().map(Some).collect(),
         Err(e) => {
-            tracing::warn!(error = %e, "colbert encode failed; storing empty matrices");
-            texts
-                .iter()
-                .map(|_| brain_embed::TokenMatrix {
-                    dim: 0,
-                    data: vec![],
-                })
-                .collect()
+            tracing::warn!(error = %e, "colbert encode failed; storing chunks without matrices");
+            texts.iter().map(|_| None).collect()
         }
     };
 
@@ -713,8 +714,8 @@ async fn embed_chunks(
         .zip(dense)
         .zip(mats)
         .map(|((c, d), m)| {
-            let tokens = m.tokens() as i32;
-            (c, d, colbert_to_f16_bytes(&m), tokens)
+            let tokens = m.as_ref().map_or(0, |m| m.tokens() as i32);
+            (c, d, m.as_ref().map(colbert_to_f16_bytes), tokens)
         })
         .collect())
 }

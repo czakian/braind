@@ -2,9 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use brain_embed::retrieval::{think, Index, ThinkArgs};
-use brain_embed::store_search::{think_stores, StorePartition, StoreThinkArgs};
 use brain_embed::{Embedder, LateInteractionEncoder};
+use brain_search::{think, AttachedBrain, ThinkArgs};
 use serde::Serialize;
 
 use crate::metrics::{mrr, ndcg_at_k, recall_at_k};
@@ -67,8 +66,10 @@ fn titles_to_stems<'a>(
         .collect()
 }
 
+/// Run one graded query through the daemon's think over the eval
+/// partition and score the ranked titles.
 pub async fn run_query(
-    index: &Index,
+    stores: &[AttachedBrain<'_>],
     embedder: &(dyn Embedder + Send + Sync),
     encoder: &(dyn LateInteractionEncoder + Send + Sync),
     spec: &QuerySpec,
@@ -79,73 +80,24 @@ pub async fn run_query(
         n: Some(10),
         ..Default::default()
     };
-
-    // Grade map for nDCG.
     let grades_owned: HashMap<String, u8> = spec
         .relevant
         .iter()
         .map(|r| (r.doc.clone(), r.grade))
         .collect();
     let grades: HashMap<&str, u8> = grades_owned.iter().map(|(k, &v)| (k.as_str(), v)).collect();
-    // Grade 0 means judged-irrelevant: it belongs in the nDCG grade map but
-    // must not count as a hit for recall/MRR.
     let relevant_stems: HashSet<&str> = grades_owned
         .iter()
         .filter(|&(_, &g)| g >= 1)
         .map(|(s, _)| s.as_str())
         .collect();
 
-    let titles: Vec<String> = match think(index, embedder, encoder, &args).await {
-        Ok(resp) => resp.results.into_iter().map(|e| e.title).collect(),
+    let titles: Vec<String> = match think(stores, embedder, encoder, &args).await {
+        Ok(resp) => resp.results.iter().map(|e| e.title().to_string()).collect(),
         Err(e) => {
             // Still score zero so the gate fails, but make a harness failure
             // distinguishable from a retrieval-quality collapse.
             eprintln!("brain-evals: query {}: think() failed: {e}", spec.id);
-            vec![]
-        }
-    };
-    let stems = titles_to_stems(&titles, title_to_stem);
-
-    QueryResult {
-        id: spec.id.clone(),
-        query: spec.query.clone(),
-        recall_5: recall_at_k(&stems, &relevant_stems, 5),
-        recall_10: recall_at_k(&stems, &relevant_stems, 10),
-        mrr: mrr(&stems, &relevant_stems),
-        ndcg_10: ndcg_at_k(&stems, &grades, 10),
-    }
-}
-
-/// Store-backed twin of [`run_query`]: same query set, same metrics, the
-/// Lance + SQLite partition instead of the in-memory index.
-pub async fn run_query_store(
-    stores: &[StorePartition<'_>],
-    embedder: &(dyn Embedder + Send + Sync),
-    encoder: &(dyn LateInteractionEncoder + Send + Sync),
-    spec: &QuerySpec,
-    title_to_stem: &HashMap<String, String>,
-) -> QueryResult {
-    let args = StoreThinkArgs {
-        query: spec.query.clone(),
-        n: Some(10),
-        ..Default::default()
-    };
-    let grades_owned: HashMap<String, u8> = spec
-        .relevant
-        .iter()
-        .map(|r| (r.doc.clone(), r.grade))
-        .collect();
-    let grades: HashMap<&str, u8> = grades_owned.iter().map(|(k, &v)| (k.as_str(), v)).collect();
-    let relevant_stems: HashSet<&str> = grades_owned
-        .iter()
-        .filter(|&(_, &g)| g >= 1)
-        .map(|(s, _)| s.as_str())
-        .collect();
-
-    let titles: Vec<String> = match think_stores(stores, embedder, encoder, &args).await {
-        Ok(resp) => resp.results.into_iter().map(|e| e.title).collect(),
-        Err(e) => {
-            eprintln!("brain-evals: query {}: think_stores() failed: {e}", spec.id);
             vec![]
         }
     };

@@ -8,8 +8,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use brain_embed::store_search::{colbert_to_f16_bytes, content_hash};
+use brain_embed::codec::colbert_to_f16_bytes;
 use brain_embed::{Embedder, LateInteractionEncoder};
+use brain_search::content_hash;
 use brain_store::knowledge::now_ts;
 use brain_store::{ItemFilter, Knowledge, Partition, StateRow};
 
@@ -52,14 +53,13 @@ impl Projector {
             .embed_docs(std::slice::from_ref(&text))
             .await?
             .remove(0);
+        // The matrix is optional (§9): a failed encode projects dense-only
+        // and the row reranks neutrally.
         let mat = match self.encoder.encode_docs(std::slice::from_ref(&text)).await {
-            Ok(mut m) => m.remove(0),
+            Ok(mut m) => Some(m.remove(0)),
             Err(e) => {
                 tracing::warn!(error = %e, item = id, "colbert encode failed; projecting dense-only");
-                brain_embed::TokenMatrix {
-                    dim: 0,
-                    data: vec![],
-                }
+                None
             }
         };
         knowledge
@@ -67,8 +67,8 @@ impl Projector {
                 item_ref,
                 text,
                 dense: Some(dense),
-                colbert: colbert_to_f16_bytes(&mat),
-                colbert_tokens: mat.tokens() as i32,
+                colbert: mat.as_ref().map(colbert_to_f16_bytes),
+                colbert_tokens: mat.as_ref().map_or(0, |m| m.tokens() as i32),
                 description_hash: content_hash(description),
                 embedded_at: now_ts(),
             })

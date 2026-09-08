@@ -9,9 +9,8 @@ use async_trait::async_trait;
 
 #[cfg(feature = "candle")]
 pub mod candle_embed;
+pub mod codec;
 pub mod hash_embed;
-pub mod retrieval;
-pub mod store_search;
 
 /// Model identity stamped into partition manifests (§5.1): vectors from
 /// different models never mix, so every stored vector space records exactly
@@ -137,21 +136,11 @@ pub(crate) fn normalize(v: &mut [f32]) {
     }
 }
 
-/// Population mean/σ, used by the §5.3 score blend (z-scoring the MaxSim
-/// pool).
-pub(crate) fn mean_sd<'a>(xs: impl ExactSizeIterator<Item = &'a f32>) -> (f32, f32) {
-    let n = xs.len() as f32;
-    if n == 0.0 {
-        return (0.0, 0.0);
-    }
-    let (mut sum, mut sumsq) = (0.0f32, 0.0f32);
-    for x in xs {
-        sum += x;
-        sumsq += x * x;
-    }
-    let mean = sum / n;
-    let var = (sumsq / n - mean * mean).max(0.0);
-    (mean, var.sqrt())
+/// The embedded text for a chunk: title + chunk body. Every write path
+/// (learn, corpus import, evals) composes doc text through this one
+/// definition — a divergence would silently mismatch stored vectors.
+pub fn embed_text(title: &str, chunk_text: &str) -> String {
+    format!("{title} {chunk_text}")
 }
 
 #[cfg(test)]

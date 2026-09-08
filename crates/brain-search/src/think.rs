@@ -1,24 +1,27 @@
-//! The v1 think pipeline over brain partitions (DESIGN-v1 §8).
+//! The think pipeline over attached partitions (DESIGN-v1 §8).
 //!
 //! Stage 1 is a Lance dense query per attached partition (predicates
-//! pushed down, current versions only); everything after candidate fetch
-//! is the surviving v0 machinery: f16 ColBERT decode → MaxSim rerank →
-//! §5.3 blend → envelope assembly under a token budget with leads from
-//! the derived link/topic indexes.
+//! pushed down, current versions only) plus a small-K query of the row
+//! projections; the union is truncated to ONE global pool, reranked by
+//! late interaction (f16 ColBERT decode → MaxSim; a candidate without a
+//! matrix reranks neutrally), blended (§5.3), and assembled into typed
+//! pointer envelopes under a token budget with leads from the derived
+//! link/topic indexes.
 
 use std::collections::BTreeMap;
 
-use brain_core::chunk::est_tokens;
-use brain_core::record::{BrainId, Kind};
+use brain_core::record::Kind;
+use brain_core::{BrainName, Pointer};
+use brain_embed::codec::colbert_from_f16_bytes;
+use brain_embed::{
+    EmbedError, Embedder, LateInteractionEncoder, NaiveMaxSim, Reranker, Result, TokenMatrix,
+};
 use brain_store::{ChunkHit, Knowledge, Partition, SearchSpec, StateHit, StoreError};
 
-use crate::retrieval::{
-    lead_cost, Envelope, FocusReport, Lead, ThinkResponse, MAX_BACKLINKS, MAX_TOPIC_NEIGHBORS,
+use crate::envelope::{
+    Envelope, FocusReport, Follow, Lead, Payload, ThinkResponse, MAX_BACKLINKS, MAX_TOPIC_NEIGHBORS,
 };
-use crate::{
-    mean_sd, EmbedError, Embedder, LateInteractionEncoder, NaiveMaxSim, Reranker, Result,
-    TokenMatrix,
-};
+use crate::hash::content_hash;
 
 // §5.3: stage-1 pool size and blend weights (shared with the v0 path).
 const TOP_K: usize = 100;
@@ -31,15 +34,15 @@ const W_UTILITY: f32 = 0.1;
 
 /// One attached partition, with its resolved retrieval window (the daemon
 /// computes it from manifest/attach: `None` for pinned brains).
-pub struct StorePartition<'a> {
-    pub brain: BrainId,
+pub struct AttachedBrain<'a> {
+    pub brain: BrainName,
     pub partition: &'a Partition,
     pub knowledge: &'a Knowledge,
     pub window_floor: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
-pub struct StoreThinkArgs {
+pub struct ThinkArgs {
     pub query: String,
     pub n: Option<usize>,
     pub kind: Option<String>,
@@ -48,57 +51,23 @@ pub struct StoreThinkArgs {
     pub min_confidence: Option<f32>,
     pub budget_tokens: Option<usize>,
     pub offset: usize,
-    pub focus_brain: Option<BrainId>,
+    pub focus_brain: Option<BrainName>,
 }
 
-/// Encode a token matrix as little-endian f16 bytes for the chunk column
-/// (halves the footprint; MaxSim delta is negligible — DESIGN-v1 §11).
-pub fn colbert_to_f16_bytes(m: &TokenMatrix) -> Vec<u8> {
-    let mut out = Vec::with_capacity(m.data.len() * 2);
-    for &x in &m.data {
-        out.extend_from_slice(&half::f16::from_f32(x).to_le_bytes());
+/// Population mean/σ for z-scoring the MaxSim pool (§5.3).
+fn mean_sd<'a>(xs: impl ExactSizeIterator<Item = &'a f32>) -> (f32, f32) {
+    let n = xs.len() as f32;
+    if n == 0.0 {
+        return (0.0, 0.0);
     }
-    out
-}
-
-/// Decode the chunk column back into a token matrix. `tokens` comes from
-/// the stored row; the dimension falls out of the byte length.
-pub fn colbert_from_f16_bytes(bytes: &[u8], tokens: usize) -> Result<TokenMatrix> {
-    // An empty matrix is a VALID stored shape (the write path's
-    // encoder-failure isolation stores one rather than refusing the
-    // record); it scores 0 under MaxSim and must never abort a think.
-    if bytes.is_empty() && tokens == 0 {
-        return Ok(TokenMatrix {
-            dim: 0,
-            data: vec![],
-        });
+    let (mut sum, mut sumsq) = (0.0f32, 0.0f32);
+    for x in xs {
+        sum += x;
+        sumsq += x * x;
     }
-    if !bytes.len().is_multiple_of(2) {
-        return Err(EmbedError::Backend("colbert blob has odd length".into()));
-    }
-    let n = bytes.len() / 2;
-    if tokens == 0 || n == 0 || !n.is_multiple_of(tokens) {
-        return Err(EmbedError::Backend(format!(
-            "colbert blob of {n} values does not divide into {tokens} token rows"
-        )));
-    }
-    let data: Vec<f32> = bytes
-        .chunks_exact(2)
-        .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
-        .collect();
-    Ok(TokenMatrix {
-        dim: n / tokens,
-        data,
-    })
-}
-
-/// The projection hash contract (§6): sha-256 hex of the description —
-/// ONE definition shared by the writer (daemon) and the staleness check.
-pub fn content_hash(text: &str) -> String {
-    use sha2::Digest as _;
-    let mut h = sha2::Sha256::new();
-    h.update(text.as_bytes());
-    format!("{:x}", h.finalize())
+    let mean = sum / n;
+    let var = (sumsq / n - mean * mean).max(0.0);
+    (mean, var.sqrt())
 }
 
 fn store_err(e: StoreError) -> EmbedError {
@@ -141,11 +110,13 @@ impl Hit {
             Hit::Item(i) => i.distance,
         }
     }
-    fn colbert(&self) -> (&[u8], i32) {
-        match self {
-            Hit::Chunk(c) => (&c.colbert, c.colbert_tokens),
-            Hit::Item(i) => (&i.colbert, i.colbert_tokens),
-        }
+    /// The stored matrix, if this source produced one.
+    fn colbert(&self) -> Option<(&[u8], usize)> {
+        let (bytes, tokens) = match self {
+            Hit::Chunk(c) => (c.colbert.as_deref(), c.colbert_tokens),
+            Hit::Item(i) => (i.colbert.as_deref(), i.colbert_tokens),
+        };
+        bytes.map(|b| (b, tokens.max(0) as usize))
     }
     fn group_key(&self) -> String {
         match self {
@@ -164,7 +135,9 @@ impl Hit {
 struct Candidate {
     brain_idx: usize,
     hit: Hit,
-    maxsim: f32,
+    /// `None` when the source stored no matrix: the candidate reranks
+    /// neutrally (z = 0) on dense distance alone.
+    maxsim: Option<f32>,
     blended: f32,
 }
 
@@ -173,11 +146,11 @@ struct Candidate {
 const STATE_K: usize = 8;
 
 /// Two-stage think over attached partitions, returning §5.6 envelopes.
-pub async fn think_stores(
-    stores: &[StorePartition<'_>],
+pub async fn think(
+    stores: &[AttachedBrain<'_>],
     embedder: &dyn Embedder,
     encoder: &dyn LateInteractionEncoder,
-    args: &StoreThinkArgs,
+    args: &ThinkArgs,
 ) -> Result<ThinkResponse> {
     let (dense, tokens) = tokio::join!(
         embedder.embed_query(&args.query),
@@ -218,7 +191,7 @@ pub async fn think_stores(
                     candidates.push(Candidate {
                         brain_idx,
                         hit: Hit::Chunk(hit),
-                        maxsim: 0.0,
+                        maxsim: None,
                         blended: 0.0,
                     });
                 }
@@ -239,7 +212,7 @@ pub async fn think_stores(
             candidates.push(Candidate {
                 brain_idx,
                 hit: Hit::Item(hit),
-                maxsim: 0.0,
+                maxsim: None,
                 blended: 0.0,
             });
         }
@@ -252,25 +225,33 @@ pub async fn think_stores(
     candidates.sort_by(|a, b| a.hit.distance().total_cmp(&b.hit.distance()));
     candidates.truncate(TOP_K);
 
-    // Stage 2: MaxSim rerank over the pooled candidates.
-    let mats: Vec<TokenMatrix> = candidates
+    // Stage 2: late-interaction rerank over the candidates that carry a
+    // matrix. The matrix is OPTIONAL per source (§9): a candidate without
+    // one keeps its dense-distance rank and scores neutrally in the blend.
+    let mut mats: Vec<Option<TokenMatrix>> = Vec::with_capacity(candidates.len());
+    for c in &candidates {
+        mats.push(match c.hit.colbert() {
+            Some((bytes, tokens)) => Some(colbert_from_f16_bytes(bytes, tokens)?),
+            None => None,
+        });
+    }
+    let with_matrix: Vec<usize> = (0..candidates.len())
+        .filter(|&i| mats[i].is_some())
+        .collect();
+    let mat_refs: Vec<&TokenMatrix> = with_matrix
         .iter()
-        .map(|c| {
-            let (bytes, tokens) = c.hit.colbert();
-            colbert_from_f16_bytes(bytes, tokens.max(0) as usize)
-        })
-        .collect::<Result<_>>()?;
-    let mat_refs: Vec<&TokenMatrix> = mats.iter().collect();
+        .map(|&i| mats[i].as_ref().expect("filtered"))
+        .collect();
     let scores = NaiveMaxSim.maxsim(&query_tokens, &mat_refs);
-    for (c, s) in candidates.iter_mut().zip(&scores) {
-        c.maxsim = *s;
+    for (&i, s) in with_matrix.iter().zip(&scores) {
+        candidates[i].maxsim = Some(*s);
     }
     // A non-finite MaxSim means a corrupted stored matrix: drop the
     // candidate entirely (embed-isolation semantics — skip, warn). A
     // sentinel score would leak into serde_json as null (non-finite
     // floats have no JSON representation) and break the response shape.
     candidates.retain(|c| {
-        if c.maxsim.is_finite() {
+        if c.maxsim.is_none_or(f32::is_finite) {
             true
         } else {
             tracing::warn!(key = %c.hit.group_key(),
@@ -281,13 +262,12 @@ pub async fn think_stores(
 
     // §5.3 blend: z-scored MaxSim + confidence + recency + utility.
     let now = chrono::Utc::now();
-    let finite: Vec<f32> = candidates.iter().map(|c| c.maxsim).collect();
+    let finite: Vec<f32> = candidates.iter().filter_map(|c| c.maxsim).collect();
     let (mean, sd) = mean_sd(finite.iter());
     for c in &mut candidates {
-        let z = if sd > 1e-6 {
-            (c.maxsim - mean) / sd
-        } else {
-            0.0
+        let z = match c.maxsim {
+            Some(m) if sd > 1e-6 => (m - mean) / sd,
+            _ => 0.0,
         };
         let (confidence, utility) = match &c.hit {
             Hit::Chunk(ch) => (
@@ -322,7 +302,7 @@ pub async fn think_stores(
     ranked.sort_by(|a, b| candidates[*b].blended.total_cmp(&candidates[*a].blended));
 
     // Coverage + rank-based focus report (§5.5 — no locus block in v1).
-    let mut coverage: BTreeMap<BrainId, f32> = BTreeMap::new();
+    let mut coverage: BTreeMap<BrainName, f32> = BTreeMap::new();
     for &i in &ranked {
         let c = &candidates[i];
         let e = coverage
@@ -393,71 +373,87 @@ pub async fn think_stores(
                         EmbedError::Backend(format!("version {} vanished", hit.version_id))
                     })?;
                 let leads = leads_for(stores, c.brain_idx, &record).map_err(store_err)?;
+                let record_ptr = Pointer::record(store.brain.clone(), &record.entity_id);
+                let chunk_index = hit.chunk_index.max(0) as u32;
                 Envelope {
-                    record: format!("{}:{}", store.brain, record.entity_id),
+                    pointer: Pointer::chunk(
+                        store.brain.clone(),
+                        &record.entity_id,
+                        brain_core::ChunkRange::single(chunk_index),
+                    ),
                     brain: store.brain.clone(),
-                    title: record.title.clone(),
-                    kind: record.kind.clone(),
-                    topics: record.topics.clone(),
+                    answered_by: "semantic",
                     score: c.blended,
-                    confidence: record.confidence,
-                    // v1 has no decay staleness: windows retire knowledge.
-                    stale: false,
-                    raw: kind_flagged_raw(&record.kind),
-                    needs_evidence: record.needs_evidence,
+                    cost: 0,
                     excerpt: hit.text.clone(),
-                    breadcrumb: hit.breadcrumb.clone(),
-                    chunk_index: hit.chunk_index.max(0) as usize,
+                    // Navigation views (context/section/outline) arrive with
+                    // the corpus bridge; today the record is the follow.
+                    follow: Follow {
+                        pointer: record_ptr.clone(),
+                        views: vec!["record", "evidence", "chain"],
+                    },
                     leads,
-                    item: None,
+                    payload: Payload::Chunk {
+                        record: record_ptr,
+                        title: record.title.clone(),
+                        kind: record.kind.clone(),
+                        topics: record.topics.clone(),
+                        confidence: record.confidence,
+                        stale: false,
+                        raw: kind_flagged_raw(&record.kind),
+                        needs_evidence: record.needs_evidence,
+                        breadcrumb: hit.breadcrumb.clone(),
+                        chunk_index: chunk_index as usize,
+                    },
                 }
             }
             Hit::Item(hit) => {
                 // The projection FOUND it; the LIVE row answers (§6). A
                 // deleted item just drops out of the page.
-                let Some(id) = hit
-                    .item_ref
-                    .strip_prefix("items:")
-                    .and_then(|v| v.parse::<i64>().ok())
+                let Ok(pointer) = Pointer::from_row_ref(store.brain.clone(), &hit.item_ref) else {
+                    continue;
+                };
+                let Pointer::Row {
+                    collection, key, ..
+                } = &pointer
                 else {
+                    continue;
+                };
+                let Ok(id) = key.parse::<i64>() else {
                     continue;
                 };
                 let Ok(detail) = store.partition.item_get(id) else {
                     continue;
                 };
                 let row = &detail.item;
+                let projection_stale = hit.description_hash != content_hash(&row.description);
                 Envelope {
-                    record: format!("{}:{}", store.brain, hit.item_ref),
+                    pointer: pointer.clone(),
                     brain: store.brain.clone(),
-                    title: row.title.clone(),
-                    kind: "item".to_string(),
-                    topics: vec![],
+                    answered_by: "semantic",
                     score: c.blended,
-                    confidence: 1.0,
-                    stale: false,
-                    raw: false,
-                    needs_evidence: false,
+                    cost: 0,
                     excerpt: row.description.clone(),
-                    breadcrumb: String::new(),
-                    chunk_index: 0,
+                    // The row bridge's `row` view arrives with the bridges;
+                    // `plan get` is the exact read today.
+                    follow: Follow {
+                        pointer: pointer.clone(),
+                        views: vec![],
+                    },
                     leads: vec![],
-                    item: Some(serde_json::json!({
-                        "id": row.id,
-                        "item_type": row.item_type,
-                        "status": row.status,
-                        "priority": row.priority,
-                        "data": serde_json::from_str::<serde_json::Value>(&row.data)
-                            .unwrap_or(serde_json::Value::Null),
-                        "updated_at": row.updated_at,
-                        // The projection lags the row iff the description
-                        // changed and re-embed hasn't landed yet.
-                        "projection_stale": hit.description_hash != content_hash(&row.description),
-                    })),
+                    payload: Payload::Row {
+                        collection: collection.clone(),
+                        key: key.clone(),
+                        title: row.title.clone(),
+                        row: serde_json::to_value(row).unwrap_or(serde_json::Value::Null),
+                        projection_stale,
+                    },
                 }
             }
         };
-        let leads_tokens: usize = envelope.leads.iter().map(lead_cost).sum();
-        let cost = est_tokens(&envelope.excerpt) + 60 + leads_tokens;
+        let mut envelope = envelope;
+        envelope.cost = envelope.compute_cost();
+        let cost = envelope.cost;
         if spent + cost > budget && !results.is_empty() {
             truncated = true;
             next_offset = Some(rank);
@@ -481,7 +477,7 @@ pub async fn think_stores(
 /// ATTACHED partition's indexes are consulted: a record in brain B that
 /// links to an A result is a lead the merged response must carry.
 fn leads_for(
-    stores: &[StorePartition<'_>],
+    stores: &[AttachedBrain<'_>],
     store_idx: usize,
     record: &brain_store::RecordRow,
 ) -> std::result::Result<Vec<Lead>, StoreError> {
@@ -493,7 +489,7 @@ fn leads_for(
             note: rel.clone(),
         });
     }
-    let self_ref = format!("{}:{}", stores[store_idx].brain, record.entity_id);
+    let self_ref = Pointer::record(stores[store_idx].brain.clone(), &record.entity_id).to_string();
     let mut back_count = 0usize;
     'back: for s in stores {
         for (from_entity, rel) in s.partition.backlinks(&self_ref)? {
@@ -502,7 +498,7 @@ fn leads_for(
             }
             leads.push(Lead {
                 kind: "backlink",
-                target: format!("{}:{}", s.brain, from_entity),
+                target: Pointer::record(s.brain.clone(), &from_entity).to_string(),
                 note: rel,
             });
             back_count += 1;
@@ -514,7 +510,7 @@ fn leads_for(
     'topics: for topic in &record.topics {
         for s in stores {
             for member in s.partition.topic_members(topic)? {
-                let target = format!("{}:{}", s.brain, member);
+                let target = Pointer::record(s.brain.clone(), &member).to_string();
                 if target == self_ref || seen.contains(&target) {
                     continue;
                 }
@@ -536,7 +532,8 @@ fn leads_for(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash_embed::HashEmbedder;
+    use brain_embed::codec::colbert_to_f16_bytes;
+    use brain_embed::hash_embed::HashEmbedder;
 
     #[test]
     fn empty_colbert_blob_decodes_to_a_zero_scoring_matrix() {
@@ -553,9 +550,7 @@ mod tests {
         assert!(colbert_from_f16_bytes(&[0, 0], 0).is_err());
         assert!(colbert_from_f16_bytes(&[], 3).is_err());
     }
-    use brain_store::{
-        knowledge::now_ts, publish, BrainName, ChunkRow, HostOrigin, Manifest, RecordRow,
-    };
+    use brain_store::{knowledge::now_ts, publish, ChunkRow, HostOrigin, Manifest, RecordRow};
     use std::path::Path;
 
     const DIM: usize = 64;
@@ -630,7 +625,7 @@ mod tests {
             breadcrumb: String::new(),
             text: body.into(),
             dense: Some(dense),
-            colbert: colbert_to_f16_bytes(&mat),
+            colbert: Some(colbert_to_f16_bytes(&mat)),
             colbert_tokens: mat.tokens() as i32,
             created_at: now_ts(),
             tier: "learned".into(),
@@ -646,9 +641,13 @@ mod tests {
         e.encode_docs(&[text.to_string()]).await.unwrap().remove(0)
     }
 
-    fn store<'a>(p: &'a Partition, k: &'a Knowledge) -> StorePartition<'a> {
-        StorePartition {
-            brain: "b".to_string(),
+    fn n(s: &str) -> BrainName {
+        BrainName::parse(s).unwrap()
+    }
+
+    fn store<'a>(p: &'a Partition, k: &'a Knowledge) -> AttachedBrain<'a> {
+        AttachedBrain {
+            brain: n("b"),
             partition: p,
             knowledge: k,
             window_floor: None,
@@ -702,11 +701,11 @@ mod tests {
         .await;
 
         let stores = [store(&p, &k)];
-        let resp = think_stores(
+        let resp = think(
             &stores,
             &e,
             &e,
-            &StoreThinkArgs {
+            &ThinkArgs {
                 query: "tokio mpsc channels async".into(),
                 ..Default::default()
             },
@@ -714,10 +713,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resp.results.len(), 2);
-        assert_eq!(resp.results[0].record, "b:e1");
-        assert_eq!(resp.results[0].title, "tokio channels");
+        assert_eq!(resp.results[0].record().unwrap().to_string(), "b:e1");
+        assert_eq!(resp.results[0].title(), "tokio channels");
         assert!(!resp.truncated);
-        assert!(resp.coverage.contains_key("b"));
+        assert!(resp.coverage.contains_key(&n("b")));
     }
 
     #[tokio::test]
@@ -751,13 +750,13 @@ mod tests {
         .await;
 
         let stores = [store(&p, &k)];
-        let args = StoreThinkArgs {
+        let args = ThinkArgs {
             query: "alpha beta gamma".into(),
             ..Default::default()
         };
-        let resp = think_stores(&stores, &e, &e, &args).await.unwrap();
+        let resp = think(&stores, &e, &e, &args).await.unwrap();
         assert_eq!(resp.results.len(), 1, "only the current version surfaces");
-        assert_eq!(resp.results[0].title, "second draft");
+        assert_eq!(resp.results[0].title(), "second draft");
 
         // Tombstone: gone from results entirely.
         let tomb = RecordRow {
@@ -780,7 +779,7 @@ mod tests {
             reason: Some("test".into()),
         };
         publish(&p, &k, tomb, vec![]).await.unwrap();
-        let resp = think_stores(&stores, &e, &e, &args).await.unwrap();
+        let resp = think(&stores, &e, &e, &args).await.unwrap();
         assert!(resp.results.is_empty());
     }
 
@@ -827,11 +826,11 @@ mod tests {
         .await;
 
         let stores = [store(&p, &k)];
-        let resp = think_stores(
+        let resp = think(
             &stores,
             &e,
             &e,
-            &StoreThinkArgs {
+            &ThinkArgs {
                 query: "unique sentinel phrase".into(),
                 n: Some(1),
                 ..Default::default()
@@ -840,7 +839,7 @@ mod tests {
         .await
         .unwrap();
         let top = &resp.results[0];
-        assert_eq!(top.record, "b:e1");
+        assert_eq!(top.record().unwrap().to_string(), "b:e1");
         let kinds: Vec<&str> = top.leads.iter().map(|l| l.kind).collect();
         assert!(kinds.contains(&"link"), "{kinds:?}");
         assert!(kinds.contains(&"backlink"), "{kinds:?}");
@@ -869,14 +868,14 @@ mod tests {
             .await;
         }
         let stores = [store(&p, &k)];
-        let page1 = think_stores(
+        let page1 = think(
             &stores,
             &e,
             &e,
-            &StoreThinkArgs {
+            &ThinkArgs {
                 query: "common words".into(),
                 n: Some(2),
-                focus_brain: Some("b".into()),
+                focus_brain: Some(n("b")),
                 ..Default::default()
             },
         )
@@ -887,11 +886,11 @@ mod tests {
         let focus = page1.focus.as_ref().unwrap();
         assert_eq!(focus.signal, "leading");
         let offset = page1.next_offset.unwrap();
-        let page2 = think_stores(
+        let page2 = think(
             &stores,
             &e,
             &e,
-            &StoreThinkArgs {
+            &ThinkArgs {
                 query: "common words".into(),
                 n: Some(2),
                 offset,
@@ -902,8 +901,8 @@ mod tests {
         .unwrap();
         assert_eq!(page2.results.len(), 2);
         // Pages must not overlap.
-        let p1: Vec<_> = page1.results.iter().map(|r| r.record.clone()).collect();
-        assert!(page2.results.iter().all(|r| !p1.contains(&r.record)));
+        let p1: Vec<_> = page1.results.iter().map(|r| r.pointer.clone()).collect();
+        assert!(page2.results.iter().all(|r| !p1.contains(&r.pointer)));
     }
 
     #[tokio::test]
@@ -959,24 +958,24 @@ mod tests {
         .await;
 
         let stores = [
-            StorePartition {
-                brain: "a".to_string(),
+            AttachedBrain {
+                brain: n("a"),
                 partition: &pa,
                 knowledge: &ka,
                 window_floor: None,
             },
-            StorePartition {
-                brain: "bb".to_string(),
+            AttachedBrain {
+                brain: n("bb"),
                 partition: &pb,
                 knowledge: &kb,
                 window_floor: None,
             },
         ];
-        let resp = think_stores(
+        let resp = think(
             &stores,
             &e,
             &e,
-            &StoreThinkArgs {
+            &ThinkArgs {
                 query: "unique sentinel phrase".into(),
                 n: Some(1),
                 ..Default::default()
@@ -985,7 +984,7 @@ mod tests {
         .await
         .unwrap();
         let top = &resp.results[0];
-        assert_eq!(top.record, "a:e1");
+        assert_eq!(top.record().unwrap().to_string(), "a:e1");
         let backs: Vec<&str> = top
             .leads
             .iter()
@@ -1084,7 +1083,7 @@ mod tests {
             breadcrumb: String::new(),
             text: "query words match here".into(),
             dense: Some(dense),
-            colbert: blob,
+            colbert: Some(blob),
             colbert_tokens: (2 * DIM) as i32,
             created_at: now_ts(),
             tier: "learned".into(),
@@ -1096,11 +1095,11 @@ mod tests {
         publish(&p, &k, record_row, vec![chunk_row]).await.unwrap();
 
         let stores = [store(&p, &k)];
-        let resp = think_stores(
+        let resp = think(
             &stores,
             &e,
             &e,
-            &StoreThinkArgs {
+            &ThinkArgs {
                 query: "query words match here".into(),
                 ..Default::default()
             },
@@ -1113,10 +1112,14 @@ mod tests {
             "the corrupted candidate is dropped, not ranked"
         );
         assert_eq!(
-            resp.results[0].record, "b:e1",
+            resp.results[0].record().unwrap().to_string(),
+            "b:e1",
             "finite scores must still rank normally"
         );
-        assert!(resp.results.iter().all(|r| r.record != "b:e3"));
+        assert!(resp
+            .results
+            .iter()
+            .all(|r| r.record().unwrap().to_string() != "b:e3"));
     }
 
     #[tokio::test]
@@ -1164,26 +1167,26 @@ mod tests {
         }
 
         let stores = [
-            StorePartition {
-                brain: "a".to_string(),
+            AttachedBrain {
+                brain: n("a"),
                 partition: &pa,
                 knowledge: &ka,
                 window_floor: None,
             },
-            StorePartition {
-                brain: "bb".to_string(),
+            AttachedBrain {
+                brain: n("bb"),
                 partition: &pb,
                 knowledge: &kb,
                 window_floor: None,
             },
         ];
-        let resp = think_stores(
+        let resp = think(
             &stores,
             &e,
             &e,
-            &StoreThinkArgs {
+            &ThinkArgs {
                 query: "shared theme words appear".into(),
-                focus_brain: Some("bb".into()),
+                focus_brain: Some(n("bb")),
                 ..Default::default()
             },
         )
@@ -1194,6 +1197,6 @@ mod tests {
             focus.signal, "absent",
             "an attached-but-irrelevant brain must truncate out of the global pool"
         );
-        assert!(!resp.coverage.contains_key("bb"));
+        assert!(!resp.coverage.contains_key(&n("bb")));
     }
 }

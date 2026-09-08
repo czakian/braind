@@ -1,0 +1,528 @@
+//! The corpus bridge (DESIGN-v1 §8.5, §9): records reach the vector
+//! space as chunk rows — the snippet text is inlined because it IS the
+//! payload — and the chunks table is also the POSITIONAL index
+//! (`chunk_index` + `breadcrumb`), so a hit knows where it sits and the
+//! agent can navigate without blowing its context: `outline` to size a
+//! section, `context` to bleed out around a snippet, `section` to read
+//! one heading's chunks, plus `record` / `evidence` / `chain` for the
+//! record itself.
+
+use async_trait::async_trait;
+use brain_core::chunk::est_tokens;
+use brain_core::record::Kind;
+use brain_core::{ChunkRange, Pointer};
+use brain_store::knowledge::ChunkText;
+use brain_store::{ChunkHit, RecordRow, SearchSpec, ShadowEntry};
+use serde_json::{json, Value};
+
+use crate::bridge::{Bridge, FollowOpts, Found};
+use crate::envelope::{Envelope, Follow, Lead, Payload, MAX_BACKLINKS, MAX_TOPIC_NEIGHBORS};
+use crate::error::{invalid, not_found, Result};
+use crate::think::AttachedBrain;
+
+/// Stage-1 pool size per partition.
+const TOP_K: usize = 100;
+/// Default page budget for navigation views.
+const DEFAULT_FOLLOW_BUDGET: usize = 2048;
+
+pub struct ChunkBridge;
+
+pub const VIEWS: &[&str] = &[
+    "context", "section", "outline", "record", "evidence", "chain",
+];
+
+/// `flagged_raw` from the kind's contract; unknown kinds (possible only in
+/// hand-edited partitions) default to flagged.
+fn kind_flagged_raw(kind: &str) -> bool {
+    serde_json::from_value::<Kind>(Value::String(kind.to_string()))
+        .map(|k| k.semantics().flagged_raw)
+        .unwrap_or(true)
+}
+
+fn entity_of(pointer: &Pointer) -> Result<&str> {
+    match pointer {
+        Pointer::Record { entity, .. } | Pointer::Chunk { entity, .. } => Ok(entity),
+        other => Err(invalid(format!(
+            "the corpus bridge follows record and chunk pointers, not {}",
+            other.source()
+        ))),
+    }
+}
+
+/// Resolve a pointer's entity to its live shadow entry.
+fn resolve(brain: &AttachedBrain<'_>, entity: &str) -> Result<ShadowEntry> {
+    brain
+        .partition
+        .resolve(entity)?
+        .ok_or_else(|| not_found(format!("no record {entity:?} in brain {}", brain.brain)))
+}
+
+async fn current_record(brain: &AttachedBrain<'_>, shadow: &ShadowEntry) -> Result<RecordRow> {
+    brain
+        .knowledge
+        .fetch_records(std::slice::from_ref(&shadow.current_version_id))
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| not_found(format!("version {} vanished", shadow.current_version_id)))
+}
+
+fn chunk_json(brain: &AttachedBrain<'_>, entity: &str, c: &ChunkText) -> Value {
+    json!({
+        "ref": Pointer::chunk(brain.brain.clone(), entity, ChunkRange::single(c.chunk_index.max(0) as u32)).to_string(),
+        "index": c.chunk_index,
+        "breadcrumb": c.breadcrumb,
+        "text": c.text,
+    })
+}
+
+/// Emit `chunks` in order under the budget; returns (emitted, cost,
+/// truncated_at_index_within_input).
+fn page_chunks<'a>(
+    chunks: impl Iterator<Item = &'a ChunkText>,
+    budget: usize,
+) -> (Vec<&'a ChunkText>, usize, bool) {
+    let mut out = Vec::new();
+    let mut spent = 0usize;
+    for c in chunks {
+        let cost = est_tokens(&c.text) + 8;
+        if spent + cost > budget && !out.is_empty() {
+            return (out, spent, true);
+        }
+        spent += cost;
+        out.push(c);
+    }
+    (out, spent, false)
+}
+
+/// Leads from the derived indexes: outgoing links, backlinks, and
+/// shared-topic neighbors — refs only; titles are one follow away. Every
+/// ATTACHED partition's indexes are consulted: a record in brain B that
+/// links to an A result is a lead the merged response must carry.
+fn leads_for(
+    stores: &[AttachedBrain<'_>],
+    store_idx: usize,
+    record: &RecordRow,
+) -> Result<Vec<Lead>> {
+    let mut leads = Vec::new();
+    for (rel, to_ref) in &record.links {
+        leads.push(Lead {
+            kind: "link",
+            target: to_ref.clone(),
+            note: rel.clone(),
+        });
+    }
+    let self_ref = Pointer::record(stores[store_idx].brain.clone(), &record.entity_id).to_string();
+    let mut back_count = 0usize;
+    'back: for s in stores {
+        for (from_entity, rel) in s.partition.backlinks(&self_ref)? {
+            if back_count >= MAX_BACKLINKS {
+                break 'back;
+            }
+            leads.push(Lead {
+                kind: "backlink",
+                target: Pointer::record(s.brain.clone(), &from_entity).to_string(),
+                note: rel,
+            });
+            back_count += 1;
+        }
+    }
+    // Topic neighbors dedup by target BEFORE the cap: two shared topics
+    // must not let one neighbor consume two slots.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    'topics: for topic in &record.topics {
+        for s in stores {
+            for member in s.partition.topic_members(topic)? {
+                let target = Pointer::record(s.brain.clone(), &member).to_string();
+                if target == self_ref || seen.contains(&target) {
+                    continue;
+                }
+                if seen.len() >= MAX_TOPIC_NEIGHBORS {
+                    break 'topics;
+                }
+                seen.insert(target.clone());
+                leads.push(Lead {
+                    kind: "topic-neighbor",
+                    target,
+                    note: topic.clone(),
+                });
+            }
+        }
+    }
+    Ok(leads)
+}
+
+#[async_trait]
+impl Bridge for ChunkBridge {
+    fn sources(&self) -> &'static [&'static str] {
+        &["record", "chunk"]
+    }
+
+    fn views(&self) -> &'static [&'static str] {
+        VIEWS
+    }
+
+    async fn find(
+        &self,
+        brain: &AttachedBrain<'_>,
+        query_dense: &[f32],
+        spec: &SearchSpec,
+    ) -> Result<Vec<Found>> {
+        let spec = SearchSpec {
+            k: TOP_K,
+            window_floor: brain.window_floor.clone(),
+            ..spec.clone()
+        };
+        let mut out = Vec::new();
+        for hit in brain.knowledge.search_chunks(query_dense, &spec).await? {
+            // Residual shadow filter: only the crash window between a
+            // records append and its chunk delete can put a stale or
+            // tombstoned version here (§8).
+            match brain.partition.resolve(&hit.entity_id)? {
+                Some(s) if !s.tombstoned && s.current_version_id == hit.version_id => {}
+                _ => continue,
+            }
+            out.push(Found {
+                pointer: Pointer::chunk(
+                    brain.brain.clone(),
+                    &hit.entity_id,
+                    ChunkRange::single(hit.chunk_index.max(0) as u32),
+                ),
+                distance: hit.distance,
+                matrix: hit
+                    .colbert
+                    .clone()
+                    .map(|b| (b, hit.colbert_tokens.max(0) as usize)),
+                at: hit.created_at.clone(),
+                group: hit.entity_id.clone(),
+                detail: Box::new(hit),
+            });
+        }
+        Ok(out)
+    }
+
+    fn priors(&self, brain: &AttachedBrain<'_>, found: &Found) -> Result<(f32, f32)> {
+        let hit = found
+            .detail
+            .downcast_ref::<ChunkHit>()
+            .expect("corpus bridge detail is a ChunkHit");
+        Ok((hit.confidence, brain.partition.utility(&hit.entity_id)?))
+    }
+
+    async fn assemble(
+        &self,
+        stores: &[AttachedBrain<'_>],
+        brain_idx: usize,
+        found: &Found,
+        score: f32,
+    ) -> Result<Option<Envelope>> {
+        let store = &stores[brain_idx];
+        let hit = found
+            .detail
+            .downcast_ref::<ChunkHit>()
+            .expect("corpus bridge detail is a ChunkHit");
+        let Some(record) = store
+            .knowledge
+            .fetch_records(std::slice::from_ref(&hit.version_id))
+            .await?
+            .into_iter()
+            .next()
+        else {
+            // Superseded between find and assemble: drop, don't fail.
+            return Ok(None);
+        };
+        let mut leads = leads_for(stores, brain_idx, &record)?;
+        // Prev/next chunk addresses so a step needs no second lookup.
+        let index = hit.chunk_index.max(0) as u32;
+        let total = store.knowledge.version_chunk_count(&hit.version_id).await? as u32;
+        if index > 0 {
+            leads.push(Lead {
+                kind: "prev",
+                target: Pointer::chunk(
+                    store.brain.clone(),
+                    &record.entity_id,
+                    ChunkRange::single(index - 1),
+                )
+                .to_string(),
+                note: String::new(),
+            });
+        }
+        if index + 1 < total {
+            leads.push(Lead {
+                kind: "next",
+                target: Pointer::chunk(
+                    store.brain.clone(),
+                    &record.entity_id,
+                    ChunkRange::single(index + 1),
+                )
+                .to_string(),
+                note: String::new(),
+            });
+        }
+        let record_ptr = Pointer::record(store.brain.clone(), &record.entity_id);
+        Ok(Some(Envelope {
+            pointer: found.pointer.clone(),
+            brain: store.brain.clone(),
+            answered_by: "semantic",
+            score,
+            cost: 0,
+            excerpt: hit.text.clone(),
+            follow: Follow {
+                pointer: found.pointer.clone(),
+                views: VIEWS.to_vec(),
+            },
+            leads,
+            payload: Payload::Chunk {
+                record: record_ptr,
+                title: record.title.clone(),
+                kind: record.kind.clone(),
+                topics: record.topics.clone(),
+                confidence: record.confidence,
+                stale: false,
+                raw: kind_flagged_raw(&record.kind),
+                needs_evidence: record.needs_evidence,
+                breadcrumb: hit.breadcrumb.clone(),
+                chunk_index: index as usize,
+            },
+        }))
+    }
+
+    async fn follow(
+        &self,
+        brain: &AttachedBrain<'_>,
+        pointer: &Pointer,
+        view: Option<&str>,
+        opts: &FollowOpts,
+    ) -> Result<Value> {
+        let entity = entity_of(pointer)?;
+        let shadow = resolve(brain, entity)?;
+        let record_ptr = Pointer::record(brain.brain.clone(), entity);
+        // A chunk pointer defaults to its neighborhood; a record pointer
+        // to the record.
+        let view = view.unwrap_or(match pointer {
+            Pointer::Chunk { .. } => "context",
+            _ => "record",
+        });
+        let budget = opts.budget_tokens.unwrap_or(DEFAULT_FOLLOW_BUDGET).max(1);
+        match view {
+            "record" | "evidence" => {
+                let rec = current_record(brain, &shadow).await?;
+                let mut out = json!({
+                    "ref": record_ptr.to_string(),
+                    "title": rec.title,
+                    "kind": rec.kind,
+                    "tier": rec.tier,
+                    "topics": rec.topics,
+                    "tags": rec.tags,
+                    "confidence": rec.confidence,
+                    "needs_evidence": rec.needs_evidence,
+                    "rev": rec.rev,
+                    "created_at": rec.created_at,
+                    "tombstoned": shadow.tombstoned,
+                    "links": rec.links,
+                });
+                if view == "record" {
+                    out["body"] = json!(rec.body);
+                }
+                out["evidence"] =
+                    serde_json::from_str(&rec.evidence).unwrap_or(Value::Array(vec![]));
+                Ok(out)
+            }
+            "chain" => {
+                // Full version history from the append-only records table.
+                let mut versions: Vec<Value> = brain
+                    .knowledge
+                    .scan_version_meta()
+                    .await?
+                    .into_iter()
+                    .filter(|m| m.entity_id == entity)
+                    .map(|m| {
+                        json!({
+                            "version_id": m.version_id,
+                            "rev": m.rev,
+                            "tombstone": m.tombstone,
+                        })
+                    })
+                    .collect();
+                versions.sort_by_key(|v| v["rev"].as_i64().unwrap_or(0));
+                Ok(json!({
+                    "ref": record_ptr.to_string(),
+                    "current_rev": shadow.current_rev,
+                    "versions": versions,
+                }))
+            }
+            "outline" => {
+                // The breadcrumb tree in document order with chunk ranges
+                // and token counts, no bodies — size a section before
+                // asking for it.
+                let chunks = brain
+                    .knowledge
+                    .version_chunks(&shadow.current_version_id)
+                    .await?;
+                let mut sections: Vec<Value> = Vec::new();
+                let mut total_tokens = 0usize;
+                for c in &chunks {
+                    let tokens = est_tokens(&c.text);
+                    total_tokens += tokens;
+                    match sections
+                        .last_mut()
+                        .filter(|s| s["breadcrumb"] == c.breadcrumb)
+                    {
+                        Some(s) => {
+                            s["end"] = json!(c.chunk_index);
+                            s["chunks"] = json!(s["chunks"].as_u64().unwrap_or(0) + 1);
+                            s["tokens"] = json!(s["tokens"].as_u64().unwrap_or(0) + tokens as u64);
+                        }
+                        None => sections.push(json!({
+                            "breadcrumb": c.breadcrumb,
+                            "start": c.chunk_index,
+                            "end": c.chunk_index,
+                            "chunks": 1,
+                            "tokens": tokens,
+                        })),
+                    }
+                }
+                for s in &mut sections {
+                    let (a, b) = (
+                        s["start"].as_i64().unwrap_or(0),
+                        s["end"].as_i64().unwrap_or(0),
+                    );
+                    s["ref"] = json!(Pointer::chunk(
+                        brain.brain.clone(),
+                        entity,
+                        ChunkRange::span(a.max(0) as u32, b.max(0) as u32)
+                    )
+                    .to_string());
+                }
+                Ok(json!({
+                    "ref": record_ptr.to_string(),
+                    "chunks": chunks.len(),
+                    "tokens": total_tokens,
+                    "sections": sections,
+                }))
+            }
+            "context" => {
+                // The chunk ± before/after neighbors (or an explicit range)
+                // in document order, under the budget, with the address to
+                // continue from.
+                let Pointer::Chunk { range, .. } = pointer else {
+                    return Err(invalid(
+                        "context needs a chunk pointer (brain:entity#n or #a-b); pass one from a hit's ref",
+                    ));
+                };
+                let chunks = brain
+                    .knowledge
+                    .version_chunks(&shadow.current_version_id)
+                    .await?;
+                let total = chunks.len() as u32;
+                if total == 0 || range.start >= total {
+                    return Err(not_found(format!(
+                        "chunk {} is out of range: record has {total} chunks",
+                        range.start
+                    )));
+                }
+                let (start, end) = if !range.exact {
+                    (
+                        range.start.saturating_sub(opts.before as u32),
+                        range.start.saturating_add(opts.after as u32).min(total - 1),
+                    )
+                } else {
+                    (range.start, range.end.min(total - 1))
+                };
+                let window = chunks.iter().filter(|c| {
+                    (c.chunk_index.max(0) as u32) >= start && (c.chunk_index.max(0) as u32) <= end
+                });
+                let (shown, cost, truncated) = page_chunks(window, budget);
+                let last = shown.last().map(|c| c.chunk_index.max(0) as u32);
+                // Continuations are RANGE pointers, which are exact: a
+                // single-chunk pointer would re-apply `before`/`after` on
+                // follow and, under a small budget, walk backwards forever.
+                // Truncated: the unread remainder of this window. Complete:
+                // the next stretch of the same width.
+                let span = end.saturating_sub(start);
+                let range_ptr = |a: u32, b: u32| {
+                    Pointer::chunk(brain.brain.clone(), entity, ChunkRange::span(a, b)).to_string()
+                };
+                let next = match last {
+                    Some(l) if truncated && l < end => Some(range_ptr(l + 1, end)),
+                    Some(_) if end + 1 < total => {
+                        Some(range_ptr(end + 1, (end + 1 + span).min(total - 1)))
+                    }
+                    _ => None,
+                };
+                let prev =
+                    (start > 0).then(|| range_ptr(start.saturating_sub(1 + span), start - 1));
+                Ok(json!({
+                    "ref": pointer.to_string(),
+                    "record": record_ptr.to_string(),
+                    "focus": range.start,
+                    "shown": { "start": start, "end": last.unwrap_or(start) },
+                    "total": total,
+                    "chunks": shown.iter().map(|c| chunk_json(brain, entity, c)).collect::<Vec<_>>(),
+                    "cost": cost,
+                    "truncated": truncated,
+                    "prev": prev,
+                    "next": next,
+                }))
+            }
+            "section" => {
+                // Every chunk under one breadcrumb (substring match, as v0),
+                // cursor-paged under the budget, with the omitted sections
+                // named so a partial window is never mistaken for the whole.
+                let Some(section) = opts.section.as_deref() else {
+                    return Err(invalid(
+                        "section needs a `section` (a breadcrumb substring)",
+                    ));
+                };
+                let chunks = brain
+                    .knowledge
+                    .version_chunks(&shadow.current_version_id)
+                    .await?;
+                let matching: Vec<&ChunkText> = chunks
+                    .iter()
+                    .filter(|c| c.breadcrumb.contains(section))
+                    .collect();
+                if matching.is_empty() {
+                    let known: Vec<&str> = {
+                        let mut v: Vec<&str> =
+                            chunks.iter().map(|c| c.breadcrumb.as_str()).collect();
+                        v.dedup();
+                        v
+                    };
+                    return Err(not_found(format!(
+                        "no section matching {section:?}; sections: {known:?}"
+                    )));
+                }
+                let (shown, cost, truncated) =
+                    page_chunks(matching.iter().skip(opts.offset).copied(), budget);
+                let shown_idx: std::collections::BTreeSet<i32> =
+                    shown.iter().map(|c| c.chunk_index).collect();
+                let mut omitted: Vec<&str> = Vec::new();
+                for c in &chunks {
+                    if !shown_idx.contains(&c.chunk_index)
+                        && !omitted.contains(&c.breadcrumb.as_str())
+                    {
+                        omitted.push(&c.breadcrumb);
+                    }
+                }
+                let next_offset = truncated.then_some(opts.offset + shown.len());
+                Ok(json!({
+                    "ref": record_ptr.to_string(),
+                    "section": section,
+                    "chunks": shown.iter().map(|c| chunk_json(brain, entity, c)).collect::<Vec<_>>(),
+                    "chunks_shown": shown.len(),
+                    "chunks_matching": matching.len(),
+                    "chunks_total": chunks.len(),
+                    "cost": cost,
+                    "truncated": truncated,
+                    "next_offset": next_offset,
+                    "omitted": omitted,
+                }))
+            }
+            other => Err(invalid(format!(
+                "unknown view {other:?}: expected {}",
+                VIEWS.join(" | ")
+            ))),
+        }
+    }
+}

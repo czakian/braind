@@ -1,29 +1,25 @@
-//! The think pipeline over attached partitions (DESIGN-v1 §8).
+//! The think pipeline over attached partitions (DESIGN-v1 §8, §9).
 //!
-//! Stage 1 is a Lance dense query per attached partition (predicates
-//! pushed down, current versions only) plus a small-K query of the row
-//! projections; the union is truncated to ONE global pool, reranked by
-//! late interaction (f16 ColBERT decode → MaxSim; a candidate without a
-//! matrix reranks neutrally), blended (§5.3), and assembled into typed
-//! pointer envelopes under a token budget with leads from the derived
-//! link/topic indexes.
+//! Source-agnostic by construction: every bridge FINDS candidates in each
+//! attached partition (predicates pushed down, current versions only);
+//! the union is truncated to ONE global pool, reranked by late
+//! interaction (a candidate without a matrix reranks neutrally), blended
+//! (§5.3), and each survivor is handed back to its bridge to ASSEMBLE a
+//! typed-pointer envelope under a token budget. The pipeline never
+//! matches on a source.
 
 use std::collections::BTreeMap;
 
-use brain_core::record::Kind;
-use brain_core::{BrainName, Pointer};
+use brain_core::BrainName;
 use brain_embed::codec::colbert_from_f16_bytes;
-use brain_embed::{
-    EmbedError, Embedder, LateInteractionEncoder, NaiveMaxSim, Reranker, Result, TokenMatrix,
-};
-use brain_store::{ChunkHit, Knowledge, Partition, SearchSpec, StateHit, StoreError};
+use brain_embed::{Embedder, LateInteractionEncoder, NaiveMaxSim, Reranker, TokenMatrix};
+use brain_store::{Knowledge, Partition, SearchSpec};
 
-use crate::envelope::{
-    Envelope, FocusReport, Follow, Lead, Payload, ThinkResponse, MAX_BACKLINKS, MAX_TOPIC_NEIGHBORS,
-};
-use crate::hash::content_hash;
+use crate::bridge::{bridges, Found};
+use crate::envelope::{FocusReport, ThinkResponse};
+use crate::error::Result;
 
-// §5.3: stage-1 pool size and blend weights (shared with the v0 path).
+// §5.3: global pool size and blend weights.
 const TOP_K: usize = 100;
 const DEFAULT_N: usize = 8;
 const DEFAULT_BUDGET: usize = 4096;
@@ -70,15 +66,11 @@ fn mean_sd<'a>(xs: impl ExactSizeIterator<Item = &'a f32>) -> (f32, f32) {
     (mean, var.sqrt())
 }
 
-fn store_err(e: StoreError) -> EmbedError {
-    EmbedError::Backend(e.to_string())
-}
-
 /// Use-recency with a 30-day half-life on the CURRENT version's write time
 /// (a revision refreshes recency — v0 used last-access, which was daemon
 /// session state that no longer exists).
-fn recency(created_at: &str, now: chrono::DateTime<chrono::Utc>) -> f32 {
-    let Ok(ts) = chrono::DateTime::parse_from_rfc3339(created_at) else {
+fn recency(at: &str, now: chrono::DateTime<chrono::Utc>) -> f32 {
+    let Ok(ts) = chrono::DateTime::parse_from_rfc3339(at) else {
         return 0.0;
     };
     let age_days = now
@@ -88,64 +80,17 @@ fn recency(created_at: &str, now: chrono::DateTime<chrono::Utc>) -> f32 {
     0.5f32.powf(age_days / 30.0)
 }
 
-/// `flagged_raw` from the kind's contract; unknown kinds (possible only in
-/// hand-edited partitions) default to flagged.
-fn kind_flagged_raw(kind: &str) -> bool {
-    serde_json::from_value::<Kind>(serde_json::Value::String(kind.to_string()))
-        .map(|k| k.semantics().flagged_raw)
-        .unwrap_or(true)
-}
-
-enum Hit {
-    Chunk(ChunkHit),
-    /// A ledger projection (§6): found by the vector space, answered by
-    /// SQL at assembly time.
-    Item(StateHit),
-}
-
-impl Hit {
-    fn distance(&self) -> f32 {
-        match self {
-            Hit::Chunk(c) => c.distance,
-            Hit::Item(i) => i.distance,
-        }
-    }
-    /// The stored matrix, if this source produced one.
-    fn colbert(&self) -> Option<(&[u8], usize)> {
-        let (bytes, tokens) = match self {
-            Hit::Chunk(c) => (c.colbert.as_deref(), c.colbert_tokens),
-            Hit::Item(i) => (i.colbert.as_deref(), i.colbert_tokens),
-        };
-        bytes.map(|b| (b, tokens.max(0) as usize))
-    }
-    fn group_key(&self) -> String {
-        match self {
-            Hit::Chunk(c) => c.entity_id.clone(),
-            Hit::Item(i) => i.item_ref.clone(),
-        }
-    }
-    fn created_at(&self) -> &str {
-        match self {
-            Hit::Chunk(c) => &c.created_at,
-            Hit::Item(i) => &i.embedded_at,
-        }
-    }
-}
-
 struct Candidate {
     brain_idx: usize,
-    hit: Hit,
+    bridge_idx: usize,
+    found: Found,
     /// `None` when the source stored no matrix: the candidate reranks
     /// neutrally (z = 0) on dense distance alone.
     maxsim: Option<f32>,
     blended: f32,
 }
 
-/// State-index pool size per partition: small — plans hold few items and
-/// knowledge should dominate a mixed page.
-const STATE_K: usize = 8;
-
-/// Two-stage think over attached partitions, returning §5.6 envelopes.
+/// Two-stage think over attached partitions, returning typed envelopes.
 pub async fn think(
     stores: &[AttachedBrain<'_>],
     embedder: &dyn Embedder,
@@ -157,64 +102,29 @@ pub async fn think(
         encoder.encode_query(&args.query)
     );
     let (query_dense, query_tokens) = (dense?, tokens?);
+    let bridge_set = bridges();
 
-    // Ledger rows carry none of the record vocabulary (kind, topics, tags,
-    // confidence): a query that filters on any of it is asking for records
-    // only, and a state hit would violate the filter it just passed.
-    let record_filters_active = args.kind.is_some()
-        || !args.topics.is_empty()
-        || !args.tags.is_empty()
-        || args.min_confidence.is_some();
-
-    // Stage 1: per-partition candidate fetch, predicates pushed down.
+    // Stage 1: every bridge finds in every partition.
+    let spec = SearchSpec {
+        k: TOP_K,
+        window_floor: None,
+        kind: args.kind.clone(),
+        topics: args.topics.clone(),
+        tags: args.tags.clone(),
+        min_confidence: args.min_confidence,
+    };
     let mut candidates: Vec<Candidate> = Vec::new();
     for (brain_idx, store) in stores.iter().enumerate() {
-        let spec = SearchSpec {
-            k: TOP_K,
-            window_floor: store.window_floor.clone(),
-            kind: args.kind.clone(),
-            topics: args.topics.clone(),
-            tags: args.tags.clone(),
-            min_confidence: args.min_confidence,
-        };
-        let hits = store
-            .knowledge
-            .search_chunks(&query_dense, &spec)
-            .await
-            .map_err(store_err)?;
-        for hit in hits {
-            // Residual shadow filter: only the crash window between a
-            // records append and its chunk delete can put a stale or
-            // tombstoned version here (§8).
-            match store.partition.resolve(&hit.entity_id).map_err(store_err)? {
-                Some(s) if !s.tombstoned && s.current_version_id == hit.version_id => {
-                    candidates.push(Candidate {
-                        brain_idx,
-                        hit: Hit::Chunk(hit),
-                        maxsim: None,
-                        blended: 0.0,
-                    });
-                }
-                _ => {}
+        for (bridge_idx, bridge) in bridge_set.iter().enumerate() {
+            for found in bridge.find(store, &query_dense, &spec).await? {
+                candidates.push(Candidate {
+                    brain_idx,
+                    bridge_idx,
+                    found,
+                    maxsim: None,
+                    blended: 0.0,
+                });
             }
-        }
-        if record_filters_active {
-            continue;
-        }
-        // Ledger projections join the same pool (§8): the vector space
-        // finds, SQL answers at assembly.
-        for hit in store
-            .knowledge
-            .search_state(&query_dense, STATE_K)
-            .await
-            .map_err(store_err)?
-        {
-            candidates.push(Candidate {
-                brain_idx,
-                hit: Hit::Item(hit),
-                maxsim: None,
-                blended: 0.0,
-            });
         }
     }
 
@@ -222,7 +132,7 @@ pub async fn think(
     // reranking the whole union would let an attached-but-irrelevant brain
     // shift the z-score statistics (and never read `absent` in the focus
     // report). Merge by stage-1 distance, then truncate.
-    candidates.sort_by(|a, b| a.hit.distance().total_cmp(&b.hit.distance()));
+    candidates.sort_by(|a, b| a.found.distance.total_cmp(&b.found.distance));
     candidates.truncate(TOP_K);
 
     // Stage 2: late-interaction rerank over the candidates that carry a
@@ -230,8 +140,8 @@ pub async fn think(
     // one keeps its dense-distance rank and scores neutrally in the blend.
     let mut mats: Vec<Option<TokenMatrix>> = Vec::with_capacity(candidates.len());
     for c in &candidates {
-        mats.push(match c.hit.colbert() {
-            Some((bytes, tokens)) => Some(colbert_from_f16_bytes(bytes, tokens)?),
+        mats.push(match &c.found.matrix {
+            Some((bytes, tokens)) => Some(colbert_from_f16_bytes(bytes, *tokens)?),
             None => None,
         });
     }
@@ -254,13 +164,14 @@ pub async fn think(
         if c.maxsim.is_none_or(f32::is_finite) {
             true
         } else {
-            tracing::warn!(key = %c.hit.group_key(),
+            tracing::warn!(pointer = %c.found.pointer,
                 "dropping candidate with non-finite MaxSim (corrupted colbert blob)");
             false
         }
     });
 
-    // §5.3 blend: z-scored MaxSim + confidence + recency + utility.
+    // §5.3 blend: z-scored MaxSim + confidence + recency + utility, the
+    // priors supplied by each candidate's bridge.
     let now = chrono::Utc::now();
     let finite: Vec<f32> = candidates.iter().filter_map(|c| c.maxsim).collect();
     let (mean, sd) = mean_sd(finite.iter());
@@ -269,28 +180,18 @@ pub async fn think(
             Some(m) if sd > 1e-6 => (m - mean) / sd,
             _ => 0.0,
         };
-        let (confidence, utility) = match &c.hit {
-            Hit::Chunk(ch) => (
-                ch.confidence,
-                stores[c.brain_idx]
-                    .partition
-                    .utility(&ch.entity_id)
-                    .map_err(store_err)?,
-            ),
-            // Ledger rows carry no confidence/feedback machinery; they
-            // compete on semantic match + freshness alone.
-            Hit::Item(_) => (1.0, 0.0),
-        };
+        let (confidence, utility) =
+            bridge_set[c.bridge_idx].priors(&stores[c.brain_idx], &c.found)?;
         c.blended = W_MAXSIM * z
             + W_CONF * confidence
-            + W_RECENCY * recency(c.hit.created_at(), now)
+            + W_RECENCY * recency(&c.found.at, now)
             + W_UTILITY * utility;
     }
 
-    // Best chunk per (brain, entity), then rank.
+    // Best candidate per (brain, group), then rank.
     let mut best: BTreeMap<(usize, String), usize> = BTreeMap::new();
     for (i, c) in candidates.iter().enumerate() {
-        let key = (c.brain_idx, c.hit.group_key());
+        let key = (c.brain_idx, c.found.group.clone());
         match best.get(&key) {
             Some(&j) if candidates[j].blended >= c.blended => {}
             _ => {
@@ -343,8 +244,8 @@ pub async fn think(
         }
     });
 
-    // Assembly under the token budget (§5.6): fetch the records for the
-    // page as it is built; leads come from the derived indexes.
+    // Assembly under the token budget: each survivor's bridge answers
+    // from its source, live.
     let n = args.n.unwrap_or(DEFAULT_N).max(1);
     let budget = args.budget_tokens.unwrap_or(DEFAULT_BUDGET);
     let mut results = Vec::new();
@@ -359,99 +260,12 @@ pub async fn think(
             break;
         }
         let c = &candidates[i];
-        let store = &stores[c.brain_idx];
-        let envelope = match &c.hit {
-            Hit::Chunk(hit) => {
-                let record = store
-                    .knowledge
-                    .fetch_records(std::slice::from_ref(&hit.version_id))
-                    .await
-                    .map_err(store_err)?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| {
-                        EmbedError::Backend(format!("version {} vanished", hit.version_id))
-                    })?;
-                let leads = leads_for(stores, c.brain_idx, &record).map_err(store_err)?;
-                let record_ptr = Pointer::record(store.brain.clone(), &record.entity_id);
-                let chunk_index = hit.chunk_index.max(0) as u32;
-                Envelope {
-                    pointer: Pointer::chunk(
-                        store.brain.clone(),
-                        &record.entity_id,
-                        brain_core::ChunkRange::single(chunk_index),
-                    ),
-                    brain: store.brain.clone(),
-                    answered_by: "semantic",
-                    score: c.blended,
-                    cost: 0,
-                    excerpt: hit.text.clone(),
-                    // Navigation views (context/section/outline) arrive with
-                    // the corpus bridge; today the record is the follow.
-                    follow: Follow {
-                        pointer: record_ptr.clone(),
-                        views: vec!["record", "evidence", "chain"],
-                    },
-                    leads,
-                    payload: Payload::Chunk {
-                        record: record_ptr,
-                        title: record.title.clone(),
-                        kind: record.kind.clone(),
-                        topics: record.topics.clone(),
-                        confidence: record.confidence,
-                        stale: false,
-                        raw: kind_flagged_raw(&record.kind),
-                        needs_evidence: record.needs_evidence,
-                        breadcrumb: hit.breadcrumb.clone(),
-                        chunk_index: chunk_index as usize,
-                    },
-                }
-            }
-            Hit::Item(hit) => {
-                // The projection FOUND it; the LIVE row answers (§6). A
-                // deleted item just drops out of the page.
-                let Ok(pointer) = Pointer::from_row_ref(store.brain.clone(), &hit.item_ref) else {
-                    continue;
-                };
-                let Pointer::Row {
-                    collection, key, ..
-                } = &pointer
-                else {
-                    continue;
-                };
-                let Ok(id) = key.parse::<i64>() else {
-                    continue;
-                };
-                let Ok(detail) = store.partition.item_get(id) else {
-                    continue;
-                };
-                let row = &detail.item;
-                let projection_stale = hit.description_hash != content_hash(&row.description);
-                Envelope {
-                    pointer: pointer.clone(),
-                    brain: store.brain.clone(),
-                    answered_by: "semantic",
-                    score: c.blended,
-                    cost: 0,
-                    excerpt: row.description.clone(),
-                    // The row bridge's `row` view arrives with the bridges;
-                    // `plan get` is the exact read today.
-                    follow: Follow {
-                        pointer: pointer.clone(),
-                        views: vec![],
-                    },
-                    leads: vec![],
-                    payload: Payload::Row {
-                        collection: collection.clone(),
-                        key: key.clone(),
-                        title: row.title.clone(),
-                        row: serde_json::to_value(row).unwrap_or(serde_json::Value::Null),
-                        projection_stale,
-                    },
-                }
-            }
+        let Some(mut envelope) = bridge_set[c.bridge_idx]
+            .assemble(stores, c.brain_idx, &c.found, c.blended)
+            .await?
+        else {
+            continue;
         };
-        let mut envelope = envelope;
         envelope.cost = envelope.compute_cost();
         let cost = envelope.cost;
         if spent + cost > budget && !results.is_empty() {
@@ -470,63 +284,6 @@ pub async fn think(
         coverage,
         focus,
     })
-}
-
-/// Leads from the derived indexes (§5.5): outgoing links, backlinks, and
-/// shared-topic neighbors — refs only; titles are one expand away. Every
-/// ATTACHED partition's indexes are consulted: a record in brain B that
-/// links to an A result is a lead the merged response must carry.
-fn leads_for(
-    stores: &[AttachedBrain<'_>],
-    store_idx: usize,
-    record: &brain_store::RecordRow,
-) -> std::result::Result<Vec<Lead>, StoreError> {
-    let mut leads = Vec::new();
-    for (rel, to_ref) in &record.links {
-        leads.push(Lead {
-            kind: "link",
-            target: to_ref.clone(),
-            note: rel.clone(),
-        });
-    }
-    let self_ref = Pointer::record(stores[store_idx].brain.clone(), &record.entity_id).to_string();
-    let mut back_count = 0usize;
-    'back: for s in stores {
-        for (from_entity, rel) in s.partition.backlinks(&self_ref)? {
-            if back_count >= MAX_BACKLINKS {
-                break 'back;
-            }
-            leads.push(Lead {
-                kind: "backlink",
-                target: Pointer::record(s.brain.clone(), &from_entity).to_string(),
-                note: rel,
-            });
-            back_count += 1;
-        }
-    }
-    // Topic neighbors dedup by target BEFORE the cap: two shared topics
-    // must not let one neighbor consume two slots.
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    'topics: for topic in &record.topics {
-        for s in stores {
-            for member in s.partition.topic_members(topic)? {
-                let target = Pointer::record(s.brain.clone(), &member).to_string();
-                if target == self_ref || seen.contains(&target) {
-                    continue;
-                }
-                if seen.len() >= MAX_TOPIC_NEIGHBORS {
-                    break 'topics;
-                }
-                seen.insert(target.clone());
-                leads.push(Lead {
-                    kind: "topic-neighbor",
-                    target,
-                    note: topic.clone(),
-                });
-            }
-        }
-    }
-    Ok(leads)
 }
 
 #[cfg(test)]

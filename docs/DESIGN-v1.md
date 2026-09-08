@@ -660,6 +660,12 @@ knows where it sits. The agent navigates without blowing its context:
 - envelopes carry previous/next chunk addresses as leads so a step needs
   no second lookup.
 
+A chunk pointer is either a **focus** (`#12`: one chunk, `before`/`after`
+neighbors applied) or an **exact range** (`#12-40`, and `#7-7` for one
+chunk: precisely those chunks). Continuations (`next`, `prev`, outline
+section refs) are always exact ranges, so following one under any budget
+walks forward and can never re-expand neighbors and loop.
+
 The **summary hierarchy** is grounding pointers: a chapter summary
 (kind `insight`) with `record` evidence `book#40-88`; a book summary
 grounded in the chapter summaries. Descent is following evidence. Ascent

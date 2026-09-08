@@ -193,11 +193,14 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "think",
-            "description": "Search the session's merged space (query mode) or expand one ref (ref mode). Results are envelopes with leads; refs are brain:entity_id.",
+            "description": "Search the session's merged space (query mode) or follow one pointer (ref mode). Results are typed pointers (ref, source, follow hint, leads) with a source-specific payload.",
             "inputSchema": { "type": "object", "properties": {
                 "query": str_ty("search query"),
-                "ref": str_ty("pointer to expand: brain:entity (record); brain:entity#n and brain:collection:key arrive with the bridges"),
-                "view": str_ty("expand view: record | evidence | chain"),
+                "ref": str_ty("pointer to follow: brain:entity (record), brain:entity#n or #a-b (chunk / range), brain:items:<id> (row)"),
+                "view": str_ty("follow view — records/chunks: context (default for a chunk) | section | outline | record (default for a record) | evidence | chain; rows: row"),
+                "before": { "type": "integer", "description": "context view: chunks before the focus (default 2)" },
+                "after": { "type": "integer", "description": "context view: chunks after the focus (default 2)" },
+                "section": str_ty("section view: a breadcrumb substring"),
                 "n": { "type": "integer" },
                 "brains": str_arr("explicit search set — names or prefixes (overrides the session attach set)"),
                 "filter": { "type": "object", "properties": {

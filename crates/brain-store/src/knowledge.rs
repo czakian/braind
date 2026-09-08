@@ -116,6 +116,14 @@ pub struct StateRow {
     pub embedded_at: String,
 }
 
+/// One chunk's text and position — the positional index (§8.5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChunkText {
+    pub chunk_index: i32,
+    pub breadcrumb: String,
+    pub text: String,
+}
+
 /// One state-index search hit.
 #[derive(Debug, Clone)]
 pub struct StateHit {
@@ -874,6 +882,39 @@ impl Knowledge {
             }
         }
         Ok(out)
+    }
+
+    /// Every chunk of one version in document order — the positional
+    /// index behind `outline` / `context` / `section` (§8.5).
+    pub async fn version_chunks(&self, version_id: &str) -> Result<Vec<ChunkText>> {
+        let pred = format!("version_id = '{}'", safe_id(version_id)?);
+        let mut stream = self
+            .chunks
+            .query()
+            .select(Select::columns(&["chunk_index", "breadcrumb", "text"]))
+            .only_if(pred)
+            .execute()
+            .await?;
+        let mut out = Vec::new();
+        while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+            let idx = column::<lancedb::arrow::arrow_array::Int32Array>(&batch, "chunk_index")?;
+            let breadcrumb = column::<StringArray>(&batch, "breadcrumb")?;
+            let text = column::<StringArray>(&batch, "text")?;
+            for i in 0..batch.num_rows() {
+                out.push(ChunkText {
+                    chunk_index: idx.value(i),
+                    breadcrumb: breadcrumb.value(i).to_string(),
+                    text: text.value(i).to_string(),
+                });
+            }
+        }
+        out.sort_by_key(|c| c.chunk_index);
+        Ok(out)
+    }
+
+    pub async fn version_chunk_count(&self, version_id: &str) -> Result<usize> {
+        self.chunk_count(Some(format!("version_id = '{}'", safe_id(version_id)?)))
+            .await
     }
 
     /// (entity_id, version_id) of every version carrying this exact title —

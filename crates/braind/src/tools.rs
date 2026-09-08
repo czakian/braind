@@ -8,7 +8,9 @@ use brain_core::chunk::{chunk, est_tokens, Chunk, ContentType, DEFAULT_MAX_TOKEN
 use brain_core::record::Kind;
 use brain_core::{BrainName, NameSpec, Pointer};
 use brain_embed::codec::colbert_to_f16_bytes;
-use brain_search::{think as think_over, AttachedBrain, ThinkArgs as SearchArgs};
+use brain_search::{
+    follow, think as think_over, AttachedBrain, FollowOpts, SearchError, ThinkArgs as SearchArgs,
+};
 use brain_store::knowledge::now_ts;
 use brain_store::{ChunkRow, ItemFilter, ItemUpdate, RecordRow, StoreError};
 use serde::Deserialize;
@@ -25,6 +27,18 @@ pub enum ToolError {
     Store(#[from] StoreError),
     #[error("embed error: {0}")]
     Embed(#[from] brain_embed::EmbedError),
+    #[error("{0}")]
+    Search(SearchError),
+}
+
+impl From<SearchError> for ToolError {
+    fn from(e: SearchError) -> Self {
+        match e {
+            SearchError::Store(s) => ToolError::Store(s),
+            SearchError::Embed(s) => ToolError::Embed(s),
+            other => ToolError::Search(other),
+        }
+    }
 }
 
 pub type Result<T, E = ToolError> = std::result::Result<T, E>;
@@ -483,6 +497,14 @@ struct ThinkArgs {
     offset: usize,
     #[serde(default)]
     focus: Option<String>,
+    /// Follow-mode navigation (§8.5): neighbors around a chunk pointer.
+    #[serde(default)]
+    before: Option<usize>,
+    #[serde(default)]
+    after: Option<usize>,
+    /// Follow-mode `section` view: a breadcrumb substring.
+    #[serde(default)]
+    section: Option<String>,
 }
 
 pub async fn think(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
@@ -503,6 +525,11 @@ async fn think_search(state: &AppState, session_id: &str, a: ThinkArgs) -> Resul
     }
     if let Some(k) = &a.filter.kind {
         parse_kind(k)?;
+    }
+    if a.before.is_some() || a.after.is_some() || a.section.is_some() {
+        return Err(refuse(
+            "before / after / section apply to follow mode (pass ref), not search",
+        ));
     }
     let session = state.session(session_id);
     let set = resolve_read_set(state, &session, Some(&a.brains)).await?;
@@ -555,79 +582,27 @@ async fn think_search(state: &AppState, session_id: &str, a: ThinkArgs) -> Resul
     serde_json::to_value(&resp).map_err(|e| refuse(e.to_string()))
 }
 
+/// Follow mode: one `follow` dispatching on the pointer's source (§9) —
+/// record/evidence/chain/outline/context/section for records and chunks,
+/// row for ledger rows.
 async fn think_expand(state: &AppState, _session_id: &str, a: ThinkArgs) -> Result<Value> {
-    let r = a.r#ref.as_deref().unwrap_or_default();
-    let (brain_name, entity) = match parse_ref(state, r)? {
-        Pointer::Record { brain, entity } => (brain, entity),
-        other => {
-            return Err(refuse(format!(
-                "follow for {} pointers ({other}) lands with the bridges (DESIGN-v1 §9); pass a record ref",
-                other.source()
-            )))
-        }
+    let pointer = parse_ref(state, a.r#ref.as_deref().unwrap_or_default())?;
+    let brain = state.brain(pointer.brain()).await?;
+    let attached = AttachedBrain {
+        brain: pointer.brain().clone(),
+        partition: &brain.partition,
+        knowledge: &brain.knowledge,
+        window_floor: None,
     };
-    let brain = state.brain(&brain_name).await?;
-    let shadow = brain
-        .partition
-        .resolve(&entity)?
-        .ok_or_else(|| refuse(format!("no record {entity:?} in brain {brain_name:?}")))?;
-    let view = a.view.as_deref().unwrap_or("record");
-    match view {
-        "record" | "evidence" => {
-            let rows = brain
-                .knowledge
-                .fetch_records(std::slice::from_ref(&shadow.current_version_id))
-                .await?;
-            let rec = rows
-                .first()
-                .ok_or_else(|| refuse(format!("version {} vanished", shadow.current_version_id)))?;
-            let mut out = json!({
-                "ref": record_ref(&brain_name, &rec.entity_id),
-                "title": rec.title,
-                "kind": rec.kind,
-                "tier": rec.tier,
-                "topics": rec.topics,
-                "tags": rec.tags,
-                "confidence": rec.confidence,
-                "needs_evidence": rec.needs_evidence,
-                "rev": rec.rev,
-                "created_at": rec.created_at,
-                "tombstoned": shadow.tombstoned,
-                "links": rec.links,
-            });
-            if view == "record" {
-                out["body"] = json!(rec.body);
-            }
-            out["evidence"] = serde_json::from_str(&rec.evidence).unwrap_or(Value::Array(vec![]));
-            Ok(out)
-        }
-        "chain" => {
-            // Full version history from the append-only records table.
-            let mut versions: Vec<Value> = brain
-                .knowledge
-                .scan_version_meta()
-                .await?
-                .into_iter()
-                .filter(|m| m.entity_id == entity)
-                .map(|m| {
-                    json!({
-                        "version_id": m.version_id,
-                        "rev": m.rev,
-                        "tombstone": m.tombstone,
-                    })
-                })
-                .collect();
-            versions.sort_by_key(|v| v["rev"].as_i64().unwrap_or(0));
-            Ok(json!({
-                "ref": record_ref(&brain_name, &entity),
-                "current_rev": shadow.current_rev,
-                "versions": versions,
-            }))
-        }
-        other => Err(refuse(format!(
-            "unknown view {other:?}: expected record | evidence | chain"
-        ))),
-    }
+    let defaults = FollowOpts::default();
+    let opts = FollowOpts {
+        before: a.before.unwrap_or(defaults.before),
+        after: a.after.unwrap_or(defaults.after),
+        section: a.section.clone(),
+        budget_tokens: a.budget_tokens,
+        offset: a.offset,
+    };
+    Ok(follow(&attached, &pointer, a.view.as_deref(), &opts).await?)
 }
 
 // ── learn / relearn / forget ────────────────────────────────────────────

@@ -601,6 +601,7 @@ dependencies = [
 name = "brain-search"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "brain-core",
  "brain-embed",
  "brain-store",
@@ -610,6 +611,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
 ]

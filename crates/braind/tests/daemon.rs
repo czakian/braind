@@ -1755,16 +1755,17 @@ async fn pointer_grammar_is_the_only_ref_shape() {
         json!({ "brains": ["plan/foo"], "create": true, "write": "plan/foo" }),
     )
     .await;
-    for (tool, args) in [
-        ("think", json!({ "ref": "plan/foo:items:3" })),
-        (
-            "think",
-            json!({ "ref": "plan/foo:01ARZ3NDEKTSV4RRFFQ69G5FAV#2-4" }),
-        ),
-    ] {
-        let msg = call_err(&h, s, tool, args).await;
-        assert!(msg.contains("lands with the bridges"), "{msg}");
-    }
+    // Pointers of every shape route to a bridge; absent targets refuse loudly.
+    let msg = call_err(&h, s, "think", json!({ "ref": "plan/foo:items:3" })).await;
+    assert!(msg.contains("no row"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "think",
+        json!({ "ref": "plan/foo:01ARZ3NDEKTSV4RRFFQ69G5FAV#2-4" }),
+    )
+    .await;
+    assert!(msg.contains("no record"), "{msg}");
     let msg = call_err(
         &h,
         s,
@@ -1783,6 +1784,231 @@ async fn pointer_grammar_is_the_only_ref_shape() {
     assert!(msg.contains("invalid pointer"), "{msg}");
     let msg = call_err(&h, s, "plan", json!({ "brain": "Plan/Foo", "op": "list" })).await;
     assert!(msg.contains("invalid brain name"), "{msg}");
+}
+
+// ── Step 3 of the refactor: bridges + follow views ─────────────────────
+
+const BOOK: &str = "# Chapter One\n\nThe daemon starts by taking the host lock so that exactly one process serves the machine. It then loads the encoder once and keeps it warm for every session.\n\n## Sessions\n\nA session attaches partitions to compose its search space. Sessions ride the transport's own identifier and expire when idle, which only costs a re-attach.\n\n## Writes\n\nEvery write is an append. A revision shadows its predecessor by revision number, and a tombstone retires the entity without deleting history.\n\n# Chapter Two\n\nThe ledger holds exact state in SQL. Readiness is derived from dependencies and never stored, so a flag can never drift from the facts that define it.\n";
+
+#[tokio::test]
+async fn follow_navigates_a_chunked_source_by_position() {
+    let h = harness();
+    let s = "nav";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["book"], "create": true, "write": "book" }),
+    )
+    .await;
+    let rec = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "the daemon book", "kind": "source", "body": BOOK }),
+    )
+    .await;
+    let r = rec["ref"].as_str().unwrap().to_string();
+
+    // A search hit is a CHUNK pointer with a follow hint and prev/next leads.
+    let page = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "tombstone retires the entity" }),
+    )
+    .await;
+    let hit = &page["results"][0];
+    assert_eq!(hit["source"], "chunk");
+    let chunk_ref = hit["ref"].as_str().unwrap().to_string();
+    assert!(chunk_ref.starts_with(&format!("{r}#")), "{hit}");
+    assert_eq!(hit["record"], r);
+    assert_eq!(hit["follow"]["ref"], chunk_ref);
+    assert!(hit["follow"]["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "context"));
+    let lead_kinds: Vec<&str> = hit["leads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["kind"].as_str().unwrap())
+        .collect();
+    assert!(lead_kinds.contains(&"prev"), "{hit}");
+
+    // outline: sections in document order with ranges, no bodies.
+    let outline = call(&h, s, "think", json!({ "ref": r, "view": "outline" })).await;
+    let sections = outline["sections"].as_array().unwrap();
+    assert!(sections.len() >= 3, "{outline}");
+    assert!(sections[0]["breadcrumb"]
+        .as_str()
+        .unwrap()
+        .contains("Chapter One"));
+    assert!(sections
+        .iter()
+        .any(|x| x["breadcrumb"].as_str().unwrap().contains("Writes")));
+    assert!(outline["chunks"].as_u64().unwrap() >= 3);
+    assert!(outline.get("body").is_none());
+
+    // context: the focus chunk ± neighbors, addresses to continue from.
+    let ctx = call(
+        &h,
+        s,
+        "think",
+        json!({ "ref": chunk_ref, "before": 1, "after": 1 }),
+    )
+    .await;
+    let chunks = ctx["chunks"].as_array().unwrap();
+    assert!((2..=3).contains(&chunks.len()), "{ctx}");
+    assert!(chunks
+        .iter()
+        .any(|c| c["text"].as_str().unwrap().contains("tombstone")));
+    assert_eq!(ctx["record"], r);
+    assert!(
+        ctx["prev"].is_string() || ctx["shown"]["start"] == 0,
+        "{ctx}"
+    );
+    // A range pointer returns exactly that range.
+    let range = call(&h, s, "think", json!({ "ref": format!("{r}#0-1") })).await;
+    assert_eq!(range["chunks"].as_array().unwrap().len(), 2, "{range}");
+    assert_eq!(range["chunks"][0]["index"], 0);
+
+    // section: by breadcrumb substring, with the omitted sections named.
+    let sec = call(
+        &h,
+        s,
+        "think",
+        json!({ "ref": r, "view": "section", "section": "Sessions" }),
+    )
+    .await;
+    assert!(sec["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["breadcrumb"].as_str().unwrap().contains("Sessions")));
+    assert!(sec["chunks_matching"].as_u64().unwrap() >= 1);
+    assert!(!sec["omitted"].as_array().unwrap().is_empty(), "{sec}");
+    let msg = call_err(
+        &h,
+        s,
+        "think",
+        json!({ "ref": r, "view": "section", "section": "Nope" }),
+    )
+    .await;
+    assert!(msg.contains("no section matching"), "{msg}");
+
+    // Budget: a tiny budget truncates and hands back a continuation that
+    // ALWAYS advances — range pointers are exact, so following `next`
+    // under the same budget walks forward to the end, never backwards.
+    let mut cursor = format!("{r}#0-9");
+    let mut seen: Vec<u64> = Vec::new();
+    for _ in 0..20 {
+        let page = call(
+            &h,
+            s,
+            "think",
+            json!({ "ref": cursor, "budget_tokens": 20 }),
+        )
+        .await;
+        for c in page["chunks"].as_array().unwrap() {
+            let i = c["index"].as_u64().unwrap();
+            assert!(
+                seen.last().is_none_or(|&l| i > l),
+                "went backwards: {seen:?} then {i}"
+            );
+            seen.push(i);
+        }
+        match page["next"].as_str() {
+            Some(n) => cursor = n.to_string(),
+            None => break,
+        }
+    }
+    let total = outline["chunks"].as_u64().unwrap();
+    assert_eq!(
+        seen.len() as u64,
+        total,
+        "every chunk exactly once: {seen:?}"
+    );
+
+    // Loud refusals: context on a record pointer, unknown views.
+    let msg = call_err(&h, s, "think", json!({ "ref": r, "view": "context" })).await;
+    assert!(msg.contains("needs a chunk pointer"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "think",
+        json!({ "ref": chunk_ref, "view": "hologram" }),
+    )
+    .await;
+    assert!(msg.contains("unknown view"), "{msg}");
+    let msg = call_err(&h, s, "think", json!({ "query": "x", "before": 1 })).await;
+    assert!(msg.contains("follow mode"), "{msg}");
+    let msg = call_err(&h, s, "think", json!({ "ref": format!("{r}#99") })).await;
+    assert!(msg.contains("out of range"), "{msg}");
+}
+
+#[tokio::test]
+async fn row_pointers_follow_to_the_live_row() {
+    let h = harness();
+    let s = "rows";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/x"], "create": true }),
+    )
+    .await;
+    let item = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/x", "op": "add", "item_type": "task", "title": "wire the bridge",
+                "description": "route follow calls through the bridge registry" }),
+    )
+    .await;
+    let id = item["id"].as_i64().unwrap();
+    let page = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "route follow calls bridge" }),
+    )
+    .await;
+    let hit = &page["results"][0];
+    assert_eq!(hit["source"], "row");
+    assert_eq!(hit["ref"], format!("plan/x:items:{id}"));
+    assert_eq!(hit["follow"]["views"], json!(["row"]));
+    // The follow answers from SQL, live: flip status, follow, see it.
+    call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/x", "op": "update", "id": id, "status": "in_progress" }),
+    )
+    .await;
+    let row = call(
+        &h,
+        s,
+        "think",
+        json!({ "ref": format!("plan/x:items:{id}") }),
+    )
+    .await;
+    assert_eq!(row["status"], "in_progress");
+    assert_eq!(row["ref"], format!("plan/x:items:{id}"));
+    assert!(row["events"].is_array());
+    let msg = call_err(&h, s, "think", json!({ "ref": "plan/x:items:999" })).await;
+    assert!(msg.contains("no row"), "{msg}");
+    let msg = call_err(&h, s, "think", json!({ "ref": "plan/x:decisions:adr-1" })).await;
+    assert!(msg.contains("not projected yet"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "think",
+        json!({ "ref": format!("plan/x:items:{id}"), "view": "chain" }),
+    )
+    .await;
+    assert!(msg.contains("unknown view"), "{msg}");
 }
 
 #[test]

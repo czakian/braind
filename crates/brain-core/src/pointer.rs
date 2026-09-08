@@ -21,16 +21,35 @@ use serde::{Deserialize, Serialize};
 use crate::error::BrainError;
 use crate::name::{valid_segment, BrainName};
 
-/// Inclusive chunk range within one record version.
+/// Inclusive chunk range within one record version. A FOCUS (`#12`,
+/// `exact = false`) names one chunk the reader wants context around; an
+/// EXACT range (`#12-40`, or `#7-7`, `exact = true`) names precisely those
+/// chunks and nothing else — continuations are always exact so a follow
+/// can never re-expand neighbors and walk backwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ChunkRange {
     pub start: u32,
     pub end: u32,
+    pub exact: bool,
 }
 
 impl ChunkRange {
+    /// A focus: one chunk, neighbors welcome.
     pub fn single(i: u32) -> Self {
-        ChunkRange { start: i, end: i }
+        ChunkRange {
+            start: i,
+            end: i,
+            exact: false,
+        }
+    }
+
+    /// An exact inclusive span (`start <= end`).
+    pub fn span(start: u32, end: u32) -> Self {
+        ChunkRange {
+            start,
+            end: end.max(start),
+            exact: true,
+        }
     }
 
     pub fn contains(&self, i: u32) -> bool {
@@ -173,7 +192,7 @@ fn parse_range(r: &str) -> Option<ChunkRange> {
         None => r.parse().ok().map(ChunkRange::single),
         Some((a, b)) => {
             let (start, end) = (a.parse().ok()?, b.parse().ok()?);
-            (start <= end).then_some(ChunkRange { start, end })
+            (start <= end).then(|| ChunkRange::span(start, end))
         }
     }
 }
@@ -186,7 +205,7 @@ impl fmt::Display for Pointer {
                 brain,
                 entity,
                 range,
-            } if range.start == range.end => write!(f, "{brain}:{entity}#{}", range.start),
+            } if !range.exact => write!(f, "{brain}:{entity}#{}", range.start),
             Pointer::Chunk {
                 brain,
                 entity,
@@ -249,7 +268,16 @@ mod tests {
                 Pointer::chunk(
                     b("book"),
                     "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-                    ChunkRange { start: 12, end: 40 },
+                    ChunkRange::span(12, 40),
+                ),
+            ),
+            (
+                // An exact one-chunk range is NOT a focus: it round-trips.
+                "book:01ARZ3NDEKTSV4RRFFQ69G5FAV#7-7",
+                Pointer::chunk(
+                    b("book"),
+                    "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    ChunkRange::span(7, 7),
                 ),
             ),
             ("plan/foo:items:7", Pointer::item(b("plan/foo"), 7)),
@@ -300,7 +328,9 @@ mod tests {
         assert!(r.as_record().is_none());
         assert_eq!(Pointer::from_row_ref(b("plan/foo"), "items:7").unwrap(), r);
         assert_eq!(r.brain().as_str(), "plan/foo");
-        let range = ChunkRange { start: 2, end: 4 };
+        let range = ChunkRange::span(2, 4);
         assert!(range.contains(2) && range.contains(4) && !range.contains(5));
+        assert!(range.exact && !ChunkRange::single(2).exact);
+        assert_ne!(ChunkRange::span(2, 2), ChunkRange::single(2));
     }
 }

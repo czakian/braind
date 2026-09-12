@@ -79,6 +79,24 @@ pub enum StoreError {
     #[error("dependency cycle: item {item} cannot require {requires}")]
     DependencyCycle { item: i64, requires: i64 },
 
+    #[error("invalid collection schema: {0}")]
+    InvalidSchema(String),
+
+    #[error("invalid document: {0}")]
+    InvalidDocument(String),
+
+    #[error("unknown collection: {0}")]
+    UnknownCollection(String),
+
+    #[error("invalid query: {0}")]
+    InvalidQuery(String),
+
+    #[error("query timed out after {0:?}")]
+    QueryTimeout(std::time::Duration),
+
+    #[error("knowledge tables at {path} predate this build ({detail}); recreate the partition (pre-launch: no migration)")]
+    KnowledgeSchemaBehind { path: String, detail: String },
+
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 

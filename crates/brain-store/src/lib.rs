@@ -7,6 +7,7 @@
 //! partition directories; nothing is authoritative in an index.
 
 pub mod catalog;
+pub mod collections;
 pub mod error;
 pub mod knowledge;
 pub mod ledger;
@@ -16,13 +17,18 @@ pub mod schema;
 use std::path::{Path, PathBuf};
 
 pub use catalog::{BrainEntry, Catalog, ScanReport};
+pub use collections::{
+    CollectionInfo, CollectionSchema, Collections, Document, FieldKind, FieldSpec, Filter, FilterOp,
+};
 pub use error::{Result, StoreError};
 pub use knowledge::{
     heal, publish, ChunkHit, ChunkRow, ChunkText, Knowledge, RecordRow, SearchSpec, StateHit,
     StateRow,
 };
-pub use ledger::{Item, ItemDetail, ItemFilter, ItemUpdate};
-pub use partition::{Manifest, Outcome, Partition, RebuildStats, ShadowEntry, VersionMeta};
+pub use ledger::{Item, ItemDetail, ItemFilter, ItemUpdate, Ledger, NewItem};
+pub use partition::{
+    Manifest, Outcome, Partition, QueryResult, RebuildStats, ShadowEntry, VersionMeta,
+};
 
 pub use brain_core::{BrainName, HostOrigin, NameSpec, Pointer};
 

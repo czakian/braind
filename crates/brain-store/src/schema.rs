@@ -9,7 +9,10 @@ use rusqlite::Connection;
 
 use crate::error::{Result, StoreError};
 
-pub const STATE_SCHEMA_VERSION: i32 = 1;
+/// Bumped whenever the DDL changes. Pre-launch there is no migration:
+/// an owned partition behind this version is refused (SchemaBehind) and
+/// recreated, never silently reinterpreted.
+pub const STATE_SCHEMA_VERSION: i32 = 2;
 pub const CATALOG_SCHEMA_VERSION: i32 = 2;
 
 /// SQLite `application_id` magics: ownership markers checked read-only
@@ -76,6 +79,24 @@ CREATE TABLE item_refs (
   PRIMARY KEY (item_id, ref_type, ref)
 );
 CREATE INDEX idx_refs_ref ON item_refs(ref);
+
+-- COLLECTIONS (§6): declared-schema JSON documents — exact state that is
+-- not a task. Declared `indexed` fields get expression indexes at
+-- declare time; `project` fields feed the row projection.
+CREATE TABLE collections (
+  name        TEXT PRIMARY KEY,
+  schema      TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  created_at  TEXT NOT NULL
+);
+CREATE TABLE documents (
+  collection  TEXT NOT NULL REFERENCES collections(name),
+  key         TEXT NOT NULL,
+  body        TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,
+  PRIMARY KEY (collection, key)
+);
 
 -- Feedback events: folded into the blend's utility term at read time.
 CREATE TABLE feedback (

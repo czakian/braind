@@ -114,7 +114,7 @@ impl Catalog {
             let summary = Partition::open(&dir).and_then(|p| {
                 let m = p.manifest()?;
                 let records = p.live_entity_count()?;
-                let items = p.item_count()?;
+                let items = p.ledger().count()?;
                 Ok((m, records, items))
             });
             match summary {

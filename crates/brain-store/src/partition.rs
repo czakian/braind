@@ -122,11 +122,78 @@ pub struct RebuildStats {
 pub struct Partition {
     dir: PathBuf,
     conn: Mutex<Connection>,
+    /// The read-only query surface (§6): a second connection opened
+    /// read-only with `query_only` and an authorizer allowing only
+    /// SELECT/READ/FUNCTION — safe by construction, not by gating.
+    ro: Mutex<Connection>,
     /// Set when a post-publication failure could not be healed inline
     /// (DESIGN-v1 §8): further writes refuse until the partition is
     /// reopened, so a duplicate `rev` can never be minted on top of an
     /// unknown state. Reads stay available.
     poisoned: std::sync::atomic::AtomicBool,
+}
+
+/// The read-only connection: refuses every statement but SELECT at the
+/// authorizer, and `query_only` refuses writes below it. Pragmas are set
+/// BEFORE the authorizer is installed (it would deny them).
+fn open_readonly(state_path: &Path) -> Result<Connection> {
+    use rusqlite::hooks::{AuthAction, Authorization};
+    let ro = Connection::open_with_flags(state_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    ro.pragma_update(None, "query_only", true)?;
+    ro.busy_timeout(std::time::Duration::from_secs(5))?;
+    ro.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
+        match ctx.action {
+            AuthAction::Select
+            | AuthAction::Read { .. }
+            | AuthAction::Function { .. }
+            | AuthAction::Recursive => Authorization::Allow,
+            _ => Authorization::Deny,
+        }
+    }))?;
+    Ok(ro)
+}
+
+/// The rows of one read-only query, JSON-shaped.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct QueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    /// More rows existed than `limit` allowed.
+    pub truncated: bool,
+}
+
+fn sql_param(v: &serde_json::Value) -> Result<rusqlite::types::Value> {
+    use rusqlite::types::Value as V;
+    Ok(match v {
+        serde_json::Value::Null => V::Null,
+        serde_json::Value::Bool(b) => V::Integer(*b as i64),
+        serde_json::Value::Number(n) => match (n.as_i64(), n.as_f64()) {
+            (Some(i), _) => V::Integer(i),
+            (None, Some(f)) => V::Real(f),
+            _ => {
+                return Err(StoreError::InvalidQuery(format!(
+                    "unrepresentable number {n}"
+                )))
+            }
+        },
+        serde_json::Value::String(s) => V::Text(s.clone()),
+        other => {
+            return Err(StoreError::InvalidQuery(format!(
+                "params must be scalars, got {other}"
+            )))
+        }
+    })
+}
+
+fn json_cell(v: rusqlite::types::ValueRef<'_>) -> serde_json::Value {
+    use rusqlite::types::ValueRef as R;
+    match v {
+        R::Null => serde_json::Value::Null,
+        R::Integer(i) => serde_json::json!(i),
+        R::Real(f) => serde_json::json!(f),
+        R::Text(t) => serde_json::Value::String(String::from_utf8_lossy(t).into_owned()),
+        R::Blob(b) => serde_json::json!({ "blob_bytes": b.len() }),
+    }
 }
 
 impl fmt::Debug for Partition {
@@ -149,6 +216,7 @@ impl Partition {
         let p = Partition {
             dir: dir.to_path_buf(),
             conn: Mutex::new(conn),
+            ro: Mutex::new(open_readonly(&state_path)?),
             poisoned: std::sync::atomic::AtomicBool::new(false),
         };
         p.write_manifest(manifest)?;
@@ -172,6 +240,7 @@ impl Partition {
         let p = Partition {
             dir: dir.to_path_buf(),
             conn: Mutex::new(conn),
+            ro: Mutex::new(open_readonly(&state_path)?),
             poisoned: std::sync::atomic::AtomicBool::new(false),
         };
         p.manifest()?; // validate completeness on open — refuse a hollow partition loudly
@@ -186,9 +255,74 @@ impl Partition {
         self.dir.join(LANCE_DIR)
     }
 
-    /// Ledger module access to the connection (same crate).
+    /// Exact-plane module access to the connection (same crate).
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap()
+    }
+
+    /// The read-only `SELECT` surface (§6): one statement, positional
+    /// scalar params, a row cap, and a wall-clock timeout enforced by the
+    /// progress handler. Anything but a read is refused at prepare time
+    /// by the authorizer; `query_only` refuses writes below it.
+    pub fn query(
+        &self,
+        sql: &str,
+        params: &[serde_json::Value],
+        limit: usize,
+        timeout: std::time::Duration,
+    ) -> Result<QueryResult> {
+        let conn = self.ro.lock().unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        conn.progress_handler(1_000, Some(move || std::time::Instant::now() >= deadline))?;
+        let run = || -> Result<QueryResult> {
+            let mut stmt = conn
+                .prepare(sql)
+                .map_err(|e| StoreError::InvalidQuery(e.to_string()))?;
+            if !stmt.readonly() {
+                return Err(StoreError::InvalidQuery("only SELECT is allowed".into()));
+            }
+            let columns: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
+            let bound: Vec<rusqlite::types::Value> =
+                params.iter().map(sql_param).collect::<Result<_>>()?;
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(bound.iter()))
+                .map_err(|e| StoreError::InvalidQuery(e.to_string()))?;
+            let mut out = Vec::new();
+            let mut truncated = false;
+            loop {
+                let row = match rows.next() {
+                    Ok(Some(r)) => r,
+                    Ok(None) => break,
+                    Err(rusqlite::Error::SqliteFailure(e, _))
+                        if e.code == rusqlite::ErrorCode::OperationInterrupted =>
+                    {
+                        return Err(StoreError::QueryTimeout(timeout));
+                    }
+                    Err(e) => return Err(StoreError::InvalidQuery(e.to_string())),
+                };
+                if out.len() >= limit.max(1) {
+                    truncated = true;
+                    break;
+                }
+                out.push(
+                    (0..columns.len())
+                        .map(|i| {
+                            row.get_ref(i)
+                                .map(json_cell)
+                                .unwrap_or(serde_json::Value::Null)
+                        })
+                        .collect(),
+                );
+            }
+            Ok(QueryResult {
+                columns,
+                rows: out,
+                truncated,
+            })
+        };
+        let result = run();
+        let _ = conn.progress_handler(0, None::<fn() -> bool>);
+        result
     }
 
     fn invalid(&self, detail: impl Into<String>) -> StoreError {
@@ -607,11 +741,6 @@ impl Partition {
             [],
             |r| r.get::<_, i64>(0),
         )? as usize)
-    }
-
-    pub fn item_count(&self) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
-        Ok(conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0))? as usize)
     }
 
     // ── feedback → utility ──────────────────────────────────────────────
@@ -1104,6 +1233,80 @@ mod tests {
     }
 
     #[test]
+    fn read_only_query_surface_is_select_only_capped_and_timed() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
+        let t = std::time::Duration::from_secs(5);
+        for i in 0..5 {
+            p.ledger()
+                .add(
+                    &crate::ledger::NewItem {
+                        item_type: "task".into(),
+                        title: format!("task {i}"),
+                        priority: i,
+                        ..Default::default()
+                    },
+                    "test",
+                )
+                .unwrap();
+        }
+        let r = p
+            .query(
+                "SELECT id, title, priority FROM items WHERE priority >= ?1 ORDER BY id",
+                &[serde_json::json!(3)],
+                10,
+                t,
+            )
+            .unwrap();
+        assert_eq!(r.columns, ["id", "title", "priority"]);
+        assert_eq!(r.rows.len(), 2);
+        assert_eq!(r.rows[0][1], "task 3");
+        assert!(!r.truncated);
+        let capped = p.query("SELECT id FROM items", &[], 2, t).unwrap();
+        assert_eq!((capped.rows.len(), capped.truncated), (2, true));
+
+        // Everything but a read refuses at prepare time — and the ledger
+        // is untouched afterwards.
+        for sql in [
+            "INSERT INTO items (item_type, title, created_at, updated_at) VALUES ('x','y','z','z')",
+            "UPDATE items SET title = 'pwned'",
+            "DELETE FROM items",
+            "DROP TABLE items",
+            "PRAGMA journal_mode = DELETE",
+            "ATTACH DATABASE '/tmp/x' AS other",
+            "CREATE TABLE t (x)",
+            "SELECT 1; SELECT 2",
+        ] {
+            let err = p.query(sql, &[], 10, t).unwrap_err();
+            assert!(matches!(err, StoreError::InvalidQuery(_)), "{sql}: {err}");
+        }
+        assert_eq!(p.ledger().count().unwrap(), 5);
+        assert!(p
+            .ledger()
+            .list(&Default::default())
+            .unwrap()
+            .iter()
+            .all(|i| i.title != "pwned"));
+
+        // A runaway query is interrupted by the wall clock.
+        let err = p
+            .query(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT COUNT(*) FROM r",
+                &[],
+                10,
+                std::time::Duration::from_millis(50),
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::QueryTimeout(_)), "{err}");
+        // And the connection is reusable afterwards.
+        assert_eq!(p.query("SELECT 1", &[], 1, t).unwrap().rows[0][0], 1);
+        let err = p
+            .query("SELECT ?1", &[serde_json::json!([1, 2])], 1, t)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidQuery(_)), "{err}");
+    }
+
+    #[test]
     fn owned_db_behind_the_build_is_refused_not_reinterpreted() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("b");
@@ -1114,5 +1317,17 @@ mod tests {
         // Version 0 on open means "not one of ours" (never initializes).
         let err = Partition::open(&path).unwrap_err();
         assert!(matches!(err, StoreError::NotAPartition(_)), "{err}");
+
+        // An OWNED partition one version behind (a pre-collections v1
+        // partition) is refused loudly, never reinterpreted.
+        let raw = Connection::open(path.join(STATE_DB)).unwrap();
+        raw.execute_batch(&format!(
+            "PRAGMA user_version = {};",
+            schema::STATE_SCHEMA_VERSION - 1
+        ))
+        .unwrap();
+        drop(raw);
+        let err = Partition::open(&path).unwrap_err();
+        assert!(matches!(err, StoreError::SchemaBehind { .. }), "{err}");
     }
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use brain_core::chunk::{chunk, est_tokens, Chunk, ContentType, DEFAULT_MAX_TOKENS};
 use brain_core::record::Kind;
 use brain_core::{BrainName, NameSpec, Pointer};
-use brain_embed::codec::colbert_to_f16_bytes;
+use brain_embed::write::embed_texts;
 use brain_search::{
     follow, think as think_over, AttachedBrain, FollowOpts, SearchError, ThinkArgs as SearchArgs,
 };
@@ -656,42 +656,14 @@ async fn embed_chunks(
         .map(|c| brain_embed::embed_text(title, &c.text))
         .collect();
 
-    let dense = match state.embedder.embed_docs(&texts).await {
-        Ok(d) => d.into_iter().map(Some).collect::<Vec<_>>(),
-        Err(batch_err) => {
-            tracing::warn!(error = %batch_err, "batch embed failed; retrying per-text");
-            let mut out = Vec::with_capacity(texts.len());
-            for t in &texts {
-                match state.embedder.embed_docs(std::slice::from_ref(t)).await {
-                    Ok(mut d) => out.push(Some(d.remove(0))),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "text unembeddable; storing without dense");
-                        out.push(None);
-                    }
-                }
-            }
-            out
-        }
-    };
-    // The matrix is optional per source (§9): an encoder failure stores
-    // no matrix and the chunks rerank neutrally on dense alone.
-    let mats: Vec<Option<brain_embed::TokenMatrix>> = match state.encoder.encode_docs(&texts).await
-    {
-        Ok(m) => m.into_iter().map(Some).collect(),
-        Err(e) => {
-            tracing::warn!(error = %e, "colbert encode failed; storing chunks without matrices");
-            texts.iter().map(|_| None).collect()
-        }
-    };
-
+    // The ONE write-time embedding path (batch → per-text → None): a
+    // missing dense vector skips the chunk in stage 1; a missing matrix
+    // (§9) reranks neutrally.
+    let embedded = embed_texts(state.embedder.as_ref(), state.encoder.as_ref(), &texts).await;
     Ok(pieces
         .into_iter()
-        .zip(dense)
-        .zip(mats)
-        .map(|((c, d), m)| {
-            let tokens = m.as_ref().map_or(0, |m| m.tokens() as i32);
-            (c, d, m.as_ref().map(colbert_to_f16_bytes), tokens)
-        })
+        .zip(embedded)
+        .map(|(c, e)| (c, e.dense, e.colbert, e.colbert_tokens))
         .collect())
 }
 
@@ -1120,7 +1092,7 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
             // holding an older description.
             let _guard = brain.write_lock().await;
             reconcile_if_dirty(state, &brain).await;
-            let item = brain.partition.item_add(
+            let item = brain.partition.ledger().add(
                 &brain_store::ledger::NewItem {
                     item_type,
                     title,
@@ -1138,7 +1110,7 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
             let id = require(a.id, "id", "update")?;
             let _guard = brain.write_lock().await;
             reconcile_if_dirty(state, &brain).await;
-            let (item, reproject) = brain.partition.item_update(
+            let (item, reproject) = brain.partition.ledger().update(
                 id,
                 &ItemUpdate {
                     status: a.status,
@@ -1161,11 +1133,11 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
         }
         "get" => {
             let id = require(a.id, "id", "get")?;
-            let detail = brain.partition.item_get(id)?;
+            let detail = brain.partition.ledger().get(id)?;
             Ok(serde_json::to_value(&detail).map_err(|e| refuse(e.to_string()))?)
         }
         "list" => {
-            let items = brain.partition.item_list(&ItemFilter {
+            let items = brain.partition.ledger().list(&ItemFilter {
                 item_type: a.item_type,
                 status: a.status,
                 ready: a.ready.unwrap_or(false),
@@ -1177,8 +1149,8 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
             if a.requires.is_empty() {
                 return Err(refuse("plan link requires a non-empty requires list"));
             }
-            brain.partition.item_link(id, &a.requires)?;
-            Ok(serde_json::to_value(&brain.partition.item_get(id)?)
+            brain.partition.ledger().link(id, &a.requires)?;
+            Ok(serde_json::to_value(&brain.partition.ledger().get(id)?)
                 .map_err(|e| refuse(e.to_string()))?)
         }
         other => Err(refuse(format!(

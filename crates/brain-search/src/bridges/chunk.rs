@@ -235,13 +235,15 @@ impl Bridge for ChunkBridge {
         // Prev/next chunk addresses so a step needs no second lookup.
         let index = hit.chunk_index.max(0) as u32;
         let total = store.knowledge.version_chunk_count(&hit.version_id).await? as u32;
+        // Exact single-chunk spans, never focus pointers: following a
+        // lead must land on that chunk, not re-expand neighbors.
         if index > 0 {
             leads.push(Lead {
                 kind: "prev",
                 target: Pointer::chunk(
                     store.brain.clone(),
                     &record.entity_id,
-                    ChunkRange::single(index - 1),
+                    ChunkRange::span(index - 1, index - 1),
                 )
                 .to_string(),
                 note: String::new(),
@@ -253,7 +255,7 @@ impl Bridge for ChunkBridge {
                 target: Pointer::chunk(
                     store.brain.clone(),
                     &record.entity_id,
-                    ChunkRange::single(index + 1),
+                    ChunkRange::span(index + 1, index + 1),
                 )
                 .to_string(),
                 note: String::new(),
@@ -394,11 +396,32 @@ impl Bridge for ChunkBridge {
                     )
                     .to_string());
                 }
+                // The outline itself is budgeted (§8.5): a record with
+                // hundreds of headings pages like everything else, with
+                // the response's own cost and an advancing cursor.
+                let total_sections = sections.len();
+                let mut shown: Vec<Value> = Vec::new();
+                let mut cost = 0usize;
+                let mut truncated = false;
+                for s in sections.into_iter().skip(opts.offset) {
+                    let entry_cost = est_tokens(s["breadcrumb"].as_str().unwrap_or("")) + 12;
+                    if cost + entry_cost > budget && !shown.is_empty() {
+                        truncated = true;
+                        break;
+                    }
+                    cost += entry_cost;
+                    shown.push(s);
+                }
+                let next_offset = truncated.then_some(opts.offset + shown.len());
                 Ok(json!({
                     "ref": record_ptr.to_string(),
                     "chunks": chunks.len(),
-                    "tokens": total_tokens,
-                    "sections": sections,
+                    "document_tokens": total_tokens,
+                    "sections": shown,
+                    "sections_total": total_sections,
+                    "cost": cost,
+                    "truncated": truncated,
+                    "next_offset": next_offset,
                 }))
             }
             "context" => {

@@ -1,10 +1,13 @@
 //! The row bridge (DESIGN-v1 §6, §9): SQL rows reach the vector space
 //! through a projection of their stable fields; the LIVE row answers at
 //! assembly and on follow. Nothing exact is ever read from the index.
+//! Two exact surfaces sit behind one pointer shape: the ledger
+//! (`items:<id>`) and declared collections (`<collection>:<key>`).
 
 use async_trait::async_trait;
 use brain_core::Pointer;
-use brain_store::{SearchSpec, StateHit};
+use brain_store::collections::ITEMS;
+use brain_store::{SearchSpec, StateHit, StoreError};
 use serde_json::{json, Value};
 
 use crate::bridge::{Bridge, FollowOpts, Found};
@@ -21,25 +24,83 @@ pub struct RowBridge;
 
 pub const VIEWS: &[&str] = &["row"];
 
-/// The projected collection the ledger lives in. Collections declared by
-/// the architect join here in P5.2 (generic `row_ref`).
-const ITEMS: &str = "items";
+/// What a row pointer resolved to, live.
+struct LiveRow {
+    title: String,
+    /// The text the projection embedded — compared to the stored hash.
+    projected_text: Option<String>,
+    /// The payload: the row minus the projected text (the excerpt
+    /// carries it; duplicating it would undercount the budget).
+    row: Value,
+    /// The full follow answer.
+    detail: Value,
+}
 
-fn item_id(pointer: &Pointer) -> Result<i64> {
-    match pointer {
-        Pointer::Row {
-            collection, key, ..
-        } if collection == ITEMS => key
-            .parse::<i64>()
-            .map_err(|_| invalid(format!("row key {key:?} is not an item id"))),
-        Pointer::Row { collection, .. } => Err(invalid(format!(
-            "collection {collection:?} is not projected yet (collections land in P5.2)"
-        ))),
-        other => Err(invalid(format!(
+fn item_id(key: &str) -> Result<i64> {
+    key.parse::<i64>()
+        .map_err(|_| invalid(format!("row key {key:?} is not an item id")))
+}
+
+/// Resolve a row pointer against the exact plane. `Ok(None)` = the row
+/// is gone (dropped from a page); errors are caller mistakes.
+fn live_row(brain: &AttachedBrain<'_>, pointer: &Pointer) -> Result<Option<LiveRow>> {
+    let Pointer::Row {
+        collection, key, ..
+    } = pointer
+    else {
+        return Err(invalid(format!(
             "the row bridge follows row pointers, not {}",
-            other.source()
-        ))),
+            pointer.source()
+        )));
+    };
+    if collection == ITEMS {
+        let id = item_id(key)?;
+        let detail = match brain.partition.ledger().get(id) {
+            Ok(d) => d,
+            Err(StoreError::ItemNotFound(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let item = &detail.item;
+        let mut row = serde_json::to_value(item).unwrap_or(Value::Null);
+        if let Some(obj) = row.as_object_mut() {
+            obj.remove("description");
+        }
+        let projected_text =
+            (!item.description.trim().is_empty()).then(|| item.description.clone());
+        let mut full = serde_json::to_value(&detail).unwrap_or(Value::Null);
+        full["ref"] = json!(pointer.to_string());
+        return Ok(Some(LiveRow {
+            title: item.title.clone(),
+            projected_text,
+            row,
+            detail: full,
+        }));
     }
+    let collections = brain.partition.collections();
+    let Some((schema, _)) = collections.schema(collection)? else {
+        return Err(not_found(format!(
+            "no collection {collection:?} in brain {}",
+            brain.brain
+        )));
+    };
+    let Some(doc) = collections.get(collection, key)? else {
+        return Ok(None);
+    };
+    let projected_text = schema.projection_text(&doc.body);
+    let title = doc
+        .body
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| doc.key.clone());
+    let mut detail = serde_json::to_value(&doc).unwrap_or(Value::Null);
+    detail["ref"] = json!(pointer.to_string());
+    Ok(Some(LiveRow {
+        title,
+        projected_text,
+        row: doc.body.clone(),
+        detail,
+    }))
 }
 
 #[async_trait]
@@ -70,8 +131,8 @@ impl Bridge for RowBridge {
         }
         let mut out = Vec::new();
         for hit in brain.knowledge.search_state(query_dense, STATE_K).await? {
-            let Ok(pointer) = Pointer::from_row_ref(brain.brain.clone(), &hit.item_ref) else {
-                tracing::warn!(row_ref = %hit.item_ref, "skipping projection with an unparseable row_ref");
+            let Ok(pointer) = Pointer::from_row_ref(brain.brain.clone(), &hit.row_ref) else {
+                tracing::warn!(row_ref = %hit.row_ref, "skipping projection with an unparseable row_ref");
                 continue;
             };
             out.push(Found {
@@ -82,7 +143,7 @@ impl Bridge for RowBridge {
                     .clone()
                     .map(|b| (b, hit.colbert_tokens.max(0) as usize)),
                 at: hit.embedded_at.clone(),
-                group: hit.item_ref.clone(),
+                group: hit.row_ref.clone(),
                 detail: Box::new(hit),
             });
         }
@@ -114,22 +175,22 @@ impl Bridge for RowBridge {
             return Ok(None);
         };
         // The projection FOUND it; the LIVE row answers (§6). A deleted
-        // row just drops out of the page.
-        let Ok(id) = item_id(&found.pointer) else {
+        // row just drops out of the page; a pointer that no longer
+        // parses as a row of this brain does too.
+        let Some(live) = live_row(store, &found.pointer).ok().flatten() else {
             return Ok(None);
         };
-        let Ok(detail) = store.partition.item_get(id) else {
-            return Ok(None);
+        let projection_stale = match &live.projected_text {
+            Some(t) => hit.description_hash != content_hash(t),
+            None => true,
         };
-        let row = &detail.item;
-        let projection_stale = hit.description_hash != content_hash(&row.description);
         Ok(Some(Envelope {
             pointer: found.pointer.clone(),
             brain: store.brain.clone(),
             answered_by: "semantic",
             score,
             cost: 0,
-            excerpt: row.description.clone(),
+            excerpt: live.projected_text.clone().unwrap_or_default(),
             follow: Follow {
                 pointer: found.pointer.clone(),
                 views: VIEWS.to_vec(),
@@ -138,8 +199,8 @@ impl Bridge for RowBridge {
             payload: Payload::Row {
                 collection: collection.clone(),
                 key: key.clone(),
-                title: row.title.clone(),
-                row: serde_json::to_value(row).unwrap_or(Value::Null),
+                title: live.title,
+                row: live.row,
                 projection_stale,
             },
         }))
@@ -152,20 +213,12 @@ impl Bridge for RowBridge {
         view: Option<&str>,
         _opts: &FollowOpts,
     ) -> Result<Value> {
-        let id = item_id(pointer)?;
         match view.unwrap_or(VIEWS[0]) {
-            // The exact read: row + deps + refs + recent events, live.
-            "row" => {
-                let detail = brain.partition.item_get(id).map_err(|e| match e {
-                    brain_store::StoreError::ItemNotFound(_) => {
-                        not_found(format!("no row {pointer}"))
-                    }
-                    other => other.into(),
-                })?;
-                let mut v = serde_json::to_value(&detail).unwrap_or(Value::Null);
-                v["ref"] = json!(pointer.to_string());
-                Ok(v)
-            }
+            // The exact read, live: an item with deps + refs + events, or
+            // a document.
+            "row" => live_row(brain, pointer)?
+                .map(|l| l.detail)
+                .ok_or_else(|| not_found(format!("no row {pointer}"))),
             other => Err(invalid(format!(
                 "unknown view {other:?} for a row pointer: expected row"
             ))),

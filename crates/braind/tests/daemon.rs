@@ -1836,6 +1836,17 @@ async fn follow_navigates_a_chunked_source_by_position() {
         .map(|l| l["kind"].as_str().unwrap())
         .collect();
     assert!(lead_kinds.contains(&"prev"), "{hit}");
+    // Navigation leads are EXACT single-chunk spans (`#n-n`), never focus
+    // pointers: following one lands on that chunk under any budget.
+    for lead in hit["leads"].as_array().unwrap() {
+        if lead["kind"] == "prev" || lead["kind"] == "next" {
+            let t = lead["target"].as_str().unwrap();
+            let (_, range) = t.rsplit_once('#').unwrap();
+            assert!(range.contains('-'), "lead is not an exact span: {t}");
+            let page = call(&h, s, "think", json!({ "ref": t, "budget_tokens": 20 })).await;
+            assert_eq!(page["chunks"].as_array().unwrap().len(), 1, "{page}");
+        }
+    }
 
     // outline: sections in document order with ranges, no bodies.
     let outline = call(&h, s, "think", json!({ "ref": r, "view": "outline" })).await;
@@ -1850,6 +1861,31 @@ async fn follow_navigates_a_chunked_source_by_position() {
         .any(|x| x["breadcrumb"].as_str().unwrap().contains("Writes")));
     assert!(outline["chunks"].as_u64().unwrap() >= 3);
     assert!(outline.get("body").is_none());
+    assert_eq!(outline["truncated"], false);
+    // The outline pages under the budget with an advancing cursor.
+    let mut offset = 0;
+    let mut seen_sections = 0;
+    for _ in 0..20 {
+        let page = call(
+            &h,
+            s,
+            "think",
+            json!({ "ref": r, "view": "outline", "budget_tokens": 1, "offset": offset }),
+        )
+        .await;
+        let n = page["sections"].as_array().unwrap().len();
+        assert_eq!(n, 1, "a one-token budget shows one section: {page}");
+        assert!(page["cost"].as_u64().unwrap() > 0);
+        seen_sections += n;
+        match page["next_offset"].as_u64() {
+            Some(next) => {
+                assert!(next as usize > offset);
+                offset = next as usize;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(seen_sections, sections.len());
 
     // context: the focus chunk ± neighbors, addresses to continue from.
     let ctx = call(
@@ -1979,6 +2015,11 @@ async fn row_pointers_follow_to_the_live_row() {
     assert_eq!(hit["source"], "row");
     assert_eq!(hit["ref"], format!("plan/x:items:{id}"));
     assert_eq!(hit["follow"]["views"], json!(["row"]));
+    // The excerpt carries the description; the row payload must not
+    // duplicate it (the budget counts the excerpt).
+    assert!(hit["excerpt"].as_str().unwrap().contains("route follow"));
+    assert!(hit["row"].get("description").is_none(), "{hit}");
+    assert_eq!(hit["row"]["status"], "open");
     // The follow answers from SQL, live: flip status, follow, see it.
     call(
         &h,
@@ -2000,7 +2041,7 @@ async fn row_pointers_follow_to_the_live_row() {
     let msg = call_err(&h, s, "think", json!({ "ref": "plan/x:items:999" })).await;
     assert!(msg.contains("no row"), "{msg}");
     let msg = call_err(&h, s, "think", json!({ "ref": "plan/x:decisions:adr-1" })).await;
-    assert!(msg.contains("not projected yet"), "{msg}");
+    assert!(msg.contains("no collection"), "{msg}");
     let msg = call_err(
         &h,
         s,

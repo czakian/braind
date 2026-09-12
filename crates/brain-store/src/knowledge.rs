@@ -104,7 +104,7 @@ pub struct ChunkRow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StateRow {
     /// `items:<id>` back-reference — the row answers.
-    pub item_ref: String,
+    pub row_ref: String,
     pub text: String,
     pub dense: Option<Vec<f32>>,
     /// f16 token matrix (brain-embed codec); `None` when no late-
@@ -127,7 +127,7 @@ pub struct ChunkText {
 /// One state-index search hit.
 #[derive(Debug, Clone)]
 pub struct StateHit {
-    pub item_ref: String,
+    pub row_ref: String,
     pub text: String,
     /// f16 token matrix (brain-embed codec); `None` when no late-
     /// interaction matrix was produced — the row still finds by dense and
@@ -203,7 +203,7 @@ fn chunks_schema(dim: usize) -> Arc<Schema> {
 
 fn state_index_schema(dim: usize) -> Arc<Schema> {
     Arc::new(Schema::new(vec![
-        Field::new("item_ref", DataType::Utf8, false),
+        Field::new("row_ref", DataType::Utf8, false),
         Field::new("text", DataType::Utf8, false),
         dense_field(dim),
         Field::new("colbert", DataType::Binary, true),
@@ -413,7 +413,7 @@ fn chunks_batch(rows: &[ChunkRow], dim: usize) -> Result<RecordBatch> {
 }
 
 fn state_batch(rows: &[StateRow], dim: usize) -> Result<RecordBatch> {
-    let mut item_ref = StringBuilder::new();
+    let mut row_ref = StringBuilder::new();
     let mut text = StringBuilder::new();
     let mut dense = FixedSizeListBuilder::new(Float32Builder::new(), dim as i32);
     let mut colbert = BinaryBuilder::new();
@@ -421,7 +421,7 @@ fn state_batch(rows: &[StateRow], dim: usize) -> Result<RecordBatch> {
     let mut hash = StringBuilder::new();
     let mut embedded_at = StringBuilder::new();
     for r in rows {
-        item_ref.append_value(&r.item_ref);
+        row_ref.append_value(&r.row_ref);
         text.append_value(&r.text);
         match &r.dense {
             Some(v) => {
@@ -447,7 +447,7 @@ fn state_batch(rows: &[StateRow], dim: usize) -> Result<RecordBatch> {
     RecordBatch::try_new(
         state_index_schema(dim),
         vec![
-            Arc::new(item_ref.finish()),
+            Arc::new(row_ref.finish()),
             Arc::new(text.finish()),
             Arc::new(dense.finish()),
             Arc::new(colbert.finish()),
@@ -466,12 +466,52 @@ fn column<'a, T: 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
         .ok_or_else(|| StoreError::Arrow(format!("missing or mistyped column {name:?}")))
 }
 
+/// A projection back-reference is `<collection>:<key>` — the within-brain
+/// part of a row pointer (`Pointer::row_ref`).
+pub fn valid_row_ref(s: &str) -> bool {
+    match s.split_once(':') {
+        Some((collection, key)) => {
+            brain_core::name::valid_segment(collection) && crate::collections::valid_key(key)
+        }
+        None => false,
+    }
+}
+
+/// An existing table must have the shape this build writes: every
+/// `colbert` column nullable (the matrix is optional per source, §9) and
+/// every column this build names present. A table created before a
+/// change would refuse writes at the worst moment — refuse at OPEN
+/// instead (pre-launch: no migration; recreate).
+async fn check_table_shape(table: &Table, path: &Path, required: &[&str]) -> Result<()> {
+    let schema = table.schema().await?;
+    let behind = |detail: String| StoreError::KnowledgeSchemaBehind {
+        path: path.display().to_string(),
+        detail,
+    };
+    for col in required {
+        if schema.field_with_name(col).is_err() {
+            return Err(behind(format!("{} has no {col} column", table.name())));
+        }
+    }
+    match schema.field_with_name("colbert") {
+        Ok(f) if f.is_nullable() => Ok(()),
+        Ok(_) => Err(behind(format!("{}.colbert is non-nullable", table.name()))),
+        Err(_) => Err(behind(format!("{} has no colbert column", table.name()))),
+    }
+}
+
 /// The open semantic plane of one partition: shared Lance table handles.
 pub struct Knowledge {
     records: Table,
     chunks: Table,
     state_index: Table,
     dim: usize,
+}
+
+impl std::fmt::Debug for Knowledge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Knowledge").field("dim", &self.dim).finish()
+    }
 }
 
 impl Knowledge {
@@ -497,6 +537,13 @@ impl Knowledge {
         let records = open("records", records_schema()).await?;
         let chunks = open("chunks", chunks_schema(dim)).await?;
         let state_index = open("state_index", state_index_schema(dim)).await?;
+        check_table_shape(
+            &chunks,
+            lance_dir,
+            &["version_id", "chunk_index", "breadcrumb"],
+        )
+        .await?;
+        check_table_shape(&state_index, lance_dir, &["row_ref", "description_hash"]).await?;
         Ok(Knowledge {
             records,
             chunks,
@@ -802,39 +849,40 @@ impl Knowledge {
     /// deleted whenever a description edit re-embeds — one row per item,
     /// never a history.
     pub async fn upsert_state_projection(&self, row: &StateRow) -> Result<()> {
-        safe_id(&row.item_ref.replace(':', "_"))
-            .map_err(|_| StoreError::InvalidId(row.item_ref.clone()))?;
+        if !valid_row_ref(&row.row_ref) {
+            return Err(StoreError::InvalidId(row.row_ref.clone()));
+        }
         self.state_index
-            .delete(format!("item_ref = '{}'", escape_literal(&row.item_ref)?).as_str())
+            .delete(format!("row_ref = '{}'", escape_literal(&row.row_ref)?).as_str())
             .await?;
         let batch = state_batch(std::slice::from_ref(row), self.dim)?;
         self.state_index.add(batch).execute().await?;
         Ok(())
     }
 
-    pub async fn delete_state_projection(&self, item_ref: &str) -> Result<()> {
+    pub async fn delete_state_projection(&self, row_ref: &str) -> Result<()> {
         self.state_index
-            .delete(format!("item_ref = '{}'", escape_literal(item_ref)?).as_str())
+            .delete(format!("row_ref = '{}'", escape_literal(row_ref)?).as_str())
             .await?;
         Ok(())
     }
 
-    /// Every projection's `(item_ref, description_hash)` — the derived
+    /// Every projection's `(row_ref, description_hash)` — the derived
     /// side of the reconcile: a projection whose hash differs from the
     /// live row's description (or has no row) is stale and gets rebuilt.
     pub async fn state_projections(&self) -> Result<Vec<(String, String)>> {
         let mut stream = self
             .state_index
             .query()
-            .select(Select::columns(&["item_ref", "description_hash"]))
+            .select(Select::columns(&["row_ref", "description_hash"]))
             .execute()
             .await?;
         let mut out = Vec::new();
         while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
-            let item_ref = column::<StringArray>(&batch, "item_ref")?;
+            let row_ref = column::<StringArray>(&batch, "row_ref")?;
             let hash = column::<StringArray>(&batch, "description_hash")?;
             for i in 0..batch.num_rows() {
-                out.push((item_ref.value(i).to_string(), hash.value(i).to_string()));
+                out.push((row_ref.value(i).to_string(), hash.value(i).to_string()));
             }
         }
         Ok(out)
@@ -860,7 +908,7 @@ impl Knowledge {
         let mut stream = q.execute().await?;
         let mut out = Vec::new();
         while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
-            let item_ref = column::<StringArray>(&batch, "item_ref")?;
+            let row_ref = column::<StringArray>(&batch, "row_ref")?;
             let text = column::<StringArray>(&batch, "text")?;
             let colbert = column::<lancedb::arrow::arrow_array::BinaryArray>(&batch, "colbert")?;
             let tokens =
@@ -871,7 +919,7 @@ impl Knowledge {
                 column::<lancedb::arrow::arrow_array::Float32Array>(&batch, "_distance")?;
             for i in 0..batch.num_rows() {
                 out.push(StateHit {
-                    item_ref: item_ref.value(i).to_string(),
+                    row_ref: row_ref.value(i).to_string(),
                     text: text.value(i).to_string(),
                     colbert: (!colbert.is_null(i)).then(|| colbert.value(i).to_vec()),
                     colbert_tokens: tokens.value(i),
@@ -1857,12 +1905,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pre_nullable_tables_refuse_at_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let lance = dir.path().join("knowledge.lance");
+        let db = lancedb::connect(lance.to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        // The pre-step-2 shape: colbert non-nullable.
+        let old: Vec<Field> = chunks_schema(DIM)
+            .fields()
+            .iter()
+            .map(|f| {
+                if f.name() == "colbert" {
+                    f.as_ref().clone().with_nullable(false)
+                } else {
+                    f.as_ref().clone()
+                }
+            })
+            .collect();
+        db.create_empty_table("chunks", Arc::new(Schema::new(old)))
+            .execute()
+            .await
+            .unwrap();
+        let err = Knowledge::open_or_create(&lance, DIM).await.unwrap_err();
+        assert!(
+            matches!(err, StoreError::KnowledgeSchemaBehind { .. }),
+            "{err}"
+        );
+
+        // A state_index from before the row_ref rename passes the
+        // nullable check but lacks the column this build names.
+        let dir2 = tempfile::tempdir().unwrap();
+        let lance2 = dir2.path().join("knowledge.lance");
+        let db2 = lancedb::connect(lance2.to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let renamed: Vec<Field> = state_index_schema(DIM)
+            .fields()
+            .iter()
+            .map(|f| {
+                if f.name() == "row_ref" {
+                    Field::new("item_ref", DataType::Utf8, false)
+                } else {
+                    f.as_ref().clone()
+                }
+            })
+            .collect();
+        db2.create_empty_table("state_index", Arc::new(Schema::new(renamed)))
+            .execute()
+            .await
+            .unwrap();
+        let err = Knowledge::open_or_create(&lance2, DIM).await.unwrap_err();
+        assert!(
+            matches!(err, StoreError::KnowledgeSchemaBehind { ref detail, .. } if detail.contains("row_ref")),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
     async fn state_projections_scan_tracks_upserts_and_deletes() {
         let dir = tempfile::tempdir().unwrap();
         let (_p, k) = setup(&dir.path().join("b")).await;
         assert!(k.state_projections().await.unwrap().is_empty());
         let row = |id: i64, hash: &str| StateRow {
-            item_ref: format!("items:{id}"),
+            row_ref: format!("items:{id}"),
             text: "t".into(),
             dense: Some(unit(1)),
             colbert: None,

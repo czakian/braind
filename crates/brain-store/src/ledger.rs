@@ -177,8 +177,38 @@ pub struct NewItem {
     pub data: Option<String>,
 }
 
+/// The exact-plane ledger of one partition (§6): one of the two exact
+/// surfaces (the other is `Collections`), borrowing the partition's
+/// connection — the partition owns lifecycle and the semantic plane's
+/// bookkeeping, not the operational state.
+pub struct Ledger<'a> {
+    p: &'a Partition,
+}
+
 impl Partition {
-    pub fn item_add(&self, new: &NewItem, actor: &str) -> Result<Item> {
+    pub fn ledger(&self) -> Ledger<'_> {
+        Ledger { p: self }
+    }
+}
+
+impl Ledger<'_> {
+    pub fn count(&self) -> Result<usize> {
+        let conn = self.p.conn();
+        Ok(conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    /// `(row_ref, text)` for every item with a description — the
+    /// reconcile's want-list for the ledger (§6).
+    pub fn projection_texts(&self) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .list(&ItemFilter::default())?
+            .into_iter()
+            .filter(|i| !i.description.trim().is_empty())
+            .map(|i| (format!("items:{}", i.id), i.description))
+            .collect())
+    }
+
+    pub fn add(&self, new: &NewItem, actor: &str) -> Result<Item> {
         let NewItem {
             item_type,
             title,
@@ -195,7 +225,7 @@ impl Partition {
             });
         }
         let now = Utc::now().to_rfc3339();
-        let mut conn = self.conn();
+        let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for dep in requires {
             if get_item_tx(&tx, *dep)?.is_none() {
@@ -227,7 +257,7 @@ impl Partition {
     /// Last-write-wins field updates with an optional `expect_status` CAS;
     /// a status change appends an event. Returns the updated item plus
     /// whether the DESCRIPTION changed (the caller re-projects it).
-    pub fn item_update(&self, id: i64, u: &ItemUpdate) -> Result<(Item, bool)> {
+    pub fn update(&self, id: i64, u: &ItemUpdate) -> Result<(Item, bool)> {
         if let Some(s) = &u.status {
             check_status(s)?;
         }
@@ -246,7 +276,7 @@ impl Partition {
             });
         }
         let now = Utc::now().to_rfc3339();
-        let mut conn = self.conn();
+        let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = get_item_tx(&tx, id)?.ok_or(StoreError::ItemNotFound(id))?;
         if let Some(expected) = &u.expect_status {
@@ -302,8 +332,8 @@ impl Partition {
     }
 
     /// The dispatch contract: row + deps + refs + recent events, exact.
-    pub fn item_get(&self, id: i64) -> Result<ItemDetail> {
-        let conn = self.conn();
+    pub fn get(&self, id: i64) -> Result<ItemDetail> {
+        let conn = self.p.conn();
         let item = get_item_tx(&conn, id)?.ok_or(StoreError::ItemNotFound(id))?;
         let mut stmt = conn
             .prepare("SELECT requires_id FROM item_deps WHERE item_id = ?1 ORDER BY requires_id")?;
@@ -347,11 +377,11 @@ impl Partition {
         })
     }
 
-    pub fn item_list(&self, f: &ItemFilter) -> Result<Vec<Item>> {
+    pub fn list(&self, f: &ItemFilter) -> Result<Vec<Item>> {
         if let Some(s) = &f.status {
             check_status(s)?;
         }
-        let conn = self.conn();
+        let conn = self.p.conn();
         let mut sql = format!("SELECT {ITEM_COLS} FROM items i WHERE 1=1");
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(t) = &f.item_type {
@@ -381,8 +411,8 @@ impl Partition {
 
     /// Add dependency edges; refuses cycles (the DAG is a correctness
     /// constraint, not a suggestion).
-    pub fn item_link(&self, id: i64, requires: &[i64]) -> Result<()> {
-        let mut conn = self.conn();
+    pub fn link(&self, id: i64, requires: &[i64]) -> Result<()> {
+        let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         get_item_tx(&tx, id)?.ok_or(StoreError::ItemNotFound(id))?;
         for dep in requires {
@@ -430,7 +460,8 @@ mod tests {
     fn update_refuses_blank_titles_and_data_serializes_as_json() {
         let (_d, p) = partition();
         let a = p
-            .item_add(
+            .ledger()
+            .add(
                 &NewItem {
                     item_type: "bug".into(),
                     title: "flaky test".into(),
@@ -443,12 +474,13 @@ mod tests {
         let v = serde_json::to_value(&a).unwrap();
         assert_eq!(v["data"]["severity"], "high", "data is a JSON value: {v}");
         assert_eq!(v["data"]["count"], 2);
-        let detail = serde_json::to_value(p.item_get(a.id).unwrap()).unwrap();
+        let detail = serde_json::to_value(p.ledger().get(a.id).unwrap()).unwrap();
         assert_eq!(detail["data"]["count"], 2, "flattened detail agrees");
 
         for blank in ["", "   ", "\t"] {
             let err = p
-                .item_update(
+                .ledger()
+                .update(
                     a.id,
                     &ItemUpdate {
                         title: Some(blank.into()),
@@ -462,14 +494,15 @@ mod tests {
                 "{err}"
             );
         }
-        assert_eq!(p.item_get(a.id).unwrap().item.title, "flaky test");
+        assert_eq!(p.ledger().get(a.id).unwrap().item.title, "flaky test");
     }
 
     #[test]
     fn add_get_update_with_events_and_refs() {
         let (_d, p) = partition();
         let a = p
-            .item_add(
+            .ledger()
+            .add(
                 &NewItem {
                     item_type: "phase".into(),
                     title: "build the thing".into(),
@@ -484,7 +517,8 @@ mod tests {
         assert_eq!((a.status.as_str(), a.priority), ("open", 5));
 
         let (updated, reproject) = p
-            .item_update(
+            .ledger()
+            .update(
                 a.id,
                 &ItemUpdate {
                     status: Some("in_progress".into()),
@@ -498,7 +532,7 @@ mod tests {
         assert_eq!(updated.status, "in_progress");
         assert!(!reproject, "status flips never re-project");
 
-        let detail = p.item_get(a.id).unwrap();
+        let detail = p.ledger().get(a.id).unwrap();
         assert_eq!(detail.refs.len(), 1);
         assert_eq!(detail.refs[0].r#ref, "abc123");
         // created + transition events, newest first.
@@ -508,7 +542,8 @@ mod tests {
 
         // Description change flags re-projection.
         let (_, reproject) = p
-            .item_update(
+            .ledger()
+            .update(
                 a.id,
                 &ItemUpdate {
                     description: Some("make it real, but better".into()),
@@ -524,7 +559,8 @@ mod tests {
     fn cas_guard_refuses_racing_transitions() {
         let (_d, p) = partition();
         let a = p
-            .item_add(
+            .ledger()
+            .add(
                 &NewItem {
                     item_type: "task".into(),
                     title: "t".into(),
@@ -536,17 +572,19 @@ mod tests {
                 "test",
             )
             .unwrap();
-        p.item_update(
-            a.id,
-            &ItemUpdate {
-                status: Some("in_progress".into()),
-                actor: "one".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        p.ledger()
+            .update(
+                a.id,
+                &ItemUpdate {
+                    status: Some("in_progress".into()),
+                    actor: "one".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         let err = p
-            .item_update(
+            .ledger()
+            .update(
                 a.id,
                 &ItemUpdate {
                     status: Some("in_progress".into()),
@@ -563,7 +601,8 @@ mod tests {
     fn frontier_is_derived_from_deps() {
         let (_d, p) = partition();
         let a = p
-            .item_add(
+            .ledger()
+            .add(
                 &NewItem {
                     item_type: "phase".into(),
                     title: "a".into(),
@@ -576,7 +615,8 @@ mod tests {
             )
             .unwrap();
         let b = p
-            .item_add(
+            .ledger()
+            .add(
                 &NewItem {
                     item_type: "phase".into(),
                     title: "b".into(),
@@ -589,7 +629,8 @@ mod tests {
             )
             .unwrap();
         let c = p
-            .item_add(
+            .ledger()
+            .add(
                 &NewItem {
                     item_type: "phase".into(),
                     title: "c".into(),
@@ -603,7 +644,8 @@ mod tests {
             .unwrap();
 
         let ready = p
-            .item_list(&ItemFilter {
+            .ledger()
+            .list(&ItemFilter {
                 ready: true,
                 ..Default::default()
             })
@@ -611,17 +653,19 @@ mod tests {
         let ids: Vec<i64> = ready.iter().map(|i| i.id).collect();
         assert_eq!(ids, vec![c.id, a.id], "priority order; b blocked by a");
 
-        p.item_update(
-            a.id,
-            &ItemUpdate {
-                status: Some("done".into()),
-                actor: "t".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        p.ledger()
+            .update(
+                a.id,
+                &ItemUpdate {
+                    status: Some("done".into()),
+                    actor: "t".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         let ready = p
-            .item_list(&ItemFilter {
+            .ledger()
+            .list(&ItemFilter {
                 ready: true,
                 ..Default::default()
             })
@@ -634,7 +678,8 @@ mod tests {
     fn cycles_and_unknown_vocab_are_refused() {
         let (_d, p) = partition();
         let a = p
-            .item_add(
+            .ledger()
+            .add(
                 &NewItem {
                     item_type: "t".into(),
                     title: "a".into(),
@@ -647,7 +692,8 @@ mod tests {
             )
             .unwrap();
         let b = p
-            .item_add(
+            .ledger()
+            .add(
                 &NewItem {
                     item_type: "t".into(),
                     title: "b".into(),
@@ -660,7 +706,8 @@ mod tests {
             )
             .unwrap();
         let c = p
-            .item_add(
+            .ledger()
+            .add(
                 &NewItem {
                     item_type: "t".into(),
                     title: "c".into(),
@@ -673,13 +720,14 @@ mod tests {
             )
             .unwrap();
         // a -> b -> c exists as deps of; adding a requires c closes the loop.
-        let err = p.item_link(a.id, &[c.id]).unwrap_err();
+        let err = p.ledger().link(a.id, &[c.id]).unwrap_err();
         assert!(matches!(err, StoreError::DependencyCycle { .. }), "{err}");
-        let err = p.item_link(a.id, &[a.id]).unwrap_err();
+        let err = p.ledger().link(a.id, &[a.id]).unwrap_err();
         assert!(matches!(err, StoreError::DependencyCycle { .. }), "{err}");
 
         let err = p
-            .item_update(
+            .ledger()
+            .update(
                 a.id,
                 &ItemUpdate {
                     status: Some("ready".into()),
@@ -690,7 +738,8 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, StoreError::UnknownVocab { .. }), "{err}");
         let err = p
-            .item_update(
+            .ledger()
+            .update(
                 a.id,
                 &ItemUpdate {
                     add_refs: vec![("branch".into(), "x".into())],
@@ -700,7 +749,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, StoreError::UnknownVocab { .. }), "{err}");
-        let err = p.item_get(999).unwrap_err();
+        let err = p.ledger().get(999).unwrap_err();
         assert!(matches!(err, StoreError::ItemNotFound(999)), "{err}");
     }
 }

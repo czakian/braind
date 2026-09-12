@@ -1,0 +1,362 @@
+//! The wire verbs (DESIGN-v1 §8.2): one module per verb family, ONE
+//! registry. Every args struct is `deny_unknown_fields` (an unknown key
+//! is refused loudly, never silently ignored — §1) and derives its MCP
+//! input schema FROM the struct, so the schema the agent sees and the
+//! shape the handler accepts cannot drift.
+
+mod attach;
+mod learn;
+mod plan;
+mod think;
+
+use std::future::Future;
+use std::pin::Pin;
+
+use std::sync::Arc;
+
+use brain_core::chunk::{chunk, est_tokens, Chunk, ContentType, DEFAULT_MAX_TOKENS};
+use brain_core::record::Kind;
+use brain_core::{BrainName, NameSpec, Pointer};
+use brain_embed::write::embed_texts;
+use brain_search::{
+    follow, think as think_over, AttachedBrain, FollowOpts, SearchError, ThinkArgs as SearchArgs,
+};
+use brain_store::knowledge::now_ts;
+use brain_store::{ChunkRow, ItemFilter, ItemUpdate, RecordRow, StoreError};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::state::{AppState, Attachment, OpenBrain, Session};
+
+/// Tool-level errors surface as MCP `isError` results with a `reason`.
+#[derive(Debug, thiserror::Error)]
+pub enum ToolError {
+    #[error("{0}")]
+    Refused(String),
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+    #[error("embed error: {0}")]
+    Embed(#[from] brain_embed::EmbedError),
+    #[error("{0}")]
+    Search(SearchError),
+}
+
+impl From<SearchError> for ToolError {
+    fn from(e: SearchError) -> Self {
+        match e {
+            SearchError::Store(s) => ToolError::Store(s),
+            SearchError::Embed(s) => ToolError::Embed(s),
+            other => ToolError::Search(other),
+        }
+    }
+}
+
+pub type Result<T, E = ToolError> = std::result::Result<T, E>;
+
+fn refuse(msg: impl Into<String>) -> ToolError {
+    ToolError::Refused(msg.into())
+}
+
+fn parse_args<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T> {
+    serde_json::from_value(args).map_err(|e| refuse(format!("invalid arguments: {e}")))
+}
+
+/// A brain name as an agent wrote it: canonical (`user/host/x`) or
+/// local, resolved to this host's local form (§2).
+fn parse_name(state: &AppState, s: &str) -> Result<BrainName> {
+    Ok(BrainName::parse(s)
+        .map_err(|e| refuse(e.to_string()))?
+        .localize(&state.origin))
+}
+
+/// A name or a prefix subscription (`plan/`), localized.
+fn parse_spec(state: &AppState, s: &str) -> Result<NameSpec> {
+    Ok(
+        match NameSpec::parse(s).map_err(|e| refuse(e.to_string()))? {
+            NameSpec::Exact(n) => NameSpec::Exact(n.localize(&state.origin)),
+            NameSpec::Prefix(n) => NameSpec::Prefix(n.localize(&state.origin)),
+        },
+    )
+}
+
+/// A typed pointer (§8.2) with its brain localized.
+fn parse_ref(state: &AppState, r: &str) -> Result<Pointer> {
+    let p = Pointer::parse(r).map_err(|e| refuse(e.to_string()))?;
+    let brain = p.brain().localize(&state.origin);
+    Ok(match p {
+        Pointer::Record { entity, .. } => Pointer::record(brain, entity),
+        Pointer::Chunk { entity, range, .. } => Pointer::chunk(brain, entity, range),
+        Pointer::Row {
+            collection, key, ..
+        } => Pointer::row(brain, collection, key),
+    })
+}
+
+/// The record pointer a tool response echoes for an entity.
+fn record_ref(brain: &BrainName, entity: &str) -> String {
+    Pointer::record(brain.clone(), entity).to_string()
+}
+
+fn parse_kind(kind: &str) -> Result<Kind> {
+    serde_json::from_value::<Kind>(Value::String(kind.to_string())).map_err(|_| {
+        refuse(format!(
+            "unknown kind {kind:?}: expected fact | procedure | insight | decision | metric | episode | source | skill | persona"
+        ))
+    })
+}
+
+fn check_tier(tier: &str) -> Result<()> {
+    match tier {
+        "seed" | "learned" => Ok(()),
+        other => Err(refuse(format!(
+            "unknown tier {other:?}: expected seed | learned"
+        ))),
+    }
+}
+
+/// Evidence is TYPED (§3.3): malformed entries refuse loudly rather than
+/// silently counting as grounding.
+fn parse_evidence(v: &Option<Value>) -> Result<Vec<brain_core::record::Evidence>> {
+    match v {
+        None => Ok(vec![]),
+        Some(val) => serde_json::from_value(val.clone())
+            .map_err(|e| refuse(format!("invalid evidence: {e}"))),
+    }
+}
+
+/// The kind's evidence contract is satisfied by any one entry of an
+/// allowed type; an empty contract never flags.
+fn evidence_unmet(kind: Kind, evidence: &[brain_core::record::Evidence]) -> bool {
+    let contract = kind.semantics().evidence_contract;
+    !contract.is_empty() && !evidence.iter().any(|e| contract.contains(&e.etype))
+}
+
+fn origin_json(state: &AppState, session_id: &str) -> String {
+    json!({ "host": state.origin.host, "user": state.origin.user, "session": session_id, "actor": "agent" })
+        .to_string()
+}
+
+/// The retrieval window floor for one attached brain: attach override wins
+/// over the manifest default; pinned brains and `None` mean unbounded.
+fn window_floor(
+    manifest_pinned: bool,
+    manifest_days: Option<u32>,
+    attach_override: Option<Option<u32>>,
+) -> Option<String> {
+    if manifest_pinned {
+        return None;
+    }
+    let days = match attach_override {
+        Some(o) => o,
+        None => manifest_days,
+    }?;
+    Some(
+        (chrono::Utc::now() - chrono::Duration::days(days as i64))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    )
+}
+
+/// Expand attachments into concrete brains: exact names as they are,
+/// prefixes through the catalog AT QUERY TIME — a subscription, so a
+/// partition created after `attach plan/` is in the next think. First
+/// occurrence wins for the window override.
+fn expand_specs(
+    state: &AppState,
+    specs: &[Attachment],
+) -> Result<Vec<(BrainName, Option<Option<u32>>)>> {
+    let mut out: Vec<(BrainName, Option<Option<u32>>)> = Vec::new();
+    for a in specs {
+        let names = match &a.spec {
+            NameSpec::Exact(n) => vec![n.clone()],
+            NameSpec::Prefix(p) => state.catalog.expand_prefix(p)?,
+        };
+        for n in names {
+            if !out.iter().any(|(e, _)| e == &n) {
+                out.push((n, a.window));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve the session's (or explicit) brain set into open handles with
+/// their window floors. An empty EXPANSION (a prefix with nothing under
+/// it yet) is a valid empty search space; no attachments at all refuses.
+async fn resolve_read_set(
+    state: &AppState,
+    session: &Session,
+    explicit: Option<&[String]>,
+) -> Result<Vec<(BrainName, Arc<OpenBrain>, Option<String>)>> {
+    let explicit_set = explicit.is_some_and(|e| !e.is_empty());
+    let specs: Vec<Attachment> = if explicit_set {
+        explicit
+            .unwrap_or_default()
+            .iter()
+            .map(|n| {
+                Ok(Attachment {
+                    spec: parse_spec(state, n)?,
+                    window: None,
+                })
+            })
+            .collect::<Result<_>>()?
+    } else {
+        session.attachments.clone()
+    };
+    if specs.is_empty() {
+        return Err(refuse(
+            "no brains attached and none named: call attach first or pass brains explicitly",
+        ));
+    }
+    let set = expand_specs(state, &specs)?;
+    let mut out = Vec::with_capacity(set.len());
+    for (name, over) in set {
+        // Session-scoped queries honor the session's exact-over-prefix rule.
+        let over = if explicit_set {
+            over
+        } else {
+            session.window_for(&name)
+        };
+        let brain = state.brain(&name).await?;
+        let m = brain.partition.manifest()?;
+        let floor = window_floor(m.pinned, m.default_window_days, over);
+        out.push((name, brain, floor));
+    }
+    Ok(out)
+}
+
+// ── the registry ────────────────────────────────────────────────────────
+
+type Handler = for<'a> fn(
+    &'a AppState,
+    &'a str,
+    Value,
+) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
+
+/// One wire verb: its name, its one-line description, its input schema
+/// (derived from the args struct), and its handler.
+pub struct Tool {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub schema: fn() -> Value,
+    pub run: Handler,
+}
+
+/// A JSON Schema (draft 2020-12, subschemas inlined) for an args struct,
+/// stripped of the metadata keys MCP clients do not expect.
+fn schema_for<T: JsonSchema>() -> Value {
+    let settings = schemars::generate::SchemaSettings::draft2020_12().with(|s| {
+        s.inline_subschemas = true;
+    });
+    let schema = settings.into_generator().into_root_schema_for::<T>();
+    let mut v = serde_json::to_value(schema).unwrap_or_else(|_| json!({ "type": "object" }));
+    if let Some(o) = v.as_object_mut() {
+        o.remove("$schema");
+        o.remove("title");
+    }
+    v
+}
+
+/// The closed verb set, in listing order. Adding a verb is adding a
+/// module and one entry here.
+pub fn registry() -> Vec<Tool> {
+    let mut tools = Vec::new();
+    tools.extend(attach::tools());
+    tools.extend(think::tools());
+    tools.extend(learn::tools());
+    tools.extend(plan::tools());
+    tools
+}
+
+/// `tools/list`: every verb's schema, from the structs.
+pub fn schemas() -> Value {
+    Value::Array(
+        registry()
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "inputSchema": (t.schema)(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// `tools/call`: dispatch by name; an unknown verb is a loud refusal.
+pub async fn dispatch(
+    state: &AppState,
+    session_id: &str,
+    name: &str,
+    args: Value,
+) -> Result<Value> {
+    match registry().into_iter().find(|t| t.name == name) {
+        Some(t) => (t.run)(state, session_id, args).await,
+        None => Err(refuse(format!("unknown tool {name:?}"))),
+    }
+}
+
+/// Wrap an `async fn` handler as a registry entry.
+macro_rules! tool {
+    ($name:literal, $desc:literal, $args:ty, $handler:path) => {
+        $crate::tools::Tool {
+            name: $name,
+            description: $desc,
+            schema: || $crate::tools::schema_for::<$args>(),
+            run: |state, session_id, args| Box::pin($handler(state, session_id, args)),
+        }
+    };
+}
+pub(crate) use tool;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_schema_is_a_closed_object_derived_from_its_struct() {
+        let tools = registry();
+        let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
+        assert_eq!(
+            names,
+            [
+                "attach", "detach", "discover", "delete", "think", "learn", "relearn", "forget",
+                "plan"
+            ]
+        );
+        for t in &tools {
+            let s = (t.schema)();
+            assert_eq!(s["type"], "object", "{}: {s}", t.name);
+            assert_eq!(
+                s["additionalProperties"], false,
+                "{}: unknown keys must refuse",
+                t.name
+            );
+            assert!(s.get("$schema").is_none() && s.get("title").is_none());
+            assert!(
+                s.get("$defs").is_none(),
+                "{}: subschemas must be inlined",
+                t.name
+            );
+            assert!(!t.description.is_empty());
+        }
+        // Required fields come from the struct, not a hand-written list.
+        let learn = (tools.iter().find(|t| t.name == "learn").unwrap().schema)();
+        let mut required: Vec<&str> = learn["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        required.sort();
+        assert_eq!(required, ["body", "kind", "title"]);
+        assert!(learn["properties"]["kind"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("fact | procedure"));
+        let think = (tools.iter().find(|t| t.name == "think").unwrap().schema)();
+        assert_eq!(think["properties"]["filter"]["additionalProperties"], false);
+        assert!(think["properties"]["ref"]["description"].is_string());
+    }
+}

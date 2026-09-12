@@ -533,7 +533,11 @@ describing itself.
 
 Deliberately few and rich: every tool schema rides in every session's
 context, so sub-operations live in args (closed vocabularies, unknown ops
-refused loudly) rather than in tool count. **Every result is a typed
+refused loudly) rather than in tool count. **The schema is derived from
+the handler's args struct** (one registry; each verb a module): what the
+agent sees in `tools/list` and what the handler accepts cannot drift, and
+an unknown key is refused by the same `deny_unknown_fields` that made it
+absent from the schema. **Every result is a typed
 pointer** into a backing source: `brain:entity_id` (record),
 `brain:entity#12` / `#12-40` (chunk, range), `brain:items:<id>` (ledger
 row), `brain:<collection>:<key>` (document). Each carries a `follow` hint

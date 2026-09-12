@@ -2052,6 +2052,47 @@ async fn row_pointers_follow_to_the_live_row() {
     assert!(msg.contains("unknown view"), "{msg}");
 }
 
+// ── Step 5 of the refactor: the tool registry ──────────────────────────
+
+#[tokio::test]
+async fn tools_list_serves_schemas_derived_from_the_arg_structs() {
+    let h = harness();
+    let (status, _, resp) = raw(
+        &h,
+        Some(TOKEN),
+        Some("schemas"),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let tools = resp["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        ["attach", "detach", "discover", "delete", "think", "learn", "relearn", "forget", "plan"]
+    );
+    for t in tools {
+        let s = &t["inputSchema"];
+        assert_eq!(s["type"], "object", "{t}");
+        assert_eq!(s["additionalProperties"], false, "{t}");
+        assert!(t["description"].as_str().unwrap().len() > 20);
+    }
+    // The schema IS the struct: a key the struct refuses is absent from
+    // the schema, and a key the schema lists is accepted by the handler.
+    let think = tools.iter().find(|t| t["name"] == "think").unwrap();
+    let props = think["inputSchema"]["properties"].as_object().unwrap();
+    assert!(props.contains_key("before") && props.contains_key("section"));
+    assert!(!props.contains_key("include_stale"));
+    let msg = call_err(
+        &h,
+        "schemas",
+        "think",
+        json!({ "query": "x", "include_stale": true }),
+    )
+    .await;
+    assert!(msg.contains("unknown field"), "{msg}");
+}
+
 #[test]
 fn token_permissions_are_enforced_on_existing_files() {
     use std::os::unix::fs::PermissionsExt;

@@ -1,0 +1,429 @@
+//! learn / relearn / forget — the knowledge plane (DESIGN-v1 §8.2).
+
+use super::*;
+
+pub(super) fn tools() -> Vec<Tool> {
+    vec![
+        tool!(
+            "learn",
+            "Write a new record (version 1 of a new entity). brain defaults to the session's write target and refuses when neither is set.",
+            LearnArgs,
+            learn
+        ),
+        tool!(
+            "relearn",
+            "Revise a record (changes + reason appends a new current version) OR report an outcome (used | misleading | stale) as feedback. Not both.",
+            RelearnArgs,
+            relearn
+        ),
+        tool!(
+            "forget",
+            "Retire a record with a tombstone version. hard records a durable drop intent for the next compaction.",
+            ForgetArgs,
+            forget
+        ),
+    ]
+}
+
+// ── learn / relearn / forget ────────────────────────────────────────────
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LearnArgs {
+    #[serde(default)]
+    /// Target brain (defaults to the session write target; refuses when neither is set).
+    brain: Option<String>,
+    /// Unique among current records.
+    title: String,
+    /// Markdown body.
+    body: String,
+    /// fact | procedure | insight | decision | metric | episode | source | skill | persona
+    kind: String,
+    #[serde(default)]
+    /// Taxonomy paths.
+    topics: Vec<String>,
+    #[serde(default)]
+    /// Free-form tags.
+    tags: Vec<String>,
+    #[serde(default)]
+    /// Typed evidence entries.
+    evidence: Option<Value>,
+    #[serde(default)]
+    /// [rel, brain:entity_id] pairs.
+    links: Vec<(String, String)>,
+    #[serde(default)]
+    /// Confidence in [0, 1].
+    confidence: Option<f32>,
+    #[serde(default)]
+    /// seed | learned
+    tier: Option<String>,
+}
+
+/// One embedded chunk ready for a ChunkRow: (chunk, dense-or-None,
+/// optional f16 colbert bytes, token count).
+type EmbeddedChunk = (Chunk, Option<Vec<f32>>, Option<Vec<u8>>, i32);
+
+/// Chunk + embed one record body with the §5 isolation semantics: batch
+/// first, per-text retry, empty vector + warn — one unembeddable record
+/// must never brick the brain.
+async fn embed_chunks(
+    state: &AppState,
+    title: &str,
+    body: &str,
+    kind: Kind,
+) -> Result<Vec<EmbeddedChunk>> {
+    let pieces: Vec<Chunk> = if kind == Kind::Source || est_tokens(body) > DEFAULT_MAX_TOKENS {
+        chunk(body, ContentType::Markdown, DEFAULT_MAX_TOKENS)
+    } else {
+        vec![Chunk {
+            index: 0,
+            breadcrumb: String::new(),
+            text: body.to_string(),
+        }]
+    };
+    let texts: Vec<String> = pieces
+        .iter()
+        .map(|c| brain_embed::embed_text(title, &c.text))
+        .collect();
+
+    // The ONE write-time embedding path (batch → per-text → None): a
+    // missing dense vector skips the chunk in stage 1; a missing matrix
+    // (§9) reranks neutrally.
+    let embedded = embed_texts(state.embedder.as_ref(), state.encoder.as_ref(), &texts).await;
+    Ok(pieces
+        .into_iter()
+        .zip(embedded)
+        .map(|(c, e)| (c, e.dense, e.colbert, e.colbert_tokens))
+        .collect())
+}
+
+async fn write_target(
+    state: &AppState,
+    session: &Session,
+    explicit: Option<&str>,
+) -> Result<(BrainName, Arc<OpenBrain>)> {
+    let name = match explicit {
+        Some(s) => parse_name(state, s)?,
+        None => session.write_target.clone().ok_or_else(|| {
+            refuse("no write target: pass brain explicitly or bind one at attach (write: ...)")
+        })?,
+    };
+    Ok((name.clone(), state.brain(&name).await?))
+}
+
+async fn title_is_taken(brain: &OpenBrain, title: &str) -> Result<bool> {
+    // Titles are dup-gated against CURRENT versions only (§8): a version
+    // that carried the title but was since revised away does not block.
+    for (entity, version) in brain.knowledge.find_by_title(title).await? {
+        if let Some(s) = brain.partition.resolve(&entity)? {
+            if !s.tombstoned && s.current_version_id == version {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
+    let a: LearnArgs = parse_args(args)?;
+    let kind = parse_kind(&a.kind)?;
+    let tier = a.tier.as_deref().unwrap_or("learned");
+    check_tier(tier)?;
+    let session = state.session(session_id);
+    let (brain_name, brain) = write_target(state, &session, a.brain.as_deref()).await?;
+    let evidence = parse_evidence(&a.evidence)?;
+
+    // The title gate runs UNDER the write mutex: two concurrent learns
+    // with the same title must serialize, not both pass.
+    let _guard = brain.write_lock().await;
+    if title_is_taken(&brain, &a.title).await? {
+        return Err(refuse(format!(
+            "a current record titled {:?} already exists in {brain_name:?} — relearn it instead",
+            a.title
+        )));
+    }
+
+    let embedded = embed_chunks(state, &a.title, &a.body, kind).await?;
+    let entity_id = ulid::Ulid::new().to_string();
+    let version_id = ulid::Ulid::new().to_string();
+    let record = RecordRow {
+        entity_id: entity_id.clone(),
+        version_id: version_id.clone(),
+        rev: 0,
+        created_at: now_ts(),
+        kind: a.kind.clone(),
+        tier: tier.to_string(),
+        title: a.title.clone(),
+        body: a.body.clone(),
+        topics: a.topics.clone(),
+        tags: a.tags.clone(),
+        confidence: a.confidence.unwrap_or(0.7).clamp(0.0, 1.0),
+        needs_evidence: evidence_unmet(kind, &evidence),
+        evidence: serde_json::to_string(&evidence).map_err(|e| refuse(e.to_string()))?,
+        links: a.links.clone(),
+        origin: origin_json(state, session_id),
+        tombstone: false,
+        reason: None,
+    };
+    let chunks = build_chunk_rows(&record, embedded);
+    let meta = brain_store::publish(&brain.partition, &brain.knowledge, record, chunks).await?;
+    Ok(json!({
+        "ref": record_ref(&brain_name, &entity_id),
+        "rev": meta.rev,
+        "version_id": version_id,
+    }))
+}
+
+fn build_chunk_rows(record: &RecordRow, embedded: Vec<EmbeddedChunk>) -> Vec<ChunkRow> {
+    embedded
+        .into_iter()
+        .map(|(c, dense, colbert, colbert_tokens)| ChunkRow {
+            version_id: record.version_id.clone(),
+            entity_id: record.entity_id.clone(),
+            chunk_index: c.index as i32,
+            breadcrumb: c.breadcrumb,
+            text: c.text,
+            dense,
+            colbert,
+            colbert_tokens,
+            created_at: record.created_at.clone(),
+            tier: record.tier.clone(),
+            kind: record.kind.clone(),
+            topics: vec![], // publish owns denormalization
+            tags: vec![],
+            confidence: record.confidence,
+        })
+        .collect()
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RelearnChanges {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    topics: Option<Vec<String>>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    confidence: Option<f32>,
+    #[serde(default)]
+    /// Typed evidence entries (replaces the inherited evidence).
+    evidence: Option<Value>,
+    #[serde(default)]
+    /// [rel, brain:entity_id] pairs.
+    links: Option<Vec<(String, String)>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RelearnArgs {
+    /// brain:entity pointer.
+    r#ref: String,
+    #[serde(default)]
+    /// A revision (with reason).
+    changes: Option<RelearnChanges>,
+    #[serde(default)]
+    /// Why this revision exists (required with changes).
+    reason: Option<String>,
+    #[serde(default)]
+    /// used | misleading | stale — a feedback event instead of a revision.
+    outcome: Option<String>,
+}
+
+pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
+    let a: RelearnArgs = parse_args(args)?;
+    let Pointer::Record {
+        brain: brain_name,
+        entity,
+    } = parse_ref(state, &a.r#ref)?
+    else {
+        return Err(refuse("relearn takes a record ref (brain:entity)"));
+    };
+    let brain = state.brain(&brain_name).await?;
+
+    match (&a.changes, &a.outcome) {
+        (Some(_), Some(_)) => Err(refuse(
+            "pass changes (revision) OR outcome (feedback), not both",
+        )),
+        (None, None) => Err(refuse("pass changes (revision) or outcome (feedback)")),
+        (None, Some(outcome)) => {
+            let outcome: brain_store::Outcome = outcome.parse()?;
+            // Feedback targets a live entity; resolve to refuse dangling refs.
+            brain
+                .partition
+                .resolve(&entity)?
+                .filter(|s| !s.tombstoned)
+                .ok_or_else(|| refuse(format!("no live record {entity:?} in {brain_name:?}")))?;
+            brain.partition.record_feedback(
+                &entity,
+                outcome,
+                &origin_json(state, session_id),
+                None,
+            )?;
+            Ok(json!({ "ref": a.r#ref, "outcome": outcome.to_string() }))
+        }
+        (Some(changes), None) => {
+            let reason = a
+                .reason
+                .as_deref()
+                .filter(|r| !r.trim().is_empty())
+                .ok_or_else(|| refuse("a revision requires a reason"))?;
+            // Lock BEFORE reading the current version: overlapping
+            // revisions (or a forget) must serialize, or the later
+            // publication silently discards the earlier one — v0's
+            // find->mutate->apply lesson, kept.
+            let _guard = brain.write_lock().await;
+            let shadow = brain
+                .partition
+                .resolve(&entity)?
+                .filter(|s| !s.tombstoned)
+                .ok_or_else(|| refuse(format!("no live record {entity:?} in {brain_name:?}")))?;
+            let rows = brain
+                .knowledge
+                .fetch_records(std::slice::from_ref(&shadow.current_version_id))
+                .await?;
+            let current = rows
+                .first()
+                .ok_or_else(|| refuse(format!("version {} vanished", shadow.current_version_id)))?;
+
+            let mut next = current.clone();
+            next.version_id = ulid::Ulid::new().to_string();
+            next.created_at = now_ts();
+            next.origin = origin_json(state, session_id);
+            next.reason = Some(reason.to_string());
+            if let Some(t) = &changes.title {
+                // A rename is a new current title: same dup-gate as learn.
+                if t != &current.title && title_is_taken(&brain, t).await? {
+                    return Err(refuse(format!(
+                        "a current record titled {t:?} already exists in {brain_name:?}"
+                    )));
+                }
+                next.title = t.clone();
+            }
+            if let Some(b) = &changes.body {
+                next.body = b.clone();
+            }
+            if let Some(t) = &changes.topics {
+                next.topics = t.clone();
+            }
+            if let Some(t) = &changes.tags {
+                next.tags = t.clone();
+            }
+            if let Some(c) = changes.confidence {
+                next.confidence = c.clamp(0.0, 1.0);
+            }
+            if let Some(e) = &changes.evidence {
+                let typed = parse_evidence(&Some(e.clone()))?;
+                next.evidence =
+                    serde_json::to_string(&typed).map_err(|er| refuse(er.to_string()))?;
+            }
+            if let Some(l) = &changes.links {
+                next.links = l.clone();
+            }
+
+            let kind = parse_kind(&next.kind)?;
+            // needs_evidence is DERIVED: recompute it from the revision's
+            // actual evidence, never copy it from the prior version. The
+            // inherited evidence must PARSE — a stored blob that doesn't
+            // is refused, not silently replaced with "no evidence" (which
+            // would launder a malformed row into a clean-looking one).
+            let typed: Vec<brain_core::record::Evidence> = serde_json::from_str(&next.evidence)
+                .map_err(|e| {
+                    refuse(format!(
+                        "stored evidence on {} is malformed ({e}); pass changes.evidence to replace it",
+                        a.r#ref
+                    ))
+                })?;
+            next.needs_evidence = evidence_unmet(kind, &typed);
+            let embedded = embed_chunks(state, &next.title, &next.body, kind).await?;
+            let chunks = build_chunk_rows(&next, embedded);
+            let meta =
+                brain_store::publish(&brain.partition, &brain.knowledge, next, chunks).await?;
+            Ok(json!({ "ref": a.r#ref, "rev": meta.rev }))
+        }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ForgetArgs {
+    /// brain:entity pointer.
+    r#ref: String,
+    /// Why.
+    reason: String,
+    #[serde(default)]
+    /// Record a durable drop intent (compaction performs the physical drop).
+    hard: bool,
+}
+
+pub async fn forget(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
+    let a: ForgetArgs = parse_args(args)?;
+    if a.reason.trim().is_empty() {
+        return Err(refuse("forget requires a reason"));
+    }
+    let Pointer::Record {
+        brain: brain_name,
+        entity,
+    } = parse_ref(state, &a.r#ref)?
+    else {
+        return Err(refuse("forget takes a record ref (brain:entity)"));
+    };
+    let brain = state.brain(&brain_name).await?;
+    // Lock before resolve: a forget racing a relearn must serialize, or a
+    // late revision could resurrect the entity after this tombstone.
+    let _guard = brain.write_lock().await;
+    let shadow = brain
+        .partition
+        .resolve(&entity)?
+        .ok_or_else(|| refuse(format!("no record {entity:?} in {brain_name:?}")))?;
+    if shadow.tombstoned {
+        if a.hard {
+            // Retry path: the soft half already landed (an earlier soft
+            // forget, or a crash after publish lost the marker) — only
+            // the durable hard intent is missing.
+            brain.partition.mark_hard_forget(&entity)?;
+            return Ok(json!({
+                "ref": a.r#ref, "tombstoned": true, "hard": true, "already_tombstoned": true,
+            }));
+        }
+        return Err(refuse(format!(
+            "record {entity:?} in {brain_name:?} is already tombstoned"
+        )));
+    }
+    let rows = brain
+        .knowledge
+        .fetch_records(std::slice::from_ref(&shadow.current_version_id))
+        .await?;
+    let current = rows
+        .first()
+        .ok_or_else(|| refuse(format!("version {} vanished", shadow.current_version_id)))?;
+
+    let mut tomb = current.clone();
+    tomb.version_id = ulid::Ulid::new().to_string();
+    tomb.created_at = now_ts();
+    tomb.origin = origin_json(state, session_id);
+    tomb.tombstone = true;
+    tomb.reason = Some(a.reason.clone());
+    tomb.links = vec![];
+
+    if a.hard {
+        // Durable intent, marked BEFORE the tombstone publishes: a crash
+        // between the two can only leave an intent on a live entity, which
+        // heal rolls back (§4) — the reverse order could lose a hard
+        // request the caller was told succeeded. Compaction performs the
+        // physical drop and clears the marker.
+        brain.partition.mark_hard_forget(&entity)?;
+    }
+    if let Err(e) = brain_store::publish(&brain.partition, &brain.knowledge, tomb, vec![]).await {
+        if a.hard {
+            if let Err(c) = brain.partition.clear_hard_forget(&entity) {
+                tracing::warn!(error = %c, entity, "could not roll back hard-forget intent; heal will");
+            }
+        }
+        return Err(e.into());
+    }
+    Ok(json!({ "ref": a.r#ref, "tombstoned": true, "hard": a.hard }))
+}

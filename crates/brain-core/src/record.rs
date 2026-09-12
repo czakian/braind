@@ -117,7 +117,12 @@ impl Kind {
             Kind::Fact => KindSemantics {
                 decay_half_life: Some(days(90)),
                 auto_prunable: true,
-                evidence_contract: &[EvidenceType::File, EvidenceType::Url, EvidenceType::Command],
+                evidence_contract: &[
+                    EvidenceType::File,
+                    EvidenceType::Url,
+                    EvidenceType::Command,
+                    EvidenceType::Record,
+                ],
                 compaction_ttl: None,
                 flagged_raw: false,
             },
@@ -131,14 +136,20 @@ impl Kind {
             Kind::Insight => KindSemantics {
                 decay_half_life: Some(days(90)),
                 auto_prunable: true,
-                evidence_contract: &[EvidenceType::File, EvidenceType::Url, EvidenceType::Command],
+                // A summary is grounded in the snippets it distills (§8.5).
+                evidence_contract: &[
+                    EvidenceType::File,
+                    EvidenceType::Url,
+                    EvidenceType::Command,
+                    EvidenceType::Record,
+                ],
                 compaction_ttl: None,
                 flagged_raw: false,
             },
             Kind::Decision => KindSemantics {
                 decay_half_life: None,
                 auto_prunable: false,
-                evidence_contract: &[EvidenceType::File, EvidenceType::Url],
+                evidence_contract: &[EvidenceType::File, EvidenceType::Url, EvidenceType::Record],
                 compaction_ttl: None,
                 flagged_raw: false,
             },
@@ -152,7 +163,12 @@ impl Kind {
             Kind::Episode => KindSemantics {
                 decay_half_life: Some(days(30)),
                 auto_prunable: true,
-                evidence_contract: &[EvidenceType::File, EvidenceType::Url, EvidenceType::Command],
+                evidence_contract: &[
+                    EvidenceType::File,
+                    EvidenceType::Url,
+                    EvidenceType::Command,
+                    EvidenceType::Record,
+                ],
                 compaction_ttl: Some(days(30)),
                 flagged_raw: false,
             },
@@ -251,6 +267,24 @@ pub enum EvidenceType {
     /// Session-transcript provenance (hooks §10.1, dream §12.6). Records
     /// carrying it are host-only by default in repo exports (§11.2).
     Transcript,
+    /// A pointer into a brain (DESIGN-v1 §8.5): a record, a chunk range
+    /// (`brain:entity#40-88` — how a chapter summary is grounded in its
+    /// snippets), or a row. Must resolve at write time.
+    Record,
+}
+
+impl EvidenceType {
+    /// The wire name (the serde `snake_case` form).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EvidenceType::File => "file",
+            EvidenceType::Command => "command",
+            EvidenceType::Url => "url",
+            EvidenceType::Notebook => "notebook",
+            EvidenceType::Transcript => "transcript",
+            EvidenceType::Record => "record",
+        }
+    }
 }
 
 /// Typed dependency edge to another fragment, possibly in another brain

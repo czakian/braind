@@ -9,6 +9,7 @@ pub mod error;
 pub mod name;
 pub mod pointer;
 pub mod record;
+pub mod standards;
 
 pub use error::{BrainError, Result};
 pub use name::{BrainName, HostOrigin, NameSpec};

@@ -222,7 +222,7 @@ impl Partition {
         p.write_manifest(manifest)?;
         // A freshly created partition is, definitionally, on the current
         // chunk denorm format.
-        p.set_chunk_format(crate::knowledge::CHUNK_FORMAT)?;
+        p.set_knowledge_format(crate::knowledge::KNOWLEDGE_FORMAT)?;
         Ok(p)
     }
 
@@ -693,16 +693,16 @@ impl Partition {
     /// The chunk-table denorm format this partition was written with
     /// (DESIGN-v1 §5): bumped whenever the pushdown denorm changes shape;
     /// a stale format means `braind reembed` must rebuild the chunk table.
-    pub fn chunk_format(&self) -> Result<Option<i32>> {
-        self.manifest_get("chunk_format")?
+    pub fn knowledge_format(&self) -> Result<Option<i32>> {
+        self.manifest_get("knowledge_format")?
             .filter(|v| !v.is_empty())
             .map(|v| v.parse())
             .transpose()
-            .map_err(|e| self.invalid(format!("chunk_format: {e}")))
+            .map_err(|e| self.invalid(format!("knowledge_format: {e}")))
     }
 
-    pub fn set_chunk_format(&self, v: i32) -> Result<()> {
-        self.manifest_set("chunk_format", &v.to_string())
+    pub fn set_knowledge_format(&self, v: i32) -> Result<()> {
+        self.manifest_set("knowledge_format", &v.to_string())
     }
 
     /// Record a durable hard-forget intent (§8): compaction performs the

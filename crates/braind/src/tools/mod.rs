@@ -125,11 +125,74 @@ fn parse_evidence(v: &Option<Value>) -> Result<Vec<brain_core::record::Evidence>
     }
 }
 
-/// The kind's evidence contract is satisfied by any one entry of an
-/// allowed type; an empty contract never flags.
-fn evidence_unmet(kind: Kind, evidence: &[brain_core::record::Evidence]) -> bool {
-    let contract = kind.semantics().evidence_contract;
-    !contract.is_empty() && !evidence.iter().any(|e| contract.contains(&e.etype))
+/// Apply the data standards (§8.4) to a record's stable parts: hard
+/// violations refuse; the verdict carries `needs_evidence` and the
+/// `record` pointers to resolve.
+fn check_standards(
+    kind: Kind,
+    body: &str,
+    evidence: &[brain_core::record::Evidence],
+    strict: bool,
+) -> Result<brain_core::standards::Verdict> {
+    brain_core::standards::check(
+        kind,
+        body,
+        evidence,
+        brain_core::standards::Policy { strict },
+    )
+    .map_err(|v| refuse(v.to_string()))
+}
+
+/// `record` evidence must RESOLVE (§8.4): the entity is live, a chunk
+/// range is in bounds, a row exists. The daemon checks the citations are
+/// real; an agent that skipped the reading has nothing valid to cite.
+async fn resolve_record_evidence(state: &AppState, pointers: &[(usize, Pointer)]) -> Result<()> {
+    for (index, p) in pointers {
+        let brain_name = p.brain().localize(&state.origin);
+        let brain = state
+            .brain(&brain_name)
+            .await
+            .map_err(|e| refuse(format!("evidence[{index}] {p}: {e}")))?;
+        match p {
+            Pointer::Record { entity, .. } | Pointer::Chunk { entity, .. } => {
+                let shadow = brain
+                    .partition
+                    .resolve(entity)?
+                    .filter(|s| !s.tombstoned)
+                    .ok_or_else(|| refuse(format!("evidence[{index}] {p}: no live record")))?;
+                if let Pointer::Chunk { range, .. } = p {
+                    let n = brain
+                        .knowledge
+                        .version_chunk_count(&shadow.current_version_id)
+                        .await? as u32;
+                    if range.end >= n {
+                        return Err(refuse(format!(
+                            "evidence[{index}] {p}: chunk range out of bounds (record has {n} chunks)"
+                        )));
+                    }
+                }
+            }
+            Pointer::Row {
+                collection, key, ..
+            } => {
+                let exists = if collection == brain_store::collections::ITEMS {
+                    key.parse::<i64>()
+                        .ok()
+                        .is_some_and(|id| brain.partition.ledger().get(id).is_ok())
+                } else {
+                    brain
+                        .partition
+                        .collections()
+                        .get(collection, key)?
+                        .is_some()
+                };
+                if !exists {
+                    return Err(refuse(format!("evidence[{index}] {p}: no such row")));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn origin_json(state: &AppState, session_id: &str) -> String {

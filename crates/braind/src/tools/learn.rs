@@ -57,6 +57,9 @@ struct LearnArgs {
     #[serde(default)]
     /// seed | learned
     tier: Option<String>,
+    #[serde(default)]
+    /// Data standards (§8.4): an unmet evidence contract REFUSES instead of flagging needs_evidence (create-brain and corpus import run strict).
+    strict: Option<bool>,
 }
 
 /// One embedded chunk ready for a ChunkRow: (chunk, dense-or-None,
@@ -132,6 +135,8 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
     let session = state.session(session_id);
     let (brain_name, brain) = write_target(state, &session, a.brain.as_deref()).await?;
     let evidence = parse_evidence(&a.evidence)?;
+    let verdict = check_standards(kind, &a.body, &evidence, a.strict.unwrap_or(false))?;
+    resolve_record_evidence(state, &verdict.record_pointers).await?;
 
     // The title gate runs UNDER the write mutex: two concurrent learns
     // with the same title must serialize, not both pass.
@@ -158,7 +163,7 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
         topics: a.topics.clone(),
         tags: a.tags.clone(),
         confidence: a.confidence.unwrap_or(0.7).clamp(0.0, 1.0),
-        needs_evidence: evidence_unmet(kind, &evidence),
+        needs_evidence: verdict.needs_evidence,
         evidence: serde_json::to_string(&evidence).map_err(|e| refuse(e.to_string()))?,
         links: a.links.clone(),
         origin: origin_json(state, session_id),
@@ -231,6 +236,9 @@ struct RelearnArgs {
     #[serde(default)]
     /// used | misleading | stale — a feedback event instead of a revision.
     outcome: Option<String>,
+    #[serde(default)]
+    /// Data standards (§8.4): an unmet evidence contract on the revision REFUSES instead of flagging.
+    strict: Option<bool>,
 }
 
 pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
@@ -337,7 +345,9 @@ pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<
                         a.r#ref
                     ))
                 })?;
-            next.needs_evidence = evidence_unmet(kind, &typed);
+            let verdict = check_standards(kind, &next.body, &typed, a.strict.unwrap_or(false))?;
+            resolve_record_evidence(state, &verdict.record_pointers).await?;
+            next.needs_evidence = verdict.needs_evidence;
             let embedded = embed_chunks(state, &next.title, &next.body, kind).await?;
             let chunks = build_chunk_rows(&next, embedded);
             let meta =

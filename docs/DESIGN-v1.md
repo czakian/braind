@@ -245,6 +245,14 @@ deleted whenever the projected text re-embeds:
 | description_hash | string | re-embed only when the description changes; envelope assembly cross-checks it as a residual staleness guard |
 | embedded_at | timestamp | |
 
+**Knowledge format stamp.** The manifest carries `knowledge_format`
+(this build: 3 — nullable matrices, `row_ref`, ancestor-expanded topics),
+covering what column shapes cannot: the semantics of what is stored.
+`heal` refuses a stale stamp at open (`KnowledgeSchemaBehind`; the rebuild
+path is `braind reembed`), and `Knowledge::open_or_create` refuses tables
+whose columns predate this build. Pre-launch there is no in-place
+migration of the Lance tables.
+
 Search mode: **flat scan** until a partition exceeds ~50k chunks (v0's §4
 stance held: exact brute force is design-conformant at this scale), then a
 Lance IVF index built at compaction time. Embedding failure isolation
@@ -628,17 +636,23 @@ thing. The routing test, repeated in the tool descriptions every session:
 The daemon enforces the mechanical edge of this — loud refusals, as
 everywhere:
 
-- **Body cap** for non-`source` kinds: learned records stay
-  paragraph-sized (on the order of the chunk size). Long material is
-  ingested as a source and summarized, never pasted into a fact. This also
-  stops state being smuggled into facts; closed status vocabularies stop
-  facts being smuggled into state.
-- **Evidence contracts** exist per kind and today only *flag*
-  (`needs_evidence`). `learn {strict: true}` refuses instead; `/create-brain`
-  and `corpus import` always run strict. Ordinary session learns keep the
-  flag — an agent may store a hypothesis at low confidence.
-- **Pointers must resolve**: `record` evidence names an existing entity
-  and an in-bounds range; file evidence carries its content hash.
+- **Body cap** for non-`source` kinds (600 tokens — two chunks' worth):
+  learned records stay paragraph-sized. Long material is ingested as a
+  source and summarized, never pasted into a fact. This also stops state
+  being smuggled into facts; closed status vocabularies stop facts being
+  smuggled into state.
+- **Evidence contracts** exist per kind and by default *flag*
+  (`needs_evidence`). `learn {strict: true}` / `relearn {strict: true}`
+  refuse instead; `/create-brain` and `corpus import` always run strict.
+  Ordinary session learns keep the flag — an agent may store a hypothesis
+  at low confidence. `record` evidence satisfies the contracts of the
+  kinds grounded in sources (fact, insight, decision, episode); procedures
+  and skills still owe a runnable `command`.
+- **Pointers must resolve**: `record` evidence parses as a pointer
+  (`brain_core::standards` checks the shape) and the daemon resolves it —
+  a live entity, an in-bounds chunk range, an existing row; file evidence
+  carries its content hash (`path@sha`, ≥ 6 hex digits). The checks live
+  in `brain_core::standards::check`, shared by every write path.
 - **Verbatim-overlap warning** (open item, heuristic): a body that is
   mostly a copy of its cited snippets is flagged as "not a synthesis".
 

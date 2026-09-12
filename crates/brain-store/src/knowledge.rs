@@ -32,7 +32,7 @@ use crate::partition::{Partition, VersionMeta};
 /// are derived data, so the migration path for a stale format is
 /// `braind reembed` — the rebuilder that owns an encoder — never an
 /// in-place rewrite that could lose vectors on a crash.
-pub const CHUNK_FORMAT: i32 = 2;
+pub const KNOWLEDGE_FORMAT: i32 = 3;
 
 /// One record version, as stored in `records` (DESIGN-v1 §5).
 #[derive(Debug, Clone, PartialEq)]
@@ -1198,17 +1198,23 @@ pub async fn heal(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
     // current; a populated one on an older format keeps working but its
     // pre-upgrade rows can miss the newer pushdown predicates — warn and
     // direct to the rebuilder instead of attempting a lossy in-place fix.
-    match partition.chunk_format()? {
-        Some(v) if v == CHUNK_FORMAT => {}
+    // The knowledge FORMAT stamp covers what the column shapes cannot: the
+    // semantics of what is stored (denormalized topics, f16 matrices, the
+    // row_ref scheme). A stale stamp refuses at open (pre-launch: no
+    // in-place migration; `braind reembed` is the rebuild path).
+    match partition.knowledge_format()? {
+        Some(v) if v == KNOWLEDGE_FORMAT => {}
         None if knowledge.record_count().await? == 0 => {
-            partition.set_chunk_format(CHUNK_FORMAT)?;
+            partition.set_knowledge_format(KNOWLEDGE_FORMAT)?;
         }
         stored => {
-            tracing::warn!(
-                ?stored,
-                current = CHUNK_FORMAT,
-                "chunk denorm format is stale; run `braind reembed` — newer search predicates (e.g. topic subtrees) may miss pre-upgrade rows until then"
-            );
+            return Err(StoreError::KnowledgeSchemaBehind {
+                path: partition.lance_dir().display().to_string(),
+                detail: format!(
+                    "knowledge_format {} (this build writes {KNOWLEDGE_FORMAT}); run `braind reembed`",
+                    stored.map_or("unset".to_string(), |v| v.to_string())
+                ),
+            });
         }
     }
     Ok(())
@@ -1523,11 +1529,14 @@ mod tests {
         );
 
         // Fresh-partition format stamping happened along the way; a stale
-        // stamp survives heal (warn-only — reembed is the migration path).
-        assert_eq!(p.chunk_format().unwrap(), Some(CHUNK_FORMAT));
-        p.set_chunk_format(1).unwrap();
-        heal(&p, &k).await.unwrap();
-        assert_eq!(p.chunk_format().unwrap(), Some(1));
+        // stamp REFUSES at heal (reembed is the rebuild path).
+        assert_eq!(p.knowledge_format().unwrap(), Some(KNOWLEDGE_FORMAT));
+        p.set_knowledge_format(1).unwrap();
+        let err = heal(&p, &k).await.unwrap_err();
+        assert!(
+            matches!(err, StoreError::KnowledgeSchemaBehind { ref detail, .. } if detail.contains("reembed")),
+            "{err}"
+        );
     }
 
     #[tokio::test]

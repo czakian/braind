@@ -2093,6 +2093,165 @@ async fn tools_list_serves_schemas_derived_from_the_arg_structs() {
     assert!(msg.contains("unknown field"), "{msg}");
 }
 
+// ── Step 6 of the refactor: data standards ──────────────────────────────
+
+#[tokio::test]
+async fn data_standards_are_enforced_at_learn_and_relearn() {
+    let h = harness();
+    let s = "standards";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["book"], "create": true, "write": "book" }),
+    )
+    .await;
+
+    // Body cap: a fact the size of a chapter refuses; a source does not.
+    let long = "word ".repeat(1500);
+    let msg = call_err(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "too long", "kind": "fact", "body": long }),
+    )
+    .await;
+    assert!(msg.contains("capped"), "{msg}");
+    let src = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "the book", "kind": "source", "body": BOOK }),
+    )
+    .await;
+    let src_ref = src["ref"].as_str().unwrap().to_string();
+
+    // Contracts flag by default and refuse under strict.
+    let flagged = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "hunch", "kind": "fact", "body": "an ungrounded hunch" }),
+    )
+    .await;
+    let rec = call(&h, s, "think", json!({ "ref": flagged["ref"] })).await;
+    assert_eq!(rec["needs_evidence"], true);
+    let msg = call_err(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "strict hunch", "kind": "fact", "body": "an ungrounded hunch", "strict": true }),
+    )
+    .await;
+    assert!(msg.contains("evidence contract unmet"), "{msg}");
+
+    // File evidence needs a hash; record evidence must be a pointer that
+    // RESOLVES — a live entity, an in-range chunk span.
+    let msg = call_err(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "unhashed", "kind": "fact", "body": "x",
+                "evidence": [{ "type": "file", "ref": "src/lib.rs" }] }),
+    )
+    .await;
+    assert!(msg.contains("path@sha"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "dangling", "kind": "insight", "body": "x",
+                "evidence": [{ "type": "record", "ref": "book:01ARZ3NDEKTSV4RRFFQ69G5FAV" }] }),
+    )
+    .await;
+    assert!(msg.contains("no live record"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "overreach", "kind": "insight", "body": "x",
+                "evidence": [{ "type": "record", "ref": format!("{src_ref}#0-99") }] }),
+    )
+    .await;
+    assert!(msg.contains("out of bounds"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "malformed", "kind": "insight", "body": "x",
+                "evidence": [{ "type": "record", "ref": "not a pointer" }] }),
+    )
+    .await;
+    assert!(msg.contains("must be a pointer"), "{msg}");
+
+    // A chapter summary grounded in its snippets: the summary hierarchy.
+    let summary = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "chapter one summary", "kind": "insight",
+                "body": "chapter one covers the lock, sessions, and appends",
+                "evidence": [{ "type": "record", "ref": format!("{src_ref}#0-2") }],
+                "strict": true }),
+    )
+    .await;
+    let rec = call(&h, s, "think", json!({ "ref": summary["ref"] })).await;
+    assert_eq!(rec["needs_evidence"], false);
+    assert_eq!(rec["evidence"][0]["type"], "record");
+
+    // Row evidence resolves against the exact plane too.
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/p"], "create": true }),
+    )
+    .await;
+    let item = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/p", "op": "add", "item_type": "task", "title": "t" }),
+    )
+    .await;
+    let id = item["id"].as_i64().unwrap();
+    call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "about a task", "kind": "insight", "body": "x",
+                "evidence": [{ "type": "record", "ref": format!("plan/p:items:{id}") }] }),
+    )
+    .await;
+    let msg = call_err(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "about no task", "kind": "insight", "body": "x",
+                "evidence": [{ "type": "record", "ref": "plan/p:items:999" }] }),
+    )
+    .await;
+    assert!(msg.contains("no such row"), "{msg}");
+
+    // Relearn applies the same standards to the revision.
+    let msg = call_err(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": flagged["ref"], "reason": "bulk", "changes": { "body": "word ".repeat(1500) } }),
+    )
+    .await;
+    assert!(msg.contains("capped"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": flagged["ref"], "reason": "strict", "strict": true, "changes": { "body": "still ungrounded" } }),
+    )
+    .await;
+    assert!(msg.contains("evidence contract unmet"), "{msg}");
+}
+
 #[test]
 fn token_permissions_are_enforced_on_existing_files() {
     use std::os::unix::fs::PermissionsExt;

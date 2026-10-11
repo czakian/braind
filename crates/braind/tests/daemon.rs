@@ -712,7 +712,11 @@ async fn evidence_is_typed_and_needs_evidence_is_derived() {
         json!({ "title": "bad", "body": "b", "kind": "fact", "evidence": [{"weird": true}] }),
     )
     .await;
-    assert!(msg.contains("invalid evidence"), "{msg}");
+    // Typed at the argument layer now: the schema and the handler agree.
+    assert!(
+        msg.contains("invalid arguments") && msg.contains("weird"),
+        "{msg}"
+    );
 
     // A fact without evidence is flagged...
     let learned = call(
@@ -2250,6 +2254,132 @@ async fn data_standards_are_enforced_at_learn_and_relearn() {
     )
     .await;
     assert!(msg.contains("evidence contract unmet"), "{msg}");
+}
+
+#[tokio::test]
+async fn a_citation_cannot_be_tombstoned_between_resolution_and_publish() {
+    let h = harness();
+    let s = "race";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["book"], "create": true, "write": "book" }),
+    )
+    .await;
+    let src = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "the source", "kind": "source", "body": BOOK }),
+    )
+    .await;
+    let src_ref = src["ref"].as_str().unwrap().to_string();
+    let entity = src_ref.split_once(':').unwrap().1.to_string();
+    let brain = h
+        .state
+        .brain(&BrainName::parse("book").unwrap())
+        .await
+        .unwrap();
+
+    // Hold the brain's write lock (as a concurrent forget would), start a
+    // learn citing the source, tombstone the source INSIDE the window,
+    // then release. Resolution must happen after the lock, so the learn
+    // sees the tombstone and refuses — never publishes a dangling citation.
+    let guard = brain.write_lock().await;
+    let learn = call_err(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "summary of a vanishing source", "kind": "insight",
+                "body": "a summary", "strict": true,
+                "evidence": [{ "type": "record", "ref": format!("{src_ref}#0-1") }] }),
+    );
+    let forget = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let shadow = brain.partition.resolve(&entity).unwrap().unwrap();
+        let mut tomb = brain
+            .knowledge
+            .fetch_records(std::slice::from_ref(&shadow.current_version_id))
+            .await
+            .unwrap()
+            .remove(0);
+        tomb.version_id = "01ARZ3NDEKTSV4RRFFQ69G5FAZ".into();
+        tomb.tombstone = true;
+        tomb.links = vec![];
+        tomb.reason = Some("vanish".into());
+        brain_store::publish(&brain.partition, &brain.knowledge, tomb, vec![])
+            .await
+            .unwrap();
+        drop(guard);
+    };
+    let (msg, ()) = tokio::join!(learn, forget);
+    assert!(msg.contains("no live record"), "{msg}");
+}
+
+#[tokio::test]
+async fn citations_normalize_to_local_pointers_and_surface_as_backlinks() {
+    let h = harness();
+    let s = "ascent";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["book"], "create": true, "write": "book" }),
+    )
+    .await;
+    let src = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "the source", "kind": "source", "body": BOOK }),
+    )
+    .await;
+    let src_ref = src["ref"].as_str().unwrap().to_string();
+    // Cited by its CANONICAL name: stored (and indexed) in local form.
+    let summary = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "chapter one summary", "kind": "insight",
+                "body": "chapter one covers the host lock and the warm encoder",
+                "evidence": [{ "type": "record", "ref": format!("tester/testhost/{src_ref}#0-1") }] }),
+    )
+    .await;
+    let rec = call(
+        &h,
+        s,
+        "think",
+        json!({ "ref": summary["ref"], "view": "evidence" }),
+    )
+    .await;
+    assert_eq!(rec["evidence"][0]["ref"], format!("{src_ref}#0-1"));
+
+    // Ascent: a hit on the source carries the summary as a backlink.
+    let page = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "tombstone retires the entity without deleting history" }),
+    )
+    .await;
+    let hit = page["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["record"] == src_ref)
+        .expect("the source chunk is on the page");
+    let backlinks: Vec<(&str, &str)> = hit["leads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["kind"] == "backlink")
+        .map(|l| (l["target"].as_str().unwrap(), l["note"].as_str().unwrap()))
+        .collect();
+    assert!(
+        backlinks.contains(&(summary["ref"].as_str().unwrap(), "cites")),
+        "{backlinks:?}"
+    );
 }
 
 #[test]

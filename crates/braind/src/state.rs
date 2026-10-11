@@ -174,7 +174,7 @@ impl AppState {
     /// The shared handle for a brain, opening (and healing) it on first
     /// use. `name` is LOCAL (callers localize canonical names against
     /// `self.origin` first). Model-pin mismatches refuse at this seam
-    /// (§12: one model pin per host; the fix is `braind reembed`).
+    /// (§12: one model pin per host; the fix will be `braind reembed`, P6).
     pub async fn brain(&self, name: &BrainName) -> Result<Arc<OpenBrain>, StoreError> {
         if let Some(b) = self.open.read().await.get(name) {
             return Ok(b.clone());
@@ -200,7 +200,7 @@ impl AppState {
             return Err(StoreError::InvalidManifest {
                 path: dir.display().to_string(),
                 detail: format!(
-                    "model pin mismatch: partition has {}@{} dim {}, host pin is {}@{} dim {} — run `braind reembed {name}`",
+                    "model pin mismatch: partition has {}@{} dim {}, host pin is {}@{} dim {} — recreate {name} under the host model (`braind reembed` is not built yet; it lands with the CLI, P6)",
                     manifest.model,
                     manifest.model_revision,
                     manifest.model_dim,
@@ -219,8 +219,15 @@ impl AppState {
         // open — the brain stays readable and the next write retries.
         let projection_dirty = ProjectionDirty::default();
         match self.projector.reconcile(&partition, &knowledge).await {
-            Ok(0) => {}
-            Ok(n) => tracing::info!(brain = %name, changed = n, "reconciled item projections"),
+            Ok(r) => {
+                if r.changed > 0 {
+                    tracing::info!(brain = %name, changed = r.changed, "reconciled row projections");
+                }
+                if r.failed > 0 {
+                    tracing::warn!(brain = %name, failed = r.failed, "some row projections still deferred");
+                    projection_dirty.mark();
+                }
+            }
             Err(e) => {
                 tracing::warn!(brain = %name, error = %e, "projection reconcile failed at open; deferred");
                 projection_dirty.mark();

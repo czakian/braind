@@ -47,7 +47,7 @@ struct LearnArgs {
     tags: Vec<String>,
     #[serde(default)]
     /// Typed evidence entries.
-    evidence: Option<Value>,
+    evidence: Option<Vec<brain_core::record::Evidence>>,
     #[serde(default)]
     /// [rel, brain:entity_id] pairs.
     links: Vec<(String, String)>,
@@ -134,9 +134,10 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
     check_tier(tier)?;
     let session = state.session(session_id);
     let (brain_name, brain) = write_target(state, &session, a.brain.as_deref()).await?;
-    let evidence = parse_evidence(&a.evidence)?;
+    let mut evidence = a.evidence.clone().unwrap_or_default();
+    // The pure standards (cap, contract, pointer shape) refuse before any
+    // waiting; citation RESOLUTION waits for the lock below.
     let verdict = check_standards(kind, &a.body, &evidence, a.strict.unwrap_or(false))?;
-    resolve_record_evidence(state, &verdict.record_pointers).await?;
 
     // The title gate runs UNDER the write mutex: two concurrent learns
     // with the same title must serialize, not both pass.
@@ -147,6 +148,10 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
             a.title
         )));
     }
+    // Citations resolve INSIDE the critical section: a forget of a cited
+    // same-brain record serializes against this write, so a citation that
+    // passed is still live when the version publishes.
+    resolve_record_evidence(state, &mut evidence, &verdict.record_pointers).await?;
 
     let embedded = embed_chunks(state, &a.title, &a.body, kind).await?;
     let entity_id = ulid::Ulid::new().to_string();
@@ -216,7 +221,7 @@ struct RelearnChanges {
     confidence: Option<f32>,
     #[serde(default)]
     /// Typed evidence entries (replaces the inherited evidence).
-    evidence: Option<Value>,
+    evidence: Option<Vec<brain_core::record::Evidence>>,
     #[serde(default)]
     /// [rel, brain:entity_id] pairs.
     links: Option<Vec<(String, String)>>,
@@ -324,9 +329,7 @@ pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<
                 next.confidence = c.clamp(0.0, 1.0);
             }
             if let Some(e) = &changes.evidence {
-                let typed = parse_evidence(&Some(e.clone()))?;
-                next.evidence =
-                    serde_json::to_string(&typed).map_err(|er| refuse(er.to_string()))?;
+                next.evidence = serde_json::to_string(e).map_err(|er| refuse(er.to_string()))?;
             }
             if let Some(l) = &changes.links {
                 next.links = l.clone();
@@ -338,7 +341,7 @@ pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<
             // inherited evidence must PARSE — a stored blob that doesn't
             // is refused, not silently replaced with "no evidence" (which
             // would launder a malformed row into a clean-looking one).
-            let typed: Vec<brain_core::record::Evidence> = serde_json::from_str(&next.evidence)
+            let mut typed: Vec<brain_core::record::Evidence> = serde_json::from_str(&next.evidence)
                 .map_err(|e| {
                     refuse(format!(
                         "stored evidence on {} is malformed ({e}); pass changes.evidence to replace it",
@@ -346,7 +349,8 @@ pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<
                     ))
                 })?;
             let verdict = check_standards(kind, &next.body, &typed, a.strict.unwrap_or(false))?;
-            resolve_record_evidence(state, &verdict.record_pointers).await?;
+            resolve_record_evidence(state, &mut typed, &verdict.record_pointers).await?;
+            next.evidence = serde_json::to_string(&typed).map_err(|er| refuse(er.to_string()))?;
             next.needs_evidence = verdict.needs_evidence;
             let embedded = embed_chunks(state, &next.title, &next.body, kind).await?;
             let chunks = build_chunk_rows(&next, embedded);

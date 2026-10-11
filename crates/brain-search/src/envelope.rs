@@ -116,10 +116,17 @@ impl Envelope {
         matches!(self.payload, Payload::Row { .. })
     }
 
-    /// The budget charge: excerpt + structure + leads.
+    /// The budget charge: excerpt + structure + leads + any variable-size
+    /// payload (a row's inline fields are text the reader receives, so the
+    /// budget must count them).
     pub fn compute_cost(&self) -> usize {
+        let payload = match &self.payload {
+            Payload::Row { row, .. } => est_tokens(&row.to_string()),
+            Payload::Chunk { .. } => 0,
+        };
         est_tokens(&self.excerpt)
             + ENVELOPE_OVERHEAD_TOKENS
+            + payload
             + self.leads.iter().map(lead_cost).sum::<usize>()
     }
 }

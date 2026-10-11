@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 chrono.workspace = true
+schemars.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 ulid.workspace = true

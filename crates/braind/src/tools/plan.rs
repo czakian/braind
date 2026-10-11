@@ -100,10 +100,15 @@ async fn reconcile_if_dirty(state: &AppState, brain: &OpenBrain) {
         .reconcile(&brain.partition, &brain.knowledge)
         .await
     {
-        Ok(n) => {
-            tracing::info!(changed = n, "reconciled item projections");
+        Ok(r) if r.failed == 0 => {
+            tracing::info!(changed = r.changed, "reconciled row projections");
             brain.projection_dirty.clear();
         }
+        Ok(r) => tracing::warn!(
+            changed = r.changed,
+            failed = r.failed,
+            "reconcile left rows deferred; still dirty"
+        ),
         Err(e) => tracing::warn!(error = %e, "projection reconcile failed; still deferred"),
     }
 }

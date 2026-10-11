@@ -956,4 +956,123 @@ mod tests {
         );
         assert!(!resp.coverage.contains_key(&n("bb")));
     }
+
+    #[tokio::test]
+    async fn collection_rows_inline_only_unprojected_fields_charge_them_and_carry_backlinks() {
+        use crate::envelope::Payload;
+        use brain_store::{CollectionSchema, StateRow};
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+
+        let schema: CollectionSchema = serde_json::from_value(serde_json::json!({ "fields": [
+            { "name": "title", "kind": "string", "project": true },
+            { "name": "rationale", "kind": "text", "project": true },
+            { "name": "status", "kind": "string" },
+            { "name": "notes", "kind": "text" },
+        ]}))
+        .unwrap();
+        p.collections().declare("decisions", &schema, "").unwrap();
+        let body = serde_json::json!({
+            "title": "adopt lance for vectors",
+            "rationale": "columnar storage with versioned appends",
+            "status": "accepted",
+            "notes": "word ".repeat(400),
+        });
+        let doc = p
+            .collections()
+            .put("decisions", "adr-1", body.clone())
+            .unwrap();
+        let text = schema.projection_text(&doc.body).unwrap();
+        let dense = e
+            .embed_docs(std::slice::from_ref(&text))
+            .await
+            .unwrap()
+            .remove(0);
+        let mat = encoder_docs(&e, &text).await;
+        k.upsert_state_projection(&StateRow {
+            row_ref: "decisions:adr-1".into(),
+            text: text.clone(),
+            dense: Some(dense),
+            colbert: Some(colbert_to_f16_bytes(&mat)),
+            colbert_tokens: mat.tokens() as i32,
+            description_hash: crate::hash::content_hash(&text),
+            embedded_at: now_ts(),
+        })
+        .await
+        .unwrap();
+
+        // A record citing the row: its backlink rides the row envelope.
+        let mut cite = RecordRow {
+            entity_id: "e9".into(),
+            version_id: "v9".into(),
+            rev: 0,
+            created_at: now_ts(),
+            kind: "insight".into(),
+            tier: "learned".into(),
+            title: "why lance".into(),
+            body: "the decision record explains the storage choice".into(),
+            topics: vec![],
+            tags: vec![],
+            confidence: 0.7,
+            needs_evidence: false,
+            evidence: "[]".into(),
+            links: vec![],
+            origin: "{}".into(),
+            tombstone: false,
+            reason: None,
+        };
+        cite.evidence =
+            serde_json::json!([{ "type": "record", "ref": "b:decisions:adr-1" }]).to_string();
+        publish(&p, &k, cite, vec![]).await.unwrap();
+
+        let stores = [store(&p, &k)];
+        let resp = think(
+            &stores,
+            &e,
+            &e,
+            &ThinkArgs {
+                query: "adopt lance for vectors columnar storage".into(),
+                budget_tokens: Some(100_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let hit = resp
+            .results
+            .iter()
+            .find(|r| r.is_row())
+            .expect("the document is found through its projection");
+        let Payload::Row {
+            row,
+            projection_stale,
+            ..
+        } = &hit.payload
+        else {
+            unreachable!()
+        };
+        assert!(!projection_stale);
+        assert!(hit.excerpt.contains("adopt lance"));
+        // Projected fields live in the excerpt only; the rest inline.
+        assert!(
+            row.get("title").is_none() && row.get("rationale").is_none(),
+            "{row}"
+        );
+        assert_eq!(row["status"], "accepted");
+        assert!(row.get("notes").is_some());
+        // The inline payload is charged: the 400-word note alone dwarfs the
+        // fixed overhead.
+        assert!(
+            hit.cost >= brain_core::chunk::est_tokens(&row.to_string()),
+            "cost {} must include the row payload",
+            hit.cost
+        );
+        let back: Vec<(&str, &str)> = hit
+            .leads
+            .iter()
+            .map(|l| (l.kind, l.target.as_str()))
+            .collect();
+        assert!(back.contains(&("backlink", "b:e9")), "{back:?}");
+    }
 }

@@ -67,10 +67,41 @@ impl RecordRow {
             version_id: self.version_id.clone(),
             rev: self.rev,
             tombstone: self.tombstone,
-            links: self.links.clone(),
+            links: index_edges(&self.links, &self.evidence),
             topics: self.topics.clone(),
         }
     }
+}
+
+/// The rel under which a `record` evidence citation enters the link index.
+pub const CITES: &str = "cites";
+
+/// Every edge a version contributes to the link index: its explicit links
+/// plus one `cites` edge per `record` evidence citation (§8.5 ascent — a
+/// snippet's backlinks show the summaries grounded in it). A chunk-range
+/// citation indexes against its RECORD, since backlinks are looked up by
+/// record; a row citation indexes against the row. Malformed evidence
+/// contributes nothing (write paths refuse it before it is stored).
+pub fn index_edges(links: &[(String, String)], evidence_json: &str) -> Vec<(String, String)> {
+    let mut edges: Vec<(String, String)> = links.to_vec();
+    let Ok(evidence) = serde_json::from_str::<Vec<brain_core::record::Evidence>>(evidence_json)
+    else {
+        return edges;
+    };
+    for e in evidence {
+        if e.etype != brain_core::record::EvidenceType::Record {
+            continue;
+        }
+        let Ok(p) = brain_core::Pointer::parse(&e.reference) else {
+            continue;
+        };
+        let target = p.as_record().unwrap_or(p).to_string();
+        let edge = (CITES.to_string(), target);
+        if !edges.contains(&edge) {
+            edges.push(edge);
+        }
+    }
+    edges
 }
 
 /// One embedded chunk of a current version, as stored in `chunks`.
@@ -663,6 +694,7 @@ impl Knowledge {
             "tombstone",
             "links",
             "topics",
+            "evidence",
         ]));
         if let Some(p) = pred {
             query = query.only_if(p);
@@ -676,13 +708,16 @@ impl Knowledge {
             let tomb = column::<BooleanArray>(&batch, "tombstone")?;
             let links = column::<StringArray>(&batch, "links")?;
             let topics = column::<ListArray>(&batch, "topics")?;
+            let evidence = column::<StringArray>(&batch, "evidence")?;
             for i in 0..batch.num_rows() {
+                let explicit: Vec<(String, String)> =
+                    serde_json::from_str(links.value(i)).map_err(arrow_err)?;
                 out.push(VersionMeta {
                     entity_id: entity.value(i).to_string(),
                     version_id: version.value(i).to_string(),
                     rev: rev.value(i),
                     tombstone: tomb.value(i),
-                    links: serde_json::from_str(links.value(i)).map_err(arrow_err)?,
+                    links: index_edges(&explicit, evidence.value(i)),
                     topics: list_strings(topics, i)?,
                 });
             }
@@ -1211,7 +1246,7 @@ pub async fn heal(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
             return Err(StoreError::KnowledgeSchemaBehind {
                 path: partition.lance_dir().display().to_string(),
                 detail: format!(
-                    "knowledge_format {} (this build writes {KNOWLEDGE_FORMAT}); run `braind reembed`",
+                    "knowledge_format {} (this build writes {KNOWLEDGE_FORMAT}); recreate the partition — `braind reembed` is not built yet (it lands with the CLI, P6)",
                     stored.map_or("unset".to_string(), |v| v.to_string())
                 ),
             });
@@ -1534,7 +1569,7 @@ mod tests {
         p.set_knowledge_format(1).unwrap();
         let err = heal(&p, &k).await.unwrap_err();
         assert!(
-            matches!(err, StoreError::KnowledgeSchemaBehind { ref detail, .. } if detail.contains("reembed")),
+            matches!(err, StoreError::KnowledgeSchemaBehind { ref detail, .. } if detail.contains("recreate the partition")),
             "{err}"
         );
     }
@@ -1911,6 +1946,54 @@ mod tests {
             !p.resolve("e1").unwrap().unwrap().tombstoned,
             "heal never acts on an orphan intent"
         );
+    }
+
+    #[tokio::test]
+    async fn record_citations_index_as_backlinks_through_publish_rebuild_and_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        publish(
+            &p,
+            &k,
+            record("e1", "v1", "the book"),
+            vec![chunk("e1", "v1", 0)],
+        )
+        .await
+        .unwrap();
+        // A summary citing a chunk range of e1 (and, twice, the same record
+        // — one edge), plus a row, plus non-record evidence that must not
+        // index.
+        let mut summary = record("e2", "w1", "chapter summary");
+        summary.evidence = serde_json::json!([
+            { "type": "record", "ref": "b:e1#0-2" },
+            { "type": "record", "ref": "b:e1" },
+            { "type": "record", "ref": "plan/p:items:7" },
+            { "type": "url", "ref": "https://example.com" },
+        ])
+        .to_string();
+        publish(&p, &k, summary, vec![chunk("e2", "w1", 0)])
+            .await
+            .unwrap();
+        let cites = |to: &str| -> Vec<(String, String)> { p.backlinks(to).unwrap() };
+        assert_eq!(cites("b:e1"), vec![("e2".to_string(), CITES.to_string())]);
+        assert_eq!(
+            cites("plan/p:items:7"),
+            vec![("e2".to_string(), CITES.to_string())]
+        );
+        assert!(cites("https://example.com").is_empty());
+
+        // A full rebuild from the records scan derives the same edges.
+        let scan = k.scan_version_meta().await.unwrap();
+        p.rebuild_indexes(scan, None).unwrap();
+        assert_eq!(cites("b:e1"), vec![("e2".to_string(), CITES.to_string())]);
+
+        // A tombstone clears the citing entity's edges.
+        let mut tomb = record("e2", "w2", "gone");
+        tomb.tombstone = true;
+        tomb.links = vec![];
+        publish(&p, &k, tomb, vec![]).await.unwrap();
+        assert!(cites("b:e1").is_empty());
+        assert!(cites("plan/p:items:7").is_empty());
     }
 
     #[tokio::test]

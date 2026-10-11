@@ -11,7 +11,7 @@ use brain_store::{SearchSpec, StateHit, StoreError};
 use serde_json::{json, Value};
 
 use crate::bridge::{Bridge, FollowOpts, Found};
-use crate::envelope::{Envelope, Follow, Payload};
+use crate::envelope::{Envelope, Follow, Lead, Payload, MAX_BACKLINKS};
 use crate::error::{invalid, not_found, Result};
 use crate::hash::content_hash;
 use crate::think::AttachedBrain;
@@ -87,6 +87,14 @@ fn live_row(brain: &AttachedBrain<'_>, pointer: &Pointer) -> Result<Option<LiveR
         return Ok(None);
     };
     let projected_text = schema.projection_text(&doc.body);
+    // The excerpt carries the projected fields; the inline row carries the
+    // rest — never both (the budget counts each once).
+    let mut row = doc.body.clone();
+    if let Some(obj) = row.as_object_mut() {
+        for f in schema.fields.iter().filter(|f| f.project) {
+            obj.remove(&f.name);
+        }
+    }
     let title = doc
         .body
         .get("title")
@@ -98,9 +106,29 @@ fn live_row(brain: &AttachedBrain<'_>, pointer: &Pointer) -> Result<Option<LiveR
     Ok(Some(LiveRow {
         title,
         projected_text,
-        row: doc.body.clone(),
+        row,
         detail,
     }))
+}
+
+/// Records that cite this row (`record` evidence, §8.3), across every
+/// attached brain — the ascent from exact state to the knowledge about it.
+fn row_backlinks(stores: &[AttachedBrain<'_>], row: &Pointer) -> Result<Vec<Lead>> {
+    let target = row.to_string();
+    let mut leads = Vec::new();
+    'outer: for s in stores {
+        for (from_entity, rel) in s.partition.backlinks(&target)? {
+            if leads.len() >= MAX_BACKLINKS {
+                break 'outer;
+            }
+            leads.push(Lead {
+                kind: "backlink",
+                target: Pointer::record(s.brain.clone(), &from_entity).to_string(),
+                note: rel,
+            });
+        }
+    }
+    Ok(leads)
 }
 
 #[async_trait]
@@ -195,7 +223,7 @@ impl Bridge for RowBridge {
                 pointer: found.pointer.clone(),
                 views: VIEWS.to_vec(),
             },
-            leads: vec![],
+            leads: row_backlinks(stores, &found.pointer)?,
             payload: Payload::Row {
                 collection: collection.clone(),
                 key: key.clone(),

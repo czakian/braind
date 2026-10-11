@@ -83,14 +83,20 @@ fn parse_spec(state: &AppState, s: &str) -> Result<NameSpec> {
 /// A typed pointer (§8.2) with its brain localized.
 fn parse_ref(state: &AppState, r: &str) -> Result<Pointer> {
     let p = Pointer::parse(r).map_err(|e| refuse(e.to_string()))?;
+    Ok(localize_pointer(state, p))
+}
+
+/// The same pointer addressed locally: a canonical `user/host/brain`
+/// prefix naming THIS host is stripped (§2).
+fn localize_pointer(state: &AppState, p: Pointer) -> Pointer {
     let brain = p.brain().localize(&state.origin);
-    Ok(match p {
+    match p {
         Pointer::Record { entity, .. } => Pointer::record(brain, entity),
         Pointer::Chunk { entity, range, .. } => Pointer::chunk(brain, entity, range),
         Pointer::Row {
             collection, key, ..
         } => Pointer::row(brain, collection, key),
-    })
+    }
 }
 
 /// The record pointer a tool response echoes for an entity.
@@ -115,16 +121,6 @@ fn check_tier(tier: &str) -> Result<()> {
     }
 }
 
-/// Evidence is TYPED (§3.3): malformed entries refuse loudly rather than
-/// silently counting as grounding.
-fn parse_evidence(v: &Option<Value>) -> Result<Vec<brain_core::record::Evidence>> {
-    match v {
-        None => Ok(vec![]),
-        Some(val) => serde_json::from_value(val.clone())
-            .map_err(|e| refuse(format!("invalid evidence: {e}"))),
-    }
-}
-
 /// Apply the data standards (§8.4) to a record's stable parts: hard
 /// violations refuse; the verdict carries `needs_evidence` and the
 /// `record` pointers to resolve.
@@ -146,9 +142,20 @@ fn check_standards(
 /// `record` evidence must RESOLVE (§8.4): the entity is live, a chunk
 /// range is in bounds, a row exists. The daemon checks the citations are
 /// real; an agent that skipped the reading has nothing valid to cite.
-async fn resolve_record_evidence(state: &AppState, pointers: &[(usize, Pointer)]) -> Result<()> {
+/// Each resolved reference is rewritten to its LOCAL pointer form, so the
+/// link index (which derives `cites` edges from it) and backlink lookups
+/// agree on one spelling. Callers hold the writing brain's lock: a
+/// same-brain forget cannot slip in between this check and the publish.
+async fn resolve_record_evidence(
+    state: &AppState,
+    evidence: &mut [brain_core::record::Evidence],
+    pointers: &[(usize, Pointer)],
+) -> Result<()> {
     for (index, p) in pointers {
-        let brain_name = p.brain().localize(&state.origin);
+        let local = localize_pointer(state, p.clone());
+        evidence[*index].reference = local.to_string();
+        let p = &local;
+        let brain_name = p.brain().clone();
         let brain = state
             .brain(&brain_name)
             .await
@@ -418,6 +425,48 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("fact | procedure"));
+        // Evidence is advertised with the exact shape the handler accepts:
+        // an array of closed objects with `type` from the closed vocabulary.
+        for (tool, path) in [
+            ("learn", "/properties/evidence"),
+            ("relearn", "/properties/changes/properties/evidence"),
+        ] {
+            let s = (tools.iter().find(|t| t.name == tool).unwrap().schema)();
+            let ev = s.pointer(path).unwrap_or_else(|| panic!("{tool}: {s}"));
+            let ty = ev["type"].clone();
+            assert!(
+                ty == "array" || ty == serde_json::json!(["array", "null"]),
+                "{tool}: {ev}"
+            );
+            let item = &ev["items"];
+            assert_eq!(item["additionalProperties"], false, "{tool}: {item}");
+            let mut req: Vec<&str> = item["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            req.sort();
+            assert_eq!(req, ["ref", "type"], "{tool}");
+            // Variants with doc comments render as `oneOf` of consts; plain
+            // ones as an `enum` — collect the closed vocabulary from both.
+            let ty = &item["properties"]["type"];
+            let mut kinds: Vec<String> = Vec::new();
+            for alt in ty["oneOf"].as_array().into_iter().flatten().chain([ty]) {
+                if let Some(c) = alt["const"].as_str() {
+                    kinds.push(c.to_string());
+                }
+                for e in alt["enum"].as_array().into_iter().flatten() {
+                    kinds.push(e.as_str().unwrap().to_string());
+                }
+            }
+            kinds.sort();
+            assert_eq!(
+                kinds,
+                ["command", "file", "notebook", "record", "transcript", "url"],
+                "{tool}: {ty}"
+            );
+        }
         let think = (tools.iter().find(|t| t.name == "think").unwrap().schema)();
         assert_eq!(think["properties"]["filter"]["additionalProperties"], false);
         assert!(think["properties"]["ref"]["description"].is_string());

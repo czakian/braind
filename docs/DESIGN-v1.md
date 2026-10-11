@@ -423,7 +423,10 @@ tables: `plan` and `state` for the closed-vocabulary verbs (writes go ONLY
 here, so status vocabulary, the event log, and compare-and-swap keep
 holding), and `query` — **`SELECT` only**, against one named partition,
 enforced by a read-only connection plus SQLite's authorizer (never by
-string inspection), with a statement timeout and a row cap. `query` is the
+string inspection), with a statement timeout (checked by the progress
+handler and between rows), a cap on any string or blob a query may build
+(4 MiB — one expensive instruction cannot outrun the deadline), and a row
+cap. `query` is the
 most repeatable query surface there is and agents are fluent in it, so it
 is open to every agent; it is safe by construction, not by gating. It is
 also what a `view` descriptor's `query` field runs through (§8.3). Freer
@@ -687,8 +690,12 @@ walks forward and can never re-expand neighbors and loop.
 The **summary hierarchy** is grounding pointers: a chapter summary
 (kind `insight`) with `record` evidence `book#40-88`; a book summary
 grounded in the chapter summaries. Descent is following evidence. Ascent
-is already there — backlinks show the summaries that cite a snippet as
-leads. Every navigation response reports its token cost and honors the
+is the link index: every `record` citation is stored in local pointer form
+and indexed as a `cites` edge (a chunk-range citation against its record,
+a row citation against the row), so a snippet's — or a row's — backlinks
+show the summaries that cite it as leads. Citations resolve inside the
+writing brain's lock, so a same-brain forget cannot land between the
+check and the publish. Every navigation response reports its token cost and honors the
 budget, so the agent always knows what a step costs before taking it.
 
 ### 8.6 The `/scheme` lifecycle

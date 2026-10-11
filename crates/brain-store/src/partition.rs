@@ -141,6 +141,14 @@ fn open_readonly(state_path: &Path) -> Result<Connection> {
     let ro = Connection::open_with_flags(state_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     ro.pragma_update(None, "query_only", true)?;
     ro.busy_timeout(std::time::Duration::from_secs(5))?;
+    // The progress handler only fires between VM instructions, so a single
+    // expensive function call (`hex(zeroblob(1e8))`) could run past the
+    // deadline uninterrupted. Cap the size of any string or blob a query
+    // can build: that bounds the work one instruction can do.
+    ro.set_limit(
+        rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
+        QUERY_MAX_VALUE_BYTES,
+    )?;
     ro.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
         match ctx.action {
             AuthAction::Select
@@ -152,6 +160,9 @@ fn open_readonly(state_path: &Path) -> Result<Connection> {
     }))?;
     Ok(ro)
 }
+
+/// Largest string or blob a read-only query may construct or return.
+pub const QUERY_MAX_VALUE_BYTES: i32 = 4 * 1024 * 1024;
 
 /// The rows of one read-only query, JSON-shaped.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -300,6 +311,11 @@ impl Partition {
                     }
                     Err(e) => return Err(StoreError::InvalidQuery(e.to_string())),
                 };
+                // The deadline is also checked between rows: the progress
+                // handler cannot see time spent inside one instruction.
+                if std::time::Instant::now() >= deadline {
+                    return Err(StoreError::QueryTimeout(timeout));
+                }
                 if out.len() >= limit.max(1) {
                     truncated = true;
                     break;
@@ -1298,6 +1314,20 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, StoreError::QueryTimeout(_)), "{err}");
+        // A cheap-instruction expensive expression cannot run unbounded:
+        // the length limit refuses it outright.
+        let err = p
+            .query(
+                "SELECT length(hex(zeroblob(100000000)))",
+                &[],
+                1,
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidQuery(ref m) if m.contains("too big")),
+            "{err}"
+        );
         // And the connection is reusable afterwards.
         assert_eq!(p.query("SELECT 1", &[], 1, t).unwrap().rows[0][0], 1);
         let err = p

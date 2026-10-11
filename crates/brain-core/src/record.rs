@@ -232,13 +232,18 @@ impl Tier {
     }
 }
 
-/// What grounds a record (§3.2). Consumed by re-ground (§12.3).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// What grounds a record (§3.2). Consumed by re-ground (§12.3). Derives
+/// its JSON Schema so the wire tools advertise exactly the shape they
+/// accept; unknown keys refuse loudly (§1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Evidence {
     #[serde(rename = "type")]
     pub etype: EvidenceType,
     /// `path@sha` for files, the command line for commands, the URL for
-    /// urls, `notebooklm://<notebook>/<source>` for notebooks.
+    /// urls, `notebooklm://<notebook>/<source>` for notebooks, a pointer
+    /// (`brain:entity`, `brain:entity#a-b`, `brain:collection:key`) for
+    /// records.
     #[serde(rename = "ref")]
     pub reference: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,7 +260,7 @@ pub struct Evidence {
     pub interactive_ok: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceType {
     File,

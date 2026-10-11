@@ -139,6 +139,10 @@ pub fn valid_key(key: &str) -> bool {
         && key.len() <= 200
         && !key.contains([':', '#', '/'])
         && !key.contains(char::is_whitespace)
+        // NUL and other control characters: SQLite would store them, but
+        // the Lance projection predicate refuses NUL — an accepted key
+        // must work on BOTH planes.
+        && !key.contains(char::is_control)
 }
 
 fn check_collection_name(name: &str) -> Result<()> {
@@ -721,6 +725,8 @@ mod tests {
             ("k", json!({ "title": 42 })),
             ("k", json!({ "priority": 1 })),
             ("bad key", json!({ "title": "t" })),
+            ("a\u{0}b", json!({ "title": "t" })),
+            ("tab\u{1}x", json!({ "title": "t" })),
             ("a:b", json!({ "title": "t" })),
         ] {
             let err = c.put("facts", key, body).unwrap_err();

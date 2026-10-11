@@ -2073,7 +2073,10 @@ async fn tools_list_serves_schemas_derived_from_the_arg_structs() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        ["attach", "detach", "discover", "delete", "think", "learn", "relearn", "forget", "plan"]
+        [
+            "attach", "detach", "discover", "delete", "think", "learn", "relearn", "forget",
+            "plan", "state", "query"
+        ]
     );
     for t in tools {
         let s = &t["inputSchema"];
@@ -2380,6 +2383,358 @@ async fn citations_normalize_to_local_pointers_and_surface_as_backlinks() {
         backlinks.contains(&(summary["ref"].as_str().unwrap(), "cites")),
         "{backlinks:?}"
     );
+}
+
+// ── P5.2: the state and query verbs ────────────────────────────────────
+
+#[tokio::test]
+async fn state_verb_declares_writes_lists_and_projects_collections() {
+    let h = harness();
+    let s = "collections";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/x"], "create": true }),
+    )
+    .await;
+    let schema = json!({ "fields": [
+        { "name": "title", "kind": "string", "required": true, "project": true },
+        { "name": "rationale", "kind": "text", "project": true },
+        { "name": "status", "kind": "string", "indexed": true },
+        { "name": "priority", "kind": "number", "indexed": true },
+    ]});
+    let declared = call(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/x", "op": "declare", "collection": "decisions",
+                "schema": schema, "description": "architecture decisions" }),
+    )
+    .await;
+    assert_eq!(declared["collection"], "decisions");
+    let msg = call_err(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/x", "op": "declare", "collection": "decisions", "schema": schema }),
+    )
+    .await;
+    assert!(msg.contains("already exists"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/x", "op": "declare", "collection": "bad",
+                "schema": { "fields": [{ "name": "x", "kind": "text", "indexed": true }] } }),
+    )
+    .await;
+    assert!(msg.contains("invalid collection schema"), "{msg}");
+
+    let put = |key: &str, body: Value| json!({ "brain": "plan/x", "op": "put", "collection": "decisions", "key": key, "body": body });
+    let a1 = call(
+        &h,
+        s,
+        "state",
+        put("adr-1", json!({ "title": "use sqlite for exact state", "rationale": "transactions and constraints", "status": "accepted", "priority": 2 })),
+    )
+    .await;
+    assert_eq!(a1["ref"], "plan/x:decisions:adr-1");
+    assert_eq!(a1["projection"], "current");
+    call(
+        &h,
+        s,
+        "state",
+        put("adr-2", json!({ "title": "adopt lance for vectors", "rationale": "columnar storage with versioned appends", "status": "proposed", "priority": 5 })),
+    )
+    .await;
+    for (key, body, needle) in [
+        (
+            "adr-3",
+            json!({ "title": "t", "owner": "nobody" }),
+            "invalid document",
+        ),
+        ("adr-3", json!({ "status": "accepted" }), "invalid document"),
+        ("a\u{0}b", json!({ "title": "t" }), "invalid document"),
+    ] {
+        let msg = call_err(&h, s, "state", put(key, body)).await;
+        assert!(msg.contains(needle), "{key}: {msg}");
+    }
+
+    // get / list with closed filters / paging / collections.
+    let got = call(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/x", "op": "get", "collection": "decisions", "key": "adr-1" }),
+    )
+    .await;
+    assert_eq!(got["body"]["status"], "accepted");
+    let msg = call_err(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/x", "op": "get", "collection": "decisions", "key": "adr-9" }),
+    )
+    .await;
+    assert!(msg.contains("no document"), "{msg}");
+    let keys = |v: &Value| -> Vec<String> {
+        v["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["key"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let accepted = call(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/x", "op": "list", "collection": "decisions",
+                "where": [{ "field": "status", "op": "eq", "value": "accepted" }] }),
+    )
+    .await;
+    assert_eq!(keys(&accepted), ["adr-1"]);
+    let urgent = call(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/x", "op": "list", "collection": "decisions",
+                "where": [{ "field": "priority", "op": "gte", "value": 3 }] }),
+    )
+    .await;
+    assert_eq!(keys(&urgent), ["adr-2"]);
+    let page = call(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/x", "op": "list", "collection": "decisions", "limit": 1 }),
+    )
+    .await;
+    assert_eq!(
+        (keys(&page).len(), page["truncated"].clone()),
+        (1, json!(true))
+    );
+    let all = call(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/x", "op": "collections" }),
+    )
+    .await;
+    assert_eq!(all["collections"][0]["name"], "decisions");
+    assert_eq!(all["collections"][0]["count"], 2);
+
+    // Search finds a document through its projected fields; the live row
+    // answers, with the projected text in the excerpt only.
+    let page = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "adopt lance columnar storage versioned appends" }),
+    )
+    .await;
+    let hit = page["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["ref"] == "plan/x:decisions:adr-2")
+        .expect("the document is searchable");
+    assert_eq!(hit["source"], "row");
+    assert_eq!(hit["projection_stale"], false);
+    assert!(hit["excerpt"].as_str().unwrap().contains("adopt lance"));
+    assert!(hit["row"].get("title").is_none(), "{hit}");
+    assert_eq!(hit["row"]["status"], "proposed");
+    let row = call(&h, s, "think", json!({ "ref": "plan/x:decisions:adr-2" })).await;
+    assert_eq!(row["body"]["priority"], 5);
+
+    // An update re-projects; a delete drops the projection.
+    call(
+        &h,
+        s,
+        "state",
+        put("adr-2", json!({ "title": "adopt lance for vectors", "rationale": "multivector rerank support", "status": "accepted", "priority": 5 })),
+    )
+    .await;
+    let page = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "multivector rerank support" }),
+    )
+    .await;
+    let hit = page["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["ref"] == "plan/x:decisions:adr-2")
+        .expect("re-projected");
+    assert_eq!(hit["projection_stale"], false);
+    assert_eq!(hit["row"]["status"], "accepted");
+    let del = call(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/x", "op": "delete", "collection": "decisions", "key": "adr-2" }),
+    )
+    .await;
+    assert_eq!(
+        (del["deleted"].clone(), del["projection"].clone()),
+        (json!(true), json!("none"))
+    );
+    let page = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "multivector rerank support" }),
+    )
+    .await;
+    assert!(
+        page["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["ref"] != "plan/x:decisions:adr-2"),
+        "{page}"
+    );
+    let again = call(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/x", "op": "delete", "collection": "decisions", "key": "adr-2" }),
+    )
+    .await;
+    assert_eq!(again["deleted"], false);
+
+    // Loud refusals.
+    let msg = call_err(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/x", "op": "get", "collection": "nothere", "key": "k" }),
+    )
+    .await;
+    assert!(msg.contains("unknown collection"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/x", "op": "reticulate", "collection": "decisions" }),
+    )
+    .await;
+    assert!(msg.contains("unknown variant"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/x", "op": "put", "collection": "decisions" }),
+    )
+    .await;
+    assert!(msg.contains("requires key"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/x", "op": "declare", "collection": "items", "schema": schema }),
+    )
+    .await;
+    assert!(msg.contains("reserved"), "{msg}");
+}
+
+#[tokio::test]
+async fn query_verb_is_read_only_capped_and_sees_both_exact_surfaces() {
+    let h = harness();
+    let s = "query";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/q"], "create": true }),
+    )
+    .await;
+    for i in 0..3 {
+        call(
+            &h,
+            s,
+            "plan",
+            json!({ "brain": "plan/q", "op": "add", "item_type": "task", "title": format!("task {i}"), "priority": i }),
+        )
+        .await;
+    }
+    call(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/q", "op": "declare", "collection": "env",
+                "schema": { "fields": [{ "name": "host", "kind": "string", "indexed": true }, { "name": "gpu", "kind": "boolean" }] } }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/q", "op": "put", "collection": "env", "key": "onyx", "body": { "host": "onyx", "gpu": true } }),
+    )
+    .await;
+
+    let r = call(
+        &h,
+        s,
+        "query",
+        json!({ "brain": "plan/q", "sql": "SELECT id, title FROM items WHERE priority >= ?1 ORDER BY id", "params": [1] }),
+    )
+    .await;
+    assert_eq!(r["columns"], json!(["id", "title"]));
+    assert_eq!(r["rows"], json!([[2, "task 1"], [3, "task 2"]]));
+    assert_eq!(r["truncated"], false);
+    assert_eq!(r["brain"], "plan/q");
+    let capped = call(
+        &h,
+        s,
+        "query",
+        json!({ "brain": "plan/q", "sql": "SELECT id FROM items", "limit": 2 }),
+    )
+    .await;
+    assert_eq!(
+        (
+            capped["rows"].as_array().unwrap().len(),
+            capped["truncated"].clone()
+        ),
+        (2, json!(true))
+    );
+    let docs = call(
+        &h,
+        s,
+        "query",
+        json!({ "brain": "plan/q", "sql": "SELECT key, json_extract(body, '$.gpu') FROM documents WHERE collection = 'env'" }),
+    )
+    .await;
+    assert_eq!(docs["rows"], json!([["onyx", 1]]));
+
+    for sql in [
+        "DELETE FROM items",
+        "UPDATE items SET title = 'pwned'",
+        "INSERT INTO documents (collection, key, body, created_at, updated_at) VALUES ('env','x','{}','t','t')",
+        "PRAGMA writable_schema = 1",
+        "SELECT length(hex(zeroblob(100000000)))",
+    ] {
+        let msg = call_err(&h, s, "query", json!({ "brain": "plan/q", "sql": sql })).await;
+        assert!(msg.contains("invalid query"), "{sql}: {msg}");
+    }
+    let listed = call(&h, s, "plan", json!({ "brain": "plan/q", "op": "list" })).await;
+    assert_eq!(
+        listed["items"].as_array().unwrap().len(),
+        3,
+        "the ledger is untouched"
+    );
+    let msg = call_err(
+        &h,
+        s,
+        "query",
+        json!({ "brain": "plan/nope", "sql": "SELECT 1" }),
+    )
+    .await;
+    assert!(msg.contains("not a brain partition"), "{msg}");
 }
 
 #[test]

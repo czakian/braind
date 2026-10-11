@@ -5,6 +5,7 @@
 //! shape the handler accepts cannot drift.
 
 mod attach;
+mod exact;
 mod learn;
 mod plan;
 mod think;
@@ -295,6 +296,68 @@ async fn resolve_read_set(
     Ok(out)
 }
 
+// ── exact-plane projections (shared by plan and state) ──────────────────
+
+/// Project one row's text, DEFERRING failure (§6): the SQL write is
+/// already committed and authoritative; a projection that could not be
+/// built is warned, flagged, and rebuilt by the hash-driven reconcile on
+/// the next exact-plane write (or at open). Failing the call here would
+/// tell the caller a committed write failed and invite a duplicate.
+/// `None` text drops the row's projection (nothing to find it by).
+async fn project_deferred(
+    state: &AppState,
+    brain: &OpenBrain,
+    row_ref: &str,
+    text: Option<&str>,
+) -> &'static str {
+    let result = match text {
+        Some(t) => {
+            state
+                .projector
+                .project_row(&brain.knowledge, row_ref, t)
+                .await
+        }
+        None => brain
+            .knowledge
+            .delete_state_projection(row_ref)
+            .await
+            .map_err(ToolError::from),
+    };
+    match (result, text) {
+        (Ok(()), Some(_)) => "current",
+        (Ok(()), None) => "none",
+        (Err(e), _) => {
+            tracing::warn!(error = %e, row_ref, "row projection failed; deferred to reconcile");
+            brain.projection_dirty.mark();
+            "deferred"
+        }
+    }
+}
+
+/// Under the write lock: if any projection is known stale, reconcile the
+/// whole index against the rows before this write's own projection.
+async fn reconcile_if_dirty(state: &AppState, brain: &OpenBrain) {
+    if !brain.projection_dirty.is_set() {
+        return;
+    }
+    match state
+        .projector
+        .reconcile(&brain.partition, &brain.knowledge)
+        .await
+    {
+        Ok(r) if r.failed == 0 => {
+            tracing::info!(changed = r.changed, "reconciled row projections");
+            brain.projection_dirty.clear();
+        }
+        Ok(r) => tracing::warn!(
+            changed = r.changed,
+            failed = r.failed,
+            "reconcile left rows deferred; still dirty"
+        ),
+        Err(e) => tracing::warn!(error = %e, "projection reconcile failed; still deferred"),
+    }
+}
+
 // ── the registry ────────────────────────────────────────────────────────
 
 type Handler = for<'a> fn(
@@ -335,6 +398,7 @@ pub fn registry() -> Vec<Tool> {
     tools.extend(think::tools());
     tools.extend(learn::tools());
     tools.extend(plan::tools());
+    tools.extend(exact::tools());
     tools
 }
 
@@ -392,7 +456,7 @@ mod tests {
             names,
             [
                 "attach", "detach", "discover", "delete", "think", "learn", "relearn", "forget",
-                "plan"
+                "plan", "state", "query"
             ]
         );
         for t in &tools {

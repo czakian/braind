@@ -12,6 +12,7 @@ chrono.workspace = true
 futures.workspace = true
 lancedb.workspace = true
 rusqlite.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -20,7 +20,7 @@ pub(super) fn tools() -> Vec<Tool> {
         ),
         tool!(
             "query",
-            "Read-only SQL over one brain's exact plane (items, item_deps, item_events, item_refs, collections, documents — JSON bodies via json_extract). SELECT only, refused otherwise; row-capped and time-limited.",
+            "Read-only SQL over one brain's exact plane (items, item_deps, item_events, item_refs, collections, documents — JSON bodies via json_extract). SELECT only, refused otherwise; time-limited and capped: rows, 64 columns, 1 MiB per value, 4 MiB per result, LIKE/GLOB patterns of 128 bytes. instr, replace, trim, unhex and json_patch are refused (their cost multiplies argument sizes).",
             QueryArgs,
             query
         ),
@@ -146,13 +146,13 @@ pub async fn state(state: &AppState, _session_id: &str, args: Value) -> Result<V
                 return Err(StoreError::UnknownCollection(collection).into());
             }
             let _guard = brain.write_lock().await;
+            reconcile_if_dirty(state, &brain).await;
             let deleted = collections.delete(&collection, &key)?;
+            // The projection drop is idempotent and runs even when the row
+            // was already gone: a retry after a deferred drop must still
+            // repair the index, not report a projection it never removed.
             let row_ref = format!("{collection}:{key}");
-            let projection = if deleted {
-                project_deferred(state, &brain, &row_ref, None).await
-            } else {
-                "none"
-            };
+            let projection = project_deferred(state, &brain, &row_ref, None).await;
             Ok(json!({
                 "ref": Pointer::row(name.clone(), &collection, &key).to_string(),
                 "deleted": deleted,

@@ -27,12 +27,13 @@ use lancedb::Table;
 use crate::error::{Result, StoreError};
 use crate::partition::{Partition, VersionMeta};
 
-/// Chunk-table denorm format (stamped in the manifest): bump whenever the
-/// pushdown denorm changes shape (v2 = ancestor-expanded topics). Chunks
-/// are derived data, so the migration path for a stale format is
-/// `braind reembed` — the rebuilder that owns an encoder — never an
-/// in-place rewrite that could lose vectors on a crash.
-pub const KNOWLEDGE_FORMAT: i32 = 3;
+/// Knowledge format (stamped in the manifest): bump whenever the pushdown
+/// denorm changes shape (v2 = ancestor-expanded topics) or the meaning of
+/// what records store changes (v4 = `record` evidence and link targets
+/// persisted under CANONICAL brain names, §2). The migration path for a
+/// stale format is `braind reembed` — the rebuilder that owns an encoder —
+/// never an in-place rewrite that could lose vectors on a crash.
+pub const KNOWLEDGE_FORMAT: i32 = 4;
 
 /// One record version, as stored in `records` (DESIGN-v1 §5).
 #[derive(Debug, Clone, PartialEq)]
@@ -76,29 +77,45 @@ impl RecordRow {
 /// The rel under which a `record` evidence citation enters the link index.
 pub const CITES: &str = "cites";
 
+/// Derived-index format (stamped in the manifest): bump whenever
+/// [`index_edges`] or any other derivation of shadow / link_index /
+/// topic_index from a version changes. The indexes are rebuildable, so a
+/// stale stamp is not refused — [`heal`] rebuilds them from the records
+/// (v2 = `cites` edges, links keyed by record).
+pub const INDEX_FORMAT: i32 = 2;
+
+/// The link-index key for a pointer: a chunk pointer indexes against its
+/// RECORD, since backlinks are looked up by record; a row against the row.
+fn edge_target(p: brain_core::Pointer) -> String {
+    p.as_record().unwrap_or(p).to_string()
+}
+
 /// Every edge a version contributes to the link index: its explicit links
 /// plus one `cites` edge per `record` evidence citation (§8.5 ascent — a
-/// snippet's backlinks show the summaries grounded in it). A chunk-range
-/// citation indexes against its RECORD, since backlinks are looked up by
-/// record; a row citation indexes against the row. Malformed evidence
-/// contributes nothing (write paths refuse it before it is stored).
+/// snippet's backlinks show the summaries grounded in it). Both are keyed
+/// by [`edge_target`]; a link target that is not a pointer is kept
+/// verbatim. Malformed evidence contributes nothing (write paths refuse it
+/// before it is stored).
 pub fn index_edges(links: &[(String, String)], evidence_json: &str) -> Vec<(String, String)> {
-    let mut edges: Vec<(String, String)> = links.to_vec();
-    let Ok(evidence) = serde_json::from_str::<Vec<brain_core::record::Evidence>>(evidence_json)
-    else {
-        return edges;
-    };
-    for e in evidence {
-        if e.etype != brain_core::record::EvidenceType::Record {
-            continue;
-        }
-        let Ok(p) = brain_core::Pointer::parse(&e.reference) else {
-            continue;
-        };
-        let target = p.as_record().unwrap_or(p).to_string();
-        let edge = (CITES.to_string(), target);
+    let mut edges: Vec<(String, String)> = Vec::new();
+    let mut push = |edge: (String, String)| {
         if !edges.contains(&edge) {
             edges.push(edge);
+        }
+    };
+    for (rel, to_ref) in links {
+        let target =
+            brain_core::Pointer::parse(to_ref).map_or_else(|_| to_ref.clone(), edge_target);
+        push((rel.clone(), target));
+    }
+    if let Ok(evidence) = serde_json::from_str::<Vec<brain_core::record::Evidence>>(evidence_json) {
+        for e in evidence {
+            if e.etype != brain_core::record::EvidenceType::Record {
+                continue;
+            }
+            if let Ok(p) = brain_core::Pointer::parse(&e.reference) {
+                push((CITES.to_string(), edge_target(p)));
+            }
         }
     }
     edges
@@ -1192,9 +1209,10 @@ pub async fn heal(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
         }
     }
 
-    // Freshness: derived indexes must match the records-table version.
+    // Freshness: derived indexes must match the records-table version AND
+    // this build's derivation of them.
     let lv = knowledge.records_version().await?;
-    if partition.lance_version()? != Some(lv) {
+    if partition.lance_version()? != Some(lv) || partition.index_format()? != Some(INDEX_FORMAT) {
         let scan = knowledge.scan_version_meta().await?;
         partition.rebuild_indexes(scan, Some(lv))?;
     }
@@ -1235,7 +1253,7 @@ pub async fn heal(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
     // direct to the rebuilder instead of attempting a lossy in-place fix.
     // The knowledge FORMAT stamp covers what the column shapes cannot: the
     // semantics of what is stored (denormalized topics, f16 matrices, the
-    // row_ref scheme). A stale stamp refuses at open (pre-launch: no
+    // row_ref scheme, canonical references). A stale stamp refuses at open (pre-launch: no
     // in-place migration; `braind reembed` is the rebuild path).
     match partition.knowledge_format()? {
         Some(v) if v == KNOWLEDGE_FORMAT => {}
@@ -1994,6 +2012,51 @@ mod tests {
         publish(&p, &k, tomb, vec![]).await.unwrap();
         assert!(cites("b:e1").is_empty());
         assert!(cites("plan/p:items:7").is_empty());
+    }
+
+    #[tokio::test]
+    async fn heal_rebuilds_indexes_derived_under_an_older_index_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        assert_eq!(p.index_format().unwrap(), Some(INDEX_FORMAT));
+        publish(
+            &p,
+            &k,
+            record("e1", "v1", "the book"),
+            vec![chunk("e1", "v1", 0)],
+        )
+        .await
+        .unwrap();
+        let mut summary = record("e2", "w1", "chapter summary");
+        summary.evidence = serde_json::json!([{ "type": "record", "ref": "b:e1#0" }]).to_string();
+        // An explicit link to a chunk indexes against its record, as a
+        // citation does.
+        summary.links = vec![("see".into(), "b:e1#1".into())];
+        publish(&p, &k, summary, vec![chunk("e2", "w1", 0)])
+            .await
+            .unwrap();
+        let expected = vec![
+            ("e2".to_string(), CITES.to_string()),
+            ("e2".to_string(), "see".to_string()),
+        ];
+        assert_eq!(p.backlinks("b:e1").unwrap(), expected);
+
+        // An index built by an older derivation (no `cites` edges) under a
+        // Lance-version stamp that still matches: only the format stamp
+        // can tell it is stale.
+        p.conn()
+            .execute_batch(
+                "DELETE FROM link_index WHERE rel = 'cites';
+                 UPDATE manifest SET value = '1' WHERE key = 'index_format';",
+            )
+            .unwrap();
+        assert_eq!(
+            p.lance_version().unwrap(),
+            Some(k.records_version().await.unwrap())
+        );
+        heal(&p, &k).await.unwrap();
+        assert_eq!(p.backlinks("b:e1").unwrap(), expected);
+        assert_eq!(p.index_format().unwrap(), Some(INDEX_FORMAT));
     }
 
     #[tokio::test]

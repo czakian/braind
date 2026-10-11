@@ -113,9 +113,13 @@ fn leads_for(
         });
     }
     let self_ref = Pointer::record(stores[store_idx].brain.clone(), &record.entity_id).to_string();
+    // Links and citations are persisted canonically: look backlinks up
+    // under the canonical spelling, hand out local pointers.
+    let canonical_ref =
+        Pointer::record(stores[store_idx].canonical.clone(), &record.entity_id).to_string();
     let mut back_count = 0usize;
     'back: for s in stores {
-        for (from_entity, rel) in s.partition.backlinks(&self_ref)? {
+        for (from_entity, rel) in s.partition.backlinks(&canonical_ref)? {
             if back_count >= MAX_BACKLINKS {
                 break 'back;
             }

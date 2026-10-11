@@ -151,6 +151,18 @@ impl Pointer {
         }
     }
 
+    /// The same target addressed under another spelling of its brain
+    /// (local ↔ canonical, §2).
+    pub fn with_brain(self, brain: BrainName) -> Pointer {
+        match self {
+            Pointer::Record { entity, .. } => Pointer::record(brain, entity),
+            Pointer::Chunk { entity, range, .. } => Pointer::chunk(brain, entity, range),
+            Pointer::Row {
+                collection, key, ..
+            } => Pointer::row(brain, collection, key),
+        }
+    }
+
     /// The record this pointer belongs to (a chunk pointer's record is the
     /// record; a row has none).
     pub fn as_record(&self) -> Option<Pointer> {

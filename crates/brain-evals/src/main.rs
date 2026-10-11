@@ -151,6 +151,7 @@ async fn main() {
     );
     let stores = [AttachedBrain {
         brain: brain_store::BrainName::parse("eval").unwrap(),
+        canonical: brain_store::BrainName::parse("eval").unwrap(),
         partition: &partition,
         knowledge: &knowledge,
         window_floor: None,

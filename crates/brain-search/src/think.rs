@@ -31,7 +31,11 @@ const W_UTILITY: f32 = 0.1;
 /// One attached partition, with its resolved retrieval window (the daemon
 /// computes it from manifest/attach: `None` for pinned brains).
 pub struct AttachedBrain<'a> {
+    /// The LOCAL name: the spelling of every pointer handed to the agent.
     pub brain: BrainName,
+    /// The canonical name (§2): the spelling of persisted references, so
+    /// the link index is looked up under it.
+    pub canonical: BrainName,
     pub partition: &'a Partition,
     pub knowledge: &'a Knowledge,
     pub window_floor: Option<String>,
@@ -405,6 +409,7 @@ mod tests {
     fn store<'a>(p: &'a Partition, k: &'a Knowledge) -> AttachedBrain<'a> {
         AttachedBrain {
             brain: n("b"),
+            canonical: n("b"),
             partition: p,
             knowledge: k,
             window_floor: None,
@@ -717,12 +722,14 @@ mod tests {
         let stores = [
             AttachedBrain {
                 brain: n("a"),
+                canonical: n("a"),
                 partition: &pa,
                 knowledge: &ka,
                 window_floor: None,
             },
             AttachedBrain {
                 brain: n("bb"),
+                canonical: n("bb"),
                 partition: &pb,
                 knowledge: &kb,
                 window_floor: None,
@@ -926,12 +933,14 @@ mod tests {
         let stores = [
             AttachedBrain {
                 brain: n("a"),
+                canonical: n("a"),
                 partition: &pa,
                 knowledge: &ka,
                 window_floor: None,
             },
             AttachedBrain {
                 brain: n("bb"),
+                canonical: n("bb"),
                 partition: &pb,
                 knowledge: &kb,
                 window_floor: None,

@@ -91,13 +91,7 @@ fn parse_ref(state: &AppState, r: &str) -> Result<Pointer> {
 /// prefix naming THIS host is stripped (§2).
 fn localize_pointer(state: &AppState, p: Pointer) -> Pointer {
     let brain = p.brain().localize(&state.origin);
-    match p {
-        Pointer::Record { entity, .. } => Pointer::record(brain, entity),
-        Pointer::Chunk { entity, range, .. } => Pointer::chunk(brain, entity, range),
-        Pointer::Row {
-            collection, key, ..
-        } => Pointer::row(brain, collection, key),
-    }
+    p.with_brain(brain)
 }
 
 /// The record pointer a tool response echoes for an entity.
@@ -143,64 +137,96 @@ fn check_standards(
 /// `record` evidence must RESOLVE (§8.4): the entity is live, a chunk
 /// range is in bounds, a row exists. The daemon checks the citations are
 /// real; an agent that skipped the reading has nothing valid to cite.
-/// Each resolved reference is rewritten to its LOCAL pointer form, so the
-/// link index (which derives `cites` edges from it) and backlink lookups
-/// agree on one spelling. Callers hold the writing brain's lock: a
-/// same-brain forget cannot slip in between this check and the publish.
+/// Each reference is then rewritten to the identity it RESOLVED to — the
+/// entity an alias names, a ledger id's integer spelling, the cited
+/// partition's canonical name (§2) — so the link index (which derives
+/// `cites` edges from it) holds one spelling per target, and the citation
+/// still names the same partition after a copy to another host. Callers
+/// hold the writing brain's lock: a same-brain forget cannot slip in
+/// between this check and the publish.
 async fn resolve_record_evidence(
     state: &AppState,
     evidence: &mut [brain_core::record::Evidence],
     pointers: &[(usize, Pointer)],
 ) -> Result<()> {
     for (index, p) in pointers {
-        let local = localize_pointer(state, p.clone());
-        evidence[*index].reference = local.to_string();
-        let p = &local;
-        let brain_name = p.brain().clone();
+        let p = localize_pointer(state, p.clone());
         let brain = state
-            .brain(&brain_name)
+            .brain(p.brain())
             .await
             .map_err(|e| refuse(format!("evidence[{index}] {p}: {e}")))?;
-        match p {
+        let resolved = match &p {
             Pointer::Record { entity, .. } | Pointer::Chunk { entity, .. } => {
                 let shadow = brain
                     .partition
                     .resolve(entity)?
                     .filter(|s| !s.tombstoned)
                     .ok_or_else(|| refuse(format!("evidence[{index}] {p}: no live record")))?;
-                if let Pointer::Chunk { range, .. } = p {
-                    let n = brain
-                        .knowledge
-                        .version_chunk_count(&shadow.current_version_id)
-                        .await? as u32;
-                    if range.end >= n {
-                        return Err(refuse(format!(
-                            "evidence[{index}] {p}: chunk range out of bounds (record has {n} chunks)"
-                        )));
+                match &p {
+                    Pointer::Chunk { range, .. } => {
+                        let n = brain
+                            .knowledge
+                            .version_chunk_count(&shadow.current_version_id)
+                            .await? as u32;
+                        if range.end >= n {
+                            return Err(refuse(format!(
+                                "evidence[{index}] {p}: chunk range out of bounds (record has {n} chunks)"
+                            )));
+                        }
+                        Pointer::chunk(brain.canonical.clone(), &shadow.entity_id, *range)
                     }
+                    _ => Pointer::record(brain.canonical.clone(), &shadow.entity_id),
                 }
             }
             Pointer::Row {
                 collection, key, ..
             } => {
-                let exists = if collection == brain_store::collections::ITEMS {
-                    key.parse::<i64>()
+                let no_row = || refuse(format!("evidence[{index}] {p}: no such row"));
+                let key = if collection == brain_store::collections::ITEMS {
+                    let id = key
+                        .parse::<i64>()
                         .ok()
-                        .is_some_and(|id| brain.partition.ledger().get(id).is_ok())
+                        .filter(|id| brain.partition.ledger().get(*id).is_ok())
+                        .ok_or_else(no_row)?;
+                    id.to_string()
                 } else {
                     brain
                         .partition
                         .collections()
                         .get(collection, key)?
-                        .is_some()
+                        .ok_or_else(no_row)?;
+                    key.clone()
                 };
-                if !exists {
-                    return Err(refuse(format!("evidence[{index}] {p}: no such row")));
-                }
+                Pointer::row(brain.canonical.clone(), collection, key)
             }
-        }
+        };
+        evidence[*index].reference = resolved.to_string();
     }
     Ok(())
+}
+
+/// Explicit `links` are persisted like citations (§2): each target must
+/// be a pointer into a registered brain, and is stored under that brain's
+/// canonical name so the link index has one spelling per target. The
+/// target entity need not exist — a link may name a record still to come.
+fn canonical_links(state: &AppState, links: &[(String, String)]) -> Result<Vec<(String, String)>> {
+    links
+        .iter()
+        .enumerate()
+        .map(|(i, (rel, target))| {
+            let bad = |e: String| refuse(format!("links[{i}] {target:?}: {e}"));
+            let p = parse_ref(state, target).map_err(|e| bad(e.to_string()))?;
+            let entry = state
+                .catalog
+                .get(p.brain())?
+                .ok_or_else(|| bad(format!("no brain {} on this host", p.brain())))?;
+            let canonical = p
+                .brain()
+                .canonical(&entry.origin)
+                .map_err(|e| bad(e.to_string()))?;
+            Ok((rel.clone(), p.with_brain(canonical).to_string()))
+        })
+        .collect()
 }
 
 fn origin_json(state: &AppState, session_id: &str) -> String {

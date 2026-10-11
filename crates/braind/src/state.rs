@@ -23,6 +23,10 @@ use crate::projection::{ProjectionDirty, Projector};
 /// on the host (§2).
 pub struct OpenBrain {
     pub name: BrainName,
+    /// The partition's canonical name (§2): the spelling persisted
+    /// references and the link index use, stable across a copy to another
+    /// host.
+    pub canonical: BrainName,
     pub partition: Partition,
     pub knowledge: Knowledge,
     /// Set when an item projection failed; the next ledger write under
@@ -210,6 +214,7 @@ impl AppState {
                 ),
             });
         }
+        let canonical = name.canonical(&manifest.origin)?;
         let knowledge =
             Knowledge::open_or_create(&partition.lance_dir(), manifest.model_dim).await?;
         heal(&partition, &knowledge).await?;
@@ -235,6 +240,7 @@ impl AppState {
         }
         let brain = Arc::new(OpenBrain {
             name: name.clone(),
+            canonical,
             partition,
             knowledge,
             projection_dirty,
@@ -252,6 +258,9 @@ impl AppState {
         name: &BrainName,
         description: &str,
     ) -> Result<Arc<OpenBrain>, StoreError> {
+        // A name too deep to carry the origin prefix could never be cited
+        // canonically: refuse it before anything is created.
+        name.canonical(&self.origin)?;
         let dir = self.home.brain_dir(name);
         let id = self.embedder.id();
         let manifest = Manifest {

@@ -113,8 +113,13 @@ fn live_row(brain: &AttachedBrain<'_>, pointer: &Pointer) -> Result<Option<LiveR
 
 /// Records that cite this row (`record` evidence, §8.3), across every
 /// attached brain — the ascent from exact state to the knowledge about it.
-fn row_backlinks(stores: &[AttachedBrain<'_>], row: &Pointer) -> Result<Vec<Lead>> {
-    let target = row.to_string();
+/// Citations are persisted canonically, so the row is looked up under its
+/// brain's canonical name.
+fn row_backlinks(stores: &[AttachedBrain<'_>], store: usize, row: &Pointer) -> Result<Vec<Lead>> {
+    let target = row
+        .clone()
+        .with_brain(stores[store].canonical.clone())
+        .to_string();
     let mut leads = Vec::new();
     'outer: for s in stores {
         for (from_entity, rel) in s.partition.backlinks(&target)? {
@@ -223,7 +228,7 @@ impl Bridge for RowBridge {
                 pointer: found.pointer.clone(),
                 views: VIEWS.to_vec(),
             },
-            leads: row_backlinks(stores, &found.pointer)?,
+            leads: row_backlinks(stores, brain_idx, &found.pointer)?,
             payload: Payload::Row {
                 collection: collection.clone(),
                 key: key.clone(),

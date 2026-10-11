@@ -245,7 +245,7 @@ pub async fn discover(state: &AppState, _session_id: &str, args: Value) -> Resul
         .map(|b| {
             json!({
                 "name": b.name,
-                "canonical": b.name.canonical(&b.origin),
+                "canonical": b.name.canonical(&b.origin).ok(),
                 "origin": { "user": b.origin.user, "host": b.origin.host },
                 "description": b.description,
                 "parent": b.parent,

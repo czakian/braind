@@ -100,7 +100,13 @@ own skills. This is the pub/sub structure for the (out-of-scope) cross-host
 sync: importing a remote partition is copying its directory under
 `<user>/<host>/` and rescanning — the flow the catalog already supports —
 and Lance is rebuilt under the receiving host's model pin, which dissolves
-the model-pin problem across hosts. **Attach accepts a prefix** (`attach
+the model-pin problem across hosts. An imported partition's path is
+therefore already its canonical name (never prefixed twice), and a local
+name keeps at most six segments so its canonical form fits the
+eight-segment limit. **Persist canonical, present local:** references a
+record stores (`record` evidence, links) carry the canonical name, so a
+copy stays correct on the receiving host; pointers handed to an agent use
+the local name. **Attach accepts a prefix** (`attach
 plan/`, `attach skills/`, `attach czakian/onyx/`): every partition under it
 joins the session — the subscription primitive.
 
@@ -246,12 +252,21 @@ deleted whenever the projected text re-embeds:
 | embedded_at | timestamp | |
 
 **Knowledge format stamp.** The manifest carries `knowledge_format`
-(this build: 3 — nullable matrices, `row_ref`, ancestor-expanded topics),
-covering what column shapes cannot: the semantics of what is stored.
-`heal` refuses a stale stamp at open (`KnowledgeSchemaBehind`; the rebuild
-path is `braind reembed`), and `Knowledge::open_or_create` refuses tables
-whose columns predate this build. Pre-launch there is no in-place
+(this build: 4 — nullable matrices, `row_ref`, ancestor-expanded topics,
+and `record` evidence + link targets persisted under canonical brain
+names), covering what column shapes cannot: the semantics of what is
+stored. `heal` refuses a stale stamp at open (`KnowledgeSchemaBehind`; the
+rebuild path is `braind reembed`), and `Knowledge::open_or_create` refuses
+tables whose columns predate this build. Pre-launch there is no in-place
 migration of the Lance tables.
+
+**Index format stamp.** The derived indexes (shadow, link_index,
+topic_index) carry their own manifest stamp, `index_format`, bumped
+whenever their derivation from a version changes (v2: `cites` edges,
+links keyed by record). Unlike the knowledge format, a stale index stamp
+is never refused: the indexes are rebuildable, so `heal` rebuilds them
+from the records scan — the `lance_version` stamp alone cannot tell an
+index built by an older derivation from a current one.
 
 Search mode: **flat scan** until a partition exceeds ~50k chunks (v0's §4
 stance held: exact brute force is design-conformant at this scale), then a
@@ -272,7 +287,8 @@ CREATE TABLE manifest (
   value TEXT NOT NULL              -- origin_user, origin_host (canonical name = origin + path),
 );                                 -- parent, model, model_revision, model_dim,
                                    -- pinned (0|1), default_window_days,
-                                   -- created_at, lance_version (shadow freshness)
+                                   -- created_at, lance_version (shadow freshness),
+                                   -- knowledge_format, index_format
                                    -- (scope retired: the namespace is the first path segment)
 
 -- THE LEDGER: exact operational state. item_type is a short free slug
@@ -424,9 +440,14 @@ here, so status vocabulary, the event log, and compare-and-swap keep
 holding), and `query` — **`SELECT` only**, against one named partition,
 enforced by a read-only connection plus SQLite's authorizer (never by
 string inspection), with a statement timeout (checked by the progress
-handler and between rows), a cap on any string or blob a query may build
-(4 MiB — one expensive instruction cannot outrun the deadline), and a row
-cap. `query` is the
+handler and between rows), and bounds on what one instruction can do,
+since the progress handler cannot interrupt a single function call: a cap
+on any string or blob a query may build (1 MiB), LIKE/GLOB patterns of at
+most 128 bytes (matching costs input × pattern), and the built-ins whose
+cost multiplies their argument sizes refused outright (`instr`,
+`replace`, `trim`/`ltrim`/`rtrim`, `unhex`, `json_patch`; measured at
+seconds to minutes per call at the value cap). A result is capped by rows,
+by columns (64), and by total cell bytes (4 MiB). `query` is the
 most repeatable query surface there is and agents are fluent in it, so it
 is open to every agent; it is safe by construction, not by gating. It is
 also what a `view` descriptor's `query` field runs through (§8.3). Freer
@@ -579,7 +600,7 @@ hit is a paragraph or a row.
 |---|---|---|
 | `braind:plan` | `{brain, op, ...}` with `op ∈ add \| update \| get \| list \| link` | the ledger, one verb: `add {item_type, title, description?, priority?, requires?, data?}`; `update {id, status?, title?, description?, priority?, data?, add_refs?: [{type, ref}], note?, expect_status?}` (status change appends an event, description change re-projects, refs wire commits/records/files to the task); `list {item_type?, status?, ready?}` (`ready` runs the frontier query); `get {id}` (row + deps + refs + recent events — **the dispatch contract**: an assignment is `brain` + id, fetched exact — plus `related`: one semantic hop using the description as the query, so the records near a task arrive without the agent composing anything); `link {id, requires}` (refuses cycles) |
 | `braind:state` | `{brain, op, collection?, ...}` with `op ∈ declare \| put \| get \| delete \| list \| collections` (a closed enum in the schema) | collections (§6): `declare {schema, description}` creates the collection and its indexes (its auto-generated `view` descriptor arrives with the view kind, P5.3); `put {key, body}` validates against the schema and re-projects declared `project` fields under the brain's write lock (`projection: current \| deferred \| none`); `get` / `delete {key}` (delete drops the projection); `list {where?, limit?}` filtered on declared fields with the closed op vocabulary, `truncated` when more exist; `collections` lists every collection with its schema and count. Unknown fields, ops, and undeclared filter fields refuse |
-| `braind:query` | `{brain, sql, params?, limit?}` | read-only `SELECT` against one partition's `state.sqlite` (§6): authorizer-enforced, 2 s timeout, 4 MiB value cap, row cap (default 100, max 1000), run off the async workers; returns `{columns, rows, truncated}`. The exact interface a `view` descriptor points the agent at |
+| `braind:query` | `{brain, sql, params?, limit?}` | read-only `SELECT` against one partition's `state.sqlite` (§6): authorizer-enforced, 2 s timeout, 1 MiB value cap, 128-byte LIKE/GLOB patterns, superlinear built-ins refused, 64 columns, 4 MiB result, row cap (default 100, max 1000), run off the async workers; returns `{columns, rows, truncated}`. The exact interface a `view` descriptor points the agent at |
 
 Export/import are **not tools**: a partition is a directory, so `cp`/rsync
 is the transport and `discover {rescan}` is the registration. The
@@ -690,9 +711,14 @@ walks forward and can never re-expand neighbors and loop.
 The **summary hierarchy** is grounding pointers: a chapter summary
 (kind `insight`) with `record` evidence `book#40-88`; a book summary
 grounded in the chapter summaries. Descent is following evidence. Ascent
-is the link index: every `record` citation is stored in local pointer form
-and indexed as a `cites` edge (a chunk-range citation against its record,
-a row citation against the row), so a snippet's — or a row's — backlinks
+is the link index: every `record` citation is stored as the identity it
+resolved to — the entity an alias names, a ledger id's integer spelling —
+under the cited partition's **canonical** name (§2), so it still names
+the same partition after a copy to another host, and indexed as a `cites`
+edge (a chunk-range citation against its record, a row citation against
+the row). Explicit `links` persist the same way (their target must name a
+brain on this host). Backlinks are looked up under the canonical name and
+handed out as local pointers, so a snippet's — or a row's — backlinks
 show the summaries that cite it as leads. Citations resolve inside the
 writing brain's lock, so a same-brain forget cannot land between the
 check and the publish. Every navigation response reports its token cost and honors the

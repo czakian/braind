@@ -49,7 +49,7 @@ struct LearnArgs {
     /// Typed evidence entries.
     evidence: Option<Vec<brain_core::record::Evidence>>,
     #[serde(default)]
-    /// [rel, brain:entity_id] pairs.
+    /// [rel, pointer] pairs; each pointer names a brain on this host (stored canonically).
     links: Vec<(String, String)>,
     #[serde(default)]
     /// Confidence in [0, 1].
@@ -138,6 +138,7 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
     // The pure standards (cap, contract, pointer shape) refuse before any
     // waiting; citation RESOLUTION waits for the lock below.
     let verdict = check_standards(kind, &a.body, &evidence, a.strict.unwrap_or(false))?;
+    let links = canonical_links(state, &a.links)?;
 
     // The title gate runs UNDER the write mutex: two concurrent learns
     // with the same title must serialize, not both pass.
@@ -170,7 +171,7 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
         confidence: a.confidence.unwrap_or(0.7).clamp(0.0, 1.0),
         needs_evidence: verdict.needs_evidence,
         evidence: serde_json::to_string(&evidence).map_err(|e| refuse(e.to_string()))?,
-        links: a.links.clone(),
+        links,
         origin: origin_json(state, session_id),
         tombstone: false,
         reason: None,
@@ -223,7 +224,7 @@ struct RelearnChanges {
     /// Typed evidence entries (replaces the inherited evidence).
     evidence: Option<Vec<brain_core::record::Evidence>>,
     #[serde(default)]
-    /// [rel, brain:entity_id] pairs.
+    /// [rel, pointer] pairs; each pointer names a brain on this host (stored canonically).
     links: Option<Vec<(String, String)>>,
 }
 
@@ -332,7 +333,7 @@ pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<
                 next.evidence = serde_json::to_string(e).map_err(|er| refuse(er.to_string()))?;
             }
             if let Some(l) = &changes.links {
-                next.links = l.clone();
+                next.links = canonical_links(state, l)?;
             }
 
             let kind = parse_kind(&next.kind)?;

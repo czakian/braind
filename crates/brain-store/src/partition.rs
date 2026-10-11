@@ -141,16 +141,29 @@ fn open_readonly(state_path: &Path) -> Result<Connection> {
     let ro = Connection::open_with_flags(state_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     ro.pragma_update(None, "query_only", true)?;
     ro.busy_timeout(std::time::Duration::from_secs(5))?;
-    // The progress handler only fires between VM instructions, so a single
-    // expensive function call (`hex(zeroblob(1e8))`) could run past the
-    // deadline uninterrupted. Cap the size of any string or blob a query
-    // can build: that bounds the work one instruction can do.
+    // The progress handler only fires between VM instructions, so one
+    // expensive function call runs past the deadline uninterrupted. Bound
+    // the work a single instruction can do: cap the size of any string or
+    // blob a query can build, cap LIKE/GLOB patterns (matching costs input
+    // × pattern), and refuse the built-ins whose cost multiplies their
+    // argument sizes outright.
     ro.set_limit(
         rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
         QUERY_MAX_VALUE_BYTES,
     )?;
+    ro.set_limit(
+        rusqlite::limits::Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH,
+        QUERY_MAX_PATTERN_BYTES,
+    )?;
     ro.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
         match ctx.action {
+            AuthAction::Function { function_name }
+                if QUERY_DENIED_FUNCTIONS
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(function_name)) =>
+            {
+                Authorization::Deny
+            }
             AuthAction::Select
             | AuthAction::Read { .. }
             | AuthAction::Function { .. }
@@ -162,7 +175,48 @@ fn open_readonly(state_path: &Path) -> Result<Connection> {
 }
 
 /// Largest string or blob a read-only query may construct or return.
-pub const QUERY_MAX_VALUE_BYTES: i32 = 4 * 1024 * 1024;
+pub const QUERY_MAX_VALUE_BYTES: i32 = 1024 * 1024;
+
+/// Longest LIKE / GLOB pattern. At the value cap a worst-case match
+/// (`%aaa…b` over a run of `a`) costs ~0.1 s — inside one instruction.
+pub const QUERY_MAX_PATTERN_BYTES: i32 = 128;
+
+/// Total cell bytes one query may return, whatever the row count.
+pub const QUERY_MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Most result columns: SQLite materializes a whole row before returning
+/// it, so the column count bounds what one step can build.
+pub const QUERY_MAX_COLUMNS: usize = 64;
+
+/// Built-ins whose cost grows with the PRODUCT of their argument sizes,
+/// all within one VM instruction, where neither the progress handler nor
+/// the between-row deadline can stop them. Measured on SQLite 3.46:
+/// `instr` / `replace` ~5 s at the value cap, `trim(x, set)` ~4 s at
+/// 64 KiB per side, two-argument `unhex` ~13 s at 256 KiB, `json_patch`
+/// ~3 s at 250 KB. Refused at prepare by the authorizer.
+pub const QUERY_DENIED_FUNCTIONS: &[&str] = &[
+    "instr",
+    "replace",
+    "trim",
+    "ltrim",
+    "rtrim",
+    "unhex",
+    "json_patch",
+    "jsonb_patch",
+];
+
+/// What a query result costs against [`QUERY_MAX_RESULT_BYTES`], measured
+/// before the cell is copied out.
+fn cell_bytes(v: &rusqlite::types::ValueRef<'_>) -> usize {
+    use rusqlite::types::ValueRef as R;
+    match v {
+        R::Null => 4,
+        R::Integer(_) | R::Real(_) => 8,
+        R::Text(t) => t.len(),
+        // Blobs come back as their length only.
+        R::Blob(_) => 24,
+    }
+}
 
 /// The rows of one read-only query, JSON-shaped.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -234,6 +288,7 @@ impl Partition {
         // A freshly created partition is, definitionally, on the current
         // chunk denorm format.
         p.set_knowledge_format(crate::knowledge::KNOWLEDGE_FORMAT)?;
+        p.manifest_set("index_format", &crate::knowledge::INDEX_FORMAT.to_string())?;
         Ok(p)
     }
 
@@ -272,9 +327,10 @@ impl Partition {
     }
 
     /// The read-only `SELECT` surface (§6): one statement, positional
-    /// scalar params, a row cap, and a wall-clock timeout enforced by the
-    /// progress handler. Anything but a read is refused at prepare time
-    /// by the authorizer; `query_only` refuses writes below it.
+    /// scalar params, a row cap, a result-byte budget, and a wall-clock
+    /// timeout enforced by the progress handler (with the per-instruction
+    /// bounds set in `open_readonly`). Anything but a read is refused at
+    /// prepare time by the authorizer; `query_only` refuses writes below it.
     pub fn query(
         &self,
         sql: &str,
@@ -286,13 +342,27 @@ impl Partition {
         let deadline = std::time::Instant::now() + timeout;
         conn.progress_handler(1_000, Some(move || std::time::Instant::now() >= deadline))?;
         let run = || -> Result<QueryResult> {
-            let mut stmt = conn
-                .prepare(sql)
-                .map_err(|e| StoreError::InvalidQuery(e.to_string()))?;
+            let mut stmt = conn.prepare(sql).map_err(|e| {
+                let msg = e.to_string();
+                StoreError::InvalidQuery(if msg.contains("not authorized") {
+                    format!(
+                        "{msg}: query runs SELECT only, without {} (their cost multiplies argument sizes past the timeout; use LIKE with a short pattern, substr, json_extract)",
+                        QUERY_DENIED_FUNCTIONS.join(", ")
+                    )
+                } else {
+                    msg
+                })
+            })?;
             if !stmt.readonly() {
                 return Err(StoreError::InvalidQuery("only SELECT is allowed".into()));
             }
             let columns: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
+            if columns.len() > QUERY_MAX_COLUMNS {
+                return Err(StoreError::InvalidQuery(format!(
+                    "{} result columns (at most {QUERY_MAX_COLUMNS})",
+                    columns.len()
+                )));
+            }
             let bound: Vec<rusqlite::types::Value> =
                 params.iter().map(sql_param).collect::<Result<_>>()?;
             let mut rows = stmt
@@ -300,6 +370,7 @@ impl Partition {
                 .map_err(|e| StoreError::InvalidQuery(e.to_string()))?;
             let mut out = Vec::new();
             let mut truncated = false;
+            let mut bytes = 0usize;
             loop {
                 let row = match rows.next() {
                     Ok(Some(r)) => r,
@@ -320,15 +391,20 @@ impl Partition {
                     truncated = true;
                     break;
                 }
-                out.push(
-                    (0..columns.len())
-                        .map(|i| {
-                            row.get_ref(i)
-                                .map(json_cell)
-                                .unwrap_or(serde_json::Value::Null)
-                        })
-                        .collect(),
-                );
+                // Charge the row BEFORE copying it out: the row cap alone
+                // lets wide, near-limit cells add up to gigabytes.
+                let cells: Vec<rusqlite::types::ValueRef<'_>> = (0..columns.len())
+                    .map(|i| row.get_ref(i).unwrap_or(rusqlite::types::ValueRef::Null))
+                    .collect();
+                bytes += cells.iter().map(cell_bytes).sum::<usize>();
+                if bytes > QUERY_MAX_RESULT_BYTES {
+                    return Err(StoreError::InvalidQuery(format!(
+                        "result exceeds {} MiB after {} rows: select fewer or narrower columns (substr, length) or lower the limit",
+                        QUERY_MAX_RESULT_BYTES >> 20,
+                        out.len()
+                    )));
+                }
+                out.push(cells.into_iter().map(json_cell).collect());
             }
             Ok(QueryResult {
                 columns,
@@ -497,8 +573,10 @@ impl Partition {
     }
 
     /// Rebuild shadow + link_index from a full scan of record versions,
-    /// stamping the Lance version they came from. Equivalent to replaying
-    /// every version through [`Partition::apply_version`] in any order.
+    /// stamping the Lance version they came from and this build's
+    /// [`crate::knowledge::INDEX_FORMAT`] (the scan's metas were derived by
+    /// it). Equivalent to replaying every version through
+    /// [`Partition::apply_version`] in any order.
     pub fn rebuild_indexes<I>(&self, scan: I, lance_version: Option<u64>) -> Result<RebuildStats>
     where
         I: IntoIterator<Item = VersionMeta>,
@@ -547,6 +625,11 @@ impl Partition {
                 tx.execute("DELETE FROM manifest WHERE key = 'lance_version'", [])?;
             }
         }
+        tx.execute(
+            "INSERT INTO manifest (key, value) VALUES ('index_format', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![crate::knowledge::INDEX_FORMAT.to_string()],
+        )?;
         let stats = RebuildStats {
             entities: tx.query_row("SELECT COUNT(*) FROM shadow", [], |r| r.get::<_, i64>(0))?
                 as usize,
@@ -588,7 +671,7 @@ impl Partition {
     pub fn backlinks(&self, to_ref: &str) -> Result<Vec<(String, String)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT from_entity, rel FROM link_index WHERE to_ref = ?1 ORDER BY from_entity",
+            "SELECT from_entity, rel FROM link_index WHERE to_ref = ?1 ORDER BY from_entity, rel",
         )?;
         let rows = stmt.query_map(params![to_ref], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.map(|r| Ok(r?)).collect()
@@ -719,6 +802,16 @@ impl Partition {
 
     pub fn set_knowledge_format(&self, v: i32) -> Result<()> {
         self.manifest_set("knowledge_format", &v.to_string())
+    }
+
+    /// The derivation the shadow / link / topic indexes were last rebuilt
+    /// under ([`crate::knowledge::INDEX_FORMAT`]); stamped by
+    /// [`Partition::rebuild_indexes`] and at create.
+    pub fn index_format(&self) -> Result<Option<i32>> {
+        self.manifest_get("index_format")?
+            .map(|v| v.parse::<i32>())
+            .transpose()
+            .map_err(|e| self.invalid(format!("index_format: {e}")))
     }
 
     /// Record a durable hard-forget intent (§8): compaction performs the
@@ -912,7 +1005,10 @@ mod tests {
         let got = p.manifest().unwrap();
         assert_eq!(got.brain.as_str(), "alpha");
         assert_eq!(got.origin.host, "testhost");
-        assert_eq!(got.brain.canonical(&got.origin), "tester/testhost/alpha");
+        assert_eq!(
+            got.brain.canonical(&got.origin).unwrap().as_str(),
+            "tester/testhost/alpha"
+        );
         assert_eq!(got.default_window_days, Some(90));
         assert_eq!(got.model_dim, 1024);
         assert!(!got.pinned);
@@ -1334,6 +1430,113 @@ mod tests {
             .query("SELECT ?1", &[serde_json::json!([1, 2])], 1, t)
             .unwrap_err();
         assert!(matches!(err, StoreError::InvalidQuery(_)), "{err}");
+    }
+
+    #[test]
+    fn query_work_is_bounded_per_instruction_and_per_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
+        // The daemon's real timeout: everything below must finish within it.
+        let t = std::time::Duration::from_secs(2);
+        let invalid = |sql: &str, params: &[serde_json::Value], needle: &str| {
+            let err = p.query(sql, params, 100, t).unwrap_err();
+            assert!(
+                matches!(err, StoreError::InvalidQuery(ref m) if m.contains(needle)),
+                "{sql}: {err}"
+            );
+        };
+
+        // LIKE/GLOB: a pattern past the cap refuses; the worst-case pattern
+        // AT the cap over a value AT the cap completes inside the timeout.
+        let long = format!("%{}b", "a".repeat(QUERY_MAX_PATTERN_BYTES as usize));
+        invalid(
+            "SELECT 'a' LIKE ?1",
+            &[serde_json::json!(long)],
+            "too complex",
+        );
+        let worst = format!("%{}b", "a".repeat(QUERY_MAX_PATTERN_BYTES as usize - 2));
+        let near_cap = QUERY_MAX_VALUE_BYTES - 64;
+        for op in ["LIKE", "GLOB"] {
+            let pattern = if op == "GLOB" {
+                worst.replace('%', "*")
+            } else {
+                worst.clone()
+            };
+            let r = p
+                .query(
+                    &format!("SELECT printf('%.*c', ?1, 'a') {op} ?2"),
+                    &[serde_json::json!(near_cap), serde_json::json!(pattern)],
+                    1,
+                    t,
+                )
+                .unwrap();
+            assert_eq!(r.rows[0][0], 0, "{op}");
+        }
+
+        // A value just past the cap refuses (2 hex chars per byte).
+        invalid(
+            "SELECT length(hex(zeroblob(?1)))",
+            &[serde_json::json!(QUERY_MAX_VALUE_BYTES / 2 + 1)],
+            "too big",
+        );
+
+        // Built-ins whose cost multiplies their argument sizes refuse at
+        // prepare, with the alternatives named — in any case spelling.
+        for sql in [
+            "SELECT instr('abc', 'b')",
+            "SELECT INSTR('abc', 'b')",
+            "SELECT replace('abc', 'b', 'x')",
+            "SELECT trim(' a ')",
+            "SELECT ltrim('a', 'b')",
+            "SELECT rtrim('a')",
+            "SELECT unhex('00')",
+            "SELECT json_patch('{}', '{}')",
+            "SELECT title FROM items WHERE instr(title, 'x') > 0",
+        ] {
+            invalid(sql, &[], "use LIKE");
+        }
+        // Their linear neighbours stay available.
+        let r = p
+            .query(
+                "SELECT substr('abc', 2), length('abc'), 'abc' LIKE '%b%', json_extract('{\"a\":1}', '$.a')",
+                &[],
+                1,
+                t,
+            )
+            .unwrap();
+        assert_eq!(
+            r.rows[0],
+            [serde_json::json!("bc"), 3.into(), 1.into(), 1.into()]
+        );
+
+        // Column cap.
+        let wide = format!("SELECT {}", vec!["1"; QUERY_MAX_COLUMNS + 1].join(", "));
+        invalid(&wide, &[], "result columns");
+        let ok = format!("SELECT {}", vec!["1"; QUERY_MAX_COLUMNS].join(", "));
+        assert_eq!(
+            p.query(&ok, &[], 1, t).unwrap().columns.len(),
+            QUERY_MAX_COLUMNS
+        );
+
+        // Result budget: rows of near-cap cells refuse once their total
+        // passes the budget, long before the row cap.
+        invalid(
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 10)
+             SELECT printf('%.*c', ?1, 'x') FROM r",
+            &[serde_json::json!(near_cap)],
+            "result exceeds",
+        );
+        // ...and the same rows under the budget pass.
+        let r = p
+            .query(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3)
+                 SELECT printf('%.*c', ?1, 'x') FROM r",
+                &[serde_json::json!(near_cap)],
+                100,
+                t,
+            )
+            .unwrap();
+        assert_eq!(r.rows.len(), 3);
     }
 
     #[test]

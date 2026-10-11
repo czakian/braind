@@ -122,6 +122,7 @@ async fn think_search(state: &AppState, session_id: &str, a: ThinkArgs) -> Resul
             };
             AttachedBrain {
                 brain: name.clone(),
+                canonical: brain.canonical.clone(),
                 partition: &brain.partition,
                 knowledge: &brain.knowledge,
                 window_floor: floor,
@@ -162,6 +163,7 @@ async fn think_expand(state: &AppState, _session_id: &str, a: ThinkArgs) -> Resu
     let brain = state.brain(pointer.brain()).await?;
     let attached = AttachedBrain {
         brain: pointer.brain().clone(),
+        canonical: brain.canonical.clone(),
         partition: &brain.partition,
         knowledge: &brain.knowledge,
         window_floor: None,

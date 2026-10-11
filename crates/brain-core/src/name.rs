@@ -16,6 +16,8 @@ use crate::error::BrainError;
 
 pub const MAX_SEGMENT_LEN: usize = 64;
 pub const MAX_SEGMENTS: usize = 8;
+/// Segments a LOCAL name may use: its canonical form adds `<user>/<host>`.
+pub const MAX_LOCAL_SEGMENTS: usize = MAX_SEGMENTS - 2;
 
 /// One `/`-free path segment: `[a-z0-9][a-z0-9_-]*`, at most 64 chars.
 pub fn valid_segment(seg: &str) -> bool {
@@ -83,9 +85,22 @@ impl BrainName {
         BrainName::parse(&format!("{}/{child}", self.0))
     }
 
-    /// The canonical global form: `<user>/<host>/<local>`.
-    pub fn canonical(&self, origin: &HostOrigin) -> String {
-        format!("{}/{}/{}", origin.user, origin.host, self.0)
+    /// The canonical global name of the partition at this local path whose
+    /// manifest records `origin`: `<user>/<host>/<local>`. An imported
+    /// partition already lives at its origin-qualified path (§2), so a path
+    /// that starts with its own origin IS its canonical name. Refuses a
+    /// local name too deep for the prefix (more than [`MAX_LOCAL_SEGMENTS`]).
+    pub fn canonical(&self, origin: &HostOrigin) -> Result<BrainName, BrainError> {
+        let prefix = format!("{}/{}/", origin.user, origin.host);
+        if self.0.starts_with(&prefix) {
+            return Ok(self.clone());
+        }
+        BrainName::parse(&format!("{prefix}{}", self.0)).map_err(|_| {
+            BrainError::InvalidBrainName(format!(
+                "{}: a local name has at most {MAX_LOCAL_SEGMENTS} segments (its canonical form adds user/host)",
+                self.0
+            ))
+        })
     }
 
     /// Strip THIS host's origin prefix if present: `czakian/onyx/skills`
@@ -271,12 +286,29 @@ mod tests {
     fn canonical_and_local_forms() {
         let origin = HostOrigin::new("czakian", "onyx").unwrap();
         let skills = BrainName::parse("skills").unwrap();
-        assert_eq!(skills.canonical(&origin), "czakian/onyx/skills");
+        assert_eq!(
+            skills.canonical(&origin).unwrap().as_str(),
+            "czakian/onyx/skills"
+        );
         let canon = BrainName::parse("czakian/onyx/skills").unwrap();
         assert_eq!(canon.localize(&origin), skills);
         // Another origin's partition keeps its literal path.
         let remote = BrainName::parse("czakian/laptop/skills").unwrap();
         assert_eq!(remote.localize(&origin), remote);
+        // An import lives at its origin-qualified path: that path IS its
+        // canonical name, never prefixed twice.
+        let laptop = HostOrigin::new("czakian", "laptop").unwrap();
+        assert_eq!(remote.canonical(&laptop).unwrap(), remote);
+        // A copy placed elsewhere is named under its manifest origin.
+        assert_eq!(
+            skills.canonical(&laptop).unwrap().as_str(),
+            "czakian/laptop/skills"
+        );
+        // A local name must leave room for the prefix.
+        let deep = BrainName::parse("a/b/c/d/e/f").unwrap();
+        assert!(deep.canonical(&origin).is_ok());
+        let too_deep = BrainName::parse("a/b/c/d/e/f/g").unwrap();
+        assert!(too_deep.canonical(&origin).is_err());
         // The bare origin path is not a brain.
         let bare = BrainName::parse("czakian/onyx").unwrap();
         assert_eq!(bare.localize(&origin), bare);

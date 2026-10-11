@@ -2321,7 +2321,7 @@ async fn a_citation_cannot_be_tombstoned_between_resolution_and_publish() {
 }
 
 #[tokio::test]
-async fn citations_normalize_to_local_pointers_and_surface_as_backlinks() {
+async fn citations_persist_canonically_and_surface_as_backlinks() {
     let h = harness();
     let s = "ascent";
     call(
@@ -2339,14 +2339,19 @@ async fn citations_normalize_to_local_pointers_and_surface_as_backlinks() {
     )
     .await;
     let src_ref = src["ref"].as_str().unwrap().to_string();
-    // Cited by its CANONICAL name: stored (and indexed) in local form.
+    // Cited by its local AND its canonical name: both persist (and index)
+    // under the canonical name — the spelling that survives a copy to
+    // another host.
     let summary = call(
         &h,
         s,
         "learn",
         json!({ "title": "chapter one summary", "kind": "insight",
                 "body": "chapter one covers the host lock and the warm encoder",
-                "evidence": [{ "type": "record", "ref": format!("tester/testhost/{src_ref}#0-1") }] }),
+                "evidence": [
+                    { "type": "record", "ref": format!("{src_ref}#0-1") },
+                    { "type": "record", "ref": format!("tester/testhost/{src_ref}") },
+                ] }),
     )
     .await;
     let rec = call(
@@ -2356,7 +2361,14 @@ async fn citations_normalize_to_local_pointers_and_surface_as_backlinks() {
         json!({ "ref": summary["ref"], "view": "evidence" }),
     )
     .await;
-    assert_eq!(rec["evidence"][0]["ref"], format!("{src_ref}#0-1"));
+    assert_eq!(
+        rec["evidence"][0]["ref"],
+        format!("tester/testhost/{src_ref}#0-1")
+    );
+    assert_eq!(
+        rec["evidence"][1]["ref"],
+        format!("tester/testhost/{src_ref}")
+    );
 
     // Ascent: a hit on the source carries the summary as a backlink.
     let page = call(
@@ -2383,6 +2395,265 @@ async fn citations_normalize_to_local_pointers_and_surface_as_backlinks() {
         backlinks.contains(&(summary["ref"].as_str().unwrap(), "cites")),
         "{backlinks:?}"
     );
+}
+
+#[tokio::test]
+async fn citations_persist_the_identity_they_resolved_to() {
+    let h = harness();
+    let s = "identity";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["book", "plan/q"], "create": true, "write": "book" }),
+    )
+    .await;
+    let src = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "the source", "kind": "source", "body": BOOK }),
+    )
+    .await;
+    let src_ref = src["ref"].as_str().unwrap().to_string();
+    let entity = src_ref.strip_prefix("book:").unwrap().to_string();
+    let item = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/q", "op": "add", "item_type": "task", "title": "wire the encoder",
+                "description": "keep the encoder warm across sessions" }),
+    )
+    .await;
+    let id = item["id"].as_i64().unwrap();
+    // A migration alias resolves to the entity it names.
+    h.state
+        .brain(&BrainName::parse("book").unwrap())
+        .await
+        .unwrap()
+        .partition
+        .add_alias("OLDID", &entity)
+        .unwrap();
+
+    let note = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "encoder note", "kind": "insight",
+                "body": "the encoder stays warm because the daemon loads it once",
+                "evidence": [
+                    { "type": "record", "ref": "book:OLDID#1" },
+                    { "type": "record", "ref": format!("plan/q:items:00{id}") },
+                ] }),
+    )
+    .await;
+    let rec = call(
+        &h,
+        s,
+        "think",
+        json!({ "ref": note["ref"], "view": "evidence" }),
+    )
+    .await;
+    assert_eq!(
+        rec["evidence"][0]["ref"],
+        format!("tester/testhost/book:{entity}#1")
+    );
+    assert_eq!(
+        rec["evidence"][1]["ref"],
+        format!("tester/testhost/plan/q:items:{id}")
+    );
+
+    // So the row's hit — whose pointer spells the id as an integer —
+    // carries the citation as a backlink.
+    let page = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "keep the encoder warm across sessions", "n": 20 }),
+    )
+    .await;
+    let row = page["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["ref"] == format!("plan/q:items:{id}"))
+        .expect("the item is on the page");
+    let backlinks: Vec<&str> = row["leads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["kind"] == "backlink")
+        .map(|l| l["target"].as_str().unwrap())
+        .collect();
+    assert_eq!(backlinks, [note["ref"].as_str().unwrap()]);
+
+    // Explicit links persist the same way, and must name a brain here.
+    let linked = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "see also", "kind": "fact", "body": "the source explains the lock",
+                "links": [["see", format!("{src_ref}#0")]] }),
+    )
+    .await;
+    let rec = call(&h, s, "think", json!({ "ref": linked["ref"] })).await;
+    assert_eq!(
+        rec["links"][0][1],
+        format!("tester/testhost/{src_ref}#0"),
+        "{rec}"
+    );
+    let msg = call_err(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "dangling", "kind": "fact", "body": "x",
+                "links": [["see", "nowhere:E1"]] }),
+    )
+    .await;
+    assert!(
+        msg.contains("links[0]") && msg.contains("no brain nowhere"),
+        "{msg}"
+    );
+    let msg = call_err(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "dangling", "kind": "fact", "body": "x",
+                "links": [["see", "not a pointer"]] }),
+    )
+    .await;
+    assert!(msg.contains("links[0]"), "{msg}");
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let dst = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &dst);
+        } else {
+            std::fs::copy(entry.path(), &dst).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn citations_survive_a_copy_to_another_host() {
+    let h = harness();
+    let s = "origin";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["book"], "create": true, "write": "book" }),
+    )
+    .await;
+    let src = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "the source", "kind": "source", "body": BOOK }),
+    )
+    .await;
+    let src_entity = src["ref"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("book:")
+        .unwrap()
+        .to_string();
+    let summary = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "chapter one summary", "kind": "insight",
+                "body": "chapter one covers the host lock and the warm encoder",
+                "evidence": [{ "type": "record", "ref": format!("{}#0-1", src["ref"].as_str().unwrap()) }] }),
+    )
+    .await;
+    let summary_entity = summary["ref"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("book:")
+        .unwrap()
+        .to_string();
+
+    // Import on another host: the directory lands under its origin prefix
+    // (§2), next to the receiver's OWN `book`.
+    let other_home = Arc::new(tempfile::tempdir().unwrap());
+    copy_dir(
+        &h.home.path().join("brains/book"),
+        &other_home.path().join("brains/tester/testhost/book"),
+    );
+    let embedder = Arc::new(HashEmbedder::new(64));
+    let mut config = Config::default();
+    config.origin.user = Some("other".into());
+    config.origin.host = Some("elsewhere".into());
+    let state = AppState::open(
+        BraindHome::new(other_home.path()),
+        config,
+        embedder.clone(),
+        embedder,
+    )
+    .unwrap();
+    let h2 = Harness {
+        router: braind::mcp::router(state.clone(), TOKEN.to_string()),
+        state,
+        home: other_home,
+    };
+    call(
+        &h2,
+        s,
+        "attach",
+        json!({ "brains": ["book"], "create": true, "write": "book" }),
+    )
+    .await;
+    call(
+        &h2,
+        s,
+        "learn",
+        json!({ "title": "a different book", "kind": "fact", "body": "the receiver's own book" }),
+    )
+    .await;
+
+    // The stored citation still names the imported partition, and
+    // following it lands there — not in the receiver's local `book`.
+    let imported = "tester/testhost/book";
+    let rec = call(
+        &h2,
+        s,
+        "think",
+        json!({ "ref": format!("{imported}:{summary_entity}"), "view": "evidence" }),
+    )
+    .await;
+    let cited = rec["evidence"][0]["ref"].as_str().unwrap().to_string();
+    assert_eq!(cited, format!("{imported}:{src_entity}#0-1"));
+    let followed = call(&h2, s, "think", json!({ "ref": cited })).await;
+    assert!(followed.to_string().contains("host lock"), "{followed}");
+
+    // And the backlink index still answers for the imported source.
+    call(&h2, s, "attach", json!({ "brains": [imported] })).await;
+    let page = call(
+        &h2,
+        s,
+        "think",
+        json!({ "query": "tombstone retires the entity without deleting history", "brains": [imported] }),
+    )
+    .await;
+    let hit = page["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["record"] == format!("{imported}:{src_entity}"))
+        .expect("the imported source is on the page");
+    let backlinks: Vec<&str> = hit["leads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["kind"] == "backlink")
+        .map(|l| l["target"].as_str().unwrap())
+        .collect();
+    assert_eq!(backlinks, [format!("{imported}:{summary_entity}")]);
 }
 
 // ── P5.2: the state and query verbs ────────────────────────────────────
@@ -2639,6 +2910,61 @@ async fn state_verb_declares_writes_lists_and_projects_collections() {
     )
     .await;
     assert!(msg.contains("reserved"), "{msg}");
+}
+
+#[tokio::test]
+async fn state_delete_always_drops_the_projection() {
+    let h = harness();
+    let s = "delete-retry";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["facts"], "create": true }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "facts", "op": "declare", "collection": "env",
+                "schema": { "fields": [{ "name": "title", "kind": "string", "required": true, "project": true }] } }),
+    )
+    .await;
+    let put = call(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "facts", "op": "put", "collection": "env", "key": "gpu",
+                "body": { "title": "an RTX 4080 with CUDA 12.4" } }),
+    )
+    .await;
+    assert_eq!(put["projection"], "current");
+    let brain = h
+        .state
+        .brain(&BrainName::parse("facts").unwrap())
+        .await
+        .unwrap();
+    let projected = |rows: Vec<(String, String)>| rows.iter().any(|(r, _)| r == "env:gpu");
+    assert!(projected(
+        brain.knowledge.state_projections().await.unwrap()
+    ));
+
+    // The state a deferred drop leaves behind: the row is gone, its
+    // projection is not. A retried delete must still repair the index.
+    assert!(brain.partition.collections().delete("env", "gpu").unwrap());
+    let del = call(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "facts", "op": "delete", "collection": "env", "key": "gpu" }),
+    )
+    .await;
+    assert_eq!(del["deleted"], false);
+    assert_eq!(del["projection"], "none");
+    assert!(!projected(
+        brain.knowledge.state_projections().await.unwrap()
+    ));
 }
 
 #[tokio::test]

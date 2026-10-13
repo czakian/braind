@@ -9,7 +9,8 @@
 #     --prefix <dir>  binaries land in <dir>/bin    (default ~/.local)
 #     --cpu           skip GPU auto-detect: candle on CPU (same geometry, slower)
 #     --start         enable + start the unit and wait for health
-#     --seed          import seeds/braind into skills/braind (needs --start or a running daemon)
+#     --seed          import seeds/braind into skills/braind and personas/ into personas
+#                     (needs --start or a running daemon)
 #     --replace       allow replacing a binary / unit / port this script did not install
 #     --dry-run       print the plan; change nothing
 #
@@ -181,9 +182,13 @@ if [ "$START" = 1 ]; then
 fi
 
 if [ "$SEED" = 1 ]; then
-  run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import "$REPO_ROOT/seeds/braind" \
+  # Evidence paths are recorded relative to where the import runs: the repo.
+  (cd "$REPO_ROOT" && run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import seeds/braind \
     --brain skills/braind --create \
-    --description "how to use braind: the procedures behind the nine skills"
+    --description "how to use braind: the procedures behind the nine skills")
+  (cd "$REPO_ROOT" && run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import personas \
+    --brain personas --create \
+    --description "agent roles: mandate, constraints and focus for each persona")
 fi
 
 say "register with Claude Code (the token is read from the home when you run it):"

@@ -1026,6 +1026,24 @@ and `brain-embed` unchanged; `braind` reborn as the thin daemon binary.
    by the two Codex P2s on `2ad54e7`; smoke grows a live round-trip again.
    Onyx: **replace** the v0 unit with the v1 daemon and remove the stale
    hooks — strictly after the in8-proving freeze lifts.
+   *(The repo half landed: `clients/claude-code` carries the nine skills
+   as `skills/<name>/SKILL.md` contracts (invoked `/braind:<name>`; each
+   fetches its procedure from `skills/braind`, and says how to seed it if
+   missing), the v0 `commands/` stubs are gone, `.mcp.json` declares the
+   `brains` server with a `headersHelper` that reads the token from the
+   home at connect time (`BRAIND_URL` / `BRAIND_HOME` override), the
+   `braind-agent` speaks the v1 dispatch contract (`plan get` first,
+   explicit scope, typed pointers), the personas are rewritten for the
+   v1 surface and import through the blueprint, and `smoke.sh` grows the
+   live round trip (gated on the server exposing the v1 verbs; a
+   models-free `smoke_daemon` example serves it in tests). Tool names
+   depend on the registrant — `mcp__brains__*` user-scope,
+   `mcp__plugin_braind_brains__*` plugin-provided, deduplicated by
+   endpoint with user scope winning — so the skills accept both and the
+   cutover registers exactly one. The host half — installing v1 in place
+   of the v0 unit, migrating `~/.braind`, swapping the registration, and
+   removing the v0 hooks from `~/.claude` — is the user's call and waits
+   for it.)*
 8. **Later, gated on P5 settling**: external bridges (§9) in pull order;
    cross-host sync over the origin-prefixed namespace; freer SQL writes if
    a plan ever needs them.

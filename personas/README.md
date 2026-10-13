@@ -1,13 +1,21 @@
 # personas/
 
-This directory is the **seed corpus** for the `personas` region (DESIGN §10.2,
-§12.5). Nothing here runs at query time — at install, `import_corpus` reads
-these files and writes each as a `kind: persona` record into the personas
-region, `seed`-tier, journaled like any other write. From then on this
-directory is a historical snapshot; the region itself (refined by `feedback`,
-`relearn`, dream) is the source of truth. If you're changing how a persona
-behaves in practice, prefer `/relearn` against the live record — edit files
-here only when reseeding or adding a new starter role.
+This directory is the **seed corpus** for the `personas` brain (DESIGN-v1
+§8.1, §8.5). Nothing here runs at query time: `braind corpus import
+personas --brain personas --create` (or `./install.sh --seed`) imports each
+file strict, as a `kind: persona` record, `seed` tier. A file longer than
+the 600-token body cap runs the ingestion blueprint: the file lands as a
+chunked `source` record, and its frontmatter `summary` becomes the persona
+record, grounded by `record` evidence on the source's chunk range — the
+summary is what an agent finds, the full text one follow away. From then
+on the brain is the source of truth: change how a persona behaves with
+`/relearn` against the live record; edit files here when reseeding or
+adding a starter role (`corpus import --update` revises the records whose
+titles already exist).
+
+Frontmatter: `title`, `kind: persona`, `topics`, `summary` (required when
+the body is over the cap; one JSON string), and `see_also` / `role_type`
+(kept for readers, ignored by the importer).
 
 ## The attach-time triad
 
@@ -31,22 +39,10 @@ Every persona record's body has exactly four sections, in this order
 3. **Focus & priorities** — what wins when goals tension.
 4. **Quality bar** — exit criteria: what "done" means for this role.
 
-Plus a **Links** section: `requires` edges to toolbox skills the role runs
-on, and `part_of` edges for composition. These aren't just prose — the
-frontmatter declares them as real §3.3 edges, resolved by title at import
-time (ULIDs don't exist at authoring time):
-
-```yaml
-requires: ["toolbox:Think — the agentic search loop"]   # brain:Title
-part_of: ["Implementer", "Reviewer"]                    # bare = this brain
-see_also: ["Rust performance overlay"]
-```
-
-`import_corpus` resolves each title against the named brain (seed toolbox
-before personas so cross-region edges land) and reports what didn't resolve.
-The prose Links section stays for human readers — keep the two in sync, and
-note declared-but-unseeded targets as "corpus gap" lines rather than
-declaring edges that would dangle.
+Plus a **Links** section in prose: the skills a role runs on (the
+`skills` brains — `skills/braind` holds the procedures behind the nine
+user-facing skills) and the roles it composes with. Links are prose, not
+declared edges: titles do not resolve to entities at authoring time.
 
 ## Composition: base roles + overlays
 
@@ -66,12 +62,11 @@ overlay, not a feature — reject it in review. Practically: an overlay's
 Constraints section only ever *adds* lines; its Mandate section only ever
 *restates a subset* of the base mandate (never expands scope beyond it).
 
-**Personas are focus, never a security escalation path.** Persona
-constraints layer on top of the auth/scoping model (§7.3), not underneath
-it. A persona can make an agent stick to fewer files, fewer tools, a
-narrower brief — it can never hand out a brain attachment, token scope, or
-tool the session doesn't already have. If a task genuinely needs broader
-access, that's a session/attach decision, not a persona one.
+**Personas are focus, never a security escalation path.** A persona can
+make an agent stick to fewer files, fewer tools, a narrower brief — it can
+never hand out a brain, a write target, or a tool the session doesn't
+already have. If a task genuinely needs broader access, that's a session
+decision (`attach`, explicit `brains`), not a persona one.
 
 ## Directory layout
 
@@ -79,9 +74,9 @@ access, that's a session/attach decision, not a persona one.
 personas/
   README.md                       this file
   dev/
-    architect.md                  base role — designs; owns plans + phase DAGs
+    architect.md                  base role — designs; owns plan bundles + their ledger DAG
     orchestrator.md               base role — drives a plan: dispatch, gate, escalate
-    junior_dev.md                 base role — executes one phase from its context pack
+    junior_dev.md                 base role — executes one ledger item (brain + id)
     implementer.md                base role — general implementation outside a plan
     reviewer.md                   base role
     debugger.md                   base role
@@ -94,17 +89,20 @@ personas/
 ```
 
 The architect → orchestrator → junior_dev triangle: the architect
-decomposes the goal (charter, interface contracts, a phase DAG whose
-`requires` edges gate dispatch), the orchestrator drives the goal from the
-root session — dispatching ready phases to junior devs in parallel where
-the DAG allows, gating every return, sending the architect back to
-decompose epics at the frontier, and routing knowledge-gap escalations to
-an investigator (`research/analyst`) before resuming the blocked executor
-— and junior devs execute exactly one phase each under the focus guard,
-escalating off-pack needs instead of researching them. Each dispatch is a
-fresh session that grounds itself by search. Adopt any role in-session or
-dispatch it as a subagent — both work, since the plan outlives any single
-session's conversation.
+decomposes the goal into a plan bundle `plan/<name>` (a charter
+`decision` record, interface contracts, the declared schema, and a ledger
+whose `requires` edges gate dispatch); the orchestrator drives it from the
+root session — dispatching the frontier (`plan list {ready: true}`) to
+junior devs in parallel where the DAG allows, each as `brain` + item id,
+gating every return, sending the architect back to decompose epics, and
+routing knowledge-gap escalations (ledger items) to an investigator
+(`research/analyst`) before resuming the blocked executor; junior devs
+execute exactly one item each under the focus guard, escalating off-pack
+needs instead of researching them. Each dispatch is a fresh session whose
+first act is `plan get`. At completion the bundle is distilled — durable
+findings into the project brain, repeatable processes into `skills` — and
+deleted. Adopt any role in-session or dispatch it as a subagent: the plan
+outlives any single session's conversation.
 
 `topics` on each record follow the path under `personas/` (e.g.
 `personas/dev/architect`), so the taxonomy and the seed corpus stay in

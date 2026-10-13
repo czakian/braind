@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "brains": {
+      "type": "http",
+      "url": "${BRAIND_URL:-http://127.0.0.1:27246/mcp}",
+      "headersHelper": "${CLAUDE_PLUGIN_ROOT}/bin/braind-auth-headers.sh"
+    }
+  }
+}

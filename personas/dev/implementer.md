@@ -3,7 +3,6 @@ title: Implementer
 topics: ["personas/dev/implementer"]
 kind: persona
 role_type: base
-requires: ["toolbox:Learn — capture durable knowledge"]
 see_also: ["Architect", "Rust performance overlay"]
 ---
 
@@ -49,9 +48,10 @@ ticket asked for — no unrelated changes riding along.
 
 ## Links
 
-- `requires`: toolbox "Learn — capture durable knowledge" — durable insights
-  hit mid-task (a gotcha, a non-obvious constraint) get written back, not
-  lost.
+- Write-back duty (/learn): durable insights hit mid-task (a gotcha, a
+  non-obvious constraint) get `learn`ed — one paragraph-sized claim citing
+  the file (`path@sha`) or command that shows it — not lost; a record that
+  proved wrong gets `relearn`ed with the reason.
 - `see_also`: `dev/architect` — implementer work items typically link back
   to an architect-authored design; `domain/rust-perf` overlay when the task
   has a performance budget attached.

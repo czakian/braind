@@ -22,7 +22,7 @@ sub_type=$(printf '%s' "$input" | jq -r '.tool_input.subagent_type // empty' 2>/
 
 prompt=$(printf '%s' "$input" | jq -r '.tool_input.prompt // empty' 2>/dev/null)
 [[ -n "$prompt" ]] || exit 0
-case "$prompt" in *mcp__brains__*) exit 0 ;; esac
+case "$prompt" in *mcp__brains__*|*mcp__plugin_braind_brains__*) exit 0 ;; esac
 
 # Only nudge inside brain-enabled repos.
 cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null)

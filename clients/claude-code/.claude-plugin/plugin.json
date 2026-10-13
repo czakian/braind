@@ -1,7 +1,7 @@
 {
   "name": "braind",
-  "version": "0.1.0",
-  "description": "Persistent knowledge base daemon for coding agents — learn, think, relearn, forget across federated LanceDB brain regions with ColBERT reranking.",
+  "version": "1.0.0",
+  "description": "braind v1 client: the nine knowledge skills (create-brain, create-skill, attach, detach, learn, relearn, forget, discover, scheme), the braind-agent dispatch definition, and the host daemon's MCP server.",
   "author": {
     "name": "czakian"
   }

@@ -225,6 +225,61 @@ async fn the_shipped_braind_seeds_import_and_answer_the_self_test() {
     }
 }
 
+/// The shipped personas import strict through the blueprint: each one a
+/// `persona` record (the summary for a long file, grounded on its source).
+#[tokio::test]
+async fn the_shipped_personas_import_through_the_blueprint() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let files = collect(&[root.join("personas")]).unwrap();
+    assert_eq!(files.len(), 9);
+    let seeds: Vec<_> = files
+        .iter()
+        .map(|f| parse_seed(f, &root).unwrap_or_else(|e| panic!("{e}")))
+        .collect();
+    let home = tempfile::tempdir().unwrap();
+    let s = state(home.path());
+    let mut caller = InProcess {
+        state: &s,
+        session: "seed".into(),
+    };
+    let reports = import(
+        &mut caller,
+        &seeds,
+        &ImportOptions {
+            brain: "personas".into(),
+            create: true,
+            description: Some("agent roles".into()),
+            update: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reports.len(), 9);
+    for r in &reports {
+        assert!(matches!(r.outcome, "learned" | "layered"), "{r:?}");
+        let persona = r.refs.last().unwrap();
+        let rec = braind::tools::dispatch(
+            &s,
+            "seed",
+            "think",
+            json!({ "ref": persona, "view": "record" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec["kind"], "persona", "{r:?}");
+    }
+    // An agent finds its role by title.
+    let page = braind::tools::dispatch(
+        &s,
+        "seed",
+        "think",
+        json!({ "query": "Architect", "brains": ["personas"], "filter": { "kind": "persona" } }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page["results"][0]["title"], "Architect", "{page}");
+}
+
 /// `--update` revises exactly the record the duplicate refusal names, and
 /// carries every declared field — confidence included.
 #[tokio::test]

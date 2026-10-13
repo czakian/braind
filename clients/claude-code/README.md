@@ -1,107 +1,59 @@
-# braind — Claude Code Plugin
+# braind — Claude Code plugin
 
-Claude Code client plugin for **braind** composable knowledge partitions.
-Installs nine slash-command stubs (`/learn`, `/think`, `/relearn`, `/forget`,
-`/brains`, `/brain-export`, `/brain-import`, `/seed`, `/dev`), the
-`braind-agent` sub-agent definition for orchestrated dispatch, and a set of
-dev-tooling hook scripts (rustfmt-on-write, codex review-on-commit,
-dispatch-contract guard).
+The client half of **braind** v1 (see the repo's `docs/DESIGN-v1.md` §8):
+one daemon per host serves brain partitions over MCP; this plugin connects
+Claude Code to it and carries the nine user-facing skills.
 
-> **v1 rebuild in progress.** The stubs speak the brains MCP verb surface
-> (`think`, `learn`, `expand`, …). The v0 daemon that used to serve it was
-> retired (see the repo README); the v1 daemon (thin, one per host,
-> SQLite + Lance partitions) is forthcoming. Sessions will ride the MCP
-> transport's own `Mcp-Session-Id`, so the v0 static-header workaround and
-> SessionStart bootstrap hook do not return — `braind:attach` binds each
-> session's merged search space directly. Until it lands, the stubs'
-> embedded fallback playbooks still document each verb's protocol.
+## What it installs
 
----
+- **`.mcp.json`** — the `brains` server: streamable HTTP on loopback
+  (`${BRAIND_URL:-http://127.0.0.1:27246/mcp}`), authenticated by
+  `bin/braind-auth-headers.sh`, a `headersHelper` that reads the bearer
+  token from `$BRAIND_HOME/token` (default `~/.braind/token`) at connect
+  time — the token is never stored in the plugin. Sessions ride the MCP
+  transport's own `Mcp-Session-Id`: no custom headers, no SessionStart
+  bootstrap.
+- **`skills/`** — the nine user-facing skills, invoked as
+  `/braind:<skill>`: `create-brain`, `create-skill`, `attach`, `detach`,
+  `learn`, `relearn`, `forget`, `discover`, `scheme`. Each `SKILL.md`
+  carries only the **invariant contract** — what it is for, which tools it
+  may call, what it must confirm with the user. The current best
+  **procedure** is a record in the `skills/braind` brain that the skill
+  tells the agent to fetch; agents improve it by relearning, and every
+  agent on the host shares the improvement (§8.1). `think` is deliberately
+  not a skill: agents search without being told to.
+- **`agents/braind-agent.md`** — the sub-agent for orchestrated dispatch:
+  an assignment is `brain` + item id, fetched exact with `plan get`;
+  explicit `brains` / `brain` on every call (sub-agents share the
+  parent's transport session, so they never `attach`).
+- **`hooks/scripts/`** — dev tooling, wired per project via
+  `.claude/settings.json` (`hooks/hooks.json` wires nothing):
+  `rustfmt-on-write.sh`, `codex-review-on-commit.sh`,
+  `codex-plan-adversarial-review.sh` (need the codex plugin; fail open),
+  and `braind-dispatch-guard.sh` (an advisory nudge when a dispatch in a
+  brain-enabled repo carries no braind contract).
 
-## Requirements
-
-- **codex plugin (`codex@openai-codex`)** — optional. The plan-execution
-  personas (`/dev architect|orchestrator|junior_dev`) invoke
-  `/codex:adversarial-review` and `/codex:review`, and the review hooks in
-  `hooks/scripts/codex-*.sh` ride its companion script
-  (`claude plugin marketplace add openai/codex-plugin-cc && claude plugin
-  install codex@openai-codex`, then `/codex:setup` once to authenticate).
-  Everything fails open without it — reviews are skipped, never blocking.
-
----
+Tool names depend on who registers the server: `mcp__brains__<verb>` for a
+user-scope registration, `mcp__plugin_braind_brains__<verb>` when this
+plugin provides it. A plugin server at the same endpoint as a user-scope
+one is deduplicated and the user-scope entry wins, so register ONE: this
+plugin, or `claude mcp add` — not both. The skills accept either name.
 
 ## Install
 
-### Marketplace-less local install
+1. The daemon: from the repo root, `./install.sh --start --seed` (see
+   `./install.sh --help`; it refuses to replace a daemon it did not
+   install). `--seed` imports `seeds/braind` into `skills/braind`.
+2. The plugin: `claude plugin install --scope user <repo>/clients/claude-code`
+   (or `claude --plugin-dir <repo>/clients/claude-code` for one session).
+   For a daemon on another port or home, export `BRAIND_URL` and
+   `BRAIND_HOME` before starting Claude Code.
 
-```sh
-claude plugin install /path/to/braind/clients/claude-code
-```
-
-Or point Claude Code at this directory with the `--plugin-dir` flag:
-
-```sh
-claude --plugin-dir /path/to/braind/clients/claude-code
-```
-
-To install once and have it apply to all sessions, add it to your user plugin list:
-
-```sh
-claude plugin install --scope user /path/to/braind/clients/claude-code
-```
-
-### Seed the toolbox and personas partitions
-
-Stubs fetch their current playbook from a `toolbox` brain at runtime; the
-seed corpora live in this repo under `skills/` and `personas/`. The v1
-import path (corpus → partition) replaces the retired daemon's
-`import_corpus`.
-
----
-
-## Stubs
-
-Each stub under `commands/` follows a two-path design:
-
-1. **Primary path** — fetches the current playbook record from the `toolbox`
-   brain via `mcp__brains__think { filter: {kind: "skill"}, brains:
-   ["toolbox"] }`, expands it, and executes it. The toolbox is the live
-   source of truth; playbooks improve in place without redeploying the
-   plugin.
-2. **Fallback path** — each stub embeds a condensed copy of its verb's
-   playbook (sourced from `skills/*.md` at plugin creation time). Used when
-   no brains server is available or the toolbox partition is empty.
-
-| Stub | Tools used |
-|---|---|
-| `/learn` | think, learn, relearn, expand, feedback |
-| `/think` | think, expand, attach_brains, feedback, learn |
-| `/relearn` | think, relearn, expand |
-| `/forget` | think, forget, expand |
-| `/brains` | attach_brains, detach_brains, list_brains, brain_status, create_brain |
-| `/brain-export` | export_brain, brain_status |
-| `/brain-import` | import_brain, list_brains |
-| `/seed` | think, learn, create_brain, import_corpus, brain_status, feedback |
-| `/dev` | think, expand, feedback, attach_brains |
-
----
-
-## Hook scripts
-
-`hooks/hooks.json` wires no lifecycle hooks in the v1 base — sessions ride
-the MCP transport's own session id, so attachment needs no bootstrap. The
-scripts under `hooks/scripts/` are dev-tooling, wired per-project via
-`.claude/settings.json`:
-
-- `rustfmt-on-write.sh` — PostToolUse(Edit|Write): format Rust files as
-  they change.
-- `codex-review-on-commit.sh` / `codex-plan-adversarial-review.sh` —
-  async adversarial review on commits and plans (needs the codex plugin).
-- `braind-dispatch-guard.sh` — PreToolUse(Agent): advisory reminder that
-  sub-agent dispatches in a brain-enabled repo should deliver the brains
-  contract (braind-agent type or an explicit prompt contract).
-
----
+Coming from v0: import the v0 brains with
+`braind migrate --from <v0 home> --dry-run` (plan) and then without
+`--dry-run` into a fresh v1 home (daemon stopped); remove the v0 `brains`
+user-scope registration (`claude mcp remove brains`) and the v0 hooks it
+installed under `~/.claude/` before relying on this plugin.
 
 ## Smoke check
 
@@ -109,6 +61,10 @@ scripts under `hooks/scripts/` are dev-tooling, wired per-project via
 bash clients/claude-code/scripts/smoke.sh
 ```
 
-Checks: `bash -n` on hook scripts, JSON validity of `plugin.json` and
-`hooks.json`, required plugin fields, and command file presence. Exits
-nonzero on any failure.
+Static checks always: hook scripts parse, manifests are valid JSON, the
+nine skills carry their contract frontmatter and point at `skills/braind`.
+With `BRAIND_SMOKE_HOME=<a v1 home>` it also runs a live round trip
+against that daemon (initialize → tools/list → attach a throwaway brain →
+learn → think → delete), and refuses to write unless the server exposes
+the v1 verbs. For a throwaway daemon with no models:
+`cargo run -p braind --example smoke_daemon -- <empty dir> <port>`.

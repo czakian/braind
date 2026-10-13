@@ -55,6 +55,23 @@ Coming from v0: import the v0 brains with
 user-scope registration (`claude mcp remove brains`) and the v0 hooks it
 installed under `~/.claude/` before relying on this plugin.
 
+## Trial session
+
+To try the skills against a v1 daemon installed beside another one (e.g.
+`./install.sh --name braind-v1 --home ~/.braind-v1 --port 27247`) without
+installing the plugin or writing to `~/.claude`:
+
+```sh
+clients/claude-code/scripts/trial-session.sh ~/.braind-v1 [claude args…]
+```
+
+For that one session it registers the daemon as `brains` (shadowing a
+user-scope `brains`, so a v0 daemon is never called), loads this
+checkout's plugin, defines `braind-agent` from it (outranking a
+user-scope copy), and allows the braind tools — no permission prompts.
+Bare v0 commands still installed under `~/.claude/commands` (`/think`,
+`/learn`, …) speak v0 tool names; use the `/braind:*` skills.
+
 ## Smoke check
 
 ```sh

@@ -21,8 +21,9 @@
 # that holds v0 brains, or a port another process listens on is refused
 # unless --replace — this script never executes an unknown binary to find
 # out what it is. v0 brains move into a v1 home with `braind migrate`.
-# The bearer token is never printed: the registration hint reads it from
-# the home at the moment you run it.
+# The bearer token is never printed or stored in Claude Code's config: the
+# registration hint uses a headersHelper that reads it from the home each
+# time Claude Code connects.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -207,6 +208,18 @@ if [ "$SEED" = 1 ]; then
     --description "agent roles: mandate, constraints and focus for each persona")
 fi
 
-say "register with Claude Code (the token is read from the home when you run it):"
-echo "  claude mcp add --transport http $NAME http://127.0.0.1:$PORT/mcp \\"
-echo "    --header \"Authorization: Bearer \$(cat $HOME_DIR/token)\""
+# headersHelper runs in a shell at connect time, so the token stays in the
+# home; every path is shell-quoted twice (inside the helper command, then
+# the JSON as one argument), so any repo or home path survives.
+say "register with Claude Code (the token is read from $HOME_DIR at each connect, never stored):"
+python3 - "$NAME" "$PORT" "$HOME_DIR" "$REPO_ROOT/clients/claude-code/bin/braind-auth-headers.sh" <<'PY'
+import json, shlex, sys
+name, port, home, helper = sys.argv[1:]
+spec = {
+    "type": "http",
+    "url": f"http://127.0.0.1:{port}/mcp",
+    "headersHelper": f"BRAIND_HOME={shlex.quote(home)} {shlex.quote(helper)}",
+}
+print(f"  claude mcp add-json -s user {shlex.quote(name)} {shlex.quote(json.dumps(spec))}")
+PY
+echo "  (or install the plugin from clients/claude-code — register one of the two, not both)"

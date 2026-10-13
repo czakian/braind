@@ -1,0 +1,44 @@
+{
+  "book": {
+    "title": "The Harbor Light Keeper's Manual",
+    "summary_title": "Summary: The Harbor Light Keeper's Manual",
+    "summary": "A keeper's manual for a harbor light station in seven chapters: the lamp room and its lens, the fog signal, the weather log, the supply runs, radio procedure, the maintenance calendar and the emergency drills. Each chapter gives the schedules, quantities and records the keeper is responsible for."
+  },
+  "chapters": [
+    {
+      "heading": "Chapter 1: The Lamp Room",
+      "title": "Summary: The Lamp Room",
+      "summary": "The lamp room holds the station's second-order Fresnel lens, turned by clockwork on a mercury bath and wound every four hours. The light was converted from kerosene to electricity, with the old mantle kept as a standby."
+    },
+    {
+      "heading": "Chapter 2: Fog Signals",
+      "title": "Summary: Fog Signals",
+      "summary": "In low visibility the station sounds a diaphone horn, started from an air compressor that must reach working pressure first. Fog signal hours, start and stop times and fuel are entered in the fog log."
+    },
+    {
+      "heading": "Chapter 3: The Weather Log",
+      "title": "Summary: The Weather Log",
+      "summary": "The weather log records barometer readings, temperatures, sea state and Beaufort wind estimates three times a day, kept in ink and posted monthly. A falling glass obliges the keeper to raise the storm warning."
+    },
+    {
+      "heading": "Chapter 4: Supply Runs",
+      "title": "Summary: Supply Runs",
+      "summary": "A weekly tender brings coal, oil, food and mail; fresh water comes from rain collected in the cistern. Deliveries are counted against the manifest before the keeper signs it."
+    },
+    {
+      "heading": "Chapter 5: Radio Procedure",
+      "title": "Summary: Radio Procedure",
+      "summary": "The radio room keeps scheduled check-ins with the coast station, monitors the distress frequency in fog and darkness, and logs every transmission without erasures."
+    },
+    {
+      "heading": "Chapter 6: Maintenance Calendar",
+      "title": "Summary: Maintenance Calendar",
+      "summary": "The maintenance calendar sets when the tower is painted, the railings brushed, the brass polished and the cistern and boiler cleaned through the year."
+    },
+    {
+      "heading": "Chapter 7: Emergency Drills",
+      "title": "Summary: Emergency Drills",
+      "summary": "Emergency readiness: monthly fire drills, the breeches buoy rigged from the gallery, weekly first-aid inspections and quarterly tests of the boat davit."
+    }
+  ]
+}

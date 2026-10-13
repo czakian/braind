@@ -264,7 +264,10 @@ migration of the Lance tables.
 **Index format stamp.** The derived indexes (shadow, link_index,
 topic_index) carry their own manifest stamp, `index_format`, bumped
 whenever their derivation from a version changes (v2: `cites` edges,
-links keyed by record). Unlike the knowledge format, a stale index stamp
+links keyed by record; v3: a chunk-range citation keeps its cited span,
+so a snippet's backlinks put the citations covering it first — the
+state schema's v2 → v3 migration recreates the derived table and clears
+the stamp, and heal rebuilds it). Unlike the knowledge format, a stale index stamp
 is never refused: the indexes are rebuildable, so `heal` rebuilds them
 from the records scan — the `lance_version` stamp alone cannot tell an
 index built by an older derivation from a current one.
@@ -298,7 +301,7 @@ CREATE TABLE items (
   id          INTEGER PRIMARY KEY,
   item_type   TEXT NOT NULL,
   title       TEXT NOT NULL,
-  description TEXT NOT NULL DEFAULT '',   -- the (only) embedded part
+  description TEXT NOT NULL DEFAULT '',   -- embedded, with the title
   -- No stored 'ready': readiness is DERIVED (deps done — the frontier
   -- query), and storing it would invite drift between flag and fact.
   status      TEXT NOT NULL DEFAULT 'open'
@@ -397,7 +400,9 @@ CREATE TABLE link_index (                 -- backlinks + topic-neighbor leads
   from_entity TEXT NOT NULL,
   rel         TEXT NOT NULL,
   to_ref      TEXT NOT NULL,              -- brain-qualified
-  PRIMARY KEY (from_entity, rel, to_ref)
+  span_start  INTEGER NOT NULL DEFAULT -1, -- a chunk-range citation's span
+  span_end    INTEGER NOT NULL DEFAULT -1, -- (-1/-1 for every other edge)
+  PRIMARY KEY (from_entity, rel, to_ref, span_start, span_end)
 );
 ```
 
@@ -410,10 +415,11 @@ AND NOT EXISTS (SELECT 1 FROM item_deps d JOIN items r ON r.id = d.requires_id
 ORDER BY i.priority DESC, i.id;
 ```
 
-**Projection contract:** an item's `description` is embedded into
-`state_index` (with `item_ref` back-reference) on create and on
-description edit (hash-gated). Volatile fields — status, priority,
-assignee, data — are **never embedded**, so a status flip costs zero
+**Projection contract:** an item's stable fields — its title, then its
+description when there is one — are embedded into `state_index` (with the
+`items:<id>` back-reference) on create and whenever either changes
+(hash-gated), so an item added with a title alone is still findable.
+Volatile fields — status, priority, assignee, data — are **never embedded**, so a status flip costs zero
 re-embeds and search can never surface a stale status: *the vector space
 finds, SQL answers.* At envelope-assembly time a state hit re-reads its
 row and renders current truth.
@@ -590,9 +596,9 @@ hit is a paragraph or a row.
 
 | tool | shape | semantics |
 |---|---|---|
-| `braind:attach` | `{brains?, cwd?, auto?, window?, create?, write?}` | bind partitions **or prefixes** to this MCP session, composing its merged search space; per-brain `window` override; `create: true` creates-then-attaches a named missing brain (stamping origin); `write` names the session's default `learn` target, validated against the prospective union of prior + new attachments BEFORE anything is opened or created (a refusal leaves the session untouched); attachments and the write target land in ONE session update, and the auto-attach cwd default is decided under that same lock so it can never clobber a concurrent explicit choice. Refuses a partition whose model pin differs from the host's (fix: `braind reembed <brain>`) |
+| `braind:attach` | `{brains?, cwd?, auto?, window?, create?, write?, description?}` | bind partitions **or prefixes** to this MCP session, composing its merged search space; per-brain `window` override; `create: true` creates-then-attaches a named missing brain (stamping origin and `description` — what discover ranks it by); `write` names the session's default `learn` target, validated against the prospective union of prior + new attachments BEFORE anything is opened or created (a refusal leaves the session untouched); attachments and the write target land in ONE session update, and the auto-attach cwd default is decided under that same lock so it can never clobber a concurrent explicit choice. Refuses a partition whose model pin differs from the host's (fix: `braind reembed <brain>`) |
 | `braind:detach` | `{brains}` | unbind names or prefixes from the session |
-| `braind:discover` | `{query?, cwd?, rescan?, attach?}` | the catalog verb: list partitions with manifest detail (description, origin, model, counts, pinned, windows). With `query` (or `cwd` context) partitions are **ranked semantically** by embedding their descriptions on the fly; `attach: <threshold>` auto-attaches those above it (the `/discover` playbook confirms with the user); `skills/` is always included. `rescan` rebuilds the catalog from the recursive walk. Open item: a per-candidate probe `think` as a second signal if descriptions prove too thin |
+| `braind:discover` | `{query?, cwd?, rescan?, attach?}` | the catalog verb: list partitions with manifest detail (description, origin, model, counts, pinned). With `query` (or `cwd` context — the project brain its `.braind/brain.toml` maps to, the directory's name, the opening of its README) partitions are **ranked semantically**: each one's name (read as words) plus description is embedded on the fly and scored by cosine against the query, highest first (`score`, `ranked_by`). `attach: <threshold>` (a cosine in [0, 1]) attaches those at or above it, the cwd-mapped brain (`mapped`), and the `skills/` subscription (`always`) through the ordinary attach path — the `/discover` playbook confirms with the user first. Ranking without attach degrades to the plain listing plus `ranking_error` if the embedder is down; with attach it refuses. `rescan` rebuilds the catalog from the recursive walk. Open item: a per-candidate probe `think` as a second signal if descriptions prove too thin |
 | `braind:delete` | `{brain, confirm: "<brain name>"}` | retire a partition: daemon drains sessions, closes handles, removes the directory (an interior node's children survive), updates the catalog; refuses without the echoed confirm |
 
 *Exact plane:*
@@ -761,7 +767,10 @@ edge (a chunk-range citation against its record, a row citation against
 the row). Explicit `links` persist the same way (their target must name a
 brain on this host). Backlinks are looked up under the canonical name and
 handed out as local pointers, so a snippet's — or a row's — backlinks
-show the summaries that cite it as leads. Citations resolve inside the
+show the summaries that cite it as leads; a chunk-range citation keeps its
+span in the index, so the citations **covering** a snippet lead (tightest
+first, the span in the note): its chapter summary arrives before the
+book summary and before the other chapters'. Citations resolve inside the
 writing brain's lock, so a same-brain forget cannot land between the
 check and the publish. Every navigation response reports its token cost and honors the
 budget, so the agent always knows what a step costs before taking it.
@@ -944,11 +953,17 @@ and `brain-embed` unchanged; `braind` reborn as the thin daemon binary.
    5. data standards: body cap, `record` evidence type with resolution,
       `strict` learn, file-hash requirement; verbatim-overlap warning if
       cheap;
-   6. semantic `discover` over descriptions with `attach` threshold.
+   6. semantic `discover` over descriptions with `attach` threshold
+      *(landed)*.
    Evals grow two gated sets: **navigation** (a detail question must land
    in the right chapter via snippet → context → summary) and **routing**
    (mixed questions must each be answered from the right plane). The
-   frozen retrieval floor holds throughout.
+   frozen retrieval floor holds throughout. *(Landed: both suites drive
+   the daemon in-process through its wire verbs; the navigation set
+   first measured 0.143 — backlinks ignored which span a citation
+   covered — and holds 1.000 with span-carrying edges; routing holds
+   0.917, its one miss a paraphrase the hash geometry cannot bridge.
+   Gate: `--fixtures --gate 0.746 --nav-gate 1.0 --route-gate 0.916`.)*
 6. **P6 — migration & seeding**: v0 importer (parse v0 store snapshots
    from `~/.braind` directly — the record JSON shape is unchanged),
    assigning hierarchical names and origin; `braind corpus import` as the

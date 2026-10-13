@@ -590,6 +590,7 @@ dependencies = [
  "brain-embed",
  "brain-search",
  "brain-store",
+ "braind",
  "chrono",
  "serde",
  "serde_json",

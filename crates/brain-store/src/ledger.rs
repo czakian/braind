@@ -46,6 +46,22 @@ pub struct ItemRef {
     pub at: String,
 }
 
+impl Item {
+    /// The text an item's projection embeds (§6): its STABLE fields — the
+    /// title, then the description when there is one. Volatile fields
+    /// (status, priority, data) are never embedded, so a status flip costs
+    /// no re-embed; the title always is, so an item added with a title
+    /// alone is still findable.
+    pub fn projection_text(&self) -> String {
+        let description = self.description.trim();
+        if description.is_empty() {
+            self.title.clone()
+        } else {
+            format!("{}\n\n{description}", self.title)
+        }
+    }
+}
+
 /// The dispatch contract (§6): everything an assignment is, fetched exact.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ItemDetail {
@@ -203,14 +219,13 @@ impl Ledger<'_> {
         Ok(conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0))? as usize)
     }
 
-    /// `(row_ref, text)` for every item with a description — the
-    /// reconcile's want-list for the ledger (§6).
+    /// `(row_ref, text)` for every item — the reconcile's want-list for
+    /// the ledger (§6).
     pub fn projection_texts(&self) -> Result<Vec<(String, String)>> {
         Ok(self
             .list(&ItemFilter::default())?
             .into_iter()
-            .filter(|i| !i.description.trim().is_empty())
-            .map(|i| (format!("items:{}", i.id), i.description))
+            .map(|i| (format!("items:{}", i.id), i.projection_text()))
             .collect())
     }
 
@@ -262,7 +277,8 @@ impl Ledger<'_> {
 
     /// Last-write-wins field updates with an optional `expect_status` CAS;
     /// a status change appends an event. Returns the updated item plus
-    /// whether the DESCRIPTION changed (the caller re-projects it).
+    /// whether its projected text (title, description) changed — the
+    /// caller re-projects it.
     pub fn update(&self, id: i64, u: &ItemUpdate) -> Result<(Item, bool)> {
         if let Some(s) = &u.status {
             check_status(s)?;
@@ -294,10 +310,7 @@ impl Ledger<'_> {
                 });
             }
         }
-        let description_changed = u
-            .description
-            .as_ref()
-            .is_some_and(|d| d != &current.description);
+
         tx.execute(
             "UPDATE items SET
                title = COALESCE(?2, title),
@@ -334,7 +347,8 @@ impl Ledger<'_> {
         }
         let item = get_item_tx(&tx, id)?.expect("updated");
         tx.commit()?;
-        Ok((item, description_changed))
+        let reproject = item.projection_text() != current.projection_text();
+        Ok((item, reproject))
     }
 
     /// The dispatch contract: row + deps + refs + recent events, exact.

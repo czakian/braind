@@ -210,7 +210,7 @@ impl Bridge for ViewBridge {
                 pointer: record_ptr.clone(),
                 views: VIEWS.to_vec(),
             },
-            leads: leads_for(space.stores, brain_idx, &record)?,
+            leads: leads_for(space.stores, brain_idx, &record, None)?,
             payload: Payload::View {
                 record: record_ptr,
                 title: record.title.clone(),

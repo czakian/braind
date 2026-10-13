@@ -6,14 +6,14 @@ pub(super) fn tools() -> Vec<Tool> {
     vec![
         tool!(
             "attach",
-            "Bind brain partitions (names or prefixes like plan/) to this session, composing its merged search space. create:true creates-then-attaches; write names the session's learn target.",
+            "Bind brain partitions (names or prefixes like plan/) to this session, composing its merged search space. create:true creates-then-attaches (description: what discover ranks it by); write names the session's learn target.",
             AttachArgs,
             attach
         ),
         tool!("detach", "Unbind names or prefixes from this session.", DetachArgs, detach),
         tool!(
             "discover",
-            "List registered brain partitions with manifest detail (name, canonical name, origin, counts); rescan rebuilds the catalog from disk.",
+            "The catalog: every partition with manifest detail. With query (or cwd context) partitions are ranked semantically by name + description; attach:<threshold> attaches those scoring at or above it, plus skills/ always (confirm with the user first). rescan rebuilds the catalog from disk.",
             DiscoverArgs,
             discover
         ),
@@ -50,6 +50,9 @@ struct AttachArgs {
     #[serde(default)]
     /// The session's default learn target (must be covered by the attachments).
     write: Option<String>,
+    #[serde(default)]
+    /// With create: the new brain's description — what discover ranks it by.
+    description: Option<String>,
 }
 
 /// `.braind/brain.toml` marker: maps a repo to its project brain (§2).
@@ -128,7 +131,9 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
                 Err(StoreError::NotAPartition(_)) | Err(StoreError::BrainNotFound(_))
                     if a.create =>
                 {
-                    state.create_brain(name, "").await?;
+                    state
+                        .create_brain(name, a.description.as_deref().unwrap_or_default())
+                        .await?;
                 }
                 Err(e) => return Err(e.into()),
             },
@@ -217,33 +222,136 @@ pub async fn detach(state: &AppState, session_id: &str, args: Value) -> Result<V
 #[serde(deny_unknown_fields)]
 struct DiscoverArgs {
     #[serde(default)]
-    /// Substring filter on name/description (semantic ranking lands in P5).
+    /// Rank partitions semantically against this text (name + description).
     query: Option<String>,
+    #[serde(default)]
+    /// Rank against this working directory's context instead (its .braind/brain.toml project brain, its name, its README's opening).
+    cwd: Option<String>,
+    #[serde(default)]
+    /// Attach every partition scoring at or above this threshold (cosine, 0–1), plus skills/ always. Requires query or cwd.
+    attach: Option<f32>,
     #[serde(default)]
     /// Rebuild the catalog from disk (how a copied-in partition appears).
     rescan: bool,
 }
 
-pub async fn discover(state: &AppState, _session_id: &str, args: Value) -> Result<Value> {
+/// The utility namespace every discover-attach includes (§8.1).
+const ALWAYS: &str = "skills";
+/// README characters a cwd context draws on.
+const README_CHARS: usize = 600;
+
+/// What a partition is ranked by: its name read as words, then its
+/// description. Embedded on the fly — the catalog is small and
+/// descriptions change; nothing to keep in sync.
+fn rank_text(b: &brain_store::BrainEntry) -> String {
+    let words = b.name.as_str().replace(['/', '-', '_'], " ");
+    if b.description.trim().is_empty() {
+        words
+    } else {
+        format!("{words}: {}", b.description.trim())
+    }
+}
+
+/// The context a working directory gives a ranking: the project brain
+/// its marker maps to, its own name, and the opening of its README.
+fn cwd_context(cwd: &str) -> (Option<String>, String) {
+    let mapped = discover_cwd_brain(cwd);
+    let path = std::path::Path::new(cwd);
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(m) = &mapped {
+        parts.push(m.replace(['/', '-', '_'], " "));
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        parts.push(name.replace(['-', '_', '.'], " "));
+    }
+    if let Ok(readme) = std::fs::read_to_string(path.join("README.md")) {
+        parts.push(readme.chars().take(README_CHARS).collect());
+    }
+    (mapped, parts.join("\n"))
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
+    for (x, y) in a.iter().zip(b) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na.sqrt() * nb.sqrt())
+    }
+}
+
+pub async fn discover(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
     let a: DiscoverArgs = parse_args(args)?;
+    if let Some(t) = a.attach {
+        if !(0.0..=1.0).contains(&t) {
+            return Err(refuse(format!("attach threshold {t} must be in [0, 1]")));
+        }
+    }
     if a.rescan {
         let report = state.catalog.rescan(&state.home.brains_dir())?;
         if !report.skipped.is_empty() {
             tracing::warn!(skipped = ?report.skipped, "rescan skipped unopenable partitions");
         }
     }
-    let needle = a.query.map(|q| q.to_lowercase());
-    let brains: Vec<Value> = state
-        .catalog
-        .list()?
-        .into_iter()
-        .filter(|b| {
-            needle.as_ref().is_none_or(|q| {
-                b.name.as_str().contains(q) || b.description.to_lowercase().contains(q)
-            })
-        })
-        .map(|b| {
-            json!({
+    let entries = state.catalog.list()?;
+    let (mapped, context) = match (&a.query, &a.cwd) {
+        (Some(q), _) if !q.trim().is_empty() => (
+            a.cwd.as_deref().and_then(discover_cwd_brain),
+            Some(q.clone()),
+        ),
+        (_, Some(cwd)) => {
+            let (m, c) = cwd_context(cwd);
+            (m, Some(c))
+        }
+        _ => (None, None),
+    };
+    let mapped = mapped.map(|m| parse_name(state, &m)).transpose()?;
+    if a.attach.is_some() && context.is_none() {
+        return Err(refuse(
+            "attach ranks against a query or a cwd: pass one of them",
+        ));
+    }
+
+    // Rank: one query embedding, one batch of description embeddings.
+    let mut scores: Vec<Option<f32>> = vec![None; entries.len()];
+    let mut ranking_error = None;
+    if let Some(ctx) = &context {
+        let texts: Vec<String> = entries.iter().map(rank_text).collect();
+        let ranked = async {
+            let q = state.embedder.embed_query(ctx).await?;
+            let docs = if texts.is_empty() {
+                vec![]
+            } else {
+                state.embedder.embed_docs(&texts).await?
+            };
+            Ok::<_, brain_embed::EmbedError>(docs.iter().map(|d| cosine(&q, d)).collect::<Vec<_>>())
+        };
+        match ranked.await {
+            Ok(s) => scores = s.into_iter().map(Some).collect(),
+            Err(e) if a.attach.is_some() => {
+                return Err(refuse(format!("cannot rank partitions to attach: {e}")))
+            }
+            Err(e) => ranking_error = Some(e.to_string()),
+        }
+    }
+    let always = BrainName::parse(ALWAYS).expect("valid");
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    if context.is_some() {
+        order.sort_by(|&i, &j| {
+            let (si, sj) = (scores[i].unwrap_or(f32::MIN), scores[j].unwrap_or(f32::MIN));
+            sj.total_cmp(&si)
+                .then(entries[i].name.cmp(&entries[j].name))
+        });
+    }
+    let brains: Vec<Value> = order
+        .iter()
+        .map(|&i| {
+            let b = &entries[i];
+            let mut v = json!({
                 "name": b.name,
                 "canonical": b.name.canonical(&b.origin).ok(),
                 "origin": { "user": b.origin.user, "host": b.origin.host },
@@ -253,10 +361,49 @@ pub async fn discover(state: &AppState, _session_id: &str, args: Value) -> Resul
                 "model": b.model,
                 "records": b.record_count,
                 "items": b.item_count,
-            })
+            });
+            if let Some(s) = scores[i] {
+                v["score"] = json!(s);
+            }
+            if b.name.starts_with(&always) {
+                v["always"] = json!(true);
+            }
+            if mapped.as_ref() == Some(&b.name) {
+                v["mapped"] = json!(true);
+            }
+            v
         })
         .collect();
-    Ok(json!({ "brains": brains }))
+    let mut out = json!({ "brains": brains });
+    if context.is_some() {
+        out["ranked_by"] = json!(
+            if a.query.as_deref().is_some_and(|q| !q.trim().is_empty()) {
+                "query"
+            } else {
+                "cwd"
+            }
+        );
+    }
+    if let Some(e) = ranking_error {
+        out["ranking_error"] = json!(e);
+    }
+    if let Some(threshold) = a.attach {
+        // Above the threshold, plus the cwd-mapped project brain, plus
+        // skills/ — a subscription, so it holds even before it exists.
+        let mut names: Vec<String> = order
+            .iter()
+            .filter(|&&i| scores[i].is_some_and(|s| s >= threshold))
+            .map(|&i| entries[i].name.to_string())
+            .collect();
+        if let Some(m) = &mapped {
+            if !names.contains(&m.to_string()) {
+                names.push(m.to_string());
+            }
+        }
+        names.push(format!("{ALWAYS}/"));
+        out["attached"] = attach(state, session_id, json!({ "brains": names })).await?;
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize, JsonSchema)]

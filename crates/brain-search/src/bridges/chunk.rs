@@ -120,11 +120,14 @@ fn page_chunks<'a>(
 /// Leads from the derived indexes: outgoing links, backlinks, and
 /// shared-topic neighbors — refs only; titles are one follow away. Every
 /// ATTACHED partition's indexes are consulted: a record in brain B that
-/// links to an A result is a lead the merged response must carry.
+/// links to an A result is a lead the merged response must carry. Seen
+/// from a `chunk`, the citations covering it come first (§8.5 ascent: a
+/// snippet's own chapter summary leads, and its note names the span).
 pub(crate) fn leads_for(
     stores: &[AttachedBrain<'_>],
     store_idx: usize,
     record: &RecordRow,
+    chunk: Option<u32>,
 ) -> Result<Vec<Lead>> {
     let mut leads = Vec::new();
     for (rel, to_ref) in &record.links {
@@ -139,20 +142,28 @@ pub(crate) fn leads_for(
     // under the canonical spelling, hand out local pointers.
     let canonical_ref =
         Pointer::record(stores[store_idx].canonical.clone(), &record.entity_id).to_string();
-    let mut back_count = 0usize;
-    'back: for s in stores {
-        for (from_entity, rel) in s.partition.backlinks(&canonical_ref)? {
-            if back_count >= MAX_BACKLINKS {
-                break 'back;
-            }
-            leads.push(Lead {
-                kind: "backlink",
-                target: Pointer::record(s.brain.clone(), &from_entity).to_string(),
-                note: rel,
-            });
-            back_count += 1;
+    // Covering citations from EVERY attached brain outrank the rest, so
+    // gather before capping.
+    let mut back: Vec<(bool, u32, Lead)> = Vec::new();
+    for s in stores {
+        for b in s.partition.backlinks_at(&canonical_ref, chunk)? {
+            let note = match b.covers {
+                Some((a, z)) => format!("{} #{a}-{z}", b.rel),
+                None => b.rel,
+            };
+            back.push((
+                b.covers.is_none(),
+                b.covers.map_or(0, |(a, z)| z - a),
+                Lead {
+                    kind: "backlink",
+                    target: Pointer::record(s.brain.clone(), &b.from_entity).to_string(),
+                    note,
+                },
+            ));
         }
     }
+    back.sort_by_key(|(uncovered, width, _)| (*uncovered, *width));
+    leads.extend(back.into_iter().take(MAX_BACKLINKS).map(|(_, _, l)| l));
     // Topic neighbors dedup by target BEFORE the cap: two shared topics
     // must not let one neighbor consume two slots.
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -261,9 +272,9 @@ impl Bridge for ChunkBridge {
             // Superseded between find and assemble: drop, don't fail.
             return Ok(None);
         };
-        let mut leads = leads_for(stores, brain_idx, &record)?;
         // Prev/next chunk addresses so a step needs no second lookup.
         let index = hit.chunk_index.max(0) as u32;
+        let mut leads = leads_for(stores, brain_idx, &record, Some(index))?;
         let total = store.knowledge.version_chunk_count(&hit.version_id).await? as u32;
         // Exact single-chunk spans, never focus pointers: following a
         // lead must land on that chunk, not re-expand neighbors.

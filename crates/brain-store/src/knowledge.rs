@@ -25,7 +25,7 @@ use lancedb::query::{ExecutableQuery, QueryBase, Select};
 use lancedb::Table;
 
 use crate::error::{Result, StoreError};
-use crate::partition::{Partition, VersionMeta};
+use crate::partition::{Edge, Partition, VersionMeta};
 
 /// Knowledge format (stamped in the manifest): bump whenever the pushdown
 /// denorm changes shape (v2 = ancestor-expanded topics) or the meaning of
@@ -85,13 +85,22 @@ pub const CITES: &str = "cites";
 /// [`index_edges`] or any other derivation of shadow / link_index /
 /// topic_index from a version changes. The indexes are rebuildable, so a
 /// stale stamp is not refused — [`heal`] rebuilds them from the records
-/// (v2 = `cites` edges, links keyed by record).
-pub const INDEX_FORMAT: i32 = 2;
+/// (v2 = `cites` edges, links keyed by record; v3 = the cited chunk span).
+pub const INDEX_FORMAT: i32 = 3;
 
 /// The link-index key for a pointer: a chunk pointer indexes against its
-/// RECORD, since backlinks are looked up by record; a row against the row.
-fn edge_target(p: brain_core::Pointer) -> String {
-    p.as_record().unwrap_or(p).to_string()
+/// RECORD, since backlinks are looked up by record, carrying the cited
+/// span; a row against the row.
+fn edge_target(rel: &str, p: brain_core::Pointer) -> Edge {
+    let span = match &p {
+        brain_core::Pointer::Chunk { range, .. } => Some((range.start, range.end)),
+        _ => None,
+    };
+    Edge {
+        rel: rel.to_string(),
+        to_ref: p.as_record().unwrap_or(p).to_string(),
+        span,
+    }
 }
 
 /// Every edge a version contributes to the link index: its explicit links
@@ -100,17 +109,18 @@ fn edge_target(p: brain_core::Pointer) -> String {
 /// by [`edge_target`]; a link target that is not a pointer is kept
 /// verbatim. Malformed evidence contributes nothing (write paths refuse it
 /// before it is stored).
-pub fn index_edges(links: &[(String, String)], evidence_json: &str) -> Vec<(String, String)> {
-    let mut edges: Vec<(String, String)> = Vec::new();
-    let mut push = |edge: (String, String)| {
+pub fn index_edges(links: &[(String, String)], evidence_json: &str) -> Vec<Edge> {
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut push = |edge: Edge| {
         if !edges.contains(&edge) {
             edges.push(edge);
         }
     };
     for (rel, to_ref) in links {
-        let target =
-            brain_core::Pointer::parse(to_ref).map_or_else(|_| to_ref.clone(), edge_target);
-        push((rel.clone(), target));
+        push(match brain_core::Pointer::parse(to_ref) {
+            Ok(p) => edge_target(rel, p),
+            Err(_) => Edge::new(rel.clone(), to_ref.clone()),
+        });
     }
     if let Ok(evidence) = serde_json::from_str::<Vec<brain_core::record::Evidence>>(evidence_json) {
         for e in evidence {
@@ -118,7 +128,7 @@ pub fn index_edges(links: &[(String, String)], evidence_json: &str) -> Vec<(Stri
                 continue;
             }
             if let Ok(p) = brain_core::Pointer::parse(&e.reference) {
-                push((CITES.to_string(), edge_target(p)));
+                push(edge_target(CITES, p));
             }
         }
     }

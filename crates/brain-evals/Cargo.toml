@@ -13,6 +13,7 @@ brain-core = { workspace = true }
 brain-embed = { workspace = true }
 brain-search = { workspace = true }
 brain-store = { workspace = true }
+braind = { path = "../braind" }
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -72,19 +72,6 @@ impl Projector {
         Ok(())
     }
 
-    /// Project an item's description (§6): the stable part only —
-    /// volatile fields are never embedded, so a status flip costs zero
-    /// re-embeds and search can never surface a stale status.
-    pub async fn project_item(
-        &self,
-        knowledge: &Knowledge,
-        id: i64,
-        description: &str,
-    ) -> Result<()> {
-        self.project_row(knowledge, &item_ref(id), description)
-            .await
-    }
-
     /// Bring `state_index` in line with the exact plane: every row whose
     /// live projected text hash differs from its projection (or has
     /// none) is re-projected; projections without a row are dropped.

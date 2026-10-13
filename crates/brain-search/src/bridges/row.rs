@@ -87,12 +87,14 @@ fn live_row(brain: &AttachedBrain<'_>, pointer: &Pointer) -> Result<Option<LiveR
             Err(e) => return Err(e.into()),
         };
         let item = &detail.item;
+        // The excerpt carries the projected text (title, description) and
+        // the payload the title: the inline row carries the rest.
         let mut row = serde_json::to_value(item).unwrap_or(Value::Null);
         if let Some(obj) = row.as_object_mut() {
             obj.remove("description");
+            obj.remove("title");
         }
-        let projected_text =
-            (!item.description.trim().is_empty()).then(|| item.description.clone());
+        let projected_text = Some(item.projection_text());
         let mut full = serde_json::to_value(&detail).unwrap_or(Value::Null);
         full["ref"] = json!(pointer.to_string());
         return Ok(Some(LiveRow {

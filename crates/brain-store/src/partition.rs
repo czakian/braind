@@ -93,10 +93,41 @@ pub struct VersionMeta {
     /// Per-entity revision counter — THE order key; newest-wins = max(rev).
     pub rev: i64,
     pub tombstone: bool,
-    /// (rel, to_ref) edges of this version; to_ref is brain-qualified.
-    pub links: Vec<(String, String)>,
+    /// The edges of this version; every `to_ref` is brain-qualified.
+    pub links: Vec<Edge>,
     /// Topics of this version — feeds the derived topic_index.
     pub topics: Vec<String>,
+}
+
+/// One link-index edge (§8.5): `rel` to `to_ref`, and for a chunk-range
+/// citation the cited span of the target record — so the snippet a
+/// summary covers can find that summary FIRST among its backlinks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edge {
+    pub rel: String,
+    pub to_ref: String,
+    /// Inclusive chunk span of the cited record (`#a-b`; a focus `#a` is
+    /// `a-a`). `None` for whole-record, row, and explicit-link edges.
+    pub span: Option<(u32, u32)>,
+}
+
+impl Edge {
+    pub fn new(rel: impl Into<String>, to_ref: impl Into<String>) -> Self {
+        Edge {
+            rel: rel.into(),
+            to_ref: to_ref.into(),
+            span: None,
+        }
+    }
+}
+
+/// One backlink: the citing entity, the edge's rel, and — when the
+/// lookup named a chunk — the tightest span of its citation covering it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Backlink {
+    pub from_entity: String,
+    pub rel: String,
+    pub covers: Option<(u32, u32)>,
 }
 
 /// A shadow-index row: the current version of one entity.
@@ -707,14 +738,63 @@ impl Partition {
         }
     }
 
-    /// Entities whose current version links to `to_ref` — the backlink leads.
+    /// Entities whose current version links to `to_ref` — the backlink
+    /// leads, one per (entity, rel), by entity.
     pub fn backlinks(&self, to_ref: &str) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .backlinks_at(to_ref, None)?
+            .into_iter()
+            .map(|b| (b.from_entity, b.rel))
+            .collect())
+    }
+
+    /// Backlinks as seen from one chunk of `to_ref` (§8.5 ascent): the
+    /// citations whose span COVERS `chunk` come first, tightest span first
+    /// — a snippet's chapter summary before the book summary, and before
+    /// the summaries of other chapters — then the rest by entity. Without
+    /// a chunk, the plain order.
+    pub fn backlinks_at(&self, to_ref: &str, chunk: Option<u32>) -> Result<Vec<Backlink>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT from_entity, rel FROM link_index WHERE to_ref = ?1 ORDER BY from_entity, rel",
+            "SELECT from_entity, rel, span_start, span_end FROM link_index WHERE to_ref = ?1",
         )?;
-        let rows = stmt.query_map(params![to_ref], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        rows.map(|r| Ok(r?)).collect()
+        let rows = stmt.query_map(params![to_ref], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        let mut grouped: std::collections::BTreeMap<(String, String), Option<(u32, u32)>> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            let (from_entity, rel, a, b) = row?;
+            let covering = match chunk {
+                Some(i) if a >= 0 && a <= i as i64 && i as i64 <= b => Some((a as u32, b as u32)),
+                _ => None,
+            };
+            let slot = grouped.entry((from_entity, rel)).or_insert(None);
+            if let Some(c) = covering {
+                if slot.is_none_or(|s| c.1 - c.0 < s.1 - s.0) {
+                    *slot = Some(c);
+                }
+            }
+        }
+        let mut out: Vec<Backlink> = grouped
+            .into_iter()
+            .map(|((from_entity, rel), covers)| Backlink {
+                from_entity,
+                rel,
+                covers,
+            })
+            .collect();
+        // Stable: within each class the BTreeMap's (entity, rel) order holds.
+        out.sort_by_key(|b| match b.covers {
+            Some((a, z)) => (0, z - a),
+            None => (1, 0),
+        });
+        Ok(out)
     }
 
     /// Live entities whose current version carries `topic` — the
@@ -992,10 +1072,12 @@ fn apply_version_tx(tx: &Connection, meta: &VersionMeta) -> Result<()> {
     )?;
     if !meta.tombstone {
         let mut put = tx.prepare(
-            "INSERT OR IGNORE INTO link_index (from_entity, rel, to_ref) VALUES (?1, ?2, ?3)",
+            "INSERT OR IGNORE INTO link_index (from_entity, rel, to_ref, span_start, span_end)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
-        for (rel, to_ref) in &meta.links {
-            put.execute(params![meta.entity_id, rel, to_ref])?;
+        for e in &meta.links {
+            let (a, b) = e.span.map_or((-1, -1), |(a, b)| (a as i64, b as i64));
+            put.execute(params![meta.entity_id, e.rel, e.to_ref, a, b])?;
         }
         let mut put =
             tx.prepare("INSERT OR IGNORE INTO topic_index (topic, entity_id) VALUES (?1, ?2)")?;
@@ -1099,7 +1181,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
         let mut v1 = meta("e1", "v1", 1);
-        v1.links = vec![("supports".into(), "other:e9".into())];
+        v1.links = vec![Edge::new("supports", "other:e9")];
         p.apply_version(&v1).unwrap();
         assert_eq!(p.backlinks("other:e9").unwrap().len(), 1);
 
@@ -1117,9 +1199,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
         let mut v1 = meta("e1", "v1", 1);
-        v1.links = vec![("supports".into(), "x:a".into())];
+        v1.links = vec![Edge::new("supports", "x:a")];
         let mut v2 = meta("e1", "v2", 2);
-        v2.links = vec![("supports".into(), "x:b".into())];
+        v2.links = vec![Edge::new("supports", "x:b")];
         p.apply_version(&v1).unwrap();
         p.apply_version(&v2).unwrap();
         assert!(p.backlinks("x:a").unwrap().is_empty());
@@ -1138,7 +1220,7 @@ mod tests {
             meta("e1", "v2", 2),
             meta("e2", "w1", 1),
         ];
-        versions[1].links = vec![("depends_on".into(), "x:q".into())];
+        versions[1].links = vec![Edge::new("depends_on", "x:q")];
         let mut tomb = meta("e3", "t2", 2);
         tomb.tombstone = true;
         versions.push(meta("e3", "t1", 1));
@@ -1615,16 +1697,69 @@ mod tests {
         let err = Partition::open(&path).unwrap_err();
         assert!(matches!(err, StoreError::NotAPartition(_)), "{err}");
 
-        // An OWNED partition one version behind (a pre-collections v1
+        // An OWNED partition behind every migration (a pre-collections v1
         // partition) is refused loudly, never reinterpreted.
         let raw = Connection::open(path.join(STATE_DB)).unwrap();
-        raw.execute_batch(&format!(
-            "PRAGMA user_version = {};",
-            schema::STATE_SCHEMA_VERSION - 1
-        ))
-        .unwrap();
+        raw.execute_batch("PRAGMA user_version = 1;").unwrap();
         drop(raw);
         let err = Partition::open(&path).unwrap_err();
         assert!(matches!(err, StoreError::SchemaBehind { .. }), "{err}");
+    }
+
+    #[test]
+    fn a_v2_partition_migrates_its_derived_link_index_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b");
+        Partition::create(&path, &manifest("b")).unwrap();
+        // Rewind to the v2 shape: a span-less link index, stamped current.
+        let raw = Connection::open(path.join(STATE_DB)).unwrap();
+        raw.execute_batch(
+            "DROP TABLE link_index;
+             CREATE TABLE link_index (from_entity TEXT NOT NULL, rel TEXT NOT NULL,
+               to_ref TEXT NOT NULL, PRIMARY KEY (from_entity, rel, to_ref));
+             INSERT INTO link_index VALUES ('e1', 'cites', 'b:e0');
+             UPDATE manifest SET value = '2' WHERE key = 'index_format';
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        drop(raw);
+        let p = Partition::open(&path).unwrap();
+        let version: i32 = p
+            .conn()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, schema::STATE_SCHEMA_VERSION);
+        // The derived table is recreated empty with the span columns, and
+        // its stamp cleared so heal rebuilds it from the records.
+        assert!(p.backlinks("b:e0").unwrap().is_empty());
+        assert_eq!(p.index_format().unwrap(), None);
+        let mut covering = meta("e2", "v2", 1);
+        covering.links = vec![Edge {
+            rel: "cites".into(),
+            to_ref: "b:e0".into(),
+            span: Some((3, 5)),
+        }];
+        p.apply_version(&covering).unwrap();
+        let mut whole = meta("e1", "v1", 1);
+        whole.links = vec![Edge::new("cites", "b:e0")];
+        p.apply_version(&whole).unwrap();
+        // Seen from chunk 4 the covering citation leads; from chunk 9, or
+        // with no chunk, the plain entity order.
+        let order = |chunk: Option<u32>| -> Vec<(String, Option<(u32, u32)>)> {
+            p.backlinks_at("b:e0", chunk)
+                .unwrap()
+                .into_iter()
+                .map(|b| (b.from_entity, b.covers))
+                .collect()
+        };
+        assert_eq!(
+            order(Some(4)),
+            [("e2".to_string(), Some((3, 5))), ("e1".to_string(), None)]
+        );
+        assert_eq!(
+            order(Some(9)),
+            [("e1".to_string(), None), ("e2".to_string(), None)]
+        );
+        assert_eq!(order(None), order(Some(9)));
     }
 }

@@ -10,7 +10,33 @@ configs are directly comparable across runs.
 ```
 cargo run -p brain-evals            # report only
 cargo run -p brain-evals -- --gate 0.70   # exit 1 if nDCG@10 < 0.70
+# the full gate (frozen fixtures; every suite):
+cargo run -q -p brain-evals -- --fixtures --gate 0.746 --nav-gate 1.0 --route-gate 0.916
 ```
+
+## Daemon suites (DESIGN-v1 §11, P5)
+
+Two more suites run on frozen fixtures under `crates/brain-evals/fixtures/`
+every time, driving the real daemon in-process through its wire verbs —
+so citation resolution, projections and generated descriptors are what
+is measured, exactly as an agent meets them:
+
+- **navigation** (`fixtures/navigation/`): a seven-chapter manual learned
+  as a `source`, a chapter-summary layer grounded by `record` evidence on
+  chunk ranges, and a book summary grounded in the chapter summaries.
+  Each detail question must land in the right chapter by the path an agent
+  takes: the first book snippet in the top 5 sits in the gold chapter
+  (`snippet`), its `context` view shows the detail (`context`), and its
+  first backlink is that chapter's summary (`summary`). `navigated` (all
+  three) is gated with `--nav-gate`.
+- **routing** (`fixtures/routing/`): knowledge records, ledger items, a
+  collection, a hand-written view and the generated descriptors in two
+  brains. Each mixed question must be answered from the right plane: the
+  top result is a record chunk (`knowledge`) or a row / view (`exact`),
+  and the answer is in the top 3 — as an envelope, or in a view's live
+  result. `routed` (both) is gated with `--route-gate`. Known miss: r06
+  ("who owns the staging environment") — the hash geometry cannot bridge
+  "owns" to the `owner` value; a paraphrase case for the real encoders.
 
 Must be run from the **workspace root** (where `skills/` and `evals/` live). That is
 the default when invoked via `cargo run -p brain-evals`.

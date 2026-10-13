@@ -1,0 +1,12 @@
+{"id": "r01", "query": "why did we choose sqlite for the exact state", "plane": "knowledge", "title": "sqlite for the exact state"}
+{"id": "r02", "query": "what is the status of the task to implement the exporter", "plane": "exact", "title": "implement the exporter"}
+{"id": "r03", "query": "which deployment environments are in the high tier", "plane": "exact", "title": "environments by tier"}
+{"id": "r04", "query": "how does the exporter frame each message on the wire", "plane": "knowledge", "title": "exporter wire format"}
+{"id": "r05", "query": "what is the current state of the plan/route ledger tasks", "plane": "exact", "title": "ledger of plan/route"}
+{"id": "r06", "query": "who owns the staging environment", "plane": "exact", "title": "stage"}
+{"id": "r07", "query": "what did we learn about lance compaction", "plane": "knowledge", "title": "lance compaction lessons"}
+{"id": "r08", "query": "open tasks about the wire format", "where": {"filters": [{"field": "status", "op": "eq", "value": "open"}]}, "plane": "exact", "title": "document the wire format"}
+{"id": "r09", "query": "how do I rotate the daemon bearer token", "plane": "knowledge", "title": "rotating the bearer token"}
+{"id": "r10", "query": "which work is blocked", "where": {"filters": [{"field": "status", "op": "eq", "value": "blocked"}]}, "plane": "exact", "title": "migrate the importer"}
+{"id": "r11", "query": "why does staging mirror production", "plane": "knowledge", "title": "why staging mirrors production"}
+{"id": "r12", "query": "which tasks are in progress", "where": {"filters": [{"field": "status", "op": "eq", "value": "in_progress"}]}, "plane": "exact", "title": "implement the exporter"}

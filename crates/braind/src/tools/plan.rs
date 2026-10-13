@@ -171,7 +171,7 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
                 &brain_store::ledger::NewItem {
                     item_type,
                     title,
-                    description: description.clone(),
+                    description,
                     priority: a.priority.unwrap_or(0),
                     requires: a.requires,
                     data: a.data.map(|d| d.to_string()),
@@ -182,7 +182,7 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
                 state,
                 &brain,
                 &crate::projection::item_ref(item.id),
-                Some(&description),
+                Some(&item.projection_text()),
             )
             .await;
             let mut v = with_projection(&item, projection)?;
@@ -217,7 +217,7 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
                     state,
                     &brain,
                     &crate::projection::item_ref(item.id),
-                    Some(&item.description),
+                    Some(&item.projection_text()),
                 )
                 .await
             } else {

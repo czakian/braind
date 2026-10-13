@@ -1,0 +1,81 @@
+{
+  "knowledge_brain": "proj",
+  "plan_brain": "plan/route",
+  "records": [
+    {
+      "title": "sqlite for the exact state",
+      "kind": "decision",
+      "body": "We chose SQLite for the exact plane because statuses, counts and owners need transactions, constraints and exact reads; approximate recall from an embedding index is how an orchestrator loses a phase."
+    },
+    {
+      "title": "exporter wire format",
+      "kind": "fact",
+      "body": "The exporter frames every message on the wire with a four-byte big-endian length prefix followed by the JSON payload; a zero-length frame is a keepalive."
+    },
+    {
+      "title": "lance compaction lessons",
+      "kind": "insight",
+      "body": "Compacting the Lance tables after many small appends halves scan latency; run compaction offline because it rewrites fragments and briefly doubles disk use."
+    },
+    {
+      "title": "rotating the bearer token",
+      "kind": "procedure",
+      "body": "To rotate the daemon's bearer token: stop the daemon, delete the token file, start the daemon so it writes a fresh token, then restart every client so it rereads the token."
+    },
+    {
+      "title": "why staging mirrors production",
+      "kind": "decision",
+      "body": "Staging runs the same images and configuration as production so that a release rehearsed on staging behaves identically when promoted."
+    }
+  ],
+  "items": [
+    {
+      "title": "implement the exporter",
+      "description": "build the exporter that writes length-prefixed frames on the wire",
+      "status": "in_progress"
+    },
+    {
+      "title": "document the wire format",
+      "description": "write the wire format reference for the exporter frames",
+      "status": "open"
+    },
+    {
+      "title": "migrate the importer",
+      "description": "port the importer to the new partition layout",
+      "status": "blocked"
+    },
+    {
+      "title": "benchmark compaction",
+      "description": "measure lance compaction on a large partition",
+      "status": "done"
+    }
+  ],
+  "collections": [
+    {
+      "name": "envs",
+      "description": "deployment environments with their tier and owner",
+      "schema": {
+        "fields": [
+          { "name": "name", "kind": "string", "required": true, "project": true },
+          { "name": "tier", "kind": "string", "indexed": true },
+          { "name": "owner", "kind": "string", "indexed": true, "project": true }
+        ]
+      },
+      "docs": [
+        { "key": "dev", "body": { "name": "dev environment", "tier": "low", "owner": "platform team" } },
+        { "key": "stage", "body": { "name": "staging environment", "tier": "high", "owner": "release team" } },
+        { "key": "prod", "body": { "name": "production environment", "tier": "high", "owner": "operations team" } }
+      ]
+    }
+  ],
+  "views": [
+    {
+      "title": "environments by tier",
+      "body": "Which deployment environments are in which tier: the envs collection of plan/route grouped by tier, high tier first.",
+      "query": {
+        "brain": "plan/route",
+        "sql": "SELECT json_extract(body, '$.tier') AS tier, group_concat(key) AS environments FROM documents WHERE collection = 'envs' GROUP BY tier ORDER BY tier"
+      }
+    }
+  ]
+}

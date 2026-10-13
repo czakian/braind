@@ -5,6 +5,7 @@
 mod corpus;
 mod eval;
 mod metrics;
+mod suites;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,8 @@ struct Output {
     timestamp: String,
     aggregate: AggOutput,
     per_query: Vec<QueryResult>,
+    navigation: suites::NavReport,
+    routing: suites::RouteReport,
 }
 
 #[derive(Serialize)]
@@ -74,23 +77,32 @@ fn print_table(results: &[QueryResult], agg: &AggMetrics) {
 
 #[tokio::main]
 async fn main() {
-    // Parse --gate <f64> and --fixtures.
+    // Parse --gate / --nav-gate / --route-gate <f64> and --fixtures.
     let mut gate: Option<f64> = None;
+    let mut nav_gate: Option<f64> = None;
+    let mut route_gate: Option<f64> = None;
     let mut fixtures = false;
     let mut args_iter = std::env::args().skip(1);
+    // A malformed or missing gate value must not silently disable the
+    // gate — that would pass CI on a typo.
+    let floor = |flag: &str, what: &str, it: &mut std::iter::Skip<std::env::Args>| -> f64 {
+        let v = it.next().unwrap_or_else(|| {
+            eprintln!("brain-evals: {flag} requires a value ({what})");
+            std::process::exit(2);
+        });
+        v.parse().unwrap_or_else(|_| {
+            eprintln!("brain-evals: invalid {flag} value {v:?} (expected a float)");
+            std::process::exit(2);
+        })
+    };
     while let Some(arg) = args_iter.next() {
         match arg.as_str() {
-            // A malformed or missing gate value must not silently disable the
-            // gate — that would pass CI on a typo.
-            "--gate" => {
-                let v = args_iter.next().unwrap_or_else(|| {
-                    eprintln!("brain-evals: --gate requires a value (nDCG@10 floor)");
-                    std::process::exit(2);
-                });
-                gate = Some(v.parse().unwrap_or_else(|_| {
-                    eprintln!("brain-evals: invalid --gate value {v:?} (expected a float)");
-                    std::process::exit(2);
-                }));
+            "--gate" => gate = Some(floor("--gate", "nDCG@10 floor", &mut args_iter)),
+            "--nav-gate" => {
+                nav_gate = Some(floor("--nav-gate", "navigated-rate floor", &mut args_iter))
+            }
+            "--route-gate" => {
+                route_gate = Some(floor("--route-gate", "routed-rate floor", &mut args_iter))
             }
             // Load the frozen snapshot under crates/brain-evals/fixtures instead
             // of the live corpus, so the retrieval-code gate is stable across
@@ -165,6 +177,37 @@ async fn main() {
     let hash_agg = agg(&results);
     print_table(&results, &hash_agg);
 
+    // The daemon-level suites always run on their frozen fixtures: they
+    // gate behaviour (navigation, routing), not the live prompt corpus.
+    let suite_fixtures = root.join("crates/brain-evals/fixtures");
+    let navigation = suites::navigation(&suite_fixtures).await;
+    println!("navigation (snippet → context → summary):");
+    for r in &navigation.per_query {
+        println!(
+            "  {:<5} snippet {:<5} context {:<5} summary {:<5}",
+            r.id, r.snippet, r.context, r.summary
+        );
+    }
+    println!(
+        "  snippet {:.3}  context {:.3}  summary {:.3}  navigated {:.3}\n",
+        navigation.snippet, navigation.context, navigation.summary, navigation.navigated
+    );
+    let routing = suites::routing(&suite_fixtures).await;
+    println!("routing (right plane at rank 1, answer in the top 3):");
+    for r in &routing.per_query {
+        println!(
+            "  {:<5} plane {:<5} answer {:<5} {}",
+            r.id,
+            r.plane,
+            r.answer,
+            r.top.join(" | ")
+        );
+    }
+    println!(
+        "  plane {:.3}  answer {:.3}  routed {:.3}\n",
+        routing.plane, routing.answer, routing.routed
+    );
+
     // Write evals/results/latest.json.
     let out_dir = root.join("evals/results");
     std::fs::create_dir_all(&out_dir).expect("create evals/results");
@@ -172,6 +215,8 @@ async fn main() {
         timestamp: chrono::Utc::now().to_rfc3339(),
         aggregate: AggOutput { hash: hash_agg },
         per_query: results,
+        navigation,
+        routing,
     };
     let json = serde_json::to_string_pretty(&out).expect("serialize");
     std::fs::write(out_dir.join("latest.json"), &json).expect("write latest.json");
@@ -185,6 +230,23 @@ async fn main() {
             std::process::exit(1);
         }
         println!("gate passed: nDCG@10 {ndcg:.4} >= {floor:.4}");
+    }
+    let mut failed = false;
+    for (name, value, floor) in [
+        ("navigated", out.navigation.navigated, nav_gate),
+        ("routed", out.routing.routed, route_gate),
+    ] {
+        let Some(floor) = floor else { continue };
+        // NaN (an empty suite) must fail, so test the passing side.
+        if value >= floor {
+            println!("gate passed: {name} {value:.4} >= {floor:.4}");
+        } else {
+            eprintln!("GATE FAILED: {name} {value:.4} < {floor:.4}");
+            failed = true;
+        }
+    }
+    if failed {
+        std::process::exit(1);
     }
 }
 

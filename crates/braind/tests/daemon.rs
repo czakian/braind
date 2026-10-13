@@ -3722,3 +3722,184 @@ async fn plan_get_carries_one_semantic_hop_of_related_knowledge() {
         "{fresh}"
     );
 }
+
+#[tokio::test]
+async fn discover_ranks_partitions_by_description_and_attaches_above_a_threshold() {
+    let h = harness();
+    let (setup, s) = ("setup", "discover");
+    for (name, description) in [
+        (
+            "rust-async",
+            "tokio channels, async runtimes and futures in rust",
+        ),
+        ("gardening", "tomatoes, soil and compost"),
+        ("skills", "repeatable procedures"),
+        ("skills/rust", "cargo and clippy procedures"),
+    ] {
+        call(
+            &h,
+            setup,
+            "attach",
+            json!({ "brains": [name], "create": true, "description": description }),
+        )
+        .await;
+    }
+    let names = |v: &Value| -> Vec<String> {
+        v["brains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // Ranked by name + description; scores descend; skills/ is flagged.
+    let ranked = call(
+        &h,
+        s,
+        "discover",
+        json!({ "query": "tokio async channels futures" }),
+    )
+    .await;
+    assert_eq!(ranked["ranked_by"], "query");
+    assert_eq!(names(&ranked)[0], "rust-async", "{ranked}");
+    let scores: Vec<f64> = ranked["brains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["score"].as_f64().unwrap())
+        .collect();
+    assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{scores:?}");
+    for b in ranked["brains"].as_array().unwrap() {
+        let always = b["name"].as_str().unwrap().starts_with("skills");
+        assert_eq!(b.get("always").is_some(), always, "{b}");
+    }
+    // Unranked listing stays the catalog.
+    let plain = call(&h, s, "discover", json!({})).await;
+    assert!(plain.get("ranked_by").is_none());
+    assert!(plain["brains"][0].get("score").is_none());
+
+    // attach:<threshold> binds what scores at or above it, plus skills/.
+    let score_of = |name: &str| {
+        ranked["brains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == name)
+            .unwrap()["score"]
+            .as_f64()
+            .unwrap() as f32
+    };
+    let threshold = (score_of("rust-async") + score_of("gardening")) / 2.0;
+    assert!(score_of("rust-async") > score_of("gardening"));
+    let attached = call(
+        &h,
+        s,
+        "discover",
+        json!({ "query": "tokio async channels futures", "attach": threshold }),
+    )
+    .await;
+    let bound: Vec<&str> = attached["attached"]["attached"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(bound.contains(&"rust-async"), "{attached}");
+    assert!(bound.contains(&"skills/"), "{attached}");
+    assert!(!bound.contains(&"gardening"), "{attached}");
+    // The session now searches what discover attached.
+    let resp = call(&h, s, "think", json!({ "query": "anything" })).await;
+    assert!(resp["coverage"].get("gardening").is_none());
+
+    // A cwd ranks by its context and flags (and attaches) its mapped brain.
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo.path().join(".braind")).unwrap();
+    std::fs::write(
+        repo.path().join(".braind/brain.toml"),
+        "brain = \"gardening\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.path().join("README.md"),
+        "# Allotment\nCompost schedules and soil notes.",
+    )
+    .unwrap();
+    let cwd = repo.path().to_str().unwrap();
+    let by_cwd = call(&h, "cwd", "discover", json!({ "cwd": cwd })).await;
+    assert_eq!(by_cwd["ranked_by"], "cwd");
+    assert_eq!(names(&by_cwd)[0], "gardening", "{by_cwd}");
+    assert_eq!(by_cwd["brains"][0]["mapped"], true);
+    let bound = call(&h, "cwd", "discover", json!({ "cwd": cwd, "attach": 1.0 })).await;
+    let bound: Vec<&str> = bound["attached"]["attached"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(bound, ["gardening", "skills/"]);
+
+    // Refusals: attach needs something to rank against; thresholds are
+    // cosines.
+    let msg = call_err(&h, s, "discover", json!({ "attach": 0.5 })).await;
+    assert!(msg.contains("query or a cwd"), "{msg}");
+    let msg = call_err(&h, s, "discover", json!({ "query": "x", "attach": 1.5 })).await;
+    assert!(msg.contains("[0, 1]"), "{msg}");
+}
+
+#[tokio::test]
+async fn an_item_is_found_by_its_title_alone() {
+    let h = harness();
+    let s = "titles";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/t"], "create": true }),
+    )
+    .await;
+    // No description at all: the title is projected, so search finds it.
+    let added = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/t", "op": "add", "item_type": "task", "title": "calibrate the anemometer" }),
+    )
+    .await;
+    assert_eq!(added["projection"], "current");
+    let id = added["id"].as_i64().unwrap();
+    let resp = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "calibrate the anemometer" }),
+    )
+    .await;
+    assert_eq!(item_hits(&resp).first(), Some(&id), "{resp}");
+    let hit = of_source(&resp, "row")[0];
+    assert_eq!(hit["excerpt"], "calibrate the anemometer");
+    assert_eq!(hit["title"], "calibrate the anemometer");
+    assert!(hit["row"].get("title").is_none(), "carried once: {hit}");
+    // A rename re-projects (the title is a projected field); a status
+    // flip does not.
+    let renamed = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/t", "op": "update", "id": id, "title": "replace the barometer" }),
+    )
+    .await;
+    assert_eq!(renamed["projection"], "current");
+    let flipped = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/t", "op": "update", "id": id, "status": "in_progress" }),
+    )
+    .await;
+    assert_eq!(flipped["projection"], "unchanged");
+    let resp = call(&h, s, "think", json!({ "query": "replace the barometer" })).await;
+    let hit = of_source(&resp, "row")[0];
+    assert_eq!(hit["excerpt"], "replace the barometer");
+    assert_eq!(hit["projection_stale"], false);
+}

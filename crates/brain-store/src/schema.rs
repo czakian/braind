@@ -12,7 +12,7 @@ use crate::error::{Result, StoreError};
 /// Bumped whenever the DDL changes. Pre-launch there is no migration:
 /// an owned partition behind this version is refused (SchemaBehind) and
 /// recreated, never silently reinterpreted.
-pub const STATE_SCHEMA_VERSION: i32 = 2;
+pub const STATE_SCHEMA_VERSION: i32 = 3;
 pub const CATALOG_SCHEMA_VERSION: i32 = 2;
 
 /// SQLite `application_id` magics: ownership markers checked read-only
@@ -23,11 +23,29 @@ pub const STATE_APP_ID: i32 = 0x424E4431;
 pub const CATALOG_APP_ID: i32 = 0x424E4443;
 
 /// Stepwise migrations: `MIGRATIONS[v - 1]` upgrades an owned database
-/// from version `v` to `v + 1`, transactionally, on open. Empty at
-/// pre-launch: the schema history was collapsed into one DDL (nothing
-/// deployed carries an older shape). The mechanism stays for the future.
-const STATE_MIGRATIONS: &[&str] = &[];
-const CATALOG_MIGRATIONS: &[&str] = &[];
+/// from version `v` to `v + 1`, transactionally, on open; `None` is a step
+/// no migration covers (the pre-launch history was collapsed into one
+/// DDL), so a database that far behind is refused, never reinterpreted.
+const STATE_MIGRATIONS: &[Option<&str>] = &[
+    None,
+    // v2 → v3: link_index carries the cited chunk span (§8.5). The table
+    // is DERIVED, so it is recreated empty and the index stamp cleared:
+    // the next open's heal rebuilds it from the records.
+    Some(
+        "DROP TABLE link_index;
+         CREATE TABLE link_index (
+           from_entity TEXT NOT NULL,
+           rel         TEXT NOT NULL,
+           to_ref      TEXT NOT NULL,
+           span_start  INTEGER NOT NULL DEFAULT -1,
+           span_end    INTEGER NOT NULL DEFAULT -1,
+           PRIMARY KEY (from_entity, rel, to_ref, span_start, span_end)
+         );
+         CREATE INDEX idx_link_to ON link_index(to_ref);
+         DELETE FROM manifest WHERE key = 'index_format';",
+    ),
+];
+const CATALOG_MIGRATIONS: &[Option<&str>] = &[None];
 
 /// Per-brain state.sqlite: the exact plane plus derived indexes.
 const STATE_DDL: &str = r#"
@@ -141,11 +159,15 @@ CREATE TABLE shadow (
   tombstoned         INTEGER NOT NULL DEFAULT 0
 );
 
+-- span_start/span_end: the cited chunk span of a chunk-range citation
+-- (§8.5), -1/-1 for every other edge.
 CREATE TABLE link_index (
   from_entity TEXT NOT NULL,
   rel         TEXT NOT NULL,
   to_ref      TEXT NOT NULL,
-  PRIMARY KEY (from_entity, rel, to_ref)
+  span_start  INTEGER NOT NULL DEFAULT -1,
+  span_end    INTEGER NOT NULL DEFAULT -1,
+  PRIMARY KEY (from_entity, rel, to_ref, span_start, span_end)
 );
 CREATE INDEX idx_link_to ON link_index(to_ref);
 
@@ -209,7 +231,7 @@ fn user_version(conn: &Connection) -> Result<i32> {
 /// Everything that defines one of our database kinds.
 struct DbSpec {
     ddl: &'static str,
-    migrations: &'static [&'static str],
+    migrations: &'static [Option<&'static str>],
     supported: i32,
     app_id: i32,
 }
@@ -260,16 +282,18 @@ fn ensure(conn: &Connection, path: &str, spec: &DbSpec, create_if_empty: bool) -
     // An owned database behind the build with no migration covering the
     // gap is refused loudly rather than reinterpreted; derived databases
     // (the catalog) rebuild on this error, authoritative ones never do.
-    if (migrations.len() as i32) < supported - found {
+    let steps: Option<Vec<&str>> = (found..supported)
+        .map(|v| migrations.get((v - 1) as usize).copied().flatten())
+        .collect();
+    let Some(steps) = steps else {
         return Err(StoreError::SchemaBehind {
             path: path.to_string(),
             found,
             supported,
         });
-    }
+    };
     apply_pragmas(conn)?;
-    for v in found..supported {
-        let step = migrations[(v - 1) as usize];
+    for (v, step) in (found..supported).zip(steps) {
         conn.execute_batch(&format!(
             "BEGIN;\n{step}\nPRAGMA application_id = {app_id};\nPRAGMA user_version = {};\nCOMMIT;",
             v + 1

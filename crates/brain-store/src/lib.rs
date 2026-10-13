@@ -28,7 +28,8 @@ pub use knowledge::{
 };
 pub use ledger::{Item, ItemDetail, ItemFilter, ItemUpdate, Ledger, NewItem};
 pub use partition::{
-    Manifest, Outcome, Partition, QueryResult, RebuildStats, ShadowEntry, VersionMeta,
+    Backlink, Edge, Manifest, Outcome, Partition, QueryResult, RebuildStats, ShadowEntry,
+    VersionMeta,
 };
 
 pub use brain_core::{BrainName, HostOrigin, NameSpec, Pointer};

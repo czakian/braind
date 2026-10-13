@@ -970,6 +970,37 @@ and `brain-embed` unchanged; `braind` reborn as the thin daemon binary.
    first user of the ingestion blueprint (source records + summary layer
    with `record` evidence) for `skills/` + `personas/`; the `skills/braind`
    seed procedures (§8.1); `braind reembed`; the CLI subcommand structure.
+   *(Landed. `braind` takes `serve` (default) · `migrate` · `reembed` ·
+   `corpus import` · `help`; `migrate` and `reembed` run standalone under
+   the home's lock, `corpus import` is an MCP client of the running
+   daemon. **migrate** parses `brains/*/store/records.jsonl`, cross-checks
+   each snapshot against a replay of its journal (a lagging snapshot is
+   refused), collapses supersede chains under the head's id with the other
+   members as aliases, embeds only current versions, rewrites links
+   through the chain table to canonical pointers, maps `plan--x` →
+   `plan/x`, pins `toolbox` + `personas`, and carries legacy records that
+   predate the data standards as they are — tagged `v0-oversize` /
+   `v0-unhashed` for a later relearn pass, never refused (the onyx v0
+   home: 482 bodies over the cap, 2,737 unhashed file citations).
+   `--dry-run` plans against a throwaway home (safe while a daemon runs);
+   on onyx it plans 13 brains, 2,405 records → 2,366 entities, 0
+   unresolved links. **reembed** rebuilds beside the live tables and swaps
+   by renames (`knowledge.lance.reembed-new` / `-old`); every interrupted
+   state resumes on rerun, and the daemon refuses a partition caught
+   mid-swap. **corpus import** reads markdown with a closed frontmatter
+   (title, kind, topics, tags, tier, confidence, summary, evidence; v0's
+   requires/see_also/role_type ignored), learns strict with a
+   `path@sha256` file citation, and runs the blueprint for a file over
+   the body cap: the file as a `source`, the frontmatter `summary` as the
+   record of its kind, grounded on the source's chunk range. The nine
+   procedures ship in `seeds/braind/` (a skill owes a runnable command, so
+   each cites the wire call it turns on). **install.sh** builds candle
+   (CUDA when present), installs a marked binary and systemd user unit,
+   and refuses to replace an unmarked binary or unit, a home holding v0
+   brains, or a busy port. Deferred to P7: importing `personas/` — the v0
+   text names retired verbs (`list_brains`, `suggest_brains`) and
+   plan-as-brain, so it is rewritten for v1 first; the v0 `skills/`
+   playbooks are superseded by `seeds/braind`.)*
 7. **P7 — client cutover**: plugin `.mcp.json` points at the v1 daemon
    (same URL shape as v0, minus every session workaround); restructure
    the plugin around the **nine user-facing skills** (§8.1) with the

@@ -191,6 +191,17 @@ impl AppState {
             return Ok(b.clone());
         }
         let dir = self.home.brain_dir(name);
+        // A reembed caught mid-swap has moved the live tables aside:
+        // opening now would create EMPTY tables in their place.
+        if dir.join(crate::reembed::REEMBED_OLD).exists() {
+            return Err(StoreError::InvalidManifest {
+                path: dir.display().to_string(),
+                detail: format!(
+                    "an interrupted `braind reembed` left {} — run `braind reembed {name}` (daemon stopped) to finish it",
+                    crate::reembed::REEMBED_OLD
+                ),
+            });
+        }
         let partition = Partition::open(&dir)?;
         let manifest = partition.manifest()?;
         // The COMPLETE model pin must match (§12): same model name with a
@@ -204,7 +215,7 @@ impl AppState {
             return Err(StoreError::InvalidManifest {
                 path: dir.display().to_string(),
                 detail: format!(
-                    "model pin mismatch: partition has {}@{} dim {}, host pin is {}@{} dim {} — recreate {name} under the host model (`braind reembed` is not built yet; it lands with the CLI, P6)",
+                    "model pin mismatch: partition has {}@{} dim {}, host pin is {}@{} dim {} — rebuild it under the host model with `braind reembed {name}` (daemon stopped)",
                     manifest.model,
                     manifest.model_revision,
                     manifest.model_dim,

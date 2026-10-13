@@ -1,68 +1,68 @@
-//! braind daemon entry point (DESIGN-v1 §8).
+//! braind — one binary, subcommands (DESIGN-v1 §8, §12): `serve` (the
+//! default) runs the daemon; the rest are tools around it. `corpus import`
+//! is an ordinary MCP client of the running daemon; `migrate` and
+//! `reembed` run standalone, holding the home's lock while the daemon is
+//! down, with the host's encoders.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use brain_core::BrainName;
+use brain_embed::{Embedder, LateInteractionEncoder};
 use brain_store::BraindHome;
 use braind::config::Config;
 use braind::state::AppState;
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .init();
+const USAGE: &str = "\
+braind — a host-wide knowledge daemon
 
-    let home_path = std::env::var_os("BRAIND_HOME")
-        .map(std::path::PathBuf::from)
+USAGE:
+  braind [serve]                      run the daemon (MCP over loopback HTTP)
+  braind migrate --from <v0-home> [--only <v0-name>]... [--rename <v0>=<v1>]...
+                 [--pin <v1-name>]... [--dry-run]
+                                      import v0 brains (daemon stopped; --dry-run plans only)
+  braind reembed (<brain>... | --all) rebuild partitions under the host model (daemon stopped)
+  braind corpus import <path>... --brain <name> [--create] [--description <text>] [--update]
+                                      import seed markdown through the running daemon
+  braind help | --version
+
+ENVIRONMENT:
+  BRAIND_HOME   the home (default ~/.braind): brains/, catalog, config.toml, token
+";
+
+fn home_path() -> PathBuf {
+    std::env::var_os("BRAIND_HOME")
+        .map(PathBuf::from)
         .unwrap_or_else(|| {
             std::env::var_os("HOME")
-                .map(|h| std::path::PathBuf::from(h).join(".braind"))
-                .unwrap_or_else(|| std::path::PathBuf::from(".braind"))
-        });
+                .map(|h| PathBuf::from(h).join(".braind"))
+                .unwrap_or_else(|| PathBuf::from(".braind"))
+        })
+}
 
-    // Lock BEFORE any state opens: open() heals, and a losing second
-    // daemon must be rejected before it can touch live data.
-    let _lock = match braind::acquire_daemon_lock(&home_path) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("braind: {e}");
-            std::process::exit(2);
-        }
-    };
+fn die(msg: impl std::fmt::Display) -> ! {
+    eprintln!("braind: {msg}");
+    std::process::exit(2);
+}
 
-    let config = match Config::load(&home_path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("braind: invalid config: {e}");
-            std::process::exit(2);
-        }
-    };
-    let token = match braind::ensure_token(&home_path) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("braind: cannot create token: {e}");
-            std::process::exit(2);
-        }
-    };
+fn load_config(home: &Path) -> Config {
+    Config::load(home).unwrap_or_else(|e| die(format!("invalid config: {e}")))
+}
 
-    // One geometry per host (§5.1): the daemon serves the real encoders or
-    // does not serve. Test harnesses inject a hash embedder at the library
-    // seam; the binary never does.
+/// The host's encoders: the built-in pinned models, honoring the
+/// operator's pin assertions in config.toml (§11) — a mismatch refuses.
+#[allow(unused_variables)] // home/config are unused without candle
+async fn load_models(
+    home: &Path,
+    config: &Config,
+) -> (Arc<dyn Embedder>, Arc<dyn LateInteractionEncoder>) {
     #[cfg(not(feature = "candle"))]
     {
-        let _ = (&config, &token);
-        eprintln!(
-            "braind: built without the candle feature — no encoder, refusing to serve (§5.1)"
-        );
-        std::process::exit(2);
+        die("built without the candle feature — no encoder (§5.1); rebuild with --features candle")
     }
     #[cfg(feature = "candle")]
     {
-        let cache_dir = home_path.join("models");
+        let cache_dir = home.join("models");
         // Device: config override, else cuda when compiled in, else cpu —
         // a candle,cuda build must actually use the GPU it was built for.
         let device = config.model.device.clone().or_else(|| {
@@ -72,16 +72,9 @@ async fn main() {
                 None
             }
         });
-        let models = match brain_embed::candle_embed::load(&cache_dir, device.as_deref()).await {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("braind: encoder failed to load: {e}");
-                std::process::exit(2);
-            }
-        };
-        // Honor-or-refuse the operator's pin assertions (§11): the daemon
-        // serves its built-in pinned models; a mismatch never passes
-        // silently.
+        let models = brain_embed::candle_embed::load(&cache_dir, device.as_deref())
+            .await
+            .unwrap_or_else(|e| die(format!("encoder failed to load: {e}")));
         let id = models.embedder.id();
         let mismatch = [
             config
@@ -103,38 +96,273 @@ async fn main() {
                 .map(|d| format!("dim {d} != {}", id.dim)),
         ];
         if let Some(msg) = mismatch.into_iter().flatten().next() {
-            eprintln!("braind: config.model does not match the built-in pin ({msg}); fix or remove the assertion");
-            std::process::exit(2);
+            die(format!(
+                "config.model does not match the built-in pin ({msg}); fix or remove the assertion"
+            ));
         }
-        serve(home_path, config, token, models.embedder, models.encoder).await;
+        (models.embedder, models.encoder)
     }
 }
 
-#[allow(dead_code)] // only reachable in candle builds
-async fn serve(
-    home_path: std::path::PathBuf,
-    config: Config,
-    token: String,
-    embedder: Arc<dyn brain_embed::Embedder>,
-    encoder: Arc<dyn brain_embed::LateInteractionEncoder>,
-) {
-    let home = BraindHome::new(home_path);
-    let state = match AppState::open(home, config.clone(), embedder, encoder) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("braind: failed to open: {e}");
-            std::process::exit(2);
-        }
-    };
+/// Hold the home's lock: the daemon is the only writer, so a standalone
+/// writer must find it stopped.
+fn lock(home: &Path) -> std::fs::File {
+    braind::acquire_daemon_lock(home).unwrap_or_else(|e| {
+        die(format!(
+            "{e}\n(is the daemon running? stop it first — this command writes the home directly)"
+        ))
+    })
+}
 
+fn print_json(v: &impl serde::Serialize) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(v).unwrap_or_else(|e| die(e))
+    );
+}
+
+/// `--flag value` and repeated flags, over the remaining args.
+struct Args {
+    rest: Vec<String>,
+}
+
+impl Args {
+    fn flag(&mut self, name: &str) -> bool {
+        let before = self.rest.len();
+        self.rest.retain(|a| a != name);
+        self.rest.len() != before
+    }
+
+    fn values(&mut self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.rest.len() {
+            if self.rest[i] == name {
+                if i + 1 >= self.rest.len() {
+                    die(format!("{name} needs a value"));
+                }
+                out.push(self.rest.remove(i + 1));
+                self.rest.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn value(&mut self, name: &str) -> Option<String> {
+        let mut v = self.values(name);
+        if v.len() > 1 {
+            die(format!("{name} given more than once"));
+        }
+        v.pop()
+    }
+
+    /// Whatever is left must be positional.
+    fn positional(self) -> Vec<String> {
+        if let Some(f) = self.rest.iter().find(|a| a.starts_with("--")) {
+            die(format!("unknown flag {f}\n\n{USAGE}"));
+        }
+        self.rest
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .init();
+
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    let command = if argv.is_empty() {
+        "serve".to_string()
+    } else {
+        argv.remove(0)
+    };
+    let args = Args { rest: argv };
+    let home = home_path();
+    match command.as_str() {
+        "serve" => {
+            args.positional();
+            serve(home).await
+        }
+        "migrate" => migrate(home, args).await,
+        "reembed" => reembed(home, args).await,
+        "corpus" => corpus(home, args).await,
+        "help" | "--help" | "-h" => print!("{USAGE}"),
+        "--version" | "-V" => println!("braind {}", env!("CARGO_PKG_VERSION")),
+        other => die(format!("unknown command {other:?}\n\n{USAGE}")),
+    }
+}
+
+async fn serve(home_path: PathBuf) {
+    // Lock BEFORE any state opens: open() heals, and a losing second
+    // daemon must be rejected before it can touch live data.
+    let _lock = braind::acquire_daemon_lock(&home_path).unwrap_or_else(|e| die(e));
+    let config = load_config(&home_path);
+    let token = braind::ensure_token(&home_path)
+        .unwrap_or_else(|e| die(format!("cannot create token: {e}")));
+    // One geometry per host (§5.1): the daemon serves the real encoders or
+    // does not serve. Test harnesses inject a hash embedder at the library
+    // seam; the binary never does.
+    let (embedder, encoder) = load_models(&home_path, &config).await;
+    let state = AppState::open(
+        BraindHome::new(&home_path),
+        config.clone(),
+        embedder,
+        encoder,
+    )
+    .unwrap_or_else(|e| die(format!("failed to open: {e}")));
     let addr = format!("{}:{}", config.daemon.bind, config.daemon.port);
     println!(
         "braind {} listening on http://{addr}/mcp (token: {})",
         env!("CARGO_PKG_VERSION"),
         state.home.token_path().display()
     );
-    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .unwrap_or_else(|e| die(format!("bind {addr}: {e}")));
     axum::serve(listener, braind::mcp::router(state, token))
         .await
-        .expect("serve");
+        .unwrap_or_else(|e| die(e));
+}
+
+async fn migrate(home: PathBuf, mut args: Args) {
+    let from = args
+        .value("--from")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| die(format!("migrate needs --from <v0-home>\n\n{USAGE}")));
+    let only = args.values("--only");
+    let renames = args
+        .values("--rename")
+        .into_iter()
+        .map(|r| match r.split_once('=') {
+            Some((a, b)) => (a.to_string(), b.to_string()),
+            None => die(format!("--rename takes <v0>=<v1>, got {r:?}")),
+        })
+        .collect();
+    let pins = args.values("--pin");
+    let dry_run = args.flag("--dry-run");
+    let extra = args.positional();
+    if !extra.is_empty() {
+        die(format!("unexpected arguments {extra:?}"));
+    }
+    let same = |a: &Path, b: &Path| a.canonicalize().ok() == b.canonicalize().ok();
+    if same(&from, &home) {
+        die("the v0 home and the v1 home are the same directory: point BRAIND_HOME at a new v1 home");
+    }
+    let opts = braind::migrate::MigrateOptions {
+        from,
+        only,
+        renames,
+        pin: (!pins.is_empty()).then_some(pins),
+        dry_run,
+    };
+    let config = load_config(&home);
+    let reports = if dry_run {
+        // A plan touches neither home: it runs against a throwaway one
+        // under this host's origin, so it is safe while the daemon runs.
+        let scratch = tempfile::tempdir().unwrap_or_else(|e| die(e));
+        let placeholder = Arc::new(brain_embed::hash_embed::HashEmbedder::new(8));
+        let state = AppState::open(
+            BraindHome::new(scratch.path()),
+            config,
+            placeholder.clone(),
+            placeholder,
+        )
+        .unwrap_or_else(|e| die(e));
+        braind::migrate::migrate(&state, &opts).await
+    } else {
+        let _lock = lock(&home);
+        let (embedder, encoder) = load_models(&home, &config).await;
+        let state = AppState::open(BraindHome::new(&home), config, embedder, encoder)
+            .unwrap_or_else(|e| die(format!("failed to open {}: {e}", home.display())));
+        braind::migrate::migrate(&state, &opts).await
+    };
+    match reports {
+        Ok(r) => print_json(&r),
+        Err(e) => die(e),
+    }
+}
+
+async fn reembed(home: PathBuf, mut args: Args) {
+    let all = args.flag("--all");
+    let names = args.positional();
+    // Exactly one of: brain names, or --all.
+    if all != names.is_empty() {
+        die(format!("reembed takes brain names or --all\n\n{USAGE}"));
+    }
+    let _lock = lock(&home);
+    let config = load_config(&home);
+    let (embedder, encoder) = load_models(&home, &config).await;
+    let state = AppState::open(BraindHome::new(&home), config, embedder, encoder)
+        .unwrap_or_else(|e| die(format!("failed to open {}: {e}", home.display())));
+    let targets: Vec<BrainName> = if all {
+        state
+            .catalog
+            .list()
+            .unwrap_or_else(|e| die(e))
+            .into_iter()
+            .map(|b| b.name)
+            .collect()
+    } else {
+        names
+            .iter()
+            .map(|n| BrainName::parse(n).unwrap_or_else(|e| die(e)))
+            .collect()
+    };
+    let mut reports = Vec::new();
+    for name in &targets {
+        match braind::reembed::reembed(&state, name).await {
+            Ok(r) => reports.push(r),
+            Err(e) => {
+                print_json(&reports);
+                die(e)
+            }
+        }
+    }
+    print_json(&reports);
+}
+
+async fn corpus(home: PathBuf, mut args: Args) {
+    if args.rest.first().map(String::as_str) != Some("import") {
+        die(format!("corpus takes the import subcommand\n\n{USAGE}"));
+    }
+    args.rest.remove(0);
+    let brain = args
+        .value("--brain")
+        .unwrap_or_else(|| die("corpus import needs --brain <name>"));
+    let create = args.flag("--create");
+    let update = args.flag("--update");
+    let description = args.value("--description");
+    let paths: Vec<PathBuf> = args.positional().into_iter().map(PathBuf::from).collect();
+    if paths.is_empty() {
+        die("corpus import needs at least one file or directory");
+    }
+    // Evidence names files relative to where the command runs (the repo
+    // root, typically), so the hash pins a path a reader can find.
+    let root = std::env::current_dir().unwrap_or_else(|e| die(e));
+    let files = braind::corpus::collect(&paths).unwrap_or_else(|e| die(e));
+    let seeds: Vec<_> = files
+        .iter()
+        .map(|f| braind::corpus::parse_seed(f, &root).unwrap_or_else(|e| die(e)))
+        .collect();
+    let config = load_config(&home);
+    let mut client = braind::client::McpClient::for_home(&home, &config).unwrap_or_else(|e| die(e));
+    client.initialize().await.unwrap_or_else(|e| die(e));
+    let opts = braind::corpus::ImportOptions {
+        brain,
+        create,
+        description,
+        update,
+    };
+    match braind::corpus::import(&mut client, &seeds, &opts).await {
+        Ok(r) => print_json(&r),
+        Err(e) => die(e),
+    }
 }

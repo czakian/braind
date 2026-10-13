@@ -671,7 +671,16 @@ impl Knowledge {
     }
 
     pub async fn append_record(&self, row: &RecordRow) -> Result<()> {
-        let batch = records_batch(std::slice::from_ref(row))?;
+        self.append_records(std::slice::from_ref(row)).await
+    }
+
+    /// Append many versions in one Lance commit (a rebuild's bulk path;
+    /// the write pipeline publishes one version at a time).
+    pub async fn append_records(&self, rows: &[RecordRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let batch = records_batch(rows)?;
         self.records.add(batch).execute().await?;
         Ok(())
     }
@@ -1112,53 +1121,101 @@ impl Knowledge {
         let mut stream = self.records.query().only_if(pred).execute().await?;
         let mut out = Vec::new();
         while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
-            let entity = column::<StringArray>(&batch, "entity_id")?;
-            let version = column::<StringArray>(&batch, "version_id")?;
-            let rev = column::<Int64Array>(&batch, "rev")?;
-            let created = column::<StringArray>(&batch, "created_at")?;
-            let kind = column::<StringArray>(&batch, "kind")?;
-            let tier = column::<StringArray>(&batch, "tier")?;
-            let title = column::<StringArray>(&batch, "title")?;
-            let body = column::<StringArray>(&batch, "body")?;
-            let topics = column::<ListArray>(&batch, "topics")?;
-            let tags = column::<ListArray>(&batch, "tags")?;
-            let confidence =
-                column::<lancedb::arrow::arrow_array::Float32Array>(&batch, "confidence")?;
-            let needs = column::<BooleanArray>(&batch, "needs_evidence")?;
-            let evidence = column::<StringArray>(&batch, "evidence")?;
-            let links = column::<StringArray>(&batch, "links")?;
-            let origin = column::<StringArray>(&batch, "origin")?;
-            let tomb = column::<BooleanArray>(&batch, "tombstone")?;
-            let reason = column::<StringArray>(&batch, "reason")?;
-            let query = column::<StringArray>(&batch, "query")?;
-            for i in 0..batch.num_rows() {
-                out.push(RecordRow {
-                    entity_id: entity.value(i).to_string(),
-                    version_id: version.value(i).to_string(),
-                    rev: rev.value(i),
-                    created_at: created.value(i).to_string(),
-                    kind: kind.value(i).to_string(),
-                    tier: tier.value(i).to_string(),
-                    title: title.value(i).to_string(),
-                    body: body.value(i).to_string(),
-                    topics: list_strings(topics, i)?,
-                    tags: list_strings(tags, i)?,
-                    confidence: confidence.value(i),
-                    needs_evidence: needs.value(i),
-                    evidence: evidence.value(i).to_string(),
-                    links: serde_json::from_str(links.value(i)).map_err(arrow_err)?,
-                    origin: origin.value(i).to_string(),
-                    tombstone: tomb.value(i),
-                    reason: if reason.is_null(i) {
-                        None
-                    } else {
-                        Some(reason.value(i).to_string())
-                    },
-                    query: (!query.is_null(i)).then(|| query.value(i).to_string()),
-                });
-            }
+            decode_records(&batch, &mut out)?;
         }
         Ok(out)
+    }
+}
+
+/// Decode `records` rows. The `query` column is optional here: it is the
+/// one column a stale-format table may lack, and `braind reembed` reads
+/// such tables to rebuild them.
+fn decode_records(batch: &RecordBatch, out: &mut Vec<RecordRow>) -> Result<()> {
+    let entity = column::<StringArray>(batch, "entity_id")?;
+    let version = column::<StringArray>(batch, "version_id")?;
+    let rev = column::<Int64Array>(batch, "rev")?;
+    let created = column::<StringArray>(batch, "created_at")?;
+    let kind = column::<StringArray>(batch, "kind")?;
+    let tier = column::<StringArray>(batch, "tier")?;
+    let title = column::<StringArray>(batch, "title")?;
+    let body = column::<StringArray>(batch, "body")?;
+    let topics = column::<ListArray>(batch, "topics")?;
+    let tags = column::<ListArray>(batch, "tags")?;
+    let confidence = column::<lancedb::arrow::arrow_array::Float32Array>(batch, "confidence")?;
+    let needs = column::<BooleanArray>(batch, "needs_evidence")?;
+    let evidence = column::<StringArray>(batch, "evidence")?;
+    let links = column::<StringArray>(batch, "links")?;
+    let origin = column::<StringArray>(batch, "origin")?;
+    let tomb = column::<BooleanArray>(batch, "tombstone")?;
+    let reason = column::<StringArray>(batch, "reason")?;
+    let query = batch
+        .column_by_name("query")
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+    for i in 0..batch.num_rows() {
+        out.push(RecordRow {
+            entity_id: entity.value(i).to_string(),
+            version_id: version.value(i).to_string(),
+            rev: rev.value(i),
+            created_at: created.value(i).to_string(),
+            kind: kind.value(i).to_string(),
+            tier: tier.value(i).to_string(),
+            title: title.value(i).to_string(),
+            body: body.value(i).to_string(),
+            topics: list_strings(topics, i)?,
+            tags: list_strings(tags, i)?,
+            confidence: confidence.value(i),
+            needs_evidence: needs.value(i),
+            evidence: evidence.value(i).to_string(),
+            links: serde_json::from_str(links.value(i)).map_err(arrow_err)?,
+            origin: origin.value(i).to_string(),
+            tombstone: tomb.value(i),
+            reason: (!reason.is_null(i)).then(|| reason.value(i).to_string()),
+            query: query.and_then(|q| (!q.is_null(i)).then(|| q.value(i).to_string())),
+        });
+    }
+    Ok(())
+}
+
+/// Every version in a partition's `records` table, whatever its format —
+/// the input of a rebuild (`braind reembed`). Opens the table directly,
+/// without the shape checks that refuse stale tables at a normal open.
+pub async fn scan_all_records(lance_dir: &Path) -> Result<Vec<RecordRow>> {
+    let uri = lance_dir.to_str().ok_or_else(|| {
+        StoreError::Arrow(format!("non-UTF-8 partition path: {}", lance_dir.display()))
+    })?;
+    let conn = lancedb::connect(uri).execute().await?;
+    if !conn
+        .table_names()
+        .execute()
+        .await?
+        .iter()
+        .any(|n| n == "records")
+    {
+        return Ok(Vec::new());
+    }
+    let table = conn.open_table("records").execute().await?;
+    let mut stream = table.query().execute().await?;
+    let mut out = Vec::new();
+    while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+        decode_records(&batch, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Stamp a version's chunk rows with everything search pushes down,
+/// from the record: [`publish`] owns this, and a rebuild must apply the
+/// identical denormalization.
+pub fn denormalize(record: &RecordRow, chunks: &mut [ChunkRow]) {
+    let expanded_topics = expand_topics(&record.topics);
+    for c in chunks {
+        c.version_id = record.version_id.clone();
+        c.entity_id = record.entity_id.clone();
+        c.created_at = record.created_at.clone();
+        c.tier = record.tier.clone();
+        c.kind = record.kind.clone();
+        c.topics = expanded_topics.clone();
+        c.tags = record.tags.clone();
+        c.confidence = record.confidence;
     }
 }
 
@@ -1189,17 +1246,7 @@ pub async fn publish(
     // chunk rows is overwritten from the record, so a caller can never
     // desynchronize the search index from the published version. Topics
     // are ancestor-expanded so parent-topic filters match subtrees.
-    let expanded_topics = expand_topics(&record.topics);
-    for c in &mut chunks {
-        c.version_id = record.version_id.clone();
-        c.entity_id = record.entity_id.clone();
-        c.created_at = record.created_at.clone();
-        c.tier = record.tier.clone();
-        c.kind = record.kind.clone();
-        c.topics = expanded_topics.clone();
-        c.tags = record.tags.clone();
-        c.confidence = record.confidence;
-    }
+    denormalize(&record, &mut chunks);
     let meta = record.version_meta();
 
     // Pre-publication window: an error after chunks landed but before the
@@ -1326,7 +1373,7 @@ pub async fn heal(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
             return Err(StoreError::KnowledgeSchemaBehind {
                 path: partition.lance_dir().display().to_string(),
                 detail: format!(
-                    "knowledge_format {} (this build writes {KNOWLEDGE_FORMAT}); recreate the partition — `braind reembed` is not built yet (it lands with the CLI, P6)",
+                    "knowledge_format {} (this build writes {KNOWLEDGE_FORMAT})",
                     stored.map_or("unset".to_string(), |v| v.to_string())
                 ),
             });
@@ -1650,7 +1697,8 @@ mod tests {
         p.set_knowledge_format(1).unwrap();
         let err = heal(&p, &k).await.unwrap_err();
         assert!(
-            matches!(err, StoreError::KnowledgeSchemaBehind { ref detail, .. } if detail.contains("recreate the partition")),
+            matches!(err, StoreError::KnowledgeSchemaBehind { ref detail, .. } if detail.contains("knowledge_format 1"))
+                && err.to_string().contains("braind reembed"),
             "{err}"
         );
     }

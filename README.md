@@ -67,7 +67,9 @@ The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)), revised 2026-09-07:
 | Eval harness: graded query set over the seed corpora, nDCG/recall/MRR, `--gate` floor, frozen-fixture mode (`cargo run -p brain-evals`) | ✅ |
 | Seed corpora: skill playbooks + starter personas (`skills/`, `personas/`) | ✅ |
 | Claude Code plugin content: command stubs, braind-agent definition, dev-tooling hooks ([clients/claude-code/](clients/claude-code/)) | ✅ |
-| Storage (SQLite + Lance), catalog, thin daemon runtime, plan ledger | 🔜 v1 |
+| Storage (SQLite + Lance), catalog, thin daemon runtime, plan ledger, collections + read-only SQL, view descriptors | ✅ v1 |
+| CLI: `braind migrate` (v0 import), `braind reembed`, `braind corpus import`; `install.sh`; `seeds/braind` procedures | ✅ v1 (P6) |
+| Client cutover: the nine skills, plugin pointed at the v1 daemon | 🔜 P7 |
 
 ## Development
 
@@ -80,12 +82,19 @@ into `~/.local`; set `PROTOC=` if it's not on PATH.
 `cargo test --workspace` · `cargo clippy --workspace --all-targets` ·
 candle: `cargo test -p brain-embed --features candle -- --ignored --test-threads=1`
 (downloads ~2.3GB of models) · evals: `cargo run -p brain-evals`
-(`-- --fixtures --gate 0.746` for the frozen retrieval floor — the
+(`-- --fixtures --gate 0.746 --nav-gate 1.0 --route-gate 0.916` for the
+frozen retrieval floor plus the navigation and routing suites — the
 partition store is the only retrieval path) · crates: `brain-core`
 (record model, chunker, names, pointers), `brain-embed` (encoders +
 the f16 codec), `brain-store` (partitions + catalog), `brain-search`
 (the think pipeline: pool, rerank, blend, typed envelopes), `braind`
-(the daemon), `brain-evals` (retrieval eval harness).
+(the daemon and its CLI), `brain-evals` (eval harness).
+
+Install (systemd user unit; refuses to replace anything it did not
+install): `./install.sh --help`. Side by side with another daemon:
+`./install.sh --name braind-v1 --home ~/.braind-v1 --port 27247 --start --seed`.
+Import v0 brains: `braind migrate --from ~/.braind --dry-run` to plan, then
+without `--dry-run` with the daemon stopped.
 
 Research notes: [docs/research/fragmentation.md](docs/research/fragmentation.md).
 The v0 design documents remain in [docs/](docs/) as source material for the

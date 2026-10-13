@@ -920,6 +920,14 @@ impl Partition {
             .map_err(|e| self.invalid(format!("knowledge_format: {e}")))
     }
 
+    /// Re-pin the partition's model (`braind reembed` — the only writer:
+    /// the Lance tables must have been rebuilt under it first).
+    pub fn set_model_pin(&self, model: &str, revision: &str, dim: usize) -> Result<()> {
+        self.manifest_set("model", model)?;
+        self.manifest_set("model_revision", revision)?;
+        self.manifest_set("model_dim", &dim.to_string())
+    }
+
     pub fn set_knowledge_format(&self, v: i32) -> Result<()> {
         self.manifest_set("knowledge_format", &v.to_string())
     }

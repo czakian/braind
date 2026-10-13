@@ -11,6 +11,8 @@ mod learn;
 mod plan;
 mod think;
 
+pub(crate) use learn::{build_chunk_rows, embed_chunks};
+
 use std::future::Future;
 use std::pin::Pin;
 

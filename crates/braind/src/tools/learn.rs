@@ -80,12 +80,12 @@ fn check_view_query(kind: Kind, query: Option<&brain_core::ViewQuery>) -> Result
 
 /// One embedded chunk ready for a ChunkRow: (chunk, dense-or-None,
 /// optional f16 colbert bytes, token count).
-type EmbeddedChunk = (Chunk, Option<Vec<f32>>, Option<Vec<u8>>, i32);
+pub(crate) type EmbeddedChunk = (Chunk, Option<Vec<f32>>, Option<Vec<u8>>, i32);
 
 /// Chunk + embed one record body with the §5 isolation semantics: batch
 /// first, per-text retry, empty vector + warn — one unembeddable record
 /// must never brick the brain.
-pub(super) async fn embed_chunks(
+pub(crate) async fn embed_chunks(
     state: &AppState,
     title: &str,
     body: &str,
@@ -207,7 +207,7 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
     }))
 }
 
-pub(super) fn build_chunk_rows(record: &RecordRow, embedded: Vec<EmbeddedChunk>) -> Vec<ChunkRow> {
+pub(crate) fn build_chunk_rows(record: &RecordRow, embedded: Vec<EmbeddedChunk>) -> Vec<ChunkRow> {
     embedded
         .into_iter()
         .map(|(c, dense, colbert, colbert_tokens)| ChunkRow {

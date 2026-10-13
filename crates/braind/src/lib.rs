@@ -3,9 +3,13 @@
 //! jobs, no telemetry sidecars; its stores are crash-safe by construction,
 //! so killing it at any moment loses nothing.
 
+pub mod client;
 pub mod config;
+pub mod corpus;
 pub mod mcp;
+pub mod migrate;
 pub mod projection;
+pub mod reembed;
 pub mod state;
 pub mod tools;
 

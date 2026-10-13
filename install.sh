@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# braind v1 installer — build, install, and (optionally) start the daemon
+# as a systemd user unit, then seed the skills/braind procedures.
+#
+#   ./install.sh [options]
+#     --name <n>      binary + unit name            (default braind)
+#     --home <dir>    BRAIND_HOME                   (default ~/.braind)
+#     --port <p>      loopback port                 (default 27246)
+#     --prefix <dir>  binaries land in <dir>/bin    (default ~/.local)
+#     --cpu           skip GPU auto-detect: candle on CPU (same geometry, slower)
+#     --start         enable + start the unit and wait for health
+#     --seed          import seeds/braind into skills/braind (needs --start or a running daemon)
+#     --replace       allow replacing a binary / unit / port this script did not install
+#     --dry-run       print the plan; change nothing
+#
+# Side by side with another daemon:
+#   ./install.sh --name braind-v1 --home ~/.braind-v1 --port 27247 --start --seed
+#
+# Safety: an existing binary or unit WITHOUT this installer's marker, a home
+# that holds v0 brains, or a port another process listens on is refused
+# unless --replace — this script never executes an unknown binary to find
+# out what it is. v0 brains move into a v1 home with `braind migrate`.
+# The bearer token is never printed: the registration hint reads it from
+# the home at the moment you run it.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+NAME=braind
+HOME_DIR="$HOME/.braind"
+PORT=27246
+PREFIX="$HOME/.local"
+GPU=auto START=0 SEED=0 REPLACE=0 DRY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --name) NAME="$2"; shift 2 ;;
+    --home) HOME_DIR="$2"; shift 2 ;;
+    --port) PORT="$2"; shift 2 ;;
+    --prefix) PREFIX="$2"; shift 2 ;;
+    --cpu) GPU=0; shift ;;
+    --start) START=1; shift ;;
+    --seed) SEED=1; shift ;;
+    --replace) REPLACE=1; shift ;;
+    --dry-run) DRY=1; shift ;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    *) echo "install: unknown option $1" >&2; exit 2 ;;
+  esac
+done
+case "$NAME" in (*[!a-z0-9_-]*|'') echo "install: --name must be [a-z0-9_-]+" >&2; exit 2 ;; esac
+case "$PORT" in (*[!0-9]*|'') echo "install: --port must be a number" >&2; exit 2 ;; esac
+
+BIN="$PREFIX/bin"
+UNIT_DIR="$HOME/.config/systemd/user"
+UNIT="$UNIT_DIR/$NAME.service"
+MARKER="# installed by braind v1 install.sh"
+BIN_MARKER="$BIN/.$NAME.braind-v1"
+
+say() { printf '\033[1m[braind install]\033[0m %s\n' "$*"; }
+die() { echo "install: $*" >&2; exit 1; }
+run() { if [ "$DRY" = 1 ]; then echo "  would run: $*"; else "$@"; fi; }
+
+# --- refuse to clobber what this installer did not create ---------------
+if [ -e "$BIN/$NAME" ] && [ ! -e "$BIN_MARKER" ] && [ "$REPLACE" = 0 ]; then
+  die "$BIN/$NAME exists and was not installed by this script (another braind?). Pick another --name, or pass --replace."
+fi
+if [ -e "$UNIT" ] && ! grep -qF "$MARKER" "$UNIT" && [ "$REPLACE" = 0 ]; then
+  die "$UNIT exists and was not written by this script. Pick another --name, or pass --replace."
+fi
+if [ -d "$HOME_DIR/brains" ]; then
+  for d in "$HOME_DIR"/brains/*/; do
+    if [ -f "${d}store/records.jsonl" ]; then
+      die "$HOME_DIR holds v0 brains (${d}). Install into a new --home and import them with: $NAME migrate --from $HOME_DIR"
+    fi
+  done
+fi
+OURS_ACTIVE=0
+if command -v systemctl >/dev/null && systemctl --user is-active --quiet "$NAME.service" 2>/dev/null \
+   && [ -e "$UNIT" ] && grep -qF "$MARKER" "$UNIT"; then
+  OURS_ACTIVE=1
+fi
+if command -v ss >/dev/null && ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN \
+   && [ "$OURS_ACTIVE" = 0 ] && [ "$REPLACE" = 0 ]; then
+  die "port $PORT is in use by another process. Pick another --port, or pass --replace."
+fi
+
+command -v cargo >/dev/null || die "cargo not found — install Rust first: https://rustup.rs"
+
+FEATURES=candle
+if [ "$GPU" = auto ] && command -v nvcc >/dev/null && command -v nvidia-smi >/dev/null; then
+  FEATURES=candle,cuda
+fi
+say "plan: $NAME → $BIN/$NAME, home $HOME_DIR, port $PORT, features $FEATURES"
+[ "$DRY" = 1 ] && say "dry run — nothing will change"
+
+# --- build + install ----------------------------------------------------
+run cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p braind --features "$FEATURES"
+run mkdir -p "$BIN" "$HOME_DIR" "$UNIT_DIR"
+run install -m755 "$REPO_ROOT/target/release/braind" "$BIN/$NAME"
+if [ "$DRY" = 0 ]; then
+  git -C "$REPO_ROOT" rev-parse HEAD >"$BIN_MARKER" 2>/dev/null || date -u >"$BIN_MARKER"
+  say "installed $BIN/$NAME"
+fi
+
+# --- config: written once, never overwritten ------------------------------
+if [ ! -f "$HOME_DIR/config.toml" ]; then
+  DEVICE_LINE=""
+  [ "$FEATURES" = candle,cuda ] && DEVICE_LINE='device = "cuda:0"'
+  if [ "$DRY" = 1 ]; then
+    echo "  would write $HOME_DIR/config.toml (port $PORT${DEVICE_LINE:+, $DEVICE_LINE})"
+  else
+    cat >"$HOME_DIR/config.toml" <<CFG
+[daemon]
+bind = "127.0.0.1"
+port = $PORT
+
+[model]
+$DEVICE_LINE
+CFG
+    say "wrote $HOME_DIR/config.toml"
+  fi
+else
+  say "keeping existing $HOME_DIR/config.toml"
+fi
+
+# --- systemd user unit ----------------------------------------------------
+if [ "$DRY" = 1 ]; then
+  echo "  would write $UNIT"
+else
+  cat >"$UNIT" <<UNITFILE
+$MARKER
+[Unit]
+Description=braind v1 knowledge daemon ($NAME)
+After=network.target
+
+[Service]
+Environment=BRAIND_HOME=$HOME_DIR
+ExecStart=$BIN/$NAME serve
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+UNITFILE
+  say "wrote $UNIT"
+fi
+
+if [ "$START" = 1 ]; then
+  run systemctl --user daemon-reload
+  run systemctl --user enable "$NAME.service"
+  run systemctl --user restart "$NAME.service"
+  if [ "$DRY" = 0 ]; then
+    say "waiting for http://127.0.0.1:$PORT/healthz (the first start downloads the models)"
+    for _ in $(seq 1 600); do
+      curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 && break
+      sleep 1
+    done
+    curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 \
+      || die "the daemon did not become healthy — journalctl --user -u $NAME -n 50"
+    say "$NAME is up"
+  fi
+fi
+
+if [ "$SEED" = 1 ]; then
+  run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import "$REPO_ROOT/seeds/braind" \
+    --brain skills/braind --create \
+    --description "how to use braind: the procedures behind the nine skills"
+fi
+
+say "register with Claude Code (the token is read from the home when you run it):"
+echo "  claude mcp add --transport http $NAME http://127.0.0.1:$PORT/mcp \\"
+echo "    --header \"Authorization: Bearer \$(cat $HOME_DIR/token)\""

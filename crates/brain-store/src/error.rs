@@ -94,7 +94,7 @@ pub enum StoreError {
     #[error("query timed out after {0:?}")]
     QueryTimeout(std::time::Duration),
 
-    #[error("knowledge tables at {path} predate this build ({detail}); recreate the partition (pre-launch: no migration)")]
+    #[error("knowledge tables at {path} predate this build ({detail}); rebuild them with `braind reembed <brain>` (daemon stopped)")]
     KnowledgeSchemaBehind { path: String, detail: String },
 
     #[error("sqlite error: {0}")]

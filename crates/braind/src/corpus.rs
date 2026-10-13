@@ -13,8 +13,8 @@
 //! Frontmatter is `key: value` lines between `---` fences; values are
 //! plain strings or inline JSON (`["a", "b"]`, `[{"type": "command", …}]`).
 //! Keys: title, kind, topics, tags, tier, confidence, summary, evidence.
-//! v0's `requires`, `see_also` and `role_type` are ignored; anything else
-//! refuses.
+//! v0's `requires`, `see_also`, `role_type` and `part_of` are ignored;
+//! anything else refuses.
 
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,7 @@ use crate::client::McpClient;
 use crate::state::AppState;
 
 /// v0 frontmatter keys carried by the existing corpus and ignored.
-const IGNORED_KEYS: &[&str] = &["requires", "see_also", "role_type"];
+const IGNORED_KEYS: &[&str] = &["requires", "see_also", "role_type", "part_of"];
 /// Hex digits of the content hash in file evidence (`path@hash`).
 const HASH_HEX: usize = 12;
 
@@ -258,58 +258,67 @@ fn is_duplicate(err: &str) -> bool {
     err.contains("already exists")
 }
 
-/// The current record titled `title` in `brain`, found by search (titles
-/// are dup-gated, so at most one is current).
-async fn find_titled(
-    caller: &mut dyn Caller,
-    brain: &str,
-    title: &str,
-    kind: &str,
-) -> Result<String, String> {
-    let page = caller
-        .call(
-            "think",
-            json!({ "query": title, "brains": [brain], "n": 20, "filter": { "kind": kind } }),
-        )
-        .await?;
-    page["results"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|e| e["title"] == title)
-        .and_then(|e| e["record"].as_str().or(e["ref"].as_str()))
-        .map(str::to_string)
-        .ok_or_else(|| format!("{title:?} exists in {brain} but search did not return it"))
+/// The record a duplicate-title refusal names: `learn` refuses with
+/// `(ref: <pointer>)`, the exact current holder of the title — no search.
+fn holder_of(err: &str) -> Option<String> {
+    let start = err.find("(ref: ")? + "(ref: ".len();
+    let end = err[start..].find(')')? + start;
+    Some(err[start..end].to_string())
+}
+
+/// What happened to one record of a seed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Created,
+    Updated,
+    Exists,
 }
 
 /// Learn one record, or — when the title is taken — skip it or (update)
-/// revise the current one. Returns (ref, created).
+/// revise the current one. Returns the record's pointer (a skipped one's
+/// too: the refusal names it) and what happened.
 async fn learn_or_revise(
     caller: &mut dyn Caller,
-    brain: &str,
     args: Value,
     update: bool,
     reason: &str,
-) -> Result<(Option<String>, bool), String> {
-    match caller.call("learn", args.clone()).await {
-        Ok(v) => Ok((v["ref"].as_str().map(str::to_string), true)),
-        Err(e) if is_duplicate(&e) && !update => Ok((None, false)),
-        Err(e) if is_duplicate(&e) => {
-            let title = args["title"].as_str().unwrap_or_default();
-            let kind = args["kind"].as_str().unwrap_or_default();
-            let r = find_titled(caller, brain, title, kind).await?;
-            caller
-                .call(
-                    "relearn",
-                    json!({ "ref": r, "reason": reason, "strict": true, "changes": {
-                        "body": args["body"], "topics": args["topics"], "tags": args["tags"],
-                        "evidence": args["evidence"],
-                    } }),
-                )
-                .await?;
-            Ok((Some(r), false))
+) -> Result<(String, Outcome), String> {
+    let e = match caller.call("learn", args.clone()).await {
+        Ok(v) => {
+            let r = v["ref"].as_str().ok_or("learn returned no ref")?;
+            return Ok((r.to_string(), Outcome::Created));
         }
-        Err(e) => Err(e),
+        Err(e) if is_duplicate(&e) => e,
+        Err(e) => return Err(e),
+    };
+    let r = holder_of(&e).ok_or_else(|| format!("{e} (the refusal names no record)"))?;
+    if !update {
+        return Ok((r, Outcome::Exists));
+    }
+    let mut changes = json!({
+        "body": args["body"], "topics": args["topics"], "tags": args["tags"],
+        "evidence": args["evidence"],
+    });
+    if let Some(c) = args.get("confidence") {
+        changes["confidence"] = c.clone();
+    }
+    caller
+        .call(
+            "relearn",
+            json!({ "ref": r, "reason": reason, "strict": true, "changes": changes }),
+        )
+        .await?;
+    Ok((r, Outcome::Updated))
+}
+
+/// The report word for a seed's outcomes.
+fn outcome_word(outcomes: &[Outcome], created: &'static str) -> &'static str {
+    if outcomes.contains(&Outcome::Created) {
+        created
+    } else if outcomes.contains(&Outcome::Updated) {
+        "updated"
+    } else {
+        "exists"
     }
 }
 
@@ -353,9 +362,8 @@ pub async fn import(
         if fits {
             let mut evidence = vec![file_evidence.clone()];
             evidence.extend(declared);
-            let (r, created) = learn_or_revise(
+            let (r, outcome) = learn_or_revise(
                 caller,
-                &opts.brain,
                 base(&s.title, &s.kind, &s.body, evidence),
                 opts.update,
                 &reason,
@@ -365,12 +373,8 @@ pub async fn import(
             reports.push(ImportReport {
                 file: s.rel.clone(),
                 title: s.title.clone(),
-                outcome: match (created, &r) {
-                    (true, _) => "learned",
-                    (false, Some(_)) => "updated",
-                    (false, None) => "exists",
-                },
-                refs: r.into_iter().collect(),
+                outcome: outcome_word(&[outcome], "learned"),
+                refs: vec![r],
             });
             continue;
         }
@@ -383,9 +387,8 @@ pub async fn import(
             ))
         })?;
         let source_title = format!("{} — source", s.title);
-        let (src, src_created) = learn_or_revise(
+        let (src, src_outcome) = learn_or_revise(
             caller,
-            &opts.brain,
             base(
                 &source_title,
                 "source",
@@ -397,12 +400,6 @@ pub async fn import(
         )
         .await
         .map_err(fail)?;
-        let src = match src {
-            Some(r) => r,
-            None => find_titled(caller, &opts.brain, &source_title, "source")
-                .await
-                .map_err(fail)?,
-        };
         let outline = caller
             .call(
                 "think",
@@ -414,9 +411,8 @@ pub async fn import(
         let mut evidence =
             vec![json!({ "type": "record", "ref": format!("{src}#0-{}", chunks - 1) })];
         evidence.extend(declared);
-        let (sum, sum_created) = learn_or_revise(
+        let (sum, sum_outcome) = learn_or_revise(
             caller,
-            &opts.brain,
             base(&s.title, &s.kind, summary, evidence),
             opts.update,
             &reason,
@@ -426,12 +422,8 @@ pub async fn import(
         reports.push(ImportReport {
             file: s.rel.clone(),
             title: s.title.clone(),
-            outcome: match (src_created || sum_created, &sum) {
-                (true, _) => "layered",
-                (false, Some(_)) => "updated",
-                (false, None) => "exists",
-            },
-            refs: [Some(src), sum].into_iter().flatten().collect(),
+            outcome: outcome_word(&[src_outcome, sum_outcome], "layered"),
+            refs: vec![src, sum],
         });
     }
     Ok(reports)

@@ -130,17 +130,28 @@ async fn write_target(
     Ok((name.clone(), state.brain(&name).await?))
 }
 
-pub(super) async fn title_is_taken(brain: &OpenBrain, title: &str) -> Result<bool> {
-    // Titles are dup-gated against CURRENT versions only (§8): a version
-    // that carried the title but was since revised away does not block.
+/// The entity whose CURRENT version carries `title`, if any: titles are
+/// dup-gated against current versions only (§8) — a version that carried
+/// the title but was since revised away does not block.
+pub(super) async fn title_holder(brain: &OpenBrain, title: &str) -> Result<Option<String>> {
     for (entity, version) in brain.knowledge.find_by_title(title).await? {
         if let Some(s) = brain.partition.resolve(&entity)? {
             if !s.tombstoned && s.current_version_id == version {
-                return Ok(true);
+                return Ok(Some(entity));
             }
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+/// The duplicate-title refusal names the record that holds the title, so
+/// the caller can relearn it without searching for it (`(ref: …)` is a
+/// stable shape: `corpus import --update` reads it).
+fn title_taken(title: &str, brain: &BrainName, entity: &str) -> ToolError {
+    refuse(format!(
+        "a current record titled {title:?} already exists in {brain:?} (ref: {}) — relearn it instead",
+        record_ref(brain, entity)
+    ))
 }
 
 pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
@@ -164,11 +175,8 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
     // The title gate runs UNDER the write mutex: two concurrent learns
     // with the same title must serialize, not both pass.
     let _guard = brain.write_lock().await;
-    if title_is_taken(&brain, &a.title).await? {
-        return Err(refuse(format!(
-            "a current record titled {:?} already exists in {brain_name:?} — relearn it instead",
-            a.title
-        )));
+    if let Some(holder) = title_holder(&brain, &a.title).await? {
+        return Err(title_taken(&a.title, &brain_name, &holder));
     }
     // Citations resolve INSIDE the critical section: a forget of a cited
     // same-brain record serializes against this write, so a citation that
@@ -335,10 +343,10 @@ pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<
             next.reason = Some(reason.to_string());
             if let Some(t) = &changes.title {
                 // A rename is a new current title: same dup-gate as learn.
-                if t != &current.title && title_is_taken(&brain, t).await? {
-                    return Err(refuse(format!(
-                        "a current record titled {t:?} already exists in {brain_name:?}"
-                    )));
+                if t != &current.title {
+                    if let Some(holder) = title_holder(&brain, t).await? {
+                        return Err(title_taken(t, &brain_name, &holder));
+                    }
                 }
                 next.title = t.clone();
             }
@@ -366,6 +374,30 @@ pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<
                 check_view_query(kind, Some(q))?;
                 next.query =
                     Some(super::descriptors::stored_view_query(state, &brain_name, q).await?);
+            } else if kind == Kind::View {
+                // The inherited query must still run (§8.3), exactly as a
+                // new one must: `changes.query` is the repair path, never a
+                // revision that publishes a descriptor that cannot read.
+                let inherited: brain_core::ViewQuery = next
+                    .query
+                    .as_deref()
+                    .and_then(|q| serde_json::from_str(q).ok())
+                    .ok_or_else(|| {
+                        refuse(format!(
+                            "the stored query of {} is missing or malformed; pass changes.query to replace it",
+                            a.r#ref
+                        ))
+                    })?;
+                next.query = Some(
+                    super::descriptors::stored_view_query(state, &brain_name, &inherited)
+                        .await
+                        .map_err(|e| {
+                            refuse(format!(
+                                "the inherited query of {} no longer runs ({e}); pass changes.query to repair it",
+                                a.r#ref
+                            ))
+                        })?,
+                );
             }
             // needs_evidence is DERIVED: recompute it from the revision's
             // actual evidence, never copy it from the prior version. The

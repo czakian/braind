@@ -127,7 +127,7 @@ pub async fn reembed(state: &AppState, name: &BrainName) -> Result<ReembedReport
             }
         }
     }
-    let (mut embedded, mut chunk_count) = (0usize, 0usize);
+    let (mut embedded, mut chunk_count, mut unembedded) = (0usize, 0usize, Vec::new());
     let mut live: Vec<&&brain_store::RecordRow> =
         current.values().filter(|r| !r.tombstone).collect();
     live.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
@@ -143,6 +143,13 @@ pub async fn reembed(state: &AppState, name: &BrainName) -> Result<ReembedReport
             .await
             .map_err(|e| e.to_string())?;
         let mut rows = build_chunk_rows(r, pieces);
+        // The write path tolerates a failed embedding (the chunk lands
+        // without a vector, §5); a rebuild must not — swapping in a chunk
+        // search can never find would silently discard a working index.
+        if rows.iter().any(|c| c.dense.is_none()) {
+            unembedded.push(r.entity_id.clone());
+            continue;
+        }
         denormalize(r, &mut rows);
         chunk_count += rows.len();
         embedded += 1;
@@ -150,6 +157,15 @@ pub async fn reembed(state: &AppState, name: &BrainName) -> Result<ReembedReport
             .append_chunks(&rows)
             .await
             .map_err(|e| e.to_string())?;
+    }
+    if !unembedded.is_empty() {
+        drop(knowledge);
+        rm_dir(&staging)?;
+        return Err(format!(
+            "{name}: {} records could not be embedded (e.g. {}); the live tables are untouched — check the encoder and rerun",
+            unembedded.len(),
+            unembedded[0]
+        ));
     }
     // Row projections: the exact plane is authoritative, so the reconcile
     // rebuilds every one of them from the rows.
@@ -159,6 +175,8 @@ pub async fn reembed(state: &AppState, name: &BrainName) -> Result<ReembedReport
         .await
         .map_err(|e| e.to_string())?;
     if projections.failed > 0 {
+        drop(knowledge);
+        rm_dir(&staging)?;
         return Err(format!(
             "{name}: {} row projections could not be embedded; the live tables are untouched",
             projections.failed

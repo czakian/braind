@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 pub const VIEW_MAX_SQL_BYTES: usize = 4096;
 /// Most bound parameters a view may carry.
 pub const VIEW_MAX_PARAMS: usize = 32;
+/// Largest total size of a view's parameters (serialized): every
+/// envelope echoes them.
+pub const VIEW_MAX_PARAM_BYTES: usize = 4096;
 
 /// A view's query — the same shape `braind:query` takes, so the echoed
 /// query reruns verbatim (wider, with a higher `limit`).
@@ -50,6 +53,12 @@ impl ViewQuery {
         if let Some(p) = self.params.iter().find(|p| p.is_array() || p.is_object()) {
             return Err(format!("view query params must be scalars, got {p}"));
         }
+        let bytes: usize = self.params.iter().map(|p| p.to_string().len()).sum();
+        if bytes > VIEW_MAX_PARAM_BYTES {
+            return Err(format!(
+                "view query params total {bytes} bytes (at most {VIEW_MAX_PARAM_BYTES})"
+            ));
+        }
         Ok(())
     }
 }
@@ -80,6 +89,7 @@ mod tests {
             json!({ "sql": "x".repeat(VIEW_MAX_SQL_BYTES + 1) }),
             json!({ "sql": "SELECT ?1", "params": [[1]] }),
             json!({ "sql": "SELECT 1", "params": vec![0; VIEW_MAX_PARAMS + 1] }),
+            json!({ "sql": "SELECT length(?1)", "params": ["x".repeat(VIEW_MAX_PARAM_BYTES)] }),
         ] {
             let q: ViewQuery = serde_json::from_value(bad.clone()).unwrap();
             assert!(q.check().is_err(), "{bad}");

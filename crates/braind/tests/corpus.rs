@@ -224,3 +224,61 @@ async fn the_shipped_braind_seeds_import_and_answer_the_self_test() {
         assert!(top.contains(&title), "{question}: {top:?}");
     }
 }
+
+/// `--update` revises exactly the record the duplicate refusal names, and
+/// carries every declared field — confidence included.
+#[tokio::test]
+async fn update_resolves_the_holder_exactly_and_carries_confidence() {
+    let seeds = tempfile::tempdir().unwrap();
+    let file = |confidence: &str| {
+        format!(
+            "---\ntitle: Pinned fact\nkind: fact\ntier: learned\nconfidence: {confidence}\n---\n\nThe exporter frames with a length prefix.\n"
+        )
+    };
+    write(seeds.path(), "f.md", &file("0.6"));
+    let home = tempfile::tempdir().unwrap();
+    let s = state(home.path());
+    let mut caller = InProcess {
+        state: &s,
+        session: "seed".into(),
+    };
+    let opts = ImportOptions {
+        brain: "facts".into(),
+        create: true,
+        ..Default::default()
+    };
+    let seed = |dir: &Path| parse_seed(&dir.join("f.md"), dir).unwrap();
+    let first = import(&mut caller, &[seed(seeds.path())], &opts)
+        .await
+        .unwrap();
+    // The refusal names the holder, so even a skip reports its pointer.
+    let again = import(&mut caller, &[seed(seeds.path())], &opts)
+        .await
+        .unwrap();
+    assert_eq!(again[0].outcome, "exists");
+    assert_eq!(again[0].refs, first[0].refs);
+    write(seeds.path(), "f.md", &file("0.9"));
+    let updated = import(
+        &mut caller,
+        &[seed(seeds.path())],
+        &ImportOptions {
+            update: true,
+            ..opts.clone()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated[0].outcome, "updated");
+    let rec = braind::tools::dispatch(
+        &s,
+        "seed",
+        "think",
+        json!({ "ref": updated[0].refs[0], "view": "record" }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        (rec["confidence"].as_f64().unwrap() - 0.9).abs() < 1e-6,
+        "{rec}"
+    );
+}

@@ -3903,3 +3903,106 @@ async fn an_item_is_found_by_its_title_alone() {
     assert_eq!(hit["excerpt"], "replace the barometer");
     assert_eq!(hit["projection_stale"], false);
 }
+
+#[tokio::test]
+async fn descriptors_and_views_stay_bounded_and_runnable() {
+    let h = harness();
+    let (s, setup) = ("bounded", "setup");
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/big"], "create": true, "write": "plan/big" }),
+    )
+    .await;
+    // A schema whose field listing alone would overflow the body cap: the
+    // descriptor lists what fits and returns (it used to spin forever
+    // under the write lock).
+    let fields: Vec<Value> = (0..40)
+        .map(|i| {
+            json!({ "name": format!("{i:02}{}", "f".repeat(62)), "kind": "string",
+                         "indexed": true, "project": true })
+        })
+        .collect();
+    let declared = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        call(
+            &h,
+            s,
+            "state",
+            json!({ "brain": "plan/big", "op": "declare", "collection": "wide",
+                    "schema": { "fields": fields }, "description": "x ".repeat(3000) }),
+        ),
+    )
+    .await
+    .expect("declare must return");
+    assert_eq!(declared["descriptor"], "created");
+    let page = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "wide collection of plan/big", "filter": { "kind": "view" } }),
+    )
+    .await;
+    let d = &page["results"][0];
+    assert_eq!(d["title"], "wide collection of plan/big");
+    let full = call(&h, s, "think", json!({ "ref": d["ref"], "view": "record" })).await;
+    assert!(
+        brain_core::chunk::est_tokens(full["body"].as_str().unwrap())
+            <= brain_core::standards::BODY_CAP_TOKENS
+    );
+    // A view's params are bounded: every envelope echoes them.
+    let msg = call_err(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "huge", "kind": "view", "body": "b",
+                "query": { "sql": "SELECT length(?1)", "params": ["x".repeat(5000)] } }),
+    )
+    .await;
+    assert!(msg.contains("params total"), "{msg}");
+
+    // A body-only revision re-checks the INHERITED query: once its brain
+    // is gone the revision refuses, and changes.query repairs it.
+    call(
+        &h,
+        setup,
+        "attach",
+        json!({ "brains": ["plan/gone"], "create": true }),
+    )
+    .await;
+    let v = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "gone work", "kind": "view", "body": "work in plan gone",
+                "query": { "brain": "plan/gone", "sql": "SELECT count(*) AS n FROM items" } }),
+    )
+    .await;
+    call(
+        &h,
+        setup,
+        "delete",
+        json!({ "brain": "plan/gone", "confirm": "plan/gone" }),
+    )
+    .await;
+    let msg = call_err(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": v["ref"], "reason": "reword", "changes": { "body": "reworded" } }),
+    )
+    .await;
+    assert!(
+        msg.contains("no longer runs") && msg.contains("changes.query"),
+        "{msg}"
+    );
+    call(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": v["ref"], "reason": "repoint",
+                "changes": { "body": "reworded", "query": { "sql": "SELECT count(*) AS n FROM items" } } }),
+    )
+    .await;
+}

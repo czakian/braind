@@ -22,10 +22,38 @@ const STATE_K: usize = 8;
 /// Under a `where`, rows are the only source: the text ranks the whole
 /// selection, up to the global pool.
 const WHERE_K: usize = 100;
-/// Most rows one partition's `where` selection may contribute.
-pub const WHERE_MAX_ROWS: usize = 1000;
+/// Largest selection pushed into the projection search as an `IN`
+/// prefilter; a larger one is ranked by a full scan of the projections,
+/// filtered to the selection — never cut to a subset before ranking.
+pub const PREFILTER_MAX: usize = 1000;
 
 pub struct RowBridge;
+
+/// The best `WHERE_K` projections among `selected` rows, by distance: a
+/// selection up to `prefilter_max` is pushed into the search as an `IN`
+/// prefilter; a larger one is ranked by a full scan filtered to it — the
+/// same answer, never a subset cut before ranking.
+pub(crate) async fn rank_within(
+    knowledge: &brain_store::Knowledge,
+    query_dense: &[f32],
+    selected: &[String],
+    prefilter_max: usize,
+) -> Result<Vec<StateHit>> {
+    if selected.len() <= prefilter_max {
+        return Ok(knowledge
+            .search_state(query_dense, WHERE_K, Some(selected))
+            .await?);
+    }
+    let keep: std::collections::HashSet<&str> = selected.iter().map(String::as_str).collect();
+    let all = knowledge.state_count().await?;
+    Ok(knowledge
+        .search_state(query_dense, all, None)
+        .await?
+        .into_iter()
+        .filter(|h| keep.contains(h.row_ref.as_str()))
+        .take(WHERE_K)
+        .collect())
+}
 
 /// How a row candidate was found: through its projection (the vector
 /// space found it) or selected exactly by `where` (no embedding involved).
@@ -187,21 +215,25 @@ impl Bridge for RowBridge {
             return Ok(vec![]);
         }
         // A `where` narrows the SQL side BEFORE it joins the pool: the
-        // projection search runs only over the selected rows (§8.3).
-        let within: Option<Vec<String>> = match &spec.rows {
-            Some(q) => match brain.partition.select_rows(q, WHERE_MAX_ROWS)? {
-                Some(rows) => Some(rows.into_iter().map(|m| m.row_ref).collect()),
-                None => return Ok(vec![]),
-            },
-            None => None,
+        // projection search ranks only the selected rows (§8.3) — all of
+        // them, however many.
+        let hits = match &spec.rows {
+            None => {
+                brain
+                    .knowledge
+                    .search_state(query_dense, STATE_K, None)
+                    .await?
+            }
+            Some(q) => {
+                let Some(rows) = brain.partition.select_rows(q, None)? else {
+                    return Ok(vec![]);
+                };
+                let selected: Vec<String> = rows.into_iter().map(|m| m.row_ref).collect();
+                rank_within(brain.knowledge, query_dense, &selected, PREFILTER_MAX).await?
+            }
         };
-        let k = if within.is_some() { WHERE_K } else { STATE_K };
         let mut out = Vec::new();
-        for hit in brain
-            .knowledge
-            .search_state(query_dense, k, within.as_deref())
-            .await?
-        {
+        for hit in hits {
             let Ok(pointer) = Pointer::from_row_ref(brain.brain.clone(), &hit.row_ref) else {
                 tracing::warn!(row_ref = %hit.row_ref, "skipping projection with an unparseable row_ref");
                 continue;

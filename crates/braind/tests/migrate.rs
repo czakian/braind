@@ -152,6 +152,16 @@ async fn v0_brains_import_as_entities_with_aliases_and_canonical_links() {
         "ship the unit",
         2,
     );
+    // A chunk-range citation of the superseded id, as v0 never wrote but
+    // a v1-era record carried back could: it must land canonical, on the
+    // head, with its range.
+    plan.evidence.push(Evidence {
+        etype: EvidenceType::Record,
+        reference: format!("alpha:{}#0-0", old.id),
+        note: None,
+        expect: None,
+        interactive_ok: false,
+    });
     plan.links = vec![
         Link {
             rel: LinkRel::Requires,
@@ -184,6 +194,11 @@ async fn v0_brains_import_as_entities_with_aliases_and_canonical_links() {
         from: v0.path().to_path_buf(),
         ..Default::default()
     };
+    // Debris of a crashed earlier run in staging: never visible, cleared
+    // by the rerun.
+    let debris = home.path().join(braind::migrate::STAGING).join("alpha");
+    std::fs::create_dir_all(&debris).unwrap();
+    std::fs::write(debris.join("state.sqlite"), "half a partition").unwrap();
 
     // A dry run plans and writes nothing.
     let planned = migrate(
@@ -199,6 +214,10 @@ async fn v0_brains_import_as_entities_with_aliases_and_canonical_links() {
 
     let reports = migrate(&s, &opts).await.unwrap();
     assert_eq!(planned, reports, "the dry run reports what the run does");
+    assert!(
+        !home.path().join(braind::migrate::STAGING).exists(),
+        "staging is gone once every brain moved in"
+    );
     let alpha = &reports[0];
     assert_eq!((alpha.v0.as_str(), alpha.v1.as_str()), ("alpha", "alpha"));
     assert_eq!(
@@ -281,6 +300,17 @@ async fn v0_brains_import_as_entities_with_aliases_and_canonical_links() {
         json!(["requires", format!("tester/testhost/alpha:{}", new.id)])
     );
     assert_eq!(links[1][0], "see_also");
+    let ev = call(
+        &s,
+        "think",
+        json!({ "ref": format!("plan/beta:{}", plan.id), "view": "evidence" }),
+    )
+    .await;
+    assert_eq!(
+        ev["evidence"][1]["ref"],
+        format!("tester/testhost/alpha:{}#0-0", new.id),
+        "{ev}"
+    );
     // The edge lives in the citing brain's derived index.
     let b = s
         .brain(&BrainName::parse("plan/beta").unwrap())
@@ -290,7 +320,14 @@ async fn v0_brains_import_as_entities_with_aliases_and_canonical_links() {
         .partition
         .backlinks(&format!("tester/testhost/alpha:{}", new.id))
         .unwrap();
-    assert_eq!(backlinks, [(plan.id.to_string(), "requires".to_string())]);
+    // The link, and the rewritten citation as a `cites` edge.
+    assert_eq!(
+        backlinks,
+        [
+            (plan.id.to_string(), "cites".to_string()),
+            (plan.id.to_string(), "requires".to_string())
+        ]
+    );
 
     // Importing again refuses rather than duplicating.
     let err = migrate(&s, &opts).await.unwrap_err();

@@ -174,3 +174,70 @@ async fn an_interrupted_swap_is_refused_at_open_and_finished_by_a_rerun() {
     .await;
     assert_eq!(page["results"][0]["title"], "kept");
 }
+
+/// A dense embedder that fails every document: the write path tolerates
+/// it (chunks land without vectors), a rebuild must refuse it.
+struct NoDocs(HashEmbedder);
+
+#[async_trait::async_trait]
+impl brain_embed::Embedder for NoDocs {
+    fn id(&self) -> &brain_embed::ModelId {
+        brain_embed::Embedder::id(&self.0)
+    }
+    fn dim(&self) -> usize {
+        self.0.dim()
+    }
+    async fn embed_docs(&self, _: &[String]) -> brain_embed::Result<Vec<Vec<f32>>> {
+        Err(brain_embed::EmbedError::Backend("encoder down".into()))
+    }
+    async fn embed_query(&self, text: &str) -> brain_embed::Result<Vec<f32>> {
+        self.0.embed_query(text).await
+    }
+}
+
+#[tokio::test]
+async fn a_rebuild_whose_embeddings_fail_leaves_the_live_tables_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let name = BrainName::parse("y").unwrap();
+    {
+        let s = state(home.path(), 64);
+        call(
+            &s,
+            "attach",
+            json!({ "brains": ["y"], "create": true, "write": "y" }),
+        )
+        .await;
+        call(
+            &s,
+            "learn",
+            json!({ "title": "kept", "kind": "fact", "body": "this stays searchable" }),
+        )
+        .await;
+    }
+    let broken = {
+        let mut config = Config::default();
+        config.origin.user = Some("tester".into());
+        config.origin.host = Some("testhost".into());
+        let hash = Arc::new(HashEmbedder::new(32));
+        AppState::open(
+            BraindHome::new(home.path()),
+            config,
+            Arc::new(NoDocs(HashEmbedder::new(32))),
+            hash,
+        )
+        .unwrap()
+    };
+    let err = reembed(&broken, &name).await.unwrap_err();
+    assert!(err.contains("could not be embedded"), "{err}");
+    let dir = home.path().join("brains/y");
+    assert!(!dir.join(REEMBED_NEW).exists() && !dir.join(REEMBED_OLD).exists());
+    // The partition is exactly as it was: the old model still serves it.
+    let s = state(home.path(), 64);
+    let page = call(
+        &s,
+        "think",
+        json!({ "query": "stays searchable", "brains": ["y"] }),
+    )
+    .await;
+    assert_eq!(page["results"][0]["title"], "kept");
+}

@@ -165,7 +165,8 @@ impl Envelope {
                 error,
                 ..
             } => {
-                est_tokens(&query.sql)
+                // The whole echoed query: its params ride every envelope.
+                est_tokens(&serde_json::to_string(query).unwrap_or_default())
                     + result.as_ref().map_or(0, |r| {
                         est_tokens(&serde_json::to_string(r).unwrap_or_default())
                     })

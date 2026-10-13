@@ -28,7 +28,8 @@ use std::path::{Path, PathBuf};
 use brain_core::record::{EvidenceType, Kind, Record};
 use brain_core::standards::{BODY_CAP_TOKENS, MIN_HASH_HEX};
 use brain_core::{chunk::est_tokens, BrainName, Pointer};
-use brain_store::RecordRow;
+use brain_store::partition::{LANCE_DIR, STATE_DB};
+use brain_store::{Knowledge, Manifest, Partition, RecordRow};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -39,6 +40,8 @@ use crate::tools::{build_chunk_rows, embed_chunks};
 /// personas held the always-in-scope corpus (§4).
 pub const DEFAULT_PINNED: &[&str] = &["toolbox", "personas"];
 pub const TAG_OVERSIZE: &str = "v0-oversize";
+/// Where brains are built before they move into `brains/`.
+pub const STAGING: &str = ".migrate-staging";
 pub const TAG_UNHASHED: &str = "v0-unhashed";
 
 #[derive(Debug, Clone, Default)]
@@ -267,6 +270,14 @@ fn chains(b: &V0Brain) -> Result<Vec<Vec<String>>, String> {
     Ok(out)
 }
 
+fn rm_dir(p: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    }
+}
+
 fn ts(t: chrono::DateTime<chrono::Utc>) -> String {
     t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
@@ -291,6 +302,57 @@ fn unhashed(r: &Record) -> bool {
 
 fn oversize(r: &Record) -> bool {
     r.kind != Kind::Source && est_tokens(&r.body) > BODY_CAP_TOKENS
+}
+
+/// The v1 name of a v0 brain, through `--rename` or the default mapping.
+fn v1_name(v0: &str, renames: &HashMap<String, String>) -> Option<BrainName> {
+    let target = renames.get(v0).cloned().unwrap_or_else(|| default_name(v0));
+    BrainName::parse(&target).ok()
+}
+
+/// `record` evidence rewritten exactly as links are (§2: persisted
+/// canonically): its brain through the name mapping, its entity through
+/// the chain table, the shape (chunk range, row) kept. Anything that does
+/// not parse as a pointer is carried verbatim.
+fn rewrite_evidence(
+    evidence: &[brain_core::record::Evidence],
+    table: &HashMap<(String, String), (BrainName, String)>,
+    renames: &HashMap<String, String>,
+    origin: &brain_core::HostOrigin,
+) -> Vec<brain_core::record::Evidence> {
+    evidence
+        .iter()
+        .map(|e| {
+            let mut e = e.clone();
+            if e.etype != EvidenceType::Record {
+                return e;
+            }
+            let Ok(p) = Pointer::parse(&e.reference) else {
+                return e;
+            };
+            let v0_brain = p.brain().to_string();
+            let mapped = match &p {
+                Pointer::Record { entity, .. } | Pointer::Chunk { entity, .. } => table
+                    .get(&(v0_brain.clone(), entity.clone()))
+                    .map(|(b, head)| (b.clone(), Some(head.clone()))),
+                Pointer::Row { .. } => None,
+            }
+            .or_else(|| v1_name(&v0_brain, renames).map(|b| (b, None)));
+            let Some((brain, head)) = mapped else {
+                return e;
+            };
+            let Ok(canonical) = brain.canonical(origin) else {
+                return e;
+            };
+            let p = match (p, head) {
+                (Pointer::Record { .. }, Some(h)) => Pointer::record(canonical, h),
+                (Pointer::Chunk { range, .. }, Some(h)) => Pointer::chunk(canonical, h, range),
+                (other, _) => other.with_brain(canonical),
+            };
+            e.reference = p.to_string();
+            e
+        })
+        .collect()
 }
 
 /// Import v0 brains into the v1 home `state` serves. Runs standalone,
@@ -328,13 +390,13 @@ pub async fn migrate(state: &AppState, opts: &MigrateOptions) -> Result<Vec<Brai
         if !targets.insert(b.v1.clone()) {
             return Err(format!("two v0 brains map to {}: pass --rename", b.v1));
         }
-        if !opts.dry_run
-            && state
-                .catalog
-                .get(&b.v1)
-                .map_err(|e| e.to_string())?
-                .is_some()
-        {
+        let exists = state
+            .catalog
+            .get(&b.v1)
+            .map_err(|e| e.to_string())?
+            .is_some()
+            || state.home.brain_dir(&b.v1).join(STATE_DB).exists();
+        if !opts.dry_run && exists {
             return Err(format!(
                 "v1 brain {} already exists (imported before?): delete it or --rename {}=<other>",
                 b.v1, b.name
@@ -394,20 +456,33 @@ pub async fn migrate(state: &AppState, opts: &MigrateOptions) -> Result<Vec<Brai
             oversize: b.records.values().filter(|r| oversize(r)).count(),
             unhashed: b.records.values().filter(|r| unhashed(r)).count(),
         };
+        // Each brain is built in STAGING, outside `brains/` (so neither the
+        // catalog nor the daemon can see it), and moved into place only
+        // once every version, tombstone and alias has landed: an
+        // interrupted import is invisible and its rerun starts clean.
+        let stage_dir = state.home.root().join(STAGING).join(b.v1.rel_path());
         let open = if opts.dry_run {
             None
         } else {
-            let brain = state
-                .create_brain(&b.v1, &description)
+            rm_dir(&stage_dir)?;
+            let id = state.embedder.id();
+            let manifest = Manifest {
+                brain: b.v1.clone(),
+                description: description.clone(),
+                origin: state.origin.clone(),
+                model: id.model.clone(),
+                model_revision: id.revision.clone(),
+                model_dim: id.dim,
+                pinned: is_pinned,
+                default_window_days: None,
+                created_at: chrono::Utc::now(),
+            };
+            let partition = Partition::create(&stage_dir, &manifest)
+                .map_err(|e| format!("stage {}: {e}", b.v1))?;
+            let knowledge = Knowledge::open_or_create(&partition.lance_dir(), id.dim)
                 .await
-                .map_err(|e| format!("create {}: {e}", b.v1))?;
-            if is_pinned {
-                brain
-                    .partition
-                    .set_pinned(true)
-                    .map_err(|e| e.to_string())?;
-            }
-            Some(brain)
+                .map_err(|e| format!("stage {}: {e}", b.v1))?;
+            Some((partition, knowledge))
         };
         for chain in cs {
             let head = chain.last().expect("non-empty");
@@ -426,13 +501,9 @@ pub async fn migrate(state: &AppState, opts: &MigrateOptions) -> Result<Vec<Brai
                         Some((v1, head)) => (v1.clone(), head.clone()),
                         None => {
                             report.links_unresolved += 1;
-                            let target = renames
-                                .get(&l.to.brain)
-                                .cloned()
-                                .unwrap_or_else(|| default_name(&l.to.brain));
-                            match BrainName::parse(&target) {
-                                Ok(n) => (n, l.to.record.to_string()),
-                                Err(_) => continue,
+                            match v1_name(&l.to.brain, &renames) {
+                                Some(n) => (n, l.to.record.to_string()),
+                                None => continue,
                             }
                         }
                     };
@@ -464,7 +535,13 @@ pub async fn migrate(state: &AppState, opts: &MigrateOptions) -> Result<Vec<Brai
                     tags,
                     confidence: r.confidence.clamp(0.0, 1.0),
                     needs_evidence: !r.kind.evidence_satisfied(&r.evidence),
-                    evidence: serde_json::to_string(&r.evidence).map_err(|e| e.to_string())?,
+                    evidence: serde_json::to_string(&rewrite_evidence(
+                        &r.evidence,
+                        &table,
+                        &renames,
+                        &state.origin,
+                    ))
+                    .map_err(|e| e.to_string())?,
                     links,
                     origin: origin.to_string(),
                     tombstone: false,
@@ -483,7 +560,9 @@ pub async fn migrate(state: &AppState, opts: &MigrateOptions) -> Result<Vec<Brai
                 // history, and a tombstoned head carries no chunks at all.
                 let live_head = is_head && !r.tombstone;
                 report.versions += 1;
-                let Some(brain) = &open else { continue };
+                let Some((partition, knowledge)) = &open else {
+                    continue;
+                };
                 let chunks = if live_head {
                     let embedded = embed_chunks(state, &row.title, &row.body, r.kind)
                         .await
@@ -501,18 +580,17 @@ pub async fn migrate(state: &AppState, opts: &MigrateOptions) -> Result<Vec<Brai
                     t.reason = Some(format!("tombstoned in v0 {}:{member}", b.name));
                     tomb = Some(t);
                 }
-                brain_store::publish(&brain.partition, &brain.knowledge, row, chunks)
+                brain_store::publish(partition, knowledge, row, chunks)
                     .await
                     .map_err(|e| format!("{}: publish {member}: {e}", b.v1))?;
                 if let Some(t) = tomb {
                     report.versions += 1;
-                    brain_store::publish(&brain.partition, &brain.knowledge, t, vec![])
+                    brain_store::publish(partition, knowledge, t, vec![])
                         .await
                         .map_err(|e| format!("{}: tombstone {member}: {e}", b.v1))?;
                 }
                 if !is_head {
-                    brain
-                        .partition
+                    partition
                         .add_alias(member, head)
                         .map_err(|e| e.to_string())?;
                 }
@@ -524,13 +602,35 @@ pub async fn migrate(state: &AppState, opts: &MigrateOptions) -> Result<Vec<Brai
                 }
             }
         }
+        if let Some((partition, knowledge)) = open {
+            // Close the handles (SQLite folds its WAL on the last close),
+            // then move the finished partition in and register it.
+            drop(knowledge);
+            drop(partition);
+            let target = state.home.brain_dir(&b.v1);
+            std::fs::create_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+            for entry in [
+                STATE_DB.to_string(),
+                format!("{STATE_DB}-wal"),
+                format!("{STATE_DB}-shm"),
+                LANCE_DIR.to_string(),
+            ] {
+                let from = stage_dir.join(&entry);
+                if from.exists() {
+                    std::fs::rename(&from, target.join(&entry))
+                        .map_err(|e| format!("move {} into place: {e}", from.display()))?;
+                }
+            }
+            rm_dir(&stage_dir)?;
+            state
+                .catalog
+                .rescan(&state.home.brains_dir())
+                .map_err(|e| e.to_string())?;
+        }
         reports.push(report);
     }
     if !opts.dry_run {
-        state
-            .catalog
-            .rescan(&state.home.brains_dir())
-            .map_err(|e| e.to_string())?;
+        rm_dir(&state.home.root().join(STAGING))?;
     }
     Ok(reports)
 }

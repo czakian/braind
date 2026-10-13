@@ -961,6 +961,11 @@ impl Knowledge {
         Ok(())
     }
 
+    /// How many rows the projection index holds.
+    pub async fn state_count(&self) -> Result<usize> {
+        Ok(self.state_index.count_rows(None).await?)
+    }
+
     pub async fn delete_state_projection(&self, row_ref: &str) -> Result<()> {
         self.state_index
             .delete(format!("row_ref = '{}'", escape_literal(row_ref)?).as_str())

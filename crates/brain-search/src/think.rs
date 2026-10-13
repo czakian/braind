@@ -16,7 +16,7 @@ use brain_embed::{Embedder, LateInteractionEncoder, NaiveMaxSim, Reranker, Token
 use brain_store::{Knowledge, Partition, RowQuery, SearchSpec};
 
 use crate::bridge::{bridges, Bridge, Found, Space, ViewRunner, ROW_BRIDGE};
-use crate::bridges::row::{RowFound, WHERE_MAX_ROWS};
+use crate::bridges::row::RowFound;
 use crate::envelope::{FocusReport, ThinkResponse};
 use crate::error::{invalid, Result};
 
@@ -119,6 +119,27 @@ pub async fn think(
         return Err(invalid(
             "where selects rows; kind / topics / tags / min_confidence select records — pass one or the other",
         ));
+    }
+    // A collection must be declared somewhere in the searched space, in
+    // either mode: adding text to a misspelled collection must not turn a
+    // refusal into an apparently empty answer.
+    if let Some(rows) = &args.rows {
+        if rows.collection != brain_store::collections::ITEMS && !stores.is_empty() {
+            let mut declared = false;
+            for s in stores {
+                declared |= s
+                    .partition
+                    .collections()
+                    .schema(&rows.collection)?
+                    .is_some();
+            }
+            if !declared {
+                return Err(invalid(format!(
+                    "no collection {:?} in any searched brain",
+                    rows.collection
+                )));
+            }
+        }
     }
     let (candidates, ranked) = if args.query.trim().is_empty() {
         let Some(rows) = &args.rows else {
@@ -223,23 +244,20 @@ fn exact_candidates(
     rows: &brain_store::RowQuery,
     args: &ThinkArgs,
 ) -> Result<(Vec<Candidate>, Vec<usize>)> {
-    let reach = (args.offset + args.n.unwrap_or(DEFAULT_N).max(1) + 1).min(WHERE_MAX_ROWS);
+    // Each partition contributes what the page could reach: its newest
+    // `offset + n + 1` rows cover any merged page at that offset.
+    let reach = args
+        .offset
+        .saturating_add(args.n.unwrap_or(DEFAULT_N).max(1))
+        .saturating_add(1);
     let mut selected = Vec::new();
-    let mut declared_anywhere = false;
     for (brain_idx, store) in stores.iter().enumerate() {
-        let Some(matches) = store.partition.select_rows(rows, reach)? else {
+        let Some(matches) = store.partition.select_rows(rows, Some(reach))? else {
             continue;
         };
-        declared_anywhere = true;
         for m in matches {
             selected.push((brain_idx, m));
         }
-    }
-    if !declared_anywhere && !stores.is_empty() {
-        return Err(invalid(format!(
-            "no collection {:?} in any searched brain",
-            rows.collection
-        )));
     }
     selected.sort_by(|(ba, a), (bb, b)| {
         b.updated_at
@@ -1068,6 +1086,133 @@ mod tests {
             "an attached-but-irrelevant brain must truncate out of the global pool"
         );
         assert!(!resp.coverage.contains_key(&n("bb")));
+    }
+
+    /// `where` alone pages through EVERY match: no per-partition cap ends
+    /// the listing early or reports it complete.
+    #[tokio::test]
+    async fn exact_where_pages_past_a_thousand_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        for i in 0..1005 {
+            p.ledger()
+                .add(
+                    &brain_store::NewItem {
+                        item_type: "task".into(),
+                        title: format!("task {i}"),
+                        ..Default::default()
+                    },
+                    "t",
+                )
+                .unwrap();
+        }
+        let stores = [store(&p, &k)];
+        let page = |offset: usize, n: usize| ThinkArgs {
+            n: Some(n),
+            offset,
+            budget_tokens: Some(1_000_000),
+            rows: Some(RowQuery {
+                collection: "items".into(),
+                filters: vec![],
+                ready: false,
+            }),
+            ..Default::default()
+        };
+        let near_end = think(&stores, &e, &e, &AttachedViews(&stores), &page(995, 5))
+            .await
+            .unwrap();
+        assert_eq!(near_end.results.len(), 5);
+        assert!(near_end.truncated);
+        assert_eq!(near_end.next_offset, Some(1000));
+        let last = think(&stores, &e, &e, &AttachedViews(&stores), &page(1000, 10))
+            .await
+            .unwrap();
+        assert_eq!(last.results.len(), 5, "the five rows past 1000");
+        assert!(!last.truncated);
+    }
+
+    /// A selection too large to prefilter is ranked by a filtered full
+    /// scan — the same answer as the prefilter, never a subset.
+    #[tokio::test]
+    async fn large_where_selections_rank_the_whole_selection() {
+        use brain_store::StateRow;
+        let dir = tempfile::tempdir().unwrap();
+        let (_p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        let texts = [
+            "wire format frames",
+            "wire format for imports",
+            "lance schema columns",
+            "garden tomatoes",
+            "wire protocol keepalive",
+            "compaction of fragments",
+        ];
+        for (i, t) in texts.iter().enumerate() {
+            let dense = e.embed_docs(&[t.to_string()]).await.unwrap().remove(0);
+            k.upsert_state_projection(&StateRow {
+                row_ref: format!("items:{i}"),
+                text: t.to_string(),
+                dense: Some(dense),
+                colbert: None,
+                colbert_tokens: 0,
+                description_hash: crate::hash::content_hash(t),
+                embedded_at: now_ts(),
+            })
+            .await
+            .unwrap();
+        }
+        let q = e.embed_query("wire format").await.unwrap();
+        let selected: Vec<String> = [0, 1, 3, 4].iter().map(|i| format!("items:{i}")).collect();
+        let refs = |hits: Vec<brain_store::StateHit>| -> Vec<String> {
+            hits.into_iter().map(|h| h.row_ref).collect()
+        };
+        let prefiltered = refs(
+            crate::bridges::row::rank_within(&k, &q, &selected, 10)
+                .await
+                .unwrap(),
+        );
+        let scanned = refs(
+            crate::bridges::row::rank_within(&k, &q, &selected, 2)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(prefiltered, scanned);
+        assert_eq!(prefiltered.len(), 4, "only the selection: {prefiltered:?}");
+        assert!(!prefiltered.contains(&"items:2".to_string()));
+    }
+
+    /// A combined search refuses a collection no searched brain declares,
+    /// exactly as `where` alone does.
+    #[tokio::test]
+    async fn where_with_text_refuses_an_undeclared_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        let stores = [store(&p, &k)];
+        for query in ["", "anything at all"] {
+            let err = think(
+                &stores,
+                &e,
+                &e,
+                &AttachedViews(&stores),
+                &ThinkArgs {
+                    query: query.into(),
+                    rows: Some(RowQuery {
+                        collection: "nope".into(),
+                        filters: vec![],
+                        ready: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("no collection"),
+                "{query:?}: {err}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -588,7 +588,7 @@ hit is a paragraph or a row.
 | tool | shape | semantics |
 |---|---|---|
 | `braind:think` | **search** `{query?, where?, brains?, n?, filter?: {kind, topics, tags, min_confidence, window}, budget_tokens?, offset?, focus?}` · **follow** `{ref, view?, before?, after?, budget_tokens?, offset?}` | one verb, two modes. *Search* is the **unified query surface** (§8.3): `query` alone ranks semantically over the merged space (records + projected rows); `where` alone is an exact query over the ledger/collections with no embedding involved; both together intersect — the filter narrows the SQL side before it joins the candidate pool, the text ranks it. Every envelope says which index answered it. `where` is `{collection?, filters?, ready?}` and selects rows only (§8.3). Envelopes for `view` hits (`source: view`) carry the query and a live **`result`** backfilled at assembly. *Follow* is progressive disclosure of one pointer, dispatched on its type — and for a record on its kind: `result` (default) · `record` · `evidence` · `chain` for view records; `record` · `evidence` · `chain` for records; **`outline`** (breadcrumb tree with chunk ranges and token counts, no bodies) · **`context`** (the chunk ± `before`/`after` neighbors in document order) · **`section`** (every chunk under one breadcrumb, cursor-paged) for chunks (§8.5); `row` for ledger rows and documents (live). Every follow reports its token cost and stops at the budget |
-| `braind:learn` | `{brain?, title, body, kind, topics?, tags?, evidence?, links?, confidence?, tier?, strict?, query?}` | version 1 of a new entity; title dup-gated against current versions; `brain` defaults to the session's write target and **refuses** when neither is set. Enforces the data standards (§8.4): body cap for non-source kinds, `record` evidence must resolve, `strict` turns the evidence-contract flag into a refusal. `kind: view` requires `query` (`{brain?, sql, params?}`), every other kind refuses one, and the query must run when learned; stored canonically (§8.3) |
+| `braind:learn` | `{brain?, title, body, kind, topics?, tags?, evidence?, links?, confidence?, tier?, strict?, query?}` | version 1 of a new entity; title dup-gated against current versions (the refusal names the holder as `(ref: …)`, so a caller relearns it without searching); `brain` defaults to the session's write target and **refuses** when neither is set. Enforces the data standards (§8.4): body cap for non-source kinds, `record` evidence must resolve, `strict` turns the evidence-contract flag into a refusal. `kind: view` requires `query` (`{brain?, sql, params?}`), every other kind refuses one, and the query must run when learned; stored canonically (§8.3) |
 | `braind:relearn` | `{ref, changes?, reason?, outcome?}` | `changes` + `reason` appends a revision (newest wins — no patch/supersede split); `outcome` alone (`used` \| `misleading` \| `stale`) appends a feedback event; both at once is refused. A revision inherits the current version's evidence, which must PARSE — a malformed stored blob refuses (`changes.evidence` is the repair path), never launders into "no evidence" |
 | `braind:forget` | `{ref, reason, hard?}` | appends a tombstone version; `hard` records a durable drop intent (`pending_hard_forgets`) **before** the tombstone publishes — a crash between the two can only leave an intent on a live entity, which heal rolls back, never acts on; a failed publish rolls it back inline. `hard` on an already-tombstoned entity is the retry path (marks the intent, reports `already_tombstoned`); a soft forget on one refuses. Compaction performs the physical drop and clears the intent |
 
@@ -639,7 +639,11 @@ was declared by the architect so there is nothing to translate.
 default — fields `id`, `item_type`, `title`, `status`, `priority`,
 `created_at`, `updated_at`; `ready` is the derived frontier) or a declared
 collection (its declared fields), with the same closed op vocabulary as
-`state list`. A `where` selects **rows only**: records cannot satisfy a
+`state list`. `where` alone pages through every match (each partition
+contributes the rows the page can reach, no cap). With a query, the whole
+selection is ranked: up to 1,000 rows ride the projection search as an
+`IN` prefilter, a larger selection is ranked by a full scan of the
+projections filtered to it — never cut to a subset before ranking. A `where` selects **rows only**: records cannot satisfy a
 row filter, exactly as rows cannot satisfy a record filter, so `where`
 alongside `kind`/`topics`/`tags`/`min_confidence`/`window` refuses. A
 collection declared in some attached brains is searched in those; one
@@ -668,9 +672,12 @@ to 100 rows under the follow budget, and `braind:query` is the full
 surface. The query names its partition (default: the view's own) and runs
 there **whether or not it is attached**: the access was configured when
 the view was learned (§9's driver model). `learn {kind: view}` requires a
-`query`, every other kind refuses one, and the query must actually run at
-learn and relearn time — a descriptor that never reads is refused, not
-discovered broken at think. A view whose partition is later deleted, or
+`query` (params at most 32 scalars and 4 KiB in all — every envelope
+echoes them, and the envelope's cost counts the whole echoed query), every
+other kind refuses one, and the query must actually run at learn and at
+every relearn — a body-only revision re-checks the inherited query, with
+`changes.query` as the repair path — so a descriptor that never reads is
+refused, not discovered broken at think. A view whose partition is later deleted, or
 whose schema moved on, still assembles, with an `error` instead of a
 `result`. `state declare` and plan creation (a ledger's **first** item)
 **auto-generate** a descriptor — seed tier (windows never age it out),
@@ -982,12 +989,19 @@ and `brain-embed` unchanged; `braind` reborn as the thin daemon binary.
    predate the data standards as they are — tagged `v0-oversize` /
    `v0-unhashed` for a later relearn pass, never refused (the onyx v0
    home: 482 bodies over the cap, 2,737 unhashed file citations).
+   Each brain is built in `.migrate-staging/` under the home — invisible
+   to the catalog and the daemon — and moved into `brains/` only once
+   complete, so an interrupted import leaves nothing half-visible and its
+   rerun starts clean; `record` evidence is rewritten through the same
+   mapping as links, to canonical pointers.
    `--dry-run` plans against a throwaway home (safe while a daemon runs);
    on onyx it plans 13 brains, 2,405 records → 2,366 entities, 0
    unresolved links. **reembed** rebuilds beside the live tables and swaps
    by renames (`knowledge.lance.reembed-new` / `-old`); every interrupted
    state resumes on rerun, and the daemon refuses a partition caught
-   mid-swap. **corpus import** reads markdown with a closed frontmatter
+   mid-swap; a rebuild in which any current record fails to embed is
+   refused before the swap (the write path tolerates a vectorless chunk,
+   a rebuild must not trade a working index for one). **corpus import** reads markdown with a closed frontmatter
    (title, kind, topics, tags, tier, confidence, summary, evidence; v0's
    requires/see_also/role_type ignored), learns strict with a
    `path@sha256` file citation, and runs the blueprint for a file over
@@ -995,9 +1009,11 @@ and `brain-embed` unchanged; `braind` reborn as the thin daemon binary.
    record of its kind, grounded on the source's chunk range. The nine
    procedures ship in `seeds/braind/` (a skill owes a runnable command, so
    each cites the wire call it turns on). **install.sh** builds candle
-   (CUDA when present), installs a marked binary and systemd user unit,
-   and refuses to replace an unmarked binary or unit, a home holding v0
-   brains, or a busy port. Deferred to P7: importing `personas/` — the v0
+   (CUDA when present), installs a marked binary and systemd user unit
+   (paths made absolute and quoted), adopts the port of a kept
+   `config.toml` and refuses a contradicting `--port`, and refuses to
+   replace an unmarked binary or unit, a home holding v0 brains, or a
+   busy port. Deferred to P7: importing `personas/` — the v0
    text names retired verbs (`list_brains`, `suggest_brains`) and
    plan-as-brain, so it is rewritten for v1 first; the v0 `skills/`
    playbooks are superseded by `seeds/braind`.)*

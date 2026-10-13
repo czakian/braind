@@ -4,7 +4,6 @@
 //! ledger or a collection comes into being — so "/think what is the state
 //! of plan/foo" works on day one, before anyone writes a view by hand.
 
-use brain_core::chunk::est_tokens;
 use brain_core::standards::BODY_CAP_TOKENS;
 use brain_core::ViewQuery;
 use brain_search::ViewRunner;
@@ -105,7 +104,7 @@ async fn publish_descriptor(
     query: ViewQuery,
 ) -> &'static str {
     let attempt = async {
-        if super::learn::title_is_taken(brain, &title).await? {
+        if super::learn::title_holder(brain, &title).await?.is_some() {
             return Ok("exists");
         }
         let stored = stored_view_query(state, &brain.name, &query).await?;
@@ -145,21 +144,22 @@ async fn publish_descriptor(
     }
 }
 
-/// Keep a generated body inside the data-standards cap by trimming the
-/// caller-supplied prose (a collection description can be long).
-fn within_cap(head: &str, prose: &str, tail: &str) -> String {
-    let mut prose = prose.trim().to_string();
-    loop {
-        let body = format!("{head}{prose}{tail}");
-        if est_tokens(&body) <= BODY_CAP_TOKENS || prose.is_empty() {
-            return body;
-        }
-        let keep = prose.chars().count() * 3 / 4;
-        prose = format!("{}…", prose.chars().take(keep).collect::<String>());
-        if keep == 0 {
-            prose.clear();
-        }
-    }
+/// Fit `head + prose + tail` inside the data-standards cap with ONE cut:
+/// the prose gets whatever room the fixed text leaves (`est_tokens` is
+/// chars / 4, rounded up, so the cap is `BODY_CAP_TOKENS * 4` chars).
+/// `None` when the fixed text alone does not fit — the caller shortens it.
+fn within_cap(head: &str, prose: &str, tail: &str) -> Option<String> {
+    let fixed = head.chars().count() + tail.chars().count();
+    let room = (BODY_CAP_TOKENS * 4).checked_sub(fixed)?;
+    let prose = prose.trim();
+    let prose = if prose.chars().count() <= room {
+        prose.to_string()
+    } else if room == 0 {
+        String::new()
+    } else {
+        format!("{}…", prose.chars().take(room - 1).collect::<String>())
+    };
+    Some(format!("{head}{prose}{tail}"))
 }
 
 /// The descriptor of a brain's ledger, generated with its first item.
@@ -197,7 +197,6 @@ pub(super) async fn describe_collection(
     let fields: Vec<String> = schema
         .fields
         .iter()
-        .take(24)
         .map(|f| {
             let mut traits = vec![format!("{:?}", f.kind).to_lowercase()];
             if f.indexed {
@@ -209,20 +208,27 @@ pub(super) async fn describe_collection(
             format!("{} ({})", f.name, traits.join(", "))
         })
         .collect();
-    let more = if schema.fields.len() > fields.len() {
-        ", …"
-    } else {
-        ""
-    };
     let head = format!("The {collection} collection in brain {name}: ");
-    let tail = format!(
-        "\n\nDocuments are keyed by `key`; fields: {}{more}. This view's query lists the current \
-         documents, newest first. Read one with think {{ref: \"{name}:{collection}:<key>\"}}; filter \
-         with state {{op: list, collection: \"{collection}\", where}} or think {{where: \
-         {{collection: \"{collection}\"}}}}; anything else with braind:query.",
-        fields.join(", ")
-    );
-    let body = within_cap(&head, description, &tail);
+    let tail = |listed: usize| {
+        let more = if listed < fields.len() { ", …" } else { "" };
+        format!(
+            "\n\nDocuments are keyed by `key`; fields: {}{more}. This view's query lists the current \
+             documents, newest first. Read one with think {{ref: \"{name}:{collection}:<key>\"}}; filter \
+             with state {{op: list, collection: \"{collection}\", where}} or think {{where: \
+             {{collection: \"{collection}\"}}}}; anything else with braind:query.",
+            fields[..listed].join(", ")
+        )
+    };
+    // List as many fields as fit beside the fixed text; the description
+    // takes the room that is left. Listing none always fits: names are
+    // bounded segments.
+    let Some(body) = (0..=fields.len())
+        .rev()
+        .find_map(|listed| within_cap(&head, description, &tail(listed)))
+    else {
+        tracing::warn!(brain = %name, collection, "descriptor text does not fit the body cap");
+        return "failed";
+    };
     // Names are validated segments: safe to inline as JSON paths and
     // quoted aliases. Text fields can be long, so the preview shows the
     // short-valued fields — or, failing those, the start of one text.
@@ -256,4 +262,27 @@ pub(super) async fn describe_collection(
     };
     let title = format!("{collection} collection of {name}");
     publish_descriptor(state, brain, title, body, query).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brain_core::chunk::est_tokens;
+
+    #[test]
+    fn a_generated_body_fits_the_cap_in_one_cut() {
+        let cap = BODY_CAP_TOKENS * 4;
+        let fits = within_cap("head ", "short prose", " tail").unwrap();
+        assert_eq!(fits, "head short prose tail");
+        // Long prose is cut to the room the fixed text leaves.
+        let long = "x".repeat(cap * 3);
+        let cut = within_cap("head ", &long, " tail").unwrap();
+        assert!(est_tokens(&cut) <= BODY_CAP_TOKENS, "{}", est_tokens(&cut));
+        assert!(cut.contains('…'));
+        // Fixed text past the cap is the caller's to shorten — never a
+        // loop that cannot make progress.
+        assert!(within_cap(&"h".repeat(cap), "p", "t").is_none());
+        let exact = within_cap(&"h".repeat(cap - 1), "prose", "t").unwrap();
+        assert_eq!(exact.chars().count(), cap);
+    }
 }

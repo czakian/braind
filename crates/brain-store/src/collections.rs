@@ -287,10 +287,10 @@ pub struct RowMatch {
 
 impl Partition {
     /// The rows a selection matches in this partition, newest first (ties
-    /// by key), at most `limit`. `Ok(None)` when the collection is not
-    /// declared here — a merged space may hold it in some brains only.
-    /// Unknown fields and vocabulary refuse.
-    pub fn select_rows(&self, q: &RowQuery, limit: usize) -> Result<Option<Vec<RowMatch>>> {
+    /// by key), at most `limit` (`None`: all of them). `Ok(None)` when the
+    /// collection is not declared here — a merged space may hold it in
+    /// some brains only. Unknown fields and vocabulary refuse.
+    pub fn select_rows(&self, q: &RowQuery, limit: Option<usize>) -> Result<Option<Vec<RowMatch>>> {
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         let mut sql;
         if q.collection == ITEMS {
@@ -342,7 +342,10 @@ impl Partition {
             }
             sql.push_str(" ORDER BY updated_at DESC, key DESC LIMIT ?");
         }
-        args.push(Box::new(limit.max(1) as i64));
+        // SQLite reads a negative LIMIT as "no limit".
+        args.push(Box::new(
+            limit.map_or(-1, |l| i64::try_from(l.max(1)).unwrap_or(i64::MAX)),
+        ));
         let conn = self.conn();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(
@@ -633,7 +636,7 @@ mod tests {
             value,
         };
         let refs = |q: &RowQuery| -> Vec<String> {
-            p.select_rows(q, 10)
+            p.select_rows(q, Some(10))
                 .unwrap()
                 .unwrap()
                 .into_iter()
@@ -685,7 +688,7 @@ mod tests {
                 filters: vec![bad],
                 ..all.clone()
             };
-            assert!(p.select_rows(&q, 10).is_err());
+            assert!(p.select_rows(&q, Some(10)).is_err());
         }
         // A literal-substring contains over the title.
         let wire = RowQuery {
@@ -700,7 +703,7 @@ mod tests {
             filters: vec![],
             ready: false,
         };
-        assert_eq!(p.select_rows(&undeclared, 10).unwrap(), None);
+        assert_eq!(p.select_rows(&undeclared, Some(10)).unwrap(), None);
         let c = p.collections();
         c.declare("decisions", &decisions(), "").unwrap();
         c.put(
@@ -726,12 +729,12 @@ mod tests {
             filters: vec![f("owner", FilterOp::Eq, json!("x"))],
             ..undeclared.clone()
         };
-        assert!(p.select_rows(&unknown, 10).is_err());
+        assert!(p.select_rows(&unknown, Some(10)).is_err());
         let ready_doc = RowQuery {
             ready: true,
             ..undeclared
         };
-        assert!(p.select_rows(&ready_doc, 10).is_err());
+        assert!(p.select_rows(&ready_doc, Some(10)).is_err());
     }
 
     #[test]

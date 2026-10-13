@@ -29,12 +29,12 @@ NAME=braind
 HOME_DIR="$HOME/.braind"
 PORT=27246
 PREFIX="$HOME/.local"
-GPU=auto START=0 SEED=0 REPLACE=0 DRY=0
+GPU=auto START=0 SEED=0 REPLACE=0 DRY=0 PORT_SET=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) NAME="$2"; shift 2 ;;
     --home) HOME_DIR="$2"; shift 2 ;;
-    --port) PORT="$2"; shift 2 ;;
+    --port) PORT="$2"; PORT_SET=1; shift 2 ;;
     --prefix) PREFIX="$2"; shift 2 ;;
     --cpu) GPU=0; shift ;;
     --start) START=1; shift ;;
@@ -47,6 +47,27 @@ while [ $# -gt 0 ]; do
 done
 case "$NAME" in (*[!a-z0-9_-]*|'') echo "install: --name must be [a-z0-9_-]+" >&2; exit 2 ;; esac
 case "$PORT" in (*[!0-9]*|'') echo "install: --port must be a number" >&2; exit 2 ;; esac
+# The unit runs from no particular directory: every path must be absolute.
+# Characters systemd would reinterpret in Environment=/ExecStart= are
+# refused rather than escaped.
+HOME_DIR="$(realpath -m -- "$HOME_DIR")"
+PREFIX="$(realpath -m -- "$PREFIX")"
+for p in "$HOME_DIR" "$PREFIX"; do
+  case "$p" in
+    (*[\"%\$\\]*|*$'\n'*) echo "install: unsupported character in path $p (one of \" % \$ \\ or a newline)" >&2; exit 2 ;;
+  esac
+done
+# An existing config.toml is kept, so ITS port is the daemon's: adopt it,
+# and refuse a --port that contradicts it.
+if [ -f "$HOME_DIR/config.toml" ]; then
+  CFG_PORT="$(sed -n 's/^[[:space:]]*port[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)[[:space:]]*\(#.*\)\{0,1\}$/\1/p' "$HOME_DIR/config.toml" | head -1)"
+  CFG_PORT="${CFG_PORT:-27246}"
+  if [ "$PORT_SET" = 1 ] && [ "$CFG_PORT" != "$PORT" ]; then
+    echo "install: $HOME_DIR/config.toml sets port $CFG_PORT, not $PORT — edit the config or drop --port" >&2
+    exit 2
+  fi
+  PORT="$CFG_PORT"
+fi
 
 BIN="$PREFIX/bin"
 UNIT_DIR="$HOME/.config/systemd/user"
@@ -132,8 +153,8 @@ Description=braind v1 knowledge daemon ($NAME)
 After=network.target
 
 [Service]
-Environment=BRAIND_HOME=$HOME_DIR
-ExecStart=$BIN/$NAME serve
+Environment="BRAIND_HOME=$HOME_DIR"
+ExecStart="$BIN/$NAME" serve
 Restart=on-failure
 RestartSec=2
 

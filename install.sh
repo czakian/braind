@@ -6,7 +6,8 @@
 #     --name <n>      binary + unit name            (default braind)
 #     --home <dir>    BRAIND_HOME                   (default ~/.braind)
 #     --port <p>      loopback port                 (default 27246)
-#     --prefix <dir>  binaries land in <dir>/bin    (default ~/.local)
+#     --prefix <dir>  binaries land in <dir>/bin    (default ~/.local): the
+#                     daemon <name> and its auth helper <name>-auth-headers
 #     --cpu           skip GPU auto-detect: candle on CPU (same geometry, slower)
 #     --start         enable + start the unit and wait for health
 #     --seed          import seeds/braind into skills/braind and personas/ into personas
@@ -92,6 +93,9 @@ UNIT_DIR="$HOME/.config/systemd/user"
 UNIT="$UNIT_DIR/$NAME.service"
 MARKER="# installed by braind v1 install.sh"
 BIN_MARKER="$BIN/.$NAME.braind-v1"
+# The headersHelper a user-scope registration runs: installed beside the
+# binary so the registration outlives the source checkout.
+HELPER="$BIN/$NAME-auth-headers"
 
 say() { printf '\033[1m[braind install]\033[0m %s\n' "$*"; }
 die() { echo "install: $*" >&2; exit 1; }
@@ -100,6 +104,9 @@ run() { if [ "$DRY" = 1 ]; then echo "  would run: $*"; else "$@"; fi; }
 # --- refuse to clobber what this installer did not create ---------------
 if [ -e "$BIN/$NAME" ] && [ ! -e "$BIN_MARKER" ] && [ "$REPLACE" = 0 ]; then
   die "$BIN/$NAME exists and was not installed by this script (another braind?). Pick another --name, or pass --replace."
+fi
+if [ -e "$HELPER" ] && [ ! -e "$BIN_MARKER" ] && [ "$REPLACE" = 0 ]; then
+  die "$HELPER exists and was not installed by this script. Pick another --name, or pass --replace."
 fi
 if [ -e "$UNIT" ] && ! grep -qF "$MARKER" "$UNIT" && [ "$REPLACE" = 0 ]; then
   die "$UNIT exists and was not written by this script. Pick another --name, or pass --replace."
@@ -134,9 +141,10 @@ say "plan: $NAME → $BIN/$NAME, home $HOME_DIR, port $PORT, features $FEATURES"
 run cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p braind --features "$FEATURES"
 run mkdir -p "$BIN" "$HOME_DIR" "$UNIT_DIR"
 run install -m755 "$REPO_ROOT/target/release/braind" "$BIN/$NAME"
+run install -m755 "$REPO_ROOT/clients/claude-code/bin/braind-auth-headers.sh" "$HELPER"
 if [ "$DRY" = 0 ]; then
   git -C "$REPO_ROOT" rev-parse HEAD >"$BIN_MARKER" 2>/dev/null || date -u >"$BIN_MARKER"
-  say "installed $BIN/$NAME"
+  say "installed $BIN/$NAME and $HELPER"
 fi
 
 # --- config: written once, never overwritten ------------------------------
@@ -210,9 +218,9 @@ fi
 
 # headersHelper runs in a shell at connect time, so the token stays in the
 # home; every path is shell-quoted twice (inside the helper command, then
-# the JSON as one argument), so any repo or home path survives.
+# the JSON as one argument), so any prefix or home path survives.
 say "register with Claude Code (the token is read from $HOME_DIR at each connect, never stored):"
-python3 - "$NAME" "$PORT" "$HOME_DIR" "$REPO_ROOT/clients/claude-code/bin/braind-auth-headers.sh" <<'PY'
+python3 - "$NAME" "$PORT" "$HOME_DIR" "$HELPER" <<'PY'
 import json, shlex, sys
 name, port, home, helper = sys.argv[1:]
 spec = {

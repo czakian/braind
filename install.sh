@@ -61,8 +61,24 @@ done
 # An existing config.toml is kept, so ITS port is the daemon's: adopt it,
 # and refuse a --port that contradicts it.
 if [ -f "$HOME_DIR/config.toml" ]; then
-  CFG_PORT="$(sed -n 's/^[[:space:]]*port[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)[[:space:]]*\(#.*\)\{0,1\}$/\1/p' "$HOME_DIR/config.toml" | head -1)"
-  CFG_PORT="${CFG_PORT:-27246}"
+  # Read it as the daemon does (TOML, `[daemon] port`); a config that
+  # cannot be read that way is refused rather than guessed at.
+  CFG_PORT="$(python3 - "$HOME_DIR/config.toml" 2>&1 <<'PY'
+import sys
+try:
+    import tomllib
+except ImportError:
+    sys.exit("reading it needs python3 >= 3.11")
+try:
+    with open(sys.argv[1], "rb") as f:
+        port = tomllib.load(f).get("daemon", {}).get("port", 27246)
+except (OSError, tomllib.TOMLDecodeError, AttributeError) as e:
+    sys.exit(f"not readable as TOML ({e})")
+if type(port) is not int or not 0 < port < 65536:
+    sys.exit(f"[daemon] port = {port!r} is not a TCP port")
+print(port)
+PY
+)" || { echo "install: cannot take the port from $HOME_DIR/config.toml: $CFG_PORT" >&2; exit 2; }
   if [ "$PORT_SET" = 1 ] && [ "$CFG_PORT" != "$PORT" ]; then
     echo "install: $HOME_DIR/config.toml sets port $CFG_PORT, not $PORT — edit the config or drop --port" >&2
     exit 2

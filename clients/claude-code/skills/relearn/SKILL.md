@@ -1,6 +1,6 @@
 ---
 name: relearn
-description: Correct a record: a revision with a reason (missed something, hallucinated, reality changed), or an outcome report (used, misleading, stale).
+description: "Correct a record: a revision with a reason (missed something, hallucinated, reality changed), or an outcome report (used, misleading, stale)."
 allowed-tools: mcp__brains__think, mcp__brains__relearn, mcp__plugin_braind_brains__think, mcp__plugin_braind_brains__relearn
 ---
 

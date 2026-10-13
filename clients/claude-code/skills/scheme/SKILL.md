@@ -1,6 +1,6 @@
 ---
 name: scheme
-description: Build a plan bundle under plan/<name> as the architect: declare the exact-state schema, drive work through the ledger, distill on completion, then delete the bundle.
+description: "Build a plan bundle under plan/<name> as the architect: declare the exact-state schema, drive work through the ledger, distill on completion, then delete the bundle."
 allowed-tools: mcp__brains__attach, mcp__brains__state, mcp__brains__plan, mcp__brains__think, mcp__brains__learn, mcp__brains__query, mcp__brains__delete, mcp__plugin_braind_brains__attach, mcp__plugin_braind_brains__state, mcp__plugin_braind_brains__plan, mcp__plugin_braind_brains__think, mcp__plugin_braind_brains__learn, mcp__plugin_braind_brains__query, mcp__plugin_braind_brains__delete
 ---
 

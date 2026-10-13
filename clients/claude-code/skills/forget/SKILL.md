@@ -1,6 +1,6 @@
 ---
 name: forget
-description: Remove information that is provably false and not redeemable, so no later agent is confused by it.
+description: "Remove information that is provably false and not redeemable, so no later agent is confused by it."
 allowed-tools: mcp__brains__think, mcp__brains__forget, mcp__plugin_braind_brains__think, mcp__plugin_braind_brains__forget
 ---
 

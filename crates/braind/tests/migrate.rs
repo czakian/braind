@@ -199,6 +199,11 @@ async fn v0_brains_import_as_entities_with_aliases_and_canonical_links() {
     let debris = home.path().join(braind::migrate::STAGING).join("alpha");
     std::fs::create_dir_all(&debris).unwrap();
     std::fs::write(debris.join("state.sqlite"), "half a partition").unwrap();
+    // ...and of one interrupted mid-move: tables in place, no state.sqlite
+    // (so no partition) — cleared, not merged into.
+    let orphan = home.path().join("brains/alpha/knowledge.lance");
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("stale"), "x").unwrap();
 
     // A dry run plans and writes nothing.
     let planned = migrate(
@@ -217,6 +222,10 @@ async fn v0_brains_import_as_entities_with_aliases_and_canonical_links() {
     assert!(
         !home.path().join(braind::migrate::STAGING).exists(),
         "staging is gone once every brain moved in"
+    );
+    assert!(
+        !orphan.join("stale").exists(),
+        "the orphan tables were cleared"
     );
     let alpha = &reports[0];
     assert_eq!((alpha.v0.as_str(), alpha.v1.as_str()), ("alpha", "alpha"));
@@ -383,6 +392,22 @@ async fn a_snapshot_that_lags_its_journal_is_refused() {
     .await
     .unwrap();
     assert_eq!(ok[0].v1, "good");
+
+    // A rename too deep for its canonical form (user/host + the name) is
+    // refused before anything is staged.
+    let err = migrate(
+        &s,
+        &MigrateOptions {
+            from: v0.path().to_path_buf(),
+            only: vec!["Bad".into()],
+            renames: vec![("Bad".into(), "a/b/c/d/e/f/g".into())],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("--rename Bad=<shorter name>"), "{err}");
+    assert!(!home.path().join(braind::migrate::STAGING).exists());
 }
 
 /// Dry-run the importer against a REAL v0 home (read-only: v0 is parsed,

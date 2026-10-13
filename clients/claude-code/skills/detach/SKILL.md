@@ -1,6 +1,6 @@
 ---
 name: detach
-description: Shrink this session's search space by unbinding brains or prefixes; nothing is deleted.
+description: "Shrink this session's search space by unbinding brains or prefixes; nothing is deleted."
 allowed-tools: mcp__brains__detach, mcp__plugin_braind_brains__detach
 ---
 

@@ -390,6 +390,14 @@ pub async fn migrate(state: &AppState, opts: &MigrateOptions) -> Result<Vec<Brai
         if !targets.insert(b.v1.clone()) {
             return Err(format!("two v0 brains map to {}: pass --rename", b.v1));
         }
+        // Links and evidence are written under the canonical name: one
+        // that has none is refused here, before anything is staged.
+        b.v1.canonical(&state.origin).map_err(|e| {
+            format!(
+                "v0 brain {:?} maps to {}: {e}: pass --rename {}=<shorter name>",
+                b.name, b.v1, b.name
+            )
+        })?;
         let exists = state
             .catalog
             .get(&b.v1)
@@ -507,7 +515,12 @@ pub async fn migrate(state: &AppState, opts: &MigrateOptions) -> Result<Vec<Brai
                             }
                         }
                     };
-                    let canonical = brain.canonical(&state.origin).map_err(|e| e.to_string())?;
+                    // Imported brains were checked up front; an unresolved
+                    // target with no canonical form is dropped, like one
+                    // with no v1 name.
+                    let Ok(canonical) = brain.canonical(&state.origin) else {
+                        continue;
+                    };
                     links.push((rel, Pointer::record(canonical, entity).to_string()));
                 }
                 let mut tags = r.tags.clone();
@@ -604,20 +617,35 @@ pub async fn migrate(state: &AppState, opts: &MigrateOptions) -> Result<Vec<Brai
         }
         if let Some((partition, knowledge)) = open {
             // Close the handles (SQLite folds its WAL on the last close),
-            // then move the finished partition in and register it.
+            // then move the finished partition in and register it. A
+            // partition IS its state.sqlite (the catalog and the preflight
+            // look for nothing else), so that moves last: an interrupted
+            // move leaves only debris without one, which a rerun clears.
             drop(knowledge);
             drop(partition);
             let target = state.home.brain_dir(&b.v1);
             std::fs::create_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
-            for entry in [
-                STATE_DB.to_string(),
+            let entries = [
+                LANCE_DIR.to_string(),
                 format!("{STATE_DB}-wal"),
                 format!("{STATE_DB}-shm"),
-                LANCE_DIR.to_string(),
-            ] {
-                let from = stage_dir.join(&entry);
+                STATE_DB.to_string(),
+            ];
+            // Only the partition's own entries: the directory may also hold
+            // the brains nested under this name.
+            for entry in &entries[..3] {
+                let debris = target.join(entry);
+                if debris.is_dir() {
+                    rm_dir(&debris)?;
+                } else if debris.exists() {
+                    std::fs::remove_file(&debris)
+                        .map_err(|e| format!("{}: {e}", debris.display()))?;
+                }
+            }
+            for entry in &entries {
+                let from = stage_dir.join(entry);
                 if from.exists() {
-                    std::fs::rename(&from, target.join(&entry))
+                    std::fs::rename(&from, target.join(entry))
                         .map_err(|e| format!("move {} into place: {e}", from.display()))?;
                 }
             }

@@ -1,6 +1,6 @@
 ---
 name: create-brain
-description: Create a new brain partition from a research topic, an existing corpus, or raw text — the ingestion blueprint, under strict data standards.
+description: "Create a new brain partition from a research topic, an existing corpus, or raw text — the ingestion blueprint, under strict data standards."
 allowed-tools: mcp__brains__discover, mcp__brains__attach, mcp__brains__learn, mcp__brains__think, mcp__plugin_braind_brains__discover, mcp__plugin_braind_brains__attach, mcp__plugin_braind_brains__learn, mcp__plugin_braind_brains__think
 ---
 

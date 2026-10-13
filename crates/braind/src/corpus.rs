@@ -260,8 +260,10 @@ fn is_duplicate(err: &str) -> bool {
 
 /// The record a duplicate-title refusal names: `learn` refuses with
 /// `(ref: <pointer>)`, the exact current holder of the title — no search.
+/// The pointer is the LAST `(ref: …)`: the quoted title comes before it
+/// and may itself contain the marker.
 fn holder_of(err: &str) -> Option<String> {
-    let start = err.find("(ref: ")? + "(ref: ".len();
+    let start = err.rfind("(ref: ")? + "(ref: ".len();
     let end = err[start..].find(')')? + start;
     Some(err[start..end].to_string())
 }
@@ -437,6 +439,13 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, text).unwrap();
         p
+    }
+
+    #[test]
+    fn the_holder_is_the_last_ref_so_a_title_cannot_spoof_it() {
+        let e = r#"a current record titled "x (ref: other/brain#e1) y" already exists in "b" (ref: b#e2) — relearn it instead"#;
+        assert_eq!(holder_of(e).as_deref(), Some("b#e2"));
+        assert_eq!(holder_of("no pointer here"), None);
     }
 
     #[test]

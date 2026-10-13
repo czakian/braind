@@ -1,7 +1,9 @@
 //! A TEST daemon for `clients/claude-code/scripts/smoke.sh`'s live round
 //! trip: the real router and verbs over a hash embedder (no models). Never
 //! installed, never a real host's daemon: it takes an explicit home and
-//! port, refuses the default home, and serves loopback only.
+//! port, serves loopback only, and writes its own config — so it refuses
+//! any home but a new or empty directory, or one it made before (marked by
+//! `.smoke_daemon`).
 //!
 //!   cargo run -p braind --example smoke_daemon -- <home> <port>
 
@@ -19,14 +21,20 @@ async fn main() {
         eprintln!("usage: smoke_daemon <home> <port>");
         std::process::exit(2);
     };
+    let port: u16 = port.parse().expect("port");
     let home = std::path::PathBuf::from(home);
-    let default_home =
-        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".braind"));
-    if Some(&home) == default_home.as_ref() {
-        eprintln!("smoke_daemon: refusing the default home");
+    std::fs::create_dir_all(&home).expect("home");
+    let home = home.canonicalize().expect("home");
+    let marker = home.join(".smoke_daemon");
+    let empty = std::fs::read_dir(&home).expect("home").next().is_none();
+    if !empty && !marker.exists() {
+        eprintln!(
+            "smoke_daemon: {} is not empty and not a smoke home — pass a new directory",
+            home.display()
+        );
         std::process::exit(2);
     }
-    let port: u16 = port.parse().expect("port");
+    std::fs::write(&marker, "").expect("marker");
     let _lock = braind::acquire_daemon_lock(&home).expect("lock");
     std::fs::write(
         home.join("config.toml"),

@@ -1,6 +1,6 @@
 ---
 name: discover
-description: Rank every brain on this host against the task or working directory and attach the relevant ones (plus skills/), so no other agent's insight is missed.
+description: "Rank every brain on this host against the task or working directory and attach the relevant ones (plus skills/), so no other agent's insight is missed."
 allowed-tools: mcp__brains__discover, mcp__brains__attach, mcp__plugin_braind_brains__discover, mcp__plugin_braind_brains__attach
 ---
 

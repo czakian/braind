@@ -47,35 +47,68 @@ done
 
 echo
 echo "-- the nine skill contracts"
-for s in "${SKILLS[@]}"; do
-    f="$PLUGIN_ROOT/skills/$s/SKILL.md"
-    if [[ ! -f "$f" ]]; then fail "missing skills/$s/SKILL.md"; continue; fi
-    missing=$(python3 - "$f" "$s" <<'PY'
+# Frontmatter is parsed as YAML — what Claude Code does — so an unquoted
+# `: ` in a description fails here, not silently at load time.
+frontmatter() {
+    python3 - "$@" <<'PY'
 import sys
-text = open(sys.argv[1]).read()
-if not text.startswith("---\n"):
+try:
+    import yaml
+except ImportError:
+    print("PyYAML is needed to validate frontmatter (pip install pyyaml)"); sys.exit()
+path, name, required, procedure = sys.argv[1], sys.argv[2], sys.argv[3].split(","), sys.argv[4] == "1"
+text = open(path).read()
+if not text.startswith("---\n") or "\n---\n" not in text[4:]:
     print("no frontmatter"); sys.exit()
-head = text.split("\n---\n", 1)[0]
-keys = {l.split(":", 1)[0].strip(): l.split(":", 1)[1].strip() for l in head.splitlines()[1:] if ":" in l}
-out = [k for k in ("name", "description", "allowed-tools") if not keys.get(k)]
-if keys.get("name") not in (None, sys.argv[2]):
-    out.append("name != directory")
-if "skills/braind" not in text:
+try:
+    keys = yaml.safe_load(text[4:].split("\n---\n", 1)[0])
+except yaml.YAMLError as e:
+    print("frontmatter is not valid YAML: " + str(e).replace("\n", " ")); sys.exit()
+if not isinstance(keys, dict):
+    print("frontmatter is not a mapping"); sys.exit()
+out = [k for k in required if not isinstance(keys.get(k), str) or not keys[k].strip()]
+if keys.get("name") != name:
+    out.append("name != " + name)
+if procedure and "skills/braind" not in text:
     out.append("does not point at the skills/braind procedure")
 print(", ".join(out))
 PY
-)
+}
+for s in "${SKILLS[@]}"; do
+    f="$PLUGIN_ROOT/skills/$s/SKILL.md"
+    if [[ ! -f "$f" ]]; then fail "missing skills/$s/SKILL.md"; continue; fi
+    missing=$(frontmatter "$f" "$s" name,description,allowed-tools 1)
     if [[ -z "$missing" ]]; then ok "skills/$s"; else fail "skills/$s: $missing"; fi
 done
 [[ -d "$PLUGIN_ROOT/commands" ]] && fail "commands/ is back: the v0 stubs were collapsed into skills/" || ok "no v0 command stubs"
-[[ -f "$PLUGIN_ROOT/agents/braind-agent.md" ]] && ok "agents/braind-agent.md" || fail "missing agents/braind-agent.md"
+agent="$PLUGIN_ROOT/agents/braind-agent.md"
+if [[ ! -f "$agent" ]]; then
+    fail "missing agents/braind-agent.md"
+else
+    missing=$(frontmatter "$agent" braind-agent name,description 0)
+    if [[ -z "$missing" ]]; then ok "agents/braind-agent.md"; else fail "agents/braind-agent.md: $missing"; fi
+fi
 
 echo
 echo "-- live round trip"
 if [[ -z "${BRAIND_SMOKE_HOME:-}" ]]; then
     echo "  skip (set BRAIND_SMOKE_HOME to a v1 home to run it)"
+# The daemon's own reading of the config: TOML, an integer `[daemon] port`
+# (absent: the default).
+elif ! port=$(python3 - "$BRAIND_SMOKE_HOME/config.toml" <<'PY'
+import sys, tomllib
+try:
+    with open(sys.argv[1], "rb") as f:
+        port = tomllib.load(f).get("daemon", {}).get("port", "")
+except FileNotFoundError:
+    port = ""
+if not (port == "" or (type(port) is int and 0 < port < 65536)):
+    sys.exit(f"port = {port!r} is not a TCP port")
+print(port)
+PY
+); then
+    fail "$BRAIND_SMOKE_HOME/config.toml: unreadable — skipping the live round trip"
 else
-    port=$(sed -n 's/^[[:space:]]*port[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$BRAIND_SMOKE_HOME/config.toml" 2>/dev/null | head -1)
     url="http://127.0.0.1:${port:-27246}/mcp"
     token_file="$BRAIND_SMOKE_HOME/token"
     hdr=$(mktemp); trap 'rm -f "$hdr"' EXIT

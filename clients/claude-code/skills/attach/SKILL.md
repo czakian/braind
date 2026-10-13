@@ -1,6 +1,6 @@
 ---
 name: attach
-description: Compose this session's search space: bind brains or prefixes (plan/, skills/), set the default learn target, create a missing brain.
+description: "Compose this session's search space: bind brains or prefixes (plan/, skills/), set the default learn target, create a missing brain."
 allowed-tools: mcp__brains__attach, mcp__brains__discover, mcp__plugin_braind_brains__attach, mcp__plugin_braind_brains__discover
 ---
 

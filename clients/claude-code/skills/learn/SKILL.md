@@ -1,6 +1,6 @@
 ---
 name: learn
-description: Cache a hard-won learning or research result in a brain so the next fresh session does not re-derive it — applying the routing test and the data standards.
+description: "Cache a hard-won learning or research result in a brain so the next fresh session does not re-derive it — applying the routing test and the data standards."
 allowed-tools: mcp__brains__think, mcp__brains__learn, mcp__brains__relearn, mcp__plugin_braind_brains__think, mcp__plugin_braind_brains__learn, mcp__plugin_braind_brains__relearn
 ---
 

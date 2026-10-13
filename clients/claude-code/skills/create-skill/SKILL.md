@@ -1,6 +1,6 @@
 ---
 name: create-skill
-description: Capture a repeatable action as a skill record in the skills brains, so no agent re-derives it — relearning an existing procedure rather than duplicating it.
+description: "Capture a repeatable action as a skill record in the skills brains, so no agent re-derives it — relearning an existing procedure rather than duplicating it."
 allowed-tools: mcp__brains__think, mcp__brains__learn, mcp__brains__relearn, mcp__brains__forget, mcp__plugin_braind_brains__think, mcp__plugin_braind_brains__learn, mcp__plugin_braind_brains__relearn, mcp__plugin_braind_brains__forget
 ---
 

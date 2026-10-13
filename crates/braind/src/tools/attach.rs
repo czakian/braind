@@ -56,16 +56,18 @@ struct AttachArgs {
 }
 
 /// `.braind/brain.toml` marker: maps a repo to its project brain (§2).
+/// The brain is `brain = "<name>"`; a v0 marker's `name = "<name>"` is
+/// read too, through the migration's name mapping (`plan--x` →
+/// `plan/x`), so repos marked before v1 keep resolving.
 fn discover_cwd_brain(cwd: &str) -> Option<String> {
     let mut dir = std::path::PathBuf::from(cwd);
     loop {
         let marker = dir.join(".braind/brain.toml");
         if let Ok(text) = std::fs::read_to_string(&marker) {
             let parsed: toml::Value = toml::from_str(&text).ok()?;
-            return parsed
-                .get("brain")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+            let field = |k: &str| parsed.get(k).and_then(|v| v.as_str()).map(str::to_string);
+            return field("brain")
+                .or_else(|| field("name").map(|n| crate::migrate::default_name(&n)));
         }
         if !dir.pop() {
             return None;

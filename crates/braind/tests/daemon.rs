@@ -3839,6 +3839,16 @@ async fn discover_ranks_partitions_by_description_and_attaches_above_a_threshold
         .collect();
     assert_eq!(bound, ["gardening", "skills/"]);
 
+    // A v0 marker (`name = ...`) maps too — repos marked before v1.
+    std::fs::write(
+        repo.path().join(".braind/brain.toml"),
+        "name = \"gardening\"\nscope = \"project\"\nattach = []\n",
+    )
+    .unwrap();
+    let v0_marker = call(&h, "cwd", "discover", json!({ "cwd": cwd })).await;
+    assert_eq!(v0_marker["brains"][0]["name"], "gardening");
+    assert_eq!(v0_marker["brains"][0]["mapped"], true);
+
     // Refusals: attach needs something to rank against; thresholds are
     // cosines.
     let msg = call_err(&h, s, "discover", json!({ "attach": 0.5 })).await;

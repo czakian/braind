@@ -10,7 +10,7 @@ use brain_store::collections::ITEMS;
 use brain_store::{SearchSpec, StateHit, StoreError};
 use serde_json::{json, Value};
 
-use crate::bridge::{Bridge, FollowOpts, Found};
+use crate::bridge::{Bridge, FollowOpts, Found, Space, ViewRunner};
 use crate::envelope::{Envelope, Follow, Lead, Payload, MAX_BACKLINKS};
 use crate::error::{invalid, not_found, Result};
 use crate::hash::content_hash;
@@ -19,8 +19,34 @@ use crate::think::AttachedBrain;
 /// Projection pool size per partition: small — plans hold few items and
 /// knowledge should dominate a mixed page.
 const STATE_K: usize = 8;
+/// Under a `where`, rows are the only source: the text ranks the whole
+/// selection, up to the global pool.
+const WHERE_K: usize = 100;
+/// Most rows one partition's `where` selection may contribute.
+pub const WHERE_MAX_ROWS: usize = 1000;
 
 pub struct RowBridge;
+
+/// How a row candidate was found: through its projection (the vector
+/// space found it) or selected exactly by `where` (no embedding involved).
+pub enum RowFound {
+    Projected(StateHit),
+    Exact,
+}
+
+impl RowFound {
+    /// A row selected exactly — `think {where}` without a query.
+    pub fn exact(pointer: Pointer, updated_at: String) -> Found {
+        Found {
+            group: pointer.row_ref().unwrap_or_default(),
+            pointer,
+            distance: 0.0,
+            matrix: None,
+            at: updated_at,
+            detail: Box::new(RowFound::Exact),
+        }
+    }
+}
 
 pub const VIEWS: &[&str] = &["row"];
 
@@ -138,10 +164,6 @@ fn row_backlinks(stores: &[AttachedBrain<'_>], store: usize, row: &Pointer) -> R
 
 #[async_trait]
 impl Bridge for RowBridge {
-    fn sources(&self) -> &'static [&'static str] {
-        &["row"]
-    }
-
     fn views(&self) -> &'static [&'static str] {
         VIEWS
     }
@@ -162,8 +184,22 @@ impl Bridge for RowBridge {
         if record_filters_active {
             return Ok(vec![]);
         }
+        // A `where` narrows the SQL side BEFORE it joins the pool: the
+        // projection search runs only over the selected rows (§8.3).
+        let within: Option<Vec<String>> = match &spec.rows {
+            Some(q) => match brain.partition.select_rows(q, WHERE_MAX_ROWS)? {
+                Some(rows) => Some(rows.into_iter().map(|m| m.row_ref).collect()),
+                None => return Ok(vec![]),
+            },
+            None => None,
+        };
+        let k = if within.is_some() { WHERE_K } else { STATE_K };
         let mut out = Vec::new();
-        for hit in brain.knowledge.search_state(query_dense, STATE_K).await? {
+        for hit in brain
+            .knowledge
+            .search_state(query_dense, k, within.as_deref())
+            .await?
+        {
             let Ok(pointer) = Pointer::from_row_ref(brain.brain.clone(), &hit.row_ref) else {
                 tracing::warn!(row_ref = %hit.row_ref, "skipping projection with an unparseable row_ref");
                 continue;
@@ -177,7 +213,7 @@ impl Bridge for RowBridge {
                     .map(|b| (b, hit.colbert_tokens.max(0) as usize)),
                 at: hit.embedded_at.clone(),
                 group: hit.row_ref.clone(),
-                detail: Box::new(hit),
+                detail: Box::new(RowFound::Projected(hit)),
             });
         }
         Ok(out)
@@ -191,16 +227,17 @@ impl Bridge for RowBridge {
 
     async fn assemble(
         &self,
-        stores: &[AttachedBrain<'_>],
+        space: &Space<'_>,
         brain_idx: usize,
         found: &Found,
         score: f32,
     ) -> Result<Option<Envelope>> {
+        let stores = space.stores;
         let store = &stores[brain_idx];
-        let hit = found
+        let how = found
             .detail
-            .downcast_ref::<StateHit>()
-            .expect("row bridge detail is a StateHit");
+            .downcast_ref::<RowFound>()
+            .expect("row bridge detail is a RowFound");
         let Pointer::Row {
             collection, key, ..
         } = &found.pointer
@@ -213,14 +250,20 @@ impl Bridge for RowBridge {
         let Some(live) = live_row(store, &found.pointer).ok().flatten() else {
             return Ok(None);
         };
-        let projection_stale = match &live.projected_text {
-            Some(t) => hit.description_hash != content_hash(t),
-            None => true,
+        let (answered_by, projection_stale) = match how {
+            RowFound::Projected(hit) => (
+                "semantic",
+                Some(match &live.projected_text {
+                    Some(t) => hit.description_hash != content_hash(t),
+                    None => true,
+                }),
+            ),
+            RowFound::Exact => ("exact", None),
         };
         Ok(Some(Envelope {
             pointer: found.pointer.clone(),
             brain: store.brain.clone(),
-            answered_by: "semantic",
+            answered_by,
             score,
             cost: 0,
             excerpt: live.projected_text.clone().unwrap_or_default(),
@@ -242,6 +285,7 @@ impl Bridge for RowBridge {
     async fn follow(
         &self,
         brain: &AttachedBrain<'_>,
+        _views: &dyn ViewRunner,
         pointer: &Pointer,
         view: Option<&str>,
         _opts: &FollowOpts,

@@ -79,6 +79,12 @@ pub struct ItemFilter {
     pub ready: bool,
 }
 
+/// The frontier (§6): open, with every dependency done — appended to a
+/// query over `items i`.
+pub(crate) const FRONTIER_CLAUSE: &str = " AND i.status = 'open'
+      AND NOT EXISTS (SELECT 1 FROM item_deps d JOIN items r ON r.id = d.requires_id
+                      WHERE d.item_id = i.id AND r.status <> 'done')";
+
 /// Emit stored JSON text as the value it encodes.
 fn json_text<S: serde::Serializer>(text: &str, ser: S) -> std::result::Result<S::Ok, S::Error> {
     match serde_json::from_str::<serde_json::Value>(text) {
@@ -87,7 +93,7 @@ fn json_text<S: serde::Serializer>(text: &str, ser: S) -> std::result::Result<S:
     }
 }
 
-fn check_status(s: &str) -> Result<()> {
+pub(crate) fn check_status(s: &str) -> Result<()> {
     if STATUSES.contains(&s) {
         Ok(())
     } else {
@@ -393,12 +399,7 @@ impl Ledger<'_> {
             args.push(Box::new(s.clone()));
         }
         if f.ready {
-            // The frontier: open, with every dependency done (§6).
-            sql.push_str(
-                " AND i.status = 'open'
-                  AND NOT EXISTS (SELECT 1 FROM item_deps d JOIN items r ON r.id = d.requires_id
-                                  WHERE d.item_id = i.id AND r.status <> 'done')",
-            );
+            sql.push_str(FRONTIER_CLAUSE);
         }
         sql.push_str(" ORDER BY i.priority DESC, i.id");
         let mut stmt = conn.prepare(&sql)?;

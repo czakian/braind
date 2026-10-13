@@ -10,6 +10,7 @@ pub mod name;
 pub mod pointer;
 pub mod record;
 pub mod standards;
+pub mod view;
 
 pub use error::{BrainError, Result};
 pub use name::{BrainName, HostOrigin, NameSpec};
@@ -18,3 +19,4 @@ pub use record::{
     BrainId, Evidence, EvidenceType, Kind, KindSemantics, Link, LinkRel, Origin, Record, RecordId,
     RecordRef, Tier,
 };
+pub use view::ViewQuery;

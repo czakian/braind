@@ -14,7 +14,7 @@ pub(super) fn tools() -> Vec<Tool> {
     vec![
         tool!(
             "state",
-            "Collections: exact state that is not a task (decision registers, environment facts, test matrices). declare a schema once; put/get/delete documents by key; list with closed filters; collections lists what exists. Fields marked project are searchable through think.",
+            "Collections: exact state that is not a task (decision registers, environment facts, test matrices). declare a schema once (its view descriptor is generated, so think finds the collection); put/get/delete documents by key; list with closed filters; collections lists what exists. Fields marked project are searchable through think.",
             StateArgs,
             state
         ),
@@ -106,10 +106,21 @@ pub async fn state(state: &AppState, _session_id: &str, args: Value) -> Result<V
             let description = a.description.unwrap_or_default();
             let _guard = brain.write_lock().await;
             collections.declare(&collection, &schema, &description)?;
+            // The collection's view descriptor (§8.3) lands with it, so
+            // search can route a question to it from the first document.
+            let descriptor = super::descriptors::describe_collection(
+                state,
+                &brain,
+                &collection,
+                &schema,
+                &description,
+            )
+            .await;
             Ok(json!({
                 "collection": collection,
                 "description": description,
                 "schema": schema,
+                "descriptor": descriptor,
             }))
         }
         StateOp::Put => {

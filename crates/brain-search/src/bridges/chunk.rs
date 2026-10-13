@@ -15,7 +15,8 @@ use brain_store::knowledge::ChunkText;
 use brain_store::{ChunkHit, RecordRow, SearchSpec, ShadowEntry};
 use serde_json::{json, Value};
 
-use crate::bridge::{Bridge, FollowOpts, Found};
+use crate::bridge::{Bridge, FollowOpts, Found, Space, ViewRunner};
+use crate::bridges::view::VIEW_KIND;
 use crate::envelope::{Envelope, Follow, Lead, Payload, MAX_BACKLINKS, MAX_TOPIC_NEIGHBORS};
 use crate::error::{invalid, not_found, Result};
 use crate::think::AttachedBrain;
@@ -33,13 +34,13 @@ pub const VIEWS: &[&str] = &[
 
 /// `flagged_raw` from the kind's contract; unknown kinds (possible only in
 /// hand-edited partitions) default to flagged.
-fn kind_flagged_raw(kind: &str) -> bool {
+pub(crate) fn kind_flagged_raw(kind: &str) -> bool {
     serde_json::from_value::<Kind>(Value::String(kind.to_string()))
         .map(|k| k.semantics().flagged_raw)
         .unwrap_or(true)
 }
 
-fn entity_of(pointer: &Pointer) -> Result<&str> {
+pub(crate) fn entity_of(pointer: &Pointer) -> Result<&str> {
     match pointer {
         Pointer::Record { entity, .. } | Pointer::Chunk { entity, .. } => Ok(entity),
         other => Err(invalid(format!(
@@ -50,14 +51,35 @@ fn entity_of(pointer: &Pointer) -> Result<&str> {
 }
 
 /// Resolve a pointer's entity to its live shadow entry.
-fn resolve(brain: &AttachedBrain<'_>, entity: &str) -> Result<ShadowEntry> {
+pub(crate) fn resolve(brain: &AttachedBrain<'_>, entity: &str) -> Result<ShadowEntry> {
     brain
         .partition
         .resolve(entity)?
         .ok_or_else(|| not_found(format!("no record {entity:?} in brain {}", brain.brain)))
 }
 
-async fn current_record(brain: &AttachedBrain<'_>, shadow: &ShadowEntry) -> Result<RecordRow> {
+/// The kind of an entity's current version — `None` when the entity is
+/// unknown (the bridge that follows it reports that loudly).
+pub(crate) async fn current_kind(
+    brain: &AttachedBrain<'_>,
+    entity: &str,
+) -> Result<Option<String>> {
+    let Some(shadow) = brain.partition.resolve(entity)? else {
+        return Ok(None);
+    };
+    Ok(brain
+        .knowledge
+        .fetch_records(std::slice::from_ref(&shadow.current_version_id))
+        .await?
+        .into_iter()
+        .next()
+        .map(|r| r.kind))
+}
+
+pub(crate) async fn current_record(
+    brain: &AttachedBrain<'_>,
+    shadow: &ShadowEntry,
+) -> Result<RecordRow> {
     brain
         .knowledge
         .fetch_records(std::slice::from_ref(&shadow.current_version_id))
@@ -99,7 +121,7 @@ fn page_chunks<'a>(
 /// shared-topic neighbors — refs only; titles are one follow away. Every
 /// ATTACHED partition's indexes are consulted: a record in brain B that
 /// links to an A result is a lead the merged response must carry.
-fn leads_for(
+pub(crate) fn leads_for(
     stores: &[AttachedBrain<'_>],
     store_idx: usize,
     record: &RecordRow,
@@ -158,10 +180,6 @@ fn leads_for(
 
 #[async_trait]
 impl Bridge for ChunkBridge {
-    fn sources(&self) -> &'static [&'static str] {
-        &["record", "chunk"]
-    }
-
     fn views(&self) -> &'static [&'static str] {
         VIEWS
     }
@@ -172,9 +190,16 @@ impl Bridge for ChunkBridge {
         query_dense: &[f32],
         spec: &SearchSpec,
     ) -> Result<Vec<Found>> {
+        // A `where` selects rows, and view descriptors belong to the view
+        // bridge: the two bridges share the chunks table without finding
+        // the same row twice.
+        if spec.rows.is_some() || spec.kind.as_deref() == Some(VIEW_KIND) {
+            return Ok(vec![]);
+        }
         let spec = SearchSpec {
             k: TOP_K,
             window_floor: brain.window_floor.clone(),
+            exclude_kind: Some(VIEW_KIND.to_string()),
             ..spec.clone()
         };
         let mut out = Vec::new();
@@ -215,11 +240,12 @@ impl Bridge for ChunkBridge {
 
     async fn assemble(
         &self,
-        stores: &[AttachedBrain<'_>],
+        space: &Space<'_>,
         brain_idx: usize,
         found: &Found,
         score: f32,
     ) -> Result<Option<Envelope>> {
+        let stores = space.stores;
         let store = &stores[brain_idx];
         let hit = found
             .detail
@@ -296,6 +322,7 @@ impl Bridge for ChunkBridge {
     async fn follow(
         &self,
         brain: &AttachedBrain<'_>,
+        _views: &dyn ViewRunner,
         pointer: &Pointer,
         view: Option<&str>,
         opts: &FollowOpts,
@@ -329,6 +356,9 @@ impl Bridge for ChunkBridge {
                 });
                 if view == "record" {
                     out["body"] = json!(rec.body);
+                }
+                if let Some(q) = &rec.query {
+                    out["query"] = serde_json::from_str(q).unwrap_or(Value::Null);
                 }
                 out["evidence"] =
                     serde_json::from_str(&rec.evidence).unwrap_or(Value::Array(vec![]));

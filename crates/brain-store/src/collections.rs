@@ -195,6 +195,169 @@ pub struct Filter {
     pub value: Value,
 }
 
+/// One filter as a SQL fragment (` AND <col> <op> ?`) and its bound value.
+/// `col` is a trusted expression (a column or a `json_extract` over a
+/// validated field name); the value always binds. `contains` is a literal
+/// substring: LIKE metacharacters in the value are escaped, so `foo_bar`
+/// cannot match `fooXbar`.
+fn bind_filter(col: &str, f: &Filter) -> Result<(String, Box<dyn rusqlite::ToSql>)> {
+    if f.op == FilterOp::Contains {
+        let Value::String(s) = &f.value else {
+            return Err(invalid_doc("contains needs a string value"));
+        };
+        let escaped = s
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        return Ok((
+            format!(" AND {col} LIKE ? ESCAPE '\\'"),
+            Box::new(format!("%{escaped}%")),
+        ));
+    }
+    let sql_op = match f.op {
+        FilterOp::Eq => "=",
+        FilterOp::Ne => "<>",
+        FilterOp::Lt => "<",
+        FilterOp::Lte => "<=",
+        FilterOp::Gt => ">",
+        FilterOp::Gte => ">=",
+        FilterOp::Contains => unreachable!("handled above"),
+    };
+    let value: Box<dyn rusqlite::ToSql> = match &f.value {
+        Value::String(s) => Box::new(s.clone()),
+        // Integers bind as i64 (json_extract preserves 64-bit integers;
+        // f64 would lose precision > 2^53).
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => Box::new(i),
+            None => Box::new(n.as_f64().unwrap_or(0.0)),
+        },
+        Value::Bool(b) => Box::new(*b as i64),
+        other => {
+            return Err(invalid_doc(format!(
+                "filter value for {:?} must be a scalar, got {other}",
+                f.field
+            )))
+        }
+    };
+    Ok((format!(" AND {col} {sql_op} ?"), value))
+}
+
+/// The ledger's filterable fields (`where` over `items`), each mapped to
+/// its column. Volatile and stable fields alike: the exact plane answers.
+const ITEM_FILTER_FIELDS: &[&str] = &[
+    "id",
+    "item_type",
+    "title",
+    "status",
+    "priority",
+    "created_at",
+    "updated_at",
+];
+
+fn default_collection() -> String {
+    ITEMS.to_string()
+}
+
+/// An exact row selection (DESIGN-v1 §8.3, `think {where}`): the ledger or
+/// one declared collection, filtered with the closed op vocabulary. With a
+/// text query it narrows the rows the text ranks; alone it is an exact
+/// query in envelope clothing, newest first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RowQuery {
+    /// `items` (the ledger; the default) or a declared collection.
+    #[serde(default = "default_collection")]
+    pub collection: String,
+    /// All must match — ledger fields (id, item_type, title, status,
+    /// priority, created_at, updated_at) or the collection's declared fields.
+    #[serde(default)]
+    pub filters: Vec<Filter>,
+    /// Ledger only: the derived frontier (open, every dependency done).
+    #[serde(default)]
+    pub ready: bool,
+}
+
+/// One row a [`RowQuery`] selected: its `<collection>:<key>` reference
+/// and the timestamp recency orders by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowMatch {
+    pub row_ref: String,
+    pub updated_at: String,
+}
+
+impl Partition {
+    /// The rows a selection matches in this partition, newest first (ties
+    /// by key), at most `limit`. `Ok(None)` when the collection is not
+    /// declared here — a merged space may hold it in some brains only.
+    /// Unknown fields and vocabulary refuse.
+    pub fn select_rows(&self, q: &RowQuery, limit: usize) -> Result<Option<Vec<RowMatch>>> {
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        let mut sql;
+        if q.collection == ITEMS {
+            sql = "SELECT 'items:' || i.id, i.updated_at FROM items i WHERE 1=1".to_string();
+            for f in &q.filters {
+                if !ITEM_FILTER_FIELDS.contains(&f.field.as_str()) {
+                    return Err(StoreError::UnknownVocab {
+                        what: "ledger filter field",
+                        value: f.field.clone(),
+                        expected:
+                            "id | item_type | title | status | priority | created_at | updated_at",
+                    });
+                }
+                if f.field == "status" && matches!(f.op, FilterOp::Eq | FilterOp::Ne) {
+                    if let Value::String(st) = &f.value {
+                        crate::ledger::check_status(st)?;
+                    }
+                }
+                let (clause, value) = bind_filter(&format!("i.{}", f.field), f)?;
+                sql.push_str(&clause);
+                args.push(value);
+            }
+            if q.ready {
+                sql.push_str(crate::ledger::FRONTIER_CLAUSE);
+            }
+            sql.push_str(" ORDER BY i.updated_at DESC, i.id DESC LIMIT ?");
+        } else {
+            if q.ready {
+                return Err(invalid_doc("ready applies to the ledger (items) only"));
+            }
+            let Some((schema, _)) = self.collections().schema(&q.collection)? else {
+                return Ok(None);
+            };
+            sql = "SELECT collection || ':' || key, updated_at FROM documents WHERE collection = ?"
+                .to_string();
+            args.push(Box::new(q.collection.clone()));
+            for f in &q.filters {
+                let spec = schema
+                    .field(&f.field)
+                    .ok_or_else(|| StoreError::UnknownVocab {
+                        what: "filter field",
+                        value: f.field.clone(),
+                        expected: "a declared field of the collection",
+                    })?;
+                let (clause, value) =
+                    bind_filter(&format!("json_extract(body, '$.{}')", spec.name), f)?;
+                sql.push_str(&clause);
+                args.push(value);
+            }
+            sql.push_str(" ORDER BY updated_at DESC, key DESC LIMIT ?");
+        }
+        args.push(Box::new(limit.max(1) as i64));
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(args.iter().map(|b| b.as_ref())),
+            |r| {
+                Ok(RowMatch {
+                    row_ref: r.get(0)?,
+                    updated_at: r.get(1)?,
+                })
+            },
+        )?;
+        Ok(Some(rows.collect::<rusqlite::Result<_>>()?))
+    }
+}
+
 /// The exact-plane collections of one partition.
 pub struct Collections<'a> {
     p: &'a Partition,
@@ -384,53 +547,9 @@ impl Collections<'_> {
                     value: f.field.clone(),
                     expected: "a declared field of the collection",
                 })?;
-            let col = format!("json_extract(body, '$.{}')", spec.name);
-            let (op, value): (&str, Box<dyn rusqlite::ToSql>) = match (f.op, &f.value) {
-                // A literal substring: LIKE metacharacters in the value
-                // are escaped, so `foo_bar` cannot match `fooXbar`.
-                (FilterOp::Contains, Value::String(s)) => {
-                    let escaped = s
-                        .replace('\\', "\\\\")
-                        .replace('%', "\\%")
-                        .replace('_', "\\_");
-                    ("LIKE", Box::new(format!("%{escaped}%")))
-                }
-                (FilterOp::Contains, _) => {
-                    return Err(invalid_doc("contains needs a string value"));
-                }
-                (op, v) => {
-                    let sql_op = match op {
-                        FilterOp::Eq => "=",
-                        FilterOp::Ne => "<>",
-                        FilterOp::Lt => "<",
-                        FilterOp::Lte => "<=",
-                        FilterOp::Gt => ">",
-                        FilterOp::Gte => ">=",
-                        FilterOp::Contains => unreachable!(),
-                    };
-                    let boxed: Box<dyn rusqlite::ToSql> = match v {
-                        Value::String(s) => Box::new(s.clone()),
-                        // Integers bind as i64 (json_extract preserves
-                        // 64-bit integers; f64 would lose precision > 2^53).
-                        Value::Number(n) => match n.as_i64() {
-                            Some(i) => Box::new(i),
-                            None => Box::new(n.as_f64().unwrap_or(0.0)),
-                        },
-                        Value::Bool(b) => Box::new(*b as i64),
-                        other => {
-                            return Err(invalid_doc(format!(
-                                "filter value for {:?} must be a scalar, got {other}",
-                                f.field
-                            )))
-                        }
-                    };
-                    (sql_op, boxed)
-                }
-            };
-            sql.push_str(&format!(" AND {col} {op} ?"));
-            if f.op == FilterOp::Contains {
-                sql.push_str(" ESCAPE '\\'");
-            }
+            let (clause, value) =
+                bind_filter(&format!("json_extract(body, '$.{}')", spec.name), f)?;
+            sql.push_str(&clause);
             args.push(value);
         }
         sql.push_str(" ORDER BY key LIMIT ?");
@@ -503,6 +622,116 @@ mod tests {
             { "name": "final", "kind": "boolean" },
         ]}))
         .unwrap()
+    }
+
+    #[test]
+    fn row_selections_filter_both_exact_surfaces_newest_first() {
+        let (_d, p) = partition();
+        let f = |field: &str, op: FilterOp, value: Value| Filter {
+            field: field.into(),
+            op,
+            value,
+        };
+        let refs = |q: &RowQuery| -> Vec<String> {
+            p.select_rows(q, 10)
+                .unwrap()
+                .unwrap()
+                .into_iter()
+                .map(|m| m.row_ref)
+                .collect()
+        };
+        let add = |title: &str, priority: i64, requires: Vec<i64>| {
+            p.ledger()
+                .add(
+                    &crate::ledger::NewItem {
+                        item_type: "task".into(),
+                        title: title.into(),
+                        priority,
+                        requires,
+                        ..Default::default()
+                    },
+                    "t",
+                )
+                .unwrap()
+                .id
+        };
+        let a = add("wire format", 1, vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let b = add("lance schema", 5, vec![a]);
+        // Newest first; the ledger is the default collection.
+        let all = RowQuery {
+            collection: ITEMS.into(),
+            filters: vec![],
+            ready: false,
+        };
+        assert_eq!(refs(&all), [format!("items:{b}"), format!("items:{a}")]);
+        let high = RowQuery {
+            filters: vec![f("priority", FilterOp::Gt, json!(2))],
+            ..all.clone()
+        };
+        assert_eq!(refs(&high), [format!("items:{b}")]);
+        // The frontier: b waits on a.
+        let ready = RowQuery {
+            ready: true,
+            ..all.clone()
+        };
+        assert_eq!(refs(&ready), [format!("items:{a}")]);
+        // Closed vocabulary: unknown ledger fields and statuses refuse.
+        for bad in [
+            f("description", FilterOp::Eq, json!("x")),
+            f("status", FilterOp::Eq, json!("finished")),
+        ] {
+            let q = RowQuery {
+                filters: vec![bad],
+                ..all.clone()
+            };
+            assert!(p.select_rows(&q, 10).is_err());
+        }
+        // A literal-substring contains over the title.
+        let wire = RowQuery {
+            filters: vec![f("title", FilterOp::Contains, json!("wire"))],
+            ..all.clone()
+        };
+        assert_eq!(refs(&wire), [format!("items:{a}")]);
+
+        // Collections: declared fields only; undeclared → None.
+        let undeclared = RowQuery {
+            collection: "decisions".into(),
+            filters: vec![],
+            ready: false,
+        };
+        assert_eq!(p.select_rows(&undeclared, 10).unwrap(), None);
+        let c = p.collections();
+        c.declare("decisions", &decisions(), "").unwrap();
+        c.put(
+            "decisions",
+            "adr-1",
+            json!({ "title": "x", "status": "accepted" }),
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        c.put(
+            "decisions",
+            "adr-2",
+            json!({ "title": "y", "status": "proposed" }),
+        )
+        .unwrap();
+        assert_eq!(refs(&undeclared), ["decisions:adr-2", "decisions:adr-1"]);
+        let accepted = RowQuery {
+            filters: vec![f("status", FilterOp::Eq, json!("accepted"))],
+            ..undeclared.clone()
+        };
+        assert_eq!(refs(&accepted), ["decisions:adr-1"]);
+        let unknown = RowQuery {
+            filters: vec![f("owner", FilterOp::Eq, json!("x"))],
+            ..undeclared.clone()
+        };
+        assert!(p.select_rows(&unknown, 10).is_err());
+        let ready_doc = RowQuery {
+            ready: true,
+            ..undeclared
+        };
+        assert!(p.select_rows(&ready_doc, 10).is_err());
     }
 
     #[test]

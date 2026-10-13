@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 axum.workspace = true
 brain-core.workspace = true
 brain-embed.workspace = true
@@ -28,7 +29,6 @@ candle = ["brain-embed/candle"]
 cuda = ["brain-embed/cuda"]
 
 [dev-dependencies]
-async-trait.workspace = true
 futures.workspace = true
 rusqlite.workspace = true
 tempfile = "3"

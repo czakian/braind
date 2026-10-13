@@ -30,10 +30,11 @@ use crate::partition::{Partition, VersionMeta};
 /// Knowledge format (stamped in the manifest): bump whenever the pushdown
 /// denorm changes shape (v2 = ancestor-expanded topics) or the meaning of
 /// what records store changes (v4 = `record` evidence and link targets
-/// persisted under CANONICAL brain names, §2). The migration path for a
-/// stale format is `braind reembed` — the rebuilder that owns an encoder —
-/// never an in-place rewrite that could lose vectors on a crash.
-pub const KNOWLEDGE_FORMAT: i32 = 4;
+/// persisted under CANONICAL brain names, §2; v5 = the `query` column a
+/// `view` record carries, §8.3). The migration path for a stale format is
+/// `braind reembed` — the rebuilder that owns an encoder — never an
+/// in-place rewrite that could lose vectors on a crash.
+pub const KNOWLEDGE_FORMAT: i32 = 5;
 
 /// One record version, as stored in `records` (DESIGN-v1 §5).
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +60,9 @@ pub struct RecordRow {
     pub origin: String,
     pub tombstone: bool,
     pub reason: Option<String>,
+    /// A `view` record's query (§8.3): a JSON [`brain_core::ViewQuery`]
+    /// whose brain is persisted canonically. `None` for every other kind.
+    pub query: Option<String>,
 }
 
 impl RecordRow {
@@ -227,6 +231,7 @@ fn records_schema() -> Arc<Schema> {
         Field::new("origin", DataType::Utf8, false),
         Field::new("tombstone", DataType::Boolean, false),
         Field::new("reason", DataType::Utf8, true),
+        Field::new("query", DataType::Utf8, true),
     ]))
 }
 
@@ -332,6 +337,7 @@ fn records_batch(rows: &[RecordRow]) -> Result<RecordBatch> {
     let mut origin = StringBuilder::new();
     let mut tombstone = BooleanBuilder::new();
     let mut reason = StringBuilder::new();
+    let mut query = StringBuilder::new();
 
     for r in rows {
         entity_id.append_value(&r.entity_id);
@@ -357,6 +363,7 @@ fn records_batch(rows: &[RecordRow]) -> Result<RecordBatch> {
         origin.append_value(&r.origin);
         tombstone.append_value(r.tombstone);
         reason.append_option(r.reason.as_deref());
+        query.append_option(r.query.as_deref());
     }
 
     RecordBatch::try_new(
@@ -379,6 +386,7 @@ fn records_batch(rows: &[RecordRow]) -> Result<RecordBatch> {
             Arc::new(origin.finish()),
             Arc::new(tombstone.finish()),
             Arc::new(reason.finish()),
+            Arc::new(query.finish()),
         ],
     )
     .map_err(arrow_err)
@@ -531,21 +539,32 @@ pub fn valid_row_ref(s: &str) -> bool {
 /// change would refuse writes at the worst moment — refuse at OPEN
 /// instead (pre-launch: no migration; recreate).
 async fn check_table_shape(table: &Table, path: &Path, required: &[&str]) -> Result<()> {
+    check_columns(table, path, required).await?;
     let schema = table.schema().await?;
     let behind = |detail: String| StoreError::KnowledgeSchemaBehind {
         path: path.display().to_string(),
         detail,
     };
-    for col in required {
-        if schema.field_with_name(col).is_err() {
-            return Err(behind(format!("{} has no {col} column", table.name())));
-        }
-    }
     match schema.field_with_name("colbert") {
         Ok(f) if f.is_nullable() => Ok(()),
         Ok(_) => Err(behind(format!("{}.colbert is non-nullable", table.name()))),
         Err(_) => Err(behind(format!("{} has no colbert column", table.name()))),
     }
+}
+
+/// Every column this build names must exist: a table that predates one
+/// would refuse its first write — refuse at OPEN instead.
+async fn check_columns(table: &Table, path: &Path, required: &[&str]) -> Result<()> {
+    let schema = table.schema().await?;
+    for col in required {
+        if schema.field_with_name(col).is_err() {
+            return Err(StoreError::KnowledgeSchemaBehind {
+                path: path.display().to_string(),
+                detail: format!("{} has no {col} column", table.name()),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The open semantic plane of one partition: shared Lance table handles.
@@ -592,6 +611,7 @@ impl Knowledge {
         )
         .await?;
         check_table_shape(&state_index, lance_dir, &["row_ref", "description_hash"]).await?;
+        check_columns(&records, lance_dir, &["query"]).await?;
         Ok(Knowledge {
             records,
             chunks,
@@ -753,10 +773,17 @@ pub struct SearchSpec {
     /// (pinned). `None` = unbounded (or a pinned brain).
     pub window_floor: Option<String>,
     pub kind: Option<String>,
+    /// A kind this search must NOT return — how two bridges share the
+    /// chunks table without finding the same row twice (views, §9).
+    pub exclude_kind: Option<String>,
     /// Any-of matches over the denormalized list columns.
     pub topics: Vec<String>,
     pub tags: Vec<String>,
     pub min_confidence: Option<f32>,
+    /// An exact row selection (`think {where}`, §8.3): record sources find
+    /// nothing (a record would violate the filter it passed); the row
+    /// source searches only the rows it selects.
+    pub rows: Option<crate::collections::RowQuery>,
 }
 
 /// One stage-1 candidate: a chunk row plus its query distance. Carries
@@ -805,6 +832,9 @@ fn build_predicate(spec: &SearchSpec) -> Result<Option<String>> {
     }
     if let Some(kind) = &spec.kind {
         clauses.push(format!("kind = '{}'", safe_literal(kind)?));
+    }
+    if let Some(kind) = &spec.exclude_kind {
+        clauses.push(format!("kind <> '{}'", safe_literal(kind)?));
     }
     if let Some(min) = spec.min_confidence {
         if !min.is_finite() {
@@ -943,7 +973,17 @@ impl Knowledge {
     /// Parallel small-K search of the ledger projections (§8): the vector
     /// space finds, SQL answers — hits carry the back-reference and the
     /// hash so assembly can spot a stale projection.
-    pub async fn search_state(&self, query: &[f32], k: usize) -> Result<Vec<StateHit>> {
+    ///
+    /// `within` restricts the search to those row refs (a `where`
+    /// selection, §8.3) as a pushed-down prefilter, so rows outside the
+    /// selection can never occupy the top-K; an empty selection finds
+    /// nothing.
+    pub async fn search_state(
+        &self,
+        query: &[f32],
+        k: usize,
+        within: Option<&[String]>,
+    ) -> Result<Vec<StateHit>> {
         if query.len() != self.dim {
             return Err(StoreError::Arrow(format!(
                 "query vector has {} dims, partition model is {}",
@@ -951,12 +991,22 @@ impl Knowledge {
                 self.dim
             )));
         }
-        let q = self
+        let mut q = self
             .state_index
             .query()
             .nearest_to(query)?
             .distance_type(lancedb::DistanceType::Cosine)
             .limit(k.max(1));
+        if let Some(refs) = within {
+            if refs.is_empty() {
+                return Ok(Vec::new());
+            }
+            let alts: Vec<String> = refs
+                .iter()
+                .map(|r| Ok(format!("'{}'", escape_literal(r)?)))
+                .collect::<Result<_>>()?;
+            q = q.only_if(format!("row_ref IN ({})", alts.join(", ")));
+        }
         let mut stream = q.execute().await?;
         let mut out = Vec::new();
         while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
@@ -1070,6 +1120,7 @@ impl Knowledge {
             let origin = column::<StringArray>(&batch, "origin")?;
             let tomb = column::<BooleanArray>(&batch, "tombstone")?;
             let reason = column::<StringArray>(&batch, "reason")?;
+            let query = column::<StringArray>(&batch, "query")?;
             for i in 0..batch.num_rows() {
                 out.push(RecordRow {
                     entity_id: entity.value(i).to_string(),
@@ -1093,6 +1144,7 @@ impl Knowledge {
                     } else {
                         Some(reason.value(i).to_string())
                     },
+                    query: (!query.is_null(i)).then(|| query.value(i).to_string()),
                 });
             }
         }
@@ -1315,6 +1367,7 @@ mod tests {
             origin: "{}".into(),
             tombstone: false,
             reason: None,
+            query: None,
         }
     }
 

@@ -14,10 +14,11 @@
 use std::any::Any;
 
 use async_trait::async_trait;
-use brain_core::Pointer;
-use brain_store::SearchSpec;
+use brain_core::{BrainName, Pointer};
+use brain_store::{QueryResult, SearchSpec};
 use serde_json::Value;
 
+use crate::bridges::view::{ViewBridge, VIEW_KIND};
 use crate::bridges::{chunk::ChunkBridge, row::RowBridge};
 use crate::envelope::Envelope;
 use crate::error::Result;
@@ -64,11 +65,74 @@ impl Default for FollowOpts {
     }
 }
 
+/// How the view bridge reaches the partition a view's query names — the
+/// driver's pre-set access (§9), which need not be attached: a descriptor
+/// in a project brain may describe a plan's ledger. The daemon resolves
+/// canonical names against its catalog; [`AttachedViews`] (tests, evals)
+/// resolves against the attached set.
+#[async_trait]
+pub trait ViewRunner: Send + Sync {
+    /// The local spelling of a canonical brain name — what the agent sees.
+    fn localize(&self, canonical: &BrainName) -> BrainName;
+
+    /// Run a bounded, read-only preview of a view's query against the
+    /// partition `canonical` names (`Partition::query_preview`).
+    async fn preview(
+        &self,
+        canonical: &BrainName,
+        sql: &str,
+        params: &[Value],
+        rows: usize,
+        bytes: usize,
+    ) -> Result<QueryResult>;
+}
+
+/// A [`ViewRunner`] over the attached partitions only: a view naming a
+/// partition outside them reports that it is not attached.
+pub struct AttachedViews<'a>(pub &'a [AttachedBrain<'a>]);
+
+#[async_trait]
+impl ViewRunner for AttachedViews<'_> {
+    fn localize(&self, canonical: &BrainName) -> BrainName {
+        self.0
+            .iter()
+            .find(|s| &s.canonical == canonical)
+            .map(|s| s.brain.clone())
+            .unwrap_or_else(|| canonical.clone())
+    }
+
+    async fn preview(
+        &self,
+        canonical: &BrainName,
+        sql: &str,
+        params: &[Value],
+        rows: usize,
+        bytes: usize,
+    ) -> Result<QueryResult> {
+        let store = self
+            .0
+            .iter()
+            .find(|s| &s.canonical == canonical)
+            .ok_or_else(|| crate::error::not_found(format!("brain {canonical} is not attached")))?;
+        Ok(store.partition.query_preview(
+            sql,
+            params,
+            rows,
+            bytes,
+            crate::bridges::view::PREVIEW_TIMEOUT,
+        )?)
+    }
+}
+
+/// What assembly sees: the attached partitions and the way out to a
+/// view's configured partition.
+pub struct Space<'a> {
+    pub stores: &'a [AttachedBrain<'a>],
+    pub views: &'a dyn ViewRunner,
+}
+
 #[async_trait]
 pub trait Bridge: Send + Sync {
-    /// The pointer sources this bridge serves (`Pointer::source()`).
-    fn sources(&self) -> &'static [&'static str];
-
     /// The follow views this bridge accepts, first = default.
     fn views(&self) -> &'static [&'static str];
 
@@ -91,7 +155,7 @@ pub trait Bridge: Send + Sync {
     /// between find and assemble).
     async fn assemble(
         &self,
-        stores: &[AttachedBrain<'_>],
+        space: &Space<'_>,
         brain_idx: usize,
         found: &Found,
         score: f32,
@@ -102,6 +166,7 @@ pub trait Bridge: Send + Sync {
     async fn follow(
         &self,
         brain: &AttachedBrain<'_>,
+        views: &dyn ViewRunner,
         pointer: &Pointer,
         view: Option<&str>,
         opts: &FollowOpts,
@@ -109,28 +174,43 @@ pub trait Bridge: Send + Sync {
 }
 
 pub static CHUNK_BRIDGE: ChunkBridge = ChunkBridge;
+pub static VIEW_BRIDGE: ViewBridge = ViewBridge;
 pub static ROW_BRIDGE: RowBridge = RowBridge;
 
-/// The closed bridge set, in pool order.
-pub fn bridges() -> [&'static dyn Bridge; 2] {
-    [&CHUNK_BRIDGE, &ROW_BRIDGE]
+/// The closed bridge set, in pool order: corpus, view, row (§9 — three,
+/// then stop until they say the abstraction is real).
+pub fn bridges() -> [&'static dyn Bridge; 3] {
+    [&CHUNK_BRIDGE, &VIEW_BRIDGE, &ROW_BRIDGE]
 }
 
-/// The bridge that serves a pointer's source.
-pub fn bridge_for(pointer: &Pointer) -> &'static dyn Bridge {
-    let src = pointer.source();
-    bridges()
-        .into_iter()
-        .find(|b| b.sources().contains(&src))
-        .expect("every pointer source has a bridge")
+/// The bridge that serves a pointer: rows go to the row bridge; a record
+/// or chunk pointer goes to the view bridge when its record is a `view`
+/// (a descriptor's payload is its query's result), to the corpus bridge
+/// otherwise.
+pub fn bridge_for(pointer: &Pointer, record_kind: Option<&str>) -> &'static dyn Bridge {
+    match pointer {
+        Pointer::Row { .. } => &ROW_BRIDGE,
+        _ if record_kind == Some(VIEW_KIND) => &VIEW_BRIDGE,
+        _ => &CHUNK_BRIDGE,
+    }
 }
 
-/// Follow a pointer: dispatch on its source.
+/// Follow a pointer: dispatch on its source — and, for a record, on its
+/// kind, read from the current version.
 pub async fn follow(
     brain: &AttachedBrain<'_>,
+    views: &dyn ViewRunner,
     pointer: &Pointer,
     view: Option<&str>,
     opts: &FollowOpts,
 ) -> Result<Value> {
-    bridge_for(pointer).follow(brain, pointer, view, opts).await
+    let kind = match pointer {
+        Pointer::Record { entity, .. } | Pointer::Chunk { entity, .. } => {
+            crate::bridges::chunk::current_kind(brain, entity).await?
+        }
+        Pointer::Row { .. } => None,
+    };
+    bridge_for(pointer, kind.as_deref())
+        .follow(brain, views, pointer, view, opts)
+        .await
 }

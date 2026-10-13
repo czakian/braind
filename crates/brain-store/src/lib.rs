@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 
 pub use catalog::{BrainEntry, Catalog, ScanReport};
 pub use collections::{
-    CollectionInfo, CollectionSchema, Collections, Document, FieldKind, FieldSpec, Filter, FilterOp,
+    CollectionInfo, CollectionSchema, Collections, Document, FieldKind, FieldSpec, Filter,
+    FilterOp, RowMatch, RowQuery,
 };
 pub use error::{Result, StoreError};
 pub use knowledge::{

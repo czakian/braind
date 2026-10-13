@@ -14,7 +14,9 @@ pub mod error;
 pub mod hash;
 pub mod think;
 
-pub use bridge::{bridge_for, bridges, follow, Bridge, FollowOpts, Found};
+pub use bridge::{
+    bridge_for, bridges, follow, AttachedViews, Bridge, FollowOpts, Found, Space, ViewRunner,
+};
 pub use envelope::{Envelope, FocusReport, Follow, Lead, Payload, ThinkResponse};
 pub use error::{Result, SearchError};
 pub use hash::content_hash;

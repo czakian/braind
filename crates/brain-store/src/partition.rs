@@ -338,6 +338,42 @@ impl Partition {
         limit: usize,
         timeout: std::time::Duration,
     ) -> Result<QueryResult> {
+        self.run_query(sql, params, limit, QUERY_MAX_RESULT_BYTES, false, timeout)
+    }
+
+    /// The same read as [`Partition::query`] under a caller's byte budget
+    /// (at most [`QUERY_MAX_RESULT_BYTES`]), where running out of budget
+    /// TRUNCATES instead of refusing — a view's inline result (§8.3) is a
+    /// preview whose query is echoed for the rerun, not the answer itself.
+    /// The first row is always kept, so a non-empty result never comes
+    /// back empty-but-truncated.
+    pub fn query_preview(
+        &self,
+        sql: &str,
+        params: &[serde_json::Value],
+        limit: usize,
+        max_bytes: usize,
+        timeout: std::time::Duration,
+    ) -> Result<QueryResult> {
+        self.run_query(
+            sql,
+            params,
+            limit,
+            max_bytes.min(QUERY_MAX_RESULT_BYTES),
+            true,
+            timeout,
+        )
+    }
+
+    fn run_query(
+        &self,
+        sql: &str,
+        params: &[serde_json::Value],
+        limit: usize,
+        max_bytes: usize,
+        truncate_on_budget: bool,
+        timeout: std::time::Duration,
+    ) -> Result<QueryResult> {
         let conn = self.ro.lock().unwrap();
         let deadline = std::time::Instant::now() + timeout;
         conn.progress_handler(1_000, Some(move || std::time::Instant::now() >= deadline))?;
@@ -397,6 +433,10 @@ impl Partition {
                     .map(|i| row.get_ref(i).unwrap_or(rusqlite::types::ValueRef::Null))
                     .collect();
                 bytes += cells.iter().map(cell_bytes).sum::<usize>();
+                if bytes > max_bytes && truncate_on_budget && !out.is_empty() {
+                    truncated = true;
+                    break;
+                }
                 if bytes > QUERY_MAX_RESULT_BYTES {
                     return Err(StoreError::InvalidQuery(format!(
                         "result exceeds {} MiB after {} rows: select fewer or narrower columns (substr, length) or lower the limit",
@@ -1537,6 +1577,30 @@ mod tests {
             )
             .unwrap();
         assert_eq!(r.rows.len(), 3);
+
+        // A preview under a small byte budget TRUNCATES instead of
+        // refusing, and always keeps the first row.
+        let ten = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 10)
+                   SELECT printf('%.*c', ?1, 'x') FROM r";
+        let r = p
+            .query_preview(ten, &[serde_json::json!(100)], 100, 250, t)
+            .unwrap();
+        assert_eq!((r.rows.len(), r.truncated), (2, true));
+        let r = p
+            .query_preview(ten, &[serde_json::json!(near_cap)], 100, 16, t)
+            .unwrap();
+        assert_eq!((r.rows.len(), r.truncated), (1, true));
+        let r = p
+            .query_preview(ten, &[serde_json::json!(1)], 100, 4096, t)
+            .unwrap();
+        assert_eq!((r.rows.len(), r.truncated), (10, false));
+        // The preview is still read-only and still bounded per instruction.
+        assert!(p
+            .query_preview("DELETE FROM items", &[], 10, 4096, t)
+            .is_err());
+        assert!(p
+            .query_preview("SELECT instr('a', 'b')", &[], 10, 4096, t)
+            .is_err());
     }
 
     #[test]

@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 
 use brain_core::chunk::est_tokens;
-use brain_core::{BrainName, Pointer};
+use brain_core::{BrainName, Pointer, ViewQuery};
+use brain_store::QueryResult;
 use serde::Serialize;
 
 /// Structural overhead charged per envelope on top of its excerpt and
@@ -65,16 +66,40 @@ pub enum Payload {
         breadcrumb: String,
         chunk_index: usize,
     },
-    /// A SQL row found through its projection and answered LIVE at
-    /// assembly (the row bridge).
+    /// A SQL row found through its projection (or selected exactly by
+    /// `where`) and answered LIVE at assembly (the row bridge).
     Row {
         collection: String,
         key: String,
         title: String,
         row: serde_json::Value,
         /// The projection lags the row iff the projected text changed and
-        /// the re-embed hasn't landed yet.
-        projection_stale: bool,
+        /// the re-embed hasn't landed yet. Absent when no projection was
+        /// involved (an exact `where` selection).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        projection_stale: Option<bool>,
+    },
+    /// A view descriptor found by its prose, answered by its query run
+    /// LIVE at assembly (the view bridge, §8.3): the bounded result is
+    /// inlined and the query echoed so the agent can rerun it wider
+    /// through `braind:query`.
+    View {
+        record: Pointer,
+        title: String,
+        topics: Vec<String>,
+        /// The query as `braind:query` takes it, brain spelled locally.
+        query: ViewQuery,
+        /// The preview; `None` when the query could not run (`error`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<QueryResult>,
+        /// Long text cells were cut for the preview (the rerun returns
+        /// them whole).
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        clipped: bool,
+        /// Why the query did not run (its partition is gone, its schema
+        /// moved on) — loud, but never a failed search.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
 }
 
@@ -100,15 +125,26 @@ pub struct Envelope {
 impl Envelope {
     pub fn title(&self) -> &str {
         match &self.payload {
-            Payload::Chunk { title, .. } | Payload::Row { title, .. } => title,
+            Payload::Chunk { title, .. }
+            | Payload::Row { title, .. }
+            | Payload::View { title, .. } => title,
         }
     }
 
-    /// The record a chunk hit belongs to; rows have none.
+    /// The record a chunk or view hit belongs to; rows have none.
     pub fn record(&self) -> Option<&Pointer> {
         match &self.payload {
-            Payload::Chunk { record, .. } => Some(record),
+            Payload::Chunk { record, .. } | Payload::View { record, .. } => Some(record),
             Payload::Row { .. } => None,
+        }
+    }
+
+    /// The `source` tag the payload serializes under.
+    pub fn source(&self) -> &'static str {
+        match self.payload {
+            Payload::Chunk { .. } => "chunk",
+            Payload::Row { .. } => "row",
+            Payload::View { .. } => "view",
         }
     }
 
@@ -123,6 +159,18 @@ impl Envelope {
         let payload = match &self.payload {
             Payload::Row { row, .. } => est_tokens(&row.to_string()),
             Payload::Chunk { .. } => 0,
+            Payload::View {
+                query,
+                result,
+                error,
+                ..
+            } => {
+                est_tokens(&query.sql)
+                    + result.as_ref().map_or(0, |r| {
+                        est_tokens(&serde_json::to_string(r).unwrap_or_default())
+                    })
+                    + error.as_deref().map_or(0, est_tokens)
+            }
         };
         est_tokens(&self.excerpt)
             + ENVELOPE_OVERHEAD_TOKENS
@@ -199,6 +247,7 @@ mod tests {
         let v = serde_json::to_value(&e).unwrap();
         assert_eq!(v["ref"], "plan/foo:E1#2");
         assert_eq!(v["source"], "chunk");
+        assert_eq!(e.source(), "chunk");
         assert_eq!(v["record"], "plan/foo:E1");
         assert_eq!(v["follow"]["ref"], "plan/foo:E1");
         assert_eq!(v["brain"], "plan/foo");
@@ -223,11 +272,12 @@ mod tests {
                 key: "7".into(),
                 title: "task".into(),
                 row: serde_json::json!({ "id": 7, "status": "open" }),
-                projection_stale: false,
+                projection_stale: Some(false),
             },
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["source"], "row");
+        assert_eq!(r.source(), "row");
         assert_eq!(v["ref"], "plan/foo:items:7");
         assert_eq!(v["row"]["status"], "open");
         assert!(r.is_row() && r.record().is_none());

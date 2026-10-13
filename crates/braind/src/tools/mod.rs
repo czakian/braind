@@ -5,6 +5,7 @@
 //! shape the handler accepts cannot drift.
 
 mod attach;
+mod descriptors;
 mod exact;
 mod learn;
 mod plan;
@@ -102,7 +103,7 @@ fn record_ref(brain: &BrainName, entity: &str) -> String {
 fn parse_kind(kind: &str) -> Result<Kind> {
     serde_json::from_value::<Kind>(Value::String(kind.to_string())).map_err(|_| {
         refuse(format!(
-            "unknown kind {kind:?}: expected fact | procedure | insight | decision | metric | episode | source | skill | persona"
+            "unknown kind {kind:?}: expected fact | procedure | insight | decision | metric | episode | source | skill | persona | view"
         ))
     })
 }

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use brain_embed::{Embedder, LateInteractionEncoder};
-use brain_search::{think, AttachedBrain, ThinkArgs};
+use brain_search::{think, AttachedBrain, AttachedViews, ThinkArgs};
 use serde::Serialize;
 
 use crate::metrics::{mrr, ndcg_at_k, recall_at_k};
@@ -92,15 +92,16 @@ pub async fn run_query(
         .map(|(s, _)| s.as_str())
         .collect();
 
-    let titles: Vec<String> = match think(stores, embedder, encoder, &args).await {
-        Ok(resp) => resp.results.iter().map(|e| e.title().to_string()).collect(),
-        Err(e) => {
-            // Still score zero so the gate fails, but make a harness failure
-            // distinguishable from a retrieval-quality collapse.
-            eprintln!("brain-evals: query {}: think() failed: {e}", spec.id);
-            vec![]
-        }
-    };
+    let titles: Vec<String> =
+        match think(stores, embedder, encoder, &AttachedViews(stores), &args).await {
+            Ok(resp) => resp.results.iter().map(|e| e.title().to_string()).collect(),
+            Err(e) => {
+                // Still score zero so the gate fails, but make a harness failure
+                // distinguishable from a retrieval-quality collapse.
+                eprintln!("brain-evals: query {}: think() failed: {e}", spec.id);
+                vec![]
+            }
+        };
     let stems = titles_to_stems(&titles, title_to_stem);
 
     QueryResult {

@@ -1,12 +1,13 @@
 //! think — search over the merged space, or follow one typed pointer (DESIGN-v1 §8.2, §8.5).
 
+use super::descriptors::DaemonViews;
 use super::*;
 
 pub(super) fn tools() -> Vec<Tool> {
     vec![
         tool!(
             "think",
-            "Search the session's merged space (query mode) or follow one pointer (ref mode). Results are typed pointers (ref, source, follow hint, leads) with a source-specific payload.",
+            "Search the session's merged space or follow one pointer. Search: query ranks records, view descriptors (their query runs live; the result is inlined) and projected rows; where alone is an exact query over the ledger or a collection, newest first, no embedding; both rank the selected rows by the text. Follow (ref): source-native views. Results are typed pointers (ref, source, follow hint, leads) with a source-specific payload.",
             ThinkArgs,
             think
         ),
@@ -43,10 +44,13 @@ struct ThinkArgs {
     /// Search query (search mode).
     query: Option<String>,
     #[serde(default)]
+    /// Exact row selection (search mode): the ledger (collection items, the default) or a declared collection, with filters over its fields. Alone: exact, newest first. With query: the text ranks the selected rows. Records are never returned under a where.
+    r#where: Option<brain_store::RowQuery>,
+    #[serde(default)]
     /// Pointer to follow (follow mode): brain:entity (record), brain:entity#n or #a-b (chunk / exact range), brain:items:<id> or brain:<collection>:<key> (row).
     r#ref: Option<String>,
     #[serde(default)]
-    /// Follow view — records/chunks: context (default for a chunk) | section | outline | record (default for a record) | evidence | chain; rows: row.
+    /// Follow view — records/chunks: context (default for a chunk) | section | outline | record (default for a record) | evidence | chain; view records: result (default) | record | evidence | chain; rows: row.
     view: Option<String>,
     #[serde(default)]
     /// Page size (results per page).
@@ -81,11 +85,14 @@ struct ThinkArgs {
 
 pub async fn think(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
     let a: ThinkArgs = parse_args(args)?;
-    match (&a.query, &a.r#ref) {
-        (Some(_), Some(_)) => Err(refuse("pass query OR ref, not both")),
-        (None, None) => Err(refuse("pass query (search) or ref (expand)")),
-        (Some(_), None) => think_search(state, session_id, a).await,
-        (None, Some(_)) => think_expand(state, session_id, a).await,
+    let searching = a.query.is_some() || a.r#where.is_some();
+    match (searching, &a.r#ref) {
+        (true, Some(_)) => Err(refuse(
+            "pass query / where (search) OR ref (follow), not both",
+        )),
+        (false, None) => Err(refuse("pass query and/or where (search), or ref (follow)")),
+        (true, None) => think_search(state, session_id, a).await,
+        (false, Some(_)) => think_expand(state, session_id, a).await,
     }
 }
 
@@ -101,6 +108,11 @@ async fn think_search(state: &AppState, session_id: &str, a: ThinkArgs) -> Resul
     if a.before.is_some() || a.after.is_some() || a.section.is_some() {
         return Err(refuse(
             "before / after / section apply to follow mode (pass ref), not search",
+        ));
+    }
+    if a.r#where.is_some() && a.filter.window.is_some() {
+        return Err(refuse(
+            "where selects rows; filter.window scopes records — pass one or the other",
         ));
     }
     let session = state.session(session_id);
@@ -139,6 +151,7 @@ async fn think_search(state: &AppState, session_id: &str, a: ThinkArgs) -> Resul
         &stores,
         state.embedder.as_ref(),
         state.encoder.as_ref(),
+        &DaemonViews(state),
         &SearchArgs {
             query: a.query.unwrap_or_default(),
             n: a.n,
@@ -149,6 +162,7 @@ async fn think_search(state: &AppState, session_id: &str, a: ThinkArgs) -> Resul
             budget_tokens: a.budget_tokens,
             offset: a.offset,
             focus_brain,
+            rows: a.r#where.clone(),
         },
     )
     .await?;
@@ -176,5 +190,12 @@ async fn think_expand(state: &AppState, _session_id: &str, a: ThinkArgs) -> Resu
         budget_tokens: a.budget_tokens,
         offset: a.offset,
     };
-    Ok(follow(&attached, &pointer, a.view.as_deref(), &opts).await?)
+    Ok(follow(
+        &attached,
+        &DaemonViews(state),
+        &pointer,
+        a.view.as_deref(),
+        &opts,
+    )
+    .await?)
 }

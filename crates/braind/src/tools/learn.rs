@@ -6,7 +6,7 @@ pub(super) fn tools() -> Vec<Tool> {
     vec![
         tool!(
             "learn",
-            "Write a new record (version 1 of a new entity). brain defaults to the session's write target and refuses when neither is set.",
+            "Write a new record (version 1 of a new entity). brain defaults to the session's write target and refuses when neither is set. kind view is a descriptor: its prose body is what search finds, and its query (one SELECT, run live at think) is what answers.",
             LearnArgs,
             learn
         ),
@@ -37,7 +37,7 @@ struct LearnArgs {
     title: String,
     /// Markdown body.
     body: String,
-    /// fact | procedure | insight | decision | metric | episode | source | skill | persona
+    /// fact | procedure | insight | decision | metric | episode | source | skill | persona | view
     kind: String,
     #[serde(default)]
     /// Taxonomy paths.
@@ -60,6 +60,22 @@ struct LearnArgs {
     #[serde(default)]
     /// Data standards (§8.4): an unmet evidence contract REFUSES instead of flagging needs_evidence (create-brain and corpus import run strict).
     strict: Option<bool>,
+    #[serde(default)]
+    /// kind view only (required there): the SELECT the descriptor runs at think — brain (default: the target brain), sql, params; the shape braind:query takes. It must run when learned.
+    query: Option<brain_core::ViewQuery>,
+}
+
+/// A view record carries a query and nothing else does (§8.3).
+fn check_view_query(kind: Kind, query: Option<&brain_core::ViewQuery>) -> Result<()> {
+    match (kind == Kind::View, query.is_some()) {
+        (true, false) => Err(refuse(
+            "kind view requires query: {sql, params?, brain?} — the SELECT the descriptor runs",
+        )),
+        (false, true) => Err(refuse(format!(
+            "query belongs to kind view, not {kind:?} (a record cannot carry a query)"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// One embedded chunk ready for a ChunkRow: (chunk, dense-or-None,
@@ -69,7 +85,7 @@ type EmbeddedChunk = (Chunk, Option<Vec<f32>>, Option<Vec<u8>>, i32);
 /// Chunk + embed one record body with the §5 isolation semantics: batch
 /// first, per-text retry, empty vector + warn — one unembeddable record
 /// must never brick the brain.
-async fn embed_chunks(
+pub(super) async fn embed_chunks(
     state: &AppState,
     title: &str,
     body: &str,
@@ -114,7 +130,7 @@ async fn write_target(
     Ok((name.clone(), state.brain(&name).await?))
 }
 
-async fn title_is_taken(brain: &OpenBrain, title: &str) -> Result<bool> {
+pub(super) async fn title_is_taken(brain: &OpenBrain, title: &str) -> Result<bool> {
     // Titles are dup-gated against CURRENT versions only (§8): a version
     // that carried the title but was since revised away does not block.
     for (entity, version) in brain.knowledge.find_by_title(title).await? {
@@ -130,6 +146,7 @@ async fn title_is_taken(brain: &OpenBrain, title: &str) -> Result<bool> {
 pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
     let a: LearnArgs = parse_args(args)?;
     let kind = parse_kind(&a.kind)?;
+    check_view_query(kind, a.query.as_ref())?;
     let tier = a.tier.as_deref().unwrap_or("learned");
     check_tier(tier)?;
     let session = state.session(session_id);
@@ -139,6 +156,10 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
     // waiting; citation RESOLUTION waits for the lock below.
     let verdict = check_standards(kind, &a.body, &evidence, a.strict.unwrap_or(false))?;
     let links = canonical_links(state, &a.links)?;
+    let query = match &a.query {
+        Some(q) => Some(super::descriptors::stored_view_query(state, &brain_name, q).await?),
+        None => None,
+    };
 
     // The title gate runs UNDER the write mutex: two concurrent learns
     // with the same title must serialize, not both pass.
@@ -175,6 +196,7 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
         origin: origin_json(state, session_id),
         tombstone: false,
         reason: None,
+        query,
     };
     let chunks = build_chunk_rows(&record, embedded);
     let meta = brain_store::publish(&brain.partition, &brain.knowledge, record, chunks).await?;
@@ -185,7 +207,7 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
     }))
 }
 
-fn build_chunk_rows(record: &RecordRow, embedded: Vec<EmbeddedChunk>) -> Vec<ChunkRow> {
+pub(super) fn build_chunk_rows(record: &RecordRow, embedded: Vec<EmbeddedChunk>) -> Vec<ChunkRow> {
     embedded
         .into_iter()
         .map(|(c, dense, colbert, colbert_tokens)| ChunkRow {
@@ -226,6 +248,9 @@ struct RelearnChanges {
     #[serde(default)]
     /// [rel, pointer] pairs; each pointer names a brain on this host (stored canonically).
     links: Option<Vec<(String, String)>>,
+    #[serde(default)]
+    /// View records only: a replacement query (it must run).
+    query: Option<brain_core::ViewQuery>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -337,6 +362,11 @@ pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<
             }
 
             let kind = parse_kind(&next.kind)?;
+            if let Some(q) = &changes.query {
+                check_view_query(kind, Some(q))?;
+                next.query =
+                    Some(super::descriptors::stored_view_query(state, &brain_name, q).await?);
+            }
             // needs_evidence is DERIVED: recompute it from the revision's
             // actual evidence, never copy it from the prior version. The
             // inherited evidence must PARSE — a stored blob that doesn't

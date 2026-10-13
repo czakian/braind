@@ -1521,6 +1521,7 @@ async fn relearn_refuses_malformed_inherited_evidence() {
         origin: "{}".into(),
         tombstone: false,
         reason: None,
+        query: None,
     };
     brain_store::publish(&brain.partition, &brain.knowledge, row, vec![])
         .await
@@ -3084,4 +3085,640 @@ fn two_daemons_are_mutually_exclusive() {
     assert!(second.is_err(), "second daemon must be refused");
     drop(first);
     braind::acquire_daemon_lock(home.path()).expect("lock releases with the holder");
+}
+
+/// The envelopes of one source on a think page.
+fn of_source<'a>(resp: &'a Value, source: &str) -> Vec<&'a Value> {
+    resp["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["source"] == source)
+        .collect()
+}
+
+#[tokio::test]
+async fn view_records_answer_with_their_query_run_live() {
+    let h = harness();
+    let (s, setup) = ("views", "setup");
+    // The view lives in `proj`; its data in `plan/foo`, which the searching
+    // session never attaches — the driver carries the access (§9).
+    call(
+        &h,
+        setup,
+        "attach",
+        json!({ "brains": ["plan/foo"], "create": true }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["proj"], "create": true, "write": "proj" }),
+    )
+    .await;
+    let add = |title: &str| json!({ "brain": "plan/foo", "op": "add", "item_type": "task", "title": title });
+    call(&h, setup, "plan", add("wire the exporter")).await;
+
+    let view = |q: Value| {
+        json!({ "title": "open work in foo", "kind": "view", "query": q,
+                "body": "Open work in plan foo: the exporter tasks still to do." })
+    };
+    // A view carries a query; nothing else does; the query must run.
+    let msg = call_err(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "v", "kind": "view", "body": "b" }),
+    )
+    .await;
+    assert!(msg.contains("requires query"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "f", "kind": "fact", "body": "b", "query": { "sql": "SELECT 1" } }),
+    )
+    .await;
+    assert!(msg.contains("belongs to kind view"), "{msg}");
+    for (q, needle) in [
+        (
+            json!({ "brain": "plan/foo", "sql": "DELETE FROM items" }),
+            "does not run",
+        ),
+        (
+            json!({ "brain": "plan/foo", "sql": "SELECT nope FROM items" }),
+            "does not run",
+        ),
+        (
+            json!({ "brain": "plan/foo", "sql": "SELECT instr(title, 'x') FROM items" }),
+            "does not run",
+        ),
+        (
+            json!({ "brain": "plan/missing", "sql": "SELECT 1" }),
+            "plan/missing",
+        ),
+        (json!({ "sql": "  " }), "empty"),
+    ] {
+        let msg = call_err(&h, s, "learn", view(q.clone())).await;
+        assert!(msg.contains(needle), "{q}: {msg}");
+    }
+
+    let learned = call(
+        &h,
+        s,
+        "learn",
+        view(json!({ "brain": "plan/foo",
+                     "sql": "SELECT id, title, status FROM items WHERE status = ?1 ORDER BY id",
+                     "params": ["open"] })),
+    )
+    .await;
+    let vref = learned["ref"].as_str().unwrap().to_string();
+    let think = |q: &str| json!({ "query": q });
+    let resp = call(&h, s, "think", think("open work exporter tasks foo")).await;
+    let views = of_source(&resp, "view");
+    assert_eq!(views.len(), 1, "{resp}");
+    let v = views[0];
+    assert_eq!(v["ref"], vref);
+    assert_eq!(v["record"], vref);
+    assert_eq!(v["query"]["brain"], "plan/foo", "presented locally: {v}");
+    assert_eq!(v["result"]["columns"], json!(["id", "title", "status"]));
+    assert_eq!(
+        v["result"]["rows"],
+        json!([[1, "wire the exporter", "open"]])
+    );
+    assert_eq!(v["result"]["truncated"], false);
+    assert_eq!(v["follow"]["views"][0], "result");
+    assert!(v.get("error").is_none());
+
+    // Live: nothing was stored, so the next think sees the next state.
+    call(&h, setup, "plan", add("ship the exporter")).await;
+    call(
+        &h,
+        setup,
+        "plan",
+        json!({ "brain": "plan/foo", "op": "update", "id": 1, "status": "done" }),
+    )
+    .await;
+    let resp = call(&h, s, "think", think("open work exporter tasks foo")).await;
+    assert_eq!(
+        of_source(&resp, "view")[0]["result"]["rows"],
+        json!([[2, "ship the exporter", "open"]])
+    );
+
+    // Follow: the result by default; the descriptor itself on request.
+    let f = call(&h, s, "think", json!({ "ref": vref })).await;
+    assert_eq!(
+        f["result"]["rows"],
+        json!([[2, "ship the exporter", "open"]])
+    );
+    assert_eq!(f["query"]["brain"], "plan/foo");
+    let r = call(&h, s, "think", json!({ "ref": vref, "view": "record" })).await;
+    assert_eq!(r["kind"], "view");
+    assert_eq!(r["query"]["brain"], "plan/foo");
+    assert!(r["query"]["sql"].as_str().unwrap().contains("FROM items"));
+    // Persisted canonically (§2): the stored query names the partition
+    // under its origin.
+    let proj = h
+        .state
+        .brain(&BrainName::parse("proj").unwrap())
+        .await
+        .unwrap();
+    let entity = vref.split(':').nth(1).unwrap();
+    let shadow = proj.partition.resolve(entity).unwrap().unwrap();
+    let stored = proj
+        .knowledge
+        .fetch_records(std::slice::from_ref(&shadow.current_version_id))
+        .await
+        .unwrap();
+    let q: Value = serde_json::from_str(stored[0].query.as_deref().unwrap()).unwrap();
+    assert_eq!(q["brain"], "tester/testhost/plan/foo");
+
+    // Kind filters route: facts exclude views; kind view finds only them.
+    let facts = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "open work exporter tasks foo", "filter": { "kind": "fact" } }),
+    )
+    .await;
+    assert!(of_source(&facts, "view").is_empty(), "{facts}");
+    let only = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "open work exporter tasks foo", "filter": { "kind": "view" } }),
+    )
+    .await;
+    assert!(!only["results"].as_array().unwrap().is_empty());
+    assert!(only["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["source"] == "view"));
+
+    // A revision may replace the query; a non-view may not take one.
+    call(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": vref, "reason": "count instead",
+                "changes": { "query": { "brain": "plan/foo", "sql": "SELECT count(*) AS n FROM items" } } }),
+    )
+    .await;
+    let resp = call(&h, s, "think", think("open work exporter tasks foo")).await;
+    let v = of_source(&resp, "view")[0];
+    assert_eq!(v["result"]["columns"], json!(["n"]));
+    assert_eq!(v["result"]["rows"], json!([[2]]));
+    let fact = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "a fact", "kind": "fact", "body": "plain" }),
+    )
+    .await;
+    let msg = call_err(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": fact["ref"], "reason": "x", "changes": { "query": { "sql": "SELECT 1" } } }),
+    )
+    .await;
+    assert!(msg.contains("belongs to kind view"), "{msg}");
+
+    // A view whose partition is gone reports why — the search still answers.
+    call(
+        &h,
+        setup,
+        "delete",
+        json!({ "brain": "plan/foo", "confirm": "plan/foo" }),
+    )
+    .await;
+    let resp = call(&h, s, "think", think("open work exporter tasks foo")).await;
+    let v = of_source(&resp, "view")[0];
+    assert!(v.get("result").is_none(), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("plan/foo"), "{v}");
+}
+
+#[tokio::test]
+async fn ledgers_and_collections_generate_their_descriptors() {
+    let h = harness();
+    let s = "descriptors";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/bar"], "create": true }),
+    )
+    .await;
+    let add = |title: &str, description: &str| {
+        json!({ "brain": "plan/bar", "op": "add", "item_type": "task",
+                "title": title, "description": description })
+    };
+    let first = call(
+        &h,
+        s,
+        "plan",
+        add("draft the schema", "decide the table layout"),
+    )
+    .await;
+    assert_eq!(first["descriptor"], "created", "{first}");
+    let second = call(&h, s, "plan", add("review the schema", "a second look")).await;
+    assert!(second.get("descriptor").is_none(), "{second}");
+    call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/bar", "op": "update", "id": 2, "status": "in_progress" }),
+    )
+    .await;
+
+    // "What is the state of plan/bar" reaches the ledger's descriptor and
+    // its live answer — active work first.
+    let resp = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "what is the current state of plan/bar: ledger tasks status dependencies" }),
+    )
+    .await;
+    let ledger = of_source(&resp, "view")
+        .into_iter()
+        .find(|v| v["title"] == "ledger of plan/bar")
+        .unwrap_or_else(|| panic!("no ledger descriptor: {resp}"));
+    assert_eq!(
+        ledger["result"]["columns"],
+        json!(["id", "item_type", "status", "priority", "title"])
+    );
+    let rows = ledger["result"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][0], 2, "in_progress sorts first: {ledger}");
+
+    // A declared collection describes itself too.
+    let schema = json!({ "fields": [
+        { "name": "title", "kind": "string", "required": true, "project": true },
+        { "name": "rationale", "kind": "text", "project": true },
+        { "name": "status", "kind": "string", "indexed": true },
+    ]});
+    let declared = call(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/bar", "op": "declare", "collection": "decisions",
+                "schema": schema, "description": "architecture decisions for bar" }),
+    )
+    .await;
+    assert_eq!(declared["descriptor"], "created");
+    call(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/bar", "op": "put", "collection": "decisions", "key": "adr-1",
+                "body": { "title": "use sqlite", "rationale": "exact", "status": "accepted" } }),
+    )
+    .await;
+    let resp = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "decisions collection architecture decisions for bar documents" }),
+    )
+    .await;
+    let coll = of_source(&resp, "view")
+        .into_iter()
+        .find(|v| v["title"] == "decisions collection of plan/bar")
+        .unwrap_or_else(|| panic!("no collection descriptor: {resp}"));
+    // Short-valued fields show; long text stays out of the preview.
+    assert_eq!(
+        coll["result"]["columns"],
+        json!(["key", "title", "status", "updated_at"])
+    );
+    assert_eq!(coll["result"]["rows"][0][0], "adr-1");
+    assert_eq!(coll["result"]["rows"][0][2], "accepted");
+
+    // A generated descriptor is an ordinary record: it can be forgotten,
+    // and the next item does not resurrect it.
+    call(
+        &h,
+        s,
+        "forget",
+        json!({ "ref": ledger["ref"], "reason": "replaced by a hand-written view" }),
+    )
+    .await;
+    let third = call(&h, s, "plan", add("third", "")).await;
+    assert!(third.get("descriptor").is_none());
+}
+
+/// An embedder whose QUERY side can be switched off: proves `where`
+/// without a query computes no embedding at all.
+struct QueryProbe {
+    inner: HashEmbedder,
+    fail_queries: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl Embedder for QueryProbe {
+    fn id(&self) -> &ModelId {
+        Embedder::id(&self.inner)
+    }
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+    async fn embed_docs(&self, texts: &[String]) -> brain_embed::Result<Vec<Vec<f32>>> {
+        self.inner.embed_docs(texts).await
+    }
+    async fn embed_query(&self, text: &str) -> brain_embed::Result<Vec<f32>> {
+        if self.fail_queries.load(Ordering::SeqCst) {
+            return Err(EmbedError::Backend("query embedding requested".into()));
+        }
+        self.inner.embed_query(text).await
+    }
+}
+
+#[async_trait::async_trait]
+impl LateInteractionEncoder for QueryProbe {
+    fn id(&self) -> &ModelId {
+        LateInteractionEncoder::id(&self.inner)
+    }
+    async fn encode_doc(&self, text: &str) -> brain_embed::Result<TokenMatrix> {
+        self.inner.encode_doc(text).await
+    }
+    async fn encode_query(&self, text: &str) -> brain_embed::Result<TokenMatrix> {
+        if self.fail_queries.load(Ordering::SeqCst) {
+            return Err(EmbedError::Backend("query encoding requested".into()));
+        }
+        self.inner.encode_query(text).await
+    }
+}
+
+#[tokio::test]
+async fn where_selects_rows_exactly_or_narrows_the_text() {
+    let fail_queries = Arc::new(AtomicBool::new(false));
+    let probe = Arc::new(QueryProbe {
+        inner: HashEmbedder::new(64),
+        fail_queries: fail_queries.clone(),
+    });
+    let h = harness_at(Arc::new(tempfile::tempdir().unwrap()), probe.clone(), probe);
+    let s = "where";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/w"], "create": true, "write": "plan/w" }),
+    )
+    .await;
+    let add = |title: &str, description: &str| {
+        json!({ "brain": "plan/w", "op": "add", "item_type": "task",
+                "title": title, "description": description })
+    };
+    let a = call(&h, s, "plan", add("exports", "wire format for exports")).await["id"]
+        .as_i64()
+        .unwrap();
+    let b = call(&h, s, "plan", add("imports", "wire format for imports")).await["id"]
+        .as_i64()
+        .unwrap();
+    let c = call(&h, s, "plan", add("lance", "lance schema columns")).await["id"]
+        .as_i64()
+        .unwrap();
+    call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/w", "op": "update", "id": b, "status": "done" }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "wire format notes", "kind": "fact", "body": "the wire format for exports is framed" }),
+    )
+    .await;
+    let open = json!({ "filters": [{ "field": "status", "op": "eq", "value": "open" }] });
+
+    // `where` alone: exact, newest first, rows only — and no embedding.
+    fail_queries.store(true, Ordering::SeqCst);
+    let resp = call(&h, s, "think", json!({ "where": open })).await;
+    assert_eq!(item_hits(&resp), vec![c, a], "{resp}");
+    for e in resp["results"].as_array().unwrap() {
+        assert_eq!(e["answered_by"], "exact");
+        assert!(e.get("projection_stale").is_none());
+    }
+    let msg = call_err(&h, s, "think", json!({ "query": "wire format" })).await;
+    assert!(msg.contains("query embedding requested"), "{msg}");
+    // Paging advances like any search.
+    let p1 = call(&h, s, "think", json!({ "where": open, "n": 1 })).await;
+    assert_eq!(item_hits(&p1), vec![c]);
+    assert_eq!(p1["truncated"], true);
+    let p2 = call(
+        &h,
+        s,
+        "think",
+        json!({ "where": open, "n": 1, "offset": p1["next_offset"] }),
+    )
+    .await;
+    assert_eq!(item_hits(&p2), vec![a]);
+    // The frontier selection.
+    let ready = call(&h, s, "think", json!({ "where": { "ready": true } })).await;
+    assert_eq!(item_hits(&ready), vec![c, a]);
+    fail_queries.store(false, Ordering::SeqCst);
+
+    // Both: the text ranks only the selected rows; records never answer a
+    // `where` (they would violate the filter they passed).
+    let resp = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "wire format for exports", "where": open }),
+    )
+    .await;
+    let hits = item_hits(&resp);
+    assert_eq!(hits.first(), Some(&a), "{resp}");
+    assert!(!hits.contains(&b), "done item selected away: {resp}");
+    assert!(resp["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["source"] == "row" && e["answered_by"] == "semantic"));
+
+    // Refusals: where vs record filters, where vs follow, unknown
+    // collections and fields, closed vocabulary.
+    for (args, needle) in [
+        (
+            json!({ "query": "x", "where": open, "filter": { "kind": "fact" } }),
+            "where selects rows",
+        ),
+        (
+            json!({ "where": open, "filter": { "window": 7 } }),
+            "where selects rows",
+        ),
+        (
+            json!({ "where": open, "ref": "plan/w:items:1" }),
+            "not both",
+        ),
+        (
+            json!({ "where": { "collection": "nope" } }),
+            "no collection",
+        ),
+        (
+            json!({ "where": { "filters": [{ "field": "owner", "op": "eq", "value": "x" }] } }),
+            "owner",
+        ),
+        (
+            json!({ "where": { "filters": [{ "field": "status", "op": "eq", "value": "finished" }] } }),
+            "finished",
+        ),
+        (
+            json!({ "where": { "colection": "items" } }),
+            "unknown field",
+        ),
+    ] {
+        let msg = call_err(&h, s, "think", args.clone()).await;
+        assert!(msg.contains(needle), "{args}: {msg}");
+    }
+
+    // Collections answer a `where` the same way.
+    call(
+        &h,
+        s,
+        "state",
+        json!({ "brain": "plan/w", "op": "declare", "collection": "envs",
+                "schema": { "fields": [
+                    { "name": "name", "kind": "string", "required": true, "project": true },
+                    { "name": "tier", "kind": "string", "indexed": true } ] } }),
+    )
+    .await;
+    for (key, tier) in [("dev", "low"), ("prod", "high"), ("stage", "high")] {
+        call(
+            &h,
+            s,
+            "state",
+            json!({ "brain": "plan/w", "op": "put", "collection": "envs", "key": key,
+                    "body": { "name": format!("{key} environment"), "tier": tier } }),
+        )
+        .await;
+    }
+    let resp = call(
+        &h,
+        s,
+        "think",
+        json!({ "where": { "collection": "envs",
+                           "filters": [{ "field": "tier", "op": "eq", "value": "high" }] } }),
+    )
+    .await;
+    let refs: Vec<&str> = resp["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["ref"].as_str().unwrap())
+        .collect();
+    assert_eq!(refs, ["plan/w:envs:stage", "plan/w:envs:prod"]);
+}
+
+#[tokio::test]
+async fn plan_get_carries_one_semantic_hop_of_related_knowledge() {
+    let h = harness();
+    let s = "related";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["proj"], "create": true, "write": "proj" }),
+    )
+    .await;
+    let fact = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "exporter wire format", "kind": "fact",
+                "body": "the exporter writes length-prefixed frames on the wire" }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "gardening", "kind": "fact", "body": "tomatoes like sun" }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/baz"], "create": true }),
+    )
+    .await;
+    let item = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/baz", "op": "add", "item_type": "task",
+                "title": "implement the exporter",
+                "description": "length-prefixed frames on the wire format" }),
+    )
+    .await;
+    let id = item["id"].as_i64().unwrap();
+    let own = format!("plan/baz:items:{id}");
+    let refs = |got: &Value| -> Vec<String> {
+        got["related"]
+            .as_array()
+            .unwrap_or_else(|| panic!("related: {got}"))
+            .iter()
+            .map(|r| r["ref"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // The session's merged space: the knowledge near the task arrives.
+    let got = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/baz", "op": "get", "id": id }),
+    )
+    .await;
+    let related = refs(&got);
+    assert_eq!(
+        related.first(),
+        fact["ref"].as_str().map(str::to_string).as_ref(),
+        "{got}"
+    );
+    assert!(
+        !related.contains(&own),
+        "the item itself is not related to itself"
+    );
+    assert!(got["related"][0]["title"] == "exporter wire format");
+    assert_eq!(got["related"][0]["source"], "chunk");
+    // Opt out, or scope it.
+    let bare = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/baz", "op": "get", "id": id, "related": false }),
+    )
+    .await;
+    assert!(bare.get("related").is_none());
+    let scoped = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/baz", "op": "get", "id": id, "brains": ["plan/baz"] }),
+    )
+    .await;
+    assert!(
+        refs(&scoped).iter().all(|r| r.starts_with("plan/baz:")),
+        "{scoped}"
+    );
+    // A dispatched agent's fresh session (nothing attached) searches the
+    // plan's own brain.
+    let fresh = call(
+        &h,
+        "fresh",
+        "plan",
+        json!({ "brain": "plan/baz", "op": "get", "id": id }),
+    )
+    .await;
+    assert!(
+        refs(&fresh).iter().all(|r| r.starts_with("plan/baz:")),
+        "{fresh}"
+    );
 }

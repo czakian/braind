@@ -278,6 +278,7 @@ async fn build_partition(
             origin: serde_json::to_string(&r.origin).unwrap(),
             tombstone: false,
             reason: None,
+            query: None,
         };
         let chunks: Vec<ChunkRow> = pieces
             .into_iter()

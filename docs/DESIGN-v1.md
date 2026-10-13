@@ -208,7 +208,7 @@ Lance tables (nothing authoritative is lost; bodies re-embed).
 | version_id | string | ULID, unique per write (not the order key) |
 | rev | int64 | per-entity revision counter — **the order key**: newest-wins = max(rev) |
 | created_at | timestamp | version write time (windowing key) |
-| kind | string | closed vocab (fact, procedure, insight, decision, metric, episode, source, skill, persona, **view**) — `view` is a SQL descriptor (§8.3): body describes the data in prose (that is what embeds); a typed `query` field carries a `SELECT` with named params against a named partition |
+| kind | string | closed vocab (fact, procedure, insight, decision, metric, episode, source, skill, persona, **view**) — `view` is a SQL descriptor (§8.3): body describes the data in prose (that is what embeds); the typed `query` column carries the `SELECT` it runs |
 | tier | string | `seed` \| `learned` |
 | title | string | dup-gated against *current* versions at learn |
 | body | string | markdown |
@@ -221,6 +221,7 @@ Lance tables (nothing authoritative is lost; bodies re-embed).
 | origin | string | JSON: host, session, actor |
 | tombstone | bool | tombstone versions retire the entity |
 | reason | string | why this version exists (required for revisions/tombstones) |
+| query | string (nullable) | `view` records only: JSON `{brain, sql, params}` — one `SELECT` with positional params (exactly the shape `braind:query` takes, so the echoed query reruns verbatim) against a named partition, its brain persisted **canonically** (§2). Every other kind stores null |
 
 **`chunks`** — one row per embedded chunk of a **current** version (the
 retrieval unit; the v0 chunker is reused unchanged — ~300 tok,
@@ -252,9 +253,9 @@ deleted whenever the projected text re-embeds:
 | embedded_at | timestamp | |
 
 **Knowledge format stamp.** The manifest carries `knowledge_format`
-(this build: 4 — nullable matrices, `row_ref`, ancestor-expanded topics,
-and `record` evidence + link targets persisted under canonical brain
-names), covering what column shapes cannot: the semantics of what is
+(this build: 5 — nullable matrices, `row_ref`, ancestor-expanded topics,
+`record` evidence + link targets persisted under canonical brain names,
+and the records `query` column), covering what column shapes cannot: the semantics of what is
 stored. `heal` refuses a stale stamp at open (`KnowledgeSchemaBehind`; the
 rebuild path is `braind reembed`), and `Knowledge::open_or_create` refuses
 tables whose columns predate this build. Pre-launch there is no in-place
@@ -580,8 +581,8 @@ hit is a paragraph or a row.
 
 | tool | shape | semantics |
 |---|---|---|
-| `braind:think` | **search** `{query?, where?, brains?, n?, filter?: {kind, topics, tags, min_confidence, window}, budget_tokens?, offset?, focus?}` · **follow** `{ref, view?, before?, after?, budget_tokens?, offset?}` | one verb, two modes. *Search* is the **unified query surface** (§8.3): `query` alone ranks semantically over the merged space (records + projected rows); `where` alone is an exact query over the ledger/collections with no embedding involved; both together intersect — the filter narrows the SQL side before it joins the candidate pool, the text ranks it. Every envelope says which index answered it. Envelopes for `view` hits carry a live **`result`** backfilled at assembly. *Follow* is progressive disclosure of one pointer, dispatched on its type: `record` · `evidence` · `chain` for records; **`outline`** (breadcrumb tree with chunk ranges and token counts, no bodies) · **`context`** (the chunk ± `before`/`after` neighbors in document order) · **`section`** (every chunk under one breadcrumb, cursor-paged) for chunks (§8.5); `row` for ledger rows and documents (live). Every follow reports its token cost and stops at the budget |
-| `braind:learn` | `{brain?, title, body, kind, topics?, tags?, evidence?, links?, confidence?, tier?, strict?, query?}` | version 1 of a new entity; title dup-gated against current versions; `brain` defaults to the session's write target and **refuses** when neither is set. Enforces the data standards (§8.4): body cap for non-source kinds, `record` evidence must resolve, `strict` turns the evidence-contract flag into a refusal. `kind: view` requires `query` |
+| `braind:think` | **search** `{query?, where?, brains?, n?, filter?: {kind, topics, tags, min_confidence, window}, budget_tokens?, offset?, focus?}` · **follow** `{ref, view?, before?, after?, budget_tokens?, offset?}` | one verb, two modes. *Search* is the **unified query surface** (§8.3): `query` alone ranks semantically over the merged space (records + projected rows); `where` alone is an exact query over the ledger/collections with no embedding involved; both together intersect — the filter narrows the SQL side before it joins the candidate pool, the text ranks it. Every envelope says which index answered it. `where` is `{collection?, filters?, ready?}` and selects rows only (§8.3). Envelopes for `view` hits (`source: view`) carry the query and a live **`result`** backfilled at assembly. *Follow* is progressive disclosure of one pointer, dispatched on its type — and for a record on its kind: `result` (default) · `record` · `evidence` · `chain` for view records; `record` · `evidence` · `chain` for records; **`outline`** (breadcrumb tree with chunk ranges and token counts, no bodies) · **`context`** (the chunk ± `before`/`after` neighbors in document order) · **`section`** (every chunk under one breadcrumb, cursor-paged) for chunks (§8.5); `row` for ledger rows and documents (live). Every follow reports its token cost and stops at the budget |
+| `braind:learn` | `{brain?, title, body, kind, topics?, tags?, evidence?, links?, confidence?, tier?, strict?, query?}` | version 1 of a new entity; title dup-gated against current versions; `brain` defaults to the session's write target and **refuses** when neither is set. Enforces the data standards (§8.4): body cap for non-source kinds, `record` evidence must resolve, `strict` turns the evidence-contract flag into a refusal. `kind: view` requires `query` (`{brain?, sql, params?}`), every other kind refuses one, and the query must run when learned; stored canonically (§8.3) |
 | `braind:relearn` | `{ref, changes?, reason?, outcome?}` | `changes` + `reason` appends a revision (newest wins — no patch/supersede split); `outcome` alone (`used` \| `misleading` \| `stale`) appends a feedback event; both at once is refused. A revision inherits the current version's evidence, which must PARSE — a malformed stored blob refuses (`changes.evidence` is the repair path), never launders into "no evidence" |
 | `braind:forget` | `{ref, reason, hard?}` | appends a tombstone version; `hard` records a durable drop intent (`pending_hard_forgets`) **before** the tombstone publishes — a crash between the two can only leave an intent on a live entity, which heal rolls back, never acts on; a failed publish rolls it back inline. `hard` on an already-tombstoned entity is the retry path (marks the intent, reports `already_tombstoned`); a soft forget on one refuses. Compaction performs the physical drop and clears the intent |
 
@@ -598,8 +599,8 @@ hit is a paragraph or a row.
 
 | tool | shape | semantics |
 |---|---|---|
-| `braind:plan` | `{brain, op, ...}` with `op ∈ add \| update \| get \| list \| link` | the ledger, one verb: `add {item_type, title, description?, priority?, requires?, data?}`; `update {id, status?, title?, description?, priority?, data?, add_refs?: [{type, ref}], note?, expect_status?}` (status change appends an event, description change re-projects, refs wire commits/records/files to the task); `list {item_type?, status?, ready?}` (`ready` runs the frontier query); `get {id}` (row + deps + refs + recent events — **the dispatch contract**: an assignment is `brain` + id, fetched exact — plus `related`: one semantic hop using the description as the query, so the records near a task arrive without the agent composing anything); `link {id, requires}` (refuses cycles) |
-| `braind:state` | `{brain, op, collection?, ...}` with `op ∈ declare \| put \| get \| delete \| list \| collections` (a closed enum in the schema) | collections (§6): `declare {schema, description}` creates the collection and its indexes (its auto-generated `view` descriptor arrives with the view kind, P5.3); `put {key, body}` validates against the schema and re-projects declared `project` fields under the brain's write lock (`projection: current \| deferred \| none`); `get` / `delete {key}` (delete drops the projection); `list {where?, limit?}` filtered on declared fields with the closed op vocabulary, `truncated` when more exist; `collections` lists every collection with its schema and count. Unknown fields, ops, and undeclared filter fields refuse |
+| `braind:plan` | `{brain, op, ...}` with `op ∈ add \| update \| get \| list \| link` | the ledger, one verb: `add {item_type, title, description?, priority?, requires?, data?}`; `update {id, status?, title?, description?, priority?, data?, add_refs?: [{type, ref}], note?, expect_status?}` (status change appends an event, description change re-projects, refs wire commits/records/files to the task); `list {item_type?, status?, ready?}` (`ready` runs the frontier query); `get {id, related?, brains?}` (row + deps + refs + recent events — **the dispatch contract**: an assignment is `brain` + id, fetched exact — plus `related`: one semantic hop using the title and description as the query, so the records near a task arrive without the agent composing anything, §8.3); `link {id, requires}` (refuses cycles). The ledger's first `add` generates its view descriptor |
+| `braind:state` | `{brain, op, collection?, ...}` with `op ∈ declare \| put \| get \| delete \| list \| collections` (a closed enum in the schema) | collections (§6): `declare {schema, description}` creates the collection and its indexes and generates its `view` descriptor (§8.3); `put {key, body}` validates against the schema and re-projects declared `project` fields under the brain's write lock (`projection: current \| deferred \| none`); `get` / `delete {key}` (delete drops the projection); `list {where?, limit?}` filtered on declared fields with the closed op vocabulary, `truncated` when more exist; `collections` lists every collection with its schema and count. Unknown fields, ops, and undeclared filter fields refuse |
 | `braind:query` | `{brain, sql, params?, limit?}` | read-only `SELECT` against one partition's `state.sqlite` (§6): authorizer-enforced, 2 s timeout, 1 MiB value cap, 128-byte LIKE/GLOB patterns, superlinear built-ins refused, 64 columns, 4 MiB result, row cap (default 100, max 1000), run off the async workers; returns `{columns, rows, truncated}`. The exact interface a `view` descriptor points the agent at |
 
 Export/import are **not tools**: a partition is a directory, so `cp`/rsync
@@ -617,13 +618,27 @@ The agent states what it wants in either vocabulary or both; **the daemon
 owns the translation**. Where translation is not mechanical, the schema
 was declared by the architect so there is nothing to translate.
 
-- **Text only** — semantic records plus projected rows, live rows
-  answering (built in P4).
+- **Text only** — semantic records, view descriptors and projected rows,
+  live rows and live query results answering.
 - **`where` only** — an exact query; results come back in the same
-  envelope shape, ranked by recency; no embedding is computed.
+  envelope shape (`answered_by: exact`), newest first; no embedding is
+  computed.
 - **Both** — "open items about the wire format" is `query: "wire format"`
-  with `where: {status: open}`: the filter narrows the SQL side, the text
-  ranks it, one call.
+  with `where: {filters: [{field: status, op: eq, value: open}]}`: the
+  selection is pushed into the projection search as a prefilter (rows
+  outside it can never take a top-K slot), the text ranks what it
+  selected, one call.
+
+`where` is `{collection?, filters?, ready?}`: the ledger (`items`, the
+default — fields `id`, `item_type`, `title`, `status`, `priority`,
+`created_at`, `updated_at`; `ready` is the derived frontier) or a declared
+collection (its declared fields), with the same closed op vocabulary as
+`state list`. A `where` selects **rows only**: records cannot satisfy a
+row filter, exactly as rows cannot satisfy a record filter, so `where`
+alongside `kind`/`topics`/`tags`/`min_confidence`/`window` refuses. A
+collection declared in some attached brains is searched in those; one
+declared in none refuses. Rows without projected text cannot be ranked by
+text — `where` alone lists them.
 
 **Crossing back from exact to semantic is pointers, not queries.** An item
 already carries refs to records, so `plan get` returns the knowledge
@@ -638,13 +653,40 @@ leads — the link index holds all three edge directions (row → record via
 type tells the agent which it got). A `view` record's prose body embeds;
 its `query` runs at assembly, read-only through the same path as
 `braind:query`, and the compact result is inlined under the envelope with
-a `truncated` flag and the query echoed so the agent can rerun it wider.
-Nothing is ever stale because nothing was stored. `state declare` and
-plan creation **auto-generate** a descriptor ("the tasks of plan_foo live
-in the items of brain `plan/foo`; current state via this query"), so
-"/think what is the state of plan_foo" works on day one; the architect
-adds hand-written views for the plan's important questions — the
-repeatable-query part.
+a `truncated` flag and the query echoed (brain spelled locally) so the
+agent can rerun it wider. Nothing is ever stale because nothing was
+stored. The preview is bounded per envelope — 10 rows, 8 KiB, text cells
+cut at 240 characters (`clipped`), 500 ms — because several views can
+assemble on one page; following the view (`result`, its default) reads up
+to 100 rows under the follow budget, and `braind:query` is the full
+surface. The query names its partition (default: the view's own) and runs
+there **whether or not it is attached**: the access was configured when
+the view was learned (§9's driver model). `learn {kind: view}` requires a
+`query`, every other kind refuses one, and the query must actually run at
+learn and relearn time — a descriptor that never reads is refused, not
+discovered broken at think. A view whose partition is later deleted, or
+whose schema moved on, still assembles, with an `error` instead of a
+`result`. `state declare` and plan creation (a ledger's **first** item)
+**auto-generate** a descriptor — seed tier (windows never age it out),
+tagged `descriptor`, titled `ledger of <brain>` / `<collection> collection
+of <brain>`, its body naming the brain, the tables and the next verbs, its
+query listing the work active-first or the documents newest-first — so
+"/think what is the state of plan/foo" works on day one. Generation happens
+once, under the writing call's lock, and never fails that call (the
+outcome is reported as `descriptor: created | exists | failed`); a
+generated descriptor is an ordinary record, so forgetting it is final. The
+architect adds hand-written views for the plan's important questions —
+the repeatable-query part.
+
+`plan get` carries **`related`**: one semantic hop with the item's title
+and description as the query, over the session's merged space (default),
+an explicit `brains` list, or — for a dispatched agent's fresh session
+with nothing attached — the plan's own brain; up to five compact pointers
+(`ref` — a record for knowledge, the pointer itself for rows and views —
+`source`, `brain`, `title`, `score`), the item itself excluded,
+`related: false` to skip. An unavailable search is reported as
+`related: {error}`, never a failed exact read: the dispatch contract
+holds when the embedder does not.
 
 ### 8.4 Data standards and routing
 
@@ -893,7 +935,8 @@ and `brain-embed` unchanged; `braind` reborn as the thin daemon binary.
       connection + authorizer, timeout, row cap);
    3. the `view` kind with `query`, auto-generated descriptors on plan
       creation and `state declare`, backfill at assembly; `where` in
-      think (exact-only and intersect modes); `plan get {related}`;
+      think (exact-only and intersect modes); `plan get {related}`
+      *(landed: the view bridge is the third of §9's three)*;
    4. the bridge trait over the three internal bridges, with `follow`
       dispatching on pointer type; typed pointers + `follow` hints on
       envelopes; `outline`/`context`/`section`/`row` views; prev/next

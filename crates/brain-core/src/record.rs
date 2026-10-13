@@ -89,6 +89,10 @@ pub enum Kind {
     Skill,
     /// A role an agent assumes — mandate, constraints, focus (§10.2).
     Persona,
+    /// A SQL descriptor (DESIGN-v1 §8.3): the body describes data in prose
+    /// (that is what embeds); the record's typed `query` runs at assembly
+    /// and its bounded result is inlined. The query is its own grounding.
+    View,
 }
 
 /// The per-kind contract from the §3.3 type table.
@@ -187,6 +191,15 @@ impl Kind {
                 flagged_raw: false,
             },
             Kind::Persona => KindSemantics {
+                decay_half_life: None,
+                auto_prunable: false,
+                evidence_contract: &[],
+                compaction_ttl: None,
+                flagged_raw: false,
+            },
+            // A view answers live: nothing it says can go stale, and the
+            // query it carries is what grounds it.
+            Kind::View => KindSemantics {
                 decay_half_life: None,
                 auto_prunable: false,
                 evidence_contract: &[],
@@ -656,7 +669,7 @@ mod tests {
     #[test]
     fn kind_table_invariants() {
         // Kinds retired only by supersession are never auto-prunable.
-        for k in [Kind::Decision, Kind::Skill, Kind::Persona] {
+        for k in [Kind::Decision, Kind::Skill, Kind::Persona, Kind::View] {
             assert!(!k.semantics().auto_prunable, "{k:?}");
             assert!(k.semantics().decay_half_life.is_none(), "{k:?}");
         }
@@ -671,6 +684,7 @@ mod tests {
             Kind::Episode,
             Kind::Skill,
             Kind::Persona,
+            Kind::View,
         ] {
             assert!(!k.semantics().flagged_raw, "{k:?}");
         }

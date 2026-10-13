@@ -10,14 +10,15 @@
 
 use std::collections::BTreeMap;
 
-use brain_core::BrainName;
+use brain_core::{BrainName, Pointer};
 use brain_embed::codec::colbert_from_f16_bytes;
 use brain_embed::{Embedder, LateInteractionEncoder, NaiveMaxSim, Reranker, TokenMatrix};
-use brain_store::{Knowledge, Partition, SearchSpec};
+use brain_store::{Knowledge, Partition, RowQuery, SearchSpec};
 
-use crate::bridge::{bridges, Found};
+use crate::bridge::{bridges, Bridge, Found, Space, ViewRunner, ROW_BRIDGE};
+use crate::bridges::row::{RowFound, WHERE_MAX_ROWS};
 use crate::envelope::{FocusReport, ThinkResponse};
-use crate::error::Result;
+use crate::error::{invalid, Result};
 
 // §5.3: global pool size and blend weights.
 const TOP_K: usize = 100;
@@ -52,6 +53,9 @@ pub struct ThinkArgs {
     pub budget_tokens: Option<usize>,
     pub offset: usize,
     pub focus_brain: Option<BrainName>,
+    /// An exact row selection (`where`, §8.3): alone it is the whole
+    /// search; with a query, the text ranks the rows it selects.
+    pub rows: Option<RowQuery>,
 }
 
 /// Population mean/σ for z-scoring the MaxSim pool (§5.3).
@@ -86,7 +90,7 @@ fn recency(at: &str, now: chrono::DateTime<chrono::Utc>) -> f32 {
 
 struct Candidate {
     brain_idx: usize,
-    bridge_idx: usize,
+    bridge: &'static dyn Bridge,
     found: Found,
     /// `None` when the source stored no matrix: the candidate reranks
     /// neutrally (z = 0) on dense distance alone.
@@ -94,36 +98,204 @@ struct Candidate {
     blended: f32,
 }
 
-/// Two-stage think over attached partitions, returning typed envelopes.
+/// Two-stage think over attached partitions, returning typed envelopes
+/// (§8.3, the unified query surface): text alone ranks semantically over
+/// records, descriptors, and projected rows; a `where` alone is an exact
+/// query in envelope clothing, newest first, with no embedding computed;
+/// both together rank the selected rows by the text.
 pub async fn think(
     stores: &[AttachedBrain<'_>],
     embedder: &dyn Embedder,
     encoder: &dyn LateInteractionEncoder,
+    views: &dyn ViewRunner,
     args: &ThinkArgs,
 ) -> Result<ThinkResponse> {
+    if args.rows.is_some()
+        && (args.kind.is_some()
+            || !args.topics.is_empty()
+            || !args.tags.is_empty()
+            || args.min_confidence.is_some())
+    {
+        return Err(invalid(
+            "where selects rows; kind / topics / tags / min_confidence select records — pass one or the other",
+        ));
+    }
+    let (candidates, ranked) = if args.query.trim().is_empty() {
+        let Some(rows) = &args.rows else {
+            return Err(invalid("a search needs a query, a where, or both"));
+        };
+        exact_candidates(stores, rows, args)?
+    } else {
+        semantic_candidates(stores, embedder, encoder, args).await?
+    };
+
+    // Coverage + rank-based focus report (§5.5 — no locus block in v1).
+    let mut coverage: BTreeMap<BrainName, f32> = BTreeMap::new();
+    for &i in &ranked {
+        let c = &candidates[i];
+        let e = coverage
+            .entry(stores[c.brain_idx].brain.clone())
+            .or_insert(f32::NEG_INFINITY);
+        if c.blended > *e {
+            *e = c.blended;
+        }
+    }
+    let focus = args.focus_brain.as_ref().map(|fb| {
+        let score = coverage.get(fb).copied();
+        let best_other = coverage
+            .iter()
+            .filter(|(b, _)| *b != fb)
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(b, s)| (b.clone(), *s));
+        let signal = match (&score, &best_other) {
+            (None, _) => "absent",
+            (Some(_), None) => "leading",
+            (Some(s), Some((_, o))) => {
+                if s >= o {
+                    "leading"
+                } else {
+                    "trailing"
+                }
+            }
+        };
+        FocusReport {
+            brain: fb.clone(),
+            signal,
+            score,
+            best_other: best_other.as_ref().map(|(b, _)| b.clone()),
+            best_other_score: best_other.as_ref().map(|(_, s)| *s),
+            margin: match (score, &best_other) {
+                (Some(s), Some((_, o))) => Some(s - o),
+                _ => None,
+            },
+        }
+    });
+
+    // Assembly under the token budget: each survivor's bridge answers
+    // from its source, live.
+    let space = Space { stores, views };
+    let n = args.n.unwrap_or(DEFAULT_N).max(1);
+    let budget = args.budget_tokens.unwrap_or(DEFAULT_BUDGET);
+    let mut results = Vec::new();
+    let mut spent = 0usize;
+    let mut truncated = false;
+    let mut next_offset = None;
+
+    for (rank, &i) in ranked.iter().enumerate().skip(args.offset) {
+        if results.len() >= n {
+            truncated = true;
+            next_offset = Some(rank);
+            break;
+        }
+        let c = &candidates[i];
+        let Some(mut envelope) = c
+            .bridge
+            .assemble(&space, c.brain_idx, &c.found, c.blended)
+            .await?
+        else {
+            continue;
+        };
+        envelope.cost = envelope.compute_cost();
+        let cost = envelope.cost;
+        if spent + cost > budget && !results.is_empty() {
+            truncated = true;
+            next_offset = Some(rank);
+            break;
+        }
+        spent += cost;
+        results.push(envelope);
+    }
+
+    Ok(ThinkResponse {
+        results,
+        truncated,
+        next_offset,
+        coverage,
+        focus,
+    })
+}
+
+/// `where` without a query: the selected rows of every attached partition,
+/// newest first (ties by brain, then reference) — no embedding involved.
+/// Each partition contributes at most what the page could reach.
+fn exact_candidates(
+    stores: &[AttachedBrain<'_>],
+    rows: &brain_store::RowQuery,
+    args: &ThinkArgs,
+) -> Result<(Vec<Candidate>, Vec<usize>)> {
+    let reach = (args.offset + args.n.unwrap_or(DEFAULT_N).max(1) + 1).min(WHERE_MAX_ROWS);
+    let mut selected = Vec::new();
+    let mut declared_anywhere = false;
+    for (brain_idx, store) in stores.iter().enumerate() {
+        let Some(matches) = store.partition.select_rows(rows, reach)? else {
+            continue;
+        };
+        declared_anywhere = true;
+        for m in matches {
+            selected.push((brain_idx, m));
+        }
+    }
+    if !declared_anywhere && !stores.is_empty() {
+        return Err(invalid(format!(
+            "no collection {:?} in any searched brain",
+            rows.collection
+        )));
+    }
+    selected.sort_by(|(ba, a), (bb, b)| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then(ba.cmp(bb))
+            .then(b.row_ref.cmp(&a.row_ref))
+    });
+    let mut candidates = Vec::with_capacity(selected.len());
+    for (brain_idx, m) in selected {
+        let Ok(pointer) = Pointer::from_row_ref(stores[brain_idx].brain.clone(), &m.row_ref) else {
+            continue;
+        };
+        candidates.push(Candidate {
+            brain_idx,
+            bridge: &ROW_BRIDGE,
+            found: RowFound::exact(pointer, m.updated_at),
+            maxsim: None,
+            blended: 0.0,
+        });
+    }
+    let ranked = (0..candidates.len()).collect();
+    Ok((candidates, ranked))
+}
+
+/// The text ranks: every bridge finds in every partition, one global
+/// pool, late-interaction rerank, the §5.3 blend, best per group.
+async fn semantic_candidates(
+    stores: &[AttachedBrain<'_>],
+    embedder: &dyn Embedder,
+    encoder: &dyn LateInteractionEncoder,
+    args: &ThinkArgs,
+) -> Result<(Vec<Candidate>, Vec<usize>)> {
     let (dense, tokens) = tokio::join!(
         embedder.embed_query(&args.query),
         encoder.encode_query(&args.query)
     );
     let (query_dense, query_tokens) = (dense?, tokens?);
-    let bridge_set = bridges();
 
     // Stage 1: every bridge finds in every partition.
     let spec = SearchSpec {
         k: TOP_K,
         window_floor: None,
         kind: args.kind.clone(),
+        exclude_kind: None,
         topics: args.topics.clone(),
         tags: args.tags.clone(),
         min_confidence: args.min_confidence,
+        rows: args.rows.clone(),
     };
     let mut candidates: Vec<Candidate> = Vec::new();
     for (brain_idx, store) in stores.iter().enumerate() {
-        for (bridge_idx, bridge) in bridge_set.iter().enumerate() {
+        for bridge in bridges() {
             for found in bridge.find(store, &query_dense, &spec).await? {
                 candidates.push(Candidate {
                     brain_idx,
-                    bridge_idx,
+                    bridge,
                     found,
                     maxsim: None,
                     blended: 0.0,
@@ -184,8 +356,7 @@ pub async fn think(
             Some(m) if sd > 1e-6 => (m - mean) / sd,
             _ => 0.0,
         };
-        let (confidence, utility) =
-            bridge_set[c.bridge_idx].priors(&stores[c.brain_idx], &c.found)?;
+        let (confidence, utility) = c.bridge.priors(&stores[c.brain_idx], &c.found)?;
         c.blended = W_MAXSIM * z
             + W_CONF * confidence
             + W_RECENCY * recency(&c.found.at, now)
@@ -205,94 +376,13 @@ pub async fn think(
     }
     let mut ranked: Vec<usize> = best.into_values().collect();
     ranked.sort_by(|a, b| candidates[*b].blended.total_cmp(&candidates[*a].blended));
-
-    // Coverage + rank-based focus report (§5.5 — no locus block in v1).
-    let mut coverage: BTreeMap<BrainName, f32> = BTreeMap::new();
-    for &i in &ranked {
-        let c = &candidates[i];
-        let e = coverage
-            .entry(stores[c.brain_idx].brain.clone())
-            .or_insert(f32::NEG_INFINITY);
-        if c.blended > *e {
-            *e = c.blended;
-        }
-    }
-    let focus = args.focus_brain.as_ref().map(|fb| {
-        let score = coverage.get(fb).copied();
-        let best_other = coverage
-            .iter()
-            .filter(|(b, _)| *b != fb)
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(b, s)| (b.clone(), *s));
-        let signal = match (&score, &best_other) {
-            (None, _) => "absent",
-            (Some(_), None) => "leading",
-            (Some(s), Some((_, o))) => {
-                if s >= o {
-                    "leading"
-                } else {
-                    "trailing"
-                }
-            }
-        };
-        FocusReport {
-            brain: fb.clone(),
-            signal,
-            score,
-            best_other: best_other.as_ref().map(|(b, _)| b.clone()),
-            best_other_score: best_other.as_ref().map(|(_, s)| *s),
-            margin: match (score, &best_other) {
-                (Some(s), Some((_, o))) => Some(s - o),
-                _ => None,
-            },
-        }
-    });
-
-    // Assembly under the token budget: each survivor's bridge answers
-    // from its source, live.
-    let n = args.n.unwrap_or(DEFAULT_N).max(1);
-    let budget = args.budget_tokens.unwrap_or(DEFAULT_BUDGET);
-    let mut results = Vec::new();
-    let mut spent = 0usize;
-    let mut truncated = false;
-    let mut next_offset = None;
-
-    for (rank, &i) in ranked.iter().enumerate().skip(args.offset) {
-        if results.len() >= n {
-            truncated = true;
-            next_offset = Some(rank);
-            break;
-        }
-        let c = &candidates[i];
-        let Some(mut envelope) = bridge_set[c.bridge_idx]
-            .assemble(stores, c.brain_idx, &c.found, c.blended)
-            .await?
-        else {
-            continue;
-        };
-        envelope.cost = envelope.compute_cost();
-        let cost = envelope.cost;
-        if spent + cost > budget && !results.is_empty() {
-            truncated = true;
-            next_offset = Some(rank);
-            break;
-        }
-        spent += cost;
-        results.push(envelope);
-    }
-
-    Ok(ThinkResponse {
-        results,
-        truncated,
-        next_offset,
-        coverage,
-        focus,
-    })
+    Ok((candidates, ranked))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::AttachedViews;
     use brain_embed::codec::colbert_to_f16_bytes;
     use brain_embed::hash_embed::HashEmbedder;
 
@@ -378,6 +468,7 @@ mod tests {
             origin: "{}".into(),
             tombstone: false,
             reason: None,
+            query: None,
         };
         let chunk = ChunkRow {
             version_id: version.into(),
@@ -467,6 +558,7 @@ mod tests {
             &stores,
             &e,
             &e,
+            &AttachedViews(&stores),
             &ThinkArgs {
                 query: "tokio mpsc channels async".into(),
                 ..Default::default()
@@ -516,7 +608,9 @@ mod tests {
             query: "alpha beta gamma".into(),
             ..Default::default()
         };
-        let resp = think(&stores, &e, &e, &args).await.unwrap();
+        let resp = think(&stores, &e, &e, &AttachedViews(&stores), &args)
+            .await
+            .unwrap();
         assert_eq!(resp.results.len(), 1, "only the current version surfaces");
         assert_eq!(resp.results[0].title(), "second draft");
 
@@ -539,9 +633,12 @@ mod tests {
             origin: "{}".into(),
             tombstone: true,
             reason: Some("test".into()),
+            query: None,
         };
         publish(&p, &k, tomb, vec![]).await.unwrap();
-        let resp = think(&stores, &e, &e, &args).await.unwrap();
+        let resp = think(&stores, &e, &e, &AttachedViews(&stores), &args)
+            .await
+            .unwrap();
         assert!(resp.results.is_empty());
     }
 
@@ -592,6 +689,7 @@ mod tests {
             &stores,
             &e,
             &e,
+            &AttachedViews(&stores),
             &ThinkArgs {
                 query: "unique sentinel phrase".into(),
                 n: Some(1),
@@ -634,6 +732,7 @@ mod tests {
             &stores,
             &e,
             &e,
+            &AttachedViews(&stores),
             &ThinkArgs {
                 query: "common words".into(),
                 n: Some(2),
@@ -652,6 +751,7 @@ mod tests {
             &stores,
             &e,
             &e,
+            &AttachedViews(&stores),
             &ThinkArgs {
                 query: "common words".into(),
                 n: Some(2),
@@ -739,6 +839,7 @@ mod tests {
             &stores,
             &e,
             &e,
+            &AttachedViews(&stores),
             &ThinkArgs {
                 query: "unique sentinel phrase".into(),
                 n: Some(1),
@@ -839,6 +940,7 @@ mod tests {
             origin: "{}".into(),
             tombstone: false,
             reason: None,
+            query: None,
         };
         let chunk_row = ChunkRow {
             version_id: "x1".into(),
@@ -863,6 +965,7 @@ mod tests {
             &stores,
             &e,
             &e,
+            &AttachedViews(&stores),
             &ThinkArgs {
                 query: "query words match here".into(),
                 ..Default::default()
@@ -950,6 +1053,7 @@ mod tests {
             &stores,
             &e,
             &e,
+            &AttachedViews(&stores),
             &ThinkArgs {
                 query: "shared theme words appear".into(),
                 focus_brain: Some(n("bb")),
@@ -1030,6 +1134,7 @@ mod tests {
             origin: "{}".into(),
             tombstone: false,
             reason: None,
+            query: None,
         };
         cite.evidence =
             serde_json::json!([{ "type": "record", "ref": "b:decisions:adr-1" }]).to_string();
@@ -1040,6 +1145,7 @@ mod tests {
             &stores,
             &e,
             &e,
+            &AttachedViews(&stores),
             &ThinkArgs {
                 query: "adopt lance for vectors columnar storage".into(),
                 budget_tokens: Some(100_000),
@@ -1061,7 +1167,7 @@ mod tests {
         else {
             unreachable!()
         };
-        assert!(!projection_stale);
+        assert_eq!(*projection_stale, Some(false));
         assert!(hit.excerpt.contains("adopt lance"));
         // Projected fields live in the excerpt only; the rest inline.
         assert!(

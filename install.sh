@@ -49,6 +49,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$NAME" in (*[!a-z0-9_-]*|'') echo "install: --name must be [a-z0-9_-]+" >&2; exit 2 ;; esac
+# <name>-auth-headers is the helper path of the daemon <name>.
+case "$NAME" in (*-auth-headers) echo "install: --name must not end in -auth-headers (another daemon's helper path)" >&2; exit 2 ;; esac
 case "$PORT" in (*[!0-9]*|'') echo "install: --port must be a number" >&2; exit 2 ;; esac
 # The unit runs from no particular directory: every path must be absolute.
 # Characters systemd would reinterpret in Environment=/ExecStart= are
@@ -97,7 +99,9 @@ BIN_MARKER="$BIN/.$NAME.braind-v1"
 # binary so the registration outlives the source checkout.
 HELPER="$BIN/$NAME-auth-headers"
 HELPER_SRC="$REPO_ROOT/clients/claude-code/bin/braind-auth-headers.sh"
-HELPER_MARKER="$BIN/.$NAME-auth-headers.braind-v1"
+# Its own suffix: a name has no dots, so no daemon's `.<name>.braind-v1`
+# can ever equal a helper's marker and vouch for replacing it.
+HELPER_MARKER="$BIN/.$NAME-auth-headers.braind-v1-helper"
 
 say() { printf '\033[1m[braind install]\033[0m %s\n' "$*"; }
 die() { echo "install: $*" >&2; exit 1; }

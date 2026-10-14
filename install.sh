@@ -96,6 +96,8 @@ BIN_MARKER="$BIN/.$NAME.braind-v1"
 # The headersHelper a user-scope registration runs: installed beside the
 # binary so the registration outlives the source checkout.
 HELPER="$BIN/$NAME-auth-headers"
+HELPER_SRC="$REPO_ROOT/clients/claude-code/bin/braind-auth-headers.sh"
+HELPER_MARKER="$BIN/.$NAME-auth-headers.braind-v1"
 
 say() { printf '\033[1m[braind install]\033[0m %s\n' "$*"; }
 die() { echo "install: $*" >&2; exit 1; }
@@ -105,7 +107,11 @@ run() { if [ "$DRY" = 1 ]; then echo "  would run: $*"; else "$@"; fi; }
 if [ -e "$BIN/$NAME" ] && [ ! -e "$BIN_MARKER" ] && [ "$REPLACE" = 0 ]; then
   die "$BIN/$NAME exists and was not installed by this script (another braind?). Pick another --name, or pass --replace."
 fi
-if [ -e "$HELPER" ] && [ ! -e "$BIN_MARKER" ] && [ "$REPLACE" = 0 ]; then
+# The helper has its own marker: an install from before the helper existed
+# left the binary's marker, which cannot vouch for a file at the helper's
+# path. A byte-identical copy of ours is adopted.
+if [ -e "$HELPER" ] && [ ! -e "$HELPER_MARKER" ] && [ "$REPLACE" = 0 ] \
+   && ! cmp -s "$HELPER" "$HELPER_SRC"; then
   die "$HELPER exists and was not installed by this script. Pick another --name, or pass --replace."
 fi
 if [ -e "$UNIT" ] && ! grep -qF "$MARKER" "$UNIT" && [ "$REPLACE" = 0 ]; then
@@ -141,9 +147,10 @@ say "plan: $NAME → $BIN/$NAME, home $HOME_DIR, port $PORT, features $FEATURES"
 run cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p braind --features "$FEATURES"
 run mkdir -p "$BIN" "$HOME_DIR" "$UNIT_DIR"
 run install -m755 "$REPO_ROOT/target/release/braind" "$BIN/$NAME"
-run install -m755 "$REPO_ROOT/clients/claude-code/bin/braind-auth-headers.sh" "$HELPER"
+run install -m755 "$HELPER_SRC" "$HELPER"
 if [ "$DRY" = 0 ]; then
   git -C "$REPO_ROOT" rev-parse HEAD >"$BIN_MARKER" 2>/dev/null || date -u >"$BIN_MARKER"
+  cp "$BIN_MARKER" "$HELPER_MARKER"
   say "installed $BIN/$NAME and $HELPER"
 fi
 

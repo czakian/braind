@@ -50,31 +50,38 @@ never point them at different daemons. The skills accept either name.
    `claude plugin marketplace add <repo>`, then
    `claude plugin install braind@braind` (it reads from the checkout, so a
    pull updates it). For one session instead:
-   `claude --plugin-dir <repo>/clients/claude-code`. For a daemon on
-   another port or home, export `BRAIND_URL` and `BRAIND_HOME` before
-   starting Claude Code — or register it user-scope with the `add-json`
-   command `install.sh` prints (a headersHelper: the token is never
-   stored in `~/.claude.json`).
+   `claude --plugin-dir <repo>/clients/claude-code`. The plugin's server
+   reads `BRAIND_URL` (default `http://127.0.0.1:27246/mcp`) and
+   `BRAIND_HOME` (default `~/.braind`): for a daemon on another port or
+   home, export BOTH wherever Claude Code starts — always, while the plugin
+   is installed. A user-scope registration (the `add-json` command
+   `install.sh` prints; a headersHelper, so the token is never stored in
+   `~/.claude.json`) is optional on top of it, and must name the same URL,
+   or the session sees two daemons.
 3. The agent type: the plugin's agent is `braind:braind-agent`, but
    personas and the dispatch guard name the bare `braind-agent` — install
    it user-scope too (and again after pulling a change to it):
-   `install -m644 clients/claude-code/agents/braind-agent.md ~/.claude/agents/`.
+   `install -D -m644 clients/claude-code/agents/braind-agent.md ~/.claude/agents/braind-agent.md`.
 
-Coming from v0 (the onyx cutover, 2026-10-15): stop and disable the v0
-unit and its timers; move the v0 home aside (`mv ~/.braind ~/.braind-v0`)
-with its units and binaries, since `install.sh` refuses all three;
-`./install.sh` (no `--start`), link the v0 model cache into the new home,
-`braind migrate --from ~/.braind-v0 --dry-run`, then without `--dry-run`;
-`./install.sh --start --seed`, then
-`braind corpus import personas --brain personas --update` so the v1
-persona text replaces migrated v0 records of the same title. Re-register
-`brains` with the helper command (a v0 registration carries the old
-token as a static header), install the plugin and agent as above, and
-remove the v0 client pieces under `~/.claude`: the bare commands
-(`think`, `learn`, `relearn`, `forget`, `brains`, `seed`, `dev`,
-`brain-export`, `brain-import`, `agentic`, `agentic-fork`), the v0
-`braind-agent.md`, and the `braind-precompact-rearm.sh` PreCompact hook;
-replace `hooks/braind-dispatch-guard.sh` with `hooks/scripts/`'s.
+Coming from v0 (the onyx cutover, 2026-10-15), in this order:
+1. Stop and disable the v0 unit and its timers; move the v0 home aside
+   (`mv ~/.braind ~/.braind-v0`) with its units and binaries, since
+   `install.sh` refuses all three.
+2. `./install.sh` (no `--start`); link the v0 model cache into the new
+   home; `braind migrate --from ~/.braind-v0 --dry-run`, then without
+   `--dry-run`.
+3. `./install.sh --start --seed`, then
+   `braind corpus import personas --brain personas --update` so the v1
+   persona text replaces migrated v0 records of the same title.
+4. Remove the v0 client pieces under `~/.claude`: the `brains`
+   registration (it carries the old token as a static header), the bare
+   commands (`think`, `learn`, `relearn`, `forget`, `brains`, `seed`,
+   `dev`, `brain-export`, `brain-import`, `agentic`, `agentic-fork`), the
+   v0 `agents/braind-agent.md`, and the `braind-precompact-rearm.sh`
+   PreCompact hook.
+5. Only then install the v1 side: re-register `brains` with the helper
+   command, install the plugin and the bare agent as above, and replace
+   `hooks/braind-dispatch-guard.sh` with `hooks/scripts/`'s.
 
 ## Trial session
 

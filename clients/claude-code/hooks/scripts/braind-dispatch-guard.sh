@@ -18,7 +18,8 @@ command -v jq >/dev/null 2>&1 || exit 0
 input=$(cat)
 
 sub_type=$(printf '%s' "$input" | jq -r '.tool_input.subagent_type // empty' 2>/dev/null)
-[[ "$sub_type" == "braind-agent" ]] && exit 0
+# The bare name (a user-scope agent file) or the plugin's namespaced one.
+case "$sub_type" in braind-agent|braind:braind-agent) exit 0 ;; esac
 
 prompt=$(printf '%s' "$input" | jq -r '.tool_input.prompt // empty' 2>/dev/null)
 [[ -n "$prompt" ]] || exit 0

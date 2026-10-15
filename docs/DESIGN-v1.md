@@ -1040,10 +1040,13 @@ and `brain-embed` unchanged; `braind` reborn as the thin daemon binary.
    depend on the registrant — `mcp__brains__*` user-scope,
    `mcp__plugin_braind_brains__*` plugin-provided, deduplicated by
    endpoint with user scope winning — so the skills accept both and the
-   cutover registers exactly one. The host half — installing v1 in place
-   of the v0 unit, migrating `~/.braind`, swapping the registration, and
-   removing the v0 hooks from `~/.claude` — is the user's call and waits
-   for it.)*
+   cutover registers exactly one. The host half landed on onyx on
+   2026-10-15: v1 replaced the v0 unit on the same port, `~/.braind` was
+   migrated fresh (13 brains, 3,008 entities, 0 unresolved links; v0 is
+   kept at `~/.braind-v0` with its units, binaries and client pieces
+   under `rollback/`), `brains` is registered through the headersHelper,
+   the plugin installs from the repo's local marketplace, and the v0
+   commands, agent and PreCompact hook are gone from `~/.claude`.)*
 8. **Later, gated on P5 settling**: external bridges (§9) in pull order;
    cross-host sync over the origin-prefixed namespace; freer SQL writes if
    a plan ever needs them.

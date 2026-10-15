@@ -1,0 +1,14 @@
+{
+  "name": "braind",
+  "owner": {
+    "name": "czakian"
+  },
+  "description": "The braind Claude Code plugin, installed from a local checkout of this repo.",
+  "plugins": [
+    {
+      "name": "braind",
+      "source": "./clients/claude-code",
+      "description": "braind v1 client: the nine knowledge skills, the braind-agent dispatch definition, and the host daemon's MCP server."
+    }
+  ]
+}

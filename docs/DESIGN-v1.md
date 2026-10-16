@@ -568,6 +568,11 @@ describing itself.
 | `/discover` | look at the registry, rank partitions **semantically** against the query or the cwd context, suggest, and auto-attach the relevant ones (threshold, user-confirmed) so no other agent's insight is missed; always attaches `skills/` | discover, attach |
 | `/scheme` | build a plan bundle under `plan/<name>` with the **architect** role: the ledger is the status/state bus, `think` over the bundle is the scratch pad; the architect **declares the exact-state schema** (item types, `data` fields, collections) so executors fill a schema and never invent one; completion **distills** (project learnings → project brain, repeatable processes → `skills`) and then **deletes** the bundle (§8.6) | attach `{create}`, state `{declare}`, plan, learn, think, delete |
 
+Each skill also answers to its conversational spellings — `/learned`,
+`/learning`, `/forgot`, `/attaching`, `/created-brain`, … — generated as
+user-only copies of its contract (`disable-model-invocation`), so the
+model's skill listing stays the nine.
+
 ### 8.2 The eleven wire tools
 
 Deliberately few and rich: every tool schema rides in every session's

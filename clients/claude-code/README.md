@@ -22,6 +22,13 @@ Claude Code to it and carries the nine user-facing skills.
   tells the agent to fetch; agents improve it by relearning, and every
   agent on the host shares the improvement (§8.1). `think` is deliberately
   not a skill: agents search without being told to.
+- **Aliases** — the conversational spellings of the nine (`/learned`,
+  `/learning`, `/forgot`, `/attaching`, `/created-brain`, …): thirty more
+  `skills/<alias>/SKILL.md`, user-only (`disable-model-invocation`, so the
+  model's skill listing stays the nine), each a copy of its skill's
+  contract and tools. They are generated: edit the table in
+  `scripts/gen-aliases.sh` (or the skill) and rerun it; `smoke.sh` fails
+  on drift.
 - **`agents/braind-agent.md`** — the sub-agent for orchestrated dispatch:
   an assignment is `brain` + item id, fetched exact with `plan get`;
   explicit `brains` / `brain` on every call (sub-agents share the
@@ -107,7 +114,8 @@ bash clients/claude-code/scripts/smoke.sh
 ```
 
 Static checks always: hook scripts parse, manifests are valid JSON, the
-nine skills carry their contract frontmatter and point at `skills/braind`.
+nine skills carry their contract frontmatter and point at `skills/braind`,
+and the aliases are exactly what `scripts/gen-aliases.sh` writes.
 With `BRAIND_SMOKE_HOME=<a v1 home>` it also runs a live round trip
 against that daemon (initialize → tools/list → attach a throwaway brain →
 learn → think → delete), and refuses to write unless the server exposes

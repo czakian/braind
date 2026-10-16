@@ -2,7 +2,8 @@
 # smoke.sh — sanity check for the braind Claude Code plugin.
 #
 # Static: bash -n on hook scripts, JSON manifests, the nine skill contracts
-# (frontmatter: name, description, allowed-tools), the agent definition.
+# (frontmatter: name, description, allowed-tools), their aliases (exactly
+# what scripts/gen-aliases.sh writes), the agent definition.
 #
 # Live (optional): with BRAIND_SMOKE_HOME pointing at a v1 home (its token
 # and config are read from there; default port 27246), a round trip
@@ -80,6 +81,11 @@ for s in "${SKILLS[@]}"; do
     missing=$(frontmatter "$f" "$s" name,description,allowed-tools 1)
     if [[ -z "$missing" ]]; then ok "skills/$s"; else fail "skills/$s: $missing"; fi
 done
+if drift=$("$PLUGIN_ROOT/scripts/gen-aliases.sh" --check); then
+    ok "skills/: the aliases scripts/gen-aliases.sh writes"
+else
+    fail "aliases differ from scripts/gen-aliases.sh (rerun it): ${drift//$'\n'/; }"
+fi
 [[ -d "$PLUGIN_ROOT/commands" ]] && fail "commands/ is back: the v0 stubs were collapsed into skills/" || ok "no v0 command stubs"
 agent="$PLUGIN_ROOT/agents/braind-agent.md"
 if [[ ! -f "$agent" ]]; then

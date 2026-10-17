@@ -242,3 +242,9 @@ spec = {
 print(f"  claude mcp add-json -s user {shlex.quote(name)} {shlex.quote(json.dumps(spec))}")
 PY
 echo "  (or install the plugin from clients/claude-code — register one of the two, not both)"
+# Clients without a headersHelper run the binary's stdio bridge, which
+# reads the token from the home the same way.
+say "other MCP clients (codex, agy) — a stdio bridge; the token stays in $HOME_DIR:"
+H=$(printf %q "BRAIND_HOME=$HOME_DIR") B=$(printf %q "$BIN/$NAME")
+echo "  codex mcp add $NAME --env $H -- $B connect"
+echo "  agy mcp add --env $H $NAME $B connect"

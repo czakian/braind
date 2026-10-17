@@ -1139,8 +1139,11 @@ the abstraction is real, and it must not grow past three until they say so.
   race — finalized in P4.
 - **One binary, subcommands**: `braind` (serve, the default) plus
   `braind corpus import`, `braind migrate` (v0 stores), `braind reembed`,
-  `braind distill` — the non-serve subcommands run as MCP clients of the
-  daemon, or standalone by taking `braind.lock` while it is down.
+  `braind distill`, `braind connect` — the non-serve subcommands run as
+  MCP clients of the daemon, or standalone by taking `braind.lock` while
+  it is down. `connect` is a stdio MCP server relayed to the daemon, for
+  clients that cannot run a headersHelper (Codex, agy): the token stays
+  in the home, and each bridge process is its own transport session.
 - **Write policy is convention, not enforcement**: v0's scoped job
   tokens do not return; "executors write only where directed" lives in
   the skill playbooks and dispatch prompts, audited via the ledger's

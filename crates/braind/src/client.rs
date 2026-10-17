@@ -133,26 +133,32 @@ impl McpClient {
         })
     }
 
-    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let resp = self
-            .post(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
-            .await?;
-        if resp.status == 401 {
-            return Err("the daemon refused the token (401)".into());
-        }
-        if resp.status != 200 {
-            return Err(format!(
-                "HTTP {}: {}",
-                resp.status,
-                String::from_utf8_lossy(&resp.body)
-            ));
+    /// Send one JSON-RPC message as is: the daemon's reply, or `None` for
+    /// an accepted notification (202). The session the daemon assigns at
+    /// `initialize` rides every later message.
+    pub async fn forward(&mut self, msg: &Value) -> Result<Option<Value>, String> {
+        let resp = self.post(msg).await?;
+        match resp.status {
+            200 => {}
+            202 => return Ok(None),
+            401 => return Err("the daemon refused the token (401)".into()),
+            s => return Err(format!("HTTP {s}: {}", String::from_utf8_lossy(&resp.body))),
         }
         if resp.session.is_some() {
             self.session = resp.session;
         }
-        let v: Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&resp.body)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let v = self
+            .forward(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
+            .await?
+            .ok_or_else(|| format!("{method}: no reply"))?;
         if let Some(err) = v.get("error") {
             return Err(format!("{method}: {err}"));
         }

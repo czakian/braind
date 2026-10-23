@@ -55,6 +55,9 @@ with no conclusion.
 
 - `see_also`: `dev/debugger` — a review that surfaces a real bug often hands
   off into debugging rather than just reporting it.
-- Corpus gap: no review procedure exists in `skills` yet. When one is
-  captured (/create-skill), name it here — the reviewer persona should run
-  on it for the mechanics of a review pass.
+- `skills/review`: `Procedure — request an external review` and
+  `Procedure — write a review brief` — the author's side of a review by
+  another model (`/codex-review`, `/claude-review`, `/argon-review`). The
+  reviewer's side — read-only, `/think` with the author's brains, the
+  `REVIEW-STATUS` reply protocol — is fixed in
+  `clients/review/reviewer-prompt.md`, which adopts this persona first.

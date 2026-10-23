@@ -10,8 +10,11 @@
 #                     daemon <name> and its auth helper <name>-auth-headers
 #     --cpu           skip GPU auto-detect: candle on CPU (same geometry, slower)
 #     --start         enable + start the unit and wait for health
-#     --seed          import seeds/braind into skills/braind and personas/ into personas
+#     --seed          import seeds/braind into skills/braind, seeds/review into
+#                     skills/review and personas/ into personas
 #                     (needs --start or a running daemon)
+#     --agents        link the reviewer skills (codex-review, claude-review,
+#                     argon-review) into ~/.agents and each harness: clients/review/install.sh
 #     --replace       allow replacing a binary / unit / port this script did not install
 #     --dry-run       print the plan; change nothing
 #
@@ -32,7 +35,7 @@ NAME=braind
 HOME_DIR="$HOME/.braind"
 PORT=27246
 PREFIX="$HOME/.local"
-GPU=auto START=0 SEED=0 REPLACE=0 DRY=0 PORT_SET=0
+GPU=auto START=0 SEED=0 AGENTS=0 REPLACE=0 DRY=0 PORT_SET=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) NAME="$2"; shift 2 ;;
@@ -42,9 +45,10 @@ while [ $# -gt 0 ]; do
     --cpu) GPU=0; shift ;;
     --start) START=1; shift ;;
     --seed) SEED=1; shift ;;
+    --agents) AGENTS=1; shift ;;
     --replace) REPLACE=1; shift ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     *) echo "install: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -222,9 +226,20 @@ if [ "$SEED" = 1 ]; then
   (cd "$REPO_ROOT" && run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import seeds/braind \
     --brain skills/braind --create \
     --description "how to use braind: the procedures behind the nine skills")
+  (cd "$REPO_ROOT" && run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import seeds/review \
+    --brain skills/review --create \
+    --description "how to request and handle independent reviews by other models (codex, claude, argon)")
   (cd "$REPO_ROOT" && run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import personas \
     --brain personas --create \
     --description "agent roles: mandate, constraints and focus for each persona")
+fi
+
+if [ "$AGENTS" = 1 ]; then
+  if [ "$DRY" = 1 ]; then
+    "$REPO_ROOT/clients/review/install.sh" --prefix "$PREFIX" --dry-run
+  else
+    "$REPO_ROOT/clients/review/install.sh" --prefix "$PREFIX"
+  fi
 fi
 
 # headersHelper runs in a shell at connect time, so the token stays in the

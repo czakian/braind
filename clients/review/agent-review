@@ -1,0 +1,549 @@
+#!/usr/bin/env python3
+"""agent-review: run a headless, multi-turn review by another model.
+
+Backs the codex-review, claude-review and argon-review skills in every harness
+(Claude Code, Codex, Antigravity). One review is one native session of the
+reviewer's CLI; the calling agent answers the reviewer's questions with
+`reply`, which resumes that session.
+
+    agent-review start  --reviewer codex --brains 737_sim,skills/ --brief-file brief.md
+    agent-review reply  <id> --file answers.md     # answer questions / ask for a re-check
+    agent-review wait   <id> [--timeout 540]       # after --detach
+    agent-review show   <id> [--turn N]
+    agent-review list
+    agent-review config [--reviewer codex]
+
+Configuration: reviewers.toml beside this script (override with
+$AGENT_REVIEW_CONFIG). --model / --effort on `start` override it for one review.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import time
+import tomllib
+import uuid
+from pathlib import Path
+
+HOME_DIR = Path(__file__).resolve().parent
+TOOL = Path(__file__).absolute()  # as invoked (~/.agents/review/…), for the hints printed to callers
+CONFIG_PATH = Path(os.environ.get("AGENT_REVIEW_CONFIG", HOME_DIR / "reviewers.toml"))
+STATUS_RE = re.compile(r"^\s*\**REVIEW-STATUS:\s*(QUESTIONS|COMPLETE)\b", re.I | re.M)
+AGY_ARG_LIMIT = 100_000  # bytes; Linux caps a single argv string at 128 KiB
+
+EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_RUNNING = 0, 1, 2, 3
+
+
+class ReviewError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- config
+
+
+def load_config() -> dict:
+    try:
+        with open(CONFIG_PATH, "rb") as fh:
+            return tomllib.load(fh)
+    except FileNotFoundError:
+        raise ReviewError(f"config not found: {CONFIG_PATH}")
+
+
+def resolve_reviewer(cfg: dict, name: str, model: str | None, effort: str | None) -> dict:
+    reviewers = cfg.get("reviewers", {})
+    if name not in reviewers:
+        raise ReviewError(f"unknown reviewer {name!r}; configured: {', '.join(reviewers)}")
+    r = {**cfg.get("defaults", {}), **reviewers[name], "name": name}
+    if model:
+        r["model"] = model
+    if effort:
+        r["effort"] = effort
+    allowed = r.get("efforts")
+    if allowed and r.get("effort") not in allowed:
+        raise ReviewError(f"effort {r.get('effort')!r} not valid for {name}; use one of {allowed}")
+    for key in ("harness", "model", "effort"):
+        if not r.get(key):
+            raise ReviewError(f"reviewer {name!r} has no {key} in {CONFIG_PATH}")
+    return r
+
+
+def state_root(cfg: dict) -> Path:
+    raw = os.environ.get("AGENT_REVIEW_STATE") or cfg.get("defaults", {}).get(
+        "state_dir", "~/.local/state/agent-review")
+    root = Path(raw).expanduser()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+# --------------------------------------------------------------------------- state
+
+
+def review_dir(cfg: dict, rid: str) -> Path:
+    d = state_root(cfg) / rid
+    if not (d / "meta.json").exists():
+        raise ReviewError(f"no review {rid!r} under {state_root(cfg)}")
+    return d
+
+
+def read_meta(d: Path) -> dict:
+    return json.loads((d / "meta.json").read_text())
+
+
+def write_meta(d: Path, meta: dict) -> None:
+    tmp = d / f".meta.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(meta, indent=2) + "\n")
+    tmp.replace(d / "meta.json")
+
+
+def now() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def current_turn(meta: dict) -> dict:
+    return meta["turns"][-1]
+
+
+def is_running(turn: dict) -> bool:
+    return turn["state"] == "running" and pid_alive(turn.get("pid"))
+
+
+# --------------------------------------------------------------------------- prompts
+
+
+def parse_brains(raw: str) -> list[str]:
+    if raw.strip().lower() == "none":
+        return []
+    brains = [b.strip() for b in raw.split(",") if b.strip()]
+    if not brains:
+        raise ReviewError("--brains is empty; pass the caller's attached brains or 'none'")
+    return brains
+
+
+def render_initial_prompt(r: dict, meta: dict, brief: str, role_text: str) -> str:
+    brains = meta["brains"]
+    brains_json = json.dumps(brains)
+    fields = {
+        "reviewer": r["name"],
+        "model": r["model"],
+        "effort": r["effort"],
+        "cwd": meta["cwd"],
+        "date": dt.date.today().isoformat(),
+        "max_turns": str(meta["max_turns"]),
+        "brains": ", ".join(f"`{b}`" for b in brains) if brains else "(none)",
+        "brains_json": brains_json,
+        "think_example": (f'think {{query: "<subject of the review>", brains: {brains_json}}}'
+                          if brains else "(no brains were provided for this review)"),
+    }
+    text = role_text
+    for key, value in fields.items():
+        text = text.replace("{{" + key + "}}", value)
+    return f"{text.rstrip()}\n\n---\n\n# Brief from the author\n\n{brief.strip()}\n"
+
+
+def render_reply_prompt(meta: dict, message: str) -> str:
+    n = len(meta["turns"]) + 1
+    return (f"# Message from the author (turn {n} of at most {meta['max_turns']})\n\n"
+            f"{message.strip()}\n\n"
+            "Continue the review under the same role and rules. Re-`think` if this "
+            "changes what earlier decisions bear on it. Re-read any file the author "
+            "says changed instead of relying on your earlier reading. End with exactly "
+            "one `REVIEW-STATUS: QUESTIONS` or `REVIEW-STATUS: COMPLETE` line.\n")
+
+
+def role_text_for(r: dict, role_file: str | None) -> str:
+    path = Path(role_file or r.get("role_file") or HOME_DIR / "reviewer-prompt.md").expanduser()
+    if not path.is_absolute():
+        path = HOME_DIR / path
+    return path.read_text()
+
+
+def review_status(reply: str) -> str:
+    matches = STATUS_RE.findall(reply)
+    return matches[-1].upper() if matches else "UNKNOWN"
+
+
+# --------------------------------------------------------------------------- harnesses
+
+
+def child_env() -> dict:
+    """Environment for the reviewer CLI, without the calling session's identity."""
+    env = dict(os.environ)
+    for key in list(env):
+        if (key == "CLAUDECODE" or key.startswith("CLAUDE_CODE_")
+                or key in ("CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_PLUGIN_DATA", "CLAUDE_PLUGIN_ROOT")
+                or key.startswith("CODEX_COMPANION_")):
+            env.pop(key)
+    return env
+
+
+def build_command(r: dict, meta: dict, turn_no: int, prompt_file: Path, reply_file: Path):
+    """Return (argv, stdin_text) for one turn of the reviewer's harness."""
+    harness = r["harness"]
+    prompt = prompt_file.read_text()
+    first = turn_no == 1
+    native = meta.get("native_session")
+
+    if harness == "claude":
+        argv = ["claude", "-p", "--model", r["model"], "--effort", r["effort"],
+                "--output-format", "json", "--permission-mode", r.get("permission_mode", "default")]
+        argv += ["--session-id", native] if first else ["--resume", native]
+        if r.get("allowed_tools"):
+            argv += ["--allowedTools", *r["allowed_tools"]]
+        if r.get("disallowed_tools"):
+            argv += ["--disallowedTools", *r["disallowed_tools"]]
+        argv += r.get("extra_args", [])
+        return argv, prompt
+
+    if harness == "codex":
+        overrides = [f'model_reasoning_effort="{r["effort"]}"',
+                     f'sandbox_mode="{r.get("sandbox", "read-only")}"']
+        overrides += [f'mcp_servers.{t.split(".", 1)[0]}.tools.{t.split(".", 1)[1]}.approval_mode="approve"'
+                      for t in r.get("approve_mcp_tools", [])]
+        argv = ["codex", "exec"] + ([] if first else ["resume"])
+        argv += ["--json", "--skip-git-repo-check", "-m", r["model"], "-o", str(reply_file)]
+        for o in overrides:
+            argv += ["-c", o]
+        if first:
+            argv += ["-C", meta["cwd"]]
+        argv += r.get("extra_args", [])
+        argv += ([] if first else [native]) + ["-"]
+        return argv, prompt
+
+    if harness == "agy":
+        if len(prompt.encode()) > AGY_ARG_LIMIT:
+            prompt = (f"Your full instructions for this turn are in the file {prompt_file}. "
+                      "Read the whole file before doing anything else, then follow it.")
+        argv = ["agy", "--output-format", "json", "--model", r["model"], "--effort", r["effort"],
+                "--print-timeout", f"{int(meta['timeout_seconds'])}s"]
+        if r.get("mode"):
+            argv += ["--mode", r["mode"]]
+        if not first:
+            argv += ["--conversation", native]
+        argv += r.get("extra_args", [])
+        argv += [f"--print={prompt}"]
+        return argv, None
+
+    raise ReviewError(f"unsupported harness {harness!r}")
+
+
+def parse_output(r: dict, meta: dict, stdout: str, reply_file: Path) -> tuple[str, str | None]:
+    """Return (reply_text, native_session_id) from a finished turn."""
+    harness = r["harness"]
+    if harness == "claude":
+        data = json.loads(stdout)
+        if data.get("is_error"):
+            raise ReviewError(f"claude reported an error: {data.get('result') or data.get('subtype')}")
+        return data.get("result") or "", data.get("session_id")
+    if harness == "codex":
+        thread = None
+        for line in stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") == "thread.started":
+                thread = event.get("thread_id")
+            elif event.get("type") in ("error", "turn.failed"):
+                raise ReviewError(f"codex: {event.get('message') or event.get('error')}")
+        text = reply_file.read_text() if reply_file.exists() else ""
+        return text, thread
+    if harness == "agy":
+        data = json.loads(stdout)
+        if data.get("status") != "SUCCESS":
+            raise ReviewError(f"agy status {data.get('status')}: {data.get('error') or data.get('response')}")
+        return data.get("response") or "", data.get("conversation_id")
+    raise ReviewError(f"unsupported harness {harness!r}")
+
+
+# --------------------------------------------------------------------------- turn execution
+
+
+def run_turn(cfg: dict, rid: str, turn_no: int) -> None:
+    """Execute one turn synchronously and record the outcome in meta.json."""
+    d = review_dir(cfg, rid)
+    meta = read_meta(d)
+    r = meta["reviewer"]
+    turn = meta["turns"][turn_no - 1]
+    turn["pid"] = os.getpid()
+    write_meta(d, meta)
+
+    stem = f"turn-{turn_no:02d}"
+    prompt_file, reply_file = d / f"{stem}.prompt.md", d / f"{stem}.reply.md"
+    raw_file, err_file = d / f"{stem}.raw", d / f"{stem}.stderr"
+    try:
+        argv, stdin_text = build_command(r, meta, turn_no, prompt_file, reply_file)
+        (d / f"{stem}.cmd").write_text(shlex.join(a if len(a) < 500 else a[:60] + "…" for a in argv) + "\n")
+        proc = subprocess.run(argv, input=stdin_text, capture_output=True, text=True,
+                              cwd=meta["cwd"], env=child_env(),
+                              timeout=meta["timeout_seconds"] + 60)
+        raw_file.write_text(proc.stdout)
+        err_file.write_text(proc.stderr)
+        if proc.returncode != 0:
+            try:  # prefer the harness's own error event over a raw output dump
+                parse_output(r, meta, proc.stdout, reply_file)
+            except ReviewError as exc:
+                raise ReviewError(f"{r['harness']} exited {proc.returncode}: {exc}")
+            except (OSError, json.JSONDecodeError):
+                pass
+            tail = (proc.stderr or proc.stdout).strip()[-1500:]
+            raise ReviewError(f"{r['harness']} exited {proc.returncode}: {tail}")
+        text, native = parse_output(r, meta, proc.stdout, reply_file)
+        if not text.strip():
+            raise ReviewError(f"{r['harness']} returned an empty reply; see {raw_file}")
+        reply_file.write_text(text)
+        meta = read_meta(d)
+        if native:
+            meta["native_session"] = meta.get("native_session") or native
+        turn = meta["turns"][turn_no - 1]
+        turn.update(state="done", finished=now(), review_status=review_status(text))
+    except subprocess.TimeoutExpired:
+        meta = read_meta(d)
+        turn = meta["turns"][turn_no - 1]
+        turn.update(state="failed", finished=now(), error=f"timed out after {meta['timeout_seconds']}s")
+    except (ReviewError, OSError, json.JSONDecodeError) as exc:
+        meta = read_meta(d)
+        turn = meta["turns"][turn_no - 1]
+        turn.update(state="failed", finished=now(), error=str(exc))
+    turn.pop("pid", None)
+    write_meta(d, meta)
+
+
+def launch(cfg: dict, rid: str, turn_no: int, detach: bool) -> int:
+    if not detach:
+        run_turn(cfg, rid, turn_no)
+        return report(cfg, rid)
+    d = review_dir(cfg, rid)
+    log = open(d / f"turn-{turn_no:02d}.worker.log", "w")
+    proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_run", rid, str(turn_no)],
+                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                            start_new_session=True)
+    meta = read_meta(d)
+    turn = meta["turns"][turn_no - 1]
+    if turn["state"] == "running" and "pid" not in turn:  # the worker records its own pid too
+        turn["pid"] = proc.pid
+        write_meta(d, meta)
+    print(f"review-id: {rid}\nturn: {turn_no}   state: running (detached, pid {proc.pid})\n"
+          f"next: {TOOL} wait {rid} --timeout 540")
+    return EXIT_RUNNING
+
+
+# --------------------------------------------------------------------------- reporting
+
+
+def report(cfg: dict, rid: str, turn_no: int | None = None, as_json: bool = False) -> int:
+    d = review_dir(cfg, rid)
+    meta = read_meta(d)
+    if turn_no is not None and not 1 <= turn_no <= len(meta["turns"]):
+        raise ReviewError(f"review {rid} has turns 1..{len(meta['turns'])}")
+    turn = meta["turns"][(turn_no or len(meta["turns"])) - 1]
+    n = turn["n"]
+    reply_file = d / f"turn-{n:02d}.reply.md"
+    reply = reply_file.read_text() if turn["state"] == "done" and reply_file.exists() else ""
+    r = meta["reviewer"]
+    running = turn["state"] == "running" and pid_alive(turn.get("pid"))
+    state = "running" if running else ("failed" if turn["state"] == "running" else turn["state"])
+    if state == "failed" and turn["state"] == "running":
+        turn.update(state="failed", error="worker exited without recording a result")
+        write_meta(d, meta)
+    turns_left = meta["max_turns"] - len(meta["turns"])
+    tool = TOOL
+    last = meta["turns"][-1]  # what to do next depends on the latest turn, not the one shown
+    if last is not turn:
+        nxt = f"{tool} show {rid}   (turn {n} is history; latest is turn {last['n']})"
+    elif state == "running":
+        nxt = f"{tool} wait {rid} --timeout 540"
+    elif state == "failed" and n == 1:
+        nxt = "fix the cause, then start a new review (a failed first turn cannot be resumed)"
+    elif state == "failed":
+        nxt = (f"fix the cause, then resend the turn: {tool} reply {rid} "
+               f"--file {d / f'turn-{n:02d}.prompt.md'}")
+    elif turn.get("review_status") == "QUESTIONS" and turns_left > 0:
+        nxt = f"{tool} reply {rid} --file <answers.md>"
+    elif turns_left > 0:
+        nxt = f"done; optional follow-up: {tool} reply {rid} --file <message.md>"
+    else:
+        nxt = "turn limit reached"
+    if as_json:
+        print(json.dumps({"review_id": rid, "reviewer": r["name"], "model": r["model"],
+                          "effort": r["effort"], "turn": n, "state": state,
+                          "review_status": turn.get("review_status"), "error": turn.get("error"),
+                          "turns_left": turns_left, "reply_file": str(reply_file) if reply else None,
+                          "reply": reply, "next": nxt}, indent=2))
+    else:
+        print(f"review-id: {rid}\nreviewer: {r['name']} ({r['harness']}: {r['model']}, effort {r['effort']})\n"
+              f"turn: {n} of max {meta['max_turns']}   state: {state}   "
+              f"review-status: {turn.get('review_status', '-')}\n"
+              + (f"error: {turn['error']}\n" if turn.get("error") else "")
+              + f"transcript: {d}\nnext: {nxt}\n" + ("-" * 72 + "\n" + reply.rstrip() + "\n" if reply else ""))
+    if state == "running":
+        return EXIT_RUNNING
+    return EXIT_ERROR if state == "failed" else EXIT_OK
+
+
+# --------------------------------------------------------------------------- commands
+
+
+def read_text_arg(path: str | None, what: str) -> str:
+    if path and path != "-":
+        return Path(path).expanduser().read_text()
+    if sys.stdin.isatty():
+        raise ReviewError(f"provide the {what} with --file/--brief-file or on stdin")
+    return sys.stdin.read()
+
+
+def cmd_start(cfg: dict, a) -> int:
+    r = resolve_reviewer(cfg, a.reviewer, a.model, a.effort)
+    brief = read_text_arg(a.brief_file, "brief")
+    if not brief.strip():
+        raise ReviewError("the brief is empty")
+    rid = f"{r['name']}-{dt.datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
+    d = state_root(cfg) / rid
+    d.mkdir(parents=True)
+    meta = {
+        "id": rid, "created": now(), "cwd": str(Path(a.cwd or os.getcwd()).resolve()),
+        "brains": parse_brains(a.brains),
+        "reviewer": {k: v for k, v in r.items() if k not in ("state_dir",)},
+        "max_turns": int(a.max_turns or r.get("max_turns", 8)),
+        "timeout_seconds": int(a.timeout or r.get("timeout_seconds", 3600)),
+        "native_session": str(uuid.uuid4()) if r["harness"] == "claude" else None,
+        "turns": [{"n": 1, "state": "running", "started": now()}],
+    }
+    (d / "brief.md").write_text(brief)
+    (d / "turn-01.prompt.md").write_text(
+        render_initial_prompt(r, meta, brief, role_text_for(r, a.role_file)))
+    write_meta(d, meta)
+    return launch(cfg, rid, 1, a.detach)
+
+
+def cmd_reply(cfg: dict, a) -> int:
+    d = review_dir(cfg, a.id)
+    meta = read_meta(d)
+    last = current_turn(meta)
+    if is_running(last):
+        raise ReviewError(f"turn {last['n']} is still running; `wait {a.id}` first")
+    if len(meta["turns"]) >= meta["max_turns"]:
+        raise ReviewError(f"turn limit ({meta['max_turns']}) reached; start a new review")
+    if not meta.get("native_session"):
+        raise ReviewError("the first turn never produced a session to resume; start a new review")
+    message = read_text_arg(a.file, "message")
+    if not message.strip():
+        raise ReviewError("the message is empty")
+    n = len(meta["turns"]) + 1
+    (d / f"turn-{n:02d}.prompt.md").write_text(render_reply_prompt(meta, message))
+    meta["turns"].append({"n": n, "state": "running", "started": now()})
+    write_meta(d, meta)
+    return launch(cfg, a.id, n, a.detach)
+
+
+def cmd_wait(cfg: dict, a) -> int:
+    deadline = time.monotonic() + a.timeout
+    d = review_dir(cfg, a.id)
+    while True:
+        turn = current_turn(read_meta(d))
+        if not is_running(turn) or time.monotonic() >= deadline:
+            return report(cfg, a.id, as_json=a.json)
+        time.sleep(5)
+
+
+def cmd_list(cfg: dict, a) -> int:
+    root = state_root(cfg)
+    rows = []
+    for meta_file in sorted(root.glob("*/meta.json"), key=lambda p: p.stat().st_mtime, reverse=True)[: a.limit]:
+        m = json.loads(meta_file.read_text())
+        t = m["turns"][-1]
+        state = "running" if is_running(t) else t["state"]
+        rows.append(f"{m['id']:<40} turns={len(m['turns'])} {state:<8} "
+                    f"{t.get('review_status', '-'):<9} {m['cwd']}")
+    print("\n".join(rows) or f"no reviews under {root}")
+    return EXIT_OK
+
+
+def cmd_config(cfg: dict, a) -> int:
+    names = [a.reviewer] if a.reviewer else list(cfg.get("reviewers", {}))
+    print(f"config: {CONFIG_PATH}")
+    for name in names:
+        r = resolve_reviewer(cfg, name, None, None)
+        print(f"{name}: harness={r['harness']} model={r['model']} effort={r['effort']} "
+              f"max_turns={r.get('max_turns')} timeout={r.get('timeout_seconds')}s")
+    return EXIT_OK
+
+
+def main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="agent-review", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("start", help="start a review (turn 1)")
+    s.add_argument("--reviewer", required=True, help="a [reviewers.<name>] in reviewers.toml")
+    s.add_argument("--brains", required=True,
+                   help="comma-separated brains attached to the calling session (prefixes allowed), or 'none'")
+    s.add_argument("--brief-file", help="the brief the calling agent wrote ('-' or omitted: stdin)")
+    s.add_argument("--model", help="override the configured model for this review")
+    s.add_argument("--effort", help="override the configured effort for this review")
+    s.add_argument("--cwd", help="directory the reviewer works in (default: current)")
+    s.add_argument("--role-file", help="replace reviewer-prompt.md for this review")
+    s.add_argument("--max-turns", type=int)
+    s.add_argument("--timeout", type=int, help="seconds per turn")
+    s.add_argument("--detach", action="store_true", help="return at once; collect with `wait`")
+
+    s = sub.add_parser("reply", help="send the author's answers or a follow-up (next turn)")
+    s.add_argument("id")
+    s.add_argument("--file", help="message file ('-' or omitted: stdin)")
+    s.add_argument("--detach", action="store_true")
+
+    s = sub.add_parser("wait", help="block until the current turn finishes (exit 3 if still running)")
+    s.add_argument("id")
+    s.add_argument("--timeout", type=int, default=540)
+    s.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("show", help="print a turn's reply and status")
+    s.add_argument("id")
+    s.add_argument("--turn", type=int)
+    s.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("list", help="recent reviews")
+    s.add_argument("--limit", type=int, default=20)
+
+    s = sub.add_parser("config", help="print the resolved reviewer configuration")
+    s.add_argument("--reviewer")
+
+    s = sub.add_parser("_run")  # internal: detached worker for one turn
+    s.add_argument("id")
+    s.add_argument("turn", type=int)
+
+    a = p.parse_args(argv)
+    try:
+        cfg = load_config()
+        if a.cmd == "_run":
+            run_turn(cfg, a.id, a.turn)
+            return EXIT_OK
+        if a.cmd == "show":
+            return report(cfg, a.id, a.turn, a.json)
+        return {"start": cmd_start, "reply": cmd_reply, "wait": cmd_wait,
+                "list": cmd_list, "config": cmd_config}[a.cmd](cfg, a)
+    except ReviewError as exc:
+        print(f"agent-review: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

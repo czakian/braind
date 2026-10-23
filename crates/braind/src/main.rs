@@ -1,6 +1,6 @@
 //! braind — one binary, subcommands (DESIGN-v1 §8, §12): `serve` (the
 //! default) runs the daemon; the rest are tools around it. `corpus import`
-//! is an ordinary MCP client of the running daemon; `migrate` and
+//! and `connect` are ordinary MCP clients of the running daemon; `migrate` and
 //! `reembed` run standalone, holding the home's lock while the daemon is
 //! down, with the host's encoders.
 
@@ -24,6 +24,8 @@ USAGE:
   braind reembed (<brain>... | --all) rebuild partitions under the host model (daemon stopped)
   braind corpus import <path>... --brain <name> [--create] [--description <text>] [--update]
                                       import seed markdown through the running daemon
+  braind connect                      a stdio MCP server relayed to the running daemon, for
+                                      clients without a headersHelper (codex, agy)
   braind help | --version
 
 ENVIRONMENT:
@@ -194,6 +196,10 @@ async fn main() {
         "migrate" => migrate(home, args).await,
         "reembed" => reembed(home, args).await,
         "corpus" => corpus(home, args).await,
+        "connect" => {
+            args.positional();
+            connect(home).await
+        }
         "help" | "--help" | "-h" => print!("{USAGE}"),
         "--version" | "-V" => println!("braind {}", env!("CARGO_PKG_VERSION")),
         other => die(format!("unknown command {other:?}\n\n{USAGE}")),
@@ -327,6 +333,15 @@ async fn reembed(home: PathBuf, mut args: Args) {
         }
     }
     print_json(&reports);
+}
+
+async fn connect(home: PathBuf) {
+    let config = load_config(&home);
+    let mut client = braind::client::McpClient::for_home(&home, &config).unwrap_or_else(|e| die(e));
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    braind::bridge::bridge(&mut client, stdin, tokio::io::stdout())
+        .await
+        .unwrap_or_else(|e| die(e));
 }
 
 async fn corpus(home: PathBuf, mut args: Args) {

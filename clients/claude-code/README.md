@@ -70,6 +70,19 @@ never point them at different daemons. The skills accept either name.
    it user-scope too (and again after pulling a change to it):
    `install -D -m644 clients/claude-code/agents/braind-agent.md ~/.claude/agents/braind-agent.md`.
 
+Other MCP clients — Codex, agy, anything without a headersHelper —
+register `braind connect`, a stdio server the binary relays to the
+daemon, so the token never enters their config (`install.sh` prints both
+commands for its home):
+
+```sh
+codex mcp add brains --env BRAIND_HOME=$HOME/.braind -- ~/.local/bin/braind connect
+agy mcp add --env BRAIND_HOME=$HOME/.braind brains ~/.local/bin/braind connect
+```
+
+Without it, those agents hand-roll HTTP calls with the token from
+`~/.braind/token`, and every such script shares one sessionless space.
+
 Coming from v0 (the onyx cutover, 2026-10-15), in this order:
 1. Stop and disable the v0 unit and its timers; move the v0 home aside
    (`mv ~/.braind ~/.braind-v0`) with its units and binaries, since

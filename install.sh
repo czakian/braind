@@ -14,7 +14,7 @@
 #                     skills/review and personas/ into personas
 #                     (needs --start or a running daemon)
 #     --agents        link the reviewer skills (codex-review, claude-review,
-#                     argon-review) into ~/.agents and each harness: clients/review/install.sh
+#                     gemini-review) into ~/.agents and each harness: clients/review/install.sh
 #     --replace       allow replacing a binary / unit / port this script did not install
 #     --dry-run       print the plan; change nothing
 #
@@ -228,7 +228,7 @@ if [ "$SEED" = 1 ]; then
     --description "how to use braind: the procedures behind the nine skills")
   (cd "$REPO_ROOT" && run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import seeds/review \
     --brain skills/review --create \
-    --description "how to request and handle independent reviews by other models (codex, claude, argon)")
+    --description "how to request and handle independent reviews by other models (codex, claude, gemini)")
   (cd "$REPO_ROOT" && run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import personas \
     --brain personas --create \
     --description "agent roles: mandate, constraints and focus for each persona")

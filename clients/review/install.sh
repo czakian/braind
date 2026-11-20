@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Link the reviewer skills (codex-review, claude-review, argon-review) and
+# Link the reviewer skills (codex-review, claude-review, gemini-review) and
 # their runner into ~/.agents and every installed harness. Run by the root
 # install.sh with --agents, or on its own. Idempotent.
 #
@@ -28,7 +28,8 @@ while [ $# -gt 0 ]; do
 done
 
 AGENTS="$HOME/.agents"
-SKILLS=(codex-review claude-review argon-review)
+SKILLS=(codex-review claude-review gemini-review)
+RETIRED=(argon-review)
 # harness home : skill directory inside it
 HARNESSES=("$HOME/.claude:$HOME/.claude/skills" "$HOME/.codex:$HOME/.codex/skills"
            "$HOME/.gemini:$HOME/.gemini/config/skills")
@@ -47,8 +48,22 @@ link() {  # link <target> <path>
   ln -sfn "$target" "$path"
   say "linked $path -> $target"
 }
+unlink_retired() {  # unlink_retired <path>
+  local path="$1"
+  [ -L "$path" ] || return 0
+  if [ "$DRY" = 1 ]; then echo "  would remove retired link $path"; return; fi
+  rm -f "$path"
+  say "removed retired link $path"
+}
 
 link "$ROOT" "$AGENTS/review"
+for s in "${RETIRED[@]}"; do
+  for h in "${HARNESSES[@]}"; do
+    dir="${h#*:}"
+    unlink_retired "$dir/$s"
+  done
+  unlink_retired "$AGENTS/skills/$s"
+done
 for s in "${SKILLS[@]}"; do
   link "$ROOT/skills/$s" "$AGENTS/skills/$s"
   for h in "${HARNESSES[@]}"; do

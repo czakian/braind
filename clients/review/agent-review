@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """agent-review: run a headless, multi-turn review by another model.
 
-Backs the codex-review, claude-review and argon-review skills in every harness
+Backs the codex-review, claude-review and gemini-review skills in every harness
 (Claude Code, Codex, Antigravity). One review is one native session of the
 reviewer's CLI; the calling agent answers the reviewer's questions with
 `reply`, which resumes that session.

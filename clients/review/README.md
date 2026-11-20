@@ -1,6 +1,6 @@
 # clients/review — reviewer skills for every harness
 
-`/codex-review`, `/claude-review` and `/argon-review`: a headless,
+`/codex-review`, `/claude-review` and `/gemini-review`: a headless,
 multi-turn review of the current work by another model, the same way from
 Claude Code, Codex and Antigravity (agy).
 
@@ -38,7 +38,7 @@ native session:
 |---|---|---|---|
 | codex | `codex exec --json -s read-only` | `codex exec resume <thread_id>` | `brains.think` is pre-approved (`-c mcp_servers.brains.tools.think.approval_mode="approve"`): headless codex otherwise rejects MCP calls ("approval policy is never") |
 | claude | `claude -p --session-id <uuid>` | `claude -p --resume <uuid>` | read-only tool allowlist; the calling session's `CLAUDE*` env vars are stripped |
-| argon | `agy --print=… --mode plan` | `agy --conversation <id>` | `gemini-4-argon` + `--effort` resolves to `gemini-4-argon-<effort>`; prompts over 100 kB go by file |
+| gemini | `agy --print=… --mode plan` | `agy --conversation <id>` | `gemini-4-neon` + `--effort` resolves to `gemini-4-neon-<effort>` (default `xhigh`); prompts over 100 kB go by file |
 
 Exit codes: 0 reply ready, 1 turn failed, 2 usage error, 3 still running
 (`--detach`, or `wait` timed out — call `wait` again).

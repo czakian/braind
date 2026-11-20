@@ -2,7 +2,7 @@
 title: Procedure — request an external review
 kind: skill
 topics: ["review/request"]
-evidence: [{"type": "command", "ref": "agent-review start --reviewer <codex|claude|argon> --brains <attached brains> --brief-file <brief.md> --detach", "expect": "prints a review-id; `agent-review wait <id>` returns the reply with its review-status"}]
+evidence: [{"type": "command", "ref": "agent-review start --reviewer <codex|claude|gemini> --brains <attached brains> --brief-file <brief.md> --detach", "expect": "prints a review-id; `agent-review wait <id>` returns the reply with its review-status"}]
 ---
 
 Get an independent, multi-turn review from another model through

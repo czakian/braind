@@ -57,7 +57,7 @@ with no conclusion.
   off into debugging rather than just reporting it.
 - `skills/review`: `Procedure — request an external review` and
   `Procedure — write a review brief` — the author's side of a review by
-  another model (`/codex-review`, `/claude-review`, `/argon-review`). The
+  another model (`/codex-review`, `/claude-review`, `/gemini-review`). The
   reviewer's side — read-only, `/think` with the author's brains, the
   `REVIEW-STATUS` reply protocol — is fixed in
   `clients/review/reviewer-prompt.md`, which adopts this persona first.

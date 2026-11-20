@@ -100,6 +100,8 @@ class AgentReviewTest(unittest.TestCase):
         self.assertNotIn("resume", a1)
         self.assertEqual(a2[:2], ["exec", "resume"])
         self.assertEqual(a2[a2.index("-") - 1], "thread-1")
+        self.assertEqual(a1[a1.index("-m") + 1], "gpt-6-astra")
+        self.assertIn('model_reasoning_effort="xhigh"', a1)
         self.assertIn('mcp_servers.brains.tools.think.approval_mode="approve"', a1)
         self.assertIn('sandbox_mode="read-only"', a2)
 
@@ -111,9 +113,11 @@ class AgentReviewTest(unittest.TestCase):
         self.assertEqual(a1[a1.index("--model") + 1], "claude-sonnet-5-5")
 
     def test_agy_resumes_its_conversation(self):
-        a1, a2 = self.round_trip("argon")
+        a1, a2 = self.round_trip("gemini")
         self.assertNotIn("--conversation", a1)
         self.assertEqual(a2[a2.index("--conversation") + 1], "conv-1")
+        self.assertEqual(a1[a1.index("--model") + 1], "gemini-4-neon")
+        self.assertEqual(a1[a1.index("--effort") + 1], "xhigh")
 
     def test_detach_then_wait(self):
         start = self.run_cli("start", "--reviewer", "codex", "--brains", "none", "--detach",
@@ -126,17 +130,17 @@ class AgentReviewTest(unittest.TestCase):
 
     def test_failed_turn_is_reported(self):
         env = {**self.env, "FAKE_FAIL": "agy"}
-        start = self.run_cli("start", "--reviewer", "argon", "--brains", "none",
+        start = self.run_cli("start", "--reviewer", "gemini", "--brains", "none",
                              stdin="Review it.", env=env)
         self.assertEqual(start.returncode, 1)
         self.assertIn("state: failed", start.stdout)
         self.assertIn("cannot be resumed", start.stdout)
 
     def test_invalid_effort_and_missing_brains_are_refused(self):
-        bad = self.run_cli("start", "--reviewer", "argon", "--brains", "x", "--effort", "xhigh",
+        bad = self.run_cli("start", "--reviewer", "gemini", "--brains", "x", "--effort", "ultra",
                            stdin="Review it.")
         self.assertEqual(bad.returncode, 2)
-        self.assertIn("not valid for argon", bad.stderr)
+        self.assertIn("not valid for gemini", bad.stderr)
         missing = self.run_cli("start", "--reviewer", "codex", stdin="Review it.")
         self.assertEqual(missing.returncode, 2)
         self.assertIn("--brains", missing.stderr)

@@ -25,7 +25,7 @@ done
 
 if out=$(AGENT_REVIEW_CONFIG="$ROOT/reviewers.toml" python3 "$ROOT/agent-review" config 2>&1) \
    && [ "$(grep -c 'harness=' <<<"$out")" = 3 ]; then
-  ok "reviewers.toml resolves codex, claude, argon"
+  ok "reviewers.toml resolves codex, claude, gemini"
 else
   fail "reviewers.toml: $out"
 fi
@@ -55,7 +55,7 @@ if needle not in text:
 print(", ".join(out))
 PY
 }
-for s in codex-review claude-review argon-review; do
+for s in codex-review claude-review gemini-review; do
   f="$ROOT/skills/$s/SKILL.md"
   [ -f "$f" ] || { fail "missing skills/$s/SKILL.md"; continue; }
   problems=$(check_frontmatter "$f" "$s" "skills/review")

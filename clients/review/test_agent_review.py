@@ -100,7 +100,7 @@ class AgentReviewTest(unittest.TestCase):
         self.assertNotIn("resume", a1)
         self.assertEqual(a2[:2], ["exec", "resume"])
         self.assertEqual(a2[a2.index("-") - 1], "thread-1")
-        self.assertEqual(a1[a1.index("-m") + 1], "gpt-6-astra")
+        self.assertEqual(a1[a1.index("-m") + 1], "gpt-6.2-astra")
         self.assertIn('model_reasoning_effort="xhigh"', a1)
         self.assertIn('mcp_servers.brains.tools.think.approval_mode="approve"', a1)
         self.assertIn('sandbox_mode="read-only"', a2)

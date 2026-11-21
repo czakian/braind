@@ -12,7 +12,7 @@ state_dir = "~/.local/state/agent-review"
 
 [reviewers.codex]
 harness = "codex"
-model = "gpt-6-astra"
+model = "gpt-6.2-astra"
 effort = "xhigh"
 efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
 sandbox = "read-only"

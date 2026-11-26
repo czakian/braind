@@ -57,7 +57,9 @@ with no conclusion.
   off into debugging rather than just reporting it.
 - `skills/review`: `Procedure — request an external review` and
   `Procedure — write a review brief` — the author's side of a review by
-  another model (`/codex-review`, `/claude-review`, `/gemini-review`). The
-  reviewer's side — read-only, `/think` with the author's brains, the
-  `REVIEW-STATUS` reply protocol — is fixed in
+  another model, through the one `agent-review` skill harness
+  (`/codex-review`, `/claude-review`, `/gemini-review`, `/muse-review` are
+  its aliases). The reviewer's side — read-only, `/think` with the author's
+  brains for cross-session decisions, Serena for code navigation, the JSON
+  request/result formats — is fixed in
   `clients/review/reviewer-prompt.md`, which adopts this persona first.

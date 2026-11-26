@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Link the reviewer skills (codex-review, claude-review, gemini-review) and
-# their runner into ~/.agents and every installed harness. Run by the root
-# install.sh with --agents, or on its own. Idempotent.
+# Link the canonical agent-review skill, its reviewer aliases (codex-review,
+# claude-review, gemini-review, muse-review) and their runner into ~/.agents
+# and every installed harness.
+# Run by the root install.sh with --agents, or on its own. Idempotent.
 #
 #   clients/review/install.sh [--prefix <dir>] [--dry-run]
 #
@@ -9,6 +10,8 @@
 #   ~/.agents/skills/<skill>      -> skills/<skill>
 #   <harness skill dir>/<skill>   -> ~/.agents/skills/<skill>, for each harness present:
 #       Claude Code ~/.claude/skills   Codex ~/.codex/skills   agy ~/.gemini/config/skills
+#   Muse needs no harness-dir link: it reads ~/.agents/skills directly as
+#   user skills, so the hub link above is its install.
 #   <prefix>/bin/agent-review     -> ~/.agents/review/agent-review   (prefix default ~/.local)
 #
 # Only symlinks are replaced; an existing file or directory at a link path
@@ -28,7 +31,7 @@ while [ $# -gt 0 ]; do
 done
 
 AGENTS="$HOME/.agents"
-SKILLS=(codex-review claude-review gemini-review)
+SKILLS=(agent-review codex-review claude-review gemini-review muse-review)
 RETIRED=(argon-review)
 # harness home : skill directory inside it
 HARNESSES=("$HOME/.claude:$HOME/.claude/skills" "$HOME/.codex:$HOME/.codex/skills"

@@ -1,8 +1,8 @@
-# Central configuration for the codex-review, claude-review and gemini-review
-# skills. Claude Code, Codex and agy all read this one file through
-# ~/.agents/review/agent-review (a link to braind clients/review/). A skill
-# invocation may override `model` and `effort` for one review, e.g.
-# `/codex-review model=gpt-6-sol effort=high`.
+# Central configuration for the codex-review, claude-review, gemini-review
+# and muse-review skills. Claude Code, Codex, agy and Muse all read this one
+# file through ~/.agents/review/agent-review (a link to braind
+# clients/review/). A skill invocation may override `model` and `effort`
+# for one review, e.g. `/codex-review model=gpt-6-sol effort=high`.
 
 [defaults]
 max_turns = 8              # reviewer replies per review, questions included
@@ -40,3 +40,16 @@ model = "gemini-4-neon"       # agy resolves model + effort to gemini-4-neon-<ef
 effort = "xhigh"
 efforts = ["low", "medium", "high", "xhigh"]
 mode = "plan"
+
+[reviewers.muse]
+harness = "muse"
+model = "muse-wonder-full-1.0"
+effort = "xhigh"
+efforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+# Headless and read-only: the run may not write files or run shell commands;
+# it grounds itself with its built-in read/search tools and brains.think
+# (Muse names MCP tools mcp__brains.<verb>). Workspace must be trusted
+# for Muse to load MCP servers at all.
+disable_write = true
+disable_shell = true
+approval_mode = "never"

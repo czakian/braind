@@ -67,7 +67,8 @@ The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)), revised 2026-09-07:
 | Eval harness: graded query set over the seed corpora, nDCG/recall/MRR, `--gate` floor, frozen-fixture mode (`cargo run -p brain-evals`) | ✅ |
 | Seed corpora: skill playbooks + starter personas (`skills/`, `personas/`) | ✅ |
 | Claude Code plugin content: command stubs, braind-agent definition, dev-tooling hooks ([clients/claude-code/](clients/claude-code/)) | ✅ |
-| Reviewer skills for Claude Code, Codex and agy: `codex-review` / `claude-review` / `gemini-review`, multi-turn headless runner, central config, `seeds/review` procedures (`install.sh --agents`; [clients/review/](clients/review/)) | ✅ |
+| Muse client: the nine skills + aliases, serena skill, braind-agent overlay, dev hooks; `brains` + `serena` MCP auto-registered by `install.sh` ([clients/muse/](clients/muse/)) | ✅ |
+| Reviewer skills for Claude Code, Codex, agy and Muse: one canonical `agent-review` skill (JSON request/result) with `codex-review` / `claude-review` / `gemini-review` / `muse-review` aliases, multi-turn headless runner, central config, `seeds/review` procedures (`install.sh --agents`; [clients/review/](clients/review/)) | ✅ |
 | Storage (SQLite + Lance), catalog, thin daemon runtime, plan ledger, collections + read-only SQL, view descriptors | ✅ v1 |
 | CLI: `braind migrate` (v0 import), `braind reembed`, `braind corpus import`; `install.sh`; `seeds/braind` procedures | ✅ v1 (P6) |
 | Client cutover: the nine skills, plugin pointed at the v1 daemon | 🔜 P7 |

@@ -14,7 +14,13 @@
 #                     skills/review and personas/ into personas
 #                     (needs --start or a running daemon)
 #     --agents        link the reviewer skills (codex-review, claude-review,
-#                     gemini-review) into ~/.agents and each harness: clients/review/install.sh
+#                     gemini-review, muse-review) into ~/.agents and each
+#                     harness: clients/review/install.sh
+#
+# Muse, when the `muse` CLI is on PATH, is always registered (no flag):
+# the `brains` stdio bridge and the `serena` MCP server are added to its
+# user settings (idempotent; a conflicting entry is refused unless
+# --replace). The Muse skills themselves install via clients/muse/install.sh.
 #     --replace       allow replacing a binary / unit / port this script did not install
 #     --dry-run       print the plan; change nothing
 #
@@ -228,7 +234,7 @@ if [ "$SEED" = 1 ]; then
     --description "how to use braind: the procedures behind the nine skills")
   (cd "$REPO_ROOT" && run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import seeds/review \
     --brain skills/review --create \
-    --description "how to request and handle independent reviews by other models (codex, claude, gemini)")
+    --description "how to request and handle independent reviews by other models (codex, claude, gemini, muse)")
   (cd "$REPO_ROOT" && run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import personas \
     --brain personas --create \
     --description "agent roles: mandate, constraints and focus for each persona")
@@ -241,6 +247,65 @@ if [ "$AGENTS" = 1 ]; then
     "$REPO_ROOT/clients/review/install.sh" --prefix "$PREFIX"
   fi
 fi
+
+# --- Muse: always registered when the CLI is present ---------------------
+# Muse has no headersHelper, so it gets the same stdio bridge as codex/agy
+# (the token stays in $HOME_DIR, never in Muse's settings). Idempotent: an
+# existing entry with the same command and args is kept; a different entry
+# under the same name is refused unless --replace. The default daemon
+# registers as `brains` (the name the skills and reviewer config use); a
+# side-by-side daemon (--name braind-v1) registers under its own name so it
+# never clobbers the main registration. Serena is daemon-independent: the
+# same `uvx ... serena start-mcp-server` Claude's plugin runs.
+MUSE_BRAINS_NAME=brains
+[ "$NAME" = braind ] || MUSE_BRAINS_NAME="$NAME"
+muse_state() {  # muse_state <name> <envkey-or-empty> <command> [args...] -> absent|same|different
+  muse mcp list --user --json 2>/dev/null | python3 -c '
+import json, sys
+name, envkey, command, args = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+try:
+    servers = json.load(sys.stdin).get("servers", [])
+except Exception:
+    print("absent"); raise SystemExit
+for s in servers:
+    if s.get("name") == name:
+        same = s.get("command") == command and (s.get("args") or []) == args
+        if envkey:
+            same = same and envkey in (s.get("env") or {})
+        print("same" if same else "different")
+        raise SystemExit
+print("absent")
+' "$@"
+}
+register_muse() {  # register_muse <name> <env-or-empty> <command> [args...]
+  local name="$1" envkv="$2"; shift 2
+  local add=(muse mcp add "$name" --user)
+  [ -n "$envkv" ] && add+=(-e "$envkv")
+  add+=(-- "$@")
+  if [ "$DRY" = 1 ]; then echo "  would run: ${add[*]}"; return; fi
+  case "$(muse_state "$name" "${envkv%%=*}" "$@")" in
+    same) say "muse: $name already registered" ;;
+    absent) run "${add[@]}" ;;
+    different)
+      if [ "$REPLACE" = 1 ]; then
+        run muse mcp remove "$name" --user
+        run "${add[@]}"
+      else
+        die "muse: an MCP server named $name already exists with a different command. Rerun with --replace to replace it."
+      fi ;;
+  esac
+}
+if command -v muse >/dev/null; then
+  register_muse "$MUSE_BRAINS_NAME" "BRAIND_HOME=$HOME_DIR" "$BIN/$NAME" connect
+  if command -v uvx >/dev/null; then
+    register_muse serena "" uvx --from git+https://github.com/oraios/serena serena start-mcp-server
+  else
+    say "muse: uvx not found — skipping the serena MCP registration"
+  fi
+else
+  say "muse: CLI not found — skipping Muse registration"
+fi
+command -v muse >/dev/null && say "muse: install the Muse skills with clients/muse/install.sh (rerun it after pulling skill changes)"
 
 # headersHelper runs in a shell at connect time, so the token stays in the
 # home; every path is shell-quoted twice (inside the helper command, then

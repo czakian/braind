@@ -70,7 +70,7 @@ never point them at different daemons. The skills accept either name.
    it user-scope too (and again after pulling a change to it):
    `install -D -m644 clients/claude-code/agents/braind-agent.md ~/.claude/agents/braind-agent.md`.
 
-Other MCP clients — Codex, agy, anything without a headersHelper —
+Other MCP clients — Codex, agy, Muse, anything without a headersHelper —
 register `braind connect`, a stdio server the binary relays to the
 daemon, so the token never enters their config (`install.sh` prints both
 commands for its home):
@@ -79,6 +79,10 @@ commands for its home):
 codex mcp add brains --env BRAIND_HOME=$HOME/.braind -- ~/.local/bin/braind connect
 agy mcp add --env BRAIND_HOME=$HOME/.braind brains ~/.local/bin/braind connect
 ```
+
+Muse needs no manual step: `install.sh` always registers `brains` (and
+`serena`) in its user settings when the `muse` CLI is present, and
+[clients/muse/](../muse/) carries its skills, agent overlay and hooks.
 
 Without it, those agents hand-roll HTTP calls with the token from
 `~/.braind/token`, and every such script shares one sessionless space.

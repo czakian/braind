@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline round trip of agent-review against fake codex/claude/agy CLIs.
+"""Offline round trip of agent-review against fake codex/claude/agy/muse CLIs.
 
 Each fake logs its argv, its prompt and whether the calling session's
 CLAUDECODE leaked, then replies QUESTIONS on the first turn and COMPLETE once
@@ -26,8 +26,12 @@ FAKE = textwrap.dedent(r'''
     import json, os, sys
     harness = os.path.basename(sys.argv[0])
     argv = sys.argv[1:]
+    def opt_early(name):
+        return argv[argv.index(name) + 1] if name in argv else None
     if harness == "agy":
         prompt = next(a for a in argv if a.startswith("--print="))[len("--print="):]
+    elif harness == "muse":
+        prompt = open(opt_early("--prompt-file")).read()
     else:
         prompt = sys.stdin.read()
     with open(os.environ["FAKE_LOG"], "a") as log:
@@ -36,8 +40,17 @@ FAKE = textwrap.dedent(r'''
     if os.environ.get("FAKE_FAIL") == harness:
         print("boom", file=sys.stderr); sys.exit(7)
     answered = "Message from the author" in prompt
-    reply = ("## Verdict\nready\n\nREVIEW-STATUS: COMPLETE\n" if answered else
-             "## Questions for the author\n1. Which interval?\n\nREVIEW-STATUS: QUESTIONS\n")
+    reply = (json.dumps({"schema": "agent-review/result@1", "status": "complete",
+                         "verdict": "ready", "summary": "ok", "questions": [],
+                         "findings": [], "verified": ["fake"], "not_verified": [],
+                         "knowledge_base_notes": {"records_consulted": [], "proposed_records": []}})
+             if answered else
+             json.dumps({"schema": "agent-review/result@1", "status": "questions",
+                         "verdict": None, "summary": "need one answer",
+                         "questions": [{"id": "q1", "question": "Which interval?",
+                                        "changes": "bounds the finding"}],
+                         "findings": [], "verified": [], "not_verified": [],
+                         "knowledge_base_notes": {"records_consulted": [], "proposed_records": []}}))
     def opt(name):
         return argv[argv.index(name) + 1] if name in argv else None
     if harness == "codex":
@@ -47,6 +60,10 @@ FAKE = textwrap.dedent(r'''
     elif harness == "claude":
         print(json.dumps({"is_error": False, "result": reply,
                           "session_id": opt("--session-id") or opt("--resume")}))
+    elif harness == "muse":
+        print(json.dumps({"payload_type": "run.terminal.completed",
+                          "stream": {"kind": "session", "id": opt("--session-id")},
+                          "payload": {"terminal": "completed", "text": reply}}))
     else:
         print(json.dumps({"status": "SUCCESS", "response": reply,
                           "conversation_id": opt("--conversation") or "conv-1"}))
@@ -59,7 +76,7 @@ class AgentReviewTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
-        for name in ("codex", "claude", "agy"):
+        for name in ("codex", "claude", "agy", "muse"):
             fake = bin_dir / name
             fake.write_text(FAKE)
             fake.chmod(0o755)
@@ -112,6 +129,16 @@ class AgentReviewTest(unittest.TestCase):
         self.assertEqual(a1[a1.index("--effort") + 1], "low")
         self.assertEqual(a1[a1.index("--model") + 1], "claude-sonnet-5-5")
 
+    def test_muse_reuses_its_session_id(self):
+        a1, a2 = self.round_trip("muse")
+        session = a1[a1.index("--session-id") + 1]
+        self.assertEqual(a2[a2.index("--session-id") + 1], session)
+        self.assertEqual(a1[a1.index("--model") + 1], "muse-wonder-full-1.0")
+        self.assertEqual(a1[a1.index("--reasoning-effort") + 1], "xhigh")
+        self.assertIn("--disable-write", a1)
+        self.assertIn("--disable-shell", a1)
+        self.assertIn("--prompt-file", a1)
+
     def test_agy_resumes_its_conversation(self):
         a1, a2 = self.round_trip("gemini")
         self.assertNotIn("--conversation", a1)
@@ -135,6 +162,48 @@ class AgentReviewTest(unittest.TestCase):
         self.assertEqual(start.returncode, 1)
         self.assertIn("state: failed", start.stdout)
         self.assertIn("cannot be resumed", start.stdout)
+
+    def test_json_request_and_parsed_result(self):
+        request = {"schema": "agent-review/request@1", "reviewer": "muse",
+                   "what": {"paths": ["clamp.py"], "diff": "uncommitted"},
+                   "intent": "clamp review", "brains": ["proj_brain", "skills/"]}
+        req_file = self.tmp / "request.json"
+        req_file.write_text(json.dumps(request))
+        start = self.run_cli("start", "--reviewer", "muse", "--brains", "proj_brain,skills/",
+                             "--request-file", str(req_file))
+        self.assertEqual(start.returncode, 0, start.stderr + start.stdout)
+        self.assertIn("review-status: QUESTIONS", start.stdout)
+        rid = self.field(start.stdout, "review-id")
+        first = self.calls()[0]
+        self.assertIn("# Review request (JSON)", first["prompt"])
+        self.assertIn('"intent": "clamp review"', first["prompt"])
+        self.run_cli("reply", rid, stdin="1. [-180, 180).")
+        shown = self.run_cli("show", rid, "--json")
+        result = json.loads(shown.stdout)["result"]
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["verdict"], "ready")
+        mismatched = self.run_cli("start", "--reviewer", "codex", "--brains", "proj_brain,skills/",
+                                  "--request-file", str(req_file), stdin="")
+        self.assertEqual(mismatched.returncode, 2)
+        self.assertIn("names reviewer", mismatched.stderr)
+
+    def test_result_parsing_variants(self):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("agent_review", str(RUNNER))
+        spec = importlib.util.spec_from_loader("agent_review", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        fenced = 'note\n```json\n{"schema": "agent-review/result@1", "status": "complete", "findings": []}\n```\n'
+        self.assertEqual(mod.parse_result(fenced)["status"], "complete")
+        self.assertEqual(mod.review_status("old style\n\nREVIEW-STATUS: QUESTIONS\n"), "QUESTIONS")
+        self.assertIsNone(mod.parse_result("no json here"))
+
+    def test_muse_failed_turn_is_reported(self):
+        env = {**self.env, "FAKE_FAIL": "muse"}
+        start = self.run_cli("start", "--reviewer", "muse", "--brains", "none",
+                             stdin="Review it.", env=env)
+        self.assertEqual(start.returncode, 1)
+        self.assertIn("state: failed", start.stdout)
 
     def test_invalid_effort_and_missing_brains_are_refused(self):
         bad = self.run_cli("start", "--reviewer", "gemini", "--brains", "x", "--effort", "ultra",

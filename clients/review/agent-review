@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """agent-review: run a headless, multi-turn review by another model.
 
-Backs the codex-review, claude-review and gemini-review skills in every harness
-(Claude Code, Codex, Antigravity). One review is one native session of the
-reviewer's CLI; the calling agent answers the reviewer's questions with
-`reply`, which resumes that session.
+Backs the codex-review, claude-review, gemini-review and muse-review skills
+in every harness (Claude Code, Codex, Antigravity, Muse). One review is one
+native session of the reviewer's CLI; the calling agent answers the
+reviewer's questions with `reply`, which resumes that session.
 
     agent-review start  --reviewer codex --brains 737_sim,skills/ --brief-file brief.md
     agent-review reply  <id> --file answers.md     # answer questions / ask for a re-check
@@ -138,7 +138,8 @@ def parse_brains(raw: str) -> list[str]:
     return brains
 
 
-def render_initial_prompt(r: dict, meta: dict, brief: str, role_text: str) -> str:
+def render_initial_prompt(r: dict, meta: dict, brief: str, role_text: str,
+                          heading: str = "Brief from the author") -> str:
     brains = meta["brains"]
     brains_json = json.dumps(brains)
     fields = {
@@ -156,7 +157,7 @@ def render_initial_prompt(r: dict, meta: dict, brief: str, role_text: str) -> st
     text = role_text
     for key, value in fields.items():
         text = text.replace("{{" + key + "}}", value)
-    return f"{text.rstrip()}\n\n---\n\n# Brief from the author\n\n{brief.strip()}\n"
+    return f"{text.rstrip()}\n\n---\n\n# {heading}\n\n{brief.strip()}\n"
 
 
 def render_reply_prompt(meta: dict, message: str) -> str:
@@ -165,8 +166,9 @@ def render_reply_prompt(meta: dict, message: str) -> str:
             f"{message.strip()}\n\n"
             "Continue the review under the same role and rules. Re-`think` if this "
             "changes what earlier decisions bear on it. Re-read any file the author "
-            "says changed instead of relying on your earlier reading. End with exactly "
-            "one `REVIEW-STATUS: QUESTIONS` or `REVIEW-STATUS: COMPLETE` line.\n")
+            "says changed instead of relying on your earlier reading. Reply with "
+            "exactly one JSON object in the agent-review/result@1 format from your "
+            "role prompt (status questions or complete).\n")
 
 
 def role_text_for(r: dict, role_file: str | None) -> str:
@@ -176,7 +178,41 @@ def role_text_for(r: dict, role_file: str | None) -> str:
     return path.read_text()
 
 
+def parse_result(reply: str) -> dict | None:
+    """The canonical reply is one JSON object (agent-review/result@1).
+
+    Accept a bare object or a single fenced ```json block; scan for the last
+    parseable object with a `status`, so a reviewer that frames its JSON in
+    prose still parses. Return None when no JSON result is present (legacy
+    markdown replies, handled by review_status)."""
+    candidates = []
+    stripped = reply.strip()
+    if stripped.startswith("{"):
+        candidates.append(stripped)
+    candidates += re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", reply, re.S)
+    for text in reversed(candidates):
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("status") in ("questions", "complete"):
+            return obj
+    # Last resort: the widest brace-balanced span that parses.
+    start, end = reply.find("{"), reply.rfind("}")
+    if 0 <= start < end:
+        try:
+            obj = json.loads(reply[start:end + 1])
+            if isinstance(obj, dict) and obj.get("status") in ("questions", "complete"):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
 def review_status(reply: str) -> str:
+    result = parse_result(reply)
+    if result is not None:
+        return result["status"].upper()
     matches = STATUS_RE.findall(reply)
     return matches[-1].upper() if matches else "UNKNOWN"
 
@@ -190,7 +226,7 @@ def child_env() -> dict:
     for key in list(env):
         if (key == "CLAUDECODE" or key.startswith("CLAUDE_CODE_")
                 or key in ("CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_PLUGIN_DATA", "CLAUDE_PLUGIN_ROOT")
-                or key.startswith("CODEX_COMPANION_")):
+                or key.startswith("CODEX_COMPANION_") or key.startswith("MUSE_")):
             env.pop(key)
     return env
 
@@ -242,6 +278,24 @@ def build_command(r: dict, meta: dict, turn_no: int, prompt_file: Path, reply_fi
         argv += [f"--print={prompt}"]
         return argv, None
 
+    if harness == "muse":
+        # `muse exec --json` streams MSP events on stdout; the reply is the
+        # `run.terminal.completed` payload's text. One session per review:
+        # turn 1 creates it under the runner-chosen uuid, later turns pass
+        # the same --session-id and continue it (root options precede the
+        # subcommand). The prompt goes by file, never argv.
+        argv = ["muse", "exec", "--json", "--model", r["model"],
+                "--reasoning-effort", r["effort"], "--session-id", native,
+                "--prompt-file", str(prompt_file),
+                "--approval-mode", r.get("approval_mode", "never"),
+                "--trust-workspace"]
+        if r.get("disable_write"):
+            argv += ["--disable-write"]
+        if r.get("disable_shell"):
+            argv += ["--disable-shell"]
+        argv += r.get("extra_args", [])
+        return argv, None
+
     raise ReviewError(f"unsupported harness {harness!r}")
 
 
@@ -271,6 +325,23 @@ def parse_output(r: dict, meta: dict, stdout: str, reply_file: Path) -> tuple[st
         if data.get("status") != "SUCCESS":
             raise ReviewError(f"agy status {data.get('status')}: {data.get('error') or data.get('response')}")
         return data.get("response") or "", data.get("conversation_id")
+    if harness == "muse":
+        text, session = None, None
+        for line in stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            session = (event.get("stream") or {}).get("id") or session
+            if event.get("payload_type") == "run.terminal.completed":
+                payload = event.get("payload") or {}
+                if payload.get("terminal") != "completed":
+                    raise ReviewError(
+                        f"muse run ended {payload.get('terminal')}: {payload.get('reason') or ''}".rstrip())
+                text = payload.get("text") or ""
+        if text is None:
+            raise ReviewError("muse returned no run.terminal.completed event; see the raw output")
+        return text, session
     raise ReviewError(f"unsupported harness {harness!r}")
 
 
@@ -315,6 +386,9 @@ def run_turn(cfg: dict, rid: str, turn_no: int) -> None:
             meta["native_session"] = meta.get("native_session") or native
         turn = meta["turns"][turn_no - 1]
         turn.update(state="done", finished=now(), review_status=review_status(text))
+        result = parse_result(text)
+        if result is not None:
+            turn["result"] = result
     except subprocess.TimeoutExpired:
         meta = read_meta(d)
         turn = meta["turns"][turn_no - 1]
@@ -387,7 +461,7 @@ def report(cfg: dict, rid: str, turn_no: int | None = None, as_json: bool = Fals
                           "effort": r["effort"], "turn": n, "state": state,
                           "review_status": turn.get("review_status"), "error": turn.get("error"),
                           "turns_left": turns_left, "reply_file": str(reply_file) if reply else None,
-                          "reply": reply, "next": nxt}, indent=2))
+                          "reply": reply, "result": turn.get("result"), "next": nxt}, indent=2))
     else:
         print(f"review-id: {rid}\nreviewer: {r['name']} ({r['harness']}: {r['model']}, effort {r['effort']})\n"
               f"turn: {n} of max {meta['max_turns']}   state: {state}   "
@@ -412,9 +486,28 @@ def read_text_arg(path: str | None, what: str) -> str:
 
 def cmd_start(cfg: dict, a) -> int:
     r = resolve_reviewer(cfg, a.reviewer, a.model, a.effort)
-    brief = read_text_arg(a.brief_file, "brief")
+    heading = "Brief from the author"
+    if a.request_file:
+        raw = read_text_arg(a.request_file, "review request")
+        try:
+            request = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ReviewError(f"--request-file is not valid JSON: {exc}")
+        if not isinstance(request, dict):
+            raise ReviewError("--request-file must contain one JSON object (agent-review/request@1)")
+        named = request.get("reviewer")
+        if named and named != r["name"]:
+            raise ReviewError(f"the request names reviewer {named!r}, not {r['name']!r}")
+        brains_in_request = request.get("brains")
+        brief = "```json\n" + json.dumps(request, indent=2) + "\n```"
+        heading = "Review request (JSON)"
+    else:
+        brief = read_text_arg(a.brief_file, "brief")
+        brains_in_request = None
     if not brief.strip():
         raise ReviewError("the brief is empty")
+    if brains_in_request is not None and brains_in_request != parse_brains(a.brains):
+        raise ReviewError("the request's brains do not match --brains; pass the same list in both")
     rid = f"{r['name']}-{dt.datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
     d = state_root(cfg) / rid
     d.mkdir(parents=True)
@@ -424,12 +517,14 @@ def cmd_start(cfg: dict, a) -> int:
         "reviewer": {k: v for k, v in r.items() if k not in ("state_dir",)},
         "max_turns": int(a.max_turns or r.get("max_turns", 8)),
         "timeout_seconds": int(a.timeout or r.get("timeout_seconds", 3600)),
-        "native_session": str(uuid.uuid4()) if r["harness"] == "claude" else None,
+        "native_session": str(uuid.uuid4()) if r["harness"] in ("claude", "muse") else None,
         "turns": [{"n": 1, "state": "running", "started": now()}],
     }
     (d / "brief.md").write_text(brief)
+    if a.request_file:
+        (d / "request.json").write_text(json.dumps(request, indent=2) + "\n")
     (d / "turn-01.prompt.md").write_text(
-        render_initial_prompt(r, meta, brief, role_text_for(r, a.role_file)))
+        render_initial_prompt(r, meta, brief, role_text_for(r, a.role_file), heading))
     write_meta(d, meta)
     return launch(cfg, rid, 1, a.detach)
 
@@ -497,6 +592,7 @@ def main(argv: list[str]) -> int:
     s.add_argument("--brains", required=True,
                    help="comma-separated brains attached to the calling session (prefixes allowed), or 'none'")
     s.add_argument("--brief-file", help="the brief the calling agent wrote ('-' or omitted: stdin)")
+    s.add_argument("--request-file", help="canonical form: one JSON review request (agent-review/request@1)")
     s.add_argument("--model", help="override the configured model for this review")
     s.add_argument("--effort", help="override the configured effort for this review")
     s.add_argument("--cwd", help="directory the reviewer works in (default: current)")

@@ -1,0 +1,21 @@
+{
+  "description": "braind Muse hooks — merge this \"hooks\" object into Muse settings (~/.config/muse/settings.json for every repo, or the project's settings) to wire them. Muse reads hooks from settings, not from a hooks.json file; this file is the snippet. Paths assume the braind checkout stays put; point them at your checkout. Event and payload shapes were verified against this Muse build (PostToolUse tool_input.path; PreToolUse subagent_spawn).",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          { "type": "command", "command": "\"$BRAIND_REPO/clients/muse/hooks/scripts/rustfmt-on-write.sh\"" }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "subagent_spawn",
+        "hooks": [
+          { "type": "command", "command": "\"$BRAIND_REPO/clients/muse/hooks/scripts/braind-dispatch-guard.sh\"" }
+        ]
+      }
+    ]
+  }
+}

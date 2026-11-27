@@ -173,41 +173,43 @@ fn is_catalog_root(root: &Path) -> bool {
     })
 }
 
-/// Whether the caller spelled a brains root EXPLICITLY as the
-/// first component AND that spelling proves a catalog address:
-/// the suffix after `brains` is nonempty, every suffix segment
-/// is Normal, the suffix parses as a brain name, and
-/// `<cwd>/brains/<name>` IS the opened (lexical) directory. A
-/// lone `brains` component names a terminal partition that
-/// happens to be called `brains` — it has an empty suffix and
-/// spells no root/name pair, so it supplies no such evidence,
-/// exactly as a lone `space` supplies none.
-fn spelling_addresses_explicit_root(
+/// The root/name pair the caller spelled EXPLICITLY, when the
+/// caller spelled a brains root as the first component AND that
+/// spelling proves a catalog address: the suffix after `brains`
+/// is nonempty, every suffix segment is Normal, the suffix
+/// parses as a brain name, and `<cwd>/brains/<name>` IS the
+/// opened (lexical) directory. A lone `brains` component names
+/// a terminal partition that happens to be called `brains` —
+/// it has an empty suffix and spells no root/name pair, so it
+/// supplies no such evidence, exactly as a lone `space`
+/// supplies none. Addressing the opened directory proves WHICH
+/// partition was opened, never which routing name is implicit:
+/// two different root/name pairs can address one directory (a
+/// verified inner root's `sub/space` and an unverified outer
+/// root's `team/brains/sub/space`), so the returned pair ties
+/// a spelling only when it IS the pair that produced the
+/// selected identity
+/// ([`SourceSelection::ties_explicit_pair`]).
+fn spelled_explicit_root_pair(
     comps: &[std::path::Component<'_>],
     cwd: &Path,
     dest: &Path,
-) -> bool {
+) -> Option<(PathBuf, BrainName)> {
     use std::path::Component;
-    let Some((first, suffix)) = comps.split_first() else {
-        return false;
-    };
+    let (first, suffix) = comps.split_first()?;
     if !matches!(first, Component::Normal(seg) if *seg == BRAINS_DIR_NAME) || suffix.is_empty() {
-        return false;
+        return None;
     }
     let mut segs: Vec<String> = Vec::new();
     for c in suffix {
         match c {
             Component::Normal(seg) => segs.push(seg.to_string_lossy().into_owned()),
-            _ => return false,
+            _ => return None,
         }
     }
-    let Ok(name) = BrainName::parse(&segs.join("/")) else {
-        return false;
-    };
-    normalize_lexical(cwd)
-        .join(BRAINS_DIR_NAME)
-        .join(name.rel_path())
-        == normalize_lexical(dest)
+    let name = BrainName::parse(&segs.join("/")).ok()?;
+    let root = normalize_lexical(cwd).join(BRAINS_DIR_NAME);
+    (root.join(name.rel_path()) == normalize_lexical(dest)).then_some((root, name))
 }
 
 /// The plain-relative-open contract: a RELATIVE spelling that is
@@ -227,8 +229,12 @@ fn spelling_addresses_explicit_root(
 /// candidate that produced the selected name was OBSERVED to be
 /// a verified catalog root and the cwd sits under THAT root
 /// (which by construction still contains the destination), or
-/// the caller spelled the root explicitly
-/// ([`spelling_addresses_explicit_root`]). Evidence for any
+/// the caller spelled the root explicitly AND the spelled
+/// root/name pair ([`spelled_explicit_root_pair`]) is the pair
+/// that produced the selected name — a spelled pair from a
+/// DIFFERENT root that merely addresses the same directory
+/// proves which partition was opened, not which of its names
+/// is implicit, so it ties nothing. Evidence for any
 /// other root — an unrelated outer `brains` ancestor, or the
 /// same root re-probed at a different moment — can neither
 /// validate nor veto the selected candidate. Without that
@@ -262,8 +268,10 @@ fn relative_spelling_is_untied(
     }
     let normalized = normalize_lexical(dir);
     let comps: Vec<Component<'_>> = normalized.components().collect();
-    if spelling_addresses_explicit_root(&comps, cwd, dest) {
-        return false;
+    if let Some((root, name)) = spelled_explicit_root_pair(&comps, cwd, dest) {
+        if selection.ties_explicit_pair(&root, &name, dest) {
+            return false;
+        }
     }
     if selection.ties_cwd(cwd, dest) {
         return false;
@@ -539,6 +547,32 @@ impl SourceSelection {
             candidate.verified
                 && candidate.addressed_name(&dest) == Some(selected)
                 && cwd.starts_with(&candidate.root)
+        })
+    }
+
+    /// Whether an explicitly spelled root/name pair ties a
+    /// relative spelling to `dest`: the pair must BE the
+    /// candidate that produced the selected name — the same
+    /// root, addressing the destination under the same name the
+    /// selection holds. A pair from a different root can
+    /// address the same directory under a different name (an
+    /// outer root's `team/brains/sub/space` for a verified
+    /// inner root's selected `sub/space`): it disagrees with
+    /// the producing candidate and ties nothing, whatever
+    /// directory it reaches. Reads only this selection's
+    /// snapshot — nothing is re-probed.
+    fn ties_explicit_pair(&self, root: &Path, name: &BrainName, dest: &Path) -> bool {
+        let SourceIdentity::Known(selected) = &self.identity else {
+            return false;
+        };
+        if selected != name {
+            return false;
+        }
+        let root = normalize_lexical(root);
+        let dest = normalize_lexical(dest);
+        self.candidates.iter().any(|candidate| {
+            normalize_lexical(&candidate.root) == root
+                && candidate.addressed_name(&dest) == Some(selected)
         })
     }
 }
@@ -2044,6 +2078,48 @@ mod tests {
             dest,
             &invalid
         ));
+    }
+
+    // Turn-5: the explicit-root exception must establish the
+    // SELECTED root/name pair, not merely address the opened
+    // directory. With a verified inner root producing
+    // `sub/space` and no outer catalog, the spelled outer pair
+    // (`/h/brains`, `team/brains/sub/space`) reaches the same
+    // directory but disagrees with the producing candidate, so
+    // it grants nothing; the spelling of the producing pair
+    // itself still binds.
+    #[test]
+    fn explicit_root_exception_must_match_producing_candidate() {
+        let dest = Path::new("/h/brains/team/brains/sub/space");
+        let two_root = selection(
+            vec![
+                observed("/h/brains", Some("team/brains/sub/space"), false),
+                observed("/h/brains/team/brains", Some("sub/space"), true),
+            ],
+            dest,
+        );
+        assert!(matches!(
+            two_root.identity,
+            SourceIdentity::Known(ref n) if n.as_str() == "sub/space"
+        ));
+        assert!(
+            relative_spelling_is_untied(
+                Path::new("brains/team/brains/sub/space"),
+                Path::new("/h"),
+                dest,
+                &two_root
+            ),
+            "a spelled pair from a different root cannot validate the selected name"
+        );
+        assert!(
+            !relative_spelling_is_untied(
+                Path::new("brains/sub/space"),
+                Path::new("/h/brains/team"),
+                dest,
+                &two_root
+            ),
+            "the producing candidate's own spelled pair still binds"
+        );
     }
 
     fn meta(entity: &str, version: &str, rev: i64) -> VersionMeta {

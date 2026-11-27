@@ -4016,3 +4016,171 @@ async fn descriptors_and_views_stay_bounded_and_runnable() {
     )
     .await;
 }
+
+// ── R2 durable sessions (plan/braind-next item 18) ──────────────────────
+
+/// Reopen the same home with a fresh AppState — a daemon restart.
+fn restart(h: Harness) -> Harness {
+    let home = h.home.clone();
+    drop(h);
+    let embedder = Arc::new(HashEmbedder::new(64));
+    harness_at(home, embedder.clone(), embedder)
+}
+
+// (a) Two sessions (indistinguishable except by session_id — the
+// same-cwd case at the daemon seam) each restore their OWN
+// attachments/write-target after a restart, with no cross-restore.
+#[tokio::test]
+async fn restart_restores_each_sessions_own_scope() {
+    let h = harness();
+    call(
+        &h,
+        "sess-a",
+        "attach",
+        json!({ "brains": ["alpha"], "create": true, "write": "alpha" }),
+    )
+    .await;
+    call(
+        &h,
+        "sess-b",
+        "attach",
+        json!({ "brains": ["beta"], "create": true, "write": "beta" }),
+    )
+    .await;
+    call(
+        &h,
+        "sess-a",
+        "learn",
+        json!({ "title": "alpha fact", "body": "zebrafish alpha content", "kind": "fact" }),
+    )
+    .await;
+    call(
+        &h,
+        "sess-b",
+        "learn",
+        json!({ "title": "beta fact", "body": "quokka beta content", "kind": "fact" }),
+    )
+    .await;
+
+    let h = restart(h);
+
+    // Each session's default scope is back, distinctly.
+    let ra = call(&h, "sess-a", "think", json!({ "query": "zebrafish alpha" })).await;
+    assert_eq!(ra["results"][0]["title"], "alpha fact");
+    let rb = call(&h, "sess-b", "think", json!({ "query": "quokka beta" })).await;
+    assert_eq!(rb["results"][0]["title"], "beta fact");
+    // No cross-restore: a's scope contains no beta record (think may
+    // still surface a's own best-effort match — never beta's).
+    let cross = call(&h, "sess-a", "think", json!({ "query": "quokka beta" })).await;
+    assert!(
+        cross["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["brain"] != "beta" && r["title"] != "beta fact"),
+        "{cross}"
+    );
+    // Write targets restored: a bare learn lands in each own brain.
+    let la = call(
+        &h,
+        "sess-a",
+        "learn",
+        json!({ "title": "alpha two", "body": "more alpha", "kind": "fact" }),
+    )
+    .await;
+    assert!(la["ref"].as_str().unwrap().starts_with("alpha:"), "{la}");
+    let lb = call(
+        &h,
+        "sess-b",
+        "learn",
+        json!({ "title": "beta two", "body": "more beta", "kind": "fact" }),
+    )
+    .await;
+    assert!(lb["ref"].as_str().unwrap().starts_with("beta:"), "{lb}");
+}
+
+// (b) A write_target cleared by brain-delete stays cleared after a
+// restart (it must not resurrect), while surviving attachments restore.
+#[tokio::test]
+async fn restart_keeps_delete_cleared_write_target_cleared() {
+    let h = harness();
+    call(
+        &h,
+        "sess-a",
+        "attach",
+        json!({ "brains": ["keep", "doomed"], "create": true, "write": "doomed" }),
+    )
+    .await;
+    call(&h, "sess-a", "learn",
+         json!({ "brain": "keep", "title": "kept fact", "body": "marlin kept content", "kind": "fact" })).await;
+    call(
+        &h,
+        "sess-a",
+        "delete",
+        json!({ "brain": "doomed", "confirm": "doomed" }),
+    )
+    .await;
+
+    let h = restart(h);
+
+    // Surviving attachment restored…
+    let r = call(&h, "sess-a", "think", json!({ "query": "marlin kept" })).await;
+    assert_eq!(r["results"][0]["title"], "kept fact");
+    // …but the cleared write target stays cleared.
+    let msg = call_err(
+        &h,
+        "sess-a",
+        "learn",
+        json!({ "title": "x", "body": "y", "kind": "fact" }),
+    )
+    .await;
+    assert!(msg.contains("no write target"), "{msg}");
+}
+
+// (c) A session idle past the TTL across a restart is NOT rehydrated
+// and is distinguishable from never-seen (the loud rebuild signal).
+#[tokio::test]
+async fn restart_does_not_rehydrate_expired_session() {
+    use braind::state::RestoreStatus;
+    let h = harness();
+    call(
+        &h,
+        "sess-old",
+        "attach",
+        json!({ "brains": ["alpha"], "create": true, "write": "alpha" }),
+    )
+    .await;
+    let home = h.home.clone();
+    drop(h);
+    // Age the durable row past the 24h TTL (direct SQL: upsert_state
+    // deliberately never moves updated_at backwards).
+    let old = (chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
+    {
+        let conn = rusqlite::Connection::open(home.path().join("registry.sqlite")).unwrap();
+        let n = conn
+            .execute(
+                "UPDATE session_state SET updated_at = ?1 WHERE session_id = 'sess-old'",
+                [&old],
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+    let embedder = Arc::new(HashEmbedder::new(64));
+    let h = harness_at(home, embedder.clone(), embedder);
+    assert_eq!(h.state.restore_status("sess-old"), RestoreStatus::Expired);
+    assert_eq!(
+        h.state.restore_status("sess-never"),
+        RestoreStatus::NeverSeen
+    );
+    // Not resurrected as a silent default-with-old-target.
+    let msg = call_err(&h, "sess-old", "think", json!({ "query": "anything" })).await;
+    assert!(msg.contains("no brains attached"), "{msg}");
+    let msg = call_err(
+        &h,
+        "sess-old",
+        "learn",
+        json!({ "title": "x", "body": "y", "kind": "fact" }),
+    )
+    .await;
+    assert!(msg.contains("no write target"), "{msg}");
+}

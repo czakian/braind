@@ -708,6 +708,45 @@ impl AppState {
         })
     }
 
+    /// Persist a brain-store [`brain_store::ValidatedAck`]'s cursor:
+    /// the token's bound session/agent must BE this checkpoint's
+    /// target (B's sent evidence can never advance A's checkpoint,
+    /// even when both started from equal blobs), `expected` must be
+    /// the blob the token's advance was computed from
+    /// ([`brain_store::ValidatedAck::base_cursor`]; `None` only for
+    /// an empty base), and the same opaque CAS as
+    /// [`AppState::ack_cursor`] then applies. The daemon still owns
+    /// no cursor semantics — it asks the token to check its target
+    /// and compares bytes.
+    pub fn ack_cursor_validated(
+        &self,
+        id: &str,
+        expected: Option<&[u8]>,
+        validated: &brain_store::ValidatedAck,
+    ) -> Result<Session, StoreError> {
+        validated.check_checkpoint_target(id, None)?;
+        match expected {
+            Some(bytes) => {
+                if brain_store::Cursor::decode(bytes)? != *validated.base_cursor() {
+                    return Err(StoreError::StaleCursor(id.to_string()));
+                }
+            }
+            None if *validated.base_cursor() != brain_store::Cursor::new() => {
+                return Err(StoreError::StaleCursor(id.to_string()));
+            }
+            None => {}
+        }
+        let blob = validated.next_cursor().encode();
+        self.update_session_inner(id, None, |s| {
+            validated.check_checkpoint_target(id, s.agent_id.as_deref())?;
+            if s.cursor_blob.as_deref() != expected {
+                return Err(StoreError::StaleCursor(id.to_string()));
+            }
+            s.cursor_blob = Some(blob.clone());
+            Ok(())
+        })
+    }
+
     /// `update_session` with an optional registration committed in
     /// the SAME registry transaction as the proposed scope
     /// (`Registry::register_and_commit_session_with`): a labelled
@@ -2144,5 +2183,53 @@ mod tests {
             .state
             .unwrap();
         assert_eq!(row.cursor_blob.as_deref(), Some(merged.as_slice()));
+    }
+
+    // Turn-2 b149: a validated token persists ONLY onto its bound
+    // session's checkpoint — B's evidence, from an equal (empty)
+    // starting checkpoint, cannot advance A's cursor; the same
+    // token lands on B's.
+    #[test]
+    fn ack_cursor_validated_binds_the_checkpoint_target() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        st.update_session("sess-a", |_| {}).unwrap();
+        st.update_session("sess-b", |_| {}).unwrap();
+
+        let ev = brain_store::SourcedEvent {
+            source: BrainName::parse("tester/testhost/alpha").unwrap(),
+            event: brain_store::Event {
+                seq: 1,
+                event_id: format!("01M8D00000000000000000{:04}", 1400),
+                source_event_id: None,
+                class: brain_store::EventClass::Chat,
+                agent_id: None,
+                recipient_agent_id: None,
+                item_id: None,
+                reply_to: None,
+                body: "x".into(),
+                tags: vec![],
+                created_at: "2026-01-01T00:00:00Z".into(),
+                archived_at: None,
+            },
+        };
+        let mut sent_b = brain_store::SentIds::new("sess-b", "agent-b");
+        sent_b.mark_sent_events(std::slice::from_ref(&ev)).unwrap();
+        let token = brain_store::Cursor::new()
+            .validate_ack(&[ev], &sent_b)
+            .unwrap();
+
+        let err = st.ack_cursor_validated("sess-a", None, &token).unwrap_err();
+        assert!(matches!(err, StoreError::AckRefused(_)), "{err}");
+        assert!(
+            st.session("sess-a").cursor_blob.is_none(),
+            "A's checkpoint untouched by B's token"
+        );
+
+        let s = st.ack_cursor_validated("sess-b", None, &token).unwrap();
+        assert_eq!(
+            s.cursor_blob.as_deref(),
+            Some(token.next_cursor().encode().as_slice())
+        );
     }
 }

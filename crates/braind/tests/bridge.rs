@@ -101,6 +101,7 @@ impl ParentStub {
             &script,
             "#!/bin/sh\n\
              while IFS=' ' read -r slot fifo out err pidfile; do\n\
+             if [ \"$slot\" = reap ]; then wait \"$fifo\" 2>/dev/null; continue; fi\n\
              [ -z \"$slot\" ] && continue\n\
              BRAIND_HOME=\"$2\" BRAIND_CONNECT_SLOT=\"$slot\" \"$1\" connect <\"$fifo\" >\"$out\" 2>\"$err\" &\n\
              echo $! > \"$pidfile\"\n\
@@ -166,6 +167,39 @@ impl ParentStub {
             read: 0,
         }
     }
+
+    /// Have the stub (the bridge's actual parent) reap a dead child:
+    /// after this, `/proc/<pid>` must be gone, not merely a zombie.
+    fn reap(&mut self, pid: u32) {
+        use std::io::Write as _;
+        writeln!(self.stdin, "reap {pid} - - -").unwrap();
+        self.stdin.flush().unwrap();
+    }
+}
+
+/// Wait until `pid` is dead: gone from `/proc`, or (with
+/// `zombie_is_dead`) a zombie — state Z has released its fds, the
+/// claim flock included. Any other observation error is surfaced,
+/// never read as proof of death.
+fn wait_for_death(pid: u32, zombie_is_dead: bool) {
+    wait_for("bridge death", || {
+        match std::fs::read(format!("/proc/{pid}/stat")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(()),
+            Err(e) => panic!("observing bridge {pid} death: {e}"),
+            Ok(bytes) => {
+                let close = bytes
+                    .iter()
+                    .rposition(|&b| b == b')')
+                    .unwrap_or_else(|| panic!("unparseable /proc/{pid}/stat"));
+                let state = bytes[close + 1..].iter().find(|b| !b.is_ascii_whitespace());
+                if zombie_is_dead && state == Some(&b'Z') {
+                    Some(())
+                } else {
+                    None
+                }
+            }
+        }
+    });
 }
 
 fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
@@ -219,27 +253,29 @@ impl BridgeProc {
         std::fs::read_to_string(&self.err).unwrap_or_default()
     }
 
-    fn kill(&mut self) {
-        let _ = std::process::Command::new("kill")
+    /// SIGKILL the bridge and PROVE that is what killed it: signal
+    /// delivery must succeed, stdin (the fifo writer) stays open
+    /// until death is confirmed — so the graceful EOF exit path
+    /// cannot be what released the claim — and the parent stub reaps
+    /// the child before stdin closes.
+    fn kill(&mut self, stub: &mut ParentStub) {
+        assert!(
+            self.writer.is_some(),
+            "stdin must be held open until death is proven"
+        );
+        let status = std::process::Command::new("kill")
             .args(["-9", &self.pid.to_string()])
-            .status();
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "SIGKILL delivery to bridge {} must succeed: {status}",
+            self.pid
+        );
+        wait_for_death(self.pid, true);
+        stub.reap(self.pid);
+        wait_for_death(self.pid, false);
         self.writer.take();
-        let proc = format!("/proc/{}", self.pid);
-        wait_for("bridge death (or zombie reap tolerance)", || {
-            // A zombie has released its fds (the claim flock); state Z
-            // is as dead as gone for relaunch purposes.
-            match std::fs::read_to_string(format!("{proc}/stat")) {
-                Err(_) => Some(()),
-                Ok(s)
-                    if s.rsplit(')')
-                        .next()
-                        .is_some_and(|t| t.trim_start().starts_with('Z')) =>
-                {
-                    Some(())
-                }
-                Ok(_) => None,
-            }
-        });
     }
 }
 
@@ -401,8 +437,8 @@ async fn distinct_slots_under_one_parent_restore_their_own_targets() {
     attach_and_learn(&mut a, "notes-a", "alpha before kill");
     let mut b = stub.launch("beta");
     attach_and_learn(&mut b, "notes-b", "beta before kill");
-    a.kill();
-    b.kill();
+    a.kill(&mut stub);
+    b.kill(&mut stub);
 
     // Relaunch under the SAME parent stub, same slots: a bare learn
     // (no `brain`) lands only if that slot's own session resumed.
@@ -430,8 +466,8 @@ async fn distinct_slots_under_one_parent_restore_their_own_targets() {
         body.to_string().contains("notes-b"),
         "beta resumed into notes-b, not cross-restored: {body}"
     );
-    a2.kill();
-    b2.kill();
+    a2.kill(&mut stub);
+    b2.kill(&mut stub);
     let _ = stub.child.kill();
 }
 
@@ -481,8 +517,8 @@ async fn same_slot_second_live_bridge_starts_fresh_loudly() {
     )]);
     let (body, err) = tool_body(&replies[0]);
     assert!(!err, "original bridge keeps its session: {body}");
-    b.kill();
-    a.kill();
+    b.kill(&mut stub);
+    a.kill(&mut stub);
 
     // After both die, relaunch resumes the ORIGINAL session (the
     // collision bridge never overwrote the stored claim).
@@ -497,6 +533,48 @@ async fn same_slot_second_live_bridge_starts_fresh_loudly() {
     let (body, err) = tool_body(&replies[1]);
     assert!(!err, "relaunch resumes the original session: {body}");
     assert!(body.to_string().contains("notes-dup"), "{body}");
-    c.kill();
+    c.kill(&mut stub);
+    let _ = stub.child.kill();
+}
+
+// Item 20/R4: a malformed claim store refuses a relaunch LOUDLY and
+// is preserved — claiming fresh would let initialize overwrite the
+// only local reference to the previous (recoverable) session.
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_claim_store_refuses_relaunch_loudly_and_is_preserved() {
+    let home = tempfile::tempdir().unwrap();
+    let config = daemon(home.path()).await;
+    write_config_file(home.path(), &config);
+    let mut stub = ParentStub::start(home.path());
+
+    let mut a = stub.launch("fragile");
+    let replies = a.exchange(&init_lines());
+    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "braind");
+    a.kill(&mut stub);
+
+    let connect = home.path().join("connect");
+    let stores: Vec<_> = std::fs::read_dir(&connect)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "session"))
+        .collect();
+    assert_eq!(stores.len(), 1, "one stored session in {connect:?}");
+    std::fs::write(&stores[0], "two tokens\n").unwrap();
+
+    // The relaunch dies at claim time naming the store — it never
+    // fresh-claims over the corrupted mapping.
+    let mut b = stub.launch("fragile");
+    wait_for("loud store refusal", || {
+        b.stderr().contains("session store").then_some(())
+    });
+    wait_for_death(b.pid, true);
+    stub.reap(b.pid);
+    wait_for_death(b.pid, false);
+    b.writer.take();
+    assert_eq!(
+        std::fs::read_to_string(&stores[0]).unwrap(),
+        "two tokens\n",
+        "the malformed store is preserved untouched"
+    );
     let _ = stub.child.kill();
 }

@@ -1947,17 +1947,19 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let ttl = Duration::from_secs(24 * 3600);
         let t0 = Utc::now() - chrono::Duration::hours(49);
+        let agent_id;
         {
             let reg = Registry::open(&home.path().join("registry.sqlite")).unwrap();
-            reg.register(
-                &RegisterAgent {
-                    session_id: "sess-blocked".into(),
-                    harness: Some("muse".into()),
-                    ..Default::default()
-                },
-                t0,
-            )
-            .unwrap();
+            agent_id = reg
+                .register(
+                    &RegisterAgent {
+                        session_id: "sess-blocked".into(),
+                        harness: Some("muse".into()),
+                        ..Default::default()
+                    },
+                    t0,
+                )
+                .unwrap();
             reg.upsert_state(&StoredState {
                 session_id: "sess-blocked".into(),
                 attachments: vec![AttachmentState {
@@ -2001,6 +2003,20 @@ mod tests {
         assert_eq!(rebuilt.cursor_blob.as_deref(), Some(&[4u8, 2][..]));
         assert_eq!(rebuilt.subscriptions, ["bus/blockers"]);
         assert_eq!(rebuilt.attachments.len(), 1, "old scope cleared");
+        assert_eq!(
+            rebuilt.attachments[0].spec,
+            NameSpec::parse("toolbox").unwrap(),
+            "only the requested attachment is rebuilt"
+        );
+        assert_eq!(
+            rebuilt.agent_id.as_deref(),
+            Some(agent_id.as_str()),
+            "the recovered recipient is the registered agent"
+        );
+        assert_eq!(
+            rebuilt.write_target, None,
+            "the expired write target is cleared, never silently restored"
+        );
         drop(st);
         // Past the 90d window the tombstone prunes too: the same id
         // reads never-seen after restart (explicit resync, no cursor).

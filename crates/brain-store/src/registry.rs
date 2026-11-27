@@ -150,6 +150,19 @@ pub struct RestoredSession {
     pub state: Option<SessionState>,
 }
 
+/// What one register (or register-and-commit) transaction actually
+/// committed: the resumed-or-assigned agent_id and the EFFECTIVE
+/// `last_heartbeat_at` — the SQL maximum of the prior heartbeat,
+/// the prior `ended_at`, and the caller's timestamp. A caller that
+/// publishes activity from its own clock instead (a rolled-back
+/// wall clock, say) can expire the session in memory earlier than
+/// the durable row does, so caches must publish this value verbatim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registration {
+    pub agent_id: String,
+    pub last_heartbeat_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresenceEvent {
     pub agent_id: String,
@@ -404,9 +417,9 @@ fn state_by_session(conn: &Connection, session_id: &str) -> Result<Option<Sessio
 /// fresh agent_id; a re-register returns the SAME agent_id, refreshes
 /// labels and heartbeat, and clears `ended_at`. Appends the `register`
 /// presence event in the caller's transaction.
-fn register_on(conn: &Connection, input: &RegisterAgent, at: &str) -> Result<String> {
+fn register_on(conn: &Connection, input: &RegisterAgent, at: &str) -> Result<Registration> {
     let candidate = ulid::Ulid::new().to_string();
-    let agent_id: String = conn.query_row(
+    let (agent_id, heartbeat) = conn.query_row(
         "INSERT INTO agents (agent_id, session_id, harness, model, harness_session, cwd, \
                              persona, parent_agent_id, registered_at, last_heartbeat_at, ended_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, NULL) \
@@ -418,7 +431,7 @@ fn register_on(conn: &Connection, input: &RegisterAgent, at: &str) -> Result<Str
                                    COALESCE(ended_at, last_heartbeat_at), \
                                    excluded.last_heartbeat_at), \
            ended_at = NULL \
-         RETURNING agent_id",
+         RETURNING agent_id, last_heartbeat_at",
         params![
             candidate,
             input.session_id,
@@ -430,13 +443,16 @@ fn register_on(conn: &Connection, input: &RegisterAgent, at: &str) -> Result<Str
             input.parent_agent_id,
             at,
         ],
-        |r| r.get(0),
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     )?;
     conn.execute(
         "INSERT INTO presence_events (agent_id, at, kind) VALUES (?1, ?2, 'register')",
         params![agent_id, at],
     )?;
-    Ok(agent_id)
+    Ok(Registration {
+        agent_id,
+        last_heartbeat_at: parse_ts(&heartbeat)?,
+    })
 }
 
 fn upsert_state_on(conn: &Connection, state: &SessionState) -> Result<()> {
@@ -500,9 +516,9 @@ impl Registry {
         let at = fmt_ts(at);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let agent_id = register_on(&tx, input, &at)?;
+        let registration = register_on(&tx, input, &at)?;
         tx.commit()?;
-        Ok(agent_id)
+        Ok(registration.agent_id)
     }
 
     /// Atomic labelled-attach commit: registration (or re-registration,
@@ -510,16 +526,47 @@ impl Registry {
     /// transaction. Committing registration first and the scope second
     /// left a fresh heartbeat over the OLD scope when the scope write
     /// failed, reviving an expired session's write target on restart
-    /// (activity is the max of heartbeat and state write). Returns the
-    /// resumed-or-assigned agent_id. Registration writes only this
-    /// registry: zero knowledge records, no partition opened.
+    /// (activity is the max of heartbeat and state write). Returns
+    /// what the transaction committed ([`Registration`]): the
+    /// resumed-or-assigned agent_id AND the effective heartbeat
+    /// (prior `ended_at` included), so the caller's cache publishes
+    /// exactly the activity SQLite holds. Registration writes only
+    /// this registry: zero knowledge records, no partition opened.
     pub fn register_and_commit_session(
         &self,
         state: &SessionState,
         input: &RegisterAgent,
-    ) -> Result<String> {
-        check_session_id(&state.session_id)?;
+    ) -> Result<Registration> {
+        let (registration, ()) =
+            self.register_and_commit_session_with(input, |_| Ok((state.clone(), ())))?;
+        Ok(registration)
+    }
+
+    /// [`Self::register_and_commit_session`] with the proposed scope
+    /// built from the durable pre-registration row read INSIDE the
+    /// same `Immediate` transaction: `build` receives the
+    /// [`RestoredSession`] as committed before this registration
+    /// (or `None`), and returns the scope to commit plus a
+    /// caller-owned value to publish on success. Reading the ended
+    /// state here — under the registry connection lock, in the
+    /// transaction that clears it — is what closes the race where
+    /// `end` commits between a caller's seed selection and this
+    /// commit: an `end` that lands first is seen by `build` (which
+    /// can then rebuild the scope); one that waits on the lock ends
+    /// the resumed agent afterwards, in commit order. A `build`
+    /// error, a session-id mismatch, or an aborted scope write
+    /// rolls the registration back with it.
+    pub fn register_and_commit_session_with<T>(
+        &self,
+        input: &RegisterAgent,
+        build: impl FnOnce(Option<&RestoredSession>) -> Result<(SessionState, T)>,
+    ) -> Result<(Registration, T)> {
         check_session_id(&input.session_id)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prior = restored(&tx, &input.session_id)?;
+        let (state, built) = build(prior.as_ref())?;
+        check_session_id(&state.session_id)?;
         if input.session_id != state.session_id {
             return Err(StoreError::InvalidDocument(format!(
                 "registry register+commit session mismatch: agent {:?} vs state {:?}",
@@ -527,12 +574,10 @@ impl Registry {
             )));
         }
         let at = fmt_ts(state.updated_at);
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let agent_id = register_on(&tx, input, &at)?;
-        upsert_state_on(&tx, state)?;
+        let registration = register_on(&tx, input, &at)?;
+        upsert_state_on(&tx, &state)?;
         tx.commit()?;
-        Ok(agent_id)
+        Ok((registration, built))
     }
 
     /// Refresh `last_heartbeat_at` and append a `heartbeat` event.
@@ -924,11 +969,61 @@ mod tests {
         let resumed = reg
             .register_and_commit_session(&blank_state("sess-a", t(5)), &labels("sess-a"))
             .unwrap();
-        assert_eq!(resumed, agent, "re-register resumes the same agent_id");
+        assert_eq!(
+            resumed.agent_id, agent,
+            "re-register resumes the same agent_id"
+        );
+        assert_eq!(resumed.last_heartbeat_at, t(5));
         let row = &reg.roster_rows().unwrap()[0];
         assert_eq!(row.last_heartbeat_at, t(5));
         assert_eq!(row.ended_at, None);
         assert!(reg.restore("sess-a").unwrap().unwrap().state.is_some());
+    }
+
+    // Turn-5 (store half): the `with` build closure sees the durable
+    // pre-registration row INSIDE the transaction (ended_at still
+    // set, prior cursor/state intact), and the returned Registration
+    // carries the effective heartbeat — a resume at 09:00 after an
+    // end at 10:00 commits 10:00, not 09:00.
+    #[test]
+    fn registry_register_and_commit_with_sees_ended_and_returns_effective_heartbeat() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let agent = reg.register(&labels("sess-a"), t(8)).unwrap();
+        let mut prior_state = blank_state("sess-a", t(8));
+        prior_state.cursor_blob = Some(vec![7, 7]);
+        prior_state.subscriptions = vec!["bus/".into()];
+        reg.upsert_state(&prior_state).unwrap();
+        reg.end(&agent, t(10)).unwrap();
+        let (registration, saw_ended) = reg
+            .register_and_commit_session_with(&labels("sess-a"), |prior| {
+                let prior = prior.expect("prior row inside tx");
+                let ended = prior.agent.as_ref().and_then(|a| a.ended_at);
+                assert_eq!(ended, Some(t(10)), "build sees the committed end");
+                let mut state = blank_state("sess-a", t(9));
+                state.attachments.clear();
+                state.write_target = None;
+                // Recovery state carries over from the durable row.
+                let durable = prior.state.as_ref().expect("durable state");
+                state.cursor_blob = durable.cursor_blob.clone();
+                state.subscriptions = durable.subscriptions.clone();
+                Ok((state, ended.is_some()))
+            })
+            .unwrap();
+        assert!(saw_ended);
+        assert_eq!(registration.agent_id, agent);
+        assert_eq!(
+            registration.last_heartbeat_at,
+            t(10),
+            "effective heartbeat includes the prior ended_at"
+        );
+        let row = &reg.roster_rows().unwrap()[0];
+        assert_eq!(row.last_heartbeat_at, t(10));
+        assert_eq!(row.ended_at, None);
+        let state = reg.restore("sess-a").unwrap().unwrap().state.unwrap();
+        assert!(state.attachments.is_empty() && state.write_target.is_none());
+        assert_eq!(state.cursor_blob.as_deref(), Some(&[7u8, 7][..]));
+        assert_eq!(state.subscriptions, ["bus/"]);
     }
 
     // (4, store half) commit_session refuses an ended agent's

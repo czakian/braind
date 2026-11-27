@@ -204,7 +204,7 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
     // Registration intake (R3): prepared after every refusal above
     // but NOT committed here — it lands in the SAME registry
     // transaction as the session scope below
-    // (`register_and_commit_session`). Registration is idempotent on
+    // (`register_and_commit_session_with`). Registration is idempotent on
     // session_id (same agent_id, labels refreshed) and clears
     // ended_at, which makes an agent-carrying attach the explicit
     // resume path for an ended session. Committing it ahead of the
@@ -646,6 +646,120 @@ mod tests {
         config.origin.user = Some("tester".into());
         config.origin.host = Some("testhost".into());
         AppState::open(BraindHome::new(home), config, embedder.clone(), embedder).unwrap()
+    }
+
+    // Turn-5 (1): `Registry::end` commits DURING a labelled attach
+    // (after its opens, before its session commit) while the session
+    // is still cached. The resumed session must rebuild its scope
+    // (cursor + subscriptions preserved, old attachments/write
+    // target cleared unless explicitly re-requested) under the SAME
+    // agent_id — a cache hit must not carry the pre-end target in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn end_during_labelled_attach_rebuilds_cached_scope() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let alpha = BrainName::parse("alpha").unwrap();
+        st.create_brain(&alpha, "x").await.unwrap();
+        let first = attach(
+            &st,
+            "sess-end-race",
+            json!({ "brains": ["alpha"], "write": "alpha",
+                    "agent": { "harness": "muse", "subscriptions": ["bus/"] } }),
+        )
+        .await
+        .unwrap();
+        let agent_id = first["agent"]["agent_id"].as_str().unwrap().to_string();
+        st.update_session("sess-end-race", |s| {
+            s.cursor_blob = Some(vec![9, 8, 7]);
+        })
+        .unwrap();
+        assert_eq!(
+            st.session("sess-end-race").write_target,
+            Some(alpha.clone())
+        );
+
+        // Round 1: agent-only labelled attach, ended mid-request.
+        let (expanded_tx, expanded_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *AFTER_OPEN_PAUSE.lock().unwrap() =
+            Some(("sess-end-race".to_string(), expanded_tx, resume_rx));
+        let st2 = st.clone();
+        let task = tokio::spawn(async move {
+            attach(
+                &st2,
+                "sess-end-race",
+                json!({ "agent": { "harness": "muse2" } }),
+            )
+            .await
+        });
+        expanded_rx.await.expect("attach paused after opens");
+        st.registry.end(&agent_id, chrono::Utc::now()).unwrap();
+        let _ = resume_tx.send(());
+        let resumed = task.await.unwrap().expect("labelled resume succeeds");
+        assert_eq!(resumed["agent"]["agent_id"], agent_id, "same agent_id");
+        assert_eq!(
+            resumed["write"],
+            Value::Null,
+            "old target cleared: {resumed}"
+        );
+        assert_eq!(
+            resumed["attached"],
+            json!([]),
+            "old scope cleared: {resumed}"
+        );
+        assert_eq!(resumed["agent"]["subscriptions"], json!(["bus/"]));
+        let s = st.session("sess-end-race");
+        assert!(s.write_target.is_none() && s.attachments.is_empty());
+        assert_eq!(s.cursor_blob.as_deref(), Some(&[9u8, 8, 7][..]));
+        assert_eq!(s.subscriptions, ["bus/"]);
+        let durable = st
+            .registry
+            .restore("sess-end-race")
+            .unwrap()
+            .expect("durable row");
+        assert_eq!(durable.agent.as_ref().unwrap().ended_at, None);
+        let durable_state = durable.state.expect("durable state");
+        assert!(durable_state.write_target.is_none());
+        assert!(durable_state.attachments.is_empty());
+        assert_eq!(durable_state.cursor_blob.as_deref(), Some(&[9u8, 8, 7][..]));
+
+        // Round 2: explicitly re-requested in the resuming attach,
+        // the same brain + write target DO bind.
+        attach(
+            &st,
+            "sess-end-race",
+            json!({ "brains": ["alpha"], "write": "alpha",
+                    "agent": { "harness": "muse" } }),
+        )
+        .await
+        .unwrap();
+        let (expanded_tx, expanded_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *AFTER_OPEN_PAUSE.lock().unwrap() =
+            Some(("sess-end-race".to_string(), expanded_tx, resume_rx));
+        let st2 = st.clone();
+        let task = tokio::spawn(async move {
+            attach(
+                &st2,
+                "sess-end-race",
+                json!({ "brains": ["alpha"], "write": "alpha",
+                        "agent": { "harness": "muse2" } }),
+            )
+            .await
+        });
+        expanded_rx.await.expect("attach paused after opens");
+        st.registry.end(&agent_id, chrono::Utc::now()).unwrap();
+        let _ = resume_tx.send(());
+        let resumed = task.await.unwrap().expect("labelled resume succeeds");
+        assert_eq!(resumed["agent"]["agent_id"], agent_id);
+        assert_eq!(
+            resumed["write"], "alpha",
+            "explicit write re-binds: {resumed}"
+        );
+        assert_eq!(resumed["attached"], json!(["alpha"]));
+        let s = st.session("sess-end-race");
+        assert_eq!(s.write_target, Some(alpha.clone()));
+        assert_eq!(s.cursor_blob.as_deref(), Some(&[9u8, 8, 7][..]));
     }
 
     // Turn-4 (3): prefix expansion opened the write target, then a

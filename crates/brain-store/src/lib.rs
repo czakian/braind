@@ -33,7 +33,7 @@ pub use partition::{
     VersionMeta,
 };
 pub use registry::{
-    AgentRow, AttachmentState, PresenceEvent, PruneReport, RegisterAgent, Registry,
+    AgentRow, AttachmentState, PresenceEvent, PruneReport, RegisterAgent, Registration, Registry,
     RestoredSession, SessionState, TOMBSTONE_RETENTION,
 };
 

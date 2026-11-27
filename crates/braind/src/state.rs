@@ -189,6 +189,17 @@ fn session_from_restored(r: &RestoredSession) -> Session {
     s
 }
 
+/// The rebuild seed from a durable row: recovery state (cursor,
+/// subscriptions, agent labels) carries over, but the attach scope
+/// (attachments + write target) does NOT — only what the resuming
+/// request explicitly re-requests binds again.
+fn rebuild_seed(r: &RestoredSession) -> Session {
+    let mut s = session_from_restored(r);
+    s.attachments.clear();
+    s.write_target = None;
+    s
+}
+
 fn stored_state(id: &str, s: &Session, updated_at: DateTime<Utc>) -> brain_store::SessionState {
     brain_store::SessionState {
         session_id: id.to_string(),
@@ -624,28 +635,22 @@ impl AppState {
     /// labels) merged back in — a plain default would persist
     /// `cursor_blob: None` over the retained checkpoint; an ENDED id
     /// refuses, staying expired until explicit re-registration
-    /// clears `ended_at` (R1's resume path). With
-    /// `resume_via_register`, the caller's registration commits in
-    /// the SAME registry transaction as the rebuilt scope, so an
-    /// ended id may seed — if that transaction aborts, `ended_at`
-    /// (and the old heartbeat) stand untouched. Callers hold the
+    /// clears `ended_at` (R1's resume path — the labelled path in
+    /// `update_session_inner`, which seeds inside the registration
+    /// transaction instead of calling this). Callers hold the
     /// sessions lock.
-    fn seed_for_rebuild(&self, id: &str, resume_via_register: bool) -> Result<Session, StoreError> {
+    fn seed_for_rebuild(&self, id: &str) -> Result<Session, StoreError> {
         let Some(restored) = self.registry.restore(id)? else {
             return Ok(Session::default());
         };
-        if !resume_via_register
-            && restored
-                .agent
-                .as_ref()
-                .is_some_and(|a| a.ended_at.is_some())
+        if restored
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.ended_at.is_some())
         {
             return Err(StoreError::SessionEnded(id.to_string()));
         }
-        let mut s = session_from_restored(&restored);
-        s.attachments.clear();
-        s.write_target = None;
-        Ok(s)
+        Ok(rebuild_seed(&restored))
     }
 
     /// Mutate one session's scope durably: the proposed scope commits
@@ -664,11 +669,19 @@ impl AppState {
 
     /// `update_session` with an optional registration committed in
     /// the SAME registry transaction as the proposed scope
-    /// (`Registry::register_and_commit_session`): a labelled attach
-    /// whose scope write aborts must not leave a fresh heartbeat (or
-    /// a cleared `ended_at`) over the old scope. The returned
-    /// session's `agent_id` is the id that transaction assigned or
-    /// resumed.
+    /// (`Registry::register_and_commit_session_with`): a labelled
+    /// attach whose scope write aborts must not leave a fresh
+    /// heartbeat (or a cleared `ended_at`) over the old scope. The
+    /// seed is selected INSIDE that transaction from the durable
+    /// pre-registration row: if `end` committed after this session
+    /// was cached (e.g. while the attach was opening brains), the
+    /// resumed session rebuilds its scope from the durable row
+    /// even on a cache hit — cursor and subscriptions preserved,
+    /// old attachments/write target cleared unless `f` explicitly
+    /// re-requests them. The returned session carries the
+    /// transaction's assigned-or-resumed `agent_id` and its
+    /// EFFECTIVE committed heartbeat (prior `ended_at` included),
+    /// never an activity computed from the local clock alone.
     fn update_session_inner(
         &self,
         id: &str,
@@ -678,30 +691,48 @@ impl AppState {
         let mut sessions = self.sessions.lock().unwrap();
         let now = Utc::now();
         self.expire_locked(&mut sessions, now);
+        if let Some(input) = register {
+            let cached = sessions.get(id).cloned();
+            let (registration, mut proposed) =
+                self.registry
+                    .register_and_commit_session_with(input, move |prior| {
+                        let ended = prior
+                            .and_then(|r| r.agent.as_ref())
+                            .is_some_and(|a| a.ended_at.is_some());
+                        let mut proposed = match (cached, prior) {
+                            (Some(existing), _) if !ended => existing,
+                            (_, Some(restored)) => rebuild_seed(restored),
+                            (_, None) => Session::default(),
+                        };
+                        f(&mut proposed);
+                        let activity = next_activity(proposed.last_heartbeat_at, now);
+                        proposed.last_seen = Some(Instant::now());
+                        proposed.last_heartbeat_at = Some(activity);
+                        let stored = stored_state(id, &proposed, activity);
+                        Ok((stored, proposed))
+                    })?;
+            proposed.agent_id = Some(registration.agent_id);
+            proposed.last_heartbeat_at = Some(registration.last_heartbeat_at);
+            sessions.insert(id.to_string(), proposed.clone());
+            return Ok(proposed);
+        }
         let mut proposed = match sessions.get(id).cloned() {
             Some(existing) => existing,
-            None => self.seed_for_rebuild(id, register.is_some())?,
+            None => self.seed_for_rebuild(id)?,
         };
         f(&mut proposed);
         let activity = next_activity(proposed.last_heartbeat_at, now);
         proposed.last_seen = Some(Instant::now());
         proposed.last_heartbeat_at = Some(activity);
-        match register {
-            Some(input) => {
-                let stored = stored_state(id, &proposed, activity);
-                proposed.agent_id =
-                    Some(self.registry.register_and_commit_session(&stored, input)?);
+        match self.persist(id, &proposed, activity, true) {
+            Ok(()) => {}
+            // Ended after caching: evict so the id stops reporting
+            // Live and no zombie scope is acknowledged.
+            Err(e @ StoreError::SessionEnded(_)) => {
+                sessions.remove(id);
+                return Err(e);
             }
-            None => match self.persist(id, &proposed, activity, true) {
-                Ok(()) => {}
-                // Ended after caching: evict so the id stops reporting
-                // Live and no zombie scope is acknowledged.
-                Err(e @ StoreError::SessionEnded(_)) => {
-                    sessions.remove(id);
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
-            },
+            Err(e) => return Err(e),
         }
         sessions.insert(id.to_string(), proposed.clone());
         Ok(proposed)
@@ -1251,6 +1282,88 @@ mod tests {
             .unwrap();
         assert_eq!(row.updated_at, future);
         assert_eq!(row.subscriptions, ["bus/"]);
+    }
+
+    // Turn-5 (2): a backdated labelled re-registration must publish
+    // the heartbeat SQLite actually committed (which includes the
+    // prior `ended_at`), so live and reopened expiry agree at the
+    // earlier boundary the rolled-back clock would imply.
+    #[test]
+    fn backdated_reregistration_publishes_committed_heartbeat() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state_ttl(home.path(), 3600);
+        let active = Utc::now() - chrono::Duration::minutes(10);
+        let ended = Utc::now() + chrono::Duration::hours(2);
+        let agent = st
+            .registry
+            .register(
+                &RegisterAgent {
+                    session_id: "sess-rollback".into(),
+                    ..Default::default()
+                },
+                active,
+            )
+            .unwrap();
+        st.registry
+            .upsert_state(&StoredState {
+                session_id: "sess-rollback".into(),
+                attachments: vec![AttachmentState {
+                    spec: NameSpec::parse("toolbox").unwrap(),
+                    window: None,
+                }],
+                write_target: Some(BrainName::parse("toolbox").unwrap()),
+                subscriptions: vec!["bus/".into()],
+                cursor_blob: Some(vec![4, 5]),
+                updated_at: active,
+            })
+            .unwrap();
+        st.registry.end(&agent, ended).unwrap();
+        // Resume at the rolled-back wall clock via labelled
+        // registration, explicitly re-requesting toolbox.
+        let input = RegisterAgent {
+            session_id: "sess-rollback".into(),
+            harness: Some("muse".into()),
+            ..Default::default()
+        };
+        let s = st
+            .update_session_inner("sess-rollback", Some(&input), |s| {
+                s.attachments.push(Attachment {
+                    spec: NameSpec::parse("toolbox").unwrap(),
+                    window: None,
+                });
+                s.write_target = Some(BrainName::parse("toolbox").unwrap());
+            })
+            .unwrap();
+        assert_eq!(s.agent_id.as_deref(), Some(agent.as_str()));
+        assert_eq!(
+            s.last_heartbeat_at,
+            Some(ended),
+            "cache must publish the committed heartbeat incl. ended_at"
+        );
+        assert_eq!(s.cursor_blob.as_deref(), Some(&[4u8, 5][..]));
+        let row = st
+            .registry
+            .restore("sess-rollback")
+            .unwrap()
+            .unwrap()
+            .agent
+            .unwrap();
+        assert_eq!(row.last_heartbeat_at, ended);
+        // At ended-30m the rolled-back activity (~ended-2h) would be
+        // 90m old — past the 1h TTL — while the committed activity
+        // is still in the future. Live and reopened must agree.
+        let boundary = ended - chrono::Duration::minutes(30);
+        let live = st.session_at("sess-rollback", boundary);
+        assert_eq!(
+            live.write_target,
+            Some(BrainName::parse("toolbox").unwrap()),
+            "live cache must not expire at the earlier boundary"
+        );
+        drop(st);
+        let st = open_state_ttl(home.path(), 3600);
+        let reopened = st.session_at("sess-rollback", boundary);
+        assert_eq!(reopened.write_target, live.write_target);
+        assert_eq!(reopened.last_heartbeat_at, Some(ended));
     }
 
     // M (restore_status): a registry read error surfaces as an error,

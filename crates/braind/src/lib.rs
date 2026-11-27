@@ -14,6 +14,8 @@ pub mod mcp;
 pub mod migrate;
 pub mod projection;
 pub mod reembed;
+#[cfg(feature = "grpc")]
+pub mod shim;
 pub mod state;
 pub mod tools;
 

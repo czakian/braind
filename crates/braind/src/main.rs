@@ -26,11 +26,24 @@ USAGE:
                                       import seed markdown through the running daemon
   braind connect                      a stdio MCP server relayed to the running daemon, for
                                       clients without a headersHelper (codex, agy)
+  braind shim [--harness <name>] [--model <name>] [--harness-session <id>] [--persona <label>]
+                                      a stdio MCP server relayed to the running daemon over
+                                      gRPC ([grpc] listener; needs a --features grpc build)
   braind help | --version
 
 ENVIRONMENT:
   BRAIND_HOME   the home (default ~/.braind): brains/, catalog, config.toml, token
+  BRAIND_SHIM_HARNESS / BRAIND_SHIM_MODEL / BRAIND_SHIM_HARNESS_SESSION / BRAIND_SHIM_PERSONA /
+  BRAIND_SHIM_CWD
+                shim agent-registration labels (flags win over the environment)
 ";
+
+/// In a build without the grpc feature `braind shim` refuses loudly,
+/// exactly like an explicit `[grpc] enabled = true` in such a build —
+/// it is never silently unavailable.
+#[cfg(not(feature = "grpc"))]
+const SHIM_NEEDS_GRPC: &str = "braind shim needs the grpc front-end but this braind was built \
+     without the grpc feature; rebuild with --features grpc or use braind connect";
 
 fn home_path() -> PathBuf {
     std::env::var_os("BRAIND_HOME")
@@ -200,6 +213,7 @@ async fn main() {
             args.positional();
             connect(home).await
         }
+        "shim" => shim(home, args).await,
         "help" | "--help" | "-h" => print!("{USAGE}"),
         "--version" | "-V" => println!("braind {}", env!("CARGO_PKG_VERSION")),
         other => die(format!("unknown command {other:?}\n\n{USAGE}")),
@@ -401,6 +415,63 @@ async fn connect(home: PathBuf) {
     braind::bridge::bridge(&mut client, stdin, tokio::io::stdout())
         .await
         .unwrap_or_else(|e| die(e));
+}
+
+/// The gRPC sibling of `connect` (T2a): same stdio MCP role, but the
+/// edge is owned by the shim and the calls ride the `[grpc]` listener.
+/// Registration labels come from flags over the `BRAIND_SHIM_*` env.
+#[cfg(feature = "grpc")]
+async fn shim(home: PathBuf, mut args: Args) {
+    let harness = args.value("--harness");
+    let model = args.value("--model");
+    let harness_session = args.value("--harness-session");
+    let persona = args.value("--persona");
+    let extra = args.positional();
+    if !extra.is_empty() {
+        die(format!("unexpected arguments {extra:?}"));
+    }
+    let config = load_config(&home);
+    // The shim dials only a RESOLVED loopback address (v1 bind policy,
+    // the same validation `serve` applies to the listener it dials).
+    let addrs = braind::config::validate_loopback(&config.grpc.bind, config.grpc.port)
+        .unwrap_or_else(|e| die(e));
+    let target = format!("http://{}", addrs[0]);
+    let mut labels = braind::shim::ShimLabels::from_env();
+    if harness.is_some() {
+        labels.harness = harness;
+    }
+    if model.is_some() {
+        labels.model = model;
+    }
+    if harness_session.is_some() {
+        labels.harness_session = harness_session;
+    }
+    if persona.is_some() {
+        labels.persona = persona;
+    }
+    let mut client = braind::shim::ShimClient::new(target, labels);
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    braind::shim::shim(&mut client, stdin, tokio::io::stdout())
+        .await
+        .unwrap_or_else(|e| die(e));
+}
+
+#[cfg(not(feature = "grpc"))]
+#[allow(unused_variables)] // home/args go unused without the feature
+async fn shim(home: PathBuf, args: Args) {
+    die(SHIM_NEEDS_GRPC)
+}
+
+#[cfg(all(test, not(feature = "grpc")))]
+mod tests {
+    #[test]
+    fn non_grpc_shim_refusal_names_the_feature() {
+        assert!(
+            super::SHIM_NEEDS_GRPC.contains("--features grpc"),
+            "{}",
+            super::SHIM_NEEDS_GRPC
+        );
+    }
 }
 
 async fn corpus(home: PathBuf, mut args: Args) {

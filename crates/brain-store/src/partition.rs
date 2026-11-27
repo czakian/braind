@@ -1707,33 +1707,68 @@ impl Partition {
     /// that fold and must never re-emit it. The target is this
     /// brain itself — a plain brain is its own space, and read-time
     /// matching (E2) over source brain + topic tags is the fanout.
-    /// A failure to queue the emit is logged loudly but never fails
-    /// the publication: state writes win over bus backlog.
+    /// A failure to queue the emit never fails the publication
+    /// (state writes win over bus backlog), but is NEVER swallowed
+    /// either (E3 review): a successful outbox insert is a condition
+    /// for clearing the version's pending-write intent, so a failed
+    /// insert (or an unresolvable source identity on a tagged
+    /// version) leaves the intent in place and `heal` re-runs this
+    /// very step — re-deriving the identical row — until it lands.
+    /// Target DELIVERY failures are the publisher's separate concern:
+    /// they leave an existing outbox row unpublished for retry.
     pub fn finish_publish(&self, meta: &VersionMeta, lance_version: u64) -> Result<()> {
+        self.finish_publish_inner(meta, lance_version, true)
+    }
+
+    /// `finish_publish` for a HISTORICAL import (v0 migration):
+    /// identical publication, but no bus emit is derived — imported
+    /// history must not surface as fresh completions (E3 review).
+    /// Live crash recovery is untouched: heal on a daemon-opened
+    /// handle always takes the live path.
+    pub fn finish_publish_historical(&self, meta: &VersionMeta, lance_version: u64) -> Result<()> {
+        self.finish_publish_inner(meta, lance_version, false)
+    }
+
+    fn finish_publish_inner(
+        &self,
+        meta: &VersionMeta,
+        lance_version: u64,
+        emit_bus: bool,
+    ) -> Result<()> {
         self.check_writable()?;
-        // Resolved BEFORE the conn lock: the fallback path reads the
-        // manifest through the same connection.
-        let source_brain = self.source_name().ok();
+        // Resolved BEFORE the conn lock; the error is PRESERVED for
+        // tagged emissions (never a manifest fallback — a stale
+        // manifest name after a rename could address another brain).
+        let source_brain = self.source_name();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         apply_version_tx(&tx, meta)?;
-        tx.execute(
-            "DELETE FROM pending_writes WHERE version_id = ?1",
-            params![meta.version_id],
-        )?;
+        let emit = if emit_bus {
+            self.emit_publish_tx(&tx, meta, source_brain)
+        } else {
+            Ok(())
+        };
+        match emit {
+            Ok(()) => {
+                tx.execute(
+                    "DELETE FROM pending_writes WHERE version_id = ?1",
+                    params![meta.version_id],
+                )?;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    entity = %meta.entity_id,
+                    version = %meta.version_id,
+                    "bus outbox emit failed; publication stands, write intent kept for heal"
+                );
+            }
+        }
         tx.execute(
             "INSERT INTO manifest (key, value) VALUES ('lance_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![lance_version.to_string()],
         )?;
-        if let Err(e) = self.emit_publish_tx(&tx, meta, source_brain.as_ref()) {
-            tracing::warn!(
-                error = %e,
-                entity = %meta.entity_id,
-                version = %meta.version_id,
-                "bus outbox emit failed; publication stands, event not queued"
-            );
-        }
         tx.commit()?;
         Ok(())
     }
@@ -1747,7 +1782,7 @@ impl Partition {
         &self,
         tx: &Connection,
         meta: &VersionMeta,
-        source_brain: Option<&BrainName>,
+        source_brain: Result<BrainName>,
     ) -> Result<()> {
         if meta.tombstone {
             return Ok(());
@@ -1772,23 +1807,11 @@ impl Partition {
         if !is_current {
             return Ok(());
         }
-        let brain: Option<BrainName> = match source_brain {
-            Some(b) => Some(b.clone()),
-            None => tx
-                .query_row("SELECT value FROM manifest WHERE key = 'brain'", [], |r| {
-                    r.get::<_, String>(0)
-                })
-                .optional()?
-                .and_then(|s| BrainName::parse(&s).ok()),
-        };
-        let Some(brain) = brain else {
-            tracing::warn!(
-                entity = %meta.entity_id,
-                version = %meta.version_id,
-                "bus outbox emit skipped: source brain unnamed on this handle"
-            );
-            return Ok(());
-        };
+        // Tagged and current: the source identity is REQUIRED. Its
+        // error propagates (the caller keeps the write intent), so
+        // an ambiguous handle defers the emit to a named heal rather
+        // than guessing from the manifest.
+        let brain = source_brain?;
         let record_ref = format!("{brain}:{}", meta.entity_id);
         let mut emit = OutboxEmit::new(
             source_event_id_for_version(&meta.version_id),
@@ -2564,6 +2587,53 @@ mod tests {
             vec![("v9".to_string(), "e1".to_string())]
         );
         p.clear_pending("v9").unwrap();
+        assert!(p.pending_writes().unwrap().is_empty());
+    }
+
+    // (E3 review F4) a tagged finish_publish on an ambiguous
+    // handle preserves the identity ERROR: no manifest fallback
+    // (even a stale manifest naming another brain), no outbox row,
+    // and the write intent survives for a named heal — which then
+    // emits exactly once under the explicit catalog identity.
+    #[test]
+    fn tagged_emit_on_ambiguous_handle_defers_to_named_heal() {
+        let dir = tempfile::tempdir().unwrap();
+        let brains = dir.path().join("brains");
+        let p = Partition::create_in(&brains, &manifest("team/brains/space")).unwrap();
+        let path = p.dir().to_path_buf();
+        drop(p);
+        // Plain reopen: team/brains/space vs space is ambiguous.
+        let p = Partition::open(&path).unwrap();
+        assert!(p.source_name().is_err());
+        // A stale manifest pointing elsewhere must never be used.
+        {
+            let conn = p.conn();
+            conn.execute(
+                "UPDATE manifest SET value = 'other/space' WHERE key = 'brain'",
+                [],
+            )
+            .unwrap();
+        }
+        let mut m = meta("e1", "v1", 1);
+        m.topics = vec!["test/topic".to_string()];
+        p.begin_pending("v1", "e1").unwrap();
+        p.finish_publish(&m, 1).unwrap();
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap().0,
+            0,
+            "no emit to a guessed (manifest) brain"
+        );
+        assert_eq!(
+            p.pending_writes().unwrap().len(),
+            1,
+            "identity failure keeps the recovery intent"
+        );
+        // The catalog identity, supplied before heal, unsticks it.
+        p.set_source_name(BrainName::parse("team/brains/space").unwrap());
+        p.finish_publish(&m, 1).unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target_brain, "team/brains/space");
         assert!(p.pending_writes().unwrap().is_empty());
     }
 

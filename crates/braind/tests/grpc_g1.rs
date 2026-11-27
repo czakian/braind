@@ -661,3 +661,164 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
         "a valid object with surrounding whitespace parses"
     );
 }
+
+/// (E3 review F8) G1 for EMITTING writes whose delivery is failing:
+/// a tagged learn and a plan ->done transition, each through HTTP
+/// and gRPC, must return the pre-E3 response bytes and error flags
+/// even while the publisher cannot append (a trigger aborts every
+/// bus_events insert, so the rows stay visibly unpublished).
+/// Generated ids and timestamps are scrubbed from the fixtures —
+/// everything else must match byte for byte across transports.
+#[tokio::test]
+async fn emitting_writes_keep_g1_bytes_while_delivery_fails() {
+    let home = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.origin.user = Some("tester".into());
+    config.origin.host = Some("testhost".into());
+    let e = Arc::new(HashEmbedder::new(64));
+    let state = AppState::open(BraindHome::new(home.path()), config, e.clone(), e).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serve_state = state.clone();
+    tokio::spawn(async move { serve_with(serve_state, listener, BUDGET).await.unwrap() });
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_router = braind::mcp::router(state.clone(), HTTP_TOKEN.to_string());
+    tokio::spawn(async move {
+        axum::serve(http_listener, http_router).await.unwrap();
+    });
+    let mut client = connect(&format!("http://{addr}")).await.unwrap();
+
+    // One brain pair per transport (identical fixtures, separate
+    // partitions so ids/seqs line up), then break delivery in all.
+    for (session, kb, plan) in [
+        ("g1-http", "kb-http", "plan/http"),
+        ("g1-grpc", "kb-grpc", "plan/grpc"),
+    ] {
+        tools::dispatch(
+            &state,
+            session,
+            "attach",
+            json!({"brains": [kb, plan], "create": true, "write": kb}),
+        )
+        .await
+        .unwrap();
+        for brain in [kb, plan] {
+            let db = home.path().join("brains").join(brain).join("state.sqlite");
+            let raw = rusqlite::Connection::open(&db).unwrap();
+            raw.execute_batch(
+                "CREATE TRIGGER g1_kill_append BEFORE INSERT ON bus_events \
+                 BEGIN SELECT RAISE(ABORT, 'delivery down'); END;",
+            )
+            .unwrap();
+        }
+    }
+
+    // Scrub the volatile (generated ids, timestamps, the per-
+    // transport brain spelling) out of a response, leaving the
+    // complete remaining byte contract to compare.
+    fn scrub(bytes: &[u8]) -> Vec<u8> {
+        fn walk(v: &mut Value) {
+            match v {
+                Value::Object(m) => {
+                    for (k, val) in m.iter_mut() {
+                        if matches!(
+                            k.as_str(),
+                            "ref" | "version_id" | "created_at" | "updated_at"
+                        ) {
+                            *val = json!("<volatile>");
+                        } else {
+                            walk(val);
+                        }
+                    }
+                }
+                Value::Array(a) => a.iter_mut().for_each(walk),
+                Value::String(t) => {
+                    *t = t
+                        .replace("kb-http", "kb")
+                        .replace("kb-grpc", "kb")
+                        .replace("plan/http", "plan/x")
+                        .replace("plan/grpc", "plan/x");
+                }
+                _ => {}
+            }
+        }
+        let mut v: Value = serde_json::from_slice(bytes).unwrap();
+        walk(&mut v);
+        v.to_string().into_bytes()
+    }
+
+    // Tagged learn (an emitting knowledge write) on both transports.
+    let learn_args = json!({
+        "title": "g1 tagged fact", "body": "g1 tagged body", "kind": "fact",
+        "topics": ["rust/async"],
+        "evidence": [{"type": "command", "ref": "true"}]
+    });
+    let (http_bytes, http_err) = mcp_call(http_addr, "g1-http", "learn", learn_args.clone()).await;
+    let (grpc_bytes, grpc_err) = call(&mut client, "g1-grpc", "learn", learn_args).await;
+    assert!(
+        !http_err && !grpc_err,
+        "tagged learn must succeed while delivery fails"
+    );
+    assert_eq!(
+        scrub(&http_bytes),
+        scrub(&grpc_bytes),
+        "tagged learn: HTTP bytes == gRPC bytes under delivery failure"
+    );
+
+    // Emitting plan transition (-> done) on both transports.
+    let (http_add, e1) = mcp_call(
+        http_addr,
+        "g1-http",
+        "plan",
+        json!({"brain": "plan/http", "op": "add", "item_type": "task", "title": "g1 task"}),
+    )
+    .await;
+    let (grpc_add, e2) = call(
+        &mut client,
+        "g1-grpc",
+        "plan",
+        json!({"brain": "plan/grpc", "op": "add", "item_type": "task", "title": "g1 task"}),
+    )
+    .await;
+    assert!(!e1 && !e2);
+    let http_id: Value = serde_json::from_slice(&http_add).unwrap();
+    let grpc_id: Value = serde_json::from_slice(&grpc_add).unwrap();
+    let (http_done, e1) = mcp_call(
+        http_addr,
+        "g1-http",
+        "plan",
+        json!({"brain": "plan/http", "op": "update", "id": http_id["id"], "status": "done"}),
+    )
+    .await;
+    let (grpc_done, e2) = call(
+        &mut client,
+        "g1-grpc",
+        "plan",
+        json!({"brain": "plan/grpc", "op": "update", "id": grpc_id["id"], "status": "done"}),
+    )
+    .await;
+    assert!(
+        !e1 && !e2,
+        "emitting transition must succeed while delivery fails"
+    );
+    assert_eq!(
+        scrub(&http_done),
+        scrub(&grpc_done),
+        "plan ->done: HTTP bytes == gRPC bytes under delivery failure"
+    );
+
+    // The deliveries really are pending: each brain holds exactly
+    // one unpublished outbox row (counted, never dropped).
+    for brain in ["kb-http", "kb-grpc", "plan/http", "plan/grpc"] {
+        let b = state
+            .brain(&brain_core::BrainName::parse(brain).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            b.partition.bus().outbox_backlog().unwrap().0,
+            1,
+            "{brain}: the emit is queued behind the failed delivery"
+        );
+    }
+}

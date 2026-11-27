@@ -1230,8 +1230,34 @@ pub fn denormalize(record: &RecordRow, chunks: &mut [ChunkRow]) {
 pub async fn publish(
     partition: &Partition,
     knowledge: &Knowledge,
+    record: RecordRow,
+    chunks: Vec<ChunkRow>,
+) -> Result<VersionMeta> {
+    publish_inner(partition, knowledge, record, chunks, true).await
+}
+
+/// The historical-import seam (E3 review): the identical ordered
+/// pipeline, but the publication derives NO bus outbox emit —
+/// imported v0 history (every chain member, superseded or head)
+/// must never surface as fresh completion events when the migrated
+/// brain opens. Crash recovery INSIDE the import takes the same
+/// seam (its heal is historical too); recovery of LIVE writes on a
+/// daemon-opened handle still emits exactly once via [`heal`].
+pub async fn publish_historical(
+    partition: &Partition,
+    knowledge: &Knowledge,
+    record: RecordRow,
+    chunks: Vec<ChunkRow>,
+) -> Result<VersionMeta> {
+    publish_inner(partition, knowledge, record, chunks, false).await
+}
+
+async fn publish_inner(
+    partition: &Partition,
+    knowledge: &Knowledge,
     mut record: RecordRow,
     mut chunks: Vec<ChunkRow>,
+    live: bool,
 ) -> Result<VersionMeta> {
     partition.check_writable()?;
     // Ids ride in predicates and intent rows: validate BEFORE any state
@@ -1264,7 +1290,7 @@ pub async fn publish(
     if let Err(e) = pre.await {
         tracing::warn!(error = %e, version = %record.version_id,
             "publication failed before/at the records append; healing");
-        if let Err(heal_err) = heal(partition, knowledge).await {
+        if let Err(heal_err) = heal_inner(partition, knowledge, live).await {
             partition.poison();
             tracing::error!(error = %heal_err,
                 "heal after failed publication also failed; partition poisoned until reopen");
@@ -1277,12 +1303,16 @@ pub async fn publish(
             .delete_entity_chunks_except(&record.entity_id, &record.version_id)
             .await?; // (3)
         let lv = knowledge.records_version().await?;
-        partition.finish_publish(&meta, lv) // (4)
+        if live {
+            partition.finish_publish(&meta, lv) // (4)
+        } else {
+            partition.finish_publish_historical(&meta, lv) // (4), no emit
+        }
     };
     if let Err(e) = post.await {
         tracing::warn!(error = %e, version = %record.version_id,
             "post-publication step failed; attempting inline catch-up");
-        if let Err(heal_err) = heal(partition, knowledge).await {
+        if let Err(heal_err) = heal_inner(partition, knowledge, live).await {
             partition.poison();
             tracing::error!(error = %heal_err,
                 "inline catch-up failed; partition poisoned until reopen");
@@ -1297,6 +1327,10 @@ pub async fn publish(
 /// the authoritative records table decides — a published version has its
 /// publication completed; only an unpublished one has its chunks deleted.
 pub async fn heal(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
+    heal_inner(partition, knowledge, true).await
+}
+
+async fn heal_inner(partition: &Partition, knowledge: &Knowledge, live: bool) -> Result<()> {
     for (version_id, entity_id) in partition.pending_writes()? {
         match knowledge.get_version_meta(&version_id).await? {
             Some(meta) => {
@@ -1313,7 +1347,11 @@ pub async fn heal(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
                     knowledge.delete_version_chunks(&version_id).await?;
                 }
                 let lv = knowledge.records_version().await?;
-                partition.finish_publish(&meta, lv)?;
+                if live {
+                    partition.finish_publish(&meta, lv)?;
+                } else {
+                    partition.finish_publish_historical(&meta, lv)?;
+                }
             }
             None => {
                 // Never published: the chunks (if any landed) are orphans.
@@ -1660,6 +1698,82 @@ mod tests {
             .collect();
         assert_eq!(vb.len(), 1, "healed publish emits at most once: {rows:?}");
         assert_eq!(rows.len(), 2, "v1 and vB, one logical event each");
+    }
+
+    // (E3 review F1) a failed outbox insert must NOT consume the
+    // version's recovery intent: with a BEFORE INSERT trigger
+    // aborting the emit, the publication stands but the pending
+    // marker survives; once the fault is removed, heal queues the
+    // identical emit — exactly one row, however often heal runs.
+    #[tokio::test]
+    async fn failed_outbox_insert_keeps_intent_until_heal_emits_once() {
+        use crate::bus::source_event_id_for_version;
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        {
+            let conn = p.conn();
+            conn.execute_batch(
+                "CREATE TRIGGER e3_kill_outbox BEFORE INSERT ON bus_outbox \
+                 BEGIN SELECT RAISE(ABORT, 'outbox insert fault'); END;",
+            )
+            .unwrap();
+        }
+        publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+        assert_eq!(p.bus().outbox_backlog().unwrap().0, 0, "insert aborted");
+        assert_eq!(
+            p.pending_writes().unwrap().len(),
+            1,
+            "the recovery intent survives the failed enqueue"
+        );
+        {
+            let conn = p.conn();
+            conn.execute_batch("DROP TRIGGER e3_kill_outbox;").unwrap();
+        }
+        heal(&p, &k).await.unwrap();
+        heal(&p, &k).await.unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1, "heal emits exactly once: {rows:?}");
+        assert_eq!(rows[0].source_event_id, source_event_id_for_version("v1"));
+        assert!(
+            p.pending_writes().unwrap().is_empty(),
+            "intent clears only after the emit lands"
+        );
+    }
+
+    // (E3 review F7) historical import emits NOTHING — a tagged
+    // revision chain lands silently — while a subsequent LIVE
+    // tagged publish on the same handle still emits exactly once.
+    #[tokio::test]
+    async fn historical_import_emits_nothing_live_publish_still_emits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        publish_historical(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+        publish_historical(&p, &k, record("e1", "v2", "b"), vec![chunk("e1", "v2", 0)])
+            .await
+            .unwrap();
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap().0,
+            0,
+            "imported history is not fresh completions"
+        );
+        heal(&p, &k).await.unwrap();
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap().0,
+            0,
+            "heal invents nothing"
+        );
+        publish(&p, &k, record("e1", "v3", "c"), vec![chunk("e1", "v3", 0)])
+            .await
+            .unwrap();
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap().0,
+            1,
+            "the live relearn emits once"
+        );
     }
 
     // (E3-d) untagged learns emit NOTHING — no topics, no bus tag,

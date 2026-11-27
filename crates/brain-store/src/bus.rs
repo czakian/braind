@@ -295,9 +295,13 @@ pub(crate) fn validate_emit(emit: &OutboxEmit) -> Result<String> {
             expected: "a non-empty event body",
         });
     }
-    if emit.body.len() > EVENT_BODY_MAX {
+    // The publisher appends the ENCODED body (data footer included):
+    // refuse here, before any source state lands, what could never
+    // be appended there.
+    let encoded_len = encode_outbox_body(&emit.body, &emit.data).len();
+    if encoded_len > EVENT_BODY_MAX {
         return Err(StoreError::EventBodyTooLarge {
-            bytes: emit.body.len(),
+            bytes: encoded_len,
             max: EVENT_BODY_MAX,
         });
     }
@@ -329,6 +333,38 @@ fn render_payload(emit: &OutboxEmit, item_id: Option<i64>) -> String {
         "data": emit.data,
     })
     .to_string()
+}
+
+/// The agreed target-event encoding for an outbox payload's `data`
+/// (E3 review): `bus_events` has no data column, so the publisher
+/// appends the data as ONE trailing footer line on the event body —
+/// `braind-outbox-data: {compact-json}` — and consumers recover it
+/// with [`parse_outbox_data`]. This is how the source reference
+/// (`data.item_ref` / `data.record_ref`) and the request-time actor
+/// (`data.actor`) survive cross-brain publication, where the
+/// partition-local `item_id` foreign key cannot. Empty/absent data
+/// encodes to the body verbatim (no footer).
+pub const OUTBOX_DATA_MARKER: &str = "braind-outbox-data: ";
+
+/// The body the publisher appends for one outbox row: the emit body
+/// plus the [`OUTBOX_DATA_MARKER`] footer when `data` is a non-empty
+/// JSON value. Deterministic in (body, data), so a re-drain after a
+/// crash re-appends the identical event and dedupes.
+pub fn encode_outbox_body(body: &str, data: &serde_json::Value) -> String {
+    let empty = data.is_null() || data.as_object().is_some_and(|o| o.is_empty());
+    if empty {
+        body.to_string()
+    } else {
+        format!("{body}\n\n{OUTBOX_DATA_MARKER}{data}")
+    }
+}
+
+/// Recover the outbox `data` a published event's body carries (the
+/// last [`OUTBOX_DATA_MARKER`] footer), or `None` when the event was
+/// not outbox-published with data.
+pub fn parse_outbox_data(body: &str) -> Option<serde_json::Value> {
+    let (_, json) = body.rsplit_once(OUTBOX_DATA_MARKER)?;
+    serde_json::from_str(json.trim()).ok()
 }
 
 /// Write one outbox row INSIDE the caller's transaction — the E3
@@ -700,31 +736,49 @@ impl Bus<'_> {
     /// order, so a target's log sees one source's transitions in the
     /// order they committed.
     pub fn drain_outbox(&self, limit: usize) -> Result<Vec<OutboxRow>> {
+        self.drain_outbox_after(limit, None)
+    }
+
+    /// One bounded page of the unpublished scan, continuing strictly
+    /// AFTER `after` — a `(created_at, source_event_id)` keyset
+    /// cursor in drain order. Bounded sweeps page with this so a
+    /// full page of unpublishable rows can never starve the healthy
+    /// rows behind it: every sweep attempts each unpublished row
+    /// once and the next sweep revisits the failures from the head.
+    pub fn drain_outbox_after(
+        &self,
+        limit: usize,
+        after: Option<(&str, &str)>,
+    ) -> Result<Vec<OutboxRow>> {
         let conn = self.p.conn();
         let mut stmt = conn.prepare(
             "SELECT source_event_id, target_brain, class, payload_json, created_at, \
              published_event_id, published_at FROM bus_outbox \
              WHERE published_event_id IS NULL \
-             ORDER BY created_at ASC, source_event_id ASC LIMIT ?1",
+             AND (CAST(?1 AS TEXT) IS NULL OR (created_at, source_event_id) > (?1, ?2)) \
+             ORDER BY created_at ASC, source_event_id ASC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
-            let class: String = r.get(2)?;
-            Ok(OutboxRow {
-                source_event_id: r.get(0)?,
-                target_brain: r.get(1)?,
-                class: EventClass::parse(&class).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        2,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?,
-                payload_json: r.get(3)?,
-                created_at: r.get(4)?,
-                published_event_id: r.get(5)?,
-                published_at: r.get(6)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![after.map(|a| a.0), after.map(|a| a.1), limit as i64],
+            |r| {
+                let class: String = r.get(2)?;
+                Ok(OutboxRow {
+                    source_event_id: r.get(0)?,
+                    target_brain: r.get(1)?,
+                    class: EventClass::parse(&class).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?,
+                    payload_json: r.get(3)?,
+                    created_at: r.get(4)?,
+                    published_event_id: r.get(5)?,
+                    published_at: r.get(6)?,
+                })
+            },
+        )?;
         rows.map(|r| Ok(r?)).collect()
     }
 
@@ -979,7 +1033,7 @@ mod tests {
 
     // (e) a v3 partition migrates to v4 on open, item intact, bus empty.
     #[test]
-    fn v3_partition_migrates_to_v4_on_open() {
+    fn v3_partition_migrates_to_current_on_open() {
         let (dir, p) = partition();
         let path = dir.path().join("space");
         let item = p
@@ -1012,7 +1066,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, schema::STATE_SCHEMA_VERSION);
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         // The manifest self-description migrates in the same transaction:
         // fresh and upgraded partitions answer schema version alike.
         let manifest_version: String = p
@@ -1023,7 +1077,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(manifest_version, "4");
+        assert_eq!(manifest_version, "5");
         assert_eq!(p.ledger().get(item.id).unwrap().item.title, "survives");
         assert_eq!(p.bus().count().unwrap(), 0);
         assert_eq!(p.bus().head_seq().unwrap(), 0);
@@ -3286,6 +3340,158 @@ mod tests {
             assert_eq!(p.ledger().count().unwrap(), before);
             assert!(p.bus().drain_outbox(10).unwrap().is_empty());
         }
+    }
+
+    // (E3 review F3) the ledger resolves the emit's data INSIDE its
+    // transaction: a delegation creation prepared before its id
+    // exists still names the assigned item (cross-brain pointer),
+    // the request-time actor, and the title; a status-only update
+    // carries the STORED title, never the caller's empty default.
+    #[test]
+    fn ledger_resolves_item_ref_actor_and_title_in_tx() {
+        let (_d, p) = partition();
+        let mut e = emit(S1, "space");
+        e.data = serde_json::json!({
+            "transition": "delegation_created", "actor": "stale",
+            "title": "", "item_ref": null, "item_id": null
+        });
+        let item = p
+            .ledger()
+            .add(
+                &NewItem {
+                    item_type: "delegation".into(),
+                    title: "hand off the thing".into(),
+                    emit: Some(e),
+                    ..Default::default()
+                },
+                "writer-actor",
+            )
+            .unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&rows[0].payload_json).unwrap();
+        assert_eq!(payload["data"]["item_id"], item.id);
+        assert_eq!(
+            payload["data"]["item_ref"],
+            format!("space:items:{}", item.id)
+        );
+        assert_eq!(payload["data"]["actor"], "writer-actor");
+        assert_eq!(payload["data"]["title"], "hand off the thing");
+
+        let mut e = emit(S2, "space");
+        e.data = serde_json::json!({
+            "transition": "status_done", "actor": "stale", "title": ""
+        });
+        p.ledger()
+            .update(
+                item.id,
+                &ItemUpdate {
+                    status: Some("done".into()),
+                    emit: Some(e),
+                    actor: "finisher".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        let done = rows
+            .iter()
+            .find(|r| r.source_event_id == S2)
+            .expect("status transition emitted");
+        let payload: serde_json::Value = serde_json::from_str(&done.payload_json).unwrap();
+        assert_eq!(payload["data"]["actor"], "finisher");
+        assert_eq!(payload["data"]["title"], "hand off the thing");
+        assert_eq!(
+            payload["data"]["item_ref"],
+            format!("space:items:{}", item.id)
+        );
+    }
+
+    // (E3 review F2) keyset continuation: pages advance strictly
+    // past attempted rows, so a healthy row behind a full page of
+    // failures is reachable in the same sweep.
+    #[test]
+    fn drain_outbox_after_pages_past_every_row() {
+        let (_d, p) = partition();
+        let ids: Vec<String> = (1..=5u128)
+            .map(|i| ulid::Ulid::from(i).to_string())
+            .collect();
+        for id in &ids {
+            p.ledger()
+                .add(
+                    &NewItem {
+                        item_type: "delegation".into(),
+                        title: "t".into(),
+                        emit: Some(emit(id, "space")),
+                        ..Default::default()
+                    },
+                    "test",
+                )
+                .unwrap();
+        }
+        let mut seen: Vec<String> = Vec::new();
+        let mut after: Option<(String, String)> = None;
+        loop {
+            let page = p
+                .bus()
+                .drain_outbox_after(2, after.as_ref().map(|a| (a.0.as_str(), a.1.as_str())))
+                .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            after = page
+                .last()
+                .map(|r| (r.created_at.clone(), r.source_event_id.clone()));
+            seen.extend(page.iter().map(|r| r.source_event_id.clone()));
+        }
+        assert_eq!(seen, ids, "every row reached once, in drain order");
+    }
+
+    // (E3 review F2/F3) the unpublished scan is indexed and the
+    // target-body encoding round-trips its data footer.
+    #[test]
+    fn outbox_scan_indexed_and_body_encoding_round_trips() {
+        let (_d, p) = partition();
+        let conn = p.conn();
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT source_event_id FROM bus_outbox \
+                 WHERE published_event_id IS NULL \
+                 ORDER BY created_at ASC, source_event_id ASC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap();
+        // EXPLAIN returns several rows; query_row reads the first —
+        // assert on the full text instead.
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT source_event_id FROM bus_outbox \
+                 WHERE published_event_id IS NULL \
+                 ORDER BY created_at ASC, source_event_id ASC LIMIT 1",
+            )
+            .unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("idx_bus_outbox_unpublished")),
+            "{plan} / {rows:?}"
+        );
+        drop(stmt);
+        drop(conn);
+
+        let data = serde_json::json!({"item_ref": "a/b:items:7", "actor": "w"});
+        let body = encode_outbox_body("plan item done", &data);
+        assert_eq!(parse_outbox_data(&body), Some(data));
+        assert_eq!(
+            encode_outbox_body("plain", &serde_json::json!({})),
+            "plain",
+            "empty data carries no footer"
+        );
+        assert_eq!(parse_outbox_data("plain"), None);
     }
 
     // The knowledge side's stable identity: ULID(version_id),

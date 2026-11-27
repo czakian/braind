@@ -5,7 +5,7 @@
 //! through the same handles, so writes are read-after-write visible to
 //! all sessions on the host with no invalidation protocol (§2).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -362,15 +362,36 @@ impl AppState {
     /// `self.origin` first). Model-pin mismatches refuse at this seam
     /// (§12: one model pin per host; the fix will be `braind reembed`, P6).
     pub async fn brain(&self, name: &BrainName) -> Result<Arc<OpenBrain>, StoreError> {
+        let (brain, fresh) = self.open_brain(name).await?;
+        if fresh {
+            // E3 (item 26): opening a brain is the crash-recovery
+            // seam for its outbox — `AppState::open` itself opens no
+            // brains (they load lazily here, right after `heal`), so
+            // a freshly opened brain drains before its first caller
+            // proceeds. The drain never fails the open: backlog is
+            // reported, not fatal.
+            let report = self.publish_outbox_once().await;
+            if report.published > 0 {
+                tracing::info!(brain = %name, published = report.published, "drained bus outbox at open");
+            }
+        }
+        Ok(brain)
+    }
+
+    /// Open (and heal) a brain WITHOUT draining: the publisher opens
+    /// cold targets through here, so opening a target never starts a
+    /// nested sweep over the row already being published (E3
+    /// review). Returns the handle plus whether THIS call opened it.
+    async fn open_brain(&self, name: &BrainName) -> Result<(Arc<OpenBrain>, bool), StoreError> {
         if let Some(b) = self.open.read().await.get(name) {
-            return Ok(b.clone());
+            return Ok((b.clone(), false));
         }
         // Opens are serialized under the map's WRITE lock (and so are
         // deletes): an opener can never race a delete into caching a
         // handle for a removed directory.
         let mut open = self.open.write().await;
         if let Some(b) = open.get(name) {
-            return Ok(b.clone());
+            return Ok((b.clone(), false));
         }
         let dir = self.home.brain_dir(name);
         // A reembed caught mid-swap has moved the live tables aside:
@@ -385,6 +406,12 @@ impl AppState {
             });
         }
         let partition = Partition::open(&dir)?;
+        // The daemon knows the catalog identity exactly: stamp it as
+        // the bus source name (E2) so cursor keys never depend on
+        // path inference at open. E3 heal below derives tagged
+        // outbox emits from this identity too — it must land BEFORE
+        // heal, never fall back to the manifest name.
+        partition.set_source_name(name.clone());
         let manifest = partition.manifest()?;
         // The COMPLETE model pin must match (§12): same model name with a
         // different revision would silently mix incompatible embeddings;
@@ -441,18 +468,7 @@ impl AppState {
         });
         open.insert(name.clone(), brain.clone());
         drop(open);
-        // E3 (item 26): opening a brain is the crash-recovery seam for
-        // its outbox — `AppState::open` itself opens no brains (they
-        // load lazily here, right after `heal`), so a freshly opened
-        // brain drains before its first caller proceeds. The drain
-        // never fails the open: backlog is reported, not fatal.
-        // Boxed: the publisher opens target brains through this very
-        // method, so the async call graph is recursive by design.
-        let report = Box::pin(self.publish_outbox_once()).await;
-        if report.published > 0 {
-            tracing::info!(brain = %name, published = report.published, "drained bus outbox at open");
-        }
-        Ok(brain)
+        Ok((brain, true))
     }
 
     /// Drain every OPEN brain's bus outbox once (E3 publisher, item
@@ -471,30 +487,66 @@ impl AppState {
     pub async fn publish_outbox_once(&self) -> OutboxDrainReport {
         const DRAIN_LIMIT: usize = 512;
         let mut report = OutboxDrainReport::default();
-        let sources: Vec<(BrainName, Arc<OpenBrain>)> = self
+        // Iterative worklist (E3 review): targets opened on demand
+        // join the queue as sources instead of triggering a nested
+        // sweep, and each source is paged with a keyset continuation
+        // so a full page of failed rows cannot starve the healthy
+        // rows behind it — one sweep attempts every unpublished row
+        // of every visited source exactly once.
+        let mut queue: VecDeque<(BrainName, Arc<OpenBrain>)> = self
             .open
             .read()
             .await
             .iter()
             .map(|(n, b)| (n.clone(), b.clone()))
             .collect();
-        for (source_name, source) in &sources {
-            let rows = match source.partition.bus().drain_outbox(DRAIN_LIMIT) {
-                Ok(rows) => rows,
-                Err(e) => {
-                    report
-                        .failures
-                        .push(format!("{source_name}: drain outbox: {e}"));
-                    continue;
+        let mut visited: HashSet<BrainName> = HashSet::new();
+        while let Some((source_name, source)) = queue.pop_front() {
+            if !visited.insert(source_name.clone()) {
+                continue;
+            }
+            let mut after: Option<(String, String)> = None;
+            loop {
+                let rows = match source.partition.bus().drain_outbox_after(
+                    DRAIN_LIMIT,
+                    after.as_ref().map(|a| (a.0.as_str(), a.1.as_str())),
+                ) {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        report
+                            .failures
+                            .push(format!("{source_name}: drain outbox: {e}"));
+                        break;
+                    }
+                };
+                if rows.is_empty() {
+                    break;
                 }
-            };
-            for row in &rows {
-                match self.publish_outbox_row(source_name, source, row).await {
-                    Ok(()) => report.published += 1,
-                    Err(e) => report.failures.push(format!(
-                        "{source_name}: outbox {} -> {}: {e}",
-                        row.source_event_id, row.target_brain
-                    )),
+                let full_page = rows.len() == DRAIN_LIMIT;
+                after = rows
+                    .last()
+                    .map(|r| (r.created_at.clone(), r.source_event_id.clone()));
+                for row in &rows {
+                    match self.publish_outbox_row(&source_name, &source, row).await {
+                        Ok((marked, target_name, target)) => {
+                            // Only a successful mark transition is a
+                            // publication: a racing sweep that lost
+                            // the CAS appended nothing new.
+                            if marked {
+                                report.published += 1;
+                            }
+                            if !visited.contains(&target_name) {
+                                queue.push_back((target_name, target));
+                            }
+                        }
+                        Err(e) => report.failures.push(format!(
+                            "{source_name}: outbox {} -> {}: {e}",
+                            row.source_event_id, row.target_brain
+                        )),
+                    }
+                }
+                if !full_page {
+                    break;
                 }
             }
         }
@@ -551,14 +603,24 @@ impl AppState {
         source_name: &BrainName,
         source: &OpenBrain,
         row: &brain_store::OutboxRow,
-    ) -> Result<(), String> {
+    ) -> Result<(bool, BrainName, Arc<OpenBrain>), String> {
         let payload: serde_json::Value =
             serde_json::from_str(&row.payload_json).map_err(|e| format!("payload: {e}"))?;
         let body = payload["body"]
             .as_str()
             .ok_or_else(|| "payload carries no body".to_string())?;
-        let target_name = BrainName::parse(&row.target_brain).map_err(|e| e.to_string())?;
-        let target = self.brain(&target_name).await.map_err(|e| e.to_string())?;
+        // Outbox targets are canonical names; the open map is keyed
+        // by LOCAL names. Localize against the daemon origin (the
+        // same resolution every verb applies) before BOTH the lookup
+        // and the same-partition check — a foreign-origin spelling
+        // localizes to itself and keeps addressing its literal path.
+        let target_name = BrainName::parse(&row.target_brain)
+            .map_err(|e| e.to_string())?
+            .localize(&self.origin);
+        let (target, _) = self
+            .open_brain(&target_name)
+            .await
+            .map_err(|e| e.to_string())?;
         let strings = |v: &serde_json::Value| -> Vec<String> {
             v.as_array()
                 .map(|a| {
@@ -569,11 +631,22 @@ impl AppState {
                 .unwrap_or_default()
         };
         let text = |v: &serde_json::Value| v.as_str().map(str::to_string);
-        let mut event =
-            brain_store::NewEvent::new(row.source_event_id.clone(), row.class, body.to_string());
+        // The stored target event carries the payload's `data` (the
+        // source item/record reference, the request-time actor, the
+        // title) as the agreed body footer — the cross-brain
+        // replacement for the partition-local item_id below.
+        let body = brain_store::encode_outbox_body(body, &payload["data"]);
+        let mut event = brain_store::NewEvent::new(row.source_event_id.clone(), row.class, body);
         event.source_event_id = Some(row.source_event_id.clone());
         event.tags = strings(&payload["tags"]);
-        event.agent_id = text(&payload["agent_id"]);
+        // Writer provenance on the event envelope too: the payload's
+        // own agent_id wins; otherwise the registered agent inside
+        // the request-time actor stamp.
+        event.agent_id = text(&payload["agent_id"]).or_else(|| {
+            let actor: serde_json::Value =
+                serde_json::from_str(payload["data"]["actor"].as_str()?).ok()?;
+            actor["agent"]["agent_id"].as_str().map(str::to_string)
+        });
         event.recipient_agent_id = text(&payload["recipient_agent_id"]);
         event.reply_to = text(&payload["reply_to"]);
         event.created_at = Some(row.created_at.clone());
@@ -587,12 +660,12 @@ impl AppState {
             .bus()
             .append(&event)
             .map_err(|e| e.to_string())?;
-        source
+        let marked = source
             .partition
             .bus()
             .mark_published(&row.source_event_id, &stored.event_id)
             .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok((marked, target_name, target))
     }
 
     /// Create-and-open (attach {create: true}), stamping this host's
@@ -2430,6 +2503,221 @@ mod tests {
             events[0].event_id,
             learned["version_id"].as_str().unwrap(),
             "the daemon mints ULID version ids, so ULID(version_id) is the version id"
+        );
+    }
+
+    fn seed_outbox_row(b: &OpenBrain, src: u128, target: &str, actor: &str) {
+        let mut e = brain_store::OutboxEmit::new(
+            ulid::Ulid::from(src).to_string(),
+            target,
+            brain_store::EventClass::Completion,
+            format!("seeded row {src}"),
+        );
+        e.data = serde_json::json!({"transition": "status_done"});
+        let item = b
+            .partition
+            .ledger()
+            .add(
+                &brain_store::NewItem {
+                    item_type: "delegation".into(),
+                    title: format!("row {src}"),
+                    emit: Some(e),
+                    ..Default::default()
+                },
+                actor,
+            )
+            .unwrap();
+        let _ = item;
+    }
+
+    // (E3 review F2) a full 512-row page of failures cannot starve
+    // the healthy row behind it: one sweep pages past every failure,
+    // publishes the healthy row, and reports the rest exactly.
+    #[tokio::test]
+    async fn healthy_row_behind_a_full_failed_page_publishes() {
+        let home = tempfile::tempdir().unwrap();
+        let plan = BrainName::parse("plan/x").unwrap();
+        let st = open_state(home.path());
+        st.create_brain(&plan, "x").await.unwrap();
+        st.create_brain(&BrainName::parse("space").unwrap(), "s")
+            .await
+            .unwrap();
+        let b = st.brain(&plan).await.unwrap();
+        for i in 1..=512u128 {
+            seed_outbox_row(&b, i, "nope/missing", "test");
+        }
+        seed_outbox_row(&b, 513, "space", "test");
+
+        let report = st.publish_outbox_once().await;
+        assert_eq!(report.published, 1, "{report:?}");
+        assert_eq!(report.unpublished, 512, "{report:?}");
+        assert!(report.oldest_unpublished_at.is_some(), "{report:?}");
+        assert!(report.oldest_unpublished_age_secs.is_some(), "{report:?}");
+        let space = st.brain(&BrainName::parse("space").unwrap()).await.unwrap();
+        assert_eq!(space.partition.bus().count().unwrap(), 1);
+        // The next sweep revisits the failures (still counted, the
+        // healthy row never re-publishes).
+        let report = st.publish_outbox_once().await;
+        assert_eq!(report.published, 0, "{report:?}");
+        assert_eq!(report.unpublished, 512, "{report:?}");
+        assert_eq!(space.partition.bus().count().unwrap(), 1);
+    }
+
+    // (E3 review F3) the published cross-brain event itself carries
+    // the source reference and the request-time actor: read back
+    // from the TARGET after publish (and still after a re-drain).
+    #[tokio::test]
+    async fn cross_brain_event_preserves_source_ref_and_actor() {
+        let home = tempfile::tempdir().unwrap();
+        let plan = BrainName::parse("plan/x").unwrap();
+        let st = open_state(home.path());
+        st.create_brain(&plan, "x").await.unwrap();
+        st.create_brain(&BrainName::parse("space").unwrap(), "s")
+            .await
+            .unwrap();
+        let b = st.brain(&plan).await.unwrap();
+        seed_outbox_row(&b, 42, "space", "the-writer");
+
+        let report = st.publish_outbox_once().await;
+        assert_eq!(report.published, 1, "{report:?}");
+        let space = st.brain(&BrainName::parse("space").unwrap()).await.unwrap();
+        let events = space.partition.bus().after(0, 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].item_id, None, "foreign key stays source-local");
+        let data = brain_store::parse_outbox_data(&events[0].body)
+            .expect("target event carries the outbox data footer");
+        assert_eq!(data["item_ref"], "plan/x:items:1");
+        assert_eq!(data["item_id"], 1);
+        assert_eq!(data["actor"], "the-writer");
+        assert_eq!(data["title"], "row 42");
+        // Re-drain: still one event, still carrying the provenance.
+        let report = st.publish_outbox_once().await;
+        assert_eq!(report.published, 0, "{report:?}");
+        assert_eq!(space.partition.bus().count().unwrap(), 1);
+    }
+
+    // (E3 review F5) a canonical target under THIS host's origin
+    // resolves to the local partition (and joins its ledger); a
+    // foreign-origin spelling keeps its literal meaning and, with
+    // no such partition, stays unpublished.
+    #[tokio::test]
+    async fn canonical_targets_localize_against_the_daemon_origin() {
+        let home = tempfile::tempdir().unwrap();
+        let plan = BrainName::parse("plan/x").unwrap();
+        let st = open_state(home.path());
+        st.create_brain(&plan, "x").await.unwrap();
+        let b = st.brain(&plan).await.unwrap();
+        // Own-origin canonical spelling of the source brain itself.
+        seed_outbox_row(&b, 7, "tester/testhost/plan/x", "test");
+        seed_outbox_row(&b, 8, "other/host2/space", "test");
+
+        let report = st.publish_outbox_once().await;
+        assert_eq!(report.published, 1, "{report:?}");
+        assert_eq!(report.unpublished, 1, "{report:?}");
+        let events = b.partition.bus().after(0, 10).unwrap();
+        assert_eq!(events.len(), 1, "published into the local partition");
+        assert_eq!(
+            events[0].item_id,
+            Some(1),
+            "same partition after localization: item_id joins"
+        );
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|f| f.contains("other/host2/space")),
+            "foreign origin keeps its meaning: {report:?}"
+        );
+    }
+
+    // (E3 review F6) cold targets form a chain (a -> b -> c): one
+    // sweep opens them iteratively — no nested drain re-publishes a
+    // row — and two concurrent sweeps over one row publish it once
+    // between them (only the mark transition counts).
+    #[tokio::test]
+    async fn cold_target_chain_and_concurrent_drains_count_once() {
+        let home = tempfile::tempdir().unwrap();
+        let a = BrainName::parse("chain/a").unwrap();
+        let bname = BrainName::parse("chain/b").unwrap();
+        let c = BrainName::parse("chain/c").unwrap();
+        {
+            let st = open_state(home.path());
+            st.create_brain(&a, "a").await.unwrap();
+            st.create_brain(&bname, "b").await.unwrap();
+            st.create_brain(&c, "c").await.unwrap();
+            let ba = st.brain(&a).await.unwrap();
+            seed_outbox_row(&ba, 11, "chain/b", "test");
+            let bb = st.brain(&bname).await.unwrap();
+            seed_outbox_row(&bb, 12, "chain/c", "test");
+            // Drop = daemon restart: b and c go cold with rows queued.
+        }
+        let st = open_state(home.path());
+        let ba = st.brain(&a).await.unwrap();
+        // The open-time drain walked a -> b -> c iteratively.
+        let bc = st.brain(&c).await.unwrap();
+        assert_eq!(
+            bc.partition.bus().count().unwrap(),
+            1,
+            "the cold chain delivered end to end"
+        );
+        let bb = st.brain(&bname).await.unwrap();
+        assert_eq!(bb.partition.bus().count().unwrap(), 1);
+
+        // Two concurrent sweeps, one fresh row: exactly one of them
+        // reports the publication, and the target holds one event.
+        seed_outbox_row(&ba, 13, "chain/b", "test");
+        let (r1, r2) = tokio::join!(st.publish_outbox_once(), st.publish_outbox_once());
+        assert_eq!(
+            r1.published + r2.published,
+            1,
+            "concurrent sweeps share one mark transition: {r1:?} {r2:?}"
+        );
+        assert_eq!(bb.partition.bus().count().unwrap(), 2);
+        let report = st.publish_outbox_once().await;
+        assert_eq!(report.published, 0, "{report:?}");
+    }
+
+    // (E3 review F4) through the daemon: a brain whose name carries
+    // a literal `brains` segment gets its catalog identity stamped
+    // at open, so a tagged learn emits and drains like any other.
+    #[tokio::test]
+    async fn literal_brains_segment_brain_emits_through_the_daemon() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        crate::tools::dispatch(
+            &st,
+            "sess-e3",
+            "attach",
+            serde_json::json!({"brains": ["team/brains/space"], "create": true, "write": "team/brains/space"}),
+        )
+        .await
+        .unwrap();
+        crate::tools::dispatch(
+            &st,
+            "sess-e3",
+            "learn",
+            serde_json::json!({
+                "title": "nested tagged fact", "body": "body", "kind": "fact",
+                "topics": ["rust/async"],
+                "evidence": [{"type": "command", "ref": "true"}]
+            }),
+        )
+        .await
+        .unwrap();
+        let b = st
+            .brain(&BrainName::parse("team/brains/space").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(b.partition.bus().outbox_backlog().unwrap().0, 0);
+        let events = b.partition.bus().after(0, 10).unwrap();
+        assert_eq!(events.len(), 1, "tagged learn published: {events:?}");
+        let data = brain_store::parse_outbox_data(&events[0].body).unwrap();
+        assert!(
+            data["record_ref"]
+                .as_str()
+                .unwrap()
+                .starts_with("team/brains/space:"),
+            "{data}"
         );
     }
 }

@@ -220,6 +220,39 @@ pub struct Ledger<'a> {
     p: &'a Partition,
 }
 
+/// Resolve an emit's `data` against what the ledger transaction
+/// itself knows (E3 review): the assigned/current item id, its
+/// cross-brain pointer under the SOURCE brain, the request-time
+/// actor stamping this very write, and the item's effective title
+/// (a status-only update carries the stored title, never an empty
+/// caller default). Callers prepare the emit BEFORE the id exists
+/// (delegation creation) and without the stored row (status-only
+/// updates); the payload the publisher reads must still name the
+/// item, its writer, and its title. Only a JSON-object `data` is
+/// patched; anything else rides verbatim.
+fn resolve_emit_data(
+    source: Option<&brain_core::BrainName>,
+    emit: &OutboxEmit,
+    item_id: i64,
+    actor: &str,
+    title: &str,
+) -> OutboxEmit {
+    let mut emit = emit.clone();
+    if let Some(obj) = emit.data.as_object_mut() {
+        obj.insert("item_id".into(), serde_json::json!(item_id));
+        if let Some(source) = source {
+            obj.insert(
+                "item_ref".into(),
+                serde_json::json!(format!("{source}:items:{item_id}")),
+            );
+        }
+        obj.insert("actor".into(), serde_json::json!(actor));
+        let preview: String = title.chars().take(200).collect();
+        obj.insert("title".into(), serde_json::json!(preview));
+    }
+    emit
+}
+
 impl Partition {
     pub fn ledger(&self) -> Ledger<'_> {
         Ledger { p: self }
@@ -264,6 +297,9 @@ impl Ledger<'_> {
                 expected: "non-empty item_type and title",
             });
         }
+        // Resolved BEFORE the conn lock: the fallback identity path
+        // reads the manifest through the same connection.
+        let source = emit.as_ref().and_then(|_| self.p.source_name().ok());
         let now = Utc::now().to_rfc3339();
         let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -292,7 +328,8 @@ impl Ledger<'_> {
         // E3: the outbox row rides THIS transaction (no second tx),
         // its payload carrying the id just assigned.
         if let Some(emit) = emit {
-            insert_outbox_tx(&tx, emit, Some(id), &now)?;
+            let emit = resolve_emit_data(source.as_ref(), emit, id, actor, title);
+            insert_outbox_tx(&tx, &emit, Some(id), &now)?;
         }
         let item = get_item_tx(&tx, id)?.expect("just inserted");
         tx.commit()?;
@@ -324,6 +361,7 @@ impl Ledger<'_> {
                 expected: "a non-empty title",
             });
         }
+        let source = u.emit.as_ref().and_then(|_| self.p.source_name().ok());
         let now = Utc::now().to_rfc3339();
         let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -369,7 +407,10 @@ impl Ledger<'_> {
                 // before any of this, and the dropped tx rolled the
                 // whole update (emit included) back.
                 if let Some(emit) = &u.emit {
-                    insert_outbox_tx(&tx, emit, Some(id), &now)?;
+                    let effective_title = u.title.as_deref().unwrap_or(&current.title);
+                    let emit =
+                        resolve_emit_data(source.as_ref(), emit, id, &u.actor, effective_title);
+                    insert_outbox_tx(&tx, &emit, Some(id), &now)?;
                 }
             }
         }

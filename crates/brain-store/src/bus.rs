@@ -22,6 +22,14 @@ use crate::partition::Partition;
 /// bytes is accepted; one more refuses.
 pub const EVENT_BODY_MAX: usize = 64 * 1024;
 
+/// The single grandfathered-`events` ownership check an append runs:
+/// is this pointer spelling owned by the legacy document side?
+/// `bus_legacy_keys.key` is indexed under this very collation
+/// (NOCASE), so the plan is an index SEARCH — the regression test
+/// explains this constant and refuses a SCAN.
+const LEGACY_OWNED_SQL: &str =
+    "SELECT 1 FROM bus_legacy_keys WHERE key = ?1 COLLATE NOCASE LIMIT 1";
+
 pub const EVENT_CLASSES: &[&str] = &[
     "chat",
     "blocker",
@@ -373,13 +381,15 @@ impl Bus<'_> {
         // ownership is durable in `bus_legacy_keys`, so it survives
         // the document's deletion: an existing citation keeps its
         // owner even while no document row exists.
+        // `bus_legacy_keys` is THE ownership record, consulted
+        // alone: sound as the single check because it is complete —
+        // the v3→v4 migration seeds it from every then-present
+        // legacy document, and `Collections::put` (the only writer
+        // of `documents`) claims each legacy key in the same
+        // transaction before the document row lands, so no live
+        // document can lack a claim.
         let legacy_doc: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM documents WHERE collection = 'events' AND key = ?1 COLLATE NOCASE \
-                 UNION ALL SELECT 1 FROM bus_legacy_keys WHERE key = ?1 COLLATE NOCASE LIMIT 1",
-                params![event_id],
-                |r| r.get(0),
-            )
+            .query_row(LEGACY_OWNED_SQL, params![event_id], |r| r.get(0))
             .optional()?;
         if legacy_doc.is_some() {
             return Err(StoreError::AlreadyExists(format!(
@@ -1231,5 +1241,187 @@ mod tests {
         assert_eq!(p.bus().count().unwrap(), 2, "log unchanged");
         assert_eq!(p.bus().head_seq().unwrap(), head);
         assert!(p.bus().get(E3).unwrap().is_none());
+    }
+
+    // Turn-3 (1): a DEPTH-CHANGING move under the brains root
+    // (`brains/space` → `brains/team/space`) must give the bus the
+    // catalog's `team/space` identity on plain reopen — never a name
+    // inferred from the stale manifest's depth. The old name `space`
+    // is then an ordinary routing tag and must survive; both spellings
+    // of the new source stay implicit.
+    #[test]
+    fn depth_changing_move_under_brains_root_keeps_authoritative_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let brains = dir.path().join("brains");
+        let p = Partition::create(&brains.join("space"), &manifest()).unwrap();
+        drop(p);
+
+        std::fs::create_dir_all(brains.join("team")).unwrap();
+        let moved = brains.join("team").join("space");
+        std::fs::rename(brains.join("space"), &moved).unwrap();
+
+        let p = Partition::open(&moved).unwrap();
+        assert_eq!(
+            p.manifest().unwrap().brain.as_str(),
+            "space",
+            "manifest is stale"
+        );
+        assert_eq!(p.source_name().unwrap().as_str(), "team/space");
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "after move");
+        ev.tags = vec![
+            "team/space".into(),                 // current source, local
+            "tester/testhost/team/space".into(), // current source, canonical
+            "space".into(),                      // OLD name: explicit routing tag
+            "other-brain".into(),
+        ];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+        drop(p);
+
+        // The explicit brains-root open agrees, and refuses a
+        // directory outside that root.
+        let p = Partition::open_in(&brains, &moved).unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "team/space");
+        drop(p);
+        assert!(Partition::open_in(&dir.path().join("elsewhere"), &moved).is_err());
+
+        // Creation under a known root lands at the catalog address
+        // with the full-depth source name from the start.
+        let mut m = manifest();
+        m.brain = BrainName::parse("team/fresh").unwrap();
+        let p = Partition::create_in(&brains, &m).unwrap();
+        assert_eq!(p.dir(), brains.join("team").join("fresh").as_path());
+        assert_eq!(p.source_name().unwrap().as_str(), "team/fresh");
+    }
+
+    // Turn-3 (2): the legacy-key ownership lookup must be served by a
+    // NOCASE index (no SCAN over every retained key on each append),
+    // and the ownership table alone must answer for live, deleted,
+    // migration-seeded, and post-migration keys of either case.
+    #[test]
+    fn legacy_key_ownership_lookup_is_indexed_and_case_insensitive_at_scale() {
+        use crate::collections::{CollectionSchema, FieldKind, FieldSpec};
+        let schema = CollectionSchema {
+            fields: vec![FieldSpec {
+                name: "note".into(),
+                kind: FieldKind::Text,
+                required: false,
+                indexed: false,
+                project: true,
+            }],
+        };
+        let e1_lower = E1.to_lowercase();
+        let e3_lower = E3.to_lowercase();
+        const E4: &str = "01M8D0000000000000000000E4";
+
+        // A mixed-case legacy document present at v3→v4 migration.
+        let (dir, p) = partition();
+        let path = dir.path().join("space");
+        {
+            let conn = p.conn();
+            conn.execute(
+                "INSERT INTO collections (name, schema, description, created_at) \
+                 VALUES ('events', ?1, 'legacy', '2026-01-01T00:00:00Z')",
+                params![serde_json::to_string(&schema).unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO documents (collection, key, body, created_at, updated_at) \
+                 VALUES ('events', ?1, '{\"note\":\"legacy doc\"}', \
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![e1_lower],
+            )
+            .unwrap();
+        }
+        drop(p);
+        let raw = Connection::open(path.join("state.sqlite")).unwrap();
+        raw.execute_batch(
+            "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; \
+             UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        drop(raw);
+
+        let p = Partition::open(&path).unwrap();
+        // Migration-seeded, still live: the canonical-case event refuses.
+        assert!(p
+            .bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "bus"))
+            .is_err());
+        // Deleted: ownership survives, recreation under its own key works.
+        assert!(p.collections().delete("events", &e1_lower).unwrap());
+        assert!(p
+            .bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "bus"))
+            .is_err());
+        p.collections()
+            .put("events", &e1_lower, serde_json::json!({"note": "back"}))
+            .unwrap();
+        assert!(p.collections().delete("events", &e1_lower).unwrap());
+        // First claimed post-migration, in lowercase: same ownership.
+        p.collections()
+            .put("events", &e3_lower, serde_json::json!({"note": "post-v4"}))
+            .unwrap();
+        assert!(p.collections().delete("events", &e3_lower).unwrap());
+        assert!(p
+            .bus()
+            .append(&NewEvent::new(E3, EventClass::Chat, "bus"))
+            .is_err());
+
+        // Thousands of retained keys: an unrelated append must not pay
+        // for them. The ownership table is NOCASE-indexed and the
+        // lookup the append runs is a SEARCH, never a SCAN.
+        {
+            let mut conn = p.conn();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            for i in 0..5_000 {
+                tx.execute(
+                    "INSERT OR IGNORE INTO bus_legacy_keys (key) VALUES (?1)",
+                    params![format!("retained-{i:05}")],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let (table_sql, plan) = {
+            let conn = p.conn();
+            let table_sql: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bus_legacy_keys'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            // Explain the very SQL the append runs (the constant),
+            // not a copy that could drift from it.
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {LEGACY_OWNED_SQL}"))
+                .unwrap();
+            let rows = stmt
+                .query_map(params![E1], |r| r.get::<_, String>(3))
+                .unwrap();
+            let plan: Vec<String> = rows.map(|r| r.unwrap()).collect();
+            (table_sql, plan)
+        };
+        assert!(
+            table_sql.to_uppercase().contains("COLLATE NOCASE"),
+            "ownership key must carry the lookup collation: {table_sql}"
+        );
+        assert!(
+            plan.iter().any(|d| d.contains("SEARCH bus_legacy_keys")),
+            "ownership lookup must search the index: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|d| d.contains("SCAN bus_legacy_keys")),
+            "ownership lookup must not scan retained keys: {plan:?}"
+        );
+        p.bus()
+            .append(&NewEvent::new(E4, EventClass::Chat, "unrelated"))
+            .unwrap();
+        assert_eq!(p.bus().count().unwrap(), 1);
     }
 }

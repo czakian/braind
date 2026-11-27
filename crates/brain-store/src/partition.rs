@@ -22,6 +22,59 @@ use crate::schema;
 pub const STATE_DB: &str = "state.sqlite";
 pub const LANCE_DIR: &str = "knowledge.lance";
 
+/// The directory name every catalog identity is measured from: a
+/// partition at `<home>/brains/<name>` IS the brain `<name>`
+/// (DESIGN-v1 §2, §7; the layout [`crate::BraindHome`] spells).
+pub const BRAINS_DIR_NAME: &str = "brains";
+
+/// The brain name of a partition directory relative to a known
+/// brains root — the catalog's directory-derived identity, at its
+/// FULL depth. `None` when `dir` is not under `brains_dir` or the
+/// relative path is not an addressable brain name.
+fn brain_name_relative(brains_dir: &Path, dir: &Path) -> Option<BrainName> {
+    let rel = dir.strip_prefix(brains_dir).ok()?;
+    let mut segs: Vec<String> = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(seg) => segs.push(seg.to_string_lossy().into_owned()),
+            _ => return None,
+        }
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    BrainName::parse(&segs.join("/")).ok()
+}
+
+/// [`brain_name_relative`] for a caller that holds only the partition
+/// directory: the brains root is its NEAREST `brains/` ancestor. This
+/// is exact for every standard home layout — including an imported
+/// partition at `brains/<user>/<host>/<name>`, whose catalog name IS
+/// that origin-qualified path (§2). Only a brain name with a literal
+/// `brains` segment is ambiguous from the path alone; callers that
+/// know the root use [`Partition::open_in`] / `set_source_name`.
+/// `None` outside any `brains/` tree.
+fn catalog_relative_name(dir: &Path) -> Option<BrainName> {
+    let comps: Vec<String> = dir
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    // Nearest root first; an empty relative path (a brain literally
+    // named `brains`, or a trailing `brains` segment) is skipped for
+    // the next candidate up.
+    for (i, seg) in comps.iter().enumerate().rev() {
+        if seg == BRAINS_DIR_NAME && i + 1 < comps.len() {
+            if let Ok(name) = BrainName::parse(&comps[i + 1..].join("/")) {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
 /// Feedback outcomes — closed vocabulary (DESIGN-v1 §6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -162,9 +215,10 @@ pub struct Partition {
     /// reopened, so a duplicate `rev` can never be minted on top of an
     /// unknown state. Reads stay available.
     poisoned: std::sync::atomic::AtomicBool,
-    /// The authoritative source name when a caller that knows it (the
-    /// daemon, via the catalog's directory-derived identity) supplied
-    /// it — see [`Partition::source_name`].
+    /// The authoritative source name recorded at open/create (the
+    /// full catalog-relative directory path under a `brains/` root)
+    /// or supplied later by a caller that knows it — see
+    /// [`Partition::source_name`].
     source_name: Mutex<Option<BrainName>>,
 }
 
@@ -330,6 +384,13 @@ impl Partition {
         Ok(p)
     }
 
+    /// Create a partition at its catalog address under a known brains
+    /// root (`<brains_dir>/<manifest.brain>`): the source name the bus
+    /// stamps is the full catalog-relative name by construction.
+    pub fn create_in(brains_dir: &Path, manifest: &Manifest) -> Result<Self> {
+        Self::create(&brains_dir.join(manifest.brain.rel_path()), manifest)
+    }
+
     /// Open an existing partition. Never mutates: an uninitialized or
     /// foreign SQLite file is refused untouched (`check_state` reads the
     /// version before applying any pragma), and there is no crash repair
@@ -346,9 +407,34 @@ impl Partition {
             conn: Mutex::new(conn),
             ro: Mutex::new(open_readonly(&state_path)?),
             poisoned: std::sync::atomic::AtomicBool::new(false),
-            source_name: Mutex::new(None),
+            // Under a `brains/` root the directory path at FULL depth
+            // is the authoritative source name (the catalog identity),
+            // recorded at open — never inferred from the manifest
+            // name's depth, which a depth-changing rename-by-mv makes
+            // stale. Outside a `brains/` tree this is `None` and
+            // `source_name()` falls back as before.
+            source_name: Mutex::new(catalog_relative_name(dir)),
         };
         p.manifest()?; // validate completeness on open — refuse a hollow partition loudly
+        Ok(p)
+    }
+
+    /// Open a partition under a KNOWN brains root, recording the full
+    /// catalog-relative name (`dir` under `brains_dir`, every segment)
+    /// as its authoritative source name. Refuses a directory that is
+    /// not an addressable partition path under that root. This is the
+    /// unambiguous form of the brains-relative identity [`Partition::open`]
+    /// derives from the nearest `brains/` ancestor.
+    pub fn open_in(brains_dir: &Path, dir: &Path) -> Result<Self> {
+        let name = brain_name_relative(brains_dir, dir).ok_or_else(|| {
+            StoreError::NotAPartition(format!(
+                "{} is not a partition directory under brains root {}",
+                dir.display(),
+                brains_dir.display()
+            ))
+        })?;
+        let p = Self::open(dir)?;
+        p.set_source_name(name);
         Ok(p)
     }
 
@@ -359,19 +445,26 @@ impl Partition {
     /// Record the authoritative source name from a caller that knows
     /// it exactly — the daemon, whose catalog identity is the
     /// directory path under `brains/` (rename-by-mv works there;
-    /// catalog.rs). The daemon wiring that calls this is E2's; until
-    /// then [`Partition::source_name`] derives it as below.
+    /// catalog.rs). The daemon wiring that calls this is E2's; the
+    /// store itself already records the same identity at
+    /// [`Partition::open`] / [`Partition::open_in`] / create time.
     pub fn set_source_name(&self, name: BrainName) {
         *self.source_name.lock().unwrap() = Some(name);
     }
 
     /// The authoritative name of THIS partition as a source (what its
-    /// pointers spell): an explicitly recorded name wins; otherwise
-    /// the directory wins over the manifest — the catalog's
-    /// rename-by-mv rule — taking the directory's trailing segments
-    /// (as many as the manifest name has, so a same-depth rename is
-    /// seen); a directory tail that does not parse falls back to the
-    /// manifest name (a partition opened outside a `brains/` tree).
+    /// pointers spell), in resolution order:
+    ///
+    /// 1. the name recorded at open/create — under a `brains/` root
+    ///    the FULL catalog-relative directory path, so a
+    ///    depth-changing rename-by-mv (`brains/space` →
+    ///    `brains/team/space`) is seen exactly as the catalog sees
+    ///    it — or an explicit [`Partition::set_source_name`];
+    /// 2. outside any `brains/` tree, the directory wins over the
+    ///    manifest — the catalog's rename-by-mv rule — taking the
+    ///    directory's trailing segments (as many as the manifest name
+    ///    has, so a same-depth rename is seen);
+    /// 3. the manifest name, when no directory tail parses.
     pub fn source_name(&self) -> Result<BrainName> {
         if let Some(name) = self.source_name.lock().unwrap().clone() {
             return Ok(name);

@@ -130,8 +130,12 @@ CREATE TABLE bus_outbox (
 -- seeded here from the documents present at migration (a fresh
 -- database has none), extended by `Collections::put`. Deleting a
 -- document never releases its key; recreating it is always allowed.
+-- The key is indexed under the lookup's own collation (NOCASE, so a
+-- lowercase legacy key owns its canonical-case spelling): the bus
+-- consults this table on every append, and the lookup must be an
+-- index SEARCH, never a scan over every key ever retained.
 CREATE TABLE bus_legacy_keys (
-  key TEXT PRIMARY KEY
+  key TEXT PRIMARY KEY COLLATE NOCASE
 );
 INSERT OR IGNORE INTO bus_legacy_keys (key)
   SELECT key FROM documents WHERE collection = 'events';

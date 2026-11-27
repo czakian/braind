@@ -111,7 +111,9 @@ impl Catalog {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (name, dir) in found {
             present.push(name.to_string());
-            let summary = Partition::open(&dir).and_then(|p| {
+            // Open under the known brains root so the partition's
+            // recorded source name is exactly this catalog identity.
+            let summary = Partition::open_in(brains_dir, &dir).and_then(|p| {
                 let m = p.manifest()?;
                 let records = p.live_entity_count()?;
                 let items = p.ledger().count()?;

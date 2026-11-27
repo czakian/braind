@@ -75,7 +75,7 @@ impl BraindHome {
     }
 
     pub fn brains_dir(&self) -> PathBuf {
-        self.root.join("brains")
+        self.root.join(partition::BRAINS_DIR_NAME)
     }
 
     /// The directory for a brain: its validated segments nested under

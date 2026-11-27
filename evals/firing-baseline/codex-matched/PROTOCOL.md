@@ -16,16 +16,32 @@ regression reverts one stage at a time.
 
 ## Frozen probe (step 0, done in this commit)
 
-`../probe.py`, `../METHOD.md`, `../test_probe.py`, `../agy_v1_roster.json`
-are byte-verbatim copies of `/tmp/firing-baseline-v13` (probe sha256
-`d4a100b5…`, METHOD `d15cbcde…`); 49 unit tests pass. Rerun of the repo copy
-on the frozen window 2026-10-28..2026-11-27 reproduces v1.3 Codex counts
-exactly: eligible 333, discovery-adjusted T 115 (34.5%), think-anywhere 330
+`../probe.py`, `../METHOD.md`, `../agy_v1_roster.json` are byte-verbatim
+copies of `/tmp/firing-baseline-v13` (probe sha256 `d4a100b5…`, METHOD
+`d15cbcde…`); `../test_probe.py` is verbatim except its trailing blank
+line, removed at the item-21 gate so `git diff --check` is clean (see
+`../README.md`); 49 unit tests pass. Rerun of the repo copy on the frozen
+window 2026-10-28..2026-11-27 reproduces v1.3 Codex counts exactly:
+eligible 333, discovery-adjusted T 115 (34.5%), think-anywhere 330
 (99.1%), L_proxy 2 (0.6%), Z 3 (0.9%), all strata denominators identical,
-session-id set identical (475) with zero per-session flag diffs. The only
-diffs are `verb_totals_eligible` (think +4, learn +3, state +4): in-window
-sessions still appending calls after the v1.3 generation timestamp. All
-later runs use the repo copy.
+session-id set identical (475) with zero per-session flag diffs.
+
+Drift provenance (corrected 2026-11-27, review
+`codex-20261127-182803-4139`; frozen counts unchanged). Three distinct
+classes, never conflated: (a) WINDOWED counts — headlines and
+`verb_totals_eligible`, filtered to the window in `summarize`; these can
+only move when in-window sessions keep appending (morning rerun
+2026-11-27: think +4, learn +3, state +4 vs v1.3). (b) SCAN-WIDE counts —
+`top_tool_names`, accumulated by every harness scanner over all parsed
+sessions BEFORE the window filter (`probe.py` toolname counters in each
+`scan_*`); these move whenever new sessions exist anywhere in the scanned
+tree, in or out of window (already in the morning rerun Codex
+`exec_command` 161991 → 162118; by the evening gate, 117 post-window Muse
+sessions with 6435 calls). Scan-wide drift is expected population change,
+not decoder drift. (c) LIVE AUDIT METADATA — `generated_at`, absolute
+probe/roster paths, the empty-brain audit catalog and Agy reconciliation
+totals, which describe the machine at rerun time. All later runs use the
+repo copy.
 
 ## Task set (frozen)
 
@@ -83,13 +99,71 @@ With the live `danger-full-access` value the same diagnostic returns
 results (DIAG-OK). BEFORE was therefore rerun from scratch with the live
 sandbox value; nothing else changed (same tasks, prompts, model, effort,
 order). The brain decision record was relearned with this reason.
-- **AFTER stage 1**: BEFORE + braind skills only.
-- **AFTER stage 2**: stage 1 + SessionStart hook.
-- **AFTER stage 3**: stage 2 + Stop hook, only if its proof item passes.
+- **AFTER stage 1**: BEFORE + braind skills+agent (item 36 / installer
+  item 33 default; reconciled in Amendment 2 — earlier wording here said
+  "skills only").
+- **AFTER stage 2**: stage 1 + SessionStart hook (installer `--hooks`).
+- **AFTER stage 3**: stage 2 + Stop hook (`--hooks --stop-hook`), only if
+  its proof item passes.
 
 Stages are separate canaries, run inside the live-exposure item (36), never
-bundled. Each stage uses a fresh scratch home prepared by `run_arm.py` plus
-only that stage's layer, and the same frozen tasks/prompts verbatim.
+bundled, same frozen tasks/prompts verbatim. Reconciled with item 36 in
+Amendment 2: `run_arm.py` scratch runs are the PRE-FLIGHT (they prove the
+layered config drives the tasks and snapshot what was active); the
+binding stage measurement runs on the live, owner-trusted configuration
+per item 36, where a scratch run cannot establish that a live hook fired.
+
+## Amendment 2 (2026-11-27, after review codex-20261127-182803-4139, before any AFTER arm)
+
+No frozen prompt, fixture or count changed; no model arm rerun.
+
+1. **Pinned BEFORE inputs.** `pinned-before-inputs.json` records the
+   effective BEFORE inputs: AGENTS.md sha256
+   `4364f700fcd49e70988d5773f4d78e48a4423b7031b5ddc62dcc14df5ed27a70` and
+   the non-braind skills tree (105 files, aggregate sha256
+   `d426bf9e3dc811212709cdccf731afa6e42d3082ad4ede386c8f4df97e92c79b`,
+   per-file hashes in the pin). `run_arm.py` prepare verifies its sources
+   (live by default, or `--agents-file`/`--skills-dir`) against the pin
+   BEFORE writing anything and refuses with the differing hashes/paths on
+   mismatch. Live `~/.agents/AGENTS.md` is now
+   `79697dbafa1b15ef4bb7bbfa400ef2bb26f046ef32ad4301722d3835ebefeeb8`
+   (its new brains-search directive postdates BEFORE), and the live skills
+   tree has also moved (`.system` churn), so a scratch arm prepared from
+   live today is refused — correctly: it would change instructions and
+   stage together. Scratch comparisons must use pinned inputs. Item 36's
+   live stages necessarily run under the changed live instructions, so
+   each live stage additionally requires a SEPARATELY RECORDED MATCHED
+   CONTROL (the same 10 tasks on the then-live config without that stage's
+   layer, its own metric record) before the stage can be evaluated; the
+   4364f700-era BEFORE alone cannot isolate a live stage effect.
+2. **Prepare/execute split.** `--prepare-only` writes `prepared.json`;
+   the stage layer is applied to that home; `--execute` runs against it
+   without re-preparing or overwriting `config.toml` (prepare-phase flags
+   are refused under `--execute`). `--extra-config FILE` exists as
+   documented: prepare-phase only, fragment appended and hash-recorded.
+   `--arm` is only a label; what was measured is proven by the execute
+   snapshot, not the label.
+3. **Active-layer verification + rollout selection.** Before the first
+   task, execute verifies the pinned base in the prepared home (AGENTS
+   exact; every pinned skill file present/unchanged; stage additions
+   recorded) and snapshots the whole CODEX_HOME layer (auth and session
+   output excluded) into `execute-snapshot.json`; `results.json` records
+   the snapshot aggregate, `config.toml`/`hooks.json`/AGENTS hashes,
+   whether config changed since prepare, and skill additions vs the pin.
+   The stage's ten rollouts are selected ONLY as the `thread.started`
+   thread ids recorded per task (frozen order) in `results.json`
+   (`rollout_selection`), each resolved to
+   `sessions/**/rollout-*<thread_id>.jsonl` under that arm's CODEX_HOME —
+   for item 36 live runs, under the live sessions tree filtered to those
+   same recorded ids. Never select by date window alone. Duplicate or
+   missing thread ids are named in `rollout_selection` and feed the
+   sample rule below.
+4. **Scratch guard + checker.** Every resolved write destination is
+   validated outside the live `~/.codex` tree before any create/remove
+   (a scratch root under live is refused). `check.py` runs with the
+   scratch HOME/CODEX_HOME and `python3 -E -B`, so a parent
+   `PYTHONOPTIMIZE=1` cannot disable its asserts (regression-tested: a
+   pristine fixture still fails under an optimizing parent).
 
 ## Metrics (per arm)
 
@@ -113,11 +187,31 @@ rollouts) when any of:
 L_proxy is judged on raw counts, not percent (historical baseline 2/333):
 a stage that turns any BEFORE L success into failure on the same task is
 flagged in its metric record; with 10 tasks L alone never passes a stage.
-Insufficient sample (unknown/ineligible rollouts, or < 8 eligible of 10)
-is a valid verdict and blocks the next stage. With n=10, 10pp is one task:
-every borderline verdict must name the task(s) that flipped. No metric
-implies a stage *helps* thinking/learning; this protocol only licenses
-"did not regress" claims.
+
+Sample rule (unambiguous, Amendment 2; the decision record says the
+same). Let eligible = tasks with a decoded, eligible rollout in the AFTER
+arm; the other tasks are missing/unknown/ineligible and are named by id.
+Verdicts, in precedence order:
+
+1. **REVERT** — evaluated first, on known data only. The pp rules use the
+   eligible tasks as denominator (named in the metric record). The
+   task-success rule is PAIRED: it counts only tasks whose check result
+   is known in BOTH arms; missing/unknown tasks neither count as drops
+   nor dilute the count. Two known paired drops revert the stage even
+   when the sample is also insufficient (e.g. 9 eligible, 1 unknown, 2
+   paired drops → REVERT, not insufficient-sample).
+2. **INSUFFICIENT-SAMPLE** — if no revert rule trips but eligible < 10
+   (any missing/unknown/ineligible task, including the 8/10 and 9/10
+   cases): the stage neither passes nor advances; the next stage is
+   blocked until the named tasks are rerun into eligibility or the stage
+   is abandoned. Denominators below 8 eligible additionally bar even a
+   provisional pp reading.
+3. **PASS ("did not regress")** — only at 10/10 eligible with no revert
+   rule tripped.
+
+With n=10, 10pp is one task: every borderline verdict must name the
+task(s) that flipped. No metric implies a stage *helps*
+thinking/learning; this protocol only licenses "did not regress" claims.
 
 ## BEFORE arm
 

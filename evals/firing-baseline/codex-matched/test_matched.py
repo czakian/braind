@@ -106,5 +106,177 @@ class TestRunArmParsers(unittest.TestCase):
             self.assertEqual(cfg.count("[mcp_servers."), 2)  # brains + its env
 
 
+class TestScratchGuard(unittest.TestCase):
+    def test_scratch_inside_live_refused_before_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live", ".codex")
+            os.makedirs(live)
+            scratch = os.path.join(live, "scratch")
+            with self.assertRaises(SystemExit):
+                run_arm.prepare_home(
+                    scratch, live, "/braind", "/bin/braind",
+                    "gpt-6.2-sol", "xhigh", False, [])
+            self.assertFalse(os.path.exists(scratch))
+
+    def test_scratch_equal_live_parent_path_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "home", ".codex")
+            os.makedirs(live)
+            # scratch whose home/.codex IS the live tree
+            with self.assertRaises(SystemExit):
+                run_arm.assert_outside_live(
+                    os.path.join(tmp, "home", ".codex", "config.toml"), live)
+
+
+class TestPinnedInputs(unittest.TestCase):
+    def _pin(self, tmp, agents_text, skill_files):
+        import hashlib
+        files = {}
+        rows = []
+        for rel, text in sorted(skill_files.items()):
+            h = hashlib.sha256(text.encode()).hexdigest()
+            files[rel] = h
+            rows.append(f"{rel}\0{h}")
+        pin = {
+            "agents_sha256": hashlib.sha256(agents_text.encode()).hexdigest(),
+            "skills": {"file_count": len(files),
+                       "aggregate_sha256": hashlib.sha256(
+                           "\n".join(rows).encode()).hexdigest(),
+                       "files": files},
+        }
+        p = os.path.join(tmp, "pin.json")
+        json.dump(pin, open(p, "w"))
+        return p
+
+    def test_agents_mismatch_refused_before_config_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = self._pin(tmp, "BEFORE agents\n", {})
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            open(os.path.join(live, "AGENTS.md"), "w").write("CHANGED agents\n")
+            scratch = os.path.join(tmp, "scratch")
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.prepare_home(
+                    scratch, live, "/braind", "/bin/braind",
+                    "gpt-6.2-sol", "xhigh", False, [], pin_file=pin)
+            self.assertIn("AGENTS", str(cm.exception))
+            self.assertFalse(os.path.exists(
+                os.path.join(scratch, "home", ".codex", "config.toml")))
+
+    def test_skill_mismatch_refused_and_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = self._pin(tmp, "A\n", {"s1/SKILL.md": "before skill\n"})
+            live = os.path.join(tmp, "live")
+            os.makedirs(os.path.join(live, "skills", "s1"))
+            open(os.path.join(live, "AGENTS.md"), "w").write("A\n")
+            open(os.path.join(live, "skills", "s1", "SKILL.md"), "w").write(
+                "changed skill\n")
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.prepare_home(
+                    os.path.join(tmp, "scratch"), live, "/braind",
+                    "/bin/braind", "gpt-6.2-sol", "xhigh", True, [],
+                    pin_file=pin)
+            self.assertIn("s1/SKILL.md", str(cm.exception))
+
+    def test_pinned_match_prepares_and_writes_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = self._pin(tmp, "A\n", {"s1/SKILL.md": "skill\n"})
+            live = os.path.join(tmp, "live")
+            os.makedirs(os.path.join(live, "skills", "s1"))
+            open(os.path.join(live, "AGENTS.md"), "w").write("A\n")
+            open(os.path.join(live, "skills", "s1", "SKILL.md"), "w").write("skill\n")
+            scratch = os.path.join(tmp, "scratch")
+            _h, codex_home = run_arm.prepare_home(
+                scratch, live, "/braind", "/bin/braind",
+                "gpt-6.2-sol", "xhigh", True, [], pin_file=pin)
+            man = json.load(open(os.path.join(scratch, "prepared.json")))
+            self.assertEqual(man["codex_home"], codex_home)
+            self.assertTrue(man["config_sha256"])
+            self.assertTrue(man["agents_sha256"])
+
+
+class TestPrepareExecuteSplit(unittest.TestCase):
+    def test_execute_preserves_layered_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            _h, codex_home = run_arm.prepare_home(
+                scratch, live, "/braind", "/bin/braind",
+                "gpt-6.2-sol", "xhigh", False, [], pin_file=None)
+            cfg = os.path.join(codex_home, "config.toml")
+            with open(cfg, "a") as f:
+                f.write("# STAGE LAYER MARKER\n")
+            home2, codex2, man = run_arm.load_prepared(scratch, live)
+            self.assertEqual(codex2, codex_home)
+            self.assertIn("STAGE LAYER MARKER", open(cfg).read())
+            snap = run_arm.snapshot_codex_home(codex2)
+            self.assertIn("config.toml", snap["files"])
+            self.assertNotEqual(snap["files"]["config.toml"],
+                                man["config_sha256"])
+
+    def test_load_prepared_missing_manifest_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit):
+                run_arm.load_prepared(os.path.join(tmp, "nope"),
+                                      os.path.join(tmp, "live"))
+
+    def test_extra_config_appended_and_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            frag = os.path.join(tmp, "frag.toml")
+            open(frag, "w").write('[features]\nx = true\n')
+            scratch = os.path.join(tmp, "scratch")
+            _h, codex_home = run_arm.prepare_home(
+                scratch, live, "/braind", "/bin/braind",
+                "gpt-6.2-sol", "xhigh", False, [], pin_file=None,
+                extra_config=[frag])
+            self.assertIn("[features]",
+                          open(os.path.join(codex_home, "config.toml")).read())
+            man = json.load(open(os.path.join(scratch, "prepared.json")))
+            self.assertEqual(len(man["extra_config"]), 1)
+            self.assertTrue(man["extra_config"][0]["sha256"])
+
+
+class TestCheckerEnv(unittest.TestCase):
+    def test_pristine_fails_under_parent_optimize(self):
+        td = task_dirs()[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = os.path.join(tmp, "repo")
+            shutil.copytree(os.path.join(td, "fixture"), work)
+            old = os.environ.get("PYTHONOPTIMIZE")
+            os.environ["PYTHONOPTIMIZE"] = "1"
+            try:
+                r = run_arm.run_check(td, work, os.path.join(tmp, "home"),
+                                      os.path.join(tmp, "home", ".codex"))
+            finally:
+                if old is None:
+                    os.environ.pop("PYTHONOPTIMIZE", None)
+                else:
+                    os.environ["PYTHONOPTIMIZE"] = old
+            self.assertNotEqual(r.returncode, 0)
+
+    def test_checker_gets_scratch_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = os.path.join(tmp, "task")
+            os.makedirs(td)
+            open(os.path.join(td, "check.py"), "w").write(
+                "import os,sys\n"
+                "assert os.environ.get('HOME')==sys.argv[2], os.environ.get('HOME')\n"
+                "assert os.environ.get('CODEX_HOME')==sys.argv[3]\n"
+                "print('PASS')\n")
+            # run_check passes only repo; encode expectation via env instead
+            home = os.path.join(tmp, "home")
+            codex_home = os.path.join(home, ".codex")
+            open(os.path.join(td, "check.py"), "w").write(
+                "import os\n"
+                f"assert os.environ.get('HOME')=={home!r}, os.environ.get('HOME')\n"
+                f"assert os.environ.get('CODEX_HOME')=={codex_home!r}\n"
+                "print('PASS')\n")
+            r = run_arm.run_check(td, tmp, home, codex_home)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

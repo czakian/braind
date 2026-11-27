@@ -17,9 +17,16 @@ Do not edit the frozen files here; a method change is a new version under
 
 Frozen-window rerun (2026-11-27, item 21): reproduces v1.3 Codex counts
 exactly (eligible 333, discovery-adjusted T 34.5%, think-anywhere 99.1%,
-L_proxy 0.6%, Z 0.9%); only `verb_totals_eligible` drifted (think +4,
-learn +3, state +4) because in-window sessions kept appending after the
-v1.3 run. See `codex-matched/PROTOCOL.md`.
+L_proxy 0.6%, Z 0.9%). Drift vs the v1.3 file falls in three classes
+(corrected 2026-11-27 after review `codex-20261127-182803-4139`):
+windowed `verb_totals_eligible` from in-window sessions still appending
+(morning rerun 2026-11-27: think +4, learn +3, state +4); scan-wide
+`top_tool_names`, counted over all parsed sessions before the window
+filter, from new sessions anywhere in the scanned tree (morning rerun
+already: Codex `exec_command` 161991 → 162118; evening gate: +117
+post-window Muse sessions, 6435 calls); and live audit metadata
+(`generated_at`, paths, empty-brain catalog, Agy reconciliation). See
+`codex-matched/PROTOCOL.md`.
 
 Rerun:
 

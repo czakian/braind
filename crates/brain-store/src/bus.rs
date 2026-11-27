@@ -2792,4 +2792,71 @@ mod tests {
         let stored = p.bus().append(&ev).unwrap();
         assert_eq!(stored.tags, ["other-brain", "sub/space"]);
     }
+
+    // Turn-6 mirror: ONLY the outer catalog at
+    // `h/catalog.sqlite` is initialized, so the verified outer
+    // root selects `team/brains/sub/space`. Opening
+    // `brains/sub/space` from `h/brains/team` spells the INNER
+    // pair (`h/brains/team/brains`, `sub/space`), which
+    // disagrees with the producing candidate. The cwd sits
+    // under the verified outer root, but that must not override
+    // the explicit-pair mismatch: tagged appends fail closed
+    // with zero rows, untagged appends still work, and
+    // `open_in` through the spelled inner root recovers
+    // `sub/space` — dropping that tag while preserving the
+    // distinct `team/brains/sub/space` tag.
+    #[test]
+    fn explicit_inner_spelling_cannot_be_overridden_by_outer_cwd_tie() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path().join("h");
+        std::fs::create_dir_all(&h).unwrap();
+        init_catalog(&h);
+        let inner_home = h.join("brains").join("team");
+        assert!(
+            !inner_home.join("catalog.sqlite").exists(),
+            "precondition: no inner catalog"
+        );
+        let part = inner_home.join("brains").join("sub").join("space");
+        let p = Partition::create(&part, &manifest()).unwrap();
+        drop(p);
+
+        let _lock = CWD_LOCK.lock().unwrap();
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&inner_home).unwrap();
+        let p = Partition::open(std::path::Path::new("brains/sub/space")).unwrap();
+        let err = p.source_name().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::AmbiguousSourceName { .. } | StoreError::UntiedSourceName { .. }
+            ),
+            "spelled inner pair must not bind outer `team/brains/sub/space` via ties_cwd: {err}"
+        );
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "tagged two-root mirror");
+        ev.tags = vec![
+            "sub/space".into(),
+            "team/brains/sub/space".into(),
+            "other-brain".into(),
+        ];
+        assert!(p.bus().append(&ev).is_err(), "tagged append fails closed");
+        assert_eq!(p.bus().count().unwrap(), 0, "zero rows on refusal");
+        assert!(p.bus().get(E1).unwrap().is_none());
+        p.bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "untagged"))
+            .unwrap();
+        drop(p);
+
+        // open_in through the spelled inner root supplies the
+        // explicit source the plain open lacked.
+        let p = Partition::open_in(&inner_home.join("brains"), &part).unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "sub/space");
+        let mut ev = NewEvent::new(E2, EventClass::Chat, "recovered");
+        ev.tags = vec![
+            "sub/space".into(),
+            "team/brains/sub/space".into(),
+            "other-brain".into(),
+        ];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "team/brains/sub/space"]);
+    }
 }

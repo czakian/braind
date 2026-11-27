@@ -225,16 +225,21 @@ fn spelled_explicit_root_pair(
 /// ONLY with known catalog-root evidence, taken from the ONE
 /// candidate selection that produced the name ([`SourceSelection`]:
 /// root, addressed name, and the ownership observation travel
-/// together — this function probes nothing itself): the
-/// candidate that produced the selected name was OBSERVED to be
-/// a verified catalog root and the cwd sits under THAT root
-/// (which by construction still contains the destination), or
-/// the caller spelled the root explicitly AND the spelled
-/// root/name pair ([`spelled_explicit_root_pair`]) is the pair
-/// that produced the selected name — a spelled pair from a
-/// DIFFERENT root that merely addresses the same directory
-/// proves which partition was opened, not which of its names
-/// is implicit, so it ties nothing. Evidence for any
+/// together — this function probes nothing itself): when the
+/// caller spelled a root explicitly, that spelled root/name
+/// pair ([`spelled_explicit_root_pair`]) is DECISIVE — it ties
+/// only when it IS the pair that produced the selected name,
+/// and a spelled pair from a DIFFERENT root that merely
+/// addresses the same directory proves which partition was
+/// opened, not which of its names is implicit, so it ties
+/// nothing and never falls through to the cwd check (the cwd
+/// can sit under the verified producing root while the
+/// spelling names another root's pair). Only when no explicit
+/// pair was spelled does the cwd check apply: the candidate
+/// that produced the selected name was OBSERVED to be a
+/// verified catalog root and the cwd sits under THAT root
+/// (which by construction still contains the destination).
+/// Evidence for any
 /// other root — an unrelated outer `brains` ancestor, or the
 /// same root re-probed at a different moment — can neither
 /// validate nor veto the selected candidate. Without that
@@ -269,9 +274,7 @@ fn relative_spelling_is_untied(
     let normalized = normalize_lexical(dir);
     let comps: Vec<Component<'_>> = normalized.components().collect();
     if let Some((root, name)) = spelled_explicit_root_pair(&comps, cwd, dest) {
-        if selection.ties_explicit_pair(&root, &name, dest) {
-            return false;
-        }
+        return !selection.ties_explicit_pair(&root, &name, dest);
     }
     if selection.ties_cwd(cwd, dest) {
         return false;
@@ -2117,6 +2120,48 @@ mod tests {
                 Path::new("/h/brains/team"),
                 dest,
                 &two_root
+            ),
+            "the producing candidate's own spelled pair still binds"
+        );
+    }
+
+    // Turn-6: the mirror orientation. Only the OUTER catalog is
+    // verified, so selection produces `team/brains/sub/space`;
+    // the spelled INNER pair (`/h/brains/team/brains`,
+    // `sub/space`) disagrees. The cwd (`/h/brains/team`) sits
+    // under the verified outer root, so `ties_cwd` alone would
+    // tie — but a spelled explicit pair is decisive: its
+    // mismatch must not fall through to the cwd check. The
+    // producing (outer) pair's own spelling still binds.
+    #[test]
+    fn explicit_pair_mismatch_never_falls_through_to_ties_cwd() {
+        let dest = Path::new("/h/brains/team/brains/sub/space");
+        let outer_verified = selection(
+            vec![
+                observed("/h/brains", Some("team/brains/sub/space"), true),
+                observed("/h/brains/team/brains", Some("sub/space"), false),
+            ],
+            dest,
+        );
+        assert!(matches!(
+            outer_verified.identity,
+            SourceIdentity::Known(ref n) if n.as_str() == "team/brains/sub/space"
+        ));
+        assert!(
+            relative_spelling_is_untied(
+                Path::new("brains/sub/space"),
+                Path::new("/h/brains/team"),
+                dest,
+                &outer_verified
+            ),
+            "a spelled inner pair mismatch must not be overridden by ties_cwd"
+        );
+        assert!(
+            !relative_spelling_is_untied(
+                Path::new("brains/team/brains/sub/space"),
+                Path::new("/h"),
+                dest,
+                &outer_verified
             ),
             "the producing candidate's own spelled pair still binds"
         );

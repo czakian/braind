@@ -69,8 +69,11 @@
 #      marker I4 session had no confirmed target. Destination: an
 #      ACKNOWLEDGED, still-applicable attach write binding (the
 #      MODEL/GENERIC result record carries the daemon's
-#      attachment_json, parsed whole in any member order — an
-#      agent-registering attach adds an agent member; a failed or
+#      attachment_json as the result body's ONE top-level JSON
+#      value — Agy metadata lines separated, only whitespace
+#      afterward, parsed whole in any member order; nested or
+#      trailing data never confirms; an agent-registering attach
+#      adds an agent member; a failed or
 #      unacked request, a one-off learn brain:, an unparsable ack,
 #      a later detach/supersede, or a confirmed delete of the
 #      bound brain makes it unprovable; parallel READ batches
@@ -81,9 +84,13 @@
 #      only a governing-turn ack counts — or a narrow explicit
 #      user authorization (a documented "Write target: <brain>"
 #      declaration as its own line/sentence in the GOVERNING
-#      USER_EXPLICIT turn, complete token BrainName-validated;
-#      quoted examples, questions, negations, invalid tokens,
-#      and earlier-turn declarations never authorize). Conflicts (several
+#      USER_EXPLICIT turn — one complete unquoted declaration:
+#      quote/code context is preserved before sentence splitting
+#      and exactly one BrainName-valid token may follow, with only
+#      terminal "." or "!" afterward; quoted multi-sentence
+#      examples, suffix-bearing or unresolved-choice tokens,
+#      questions, negations, and earlier-turn declarations never
+#      authorize). Conflicts (several
 #      markers, attach vs authorization, several authorized names)
 #      allow; a marker never vetoes a confirmed destination (the S3
 #      proof authorized plan/braind-hooks from a braind-marked ws).
@@ -438,47 +445,51 @@ def call_args(call):
     return args
 
 
-def result_objects(content):
-    """Every complete top-level JSON object decodable in a result
-    content, in order. The daemon reply follows Agy metadata lines
-    and its member order is not fixed (an agent-registering attach
-    serializes an "agent" member alongside attached/write), so the
-    whole JSON value is parsed wherever it starts — never matched
-    by a literal member-order prefix."""
+def result_object(content):
+    """The ONE top-level JSON object of a result body, or None. Agy
+    prefixes the daemon body with metadata lines (observed:
+    "Created At:"/"Completed At:" lines, then the body); everything
+    before the first "{" is that metadata. From there exactly one
+    complete JSON value must decode with only whitespace afterward —
+    the end offset governs, so ack-shaped fields nested under a
+    wrapper ({"details": {...}}), trailing non-JSON text, or a
+    second JSON value never establish a binding or a clearing.
+    Member order on that one object stays free (an agent-registering
+    attach serializes "agent" alongside attached/write)."""
     if not isinstance(content, str):
-        return []
-    dec = json.JSONDecoder(parse_constant=bad_const)
-    objs = []
-    for m in re.finditer(r"\{", content):
-        try:
-            obj, _ = dec.raw_decode(content, m.start())
-        except ValueError:
-            continue
-        if isinstance(obj, dict):
-            objs.append(obj)
-    return objs
+        return None
+    start = content.find("{")
+    if start < 0:
+        return None
+    try:
+        obj, end = json.JSONDecoder(
+            parse_constant=bad_const).raw_decode(content, start)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict) or content[end:].strip():
+        return None
+    return obj
 
 
 def ack_write(content):
     """(found, write) from a MODEL/GENERIC result record: the daemon's
     attach/detach reply is attachment_json {"attached":[...],
-    "write":...} (plus "agent" on agent-registering attaches),
-    carried as JSON in the result content, any member order."""
-    found, write = False, None
-    for obj in result_objects(content):
-        if isinstance(obj.get("attached"), list) and "write" in obj:
-            found, write = True, obj["write"]
-    return found, write
+    "write":...} (plus "agent" on agent-registering attaches) as the
+    result body's single top-level JSON object, any member order."""
+    obj = result_object(content)
+    if (obj is not None and isinstance(obj.get("attached"), list)
+            and "write" in obj):
+        return True, obj["write"]
+    return False, None
 
 
 def ack_deleted(content):
-    """The brain name a delete result confirms ({"deleted": name}),
-    or None when no complete confirmation object is present."""
-    deleted = None
-    for obj in result_objects(content):
-        if isinstance(obj.get("deleted"), str):
-            deleted = obj["deleted"]
-    return deleted
+    """The brain name a delete result confirms ({"deleted": name} as
+    the body's single top-level object), or None."""
+    obj = result_object(content)
+    if obj is not None and isinstance(obj.get("deleted"), str):
+        return obj["deleted"]
+    return None
 
 
 def tool_arguments(args):
@@ -581,20 +592,23 @@ attach_target = binding if binding_known else None
 # Narrow explicit user authorization: ONLY a documented,
 # unambiguous declaration in the GOVERNING (last explicit) turn —
 # the same turn corroboration pinned to lastUserInput. A
-# declaration is a whole line/sentence segment that STARTS with
-# "Write target:" / "Destination brain:" / "Target brain:" (or the
-# "=" spelling), so quoted examples, questions about the form,
-# mid-prose mentions, and negation-prefixed text never match; the
-# destination is the COMPLETE following token (team.alpha is one
-# invalid token, never its valid prefix team), validated whole
-# against the BrainName grammar; and a segment carrying a
-# negation or past/expiry qualifier, or naming a stopword
-# (not/no/none/unset...), never authorizes. An authorization in an
+# declaration is one complete UNQUOTED line/sentence segment that
+# STARTS with "Write target:" / "Destination brain:" /
+# "Target brain:" (or the "=" spelling) — quote/code context is
+# tracked before any sentence splitting, so a declaration inside a
+# multi-sentence quote never surfaces as a bare segment — and
+# carries exactly one destination token with only terminal "." or
+# "!" afterward (team.alpha is one invalid token, never its valid
+# prefix team; team@staging and "alpha or beta" carry more than
+# the one token), validated whole against the BrainName grammar.
+# Questions, mid-prose mentions, negation-prefixed text, and
+# stopwords (not/no/none/unset...) never authorize. An authorization in an
 # earlier turn has expired by this Stop: it is not the governing
 # turn's declaration.
 AUTHRE = re.compile(
-    r"(?:write target|destination brain|target brain)\s*[:=]"
-    r"\s*`?([A-Za-z0-9][A-Za-z0-9_./-]*)`?(.*)$", re.IGNORECASE)
+    r"(?:write target|destination brain|target brain)\s*[:=]\s*(.*)$",
+    re.IGNORECASE)
+AUTH_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]*$")
 AUTH_VOID = re.compile(
     r"\b(not|no|never|none|unset|without|was|were|previous|earlier"
     r"|prior|formerly|expired|expir\w*|applied|no longer)\b"
@@ -603,8 +617,61 @@ AUTH_VOID = re.compile(
 AUTH_STOPWORDS = {"not", "no", "none", "never", "unset", "null"}
 
 
+def split_unquoted(text):
+    """Split into (segment, quoted) at line/semicolon/sentence
+    boundaries, preserving quote and inline-code context ACROSS the
+    split: a boundary inside an open quote or backtick span is not a
+    boundary, and every segment that touched a quote/code span is
+    flagged quoted. Splitting first and checking quotes per fragment
+    lost exactly this context — the middle of a quoted multi-sentence
+    example ("Step one. Write target: alpha. Step two.") arrived as a
+    clean-looking declaration. An apostrophe between two letters is
+    not a quote opener; an unterminated quote quotes the rest."""
+    close = {'"': '"', "“": "”", "‘": "’", "'": "'"}
+    segs, cur = [], []
+    want, code, quoted = None, False, False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if want is not None or code:
+            cur.append(ch)
+            quoted = True
+            if want is not None and ch == want:
+                want = None
+            elif code and ch == "`":
+                code = False
+            i += 1
+            continue
+        if ch == "`":
+            code, quoted = True, True
+            cur.append(ch)
+        elif ch in close:
+            if ch == "'" and 0 < i < n - 1 \
+                    and text[i - 1].isalnum() and text[i + 1].isalnum():
+                quoted = True  # apostrophe: no span, still not bare
+            else:
+                want, quoted = close[ch], True
+            cur.append(ch)
+        elif ch in "”’":
+            quoted = True  # stray closer of a quote opened earlier
+            cur.append(ch)
+        elif ch in "\n;":
+            segs.append(("".join(cur), quoted))
+            cur, quoted = [], False
+        elif ch in ".!?" and (i + 1 == n or text[i + 1] in " \t\n"):
+            cur.append(ch)
+            segs.append(("".join(cur), quoted))
+            cur, quoted = [], False
+        else:
+            cur.append(ch)
+        i += 1
+    if cur or quoted or want is not None or code:
+        segs.append(("".join(cur), quoted or want is not None or code))
+    return segs
+
+
 def authorized_targets(text):
-    # Fenced or indented code is quoted material, not a declaration.
+    # Fenced/indented code and blockquote lines are quoted material.
     kept, in_fence = [], False
     for line in text.split("\n"):
         if line.lstrip().startswith("```"):
@@ -612,22 +679,33 @@ def authorized_targets(text):
             continue
         if in_fence or line.startswith(("    ", "\t")):
             continue
+        if line.lstrip().startswith(">"):
+            continue
         kept.append(line)
     targets = set()
-    for seg in re.split(r"[\n;]+|(?<=[.!?])\s+", "\n".join(kept)):
+    for seg, quoted in split_unquoted("\n".join(kept)):
         seg = seg.strip()
-        if not seg or "?" in seg or any(
-                q in seg for q in "'\"‘’“”"):
-            continue  # a question or quoted example, not a declaration
+        if not seg or quoted or "?" in seg or any(
+                q in seg for q in "'\"‘’“”`"):
+            continue  # a question or quoted/code example, never a declaration
         m = AUTHRE.match(seg)
         if not m:
             continue
-        token = m.group(1).removesuffix(".")
-        if (token.lower() in AUTH_STOPWORDS
-                or AUTH_VOID.search(m.group(2))):
+        # One COMPLETE declaration: after the keyword, exactly one
+        # token and only terminal sentence punctuation (. or !).
+        # team@staging (a suffix past a valid prefix), "alpha or
+        # beta" (an unresolved choice), and any trailing words fail
+        # the full-token match; team.alpha is one whole token and
+        # fails the BrainName grammar — never its valid prefix.
+        rest = m.group(1).strip()
+        if rest.endswith((".", "!")):
+            rest = rest[:-1]
+        if not AUTH_TOKEN.match(rest):
             continue
-        if valid_brain(token):
-            targets.add(token)
+        if rest.lower() in AUTH_STOPWORDS or AUTH_VOID.search(rest):
+            continue
+        if valid_brain(rest):
+            targets.add(rest)
     return targets
 
 

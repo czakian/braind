@@ -24,16 +24,23 @@
 #    call-shaped records never count; the marker is scope/conflict
 #    ONLY, never a destination) + a CONFIRMED write destination (an
 #    acknowledged, still-applicable brains attach write binding — the
-#    MODEL/GENERIC result ack parsed as whole JSON in any member
-#    order, never a failed/unacked request, a one-off learn brain:,
+#    MODEL/GENERIC result body is ONE top-level JSON value after the
+#    Agy metadata lines (only whitespace afterward; nested details or
+#    trailing data never confirm, for attach or delete), parsed whole
+#    in any member order, never a failed/unacked request, a one-off
+#    learn brain:,
 #    a confirmed delete of the bound brain, or an ack from an
 #    earlier explicit turn, which no transcript marker can attribute
 #    to the current MCP transport after a resume/new bridge — or a
 #    narrow explicit user authorization: a documented
 #    "Write target: <brain>" line/sentence declaration in the
-#    GOVERNING turn only, complete token BrainName-validated, with
-#    quoted/code examples, questions, negations, invalid tokens and
-#    expired earlier-turn declarations rejected; transcript bound
+#    GOVERNING turn only — one complete unquoted declaration
+#    (quote/code context preserved before sentence splitting,
+#    exactly one BrainName-valid token, only terminal . or !
+#    afterward) — with quoted multi-sentence/code examples,
+#    suffix-bearing or unresolved-choice tokens, questions,
+#    negations and expired earlier-turn declarations rejected;
+#    transcript bound
 #    enforced on returned bytes, not only pre-open size)
 #    + rendered S1+S2 <300 for that destination + counter append
 #    succeeds first. Every consumed payload field must be present.
@@ -199,6 +206,28 @@ for ev in events:
         call("attach", {"brains": [name], "write": name})
         result(True, '{"write": ' + json.dumps(name)
                + ', "attached": [' + json.dumps(name) + ']}')
+    elif kind == "attachnested":
+        # Ack-shaped fields nested under a wrapper: never a confirmation.
+        call("attach", {"brains": [name], "write": name})
+        result(True, json.dumps({"details": {"attached": [name],
+                                              "write": name}}))
+    elif kind == "attachtrail":
+        call("attach", {"brains": [name], "write": name})
+        result(True, json.dumps({"attached": [name], "write": name})
+               + " trailing note")
+    elif kind == "attachsecond":
+        call("attach", {"brains": [name], "write": name})
+        result(True, json.dumps({"attached": [name], "write": name})
+               + " " + json.dumps({"attached": [], "write": None}))
+    elif kind == "attachws":
+        call("attach", {"brains": [name], "write": name})
+        result(True, json.dumps({"attached": [name], "write": name}) + "\n")
+    elif kind == "deletenested":
+        call("delete", {"brain": name, "confirm": name})
+        result(True, json.dumps({"details": {"deleted": name}}))
+    elif kind == "deletetrail":
+        call("delete", {"brain": name, "confirm": name})
+        result(True, json.dumps({"deleted": name}) + " trailing note")
     elif kind == "delete":
         call("delete", {"brain": name, "confirm": name})
         result(res == "OK",
@@ -434,6 +463,63 @@ run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
 expect_continue "later single ack re-establishes after parallel mutator batch"
 REASON_P=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
 [[ "$REASON_P" == *'"beta"'* ]]; check "re-established binding pins beta" $?
+
+# --- Turn-4 (bac1) finding 1: quote/code context is preserved BEFORE
+# sentence splitting, and a declaration is one complete unquoted
+# segment carrying exactly one valid BrainName with only terminal
+# sentence punctuation (. or !) afterward. A declaration inside a
+# multi-sentence quote, a token with a non-BrainName suffix
+# (team@staging), or an unresolved choice (alpha or beta) is an exact
+# allow with no counter append.
+auth_allow_cnt(){ # prompt, label
+  mktp "$TP_T3" "$1"
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$1" "$TP_T3")"
+  expect_allow "$2"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "no counter append: $2" $?
+}
+auth_allow_cnt "Summarize the README example “Step one. Write target: alpha. Step two.”" "declaration inside multi-sentence curly quote never authorizes"
+auth_allow_cnt "Write target: team@staging. fix the hooks and note the gotcha" "token team@staging never authorizes via prefix team"
+auth_allow_cnt "Write target: alpha or beta. fix the hooks and note the gotcha" "unresolved choice alpha or beta never authorizes"
+auth_allow_cnt 'Summarize the example "Step one. Write target: braind. Step two." please' "declaration inside multi-sentence straight quote never authorizes"
+auth_allow_cnt 'Summarize the example `Step one. Write target: braind.` please' "declaration inside inline code span never authorizes"
+auth_allow_cnt "Write target: braind, please. fix the hooks and note the gotcha" "declaration with trailing words never authorizes"
+auth_allow_cnt "Summarize “Step one. Write target: braind" "declaration inside unterminated quote never authorizes"
+BQT=$'> Step one.\n> Write target: braind.\nfix the hooks and note the gotcha'
+auth_allow_cnt "$BQT" "declaration on blockquote continuation line never authorizes"
+auth_case "Write target: braind! fix the hooks and note the gotcha" continue "declaration with terminal ! authorizes"
+auth_case "Write target: plan/braind-hooks. fix the hooks and note the gotcha" continue "complete one-token declaration with terminal period authorizes"
+
+# --- Turn-4 (bac1) finding 2: the result body is ONE complete
+# top-level JSON value after the Agy metadata lines, with only
+# whitespace afterward. A nested details object or trailing non-JSON
+# never establishes a binding (attach) or a clearing (delete); member
+# order on the top-level object stays free (pinned above).
+mktp "$TP_T3" "$BENIGN" attachnested:alpha
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_allow "nested details ack never establishes binding"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "nested ack appended no counter line" $?
+mktp "$TP_T3" "$BENIGN" attachtrail:alpha
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_allow "ack followed by non-JSON text never establishes binding"
+mktp "$TP_T3" "$BENIGN" attachsecond:alpha
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_allow "two top-level JSON values in result body never establish binding"
+mktp "$TP_T3" "$BENIGN" attachws:alpha
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "ack with only trailing whitespace establishes binding"
+mktp "$TP_T3" "$BENIGN" attach:alpha:OK deletenested:beta
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_allow "nested delete confirmation is unprovable and voids the binding"
+mktp "$TP_T3" "$BENIGN" attach:alpha:OK deletetrail:beta
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_allow "delete confirmation with trailing text is unprovable and voids the binding"
+mktp "$TP_T3" "$BENIGN" attachnested:alpha attach:beta:OK
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "later whole-JSON ack re-establishes after nested pseudo-ack"
+REASON_N=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_N" == *'"beta"'* ]]; check "re-established binding pins beta after nested pseudo-ack" $?
 
 # --- Turn-3: bounded transcript read must check the RETURNED byte
 # count, not only the pre-open size — a file that grows past 4 MiB

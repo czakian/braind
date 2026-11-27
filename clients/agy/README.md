@@ -83,16 +83,22 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   acknowledged in an earlier turn cannot be attributed to the
   current transport and fails closed (re-attach in the governing
   turn re-establishes it; a confirmed delete of the bound brain
-  clears it; the daemon ack is parsed as whole JSON in any member
-  order, `agent` member included; parallel read batches create no
-  pairing uncertainty). The documented authorization is a
-  declaration as its own line or sentence in the governing turn —
-  `Write target: <brain>` (also `Destination brain:` /
-  `Target brain:`, `=` spelling) — with the complete destination
-  token validated against the BrainName grammar; quoted or
-  code-fenced examples, questions, negations, invalid tokens
-  (`team.alpha`), and declarations from earlier turns never
-  authorize. The
+  clears it; the daemon ack is the result body's one top-level
+  JSON value after the Agy metadata lines — only whitespace may
+  follow it, so a nested `{"details": …}` object or trailing text
+  never confirms an attach or a delete — parsed whole in any
+  member order, `agent` member included; parallel read batches
+  create no pairing uncertainty). The documented authorization is
+  one complete unquoted declaration as its own line or sentence in
+  the governing turn — `Write target: <brain>` (also
+  `Destination brain:` / `Target brain:`, `=` spelling) — carrying
+  exactly one destination token, validated whole against the
+  BrainName grammar, with only a terminal `.` or `!` afterward;
+  quote/code context is preserved before sentence splitting, so
+  quoted multi-sentence or code-fenced examples, questions,
+  negations, invalid or suffix-bearing tokens (`team.alpha`,
+  `team@staging`), unresolved choices (`alpha or beta`), and
+  declarations from earlier turns never authorize. The
   brain.toml marker (parsed as the daemon parses it: TOML, `brain=`
   over legacy `name=`, `plan--x`→`plan/x`, BrainName grammar) is
   scope/conflict only, never a destination and never a veto. The

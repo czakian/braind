@@ -400,6 +400,45 @@ fn state_by_session(conn: &Connection, session_id: &str) -> Result<Option<Sessio
     }))
 }
 
+/// Register-or-resume on an open transaction: first sight assigns a
+/// fresh agent_id; a re-register returns the SAME agent_id, refreshes
+/// labels and heartbeat, and clears `ended_at`. Appends the `register`
+/// presence event in the caller's transaction.
+fn register_on(conn: &Connection, input: &RegisterAgent, at: &str) -> Result<String> {
+    let candidate = ulid::Ulid::new().to_string();
+    let agent_id: String = conn.query_row(
+        "INSERT INTO agents (agent_id, session_id, harness, model, harness_session, cwd, \
+                             persona, parent_agent_id, registered_at, last_heartbeat_at, ended_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, NULL) \
+         ON CONFLICT(session_id) DO UPDATE SET \
+           harness = excluded.harness, model = excluded.model, \
+           harness_session = excluded.harness_session, cwd = excluded.cwd, \
+           persona = excluded.persona, parent_agent_id = excluded.parent_agent_id, \
+           last_heartbeat_at = MAX(last_heartbeat_at, \
+                                   COALESCE(ended_at, last_heartbeat_at), \
+                                   excluded.last_heartbeat_at), \
+           ended_at = NULL \
+         RETURNING agent_id",
+        params![
+            candidate,
+            input.session_id,
+            input.harness,
+            input.model,
+            input.harness_session,
+            input.cwd,
+            input.persona,
+            input.parent_agent_id,
+            at,
+        ],
+        |r| r.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO presence_events (agent_id, at, kind) VALUES (?1, ?2, 'register')",
+        params![agent_id, at],
+    )?;
+    Ok(agent_id)
+}
+
 fn upsert_state_on(conn: &Connection, state: &SessionState) -> Result<()> {
     check_session_id(&state.session_id)?;
     let attachments_json = encode_attachments(&state.attachments)?;
@@ -459,39 +498,39 @@ impl Registry {
     pub fn register(&self, input: &RegisterAgent, at: DateTime<Utc>) -> Result<String> {
         check_session_id(&input.session_id)?;
         let at = fmt_ts(at);
-        let candidate = ulid::Ulid::new().to_string();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let agent_id: String = tx.query_row(
-            "INSERT INTO agents (agent_id, session_id, harness, model, harness_session, cwd, \
-                                 persona, parent_agent_id, registered_at, last_heartbeat_at, ended_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, NULL) \
-             ON CONFLICT(session_id) DO UPDATE SET \
-               harness = excluded.harness, model = excluded.model, \
-               harness_session = excluded.harness_session, cwd = excluded.cwd, \
-               persona = excluded.persona, parent_agent_id = excluded.parent_agent_id, \
-               last_heartbeat_at = MAX(last_heartbeat_at, \
-                                       COALESCE(ended_at, last_heartbeat_at), \
-                                       excluded.last_heartbeat_at), \
-               ended_at = NULL \
-             RETURNING agent_id",
-            params![
-                candidate,
-                input.session_id,
-                input.harness,
-                input.model,
-                input.harness_session,
-                input.cwd,
-                input.persona,
-                input.parent_agent_id,
-                at,
-            ],
-            |r| r.get(0),
-        )?;
-        tx.execute(
-            "INSERT INTO presence_events (agent_id, at, kind) VALUES (?1, ?2, 'register')",
-            params![agent_id, at],
-        )?;
+        let agent_id = register_on(&tx, input, &at)?;
+        tx.commit()?;
+        Ok(agent_id)
+    }
+
+    /// Atomic labelled-attach commit: registration (or re-registration,
+    /// clearing `ended_at`) and the proposed session scope land in ONE
+    /// transaction. Committing registration first and the scope second
+    /// left a fresh heartbeat over the OLD scope when the scope write
+    /// failed, reviving an expired session's write target on restart
+    /// (activity is the max of heartbeat and state write). Returns the
+    /// resumed-or-assigned agent_id. Registration writes only this
+    /// registry: zero knowledge records, no partition opened.
+    pub fn register_and_commit_session(
+        &self,
+        state: &SessionState,
+        input: &RegisterAgent,
+    ) -> Result<String> {
+        check_session_id(&state.session_id)?;
+        check_session_id(&input.session_id)?;
+        if input.session_id != state.session_id {
+            return Err(StoreError::InvalidDocument(format!(
+                "registry register+commit session mismatch: agent {:?} vs state {:?}",
+                input.session_id, state.session_id
+            )));
+        }
+        let at = fmt_ts(state.updated_at);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let agent_id = register_on(&tx, input, &at)?;
+        upsert_state_on(&tx, state)?;
         tx.commit()?;
         Ok(agent_id)
     }
@@ -859,6 +898,36 @@ mod tests {
         reg.commit_session(&blank_state("sess-a", t(5)), Some(&agent))
             .unwrap();
         assert_eq!(reg.roster_rows().unwrap()[0].last_heartbeat_at, t(5));
+        assert!(reg.restore("sess-a").unwrap().unwrap().state.is_some());
+    }
+
+    // Turn-4 (1, store half) register_and_commit_session is one
+    // transaction: an aborted scope write rolls back the registration
+    // (heartbeat, ended-clear, presence event) with it; unfailed, an
+    // ended agent resumes under the SAME agent_id with its new scope.
+    #[test]
+    fn registry_register_and_commit_session_is_atomic() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let agent = reg.register(&labels("sess-a"), t(0)).unwrap();
+        reg.end(&agent, t(1)).unwrap();
+        let events_before = reg.presence_events(&agent).unwrap().len();
+        fail_state_for(home.path(), "sess-a", true);
+        let err = reg.register_and_commit_session(&blank_state("sess-a", t(5)), &labels("sess-a"));
+        assert!(err.is_err(), "aborted scope must refuse: {err:?}");
+        fail_state_for(home.path(), "sess-a", false);
+        let row = &reg.roster_rows().unwrap()[0];
+        assert_eq!(row.last_heartbeat_at, t(0), "heartbeat must roll back");
+        assert_eq!(row.ended_at, Some(t(1)), "ended_at clear must roll back");
+        assert_eq!(reg.presence_events(&agent).unwrap().len(), events_before);
+        assert!(reg.restore("sess-a").unwrap().unwrap().state.is_none());
+        let resumed = reg
+            .register_and_commit_session(&blank_state("sess-a", t(5)), &labels("sess-a"))
+            .unwrap();
+        assert_eq!(resumed, agent, "re-register resumes the same agent_id");
+        let row = &reg.roster_rows().unwrap()[0];
+        assert_eq!(row.last_heartbeat_at, t(5));
+        assert_eq!(row.ended_at, None);
         assert!(reg.restore("sess-a").unwrap().unwrap().state.is_some());
     }
 

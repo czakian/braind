@@ -163,6 +163,7 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
         }
     }
 
+    let mut write_observed_via_prefix = false;
     for spec in &specs {
         match spec {
             NameSpec::Exact(name) => match state.brain(name).await {
@@ -183,23 +184,35 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
                     )));
                 }
                 // A prefix is a subscription: it need not match anything yet,
-                // but everything it matches now must open.
+                // but everything it matches now must open. Opening the
+                // write target here OBSERVES it: that fact is carried
+                // into commit-time revalidation below, so a delete that
+                // completes after this open cannot rebind the name as a
+                // merely-future target.
                 for name in state.catalog.expand_prefix(p)? {
+                    if write.as_ref() == Some(&name) {
+                        write_observed_via_prefix = true;
+                    }
                     state.brain(&name).await?;
                 }
             }
         }
     }
+    #[cfg(test)]
+    run_after_open_pause(session_id).await;
 
-    // Registration intake (R3): after every refusal above, before the
-    // session commit. register() is idempotent on session_id (same
-    // agent_id, labels refreshed) and clears ended_at — which is what
-    // makes an agent-carrying attach the explicit resume path for an
-    // ended session whose seed would otherwise refuse. It writes only
-    // registry.sqlite: zero knowledge records, no partition opened.
-    // If the session commit below then fails, the agent row stands as
-    // provenance with a fresh heartbeat; the next attach resumes it.
-    let registered: Option<(String, AgentLabels)> = match a.agent {
+    // Registration intake (R3): prepared after every refusal above
+    // but NOT committed here — it lands in the SAME registry
+    // transaction as the session scope below
+    // (`register_and_commit_session`). Registration is idempotent on
+    // session_id (same agent_id, labels refreshed) and clears
+    // ended_at, which makes an agent-carrying attach the explicit
+    // resume path for an ended session. Committing it ahead of the
+    // scope left a fresh heartbeat over the OLD scope when the scope
+    // write then failed, reviving an expired target after restart.
+    // It writes only registry.sqlite: zero knowledge records, no
+    // partition opened; labels are trusted-local provenance only.
+    let pending: Option<(brain_store::RegisterAgent, AgentLabels)> = match a.agent {
         Some(labels) => {
             let input = brain_store::RegisterAgent {
                 session_id: session_id.to_string(),
@@ -210,12 +223,11 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
                 persona: labels.persona.clone(),
                 parent_agent_id: labels.parent_agent_id.clone(),
             };
-            let agent_id = state.registry.register(&input, chrono::Utc::now())?;
             // The stored cwd may be the attach-level fallback; the
-            // session (and the ack) mirror what was registered.
+            // session (and the ack) mirror what is registered.
             let mut labels = labels;
-            labels.cwd = input.cwd;
-            Some((agent_id, labels))
+            labels.cwd = input.cwd.clone();
+            Some((input, labels))
         }
         None => None,
     };
@@ -229,7 +241,8 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
     // opens above and here refuses instead of persisting a stale
     // target; the durable commit precedes the ack below. The write
     // target joins that revalidation only when it was OBSERVED
-    // during this attach — an exact attachment (new or prior) or a
+    // during this attach — an exact attachment (new or prior), a
+    // member this request's prefix expansion actually opened, or a
     // partition that exists now. A target covered solely by a
     // prefix that does not exist yet is a future target: it binds
     // now (legacy behavior) and becomes usable once the partition
@@ -242,52 +255,61 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
         })
         .collect();
     if let Some(w) = &write {
-        if !require.contains(w) && (write_was_exact || state.partition_exists(w).await) {
+        if !require.contains(w)
+            && (write_was_exact || write_observed_via_prefix || state.partition_exists(w).await)
+        {
             require.push(w.clone());
         }
     }
+    let has_agent = pending.is_some();
     let mut union_ok = true;
     let session = state
-        .update_session_validated(session_id, &require, |s| {
-            if let Some((agent_id, labels)) = &registered {
-                s.agent_id = Some(agent_id.clone());
-                s.harness = labels.harness.clone();
-                s.model = labels.model.clone();
-                s.harness_session = labels.harness_session.clone();
-                s.cwd = labels.cwd.clone();
-                s.persona = labels.persona.clone();
-                s.parent_agent_id = labels.parent_agent_id.clone();
-                if let Some(subs) = &labels.subscriptions {
-                    s.subscriptions = subs.clone();
+        .update_session_validated_with_registration(
+            session_id,
+            &require,
+            pending.as_ref().map(|(input, _)| input),
+            |s| {
+                // The agent_id is assigned by the atomic commit itself and
+                // stamped on the returned session; the labels land here.
+                if let Some((_, labels)) = &pending {
+                    s.harness = labels.harness.clone();
+                    s.model = labels.model.clone();
+                    s.harness_session = labels.harness_session.clone();
+                    s.cwd = labels.cwd.clone();
+                    s.persona = labels.persona.clone();
+                    s.parent_agent_id = labels.parent_agent_id.clone();
+                    if let Some(subs) = &labels.subscriptions {
+                        s.subscriptions = subs.clone();
+                    }
                 }
-            }
-            for spec in &specs {
-                match s.attachments.iter_mut().find(|x| &x.spec == spec) {
-                    Some(existing) => {
-                        if override_days.is_some() {
-                            existing.window = override_days;
+                for spec in &specs {
+                    match s.attachments.iter_mut().find(|x| &x.spec == spec) {
+                        Some(existing) => {
+                            if override_days.is_some() {
+                                existing.window = override_days;
+                            }
+                        }
+                        None => s.attachments.push(Attachment {
+                            spec: spec.clone(),
+                            window: override_days,
+                        }),
+                    }
+                }
+                match (&write, &cwd_brain) {
+                    (Some(w), _) => {
+                        // Re-checked under the session lock: a detach racing in
+                        // between the pre-check and here must not slip through.
+                        if s.covers(w) {
+                            s.write_target = Some(w.clone());
+                        } else {
+                            union_ok = false;
                         }
                     }
-                    None => s.attachments.push(Attachment {
-                        spec: spec.clone(),
-                        window: override_days,
-                    }),
+                    (None, Some(b)) if s.write_target.is_none() => s.write_target = Some(b.clone()),
+                    _ => {}
                 }
-            }
-            match (&write, &cwd_brain) {
-                (Some(w), _) => {
-                    // Re-checked under the session lock: a detach racing in
-                    // between the pre-check and here must not slip through.
-                    if s.covers(w) {
-                        s.write_target = Some(w.clone());
-                    } else {
-                        union_ok = false;
-                    }
-                }
-                (None, Some(b)) if s.write_target.is_none() => s.write_target = Some(b.clone()),
-                _ => {}
-            }
-        })
+            },
+        )
         .await?;
     if !union_ok {
         return Err(write_target_refusal(write.as_ref().expect("checked")));
@@ -296,7 +318,7 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
     // The agent echo appears ONLY when this call carried the intake:
     // a legacy no-agent attach returns exactly {attached, write}.
     let mut out = attachment_json(&session);
-    if registered.is_some() {
+    if has_agent {
         out["agent"] = agent_json(&session);
     }
     Ok(out)
@@ -572,6 +594,33 @@ struct DeleteArgs {
     confirm: String,
 }
 
+#[cfg(test)]
+type AfterOpenPause = Option<(
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+)>;
+
+#[cfg(test)]
+static AFTER_OPEN_PAUSE: std::sync::Mutex<AfterOpenPause> = std::sync::Mutex::new(None);
+
+/// One-shot test seam: pause one named session's attach after its
+/// opens, so a test can complete a delete before the commit.
+#[cfg(test)]
+async fn run_after_open_pause(session_id: &str) {
+    let pair = {
+        let mut slot = AFTER_OPEN_PAUSE.lock().unwrap();
+        match slot.as_ref() {
+            Some((id, _, _)) if id == session_id => slot.take(),
+            _ => None,
+        }
+    };
+    if let Some((_, expanded, resume)) = pair {
+        let _ = expanded.send(());
+        let _ = resume.await;
+    }
+}
+
 pub async fn delete(state: &AppState, _session_id: &str, args: Value) -> Result<Value> {
     let a: DeleteArgs = parse_args(args)?;
     let name = parse_name(state, &a.brain)?;
@@ -583,4 +632,55 @@ pub async fn delete(state: &AppState, _session_id: &str, args: Value) -> Result<
     }
     state.delete_brain(&name).await?;
     Ok(json!({ "deleted": name }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brain_embed::hash_embed::HashEmbedder;
+    use brain_store::BraindHome;
+
+    fn open_state(home: &std::path::Path) -> Arc<AppState> {
+        let embedder = Arc::new(HashEmbedder::new(64));
+        let mut config = crate::config::Config::default();
+        config.origin.user = Some("tester".into());
+        config.origin.host = Some("testhost".into());
+        AppState::open(BraindHome::new(home), config, embedder.clone(), embedder).unwrap()
+    }
+
+    // Turn-4 (3): prefix expansion opened the write target, then a
+    // delete completes before the commit — the attach must refuse
+    // instead of rebinding the deleted name as a future target.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefix_attach_refuses_target_deleted_after_expansion_opened_it() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let victim = BrainName::parse("plan/foo").unwrap();
+        st.create_brain(&victim, "x").await.unwrap();
+
+        let (expanded_tx, expanded_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *AFTER_OPEN_PAUSE.lock().unwrap() =
+            Some(("sess-prefix-race".to_string(), expanded_tx, resume_rx));
+
+        let st2 = st.clone();
+        let task = tokio::spawn(async move {
+            attach(
+                &st2,
+                "sess-prefix-race",
+                json!({ "brains": ["plan/"], "write": "plan/foo" }),
+            )
+            .await
+        });
+        expanded_rx.await.expect("attach paused after prefix opens");
+        st.delete_brain(&victim).await.unwrap();
+        let _ = resume_tx.send(());
+        let result = task.await.unwrap();
+        assert!(
+            result.is_err(),
+            "attach must refuse a prefix-opened target deleted mid-attach: {result:?}"
+        );
+        assert!(st.session("sess-prefix-race").write_target.is_none());
+        assert!(st.registry.restore("sess-prefix-race").unwrap().is_none());
+    }
 }

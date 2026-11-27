@@ -4442,3 +4442,106 @@ async fn ended_agent_reregisters_via_attach_agent() {
     assert_eq!(disc["agents"][0]["present"], true, "{disc}");
     assert_eq!(disc["agents"][0]["ended_at"], Value::Null);
 }
+
+/// Abort every session_state write (a real SQLite failure at the seam).
+fn fail_scope_writes(home: &std::path::Path, on: bool) {
+    let conn = rusqlite::Connection::open(home.join("registry.sqlite")).unwrap();
+    if on {
+        conn.execute_batch(
+            "CREATE TRIGGER fail_scope_ins BEFORE INSERT ON session_state \
+             BEGIN SELECT RAISE(ABORT, 'injected scope failure'); END; \
+             CREATE TRIGGER fail_scope_upd BEFORE UPDATE ON session_state \
+             BEGIN SELECT RAISE(ABORT, 'injected scope failure'); END;",
+        )
+        .unwrap();
+    } else {
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS fail_scope_ins; DROP TRIGGER IF EXISTS fail_scope_upd;",
+        )
+        .unwrap();
+    }
+}
+
+// Turn-4 (1): a LABELLED attach whose scope write aborts must not
+// revive an expired session: registration and scope commit atomically,
+// so after a daemon reopen the old target stays unavailable.
+#[tokio::test]
+async fn labelled_failed_attach_does_not_revive_expired_target_after_restart() {
+    use braind::state::RestoreStatus;
+    let h = harness();
+    let resp = call(
+        &h,
+        "sess-old",
+        "attach",
+        json!({ "brains": ["alpha"], "create": true, "write": "alpha",
+                "agent": agent_labels() }),
+    )
+    .await;
+    let agent_id = resp["agent"]["agent_id"].as_str().unwrap().to_string();
+    let home = h.home.clone();
+    drop(h);
+    // Age BOTH activity halves past the 24h TTL.
+    let old = (chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
+    {
+        let conn = rusqlite::Connection::open(home.path().join("registry.sqlite")).unwrap();
+        assert_eq!(
+            conn.execute(
+                "UPDATE session_state SET updated_at = ?1 WHERE session_id = 'sess-old'",
+                [&old],
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.execute(
+                "UPDATE agents SET last_heartbeat_at = ?1 WHERE session_id = 'sess-old'",
+                [&old],
+            )
+            .unwrap(),
+            1
+        );
+    }
+    let embedder = Arc::new(HashEmbedder::new(64));
+    let h = harness_at(home.clone(), embedder.clone(), embedder);
+    assert_eq!(
+        h.state.restore_status("sess-old").unwrap(),
+        RestoreStatus::Expired
+    );
+    let events_before = h.state.registry.presence_events(&agent_id).unwrap().len();
+    fail_scope_writes(home.path(), true);
+    let msg = call_err(
+        &h,
+        "sess-old",
+        "attach",
+        json!({ "brains": ["alpha"], "write": "alpha", "agent": agent_labels() }),
+    )
+    .await;
+    assert!(!msg.is_empty(), "aborted labelled attach must refuse");
+    fail_scope_writes(home.path(), false);
+    // Registration rolled back with the scope: heartbeat still expired,
+    // no register presence event landed.
+    let restored = h.state.registry.restore("sess-old").unwrap().expect("row");
+    assert!(
+        restored.agent.expect("agent").last_heartbeat_at
+            < chrono::Utc::now() - chrono::Duration::hours(24),
+        "failed labelled attach must not freshen the heartbeat"
+    );
+    assert_eq!(
+        h.state.registry.presence_events(&agent_id).unwrap().len(),
+        events_before
+    );
+    // Daemon reopen: still expired, old target unavailable to a bare learn.
+    let h = restart(h);
+    assert_eq!(
+        h.state.restore_status("sess-old").unwrap(),
+        RestoreStatus::Expired
+    );
+    let msg = call_err(
+        &h,
+        "sess-old",
+        "learn",
+        json!({ "title": "x", "body": "y", "kind": "fact" }),
+    )
+    .await;
+    assert!(msg.contains("no write target"), "{msg}");
+}

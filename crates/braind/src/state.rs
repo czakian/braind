@@ -371,6 +371,10 @@ impl AppState {
             });
         }
         let partition = Partition::open(&dir)?;
+        // The daemon knows the catalog identity exactly: stamp it as
+        // the bus source name (E2) so cursor keys never depend on
+        // path inference at open.
+        partition.set_source_name(name.clone());
         let manifest = partition.manifest()?;
         // The COMPLETE model pin must match (§12): same model name with a
         // different revision would silently mix incompatible embeddings;
@@ -668,6 +672,20 @@ impl AppState {
             f(s);
             Ok(())
         })
+    }
+
+    /// Persist an acked delivery cursor (E2): the blob is validated by
+    /// brain-store's decoder — cursor semantics live ONLY there — and
+    /// then stored VERBATIM via the existing write-through, so the
+    /// cursor commits before the ack is honored and a restart can
+    /// never resurrect an older position. A corrupt or
+    /// foreign-version blob refuses BEFORE any session state is
+    /// touched (loud rebuild, never a silent reset). Attachments,
+    /// write target and subscriptions ride the full-row clone
+    /// unchanged.
+    pub fn ack_cursor(&self, id: &str, blob: Vec<u8>) -> Result<Session, StoreError> {
+        brain_store::Cursor::decode(&blob)?;
+        self.update_session(id, |s| s.cursor_blob = Some(blob))
     }
 
     /// `update_session` with an optional registration committed in
@@ -1934,5 +1952,61 @@ mod tests {
         assert_eq!(live.subscriptions, ["bus/"]);
         assert!(!by("sess-stale").unwrap().present, "heartbeat past TTL");
         assert!(!by("sess-ended").unwrap().present, "ended is never present");
+    }
+
+    // E2 (item 25): ack_cursor writes the blob through verbatim and
+    // nothing else moves; a corrupt/foreign-version blob refuses with
+    // the session untouched (loud rebuild, never a silent reset); the
+    // acked blob survives prune-at-open + restart (test f).
+    #[test]
+    fn ack_cursor_is_verbatim_write_through_and_corrupt_blobs_refuse() {
+        let home = tempfile::tempdir().unwrap();
+        let blob: Vec<u8> = br#"{"v":1,"pos":{"tester/testhost/space":3}}"#.to_vec();
+        {
+            let st = open_state(home.path());
+            st.update_session("sess-a", attach_alpha).unwrap();
+            let s = st.ack_cursor("sess-a", blob.clone()).unwrap();
+            assert_eq!(s.cursor_blob.as_deref(), Some(blob.as_slice()));
+            // Full-row write-through keeps the rest of the scope.
+            assert_eq!(s.write_target, Some(BrainName::parse("plan/foo").unwrap()));
+            assert_eq!(s.attachments.len(), 3);
+            assert_eq!(s.subscriptions, ["bus/"]);
+            // Committed BEFORE the return: the registry row has it.
+            let row = st
+                .registry
+                .restore("sess-a")
+                .unwrap()
+                .unwrap()
+                .state
+                .unwrap();
+            assert_eq!(row.cursor_blob.as_deref(), Some(blob.as_slice()));
+
+            for bad in [&b"garbage"[..], br#"{"v":99,"pos":{}}"#] {
+                let err = st.ack_cursor("sess-a", bad.to_vec()).unwrap_err();
+                assert!(
+                    matches!(err, StoreError::InvalidCursor(_)),
+                    "corrupt blob must refuse loudly: {err}"
+                );
+            }
+            // Untouched, in memory and in the registry — never reset.
+            assert_eq!(
+                st.session("sess-a").cursor_blob.as_deref(),
+                Some(blob.as_slice())
+            );
+            let row = st
+                .registry
+                .restore("sess-a")
+                .unwrap()
+                .unwrap()
+                .state
+                .unwrap();
+            assert_eq!(row.cursor_blob.as_deref(), Some(blob.as_slice()));
+        }
+        // Restart: prune runs at open, the live session rehydrates with
+        // the acked blob byte-for-byte.
+        let st = open_state(home.path());
+        let s = st.session("sess-a");
+        assert_eq!(s.cursor_blob.as_deref(), Some(blob.as_slice()));
+        assert_eq!(st.restore_status("sess-a").unwrap(), RestoreStatus::Live);
     }
 }

@@ -18,7 +18,10 @@ pub mod schema;
 
 use std::path::{Path, PathBuf};
 
-pub use bus::{AckState, Bus, Event, EventClass, NewEvent, EVENT_BODY_MAX, EVENT_CLASSES};
+pub use bus::{
+    matches, merge_pages, AckState, Bus, Cursor, Event, EventClass, NewEvent, SourcedEvent,
+    EVENT_BODY_MAX, EVENT_CLASSES,
+};
 pub use catalog::{BrainEntry, Catalog, ScanReport};
 pub use collections::{
     CollectionInfo, CollectionSchema, Collections, Document, FieldKind, FieldSpec, Filter,

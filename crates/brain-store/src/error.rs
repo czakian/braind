@@ -83,6 +83,26 @@ pub enum StoreError {
     #[error("invalid timestamp {0:?}: expected RFC 3339")]
     InvalidTimestamp(String),
 
+    #[error("invalid delivery cursor: {0}")]
+    InvalidCursor(String),
+
+    #[error("event not found: {0}")]
+    EventNotFound(String),
+
+    #[error(
+        "ack gap for source {source_brain}: event {event_id} is at seq {found}, \
+         but seq {expected} is still unacked (nothing advanced)"
+    )]
+    AckGap {
+        source_brain: String,
+        event_id: String,
+        expected: i64,
+        found: i64,
+    },
+
+    #[error("ack refused: {0}")]
+    AckRefused(String),
+
     #[error(
         "ambiguous source name for partition {path}: multiple plausible brains roots give \
          {candidates:?}; open with Partition::open_in under a known brains root or call \

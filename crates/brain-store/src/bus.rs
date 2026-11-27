@@ -9,11 +9,22 @@
 //! Scope (E1): append/read store API only. Cursor encoding and ack
 //! semantics are E2, outbox writes/publisher are E3, rate caps,
 //! archive movement and resync are E4/E5.
+//!
+//! E2 (item 25): this module is the SINGLE semantics owner of the
+//! opaque delivery cursor (blob v1) and of ack advancement. The
+//! daemon stores the blob verbatim in `Session.cursor_blob` and must
+//! never grow a second ack rule: its `EventSource::ack` resolves ids
+//! to [`SourcedEvent`]s and defers to [`Cursor::advance`] /
+//! [`Bus::ack_presented`] here. Received/preview/delivery never
+//! advance a cursor; only an explicit ack of previously received
+//! event_ids does, contiguously per source.
 
-use brain_core::BrainName;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use brain_core::{BrainName, NameSpec};
 use chrono::{DateTime, Datelike, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, StoreError};
 use crate::partition::Partition;
@@ -112,6 +123,230 @@ impl AckState {
                 })
             }
         })
+    }
+}
+
+/// An event plus the brain that sourced it — the unit every
+/// multi-source operation (matching, merging, acking) works on. The
+/// source is the partition's CANONICAL name (§2): the same spelling
+/// a [`Cursor`] keys its positions by, so a cursor stays meaningful
+/// when the partition is copied to another host.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SourcedEvent {
+    pub source: BrainName,
+    pub event: Event,
+}
+
+impl SourcedEvent {
+    /// Does subscription `spec` cover this event (source or any tag)?
+    pub fn matches(&self, spec: &NameSpec) -> bool {
+        matches(spec, &self.source, &self.event.tags)
+    }
+
+    pub fn matches_any(&self, specs: &[NameSpec]) -> bool {
+        specs.iter().any(|s| self.matches(s))
+    }
+}
+
+/// Single-namespace subscription matching (frozen): an event matches
+/// iff its SOURCE brain is covered by `spec` OR any of its tags,
+/// read as a brain/topic path in the same namespace, is covered.
+/// Spelling is preserved exactly — a bare brain is exact, a trailing
+/// slash is the subtree ([`NameSpec::covers`]); no local/canonical
+/// aliasing happens here, callers pass one consistent spelling.
+pub fn matches(spec: &NameSpec, source: &BrainName, tags: &[String]) -> bool {
+    spec.covers(source)
+        || tags
+            .iter()
+            .any(|t| BrainName::parse(t).is_ok_and(|n| spec.covers(&n)))
+}
+
+/// Merge per-source pages into one delivery page: ordered by
+/// `(source, seq)` — per-source total order only, no cross-source
+/// order is invented — with overlap deduped by `event_id` (the same
+/// logical event reached via its source and via a tag page appears
+/// once). Same-id entries are assumed identical (they came from the
+/// store); the first after sorting wins.
+pub fn merge_pages(pages: Vec<Vec<SourcedEvent>>) -> Vec<SourcedEvent> {
+    let mut all: Vec<SourcedEvent> = pages.into_iter().flatten().collect();
+    all.sort_by(|a, b| {
+        a.source
+            .cmp(&b.source)
+            .then(a.event.seq.cmp(&b.event.seq))
+            .then(a.event.event_id.cmp(&b.event.event_id))
+    });
+    let mut seen: HashSet<String> = HashSet::new();
+    all.retain(|e| seen.insert(e.event.event_id.clone()));
+    all
+}
+
+/// The opaque multi-source delivery cursor (E2): INDEPENDENT
+/// per-source positions, each the last PRESENTED (acked) `seq` for
+/// that source. Blob v1 (frozen) is the JSON
+/// `{"v":1,"pos":{"<canonical brain name>":<seq>}}` — decoded ONLY
+/// here; the daemon carries the bytes verbatim. A corrupt or
+/// foreign-version blob refuses loudly ([`StoreError::InvalidCursor`]):
+/// never a silent reset, which would redeliver the whole log as if
+/// nothing had ever been acked — or worse, be mistaken for one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cursor {
+    pos: BTreeMap<BrainName, i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CursorBlob {
+    v: u64,
+    pos: BTreeMap<String, i64>,
+}
+
+const CURSOR_BLOB_VERSION: u64 = 1;
+
+impl Cursor {
+    pub fn new() -> Self {
+        Cursor::default()
+    }
+
+    /// Build from explicit positions (resync/tests): every seq must
+    /// be non-negative (0 = nothing presented yet).
+    pub fn from_positions(pos: BTreeMap<BrainName, i64>) -> Result<Self> {
+        for (name, seq) in &pos {
+            if *seq < 0 {
+                return Err(StoreError::InvalidCursor(format!(
+                    "negative position {seq} for source {name}"
+                )));
+            }
+        }
+        Ok(Cursor { pos })
+    }
+
+    pub fn decode(blob: &[u8]) -> Result<Self> {
+        let parsed: CursorBlob = serde_json::from_slice(blob)
+            .map_err(|e| StoreError::InvalidCursor(format!("not a v1 cursor blob: {e}")))?;
+        if parsed.v != CURSOR_BLOB_VERSION {
+            return Err(StoreError::InvalidCursor(format!(
+                "unsupported cursor version {} (this build reads v{CURSOR_BLOB_VERSION}); \
+                 rebuild the session cursor",
+                parsed.v
+            )));
+        }
+        let mut pos = BTreeMap::new();
+        for (name, seq) in parsed.pos {
+            let name = BrainName::parse(&name).map_err(|_| {
+                StoreError::InvalidCursor(format!("invalid source name {name:?} in cursor blob"))
+            })?;
+            if seq < 0 {
+                return Err(StoreError::InvalidCursor(format!(
+                    "negative position {seq} for source {name}"
+                )));
+            }
+            pos.insert(name, seq);
+        }
+        Ok(Cursor { pos })
+    }
+
+    /// `None` (a session that never acked) is the empty cursor.
+    pub fn decode_opt(blob: Option<&[u8]>) -> Result<Self> {
+        match blob {
+            None => Ok(Cursor::new()),
+            Some(b) => Cursor::decode(b),
+        }
+    }
+
+    /// Blob v1 bytes; keys sorted (BTreeMap) so equal cursors encode
+    /// byte-equal.
+    pub fn encode(&self) -> Vec<u8> {
+        let blob = CursorBlob {
+            v: CURSOR_BLOB_VERSION,
+            pos: self
+                .pos
+                .iter()
+                .map(|(n, s)| (n.as_str().to_string(), *s))
+                .collect(),
+        };
+        serde_json::to_vec(&blob).expect("a v1 cursor blob always serializes")
+    }
+
+    /// Last presented `seq` for `source`, 0 when it has no position.
+    pub fn position(&self, source: &BrainName) -> i64 {
+        self.pos.get(source).copied().unwrap_or(0)
+    }
+
+    pub fn positions(&self) -> &BTreeMap<BrainName, i64> {
+        &self.pos
+    }
+
+    /// THE ack rule (single semantics owner): the cursor advances
+    /// only across `acked`, CONTIGUOUSLY per source. Per source the
+    /// acked seqs beyond its position must form exactly
+    /// `pos+1, pos+2, …` — any gap refuses with [`StoreError::AckGap`]
+    /// and NOTHING advances (the input is untouched; a new cursor is
+    /// returned on success). Seqs at or below the position are an
+    /// idempotent re-ack (the ack's own crash-retry): the position
+    /// invariant already proves they were presented. A repeated
+    /// event_id dedupes; the same id at two positions, or two ids at
+    /// one (source, seq), is a crossed identity and refuses.
+    pub fn advance(&self, acked: &[SourcedEvent]) -> Result<Cursor> {
+        let mut by_id: HashMap<&str, (&BrainName, i64)> = HashMap::new();
+        let mut by_slot: HashSet<(&BrainName, i64)> = HashSet::new();
+        let mut per_source: BTreeMap<&BrainName, Vec<(i64, &str)>> = BTreeMap::new();
+        for e in acked {
+            let id = e.event.event_id.as_str();
+            let slot = (&e.source, e.event.seq);
+            if e.event.seq < 1 {
+                return Err(StoreError::AckRefused(format!(
+                    "event {id} has non-positive seq {}",
+                    e.event.seq
+                )));
+            }
+            match by_id.insert(id, slot) {
+                Some(prev) if prev != slot => {
+                    return Err(StoreError::AckRefused(format!(
+                        "event {id} acked at two positions ({} seq {}, {} seq {})",
+                        prev.0, prev.1, slot.0, slot.1
+                    )));
+                }
+                Some(_) => continue, // the same (id, source, seq) repeated
+                None => {}
+            }
+            if !by_slot.insert(slot) {
+                return Err(StoreError::AckRefused(format!(
+                    "two event ids acked at {} seq {}",
+                    slot.0, slot.1
+                )));
+            }
+            per_source
+                .entry(&e.source)
+                .or_default()
+                .push((e.event.seq, id));
+        }
+        let mut next = self.clone();
+        for (source, mut run) in per_source {
+            run.sort_unstable();
+            let pos = self.position(source);
+            let mut expected = pos + 1;
+            for (seq, id) in run {
+                if seq < expected {
+                    // At/below the old position (a re-ack) — the
+                    // duplicate-seq case refused above.
+                    debug_assert!(seq <= pos);
+                    continue;
+                }
+                if seq > expected {
+                    return Err(StoreError::AckGap {
+                        source_brain: source.as_str().to_string(),
+                        event_id: id.to_string(),
+                        expected,
+                        found: seq,
+                    });
+                }
+                expected += 1;
+            }
+            if expected > pos + 1 {
+                next.pos.insert(source.clone(), expected - 1);
+            }
+        }
+        Ok(next)
     }
 }
 
@@ -279,6 +514,45 @@ fn get_by_source_any(conn: &Connection, source_event_id: &str) -> Result<Option<
             source_event_id,
         ),
     }
+}
+
+/// Resolve ack ids against ONE source inside `conn` (a transaction):
+/// every id is strictly canonicalized and must exist live-or-archive
+/// here — a miss is unknown/foreign ([`StoreError::EventNotFound`])
+/// and the caller writes nothing.
+fn resolve_in(
+    conn: &Connection,
+    source: &BrainName,
+    event_ids: &[&str],
+) -> Result<(Vec<SourcedEvent>, Vec<String>)> {
+    let mut resolved = Vec::with_capacity(event_ids.len());
+    let mut canon_ids = Vec::with_capacity(event_ids.len());
+    for raw in event_ids {
+        let id = canonical_event_id(raw)?;
+        let event = get_any(conn, &id)?.ok_or_else(|| StoreError::EventNotFound(id.clone()))?;
+        canon_ids.push(id);
+        resolved.push(SourcedEvent {
+            source: source.clone(),
+            event,
+        });
+    }
+    Ok((resolved, canon_ids))
+}
+
+fn write_ack_rows(
+    conn: &Connection,
+    agent_id: &str,
+    event_ids: &[String],
+    state: AckState,
+) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    let mut put = conn.prepare(
+        "INSERT OR IGNORE INTO bus_acks (event_id, agent_id, state, at) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for id in event_ids {
+        put.execute(params![id, agent_id, state.as_str(), now])?;
+    }
+    Ok(())
 }
 
 /// The exact-plane event log of one partition, borrowing the
@@ -487,6 +761,113 @@ impl Bus<'_> {
         Ok(conn.query_row("SELECT COUNT(*) FROM bus_events", [], |r| {
             r.get::<_, i64>(0)
         })? as usize)
+    }
+
+    /// This partition's canonical source name (§2): the authoritative
+    /// local name under its manifest origin — the spelling
+    /// [`SourcedEvent::source`] and [`Cursor`] positions use. Fails
+    /// closed exactly like a tagged append when the source is
+    /// ambiguous or untied: a cursor keyed by a guessed name would
+    /// silently lose its position.
+    pub fn canonical_source(&self) -> Result<BrainName> {
+        let own = self.p.source_name()?;
+        let manifest = self.p.manifest()?;
+        Ok(own.canonical(&manifest.origin)?)
+    }
+
+    /// [`Bus::get`] wrapped with this partition's canonical source.
+    pub fn sourced(&self, event_id: &str) -> Result<Option<SourcedEvent>> {
+        let source = self.canonical_source()?;
+        Ok(self
+            .get(event_id)?
+            .map(|event| SourcedEvent { source, event }))
+    }
+
+    /// The next delivery page for `cursor` from this source: events
+    /// after its position here, in per-source total order. Paging is
+    /// NOT presentation — the cursor is read, never moved, so a crash
+    /// before the ack redelivers exactly this page.
+    pub fn page_after(&self, cursor: &Cursor, limit: usize) -> Result<Vec<SourcedEvent>> {
+        let source = self.canonical_source()?;
+        Ok(self
+            .after(cursor.position(&source), limit)?
+            .into_iter()
+            .map(|event| SourcedEvent {
+                source: source.clone(),
+                event,
+            })
+            .collect())
+    }
+
+    /// The presented-ack for THIS source: resolve `event_ids` in this
+    /// partition (live or archive — a miss is unknown/foreign and
+    /// refuses), validate the batch against `cursor` with
+    /// [`Cursor::advance`], and only then write the `presented`
+    /// `bus_acks` rows, all in one transaction: a gapped or unknown
+    /// ack writes nothing and the returned-cursor question never
+    /// arises. The caller persists `next.encode()` (the daemon via
+    /// `ack_cursor`); a crash between the row write and that persist
+    /// simply redelivers, and the re-ack is idempotent.
+    ///
+    /// Multi-source acks: validate the WHOLE batch first with
+    /// `Cursor::advance` over every source's resolved events, then
+    /// settle each source with [`Bus::record_presented`] and persist
+    /// the advanced cursor — so one source's refusal cannot leave
+    /// another advanced.
+    pub fn ack_presented(
+        &self,
+        cursor: &Cursor,
+        agent_id: &str,
+        event_ids: &[&str],
+    ) -> Result<Cursor> {
+        self.p.check_writable()?;
+        let source = self.canonical_source()?;
+        let mut conn = self.p.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (resolved, canon_ids) = resolve_in(&tx, &source, event_ids)?;
+        let next = cursor.advance(&resolved)?;
+        write_ack_rows(&tx, agent_id, &canon_ids, AckState::Presented)?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    /// Write `presented` rows for already-validated ids of this
+    /// source (the multi-source settle step documented on
+    /// [`Bus::ack_presented`]). Existence is re-checked in the same
+    /// transaction: an unknown id refuses with nothing written.
+    pub fn record_presented(&self, agent_id: &str, event_ids: &[&str]) -> Result<()> {
+        self.p.check_writable()?;
+        let source = self.canonical_source()?;
+        let mut conn = self.p.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (_, canon_ids) = resolve_in(&tx, &source, event_ids)?;
+        write_ack_rows(&tx, agent_id, &canon_ids, AckState::Presented)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The read-ack: a SEPARATE `read` row (blocker/delegation read
+    /// tracking). It takes no cursor and can never move one — the
+    /// event keeps redelivering until a presented-ack settles it.
+    pub fn ack_read(&self, agent_id: &str, event_id: &str) -> Result<()> {
+        let canon = canonical_event_id(event_id)?;
+        if self.get(&canon)?.is_none() {
+            return Err(StoreError::EventNotFound(canon));
+        }
+        self.record_ack(&canon, agent_id, AckState::Read)
+    }
+
+    /// The ack states recorded for (event, agent), `presented` first.
+    pub fn acks(&self, event_id: &str, agent_id: &str) -> Result<Vec<AckState>> {
+        let conn = self.p.conn();
+        let mut stmt = conn.prepare(
+            "SELECT state FROM bus_acks WHERE event_id = ?1 AND agent_id = ?2 ORDER BY state",
+        )?;
+        let rows = stmt.query_map(params![lookup_id(event_id), agent_id], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let states: Vec<String> = rows.collect::<rusqlite::Result<_>>()?;
+        states.iter().map(|s| AckState::parse(s)).collect()
     }
 
     /// Minimal ack write for E2: record that `agent_id` reached
@@ -2858,5 +3239,417 @@ mod tests {
         ];
         let stored = p.bus().append(&ev).unwrap();
         assert_eq!(stored.tags, ["other-brain", "team/brains/sub/space"]);
+    }
+
+    // ---- E2 (item 25): cursor, matching, ack semantics ----
+
+    fn named_partition(dir: &tempfile::TempDir, name: &str) -> Partition {
+        let mut m = manifest();
+        m.brain = BrainName::parse(name).unwrap();
+        Partition::create(&dir.path().join(name), &m).unwrap()
+    }
+
+    fn ev_id(n: u32) -> String {
+        format!("01M8D00000000000000000{n:04}")
+    }
+
+    fn append_n(p: &Partition, base: u32, n: u32) -> Vec<Event> {
+        (0..n)
+            .map(|i| {
+                p.bus()
+                    .append(&NewEvent::new(
+                        ev_id(base + i),
+                        EventClass::Chat,
+                        format!("m{i}"),
+                    ))
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    fn sourced(source: &str, seq: i64, n: u32, tags: &[&str]) -> SourcedEvent {
+        SourcedEvent {
+            source: BrainName::parse(source).unwrap(),
+            event: Event {
+                seq,
+                event_id: ev_id(n),
+                source_event_id: None,
+                class: EventClass::Chat,
+                agent_id: None,
+                recipient_agent_id: None,
+                item_id: None,
+                reply_to: None,
+                body: "x".into(),
+                tags: tags.iter().map(|t| t.to_string()).collect(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                archived_at: None,
+            },
+        }
+    }
+
+    #[test]
+    fn cursor_blob_v1_exact_shape_and_round_trip() {
+        let mut pos = std::collections::BTreeMap::new();
+        pos.insert(BrainName::parse("tester/testhost/braind").unwrap(), 2i64);
+        pos.insert(BrainName::parse("tester/testhost/alpha").unwrap(), 1i64);
+        let cursor = Cursor::from_positions(pos).unwrap();
+        // Frozen blob v1: {"v":1,"pos":{"<canonical brain name>":<seq>}},
+        // keys sorted so equal cursors encode byte-equal.
+        assert_eq!(
+            cursor.encode(),
+            br#"{"v":1,"pos":{"tester/testhost/alpha":1,"tester/testhost/braind":2}}"#.to_vec()
+        );
+        let back = Cursor::decode(&cursor.encode()).unwrap();
+        assert_eq!(back, cursor);
+        assert_eq!(
+            back.position(&BrainName::parse("tester/testhost/alpha").unwrap()),
+            1
+        );
+        assert_eq!(
+            back.position(&BrainName::parse("tester/testhost/never-seen").unwrap()),
+            0,
+            "an unpositioned source reads from the beginning"
+        );
+        assert_eq!(Cursor::decode_opt(None).unwrap(), Cursor::new());
+        assert_eq!(Cursor::decode_opt(Some(&cursor.encode())).unwrap(), cursor);
+        // A negative position is not constructible either.
+        let mut bad = std::collections::BTreeMap::new();
+        bad.insert(BrainName::parse("alpha").unwrap(), -1i64);
+        assert!(matches!(
+            Cursor::from_positions(bad),
+            Err(StoreError::InvalidCursor(_))
+        ));
+    }
+
+    // (e) corrupt / foreign-version blobs are loud, never a silent reset.
+    #[test]
+    fn cursor_decode_refuses_corrupt_and_foreign_blobs() {
+        for blob in [
+            &b""[..],
+            b"not json",
+            br#"{"v":99,"pos":{}}"#,
+            br#"{"v":0,"pos":{}}"#,
+            br#"{"pos":{}}"#,
+            br#"{"v":1}"#,
+            br#"{"v":1,"pos":{"Bad Name":1}}"#,
+            br#"{"v":1,"pos":{"alpha":-1}}"#,
+            br#"{"v":1,"pos":{"alpha":1.5}}"#,
+            br#"{"v":1,"pos":{"alpha":"3"}}"#,
+            br#"{"v":1,"pos":{},"extra":true}"#,
+            br#"[{"v":1}]"#,
+        ] {
+            let err = Cursor::decode(blob).unwrap_err();
+            assert!(
+                matches!(err, StoreError::InvalidCursor(_)),
+                "{blob:?} must refuse as InvalidCursor, got {err}"
+            );
+        }
+    }
+
+    // (d) exact vs trailing-slash matching, source OR tag, spelling kept.
+    #[test]
+    fn subscription_matching_is_source_or_tag_with_exact_spelling() {
+        // The 737_sim/overhead case: source matches nothing 737_sim,
+        // the TAG carries it.
+        let ev = sourced("space", 1, 1, &["737_sim/overhead"]);
+        let spec = |s: &str| NameSpec::parse(s).unwrap();
+        assert!(ev.matches(&spec("space")), "source exact");
+        assert!(
+            !ev.matches(&spec("737_sim")),
+            "exact never covers a child tag"
+        );
+        assert!(
+            ev.matches(&spec("737_sim/")),
+            "prefix covers the tag subtree"
+        );
+        assert!(ev.matches(&spec("737_sim/overhead")), "tag exact");
+        assert!(!ev.matches(&spec("737_sim/over")), "no partial segment");
+        assert!(!ev.matches(&spec("737_simx/")), "segment-aware prefix");
+        assert!(!ev.matches(&spec("other/")));
+        assert!(ev.matches_any(&[spec("other/"), spec("737_sim/overhead")]));
+
+        // Source-side subtree: an event from team/space under `team/`.
+        let ev = sourced("team/space", 1, 2, &[]);
+        assert!(ev.matches(&spec("team/")));
+        assert!(!ev.matches(&spec("team")), "bare brain is exact");
+        assert!(ev.matches(&spec("team/space")));
+
+        // The free function is the same rule over raw parts.
+        assert!(matches(
+            &spec("737_sim/"),
+            &BrainName::parse("space").unwrap(),
+            &["737_sim/overhead".to_string()]
+        ));
+        assert!(!matches(
+            &spec("737_sim"),
+            &BrainName::parse("space").unwrap(),
+            &["737_sim/overhead".to_string()]
+        ));
+    }
+
+    #[test]
+    fn merge_pages_sorts_by_source_seq_and_dedupes_by_event_id() {
+        let a = vec![
+            sourced("team/alpha", 2, 12, &[]),
+            sourced("team/alpha", 1, 11, &[]),
+        ];
+        let b = vec![
+            sourced("team/beta", 1, 21, &[]),
+            sourced("team/alpha", 1, 11, &[]), // overlap: same logical event
+        ];
+        let merged = merge_pages(vec![a, b]);
+        let keys: Vec<(String, i64)> = merged
+            .iter()
+            .map(|e| (e.source.as_str().to_string(), e.event.seq))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("team/alpha".to_string(), 1),
+                ("team/alpha".to_string(), 2),
+                ("team/beta".to_string(), 1),
+            ],
+            "per-source total order only; overlap appears once"
+        );
+    }
+
+    // (a) two spaces interleaved under one spanning prefix: paging +
+    // acking through the cursor delivers each logical event once, in
+    // per-source order, with no skip at page splits.
+    #[test]
+    fn two_source_interleave_pages_without_skip_or_dup() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let alpha = named_partition(&dir_a, "team/alpha");
+        let beta = named_partition(&dir_b, "team/beta");
+        // Interleaved publication: a1 b1 a2 b2 … (per-source seqs are
+        // independent; only per-source order is meaningful).
+        let mut want_a = Vec::new();
+        let mut want_b = Vec::new();
+        for i in 0..5u32 {
+            want_a.push(
+                alpha
+                    .bus()
+                    .append(&NewEvent::new(ev_id(100 + i), EventClass::Chat, "a"))
+                    .unwrap()
+                    .event_id,
+            );
+            if i < 3 {
+                want_b.push(
+                    beta.bus()
+                        .append(&NewEvent::new(ev_id(200 + i), EventClass::Chat, "b"))
+                        .unwrap()
+                        .event_id,
+                );
+            }
+        }
+        let sub = NameSpec::parse("tester/testhost/team/").unwrap();
+        let mut cursor = Cursor::new();
+        let mut got_a: Vec<String> = Vec::new();
+        let mut got_b: Vec<String> = Vec::new();
+        loop {
+            let page = merge_pages(vec![
+                alpha.bus().page_after(&cursor, 2).unwrap(),
+                beta.bus().page_after(&cursor, 2).unwrap(),
+                // Overlap: the same page seen through a tag query must
+                // not double-deliver.
+                alpha.bus().page_after(&cursor, 2).unwrap(),
+            ]);
+            let page: Vec<SourcedEvent> = page.into_iter().filter(|e| e.matches(&sub)).collect();
+            if page.is_empty() {
+                break;
+            }
+            // Paging alone never advances: only the acks below move it.
+            let before = cursor.encode();
+            for (p, got) in [(&alpha, &mut got_a), (&beta, &mut got_b)] {
+                let src = p.bus().canonical_source().unwrap();
+                let ids: Vec<&str> = page
+                    .iter()
+                    .filter(|e| e.source == src)
+                    .map(|e| e.event.event_id.as_str())
+                    .collect();
+                got.extend(ids.iter().map(|s| s.to_string()));
+                if !ids.is_empty() {
+                    cursor = p.bus().ack_presented(&cursor, "agent-a", &ids).unwrap();
+                }
+            }
+            assert_ne!(cursor.encode(), before, "the ack moved the cursor");
+        }
+        assert_eq!(got_a, want_a, "alpha: each once, in order, no skip");
+        assert_eq!(got_b, want_b, "beta: each once, in order, no skip");
+        assert_eq!(
+            cursor.position(&alpha.bus().canonical_source().unwrap()),
+            alpha.bus().head_seq().unwrap()
+        );
+        assert_eq!(
+            cursor.position(&beta.bus().canonical_source().unwrap()),
+            beta.bus().head_seq().unwrap()
+        );
+    }
+
+    // (b) ack advances only the acked source, only contiguously.
+    #[test]
+    fn ack_advances_contiguously_and_redelivery_follows_the_blob() {
+        let (_d, p) = partition();
+        let events = append_n(&p, 300, 5);
+        let ids: Vec<&str> = events.iter().map(|e| e.event_id.as_str()).collect();
+        let src = p.bus().canonical_source().unwrap();
+        // A foreign source's position rides along untouched.
+        let mut pos = std::collections::BTreeMap::new();
+        pos.insert(BrainName::parse("tester/testhost/other").unwrap(), 7i64);
+        let cursor = Cursor::from_positions(pos).unwrap();
+
+        let cursor = p
+            .bus()
+            .ack_presented(&cursor, "agent-a", &[ids[0], ids[1]])
+            .unwrap();
+        assert_eq!(cursor.position(&src), events[1].seq);
+        assert_eq!(
+            cursor.position(&BrainName::parse("tester/testhost/other").unwrap()),
+            7,
+            "only the acked source advances"
+        );
+        // Crash-before-presentation: whatever arrives later replays
+        // from the last ACKED blob, byte for byte.
+        let blob = cursor.encode();
+        let cursor = Cursor::decode(&blob).unwrap();
+
+        // Acking seq 5 while 3-4 are unacked refuses; nothing moves,
+        // and no 'presented' row lands for the refused batch.
+        let err = p
+            .bus()
+            .ack_presented(&cursor, "agent-a", &[ids[4]])
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::AckGap { expected, found, .. }
+                    if expected == events[2].seq && found == events[4].seq
+            ),
+            "{err}"
+        );
+        assert_eq!(cursor.position(&src), events[1].seq);
+        assert!(
+            p.bus().acks(ids[4], "agent-a").unwrap().is_empty(),
+            "a refused ack writes nothing"
+        );
+
+        // Redelivery after encode/decode returns exactly 3, 4, 5.
+        let page = p.bus().page_after(&cursor, 10).unwrap();
+        let seqs: Vec<i64> = page.iter().map(|e| e.event.seq).collect();
+        assert_eq!(seqs, [events[2].seq, events[3].seq, events[4].seq]);
+        assert!(page.iter().all(|e| e.source == src));
+
+        // Out-of-order ids in one batch ack as the contiguous run.
+        let cursor = p
+            .bus()
+            .ack_presented(&cursor, "agent-a", &[ids[4], ids[2], ids[3]])
+            .unwrap();
+        assert_eq!(cursor.position(&src), events[4].seq);
+        for id in &ids {
+            assert_eq!(
+                p.bus().acks(id, "agent-a").unwrap(),
+                [AckState::Presented],
+                "presented rows write in the ack step"
+            );
+        }
+        // Re-acking an already-acked batch is idempotent (the ack's
+        // own crash-retry): same cursor, still one presented row.
+        let again = p
+            .bus()
+            .ack_presented(&cursor, "agent-a", &[ids[2], ids[3], ids[4]])
+            .unwrap();
+        assert_eq!(again, cursor);
+        assert_eq!(
+            p.bus().acks(ids[4], "agent-a").unwrap(),
+            [AckState::Presented]
+        );
+        assert!(p.bus().page_after(&cursor, 10).unwrap().is_empty());
+    }
+
+    // (c) unknown / foreign acks refuse; read-ack never moves a cursor.
+    #[test]
+    fn unknown_and_foreign_acks_refuse_and_read_never_advances() {
+        let (_d, p) = partition();
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = named_partition(&other_dir, "elsewhere");
+        let mine = append_n(&p, 400, 2);
+        let foreign = append_n(&other, 500, 1);
+        let cursor = Cursor::new();
+
+        // A well-formed id this source never stored.
+        let err = p
+            .bus()
+            .ack_presented(&cursor, "agent-a", &[&ev_id(999)])
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::EventNotFound(ref id) if id == &ev_id(999)),
+            "{err}"
+        );
+        // Another source's event is foreign here.
+        let err = p
+            .bus()
+            .ack_presented(&cursor, "agent-a", &[foreign[0].event_id.as_str()])
+            .unwrap_err();
+        assert!(matches!(err, StoreError::EventNotFound(_)), "{err}");
+        // One unknown id poisons the whole batch: nothing advances.
+        let err = p
+            .bus()
+            .ack_presented(
+                &cursor,
+                "agent-a",
+                &[mine[0].event_id.as_str(), &ev_id(999)],
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::EventNotFound(_)), "{err}");
+        assert_eq!(cursor, Cursor::new());
+        assert!(p
+            .bus()
+            .acks(&mine[0].event_id, "agent-a")
+            .unwrap()
+            .is_empty());
+
+        // Read-ack: a SEPARATE 'read' row; the event still redelivers
+        // (the cursor never moved) and only a presented-ack settles it.
+        p.bus().ack_read("agent-a", &mine[0].event_id).unwrap();
+        assert_eq!(
+            p.bus().acks(&mine[0].event_id, "agent-a").unwrap(),
+            [AckState::Read]
+        );
+        let page = p.bus().page_after(&cursor, 10).unwrap();
+        assert_eq!(page.len(), 2, "read does not consume delivery");
+        let err = p.bus().ack_read("agent-a", &ev_id(999)).unwrap_err();
+        assert!(matches!(err, StoreError::EventNotFound(_)), "{err}");
+    }
+
+    // Pure advance is the single semantics owner: a multi-source batch
+    // validates whole-or-nothing before any store write exists.
+    #[test]
+    fn pure_advance_validates_a_multi_source_batch_atomically() {
+        let cursor = Cursor::new();
+        let batch = vec![
+            sourced("team/alpha", 1, 11, &[]),
+            sourced("team/beta", 2, 22, &[]), // beta skips its seq 1
+        ];
+        let err = cursor.advance(&batch).unwrap_err();
+        assert!(matches!(err, StoreError::AckGap { .. }), "{err}");
+        assert_eq!(cursor, Cursor::new(), "the input cursor is untouched");
+
+        let batch = vec![
+            sourced("team/beta", 1, 21, &[]),
+            sourced("team/alpha", 1, 11, &[]),
+            sourced("team/beta", 2, 22, &[]),
+            sourced("team/beta", 1, 21, &[]), // a repeat of one id dedupes
+        ];
+        let next = cursor.advance(&batch).unwrap();
+        assert_eq!(next.position(&BrainName::parse("team/alpha").unwrap()), 1);
+        assert_eq!(next.position(&BrainName::parse("team/beta").unwrap()), 2);
+        assert_eq!(cursor, Cursor::new(), "advance is pure");
+        // The same id at two positions is a crossed identity, not a run.
+        let crossed = vec![
+            sourced("team/alpha", 1, 11, &[]),
+            sourced("team/alpha", 2, 11, &[]),
+        ];
+        assert!(cursor.advance(&crossed).is_err());
     }
 }

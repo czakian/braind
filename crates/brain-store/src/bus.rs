@@ -331,21 +331,34 @@ impl Bus<'_> {
         // manifest name after a rename) and its canonical
         // origin-qualified form. Repeats dedupe. All validation
         // precedes the transaction, so a refusal leaves zero rows.
-        let manifest = self.p.manifest()?;
-        let own_brain = self.p.source_name()?;
-        let own_canonical = own_brain.canonical(&manifest.origin).ok();
-        let is_own = |tag: &str| {
-            tag == own_brain.as_str() || own_canonical.as_ref().is_some_and(|c| tag == c.as_str())
-        };
-        let mut tags: Vec<String> = Vec::new();
+        //
+        // Filtering needs the source name, so a TAGGED append on a
+        // handle whose source is ambiguous (plain `open` under
+        // several plausible brains roots) fails closed here —
+        // `source_name()` refuses rather than silently dropping a
+        // routing tag that merely spells like the wrong root's
+        // source. An untagged append stores no tag rows and needs
+        // no source, so it proceeds on such a handle.
         for tag in &new.tags {
             BrainName::parse(tag).map_err(|_| StoreError::UnknownVocab {
                 what: "event tag",
                 value: tag.clone(),
                 expected: "a brain/topic path (lowercase segments joined by /)",
             })?;
-            if !is_own(tag) && !tags.contains(tag) {
-                tags.push(tag.clone());
+        }
+        let mut tags: Vec<String> = Vec::new();
+        if !new.tags.is_empty() {
+            let manifest = self.p.manifest()?;
+            let own_brain = self.p.source_name()?;
+            let own_canonical = own_brain.canonical(&manifest.origin).ok();
+            let is_own = |tag: &str| {
+                tag == own_brain.as_str()
+                    || own_canonical.as_ref().is_some_and(|c| tag == c.as_str())
+            };
+            for tag in &new.tags {
+                if !is_own(tag) && !tags.contains(tag) {
+                    tags.push(tag.clone());
+                }
             }
         }
         self.p.check_writable()?;
@@ -1423,5 +1436,89 @@ mod tests {
             .append(&NewEvent::new(E4, EventClass::Chat, "unrelated"))
             .unwrap();
         assert_eq!(p.bus().count().unwrap(), 1);
+    }
+
+    // Turn-4: a brain name with a literal `brains` segment
+    // (`team/brains/space` at `brains/team/brains/space`) has TWO
+    // plausible brains roots from the path alone. The known-root
+    // forms (create_in/open_in) identify it exactly; a plain
+    // `open` of the same unchanged directory must NOT silently bind
+    // the nearest-root source `space` — a tagged append refuses
+    // until an explicit source is supplied, so the routing tag
+    // `space` is never dropped and no source spelling is stored.
+    #[test]
+    fn literal_brains_segment_plain_reopen_refuses_tagged_append_until_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let brains = dir.path().join("brains");
+        let mut m = manifest();
+        m.brain = BrainName::parse("team/brains/space").unwrap();
+        let text_tags = || {
+            vec![
+                "space".into(),
+                "team/brains/space".into(),
+                "tester/testhost/team/brains/space".into(),
+                "other-brain".into(),
+            ]
+        };
+
+        let p = Partition::create_in(&brains, &m).unwrap();
+        let path = brains.join("team").join("brains").join("space");
+        assert_eq!(p.dir(), path.as_path());
+        assert_eq!(p.source_name().unwrap().as_str(), "team/brains/space");
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "created");
+        ev.tags = text_tags();
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+        drop(p);
+
+        // Known-root reopen agrees exactly.
+        let p = Partition::open_in(&brains, &path).unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "team/brains/space");
+        let mut ev = NewEvent::new(E2, EventClass::Chat, "known root");
+        ev.tags = text_tags();
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+        drop(p);
+
+        // Plain reopen of the SAME unchanged partition: no silent
+        // `space` binding. Source resolution refuses, a tagged
+        // append refuses and writes nothing, an untagged append
+        // needs no source and still works.
+        let p = Partition::open(&path).unwrap();
+        let err = p.source_name().unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                StoreError::AmbiguousSourceName { candidates, .. }
+                    if candidates == &["team/brains/space".to_string(), "space".to_string()]
+            ),
+            "ambiguous source must refuse naming both candidates: {err}"
+        );
+        let count_before = p.bus().count().unwrap();
+        let head_before = p.bus().head_seq().unwrap();
+        let mut ev = NewEvent::new(E3, EventClass::Chat, "plain reopen");
+        ev.tags = text_tags();
+        let err = p.bus().append(&ev).unwrap_err();
+        assert!(
+            matches!(err, StoreError::AmbiguousSourceName { .. }),
+            "tagged append must fail closed on an ambiguous source: {err}"
+        );
+        assert_eq!(p.bus().count().unwrap(), count_before);
+        assert_eq!(p.bus().head_seq().unwrap(), head_before);
+        assert!(p.bus().get(E3).unwrap().is_none());
+        let untagged = p
+            .bus()
+            .append(&NewEvent::new(E3, EventClass::Chat, "untagged"))
+            .unwrap();
+        assert!(untagged.tags.is_empty());
+
+        // An explicit source on the same handle restores tagged
+        // appends with the correct implicit-source filtering.
+        p.set_source_name(BrainName::parse("team/brains/space").unwrap());
+        const E4: &str = "01M8D0000000000000000000E4";
+        let mut ev = NewEvent::new(E4, EventClass::Chat, "named");
+        ev.tags = text_tags();
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
     }
 }

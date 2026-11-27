@@ -83,6 +83,16 @@ pub enum StoreError {
     #[error("invalid timestamp {0:?}: expected RFC 3339")]
     InvalidTimestamp(String),
 
+    #[error(
+        "ambiguous source name for partition {path}: multiple plausible brains roots give \
+         {candidates:?}; open with Partition::open_in under a known brains root or call \
+         set_source_name before a tagged bus append"
+    )]
+    AmbiguousSourceName {
+        path: String,
+        candidates: Vec<String>,
+    },
+
     #[error("status conflict on item {id}: expected {expected:?}, is {actual:?}")]
     StatusConflict {
         id: i64,

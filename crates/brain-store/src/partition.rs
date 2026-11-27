@@ -46,15 +46,18 @@ fn brain_name_relative(brains_dir: &Path, dir: &Path) -> Option<BrainName> {
     BrainName::parse(&segs.join("/")).ok()
 }
 
-/// [`brain_name_relative`] for a caller that holds only the partition
-/// directory: the brains root is its NEAREST `brains/` ancestor. This
-/// is exact for every standard home layout — including an imported
-/// partition at `brains/<user>/<host>/<name>`, whose catalog name IS
-/// that origin-qualified path (§2). Only a brain name with a literal
-/// `brains` segment is ambiguous from the path alone; callers that
-/// know the root use [`Partition::open_in`] / `set_source_name`.
-/// `None` outside any `brains/` tree.
-fn catalog_relative_name(dir: &Path) -> Option<BrainName> {
+/// Every catalog name a caller holding only the partition directory
+/// could derive: one per `brains/` ancestor whose suffix parses as a
+/// brain name, outermost root first. An ordinary layout has exactly
+/// ONE — including an imported partition at
+/// `brains/<user>/<host>/<name>`, whose catalog name IS that
+/// origin-qualified path (§2) — and a directory outside any `brains/`
+/// tree has none. More than one is genuinely ambiguous from the path
+/// alone (a brain name with a literal `brains` segment, e.g.
+/// `team/brains/space` at `brains/team/brains/space`): no root may
+/// be chosen silently, so the caller must name the source through
+/// [`Partition::open_in`] / `set_source_name`.
+fn catalog_relative_candidates(dir: &Path) -> Vec<BrainName> {
     let comps: Vec<String> = dir
         .components()
         .filter_map(|c| match c {
@@ -62,17 +65,42 @@ fn catalog_relative_name(dir: &Path) -> Option<BrainName> {
             _ => None,
         })
         .collect();
-    // Nearest root first; an empty relative path (a brain literally
-    // named `brains`, or a trailing `brains` segment) is skipped for
-    // the next candidate up.
-    for (i, seg) in comps.iter().enumerate().rev() {
+    let mut candidates = Vec::new();
+    // An empty relative path (a brain literally named `brains`, or a
+    // trailing `brains` segment) names no partition and is skipped.
+    for (i, seg) in comps.iter().enumerate() {
         if seg == BRAINS_DIR_NAME && i + 1 < comps.len() {
             if let Ok(name) = BrainName::parse(&comps[i + 1..].join("/")) {
-                return Some(name);
+                candidates.push(name);
             }
         }
     }
-    None
+    candidates
+}
+
+/// What a partition handle knows about its own source name.
+#[derive(Debug, Clone, PartialEq)]
+enum SourceIdentity {
+    /// Recorded at create/open under a known or unambiguous root, or
+    /// supplied explicitly by a caller that knows it.
+    Known(BrainName),
+    /// Plain `open` found several plausible brains roots; an
+    /// explicit source is required before the name may be used.
+    Ambiguous(Vec<BrainName>),
+    /// Outside any `brains/` tree: `source_name()` falls back to the
+    /// directory tail / manifest, as before.
+    Unknown,
+}
+
+fn source_identity_for(dir: &Path) -> SourceIdentity {
+    let mut candidates = catalog_relative_candidates(dir).into_iter();
+    match (candidates.next(), candidates.next()) {
+        (None, _) => SourceIdentity::Unknown,
+        (Some(only), None) => SourceIdentity::Known(only),
+        (Some(first), Some(second)) => {
+            SourceIdentity::Ambiguous([first, second].into_iter().chain(candidates).collect())
+        }
+    }
 }
 
 /// Feedback outcomes — closed vocabulary (DESIGN-v1 §6).
@@ -219,7 +247,7 @@ pub struct Partition {
     /// full catalog-relative directory path under a `brains/` root)
     /// or supplied later by a caller that knows it — see
     /// [`Partition::source_name`].
-    source_name: Mutex<Option<BrainName>>,
+    source_name: Mutex<SourceIdentity>,
 }
 
 /// The read-only connection: refuses every statement but SELECT at the
@@ -374,7 +402,7 @@ impl Partition {
             poisoned: std::sync::atomic::AtomicBool::new(false),
             // At creation the manifest name IS the directory name
             // (the daemon creates at brains/<name>).
-            source_name: Mutex::new(Some(manifest.brain.clone())),
+            source_name: Mutex::new(SourceIdentity::Known(manifest.brain.clone())),
         };
         p.write_manifest(manifest)?;
         // A freshly created partition is, definitionally, on the current
@@ -411,9 +439,11 @@ impl Partition {
             // is the authoritative source name (the catalog identity),
             // recorded at open — never inferred from the manifest
             // name's depth, which a depth-changing rename-by-mv makes
-            // stale. Outside a `brains/` tree this is `None` and
-            // `source_name()` falls back as before.
-            source_name: Mutex::new(catalog_relative_name(dir)),
+            // stale. When several `brains/` ancestors each yield a
+            // plausible name the identity stays Ambiguous (never the
+            // nearest root silently); outside a `brains/` tree it is
+            // Unknown and `source_name()` falls back as before.
+            source_name: Mutex::new(source_identity_for(dir)),
         };
         p.manifest()?; // validate completeness on open — refuse a hollow partition loudly
         Ok(p)
@@ -423,8 +453,10 @@ impl Partition {
     /// catalog-relative name (`dir` under `brains_dir`, every segment)
     /// as its authoritative source name. Refuses a directory that is
     /// not an addressable partition path under that root. This is the
-    /// unambiguous form of the brains-relative identity [`Partition::open`]
-    /// derives from the nearest `brains/` ancestor.
+    /// authoritative form of the brains-relative identity: it stays
+    /// exact even when the name itself contains a literal `brains`
+    /// segment, where plain [`Partition::open`] cannot tell which
+    /// `brains/` ancestor is the root and refuses to guess.
     pub fn open_in(brains_dir: &Path, dir: &Path) -> Result<Self> {
         let name = brain_name_relative(brains_dir, dir).ok_or_else(|| {
             StoreError::NotAPartition(format!(
@@ -449,7 +481,7 @@ impl Partition {
     /// store itself already records the same identity at
     /// [`Partition::open`] / [`Partition::open_in`] / create time.
     pub fn set_source_name(&self, name: BrainName) {
-        *self.source_name.lock().unwrap() = Some(name);
+        *self.source_name.lock().unwrap() = SourceIdentity::Known(name);
     }
 
     /// The authoritative name of THIS partition as a source (what its
@@ -465,9 +497,22 @@ impl Partition {
     ///    directory's trailing segments (as many as the manifest name
     ///    has, so a same-depth rename is seen);
     /// 3. the manifest name, when no directory tail parses.
+    ///
+    /// A plain [`Partition::open`] that found several plausible
+    /// brains roots has NO source name to return: it refuses with
+    /// [`StoreError::AmbiguousSourceName`] until [`Partition::open_in`]
+    /// or [`Partition::set_source_name`] supplies the explicit name,
+    /// rather than silently binding one root's spelling.
     pub fn source_name(&self) -> Result<BrainName> {
-        if let Some(name) = self.source_name.lock().unwrap().clone() {
-            return Ok(name);
+        match self.source_name.lock().unwrap().clone() {
+            SourceIdentity::Known(name) => return Ok(name),
+            SourceIdentity::Ambiguous(candidates) => {
+                return Err(StoreError::AmbiguousSourceName {
+                    path: self.dir.display().to_string(),
+                    candidates: candidates.iter().map(|c| c.as_str().to_string()).collect(),
+                });
+            }
+            SourceIdentity::Unknown => {}
         }
         let manifest = self.manifest()?;
         let depth = manifest.brain.as_str().split('/').count();

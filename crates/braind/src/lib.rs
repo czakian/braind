@@ -4,6 +4,7 @@
 //! so killing it at any moment loses nothing.
 
 pub mod bridge;
+pub mod bus;
 pub mod client;
 pub mod config;
 pub mod corpus;

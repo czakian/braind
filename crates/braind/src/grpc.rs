@@ -14,6 +14,11 @@
 //! never truncated. Only the final chunk carries the
 //! [`TerminalEnvelope`]; a stream ending without one is no result
 //! (mid-stream failure), never a partial success.
+//!
+//! T3a (item 23) adds — additively, same service — the bidi
+//! `Session` stream's frame types and their [`crate::bus`] mapping.
+//! The RPC itself returns UNIMPLEMENTED in this slice; the daemon
+//! stream service is T3b.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -33,6 +38,75 @@ pub mod pb {
 
 pub use pb::{ReplyChunk, TerminalEnvelope, VerbRequest};
 pub use tonic::{Code, Request};
+
+// T3a Session-stream wire types (generated; re-exported so T3b/T3c
+// name one surface). The enum is `WireEventClass` here so it can
+// never be confused with the domain `bus::EventClass`.
+pub use pb::{
+    AckFrame, ClassCount, ClientFrame, DigestFrame, EventFrame, HeartbeatFrame, ReadFrame,
+    RegisterFrame, RegisteredFrame, ResyncFrame, ServerFrame, SubscribeFrame, UnsubscribeFrame,
+};
+pub use pb::{EventClass as WireEventClass, RestoreStatus as WireRestoreStatus};
+
+use crate::bus::{BusError, BusEvent, EventClass};
+use crate::state::RestoreStatus;
+
+/// Map a wire class onto the closed domain list. UNSPECIFIED and
+/// unknown values refuse (`bus::BusError::UnknownClass`) — never a
+/// default `chat`.
+pub fn event_class_from_wire(class: WireEventClass) -> Result<EventClass, BusError> {
+    EventClass::from_wire_value(class as i32)
+}
+
+/// The wire class for a domain class.
+pub fn event_class_to_wire(class: EventClass) -> WireEventClass {
+    WireEventClass::try_from(class.to_wire_value())
+        .expect("domain EventClass values are the wire enum's values 1..=6")
+}
+
+/// Registry restore state -> wire (NeverSeen=fresh, Expired=
+/// expired_rebuild; see item 30's Register mapping).
+pub fn restore_status_to_wire(status: RestoreStatus) -> WireRestoreStatus {
+    match status {
+        RestoreStatus::NeverSeen => WireRestoreStatus::Fresh,
+        RestoreStatus::Live => WireRestoreStatus::Live,
+        RestoreStatus::Expired => WireRestoreStatus::ExpiredRebuild,
+    }
+}
+
+/// One domain event as its `ServerFrame::Event` (preview already
+/// bounded by `bus::EventPreview`; the payload rides `follow_ref`).
+pub fn bus_event_frame(event: &BusEvent) -> ServerFrame {
+    ServerFrame {
+        frame: Some(pb::server_frame::Frame::Event(EventFrame {
+            event_id: event.event_id.clone(),
+            class: event_class_to_wire(event.class) as i32,
+            tag: event.tag.clone(),
+            preview: event.preview.text.clone(),
+            preview_truncated: event.preview.truncated,
+            follow_ref: event.follow_ref.clone(),
+            at: event.at.clone(),
+        })),
+    }
+}
+
+/// A wire `EventFrame` back to the domain event. An unspecified/
+/// unknown class refuses.
+pub fn bus_event_from_frame(frame: &EventFrame) -> Result<BusEvent, BusError> {
+    let class =
+        WireEventClass::try_from(frame.class).map_err(|_| BusError::UnknownClass(frame.class))?;
+    Ok(BusEvent {
+        event_id: frame.event_id.clone(),
+        class: event_class_from_wire(class)?,
+        tag: frame.tag.clone(),
+        preview: crate::bus::EventPreview {
+            text: frame.preview.clone(),
+            truncated: frame.preview_truncated,
+        },
+        follow_ref: frame.follow_ref.clone(),
+        at: frame.at.clone(),
+    })
+}
 
 /// The generated client over a plain HTTP/2 channel.
 pub type Client = pb::braind_client::BraindClient<tonic::transport::Channel>;
@@ -318,6 +392,7 @@ struct BraindService {
 }
 
 type ReplyStream = Pin<Box<dyn Stream<Item = Result<ReplyChunk, Status>> + Send>>;
+type FrameStream = Pin<Box<dyn Stream<Item = Result<ServerFrame, Status>> + Send>>;
 
 impl BraindService {
     /// One verb, whichever RPC named it: parse `args_json` (malformed
@@ -467,6 +542,20 @@ impl pb::braind_server::Braind for BraindService {
     ) -> Result<Response<Self::QueryStream>, Status> {
         self.verb("query", request).await
     }
+
+    // T3a freezes this RPC's wire only. The register/replay/fanout
+    // service is T3b (item 30) over `crate::bus::EventSource`;
+    // until it lands the stream refuses loudly rather than
+    // accepting frames nothing consumes.
+    type SessionStream = FrameStream;
+    async fn session(
+        &self,
+        _request: Request<tonic::Streaming<ClientFrame>>,
+    ) -> Result<Response<Self::SessionStream>, Status> {
+        Err(Status::unimplemented(
+            "Session stream service lands in T3b (plan/braind-next item 30)",
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -599,5 +688,144 @@ mod tests {
             terminal: None,
         };
         assert!(receiver.push(&extra).is_err());
+    }
+
+    /// T3a: EVERY ClientFrame/ServerFrame variant prost round-trips
+    /// byte-identical through encode/decode.
+    #[test]
+    fn every_session_frame_variant_round_trips() {
+        use pb::{client_frame, server_frame};
+        use prost::Message as _;
+
+        let clients = vec![
+            ClientFrame {
+                frame: Some(client_frame::Frame::Register(RegisterFrame {
+                    session_id: "s1".into(),
+                    harness: "muse".into(),
+                    model: "m".into(),
+                    harness_session: "hs".into(),
+                    cwd: "/w".into(),
+                    persona: "p".into(),
+                    parent_agent_id: "a0".into(),
+                    subscriptions: vec!["bus/".into(), "braind".into()],
+                    cursor: vec![1, 2, 3],
+                })),
+            },
+            ClientFrame {
+                frame: Some(client_frame::Frame::Ack(AckFrame {
+                    event_ids: vec!["e1".into(), "e2".into()],
+                })),
+            },
+            ClientFrame {
+                frame: Some(client_frame::Frame::Read(ReadFrame {
+                    event_ids: vec!["e2".into()],
+                })),
+            },
+            ClientFrame {
+                frame: Some(client_frame::Frame::Subscribe(SubscribeFrame {
+                    prefixes: vec!["plan/".into()],
+                })),
+            },
+            ClientFrame {
+                frame: Some(client_frame::Frame::Unsubscribe(UnsubscribeFrame {
+                    prefixes: vec!["plan/".into()],
+                })),
+            },
+            ClientFrame {
+                frame: Some(client_frame::Frame::Heartbeat(HeartbeatFrame {})),
+            },
+        ];
+        for frame in &clients {
+            let bytes = frame.encode_to_vec();
+            assert_eq!(&ClientFrame::decode(bytes.as_slice()).unwrap(), frame);
+        }
+
+        let servers = vec![
+            ServerFrame {
+                frame: Some(server_frame::Frame::Registered(RegisteredFrame {
+                    agent_id: "a1".into(),
+                    restore_status: WireRestoreStatus::ExpiredRebuild as i32,
+                    cursor: vec![9],
+                })),
+            },
+            ServerFrame {
+                frame: Some(server_frame::Frame::Event(EventFrame {
+                    event_id: "e1".into(),
+                    class: WireEventClass::Blocker as i32,
+                    tag: "bus/".into(),
+                    preview: "stuck".into(),
+                    preview_truncated: true,
+                    follow_ref: "space:events:e1".into(),
+                    at: "2026-11-27T00:00:00Z".into(),
+                })),
+            },
+            ServerFrame {
+                frame: Some(server_frame::Frame::Resync(ResyncFrame {
+                    reason: "cursor pre-window".into(),
+                    cursor: vec![7],
+                })),
+            },
+            ServerFrame {
+                frame: Some(server_frame::Frame::Digest(DigestFrame {
+                    counts: vec![ClassCount {
+                        class: WireEventClass::Chat as i32,
+                        count: 3,
+                    }],
+                    oldest_unacked_event_ids: vec!["e1".into()],
+                    truncated: true,
+                })),
+            },
+        ];
+        for frame in &servers {
+            let bytes = frame.encode_to_vec();
+            assert_eq!(&ServerFrame::decode(bytes.as_slice()).unwrap(), frame);
+        }
+    }
+
+    /// T3a: domain<->wire event mapping round-trips, and an
+    /// unspecified/unknown class REFUSES — never defaults to chat.
+    #[test]
+    fn bus_event_wire_mapping_refuses_unknown_class() {
+        let event = BusEvent {
+            event_id: "e9".into(),
+            class: EventClass::Delegation,
+            tag: "plan/".into(),
+            preview: crate::bus::EventPreview::new("do the thing"),
+            follow_ref: "space:items:9".into(),
+            at: "2026-11-27T00:00:00Z".into(),
+        };
+        let frame = bus_event_frame(&event);
+        let pb::server_frame::Frame::Event(wire) = frame.frame.unwrap() else {
+            panic!("expected Event frame");
+        };
+        assert_eq!(bus_event_from_frame(&wire).unwrap(), event);
+
+        for bad in [WireEventClass::Unspecified as i32, 999] {
+            let mut wire = wire.clone();
+            wire.class = bad;
+            assert_eq!(
+                bus_event_from_frame(&wire),
+                Err(BusError::UnknownClass(bad)),
+                "class {bad} must refuse, not become chat"
+            );
+        }
+    }
+
+    /// T3a: restore mapping matches state::RestoreStatus semantics
+    /// (NeverSeen=fresh, Expired=expired_rebuild).
+    #[test]
+    fn restore_status_wire_mapping() {
+        assert_eq!(
+            restore_status_to_wire(RestoreStatus::NeverSeen),
+            WireRestoreStatus::Fresh
+        );
+        assert_eq!(
+            restore_status_to_wire(RestoreStatus::Live),
+            WireRestoreStatus::Live
+        );
+        assert_eq!(
+            restore_status_to_wire(RestoreStatus::Expired),
+            WireRestoreStatus::ExpiredRebuild
+        );
     }
 }

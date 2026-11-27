@@ -51,6 +51,136 @@ message ReplyChunk {
   TerminalEnvelope terminal = 3;
 }
 
+// T3a (plan/braind-next item 23): the ONE bidi Session stream beside
+// the verb RPCs, same service/channel (bus contract: one logical
+// session). ADDITIVE ONLY — everything above stays byte-unchanged.
+// This slice freezes the wire + the daemon EventSource seam; the
+// daemon stream service (register/replay/fanout) is T3b.
+//
+// The closed event-class list (frozen, one list). 0 is unspecified so
+// an absent/unknown value is REFUSABLE, never a silent `chat`.
+enum EventClass {
+  EVENT_CLASS_UNSPECIFIED = 0;
+  EVENT_CLASS_CHAT = 1;
+  EVENT_CLASS_BLOCKER = 2;
+  EVENT_CLASS_OWNER_QUESTION = 3;
+  EVENT_CLASS_DELEGATION = 4;
+  EVENT_CLASS_COMPLETION = 5;
+  EVENT_CLASS_PRESENCE_DELTA = 6;
+}
+
+// How a (re-)registration stands against the durable registry,
+// mirroring state::RestoreStatus (NeverSeen=fresh, Expired=
+// expired_rebuild). 0 is unspecified/refusable.
+enum RestoreStatus {
+  RESTORE_STATUS_UNSPECIFIED = 0;
+  RESTORE_STATUS_FRESH = 1;
+  RESTORE_STATUS_LIVE = 2;
+  RESTORE_STATUS_EXPIRED_REBUILD = 3;
+}
+
+// First frame on the stream. Labels are self-described provenance
+// (trusted-local, no issuers/grants), mirroring the R1 agents row;
+// empty means absent. `cursor` is the opaque multi-source replay
+// cursor (format owned by epic 8); empty means no prior cursor.
+message RegisterFrame {
+  string session_id = 1;
+  string harness = 2;
+  string model = 3;
+  string harness_session = 4;
+  string cwd = 5;
+  string persona = 6;
+  string parent_agent_id = 7;
+  repeated string subscriptions = 8;
+  bytes cursor = 9;
+}
+
+// The ONLY cursor-advancing frame: names event_ids the agent has
+// already received, contiguous per source. Flush, digest inclusion
+// and hook injection NEVER ack (streaming contract, final).
+message AckFrame {
+  repeated string event_ids = 1;
+}
+
+// Explicit read (blocker/delegation): a distinct state that does
+// NOT advance the replay cursor.
+message ReadFrame {
+  repeated string event_ids = 1;
+}
+
+message SubscribeFrame {
+  repeated string prefixes = 1;
+}
+
+message UnsubscribeFrame {
+  repeated string prefixes = 1;
+}
+
+message HeartbeatFrame {}
+
+message ClientFrame {
+  oneof frame {
+    RegisterFrame register = 1;
+    AckFrame ack = 2;
+    ReadFrame read = 3;
+    SubscribeFrame subscribe = 4;
+    UnsubscribeFrame unsubscribe = 5;
+    HeartbeatFrame heartbeat = 6;
+  }
+}
+
+message RegisteredFrame {
+  string agent_id = 1;
+  RestoreStatus restore_status = 2;
+  bytes cursor = 3;
+}
+
+// One delivered event. `preview` is BOUNDED (<=200 chars, see
+// bus::PREVIEW_MAX_CHARS) and is never the full body: oversized
+// payloads ride `follow_ref` (a followable space-row pointer),
+// never inline; `preview_truncated` makes the elision explicit.
+// The underlying record is never truncated, only the preview.
+message EventFrame {
+  string event_id = 1;
+  EventClass class = 2;
+  string tag = 3;
+  string preview = 4;
+  bool preview_truncated = 5;
+  string follow_ref = 6;
+  // RFC 3339 timestamp of the event.
+  string at = 7;
+}
+
+// The client's cursor can no longer be honored (e.g. pre-window):
+// replay restarts from `cursor`. Never a silent skip.
+message ResyncFrame {
+  string reason = 1;
+  bytes cursor = 2;
+}
+
+message ClassCount {
+  EventClass class = 1;
+  uint64 count = 2;
+}
+
+// Bounded unacked summary: counts are COMPLETE per class;
+// `oldest_unacked_event_ids` is capped (bus::DIGEST_OLDEST_MAX),
+// with `truncated` saying more exist.
+message DigestFrame {
+  repeated ClassCount counts = 1;
+  repeated string oldest_unacked_event_ids = 2;
+  bool truncated = 3;
+}
+
+message ServerFrame {
+  oneof frame {
+    RegisteredFrame registered = 1;
+    EventFrame event = 2;
+    ResyncFrame resync = 3;
+    DigestFrame digest = 4;
+  }
+}
+
 service Braind {
   rpc Attach(VerbRequest) returns (stream ReplyChunk);
   rpc Detach(VerbRequest) returns (stream ReplyChunk);
@@ -63,4 +193,7 @@ service Braind {
   rpc Plan(VerbRequest) returns (stream ReplyChunk);
   rpc State(VerbRequest) returns (stream ReplyChunk);
   rpc Query(VerbRequest) returns (stream ReplyChunk);
+  // T3a: wire-frozen here; the daemon implementation is T3b (the
+  // service returns UNIMPLEMENTED until then).
+  rpc Session(stream ClientFrame) returns (stream ServerFrame);
 }

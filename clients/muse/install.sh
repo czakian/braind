@@ -9,15 +9,23 @@
 # MCP servers are NOT registered here: the repo's root install.sh always
 # registers `brains` (and `serena`) for Muse when the CLI is present.
 #
-#   clients/muse/install.sh [--dry-run]
+# With --hooks, also merge hooks/hooks.json into Muse's user settings
+# (~/.config/muse/settings.json): $BRAIND_REPO is resolved to this
+# checkout, prior braind hook entries are replaced (idempotent), foreign
+# hooks are kept, and the previous settings are backed up alongside.
+#
+#   clients/muse/install.sh [--dry-run] [--hooks]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$ROOT/../.." && pwd)"
 DRY=0
+HOOKS=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    --hooks) HOOKS=1; shift ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "muse install: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -40,4 +48,43 @@ done
 for a in "${ALIASES[@]}"; do
   run muse skills user-only "$a" --scope user >/dev/null
 done
+
+if [ "$HOOKS" = 1 ]; then
+  SETTINGS="${MUSE_SETTINGS:-$HOME/.config/muse/settings.json}"
+  if [ "$DRY" = 1 ]; then
+    echo "  would merge: $ROOT/hooks/hooks.json -> $SETTINGS (BRAIND_REPO=$REPO)"
+  else
+    [ -f "$SETTINGS" ] || { mkdir -p "$(dirname "$SETTINGS")"; printf '{}\n' > "$SETTINGS"; }
+    cp "$SETTINGS" "$SETTINGS.bak-braind-hooks"
+    python3 - "$ROOT/hooks/hooks.json" "$SETTINGS" "$REPO" <<'PY'
+import json, sys
+snippet_path, settings_path, repo = sys.argv[1:4]
+snippet = json.load(open(snippet_path))["hooks"]
+settings = json.load(open(settings_path))
+merged = settings.get("hooks") or {}
+def resolve(obj):
+    if isinstance(obj, str):
+        return obj.replace("$BRAIND_REPO", repo)
+    if isinstance(obj, list):
+        return [resolve(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: resolve(v) for k, v in obj.items()}
+    return obj
+snippet = resolve(snippet)
+MARK = "/clients/muse/hooks/scripts/"
+for event, groups in snippet.items():
+    kept = []
+    for grp in merged.get(event, []):
+        hooks = [h for h in grp.get("hooks", []) if MARK not in h.get("command", "")]
+        if hooks:
+            kept.append({**grp, "hooks": hooks})
+    merged[event] = kept + groups
+settings["hooks"] = merged
+json.dump(settings, open(settings_path, "w"), indent=2)
+open(settings_path, "a").write("\n")
+print("merged events:", ", ".join(sorted(snippet)))
+PY
+    say "merged hooks into $SETTINGS (backup: $SETTINGS.bak-braind-hooks)"
+  fi
+fi
 [ "$DRY" = 1 ] || say "done; check with: muse skills list"

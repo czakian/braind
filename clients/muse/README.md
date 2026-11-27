@@ -37,14 +37,23 @@ Code plugin.
   definitions as a per-run `--agents` overlay, so define it per session:
   `muse --agents "$(clients/muse/scripts/braind-agent-json.sh)" --trust-workspace`.
   Personas and the dispatch guard name the bare `braind-agent`.
-- **`hooks/scripts/`** — dev tooling in Muse's hook format (verified
-  against this Muse build: `PostToolUse` carries
-  `tool_input.path`, `PreToolUse` fires on `subagent_spawn`):
-  `rustfmt-on-write.sh` and `braind-dispatch-guard.sh` (advisory only).
-  Muse reads hooks from its settings, so merge `hooks/hooks.json` into
-  `~/.config/muse/settings.json` (user-wide) or the project's settings.
-  The codex-review hooks have no Muse equivalent (they gate Claude's
-  ExitPlanMode through the Codex plugin) and are not ported.
+- **`hooks/scripts/`** — in Muse's hook format (verified against Muse
+  1.4.25 by fired probes). Lifecycle (braind seams S1/S2):
+  `braind-session-start.sh` (SessionStart `additionalContext` pointer
+  naming the registered `brains` server), `braind-stop-sweep.sh` (Stop
+  `decision:block` learn-sweep — the proven re-entry channel, with a
+  nothing-durable escape and the `stop_hook_active` loop guard), and
+  `braind-compact-observe.sh` (Pre/PostCompact are observe-only on this
+  build, so it only appends a counter line to
+  `$BRAIND_HOME/hooks/counters.jsonl`). Dev tooling: `rustfmt-on-write.sh`
+  (`PostToolUse` carries `tool_input.path`) and
+  `braind-dispatch-guard.sh` (advisory only; `PreToolUse` fires on
+  `subagent_spawn`). Muse reads hooks from its settings;
+  `clients/muse/install.sh --hooks` merges `hooks/hooks.json` into
+  `~/.config/muse/settings.json` (idempotent, with a backup). All hooks
+  are fail-open and none talks to the daemon. The codex-review hooks
+  have no Muse equivalent (they gate Claude's ExitPlanMode through the
+  Codex plugin) and are not ported.
 
 The review skills (`codex-review`, `claude-review`, `gemini-review`,
 `muse-review`) need no Muse-specific install: Muse reads

@@ -30,6 +30,12 @@ else
   fail "hooks/hooks.json invalid JSON"
 fi
 
+if bash "$ROOT/hooks/tests/test_lifecycle_hooks.sh" >/dev/null 2>&1; then
+  ok "hooks/tests/test_lifecycle_hooks.sh"
+else
+  fail "hooks/tests/test_lifecycle_hooks.sh"
+fi
+
 frontmatter() {
   python3 - "$@" <<'PY'
 import sys

@@ -1,0 +1,15 @@
+{
+  "description": "braind Codex hooks — install as $CODEX_HOME/hooks.json (or a trusted repo .codex/hooks.json); $BRAIND_REPO in the command names the braind checkout root and must be replaced with the shell-quoted absolute script path (checkout paths may contain spaces/$/quotes). This hooks.json is the ONE canonical form: Codex treats hooks.json and an inline [hooks] TOML table as equivalent, and having BOTH makes every hook fire twice (C1 probe, codex-cli 0.171.0) — never ship both. HOOK TRUST: non-managed hooks are silently SKIPPED until the user reviews and trusts the hook definition via /hooks; trust persists a per-hook hash of the definition (editing the script does not invalidate it, editing this definition does). Until that review this hook does not fire at all — NEVER use --dangerously-bypass-hook-trust for live use; it is for scratch probes only, and the live trust step is the user's own /hooks review. SessionStart additionalContext delivery verified against Codex 0.171.0 fired output (developer hooks.additional_context items in rollouts; salience 3/3 hook-only codewords in the C1 scratch probe — claim effectiveness only at that measured rate). No PreCompact/PostCompact hooks: Codex gives them no additionalContext channel. SessionStart fires for source=startup/resume/compact; compact gets a distinct re-injection pointer from the script.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$BRAIND_REPO/clients/codex/hooks/scripts/braind-session-start.sh\""
+          }
+        ]
+      }
+    ]
+  }
+}

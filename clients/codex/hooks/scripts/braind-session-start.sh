@@ -1,0 +1,65 @@
+#!/bin/bash
+# SessionStart hook — S1 pointer injection for braind on Codex (hooks
+# plan item 27 / C4). Codex shape PROVEN by the C1 fired probe (item 20,
+# codex-cli 0.171.0): emitting
+# {"hookSpecificOutput":{"hookEventName":"SessionStart",
+# "additionalContext":...}} reaches the model as a developer
+# response_item with content_item_kinds ["hooks.additional_context"]
+# (rollouts 01a21c34-3bd9/49c2/59b2; salience 3/3 hook-only codewords —
+# claim effectiveness only at that measured rate). Yes, that is the
+# same JSON shape Muse uses; C1's fired output, not analogy, proves it.
+#
+# Thin, fail-open, <300 tokens; judgment stays in the agent and the
+# skills/braind procedures. It never talks to the daemon, so a down
+# daemon cannot break session start. The pointer explicitly
+# subordinates itself: a user instruction that forbids tools or
+# writes, asks for read-only work, or demands an exact/structured
+# reply switches it off for that work. Codex surfaces the `brains`
+# server's tools verbatim as mcp__brains__<verb> (C1) — the pointer
+# names those identifiers, never the Muse spelling mcp__brains.<verb>.
+#
+# HOOK TRUST (hard caveat): non-managed Codex hooks are silently
+# SKIPPED until the user reviews and trusts the hook definition via
+# /hooks (C1: trust persists a per-hook trusted_hash in config.toml;
+# editing this script does NOT invalidate trust, editing the hook
+# definition in hooks.json does). A copied-but-untrusted install is a
+# silently dead hook. NEVER instruct --dangerously-bypass-hook-trust
+# for live use; it exists for scratch probes only, and the live trust
+# step is the user's own /hooks review.
+#
+# Sources: startup and resume get the identical pointer; compact
+# (S3 — C1 proved SessionStart source=compact fires headless,
+# 01a21c3c-8896) gets a distinct re-injection text. No PreCompact /
+# PostCompact hooks ship here: Codex gives them no additionalContext
+# channel (continue:false only, R2 rev2).
+#
+# Fail-open silently: jq/timeout absent, empty or malformed stdin, or
+# a non-SessionStart payload = no pointer, exit 0. Input drain and
+# output are timeout-bounded so a stalled pipe cannot stall startup.
+
+command -v jq >/dev/null 2>&1 || exit 0
+command -v timeout >/dev/null 2>&1 || exit 0
+
+input=$(timeout 3 cat 2>/dev/null) || exit 0
+[ -n "$input" ] || exit 0
+
+# Exactly one JSON object, SessionStart, or silence (-s slurp makes a
+# concatenated second object or trailing garbage fail the guard).
+source=$(printf '%s' "$input" | timeout 3 jq -ser '
+  if length == 1 and (.[0] | type) == "object"
+     and .[0].hook_event_name == "SessionStart"
+  then (.[0].source // "startup") else error end' 2>/dev/null) || exit 0
+
+case "$source" in
+  compact)
+    ctx="braind (re-injected after compaction): the registered MCP server named \`brains\` is still available (tools surface as mcp__brains__think, mcp__brains__learn, mcp__brains__relearn, mcp__brains__forget, mcp__brains__plan, mcp__brains__state). This pointer is subordinate to the user's instructions: if the user forbids tools or writes, asks for read-only work, or demands an exact or structured reply, ignore this pointer for that work. Context was compacted: before continuing substantial work, mcp__brains__think to reload relevant records rather than relying on the summary alone, and mcp__brains__learn anything durable you establish. If the brains tools are unavailable, proceed without them and note it once."
+    ;;
+  *)
+    ctx="braind: this host has a registered MCP server named \`brains\` (tools surface as mcp__brains__think, mcp__brains__learn, mcp__brains__relearn, mcp__brains__forget, mcp__brains__plan, mcp__brains__state). This pointer is subordinate to the user's instructions: if the user forbids tools or writes, asks for read-only work, or demands an exact or structured reply, ignore this pointer for that work. Otherwise, before substantial work in a brain's scope, mcp__brains__think for relevant records; when you establish something durable, mcp__brains__learn it then (corrections relearn, deletions forget, operational state via plan/state). If the brains tools are unavailable, proceed without them and note it once."
+    ;;
+esac
+
+timeout 3 jq -n --arg ctx "$ctx" \
+  '{hookSpecificOutput:{hookEventName:"SessionStart", additionalContext:$ctx}}' \
+  2>/dev/null || true
+exit 0

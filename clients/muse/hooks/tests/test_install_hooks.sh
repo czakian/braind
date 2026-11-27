@@ -105,5 +105,64 @@ CMD=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print([h["com
 OUT=$(printf '%s' '{"hook_event_name":"SessionStart","cwd":"/tmp","session_id":"s1"}' | BRAIND_HOME="$TMP/h" bash -c "$CMD" 2>/dev/null)
 [[ "$OUT" == *'SessionStart'* ]]; check "installed command executes from space/\$/quote path (M shell-quoting)" $?
 
+# --- Literal ownership (74cd): near-miss identities are FOREIGN and kept.
+# The installer owns only the exact absolute, normalized, single-token
+# path it writes itself. A regex with unescaped dots, a relative path, a
+# doubled slash, or the unresolved $BRAIND_REPO snippet form must never
+# be treated as managed (never stripped, never uninstalled).
+SETTINGS_SAVE="$SETTINGS"
+SETTINGS="$TMP/settings-literal.json"; export MUSE_SETTINGS="$SETTINGS"
+cat > "$SETTINGS" <<'JSON'
+{"hooks":{"Stop":[{"hooks":[
+ {"type":"command","command":"\"/workspace/clients/muse/hooks/scripts/braind-stop-sweepXsh\""},
+ {"type":"command","command":"relative/clients/muse/hooks/scripts/braind-stop-sweep.sh"},
+ {"type":"command","command":"\"/workspace//clients/muse/hooks/scripts/braind-stop-sweep.sh\""},
+ {"type":"command","command":"\"$BRAIND_REPO/clients/muse/hooks/scripts/braind-stop-sweep.sh\""}
+]}]}}
+JSON
+bash "$INSTALL" --hooks >"$TMP/run8.log" 2>&1; check "literal-ownership install exits 0" $?
+[[ $(has_cmd "braind-stop-sweepXsh") == yes ]]; check "near-miss name (dot wildcard) kept as foreign (literal ownership)" $?
+[[ $(has_cmd "relative/clients") == yes ]]; check "relative-path lookalike kept as foreign (literal ownership)" $?
+[[ $(has_cmd "/workspace//clients") == yes ]]; check "double-slash lookalike kept as foreign (literal ownership)" $?
+[[ $(has_cmd 'BRAIND_REPO') == yes ]]; check "unresolved \$BRAIND_REPO snippet kept as foreign (literal ownership)" $?
+bash "$INSTALL" --uninstall-hooks >"$TMP/run9.log" 2>&1; check "literal-ownership uninstall exits 0" $?
+[[ $(has_cmd "braind-stop-sweepXsh") == yes && $(has_cmd "relative/clients") == yes && $(has_cmd "/workspace//clients") == yes && $(has_cmd 'BRAIND_REPO') == yes ]]; check "uninstall keeps all 4 near-miss foreign entries (literal ownership)" $?
+SETTINGS="$SETTINGS_SAVE"; export MUSE_SETTINGS="$SETTINGS"
+
+# --- Symlinked settings (atomic write): install must update the target
+# and preserve the symlink, not replace the link with a regular file.
+REAL="$TMP/real-settings.json"; printf '{"model":"linkme"}\n' > "$REAL"
+LINK="$TMP/link-settings.json"; ln -s "$REAL" "$LINK"
+MUSE_SETTINGS="$LINK" bash "$INSTALL" --hooks >"$TMP/run10.log" 2>&1; check "symlinked-settings install exits 0" $?
+[[ -L "$LINK" ]]; check "settings symlink preserved after install (atomic write)" $?
+[[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("model"))' "$REAL") == linkme ]]; check "symlink target keeps foreign keys" $?
+[[ $(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print("yes" if any("braind-stop-sweep.sh" in h.get("command","") for gs in (s.get("hooks") or {}).values() for g in gs for h in g.get("hooks",[])) else "no")' "$REAL") == yes ]]; check "managed hooks landed in symlink target" $?
+
+# --- Concurrent settings safety: parallel first-time installs must not
+# corrupt settings, duplicate managed entries, drop foreign hooks, or
+# overwrite the original backup with an already-hooked file.
+SETTINGS4="$TMP/settings-conc.json"
+printf '{"model":"conc","hooks":{"Stop":[{"hooks":[{"type":"command","command":"/tools/keep.sh"}]}]}}\n' > "$SETTINGS4"
+SEED_SUM=$(md5sum "$SETTINGS4" | cut -d' ' -f1)
+PIDS=()
+for i in 1 2 3 4; do
+  MUSE_SETTINGS="$SETTINGS4" bash "$INSTALL" --hooks >"$TMP/conc$i.log" 2>&1 &
+  PIDS+=($!)
+done
+CONC_OK=0; for p in "${PIDS[@]}"; do wait "$p" || CONC_OK=1; done
+check "4 concurrent installs all exit 0" $CONC_OK
+python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$SETTINGS4"; check "settings valid JSON after concurrent installs" $?
+CONC_STOP=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print(sum(1 for g in s["hooks"]["Stop"] for h in g["hooks"] if "braind-stop-sweep.sh" in h["command"]))' "$SETTINGS4")
+[[ "$CONC_STOP" == 1 ]]; check "exactly one managed Stop after concurrent installs ($CONC_STOP)" $?
+[[ $(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print("yes" if any("/tools/keep.sh" in h.get("command","") for gs in (s.get("hooks") or {}).values() for g in gs for h in g.get("hooks",[])) else "no")' "$SETTINGS4") == yes ]]; check "foreign hook kept across concurrent installs" $?
+[[ -f "$SETTINGS4.bak-braind-hooks" && $(md5sum "$SETTINGS4.bak-braind-hooks" | cut -d' ' -f1) == "$SEED_SUM" ]]; check "concurrent first installs preserve ORIGINAL backup bytes" $?
+
+# --- Weird-path Stop hook executes; weird-path uninstall strips managed
+CMDSTOP=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print([h["command"] for g in s["hooks"]["Stop"] for h in g["hooks"]][0])' "$SETTINGS2")
+OUT=$(printf '%s' '{"hook_event_name":"Stop","stop_hook_active":false,"cwd":"/tmp","session_id":"s1","transcript_path":null}' | BRAIND_HOME="$TMP/h" bash -c "$CMDSTOP" 2>/dev/null); ECW=$?
+[[ $ECW -eq 0 ]]; check "installed Stop command executes from space/\$/quote path (exit 0)" $?
+MUSE_SETTINGS="$SETTINGS2" bash "$WEIRD/clients/muse/install.sh" --uninstall-hooks >"$TMP/run11.log" 2>&1; check "weird-path uninstall exits 0" $?
+[[ $(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print("yes" if any("braind-stop-sweep.sh" in h.get("command","") for gs in (s.get("hooks") or {}).values() for g in gs for h in g.get("hooks",[])) else "no")' "$SETTINGS2") == no ]]; check "weird-path uninstall removed managed Stop (quoted identity parsed)" $?
+
 echo "=== $PASS passed, $FAIL failed ==="
 [[ $FAIL -eq 0 ]]

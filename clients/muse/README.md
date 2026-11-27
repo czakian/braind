@@ -41,12 +41,18 @@ Code plugin.
   1.4.25 by fired probes). Lifecycle (braind seams S1/S2):
   `braind-session-start.sh` (SessionStart `additionalContext` pointer
   naming the registered `brains` server), `braind-stop-sweep.sh` (Stop
-  `decision:block` learn-sweep — the proven re-entry channel, hardened
-  per the 74cd review: the shell blocks only on a strictly well-formed
-  first Stop (`stop_hook_active === false`) in a session that shows
-  braind work and whose last user prompt carries no
-  no-tools/no-writes/exact-output restriction, so read-only and
-  structured-output runs are never re-entered or written from), and
+  `decision:block` learn-sweep — the proven re-entry channel, made
+  explicitly opt-in and reply-safe per the 74cd review: the sweep is
+  **default-off** and stays inert until a workspace opts in with a
+  `.braind/stop-sweep.enabled` marker file (or a session sets
+  `BRAIND_STOP_SWEEP=1`); even then the shell blocks only on a strictly
+  well-formed first Stop (`stop_hook_active === false`) in a session
+  that shows braind work (an actual `mcp__brains` tool call parsed from
+  the log's event kind and `tool_calls` array, or a brain cwd) and
+  whose last user prompt is verifiably free of any
+  no-tools/no-writes/exact-output restriction — an unverifiable prompt
+  never blocks — so read-only and structured-output runs are never
+  re-entered or written from), and
   `braind-compact-observe.sh` (Pre/PostCompact are observe-only on this
   build, so it only appends a counter line to
   `$BRAIND_HOME/hooks/counters.jsonl`). Dev tooling: `rustfmt-on-write.sh`

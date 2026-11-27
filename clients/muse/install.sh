@@ -12,15 +12,22 @@
 # With --hooks, also merge the lifecycle hooks from hooks/hooks.json into
 # Muse's user settings (~/.config/muse/settings.json). Guarantees
 # (74cd review): only exact installer-owned command identities are ever
-# replaced/removed (a same-directory user script or a wrapper around a
-# shipped script is foreign and kept); commands are built from the
-# absolute script path and shell-quoted once; the settings write is
-# atomic (same-directory temp + rename, mode preserved, coordinated by
-# an advisory lock + a changed-on-disk recheck); the first pre-hooks
-# backup ($SETTINGS.bak-braind-hooks) is created once and never
-# overwritten by reinstalls. The rustfmt-on-write PostToolUse hook is
-# NOT part of --hooks: it is global dev tooling behind --rustfmt-hook.
-# --uninstall-hooks removes only the managed entries (no skill work).
+# replaced/removed — a literal, component-exact match on the absolute,
+# normalized path this installer writes (a same-directory user script,
+# a wrapper around a shipped script, a relative or otherwise near-miss
+# path is foreign and kept); commands are built from the absolute
+# script path and shell-quoted once; the settings write is atomic
+# (same-directory temp + rename onto the symlink-resolved target, mode
+# preserved, coordinated by an advisory lock + a content recheck just
+# before the rename); the first pre-hooks backup
+# ($SETTINGS.bak-braind-hooks, beside the resolved settings file) is
+# created once under that lock and never overwritten by reinstalls or
+# concurrent installers. Installing the hooks does not enable the Stop
+# learn-sweep: it stays inert until a workspace opts in with
+# .braind/stop-sweep.enabled (or a session sets BRAIND_STOP_SWEEP=1).
+# The rustfmt-on-write PostToolUse hook is NOT part of --hooks: it is
+# global dev tooling behind --rustfmt-hook. --uninstall-hooks removes
+# only the managed entries (no skill work).
 #
 #   clients/muse/install.sh [--dry-run] [--hooks [--rustfmt-hook]]
 #   clients/muse/install.sh --uninstall-hooks
@@ -58,28 +65,29 @@ merge_hooks() { # mode(install|uninstall), with_rustfmt(0|1)
     echo "  would $mode hooks: $ROOT/hooks/hooks.json -> $settings (BRAIND_REPO=$REPO rustfmt=$with_rustfmt)"
     return 0
   fi
-  [ -f "$settings" ] || { mkdir -p "$(dirname "$settings")"; printf '{}\n' > "$settings"; }
-  # The ORIGINAL pre-hooks backup is taken once and preserved forever;
-  # reinstalls never overwrite it with an already-hooked file.
-  if [ ! -e "$settings.bak-braind-hooks" ]; then
-    cp "$settings" "$settings.bak-braind-hooks"
-  fi
+  mkdir -p "$(dirname "$settings")"
+  # Settings creation and the once-only ORIGINAL backup happen inside
+  # the python merge, under the advisory lock: a check-then-copy out
+  # here would let a concurrent first install back up an already-hooked
+  # file (74cd concurrent settings safety).
   python3 - "$mode" "$ROOT/hooks/hooks.json" "$settings" "$REPO" "$with_rustfmt" <<'PY'
-import fcntl, json, os, re, shlex, sys, tempfile
+import fcntl, json, os, shlex, sys, tempfile
 mode, snippet_path, settings_path, repo, with_rustfmt = sys.argv[1:6]
 MANAGED = {"braind-session-start.sh", "braind-stop-sweep.sh",
            "braind-compact-observe.sh", "braind-dispatch-guard.sh",
            "rustfmt-on-write.sh"}
-SCRIPT_RE = re.compile(
-    r"^.*/clients/muse/hooks/scripts/(" + "|".join(sorted(MANAGED)) + r")$")
+MANAGED_TAIL = ["clients", "muse", "hooks", "scripts"]
 
 def is_managed(command):
-    """Exact installer-owned identity ONLY: the whole command is one
-    shell token (the historical double-quoted form, the shlex-quoted
-    form, or a bare path with no metacharacters left) naming a managed
-    script under clients/muse/hooks/scripts/. A wrapper
-    (`my-wrapper .../braind-stop-sweep.sh`, 2+ tokens), extra args, env
-    prefixes, or a different script in the same directory are foreign."""
+    """Exact installer-owned identity ONLY, matched literally: the whole
+    command is one shell token that is an absolute, normalized path
+    whose final five components are exactly
+    clients/muse/hooks/scripts/<managed script> — the only shape this
+    installer writes (shlex.quote of an os.path.join under the repo).
+    A wrapper (`my-wrapper .../braind-stop-sweep.sh`, 2+ tokens), extra
+    args, env prefixes, a relative path, a doubled slash, a near-miss
+    script name, or a different script in the same directory are
+    foreign and kept."""
     if not isinstance(command, str) or not command.strip():
         return False
     try:
@@ -88,15 +96,44 @@ def is_managed(command):
         return False
     if len(tokens) != 1:
         return False
-    return bool(SCRIPT_RE.match(tokens[0]))
+    token = tokens[0]
+    if not os.path.isabs(token) or os.path.normpath(token) != token:
+        return False
+    parts = token.split("/")
+    return (len(parts) >= 6 and parts[-5:-1] == MANAGED_TAIL
+            and parts[-1] in MANAGED)
 
-settings_dir = os.path.dirname(os.path.abspath(settings_path))
+# Resolve symlinks so the atomic rename lands on the real settings file
+# (a dotfiles-managed symlink must survive the install, not be replaced
+# by a regular file). The lock and the backup live beside the target.
+settings_path = os.path.realpath(settings_path)
+settings_dir = os.path.dirname(settings_path)
 lock_fd = os.open(settings_path + ".braind-lock", os.O_CREAT | os.O_RDWR, 0o644)
 try:
     fcntl.flock(lock_fd, fcntl.LOCK_EX)  # coordinate our read-modify-write
+    if not os.path.exists(settings_path):
+        fd = os.open(settings_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("{}\n")
     before = os.stat(settings_path)
-    with open(settings_path, encoding="utf-8") as f:
-        settings = json.load(f)
+    with open(settings_path, "rb") as f:
+        raw_before = f.read()
+    # The ORIGINAL pre-hooks backup is taken once, under the lock, and
+    # preserved forever: O_EXCL means a concurrent or later installer
+    # can never overwrite it with an already-hooked file.
+    backup_path = settings_path + ".bak-braind-hooks"
+    if not os.path.exists(backup_path):
+        try:
+            fd = os.open(backup_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                         before.st_mode & 0o7777)
+        except FileExistsError:
+            fd = None
+        if fd is not None:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw_before)
+                f.flush()
+                os.fsync(f.fileno())
+    settings = json.loads(raw_before.decode("utf-8"))
     hooks = settings.get("hooks") or {}
     # Strip exactly the managed entries from every event; keep the rest.
     stripped = {}
@@ -122,11 +159,20 @@ try:
             for grp in groups:
                 hooks_out = []
                 for h in grp.get("hooks", []):
-                    m = re.search(r"\$BRAIND_REPO/(clients/muse/hooks/scripts/[\w.\-]+\.sh)",
-                                  h.get("command", ""))
-                    if not m:
+                    # Snippet commands are exactly one token of the form
+                    # $BRAIND_REPO/clients/muse/hooks/scripts/<script>;
+                    # resolve that literal shape, nothing looser.
+                    try:
+                        toks = shlex.split(h.get("command", ""))
+                    except ValueError:
+                        toks = []
+                    rel = toks[0][len("$BRAIND_REPO/"):] if len(toks) == 1 \
+                        and toks[0].startswith("$BRAIND_REPO/") else ""
+                    if rel.split("/")[:-1] != MANAGED_TAIL \
+                            or rel.split("/")[-1:] == [] \
+                            or rel.split("/")[-1] not in MANAGED:
                         raise SystemExit(f"hooks.json: unresolvable command {h.get('command')!r}")
-                    absolute = os.path.join(repo, m.group(1))
+                    absolute = os.path.join(repo, rel)
                     hooks_out.append({**h, "command": shlex.quote(absolute)})
                 built.append({**grp, "hooks": hooks_out})
             stripped[event] = stripped.get(event, []) + built
@@ -140,9 +186,12 @@ try:
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp_path, before.st_mode & 0o7777)
-        after = os.stat(settings_path)
-        if (after.st_mtime_ns, after.st_size) != (before.st_mtime_ns, before.st_size):
-            raise SystemExit("settings changed on disk during merge; rerun to avoid clobbering it")
+        # Content recheck immediately before the rename: a writer that
+        # does not take our lock (e.g. Muse itself persisting settings)
+        # must not be clobbered by a merge computed from stale bytes.
+        with open(settings_path, "rb") as f:
+            if f.read() != raw_before:
+                raise SystemExit("settings changed on disk during merge; rerun to avoid clobbering it")
         os.replace(tmp_path, settings_path)
         dir_fd = os.open(settings_dir, os.O_RDONLY)
         try:
@@ -159,7 +208,7 @@ finally:
     os.close(lock_fd)
 print(f"{mode}: events now {', '.join(sorted(stripped)) or '(none)'}")
 PY
-  say "$mode hooks in $settings (original backup: $settings.bak-braind-hooks)"
+  say "$mode hooks in $settings (original backup preserved beside the resolved settings file as .bak-braind-hooks)"
 }
 
 if [ "$UNINSTALL_HOOKS" = 1 ]; then

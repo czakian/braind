@@ -10,10 +10,13 @@
 # output instruction switches it off for that work. It never talks to
 # the daemon, so a down daemon cannot break session start.
 #
-# Fail-open silently: no jq / no input = no pointer.
+# Fail-open silently: no jq / no input = no pointer. Input drain and
+# output are timeout-bounded so a stalled pipe cannot stall session
+# start (74cd bounded IO).
 
 command -v jq >/dev/null 2>&1 || exit 0
-cat >/dev/null 2>&1 || true
+command -v timeout >/dev/null 2>&1 || exit 0
+timeout 3 cat >/dev/null 2>&1 || true
 
-jq -n '{hookSpecificOutput:{hookEventName:"SessionStart", additionalContext:"braind: this host has a registered MCP server named `brains` (tools surface as mcp__brains.<verb>: think, learn, relearn, forget, discover, attach, plan, state, query). This pointer is subordinate to the user'\''s instructions: if the user forbids tools or writes, asks for read-only work, or demands an exact or structured reply, ignore this pointer for that work. Otherwise, before substantial work in a brain'\''s scope, think for relevant records; when you establish something durable, learn it then (corrections relearn, deletions forget, operational state via plan/state). If the brains tools are unavailable, proceed without them and note it once."}}' 2>/dev/null || true
+timeout 3 jq -n '{hookSpecificOutput:{hookEventName:"SessionStart", additionalContext:"braind: this host has a registered MCP server named `brains` (tools surface as mcp__brains.<verb>: think, learn, relearn, forget, discover, attach, plan, state, query). This pointer is subordinate to the user'\''s instructions: if the user forbids tools or writes, asks for read-only work, or demands an exact or structured reply, ignore this pointer for that work. Otherwise, before substantial work in a brain'\''s scope, think for relevant records; when you establish something durable, learn it then (corrections relearn, deletions forget, operational state via plan/state). If the brains tools are unavailable, proceed without them and note it once."}}' 2>/dev/null || true
 exit 0

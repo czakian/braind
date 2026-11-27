@@ -13,20 +13,23 @@
 # "allow" would bypass the normal permission flow entirely, and "deny" would
 # false-positive on legitimate non-braind dispatches. Silent when compliant.
 #
-# Fail-open silently: this is a nudge, not a gate — no jq / no input = no nudge.
+# Fail-open silently: this is a nudge, not a gate — no jq / no input = no
+# nudge. Input and every jq run under `timeout` (74cd bounded IO) so a
+# stalled pipe cannot stall a dispatch.
 
 command -v jq >/dev/null 2>&1 || exit 0
-input=$(cat)
+command -v timeout >/dev/null 2>&1 || exit 0
+input=$(timeout 3 cat 2>/dev/null) || exit 0
 
-sub_type=$(printf '%s' "$input" | jq -r '.tool_input.subagent_type // .tool_input.subagentType // .tool_input.agentType // empty' 2>/dev/null)
+sub_type=$(printf '%s' "$input" | timeout 3 jq -r '.tool_input.subagent_type // .tool_input.subagentType // .tool_input.agentType // empty' 2>/dev/null)
 case "$sub_type" in braind-agent) exit 0 ;; esac
 
-prompt=$(printf '%s' "$input" | jq -r '.tool_input.objective // .tool_input.prompt // .tool_input.input // empty' 2>/dev/null)
+prompt=$(printf '%s' "$input" | timeout 3 jq -r '.tool_input.objective // .tool_input.prompt // .tool_input.input // empty' 2>/dev/null)
 [[ -n "$prompt" ]] || exit 0
 case "$prompt" in *mcp__brains.*|*mcp__brains__*) exit 0 ;; esac
 
 # Only nudge inside brain-enabled repos.
-cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null)
+cwd=$(printf '%s' "$input" | timeout 3 jq -r '.cwd // empty' 2>/dev/null)
 [[ -n "$cwd" ]] || cwd="$PWD"
 dir="$cwd"
 found=0
@@ -36,5 +39,5 @@ while [[ -n "$dir" && "$dir" != "/" ]]; do
 done
 [[ $found -eq 1 ]] || exit 0
 
-jq -n '{hookSpecificOutput:{hookEventName:"PreToolUse", additionalContext:"Dispatch-contract check (braind): this subagent dispatch names no mcp__brains tool and is not a braind-agent, in a brain-enabled repo. If this is part of an orchestrated run, deliver the blackboard: redispatch via the braind-agent type, or state the brains contract explicitly in the dispatch prompt (the attach set and the knowledge-verb rules). If it is genuinely unrelated to a run, proceed as-is."}}'
+timeout 3 jq -n '{hookSpecificOutput:{hookEventName:"PreToolUse", additionalContext:"Dispatch-contract check (braind): this subagent dispatch names no mcp__brains tool and is not a braind-agent, in a brain-enabled repo. If this is part of an orchestrated run, deliver the blackboard: redispatch via the braind-agent type, or state the brains contract explicitly in the dispatch prompt (the attach set and the knowledge-verb rules). If it is genuinely unrelated to a run, proceed as-is."}}'
 exit 0

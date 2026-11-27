@@ -1521,4 +1521,157 @@ mod tests {
         let stored = p.bus().append(&ev).unwrap();
         assert_eq!(stored.tags, ["other-brain", "space"]);
     }
+
+    // Turn-5/6: the SAME `brains/team/brains/space` partition must
+    // get the SAME source identity however its path is spelled.
+    // A relative spelling from the brains root and a `..` spelling
+    // must not silently bind `Known(space)` (or any other wrong
+    // single candidate): each yields exactly the absolute spelling's
+    // Ambiguous identity, a tagged append refuses with zero rows,
+    // and an untagged append still works on the ambiguous handle.
+    #[test]
+    fn relative_and_dotdot_spellings_of_literal_brains_partition_stay_ambiguous() {
+        // Changing cwd is process-global: serialize this test and
+        // always restore, even on panic.
+        static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct CwdGuard(std::path::PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let brains = dir.path().join("brains");
+        let mut m = manifest();
+        m.brain = BrainName::parse("team/brains/space").unwrap();
+        let p = Partition::create_in(&brains, &m).unwrap();
+        let path = brains.join("team").join("brains").join("space");
+        assert_eq!(p.dir(), path.as_path());
+        drop(p);
+
+        let text_tags = || {
+            vec![
+                "space".into(),
+                "team/brains/space".into(),
+                "tester/testhost/team/brains/space".into(),
+                "other-brain".into(),
+            ]
+        };
+        let assert_ambiguous = |p: &Partition, spelling: &str| {
+            let err = p.source_name().unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    StoreError::AmbiguousSourceName { candidates, .. }
+                        if candidates == &["team/brains/space".to_string(), "space".to_string()]
+                ),
+                "{spelling} spelling must stay ambiguous with the absolute candidates: {err}"
+            );
+            let mut ev = NewEvent::new(E1, EventClass::Chat, "tagged");
+            ev.tags = text_tags();
+            let err = p.bus().append(&ev).unwrap_err();
+            assert!(
+                matches!(err, StoreError::AmbiguousSourceName { .. }),
+                "{spelling} spelling tagged append must fail closed: {err}"
+            );
+            assert_eq!(p.bus().count().unwrap(), 0, "{spelling}: zero rows");
+            assert_eq!(p.bus().head_seq().unwrap(), 0, "{spelling}: zero rows");
+            assert!(p.bus().get(E1).unwrap().is_none(), "{spelling}: zero rows");
+        };
+
+        // Absolute baseline.
+        let p = Partition::open(&path).unwrap();
+        assert_ambiguous(&p, "absolute");
+        drop(p);
+
+        // `..` spelling of the same directory: the parent component
+        // resolves away, never into an extra `team/` segment.
+        let dotdot = brains
+            .join("team")
+            .join("..")
+            .join("team")
+            .join("brains")
+            .join("space");
+        let p = Partition::open(&dotdot).unwrap();
+        assert_ambiguous(&p, "dotdot");
+        drop(p);
+
+        // Known-root open of that same `..` spelling is still exact.
+        let p = Partition::open_in(&brains, &dotdot).unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "team/brains/space");
+        drop(p);
+
+        // Relative spelling from the brains root itself: anchored to
+        // the cwd at open, so the outer `brains/` root is visible
+        // and the identity is the same Ambiguous one — never
+        // `Known(space)` from the inner root alone.
+        let _lock = CWD_LOCK.lock().unwrap();
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&brains).unwrap();
+        let p = Partition::open(std::path::Path::new("team/brains/space")).unwrap();
+        assert_ambiguous(&p, "relative");
+        // An untagged append needs no source and still works.
+        let untagged = p
+            .bus()
+            .append(&NewEvent::new(E2, EventClass::Chat, "untagged"))
+            .unwrap();
+        assert!(untagged.tags.is_empty());
+        assert_eq!(p.bus().count().unwrap(), 1);
+        drop(p);
+    }
+
+    // A brains root reached through a symlink keeps its lexical
+    // catalog identity: resolution anchors and resolves `..` but
+    // does not canonicalize the symlink away (its target is not
+    // named `brains`, so the catalog name would vanish and a
+    // depth-changing move would fall back to the stale manifest).
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_brains_root_keeps_lexical_catalog_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let p = Partition::create(&store.join("space"), &manifest()).unwrap();
+        drop(p);
+        std::fs::create_dir_all(store.join("team")).unwrap();
+        std::fs::rename(store.join("space"), store.join("team").join("space")).unwrap();
+        std::os::unix::fs::symlink(&store, dir.path().join("brains")).unwrap();
+
+        let p = Partition::open(&dir.path().join("brains/team/space")).unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "team/space");
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "via symlink root");
+        ev.tags = vec![
+            "team/space".into(),
+            "tester/testhost/team/space".into(),
+            "space".into(),
+            "other-brain".into(),
+        ];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+    }
+
+    // Turn-5/6, the review's ordinary-directory case: with an
+    // existing ordinary `team` directory, `brains/team/../space`
+    // opens `brains/space` — its source is `space`, never the
+    // `team/space` a component filter that discards `..` invents.
+    #[test]
+    fn dotdot_spelling_of_ordinary_partition_resolves_to_real_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let brains = dir.path().join("brains");
+        let p = Partition::create(&brains.join("space"), &manifest()).unwrap();
+        drop(p);
+        std::fs::create_dir_all(brains.join("team")).unwrap();
+
+        let p = Partition::open(&brains.join("team").join("..").join("space")).unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "space");
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "via dotdot");
+        ev.tags = vec![
+            "space".into(),                 // real source: implicit
+            "tester/testhost/space".into(), // canonical source: implicit
+            "team/space".into(),            // NOT the source: survives
+            "other-brain".into(),
+        ];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "team/space"]);
+    }
 }

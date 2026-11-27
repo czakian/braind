@@ -27,12 +27,64 @@ pub const LANCE_DIR: &str = "knowledge.lance";
 /// (DESIGN-v1 §2, §7; the layout [`crate::BraindHome`] spells).
 pub const BRAINS_DIR_NAME: &str = "brains";
 
+/// Lexically resolve `.` / `..` without touching the filesystem:
+/// a `..` pops the preceding normal segment (never the root, and a
+/// leading relative `..` that nothing can pop is kept). Discarding
+/// `..` instead — taking only the normal segments — invents a
+/// different directory (`brains/team/../space` is `brains/space`,
+/// not `brains/team/space`).
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                _ => out.push(".."),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The one directory a caller-supplied path means, whatever its
+/// spelling: relative paths anchor to the cwd AT OPEN (a relative
+/// `team/brains/space` from a brains root must see that outer
+/// `brains/` segment), then `.` / `..` resolve lexically. Symlinks
+/// are deliberately NOT resolved: catalog identity is the lexical
+/// directory path under the brains root as walked/spelled, so a
+/// brains root reached through a symlink must keep its `brains`
+/// segment (canonicalizing to a target not named `brains` would
+/// lose the catalog name entirely). Source identity is derived
+/// only from this resolved directory, so the absolute, relative,
+/// and `..` spellings of one partition always agree.
+fn resolved_dir(dir: &Path) -> PathBuf {
+    let anchored = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    };
+    normalize_lexical(&anchored)
+}
+
 /// The brain name of a partition directory relative to a known
 /// brains root — the catalog's directory-derived identity, at its
-/// FULL depth. `None` when `dir` is not under `brains_dir` or the
-/// relative path is not an addressable brain name.
+/// FULL depth. Both paths are resolved first ([`resolved_dir`]),
+/// so a relative or `..` spelling of either still measures the
+/// same directory against the same root. `None` when `dir` is not
+/// under `brains_dir` or the relative path is not an addressable
+/// brain name.
 fn brain_name_relative(brains_dir: &Path, dir: &Path) -> Option<BrainName> {
-    let rel = dir.strip_prefix(brains_dir).ok()?;
+    let brains_dir = resolved_dir(brains_dir);
+    let dir = resolved_dir(dir);
+    let rel = dir.strip_prefix(&brains_dir).ok()?;
     let mut segs: Vec<String> = Vec::new();
     for c in rel.components() {
         match c {
@@ -58,6 +110,10 @@ fn brain_name_relative(brains_dir: &Path, dir: &Path) -> Option<BrainName> {
 /// be chosen silently, so the caller must name the source through
 /// [`Partition::open_in`] / `set_source_name`.
 fn catalog_relative_candidates(dir: &Path) -> Vec<BrainName> {
+    // `open` passes a resolved directory (no `.` / `..` left); the
+    // lexical normalization keeps that contract for any other
+    // caller — a `..` must pop a segment, never be discarded.
+    let dir = normalize_lexical(dir);
     let comps: Vec<String> = dir
         .components()
         .filter_map(|c| match c {
@@ -424,26 +480,36 @@ impl Partition {
     /// version before applying any pragma), and there is no crash repair
     /// because nothing tears (DESIGN-v1 §2).
     pub fn open(dir: &Path) -> Result<Self> {
-        let state_path = dir.join(STATE_DB);
+        // Resolve the spelling FIRST (anchored to the cwd at open,
+        // `..` resolved as the filesystem resolves it) and keep the
+        // resolved directory as the handle's own: the source
+        // identity below, the `source_name()` directory-tail
+        // fallback, and later `lance_dir()` joins must all name the
+        // same directory however the caller spelled it, even if the
+        // process cwd moves afterwards. The refusal still names the
+        // caller's own spelling.
+        let resolved = resolved_dir(dir);
+        let state_path = resolved.join(STATE_DB);
         if !state_path.is_file() {
             return Err(StoreError::NotAPartition(dir.display().to_string()));
         }
         let conn = Connection::open(&state_path)?;
         schema::check_state(&conn, &state_path.display().to_string())?;
         let p = Partition {
-            dir: dir.to_path_buf(),
+            // Under a `brains/` root the RESOLVED directory path at
+            // FULL depth is the authoritative source name (the
+            // catalog identity), recorded at open — never inferred
+            // from the manifest name's depth, which a depth-changing
+            // rename-by-mv makes stale. When several `brains/`
+            // ancestors each yield a plausible name the identity
+            // stays Ambiguous (never the nearest root silently);
+            // outside a `brains/` tree it is Unknown and
+            // `source_name()` falls back as before.
+            source_name: Mutex::new(source_identity_for(&resolved)),
+            dir: resolved,
             conn: Mutex::new(conn),
             ro: Mutex::new(open_readonly(&state_path)?),
             poisoned: std::sync::atomic::AtomicBool::new(false),
-            // Under a `brains/` root the directory path at FULL depth
-            // is the authoritative source name (the catalog identity),
-            // recorded at open — never inferred from the manifest
-            // name's depth, which a depth-changing rename-by-mv makes
-            // stale. When several `brains/` ancestors each yield a
-            // plausible name the identity stays Ambiguous (never the
-            // nearest root silently); outside a `brains/` tree it is
-            // Unknown and `source_name()` falls back as before.
-            source_name: Mutex::new(source_identity_for(dir)),
         };
         p.manifest()?; // validate completeness on open — refuse a hollow partition loudly
         Ok(p)
@@ -516,8 +582,10 @@ impl Partition {
         }
         let manifest = self.manifest()?;
         let depth = manifest.brain.as_str().split('/').count();
-        let tail: Vec<String> = self
-            .dir
+        // The stored dir is resolved at open; normalize anyway so a
+        // `..` in any stored spelling pops a segment instead of
+        // being discarded into a wrong tail.
+        let tail: Vec<String> = normalize_lexical(&self.dir)
             .components()
             .filter_map(|c| match c {
                 std::path::Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),

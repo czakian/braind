@@ -32,6 +32,33 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
 - **No serena skill:** serena is not registered for agy on this host
   (`~/.gemini/config/mcp_config.json` has no serena server), so unlike the
   muse client there is no `skills/serena`.
+- **`hooks/` — S1 pointer (item 25):** `hooks/hooks.json` is the
+  named-hook snippet (`braind-session-start`, `$BRAIND_REPO`
+  placeholder the installer later resolves) wiring
+  `hooks/scripts/braind-session-start.sh` to `SessionStart` and
+  `PreInvocation`. On a well-formed camelCase payload the script
+  emits exactly one `injectSteps` entry,
+  `{"systemMessage": {"systemMessage": <pointer>}}` — `systemMessage`
+  only, because a `userMessage` inject clobbers Stop's
+  `lastUserInput` (item-22 probes). The pointer names `brains` in the
+  probe-proven `call_mcp_tool {ServerName: brains, ToolName: <verb>}`
+  spelling, points at think-before-substantial-work /
+  learn-when-durable, and subordinates itself: a no-tools, read-only,
+  or exact/structured-reply instruction switches it off, and
+  unavailable brains tools mean proceed anyway and note it once. It
+  never talks to the daemon; any malformed payload, wrong
+  `hookEventName`, or a missing `jq`/`timeout` is exit 0 with empty
+  stdout. The pointer measures 147 proxy tokens (pinned
+  ceil(chars/4), reported by the tests) of the S1+S2 <300 combined
+  budget, leaving 153 for the item-29 Stop sweep.
+- **PreInvocation: shipped-with-gate, resume cover only.** The probe
+  proved SessionStart misses a real entry point — `--conversation`
+  resume fires no SessionStart — so PreInvocation ships, gated to
+  `invocationNum == 0` AND `initialNumSteps > 1` (both JSON numbers:
+  resume fired with `initialNumSteps` 6, every fresh first
+  PreInvocation with 1). A fresh session therefore gets exactly one
+  pointer (from SessionStart), a resumed process gets it back, and
+  the per-prompt tier (injecting on later invocations) stays omitted.
 
 ## Dialect notes (probe-proven, agy 1.5.18)
 
@@ -55,5 +82,8 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
 - `scripts/smoke.sh` — static: `bash -n` on scripts, the nine contracts
   (frontmatter exactly `name`+`description`, `ToolName` tokens inside
   each skill's contract tool set, procedure fetch present, no foreign
-  `mcp__` spellings, no `allowed-tools`), and alias drift. Later tasks
-  extend it with the S1/Stop hook checks.
+  `mcp__` spellings, no `allowed-tools`), alias drift, and
+  `hooks/hooks.json` validity plus `hooks/tests/test_session_start.sh`
+  (the S1 contract: exactly one `systemMessage` injectStep, resume
+  gate, stdout-asserted fail-open, token budget). Item 29 extends it
+  with the Stop checks.

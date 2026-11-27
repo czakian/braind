@@ -20,9 +20,10 @@
 # - no serena skill: serena is not registered for agy on this host
 #   (~/.gemini/config/mcp_config.json has no serena server).
 #
-# Static section only (later tasks extend it with S1/Stop checks):
-# bash -n on scripts, the nine skill contracts, per-skill ToolName
-# policy (no body instructs beyond its contract tools), and alias drift.
+# Static section: bash -n on scripts, the nine skill contracts,
+# per-skill ToolName policy (no body instructs beyond its contract
+# tools), alias drift, and the S1 session-start hook contract tests
+# (hooks/tests/test_session_start.sh, item 25; Stop lands with item 29).
 #
 # Exit nonzero on any failure.
 set -euo pipefail
@@ -36,9 +37,21 @@ fail(){ printf ' FAIL %s\n' "$*" >&2; FAIL=$((FAIL + 1)); }
 
 echo "=== braind agy client smoke check (root: $ROOT) ==="
 
-for script in "$ROOT"/scripts/*.sh; do
+for script in "$ROOT"/scripts/*.sh "$ROOT"/hooks/scripts/*.sh "$ROOT"/hooks/tests/*.sh; do
   if bash -n "$script" 2>/dev/null; then ok "bash -n $script"; else fail "bash -n $script"; fi
 done
+
+if python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$ROOT/hooks/hooks.json" 2>/dev/null; then
+  ok "hooks/hooks.json valid JSON"
+else
+  fail "hooks/hooks.json invalid JSON"
+fi
+
+if bash "$ROOT/hooks/tests/test_session_start.sh" >/dev/null 2>&1; then
+  ok "hooks/tests/test_session_start.sh"
+else
+  fail "hooks/tests/test_session_start.sh"
+fi
 
 # Per-skill contract tools: the muse allowed-tools set (same invariant
 # contract), with think added where a stub needs it only to fetch its

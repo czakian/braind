@@ -201,7 +201,10 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
         needs_evidence: verdict.needs_evidence,
         evidence: serde_json::to_string(&evidence).map_err(|e| refuse(e.to_string()))?,
         links,
-        origin: origin_json(state, session_id, &state.session(session_id)),
+        // The request-time snapshot from above — never a re-read after
+        // the write lock / embedding, where an expiry or refresh could
+        // have lost or swapped the writer this target was resolved for.
+        origin: origin_json(state, session_id, &session),
         tombstone: false,
         reason: None,
         query,
@@ -282,6 +285,11 @@ struct RelearnArgs {
 
 pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
     let a: RelearnArgs = parse_args(args)?;
+    // One request-time snapshot, taken before the brain open, the write
+    // lock, and embedding: both the revision origin and the feedback
+    // actor stamp THIS writer, even if the session expires or refreshes
+    // while the write waits.
+    let session = state.session(session_id);
     let Pointer::Record {
         brain: brain_name,
         entity,
@@ -307,7 +315,7 @@ pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<
             brain.partition.record_feedback(
                 &entity,
                 outcome,
-                &origin_json(state, session_id, &state.session(session_id)),
+                &origin_json(state, session_id, &session),
                 None,
             )?;
             Ok(json!({ "ref": a.r#ref, "outcome": outcome.to_string() }))
@@ -339,7 +347,7 @@ pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<
             let mut next = current.clone();
             next.version_id = ulid::Ulid::new().to_string();
             next.created_at = now_ts();
-            next.origin = origin_json(state, session_id, &state.session(session_id));
+            next.origin = origin_json(state, session_id, &session);
             next.reason = Some(reason.to_string());
             if let Some(t) = &changes.title {
                 // A rename is a new current title: same dup-gate as learn.
@@ -438,6 +446,10 @@ struct ForgetArgs {
 
 pub async fn forget(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
     let a: ForgetArgs = parse_args(args)?;
+    // One request-time snapshot, taken before the brain open and the
+    // write lock: the tombstone stamps THIS writer, even if the session
+    // expires or refreshes while the write waits.
+    let session = state.session(session_id);
     if a.reason.trim().is_empty() {
         return Err(refuse("forget requires a reason"));
     }
@@ -481,7 +493,7 @@ pub async fn forget(state: &AppState, session_id: &str, args: Value) -> Result<V
     let mut tomb = current.clone();
     tomb.version_id = ulid::Ulid::new().to_string();
     tomb.created_at = now_ts();
-    tomb.origin = origin_json(state, session_id, &state.session(session_id));
+    tomb.origin = origin_json(state, session_id, &session);
     tomb.tombstone = true;
     tomb.reason = Some(a.reason.clone());
     tomb.links = vec![];

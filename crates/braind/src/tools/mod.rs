@@ -239,10 +239,14 @@ fn canonical_links(state: &AppState, links: &[(String, String)]) -> Result<Vec<(
 /// (`{host,user,session,actor:agent}`, no new keys); a registered one
 /// adds an `agent` object carrying its daemon-assigned `agent_id`
 /// plus each PRESENT registration label — absent labels are omitted,
-/// never null-stamped. Callers pass a FRESH `state.session(...)`
-/// snapshot per write, so labels refreshed by a later agent attach
-/// are what the next write stamps. (The system-generated descriptor
-/// origin in descriptors.rs is a different actor and stays as-is.)
+/// never null-stamped. Callers pass ONE request-time
+/// `state.session(...)` snapshot per write, captured before any long
+/// wait (brain open, write lock, embedding) and reused for both target
+/// resolution and this stamp: a session that expires or refreshes
+/// mid-write can neither lose nor swap the writer, while labels
+/// refreshed between calls are what the NEXT write stamps. (The
+/// system-generated descriptor origin in descriptors.rs is a different
+/// actor and stays as-is.)
 fn origin_json(state: &AppState, session_id: &str, session: &Session) -> String {
     let mut origin = json!({ "host": state.origin.host, "user": state.origin.user, "session": session_id, "actor": "agent" });
     if let Some(agent_id) = &session.agent_id {

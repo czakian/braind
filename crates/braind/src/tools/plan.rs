@@ -153,9 +153,17 @@ fn with_projection(item: &brain_store::Item, projection: &str) -> Result<Value> 
 
 pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
     let a: PlanArgs = parse_args(args)?;
+    // The ledger actor exists only for the ops that stamp one (add,
+    // update): constructing it for list/get/link would spend a second
+    // durable session heartbeat on a value nobody consumes (dispatch
+    // already heartbeats every verb). For add/update the snapshot is
+    // the request-time one, taken before the brain open and the write
+    // lock, so an expiry or refresh while the write waits cannot lose
+    // or swap the writer.
+    let actor = matches!(a.op.as_str(), "add" | "update")
+        .then(|| origin_json(state, session_id, &state.session(session_id)));
     let name = parse_name(state, &a.brain)?;
     let brain = state.brain(&name).await?;
-    let actor = origin_json(state, session_id, &state.session(session_id));
     match a.op.as_str() {
         "add" => {
             let item_type = require(a.item_type, "item_type", "add")?;
@@ -176,7 +184,7 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
                     requires: a.requires,
                     data: a.data.map(|d| d.to_string()),
                 },
-                &actor,
+                actor.as_deref().expect("add constructed an actor above"),
             )?;
             let projection = project_deferred(
                 state,
@@ -209,7 +217,7 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
                     add_refs: a.add_refs,
                     note: a.note,
                     expect_status: a.expect_status,
-                    actor,
+                    actor: actor.expect("update constructed an actor above"),
                 },
             )?;
             let projection = if reproject {

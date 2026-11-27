@@ -4566,10 +4566,13 @@ async fn stored_origin(h: &Harness, brain: &str, record_ref: &str) -> String {
     rows[0].origin.clone()
 }
 
-// (a)+(b): a registered session's learn, relearn revision, forget
-// tombstone, and plan ledger actor all carry the supplied labels under
-// origin.agent; absent labels (here: none of the stamped set — cwd is a
-// session label but not a provenance-stamp field) never appear.
+// (a)+(b): a registered session's learn and plan ledger actor carry its
+// supplied labels under origin.agent; a SECOND writer's relearn revision,
+// a THIRD writer's feedback actor and forget tombstone carry THEIR labels
+// — never the origin inherited by cloning the prior version (review 926b
+// finding 3: same-writer mutations cannot detect a missing re-stamp).
+// Absent labels (cwd is a session label but not a provenance-stamp field)
+// never appear.
 #[tokio::test]
 async fn registered_writes_stamp_agent_provenance() {
     let h = harness();
@@ -4592,34 +4595,82 @@ async fn registered_writes_stamp_agent_provenance() {
         json!({ "title": "provenance fact", "kind": "fact", "body": "stamped body" }),
     )
     .await;
-    let r = learned["ref"].as_str().unwrap();
-    let check = |origin: &str| {
+    let r = learned["ref"].as_str().unwrap().to_string();
+    // One checker parameterized by the EXPECTED writer: every stamp below
+    // must name the session that performed that write, so an origin merely
+    // inherited from the cloned prior version fails.
+    let check = |origin: &str,
+                 session: &str,
+                 agent: &str,
+                 harness: &str,
+                 model: &str,
+                 hs: &str,
+                 persona: &str,
+                 parent: Option<&str>| {
         let o: Value = serde_json::from_str(origin).unwrap();
         assert_eq!(o["host"], "testhost", "{origin}");
         assert_eq!(o["user"], "tester", "{origin}");
-        assert_eq!(o["session"], s, "{origin}");
+        assert_eq!(o["session"], session, "{origin}");
         assert_eq!(o["actor"], "agent", "{origin}");
-        assert_eq!(o["agent"]["agent_id"], agent_id, "{origin}");
-        assert_eq!(o["agent"]["harness"], "muse", "{origin}");
-        assert_eq!(o["agent"]["model"], "model-x", "{origin}");
-        assert_eq!(o["agent"]["harness_session"], "hs-1", "{origin}");
-        assert_eq!(o["agent"]["persona"], "personas:01EXAMPLE", "{origin}");
-        assert_eq!(o["agent"]["parent_agent_id"], "01PARENT", "{origin}");
+        assert_eq!(o["agent"]["agent_id"], agent, "{origin}");
+        assert_eq!(o["agent"]["harness"], harness, "{origin}");
+        assert_eq!(o["agent"]["model"], model, "{origin}");
+        assert_eq!(o["agent"]["harness_session"], hs, "{origin}");
+        assert_eq!(o["agent"]["persona"], persona, "{origin}");
+        assert_eq!(
+            o["agent"]["parent_agent_id"],
+            parent.map_or(Value::Null, |p| json!(p)),
+            "{origin}"
+        );
         assert!(
             o["agent"].get("cwd").is_none(),
             "cwd is not stamped: {origin}"
         );
     };
-    check(&stored_origin(&h, "alpha", r).await);
+    let check1 = |origin: &str| {
+        check(
+            origin,
+            s,
+            &agent_id,
+            "muse",
+            "model-x",
+            "hs-1",
+            "personas:01EXAMPLE",
+            Some("01PARENT"),
+        )
+    };
+    check1(&stored_origin(&h, "alpha", &r).await);
 
+    // A second registered writer revises the first writer's record.
+    let s2 = "sess-reg2";
+    let resp2 = call(
+        &h,
+        s2,
+        "attach",
+        json!({ "brains": ["alpha"], "write": "alpha",
+                "agent": { "harness": "codex", "model": "model-z",
+                           "harness_session": "hs-2", "persona": "personas:01SECOND" } }),
+    )
+    .await;
+    let agent2 = resp2["agent"]["agent_id"].as_str().unwrap().to_string();
+    assert_ne!(agent2, agent_id);
     call(
         &h,
-        s,
+        s2,
         "relearn",
         json!({ "ref": r, "reason": "revise", "changes": { "body": "stamped body v2" } }),
     )
     .await;
-    check(&stored_origin(&h, "alpha", r).await);
+    check(
+        &stored_origin(&h, "alpha", &r).await,
+        s2,
+        &agent2,
+        "codex",
+        "model-z",
+        "hs-2",
+        "personas:01SECOND",
+        None,
+    );
 
     // The ledger actor is the same origin_json seam.
     let item = call(
@@ -4638,10 +4689,50 @@ async fn registered_writes_stamp_agent_provenance() {
                 "params": [item["id"]] }),
     )
     .await;
-    check(ev["rows"][0][0].as_str().unwrap());
+    check1(ev["rows"][0][0].as_str().unwrap());
 
-    call(&h, s, "forget", json!({ "ref": r, "reason": "retire it" })).await;
-    check(&stored_origin(&h, "alpha", r).await);
+    // A third registered writer reports feedback while the record is live,
+    // then forgets it: both the feedback row's actor and the tombstone
+    // origin name the third writer, not either prior author.
+    let s3 = "sess-reg3";
+    let resp3 = call(
+        &h,
+        s3,
+        "attach",
+        json!({ "brains": ["alpha"], "write": "alpha",
+                "agent": { "harness": "gemini", "model": "model-w",
+                           "harness_session": "hs-3", "persona": "personas:01THIRD" } }),
+    )
+    .await;
+    let agent3 = resp3["agent"]["agent_id"].as_str().unwrap().to_string();
+    assert_ne!(agent3, agent2);
+    let check3 = |origin: &str| {
+        check(
+            origin,
+            s3,
+            &agent3,
+            "gemini",
+            "model-w",
+            "hs-3",
+            "personas:01THIRD",
+            None,
+        )
+    };
+    call(&h, s3, "relearn", json!({ "ref": r, "outcome": "used" })).await;
+    let entity = r.split(':').nth(1).unwrap().to_string();
+    let db = h.home.path().join("brains/alpha/state.sqlite");
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    let feedback_actor: String = raw
+        .query_row(
+            "SELECT actor FROM feedback WHERE entity_id = ?1",
+            rusqlite::params![entity],
+            |row| row.get(0),
+        )
+        .unwrap();
+    check3(&feedback_actor);
+
+    call(&h, s3, "forget", json!({ "ref": r, "reason": "retire it" })).await;
+    check3(&stored_origin(&h, "alpha", &r).await);
 }
 
 // (c): a legacy unregistered session's origin bytes are EXACTLY the
@@ -4751,5 +4842,141 @@ async fn refreshed_labels_stamp_the_next_write() {
     assert!(
         o["agent"].get("persona").is_none(),
         "omitted label is omitted, never null-stamped: {o}"
+    );
+}
+
+// Review 926b finding 1: an in-flight learn stamps the writer captured at
+// REQUEST time. The brain write lock is held so the learn resolves its
+// default target from the pre-refresh session and then blocks; the session
+// is refreshed (new labels) inside that window — the same window in which
+// a TTL expiry would evict it — and the published origin must still name
+// the request-time writer, never the refreshed (or evicted) session.
+#[tokio::test]
+async fn in_flight_learn_stamps_request_time_writer() {
+    let h = harness();
+    let s = "sess-inflight";
+    let resp = call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["alpha"], "create": true, "write": "alpha",
+                "agent": agent_labels() }),
+    )
+    .await;
+    let agent_id = resp["agent"]["agent_id"].as_str().unwrap().to_string();
+    let brain = h
+        .state
+        .brain(&BrainName::parse("alpha").unwrap())
+        .await
+        .unwrap();
+
+    let guard = brain.write_lock().await;
+    let learn = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "in flight fact", "kind": "fact", "body": "blocked body" }),
+    );
+    let refresh = async {
+        // Let the learn resolve its target and block on the write lock.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        call(
+            &h,
+            s,
+            "attach",
+            json!({ "brains": ["alpha"],
+                    "agent": { "harness": "muse", "model": "model-y" } }),
+        )
+        .await;
+        drop(guard);
+    };
+    let (learned, ()) = tokio::join!(learn, refresh);
+
+    let o: Value =
+        serde_json::from_str(&stored_origin(&h, "alpha", learned["ref"].as_str().unwrap()).await)
+            .unwrap();
+    assert_eq!(o["agent"]["agent_id"], agent_id, "{o}");
+    assert_eq!(
+        o["agent"]["model"], "model-x",
+        "in-flight learn must stamp its request-time writer, not the refreshed session: {o}"
+    );
+    assert_eq!(o["agent"]["persona"], "personas:01EXAMPLE", "{o}");
+}
+
+// Review 926b finding 2: read-only plan ops never construct an actor, so
+// they append ONLY the pre-existing dispatch heartbeat — no second
+// presence event / session-state write from a discarded session() touch.
+#[tokio::test]
+async fn read_only_plan_ops_add_only_the_dispatch_heartbeat() {
+    let h = harness();
+    let s = "sess-plan-ro";
+    let resp = call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["alpha"], "create": true, "write": "alpha",
+                "agent": agent_labels() }),
+    )
+    .await;
+    let agent_id = resp["agent"]["agent_id"].as_str().unwrap().to_string();
+    let heartbeats = |h: &Harness| {
+        h.state
+            .registry
+            .presence_events(&agent_id)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "heartbeat")
+            .count()
+    };
+
+    let a = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "alpha", "op": "add", "item_type": "task", "title": "one" }),
+    )
+    .await;
+    let b = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "alpha", "op": "add", "item_type": "task", "title": "two" }),
+    )
+    .await;
+
+    let before = heartbeats(&h);
+    call(&h, s, "plan", json!({ "brain": "alpha", "op": "list" })).await;
+    assert_eq!(
+        heartbeats(&h) - before,
+        1,
+        "plan list must append only the dispatch heartbeat"
+    );
+
+    let before = heartbeats(&h);
+    call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "alpha", "op": "get", "id": a["id"], "related": false }),
+    )
+    .await;
+    assert_eq!(
+        heartbeats(&h) - before,
+        1,
+        "plan get (related off) must append only the dispatch heartbeat"
+    );
+
+    let before = heartbeats(&h);
+    call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "alpha", "op": "link", "id": b["id"], "requires": [a["id"]] }),
+    )
+    .await;
+    assert_eq!(
+        heartbeats(&h) - before,
+        1,
+        "plan link stamps no actor and must append only the dispatch heartbeat"
     );
 }

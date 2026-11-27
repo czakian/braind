@@ -1802,4 +1802,218 @@ mod tests {
         let stored = p.bus().append(&ev).unwrap();
         assert_eq!(stored.tags, ["other-brain", "team/space"]);
     }
+
+    // Turn-8 (2): `open_in` must address through the caller's root
+    // AS TRAVERSED BY THE OS, not its lexical `..` pop.
+    // `brains/link/..` (link → `vault/sub`) designates `vault`, so
+    // the name `space` under that root is `vault/space` — never
+    // `brains/space`. The mismatched pair refuses BEFORE the
+    // caller's database is opened or migrated; the correctly
+    // addressed spelling under the same root recovers exactly.
+    #[cfg(unix)]
+    #[test]
+    fn open_in_refuses_partition_outside_os_traversed_root_before_migrating() {
+        let dir = tempfile::tempdir().unwrap();
+        let brains = dir.path().join("brains");
+        let vault = dir.path().join("vault");
+        let wrong = Partition::create(&brains.join("space"), &manifest()).unwrap();
+        drop(wrong);
+        let designated = Partition::create(&vault.join("space"), &manifest()).unwrap();
+        drop(designated);
+        std::fs::create_dir_all(vault.join("sub")).unwrap();
+        std::os::unix::fs::symlink(vault.join("sub"), brains.join("link")).unwrap();
+
+        // Downgrade the caller's partition to a genuine v3 shape:
+        // any open would migrate it to v4, so a still-v3 database
+        // afterwards proves the refusal happened before opening.
+        {
+            let raw = Connection::open(brains.join("space").join("state.sqlite")).unwrap();
+            raw.execute_batch(
+                "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
+                 DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; \
+                 UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+
+        let root = brains.join("link").join("..");
+        let err = Partition::open_in(&root, &brains.join("space")).unwrap_err();
+        assert!(
+            matches!(err, StoreError::UntiedSourceName { .. }),
+            "a partition outside the OS-traversed root must refuse untied: {err}"
+        );
+        let version: i32 = Connection::open(brains.join("space").join("state.sqlite"))
+            .unwrap()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 3, "refusal must precede opening/migrating");
+
+        // The same root correctly addressed reaches only the
+        // designated partition and names it exactly.
+        let p = Partition::open_in(&root, &brains.join("link").join("..").join("space")).unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "space");
+        p.bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "designated"))
+            .unwrap();
+        drop(p);
+        let designated = Partition::open(&vault.join("space")).unwrap();
+        assert_eq!(designated.bus().count().unwrap(), 1);
+    }
+
+    // Turn-8 (1): equivalent relative spellings from inside a
+    // symlinked brains root reach the same databases as
+    // `team/space` but lose the catalog alias in different ways —
+    // a leading `..` the old relative candidate rejected, and a
+    // literal inner `brains` segment the old scan mistook for the
+    // root. Neither may silently bind the stale `space`: tagged
+    // appends fail closed with zero rows, untagged appends work,
+    // and an explicit source recovers the full catalog name.
+    #[cfg(unix)]
+    #[test]
+    fn equivalent_relative_spellings_from_inside_symlinked_root_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let p = Partition::create(&store.join("team").join("space"), &manifest()).unwrap();
+        drop(p);
+        let p = Partition::create(
+            &store.join("team").join("brains").join("space"),
+            &manifest(),
+        )
+        .unwrap();
+        drop(p);
+        std::os::unix::fs::symlink(&store, dir.path().join("brains")).unwrap();
+
+        let _lock = CWD_LOCK.lock().unwrap();
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(dir.path().join("brains")).unwrap();
+
+        // Leading-`..` spelling of the team/space database.
+        let p = Partition::open(std::path::Path::new("../store/team/space")).unwrap();
+        let err = p.source_name().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::AmbiguousSourceName { .. } | StoreError::UntiedSourceName { .. }
+            ),
+            "leading-.. spelling must not bind the stale tail: {err}"
+        );
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "tagged via dotdot");
+        ev.tags = vec!["space".into(), "team/space".into(), "other-brain".into()];
+        assert!(p.bus().append(&ev).is_err(), "tagged append fails closed");
+        assert_eq!(p.bus().count().unwrap(), 0, "zero rows on refusal");
+        p.bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "untagged"))
+            .unwrap();
+        p.set_source_name(BrainName::parse("team/space").unwrap());
+        let mut ev = NewEvent::new(E2, EventClass::Chat, "named");
+        ev.tags = vec!["space".into(), "team/space".into(), "other-brain".into()];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+        drop(p);
+
+        // Literal inner `brains` segment: catalog name under the
+        // alias root is `team/brains/space`, never `space`.
+        let p = Partition::open(std::path::Path::new("team/brains/space")).unwrap();
+        let err = p.source_name().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::AmbiguousSourceName { .. } | StoreError::UntiedSourceName { .. }
+            ),
+            "literal-brains spelling must not bind `space`: {err}"
+        );
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "tagged via literal brains");
+        ev.tags = vec![
+            "space".into(),
+            "team/brains/space".into(),
+            "other-brain".into(),
+        ];
+        assert!(p.bus().append(&ev).is_err(), "tagged append fails closed");
+        assert_eq!(p.bus().count().unwrap(), 0, "zero rows on refusal");
+        p.bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "untagged"))
+            .unwrap();
+        p.set_source_name(BrainName::parse("team/brains/space").unwrap());
+        let mut ev = NewEvent::new(E2, EventClass::Chat, "named");
+        ev.tags = vec![
+            "space".into(),
+            "team/brains/space".into(),
+            "other-brain".into(),
+        ];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+    }
+
+    // Turn-8 (1), the plain-relative contract pinned as a pair:
+    // a multi-segment relative spelling cannot prove a catalog
+    // identity (the physical cwd may have lost a brains-root
+    // alias), so outside a real brains root it fails closed for
+    // tagged appends — while the SAME standalone partition by
+    // absolute spelling keeps the outside-tree fallback, a
+    // single-segment relative spelling keeps the fallback, and a
+    // multi-segment relative spelling from inside a REAL brains
+    // root is tied to that root and binds exactly.
+    #[test]
+    fn plain_relative_open_contract_standalone_and_tied_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let standalone = dir.path().join("staging").join("space");
+        let p = Partition::create(&standalone, &manifest()).unwrap();
+        drop(p);
+        let tied_path = dir.path().join("brains").join("team").join("space");
+        let p = Partition::create(&tied_path, &manifest()).unwrap();
+        drop(p);
+
+        // Absolute standalone spelling: outside-tree fallback.
+        let p = Partition::open(&standalone).unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "space");
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "absolute standalone");
+        ev.tags = vec!["space".into(), "other-brain".into()];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain"]);
+        drop(p);
+
+        let _lock = CWD_LOCK.lock().unwrap();
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+
+        // Multi-segment relative standalone spelling: fail closed.
+        std::env::set_current_dir(dir.path()).unwrap();
+        let p = Partition::open(std::path::Path::new("staging/space")).unwrap();
+        assert_eq!(p.bus().count().unwrap(), 1, "same database");
+        let err = p.source_name().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::AmbiguousSourceName { .. } | StoreError::UntiedSourceName { .. }
+            ),
+            "multi-segment relative open cannot prove its source: {err}"
+        );
+        let mut ev = NewEvent::new(E2, EventClass::Chat, "tagged relative");
+        ev.tags = vec!["space".into(), "other-brain".into()];
+        assert!(p.bus().append(&ev).is_err(), "tagged append fails closed");
+        assert_eq!(p.bus().count().unwrap(), 1, "zero rows on refusal");
+        p.bus()
+            .append(&NewEvent::new(E2, EventClass::Chat, "untagged"))
+            .unwrap();
+        drop(p);
+
+        // Single-segment relative spelling: the fallback stands.
+        std::env::set_current_dir(dir.path().join("staging")).unwrap();
+        let p = Partition::open(std::path::Path::new("space")).unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "space");
+        let mut ev = NewEvent::new(E3, EventClass::Chat, "single segment");
+        ev.tags = vec!["space".into(), "other-brain".into()];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain"]);
+        drop(p);
+
+        // Multi-segment relative from a real brains root: tied.
+        std::env::set_current_dir(dir.path().join("brains")).unwrap();
+        let p = Partition::open(std::path::Path::new("team/space")).unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "team/space");
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "tied relative");
+        ev.tags = vec!["space".into(), "team/space".into(), "other-brain".into()];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+    }
 }

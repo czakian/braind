@@ -120,6 +120,45 @@ fn relative_candidate(dir: &Path) -> Option<BrainName> {
     BrainName::parse(&segs.join("/")).ok()
 }
 
+/// The plain-relative-open contract: a multi-segment RELATIVE
+/// spelling cannot by itself prove a catalog identity, because
+/// anchoring uses the PHYSICAL cwd — a brains root entered
+/// through a symlink alias (`brains -> store`) shows no `brains`
+/// segment there, so the true catalog name may carry a prefix
+/// (even a literal inner `brains` segment) that the physical
+/// path cannot reveal, whatever equivalent spelling reaches the
+/// directory (`team/space`, `../store/team/space`,
+/// `team/brains/space`). Such a spelling is tied down ONLY when
+/// the cwd itself sits under a real `brains` directory visible
+/// in its physical path (the derivation then measures from that
+/// root), or when the spelling's first segment IS `brains`
+/// (the caller spelled the root explicitly). A single-segment
+/// spelling keeps the outside-tree fallback, as does every
+/// absolute spelling, whose full lexical path is the evidence.
+fn relative_spelling_is_untied(dir: &Path) -> bool {
+    if dir.is_absolute() {
+        return false;
+    }
+    let segs: Vec<String> = normalize_lexical(dir)
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if segs.len() < 2 || segs.first().map(String::as_str) == Some(BRAINS_DIR_NAME) {
+        return false;
+    }
+    let cwd_tied = std::env::current_dir()
+        .map(|cwd| {
+            normalize_lexical(&cwd)
+                .components()
+                .any(|c| matches!(c, std::path::Component::Normal(seg) if seg == BRAINS_DIR_NAME))
+        })
+        .unwrap_or(false);
+    !cwd_tied
+}
+
 /// The brain name of a partition directory relative to a known
 /// brains root — the catalog's directory-derived identity, at its
 /// FULL depth. Both paths are spelled lexically first
@@ -194,10 +233,12 @@ enum SourceIdentity {
     /// Outside any `brains/` tree: `source_name()` falls back to the
     /// directory tail / manifest, as before.
     Unknown,
-    /// The lexical catalog spelling designates a DIFFERENT
-    /// directory than the caller's path traverses to (a symlink
-    /// crossed by `..`): no derived name may be used until an
-    /// explicit source is supplied.
+    /// No derived name can be tied to the opened directory: the
+    /// lexical catalog spelling designates a DIFFERENT directory
+    /// than the caller's path traverses to (a symlink crossed by
+    /// `..`), or a multi-segment relative spelling leaves a
+    /// single unprovable candidate. No derived name may be used
+    /// until an explicit source is supplied.
     Untied,
 }
 
@@ -597,28 +638,45 @@ impl Partition {
             poisoned: std::sync::atomic::AtomicBool::new(false),
         };
         let manifest = p.manifest()?; // validate completeness on open — refuse a hollow partition loudly
-                                      // A relative open from inside a brains root entered through
-                                      // a symlink alias anchors to the PHYSICAL cwd, which shows
-                                      // no `brains` segment; the Unknown fallback would recover
-                                      // only the manifest-depth tail (`space`) and silently drop
-                                      // that valid routing tag. The relative spelling itself
-                                      // (`team/space`) is a fuller candidate the physical cwd
-                                      // cannot tie down: when it properly extends the fallback,
-                                      // the identity is ambiguous between the two and fails
-                                      // closed until named. A relative spelling that merely
-                                      // restates the fallback (or its tail) changes nothing.
-        let untied_relative = matches!(*p.source_name.lock().unwrap(), SourceIdentity::Unknown)
-            .then(|| relative_candidate(dir))
-            .flatten()
-            .and_then(|candidate| {
-                let fallback = fallback_name(&manifest.brain, &lexical);
-                let (cand, fb) = (candidate.as_str(), fallback.as_str());
-                (cand.split('/').count() > fb.split('/').count()
-                    && cand.ends_with(&format!("/{fb}")))
-                .then_some((candidate, fallback))
-            });
-        if let Some((candidate, fallback)) = untied_relative {
-            *p.source_name.lock().unwrap() = SourceIdentity::Ambiguous(vec![candidate, fallback]);
+                                      // A multi-segment relative open the physical cwd cannot
+                                      // tie to a real brains root (see
+                                      // `relative_spelling_is_untied`) must never silently
+                                      // bind the identity the anchored path suggests — the
+                                      // stale manifest-depth tail under Unknown, or the
+                                      // inner-root name under a literal `brains` segment:
+                                      // either can drop a valid routing tag. The plausible
+                                      // names (the relative spelling itself, any lexical
+                                      // derivation, the fallback) become the Ambiguous
+                                      // candidates when they disagree, Untied when only
+                                      // one unprovable name remains; both fail tagged
+                                      // appends closed until `open_in` / `set_source_name`
+                                      // supplies a provably tied source. An already
+                                      // Ambiguous/Untied identity needs no second refusal.
+        if relative_spelling_is_untied(dir) {
+            let mut identity = p.source_name.lock().unwrap();
+            if matches!(
+                *identity,
+                SourceIdentity::Known(_) | SourceIdentity::Unknown
+            ) {
+                let mut candidates: Vec<BrainName> = Vec::new();
+                let plausible = relative_candidate(dir)
+                    .into_iter()
+                    .chain(match &*identity {
+                        SourceIdentity::Known(name) => Some(name.clone()),
+                        _ => None,
+                    })
+                    .chain([fallback_name(&manifest.brain, &lexical)]);
+                for name in plausible {
+                    if !candidates.contains(&name) {
+                        candidates.push(name);
+                    }
+                }
+                *identity = if candidates.len() > 1 {
+                    SourceIdentity::Ambiguous(candidates)
+                } else {
+                    SourceIdentity::Untied
+                };
+            }
         }
         Ok(p)
     }
@@ -631,11 +689,16 @@ impl Partition {
     /// exact even when the name itself contains a literal `brains`
     /// segment, where plain [`Partition::open`] cannot tell which
     /// `brains/` ancestor is the root and refuses to guess. The
-    /// derived name is recorded only when its lexical address under
-    /// the root provably designates the directory the caller's path
-    /// traverses to (canonical equality); a symlink crossed by `..`
+    /// derived name is recorded only when its address under the
+    /// caller's root AS TRAVERSED BY THE OS provably designates the
+    /// directory the caller's path traverses to (canonical
+    /// equality); a symlink crossed by `..` in either spelling
     /// refuses with [`StoreError::UntiedSourceName`] instead of
-    /// stamping the other directory's name on this partition.
+    /// stamping the other directory's name on this partition. The
+    /// address check joins the name to the ANCHORED root
+    /// ([`anchored_dir`], `..` left in place for the OS) and runs
+    /// BEFORE the database is opened, so a mismatched pair is
+    /// refused untouched — never migrated.
     pub fn open_in(brains_dir: &Path, dir: &Path) -> Result<Self> {
         let name = brain_name_relative(brains_dir, dir).ok_or_else(|| {
             StoreError::NotAPartition(format!(
@@ -644,13 +707,17 @@ impl Partition {
                 brains_dir.display()
             ))
         })?;
-        let p = Self::open(dir)?;
-        let addressed = lexical_dir(brains_dir).join(name.rel_path());
-        if !same_directory(&addressed, p.dir()) {
+        let caller_dir = anchored_dir(dir);
+        if !caller_dir.join(STATE_DB).is_file() {
+            return Err(StoreError::NotAPartition(dir.display().to_string()));
+        }
+        let addressed = anchored_dir(brains_dir).join(name.rel_path());
+        if !same_directory(&addressed, &caller_dir) {
             return Err(StoreError::UntiedSourceName {
                 path: dir.display().to_string(),
             });
         }
+        let p = Self::open(dir)?;
         p.set_source_name(name);
         Ok(p)
     }

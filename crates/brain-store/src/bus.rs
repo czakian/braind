@@ -2595,4 +2595,126 @@ mod tests {
         assert_eq!(p.dir(), fresh.as_path());
         assert!(p.lance_dir().is_absolute());
     }
+
+    // Turn-4 (1): a partition literally named `brains` is a
+    // TERMINAL segment, not an explicit root: `open("brains")`
+    // from inside the inner `sub/` spells no root/suffix pair, so
+    // the first-component-`brains` exception cannot validate the
+    // unverified inner root's `sub/brains` candidate. Tagged
+    // appends fail closed exactly as for `open("space")`, and
+    // open_in through the alias root recovers
+    // `team/brains/sub/brains` without dropping the distinct
+    // `sub/brains` tag.
+    #[cfg(unix)]
+    #[test]
+    fn terminal_partition_named_brains_grants_no_explicit_root_exception() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let part = store.join("team").join("brains").join("sub").join("brains");
+        let p = Partition::create(&part, &manifest()).unwrap();
+        drop(p);
+        std::os::unix::fs::symlink(&store, dir.path().join("brains")).unwrap();
+
+        let _lock = CWD_LOCK.lock().unwrap();
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(store.join("team").join("brains").join("sub")).unwrap();
+        let p = Partition::open(std::path::Path::new("brains")).unwrap();
+        let err = p.source_name().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::AmbiguousSourceName { .. } | StoreError::UntiedSourceName { .. }
+            ),
+            "terminal `brains` must not bind `sub/brains`: {err}"
+        );
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "tagged terminal brains");
+        ev.tags = vec![
+            "sub/brains".into(),
+            "team/brains/sub/brains".into(),
+            "other-brain".into(),
+        ];
+        assert!(p.bus().append(&ev).is_err(), "tagged append fails closed");
+        assert_eq!(p.bus().count().unwrap(), 0, "zero rows on refusal");
+        assert!(p.bus().get(E1).unwrap().is_none());
+        p.bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "untagged"))
+            .unwrap();
+        drop(p);
+
+        let p = Partition::open_in(
+            &dir.path().join("brains"),
+            &dir.path()
+                .join("brains")
+                .join("team")
+                .join("brains")
+                .join("sub")
+                .join("brains"),
+        )
+        .unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "team/brains/sub/brains");
+        let mut ev = NewEvent::new(E2, EventClass::Chat, "recovered");
+        ev.tags = vec![
+            "sub/brains".into(),
+            "team/brains/sub/brains".into(),
+            "other-brain".into(),
+        ];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "sub/brains"]);
+    }
+
+    // Turn-4 (2): cwd eligibility comes from the SAME candidate
+    // that produced the selected name. A genuine braind home
+    // nested under an unrelated outer `brains` ancestor
+    // (`srv/brains/work/.braind`) binds its own verified root:
+    // opening `sub/space` from the home's brains directory must
+    // not be refused for the outer ancestor's lack of a catalog,
+    // and the explicit `brains/sub/space` spelling from the home
+    // binds the same name.
+    #[test]
+    fn nested_genuine_home_binds_from_its_own_verified_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir
+            .path()
+            .join("srv")
+            .join("brains")
+            .join("work")
+            .join(".braind");
+        std::fs::create_dir_all(&home).unwrap();
+        init_catalog(&home);
+        let part = home.join("brains").join("sub").join("space");
+        let p = Partition::create(&part, &manifest()).unwrap();
+        drop(p);
+
+        let _lock = CWD_LOCK.lock().unwrap();
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(home.join("brains")).unwrap();
+        let p = Partition::open(std::path::Path::new("sub/space")).unwrap();
+        assert_eq!(
+            p.source_name().unwrap().as_str(),
+            "sub/space",
+            "the verified inner home root owns the evidence, not the outer ancestor"
+        );
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "nested home");
+        ev.tags = vec!["space".into(), "sub/space".into(), "other-brain".into()];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+        drop(p);
+
+        // The one-component spelling from inside `sub/` binds the
+        // same verified candidate.
+        std::env::set_current_dir(home.join("brains").join("sub")).unwrap();
+        let p = Partition::open(std::path::Path::new("space")).unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "sub/space");
+        drop(p);
+
+        // Explicit-root spelling with a nonempty valid suffix
+        // that addresses the opened directory still binds.
+        std::env::set_current_dir(&home).unwrap();
+        let p = Partition::open(std::path::Path::new("brains/sub/space")).unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "sub/space");
+        let mut ev = NewEvent::new(E2, EventClass::Chat, "explicit root");
+        ev.tags = vec!["space".into(), "sub/space".into(), "other-brain".into()];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+    }
 }

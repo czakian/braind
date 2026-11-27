@@ -13,6 +13,13 @@
 //! read for blocker/delegation) is a distinct non-advancing state.
 //! Unacked events remain replayable; redelivery of the same stable
 //! `event_id`s before ack is correct, never a logical duplicate.
+//!
+//! SENT HANDOFF: "received" means the outbound pump actually wrote
+//! the frame to the session's stream — not that the source queued
+//! it. The pump reports each write via [`EventSource::mark_sent`];
+//! queued, coalesce-dropped or otherwise discarded-unsent ids are
+//! never marked and an ack naming one refuses whole
+//! ([`BusError::UnsentEvent`]), leaving replay unchanged.
 
 use tokio::sync::mpsc;
 
@@ -109,11 +116,14 @@ impl EventClass {
 /// preview can never be confused with (or substituted for) the
 /// full payload, which is reached only via `follow_ref`. The
 /// underlying record is never truncated; only the preview elides,
-/// and `truncated` says so.
+/// and `truncated` says so. Fields are private so the
+/// [`PREVIEW_MAX_CHARS`] cap is an invariant of the type: the only
+/// constructors are [`EventPreview::new`] (bounded, from a stored
+/// body) and [`EventPreview::from_wire`] (checked, from a frame).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventPreview {
-    pub text: String,
-    pub truncated: bool,
+    text: String,
+    truncated: bool,
 }
 
 impl EventPreview {
@@ -132,6 +142,26 @@ impl EventPreview {
             },
         }
     }
+
+    /// Checked constructor for a preview that arrived over the
+    /// wire: preserves a valid `truncated` flag verbatim and
+    /// refuses text over [`PREVIEW_MAX_CHARS`] chars — a full body
+    /// must never ride the preview field, however it got there.
+    pub fn from_wire(text: String, truncated: bool) -> Result<EventPreview, BusError> {
+        let chars = text.chars().count();
+        if chars > PREVIEW_MAX_CHARS {
+            return Err(BusError::PreviewTooLong(chars));
+        }
+        Ok(EventPreview { text, truncated })
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
 }
 
 /// One deliverable event, mirroring the wire `EventFrame` 1:1
@@ -141,13 +171,134 @@ pub struct BusEvent {
     /// Stable across redelivery.
     pub event_id: String,
     pub class: EventClass,
-    /// The subscription namespace tag (brain name / topic path).
+    /// The subscription namespace tag (brain name / topic path):
+    /// the singular projection of the stored tag set, per
+    /// [`project_tag`] — a display/routing hint only; the payload
+    /// path is `follow_ref`.
     pub tag: String,
     pub preview: EventPreview,
-    /// Followable space-row pointer — THE payload path.
+    /// Followable space-row pointer — THE payload path. Always the
+    /// event's own row: `<source brain>:events:<event_id>`.
     pub follow_ref: String,
     /// RFC 3339 timestamp.
     pub at: String,
+}
+
+/// The deterministic projection of an event's stored tags onto the
+/// singular wire `tag`. Storage keeps a SET of tags in the one
+/// namespace (brain names + topic paths; the space brain name
+/// itself is implicit, never a stored row), and an event matches a
+/// subscription via its source brain OR any tag, with overlapping
+/// matches deduplicated by `event_id` — so the projected tag must
+/// not depend on WHICH match delivered the event. Rule: the
+/// lexicographically smallest stored tag (the store's own
+/// `ORDER BY tag` first row), or the source brain name when the
+/// event carries no stored tags.
+pub fn project_tag(source_brain: &str, stored_tags: &[String]) -> String {
+    stored_tags
+        .iter()
+        .min()
+        .cloned()
+        .unwrap_or_else(|| source_brain.to_string())
+}
+
+/// A bounded unacked summary, mirroring the wire `DigestFrame`
+/// minus wire types. Fields are private so the frozen rules are
+/// invariants of the type, checked by the only constructors:
+/// counts are COMPLETE per class (closed list, no duplicates) and
+/// never elided; `oldest_unacked_event_ids` holds at most
+/// [`DIGEST_OLDEST_MAX`] ids; `truncated` is true exactly when
+/// more unacked events exist than are listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusDigest {
+    counts: Vec<(EventClass, u64)>,
+    oldest_unacked_event_ids: Vec<String>,
+    truncated: bool,
+}
+
+impl BusDigest {
+    /// Checked construction for producers: pass the complete
+    /// per-class counts and the oldest unacked ids ALREADY elided
+    /// to at most [`DIGEST_OLDEST_MAX`] (fetch one extra to learn
+    /// whether more exist), with `truncated` saying so. A flag
+    /// that disagrees with the counts refuses — eliding ids
+    /// silently, or claiming elision that did not happen, is a
+    /// contract break either way.
+    pub fn new(
+        counts: Vec<(EventClass, u64)>,
+        oldest_unacked_event_ids: Vec<String>,
+        truncated: bool,
+    ) -> Result<BusDigest, BusError> {
+        validate_digest(&counts, oldest_unacked_event_ids.len(), truncated)?;
+        Ok(BusDigest {
+            counts,
+            oldest_unacked_event_ids,
+            truncated,
+        })
+    }
+
+    /// Checked construction from wire values (`braind.v1`
+    /// `DigestFrame`): an unspecified/unknown count class refuses
+    /// via [`EventClass::from_wire_value`], then the same rules as
+    /// [`BusDigest::new`] apply.
+    pub fn from_wire(
+        counts: Vec<(i32, u64)>,
+        oldest_unacked_event_ids: Vec<String>,
+        truncated: bool,
+    ) -> Result<BusDigest, BusError> {
+        let counts = counts
+            .into_iter()
+            .map(|(class, count)| Ok((EventClass::from_wire_value(class)?, count)))
+            .collect::<Result<Vec<_>, BusError>>()?;
+        BusDigest::new(counts, oldest_unacked_event_ids, truncated)
+    }
+
+    pub fn counts(&self) -> &[(EventClass, u64)] {
+        &self.counts
+    }
+
+    pub fn oldest_unacked_event_ids(&self) -> &[String] {
+        &self.oldest_unacked_event_ids
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+}
+
+fn validate_digest(
+    counts: &[(EventClass, u64)],
+    oldest_len: usize,
+    truncated: bool,
+) -> Result<(), BusError> {
+    if oldest_len > DIGEST_OLDEST_MAX {
+        return Err(BusError::DigestTooLong(oldest_len));
+    }
+    for (i, (class, _)) in counts.iter().enumerate() {
+        if counts[..i].iter().any(|(prev, _)| prev == class) {
+            return Err(BusError::InvalidDigest(format!(
+                "duplicate count for class {}",
+                class.as_str()
+            )));
+        }
+    }
+    // Checked sum: wire counts are untrusted u64s.
+    let total = counts
+        .iter()
+        .try_fold(0u64, |acc, (_, n)| acc.checked_add(*n))
+        .ok_or_else(|| BusError::InvalidDigest("class counts overflow u64".into()))?;
+    let listed = oldest_len as u64;
+    if total < listed {
+        return Err(BusError::InvalidDigest(format!(
+            "counts total {total} but {listed} oldest ids are listed"
+        )));
+    }
+    if truncated != (total > listed) {
+        return Err(BusError::InvalidDigest(format!(
+            "truncated={truncated} but counts total {total} with {listed} ids listed"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -158,6 +309,11 @@ pub enum BusError {
     /// An ack/read named an event not delivered to this session.
     #[error("event_id not delivered to this session: {0}")]
     ForeignEvent(String),
+    /// An ack named an event the pump has not actually sent to
+    /// this session yet (seeded, queued, coalesced-away or
+    /// discarded before the write): only `mark_sent` ids ack.
+    #[error("event_id not yet sent to this session: {0}")]
+    UnsentEvent(String),
     /// An ack skipped an earlier delivered event from the same
     /// source: acks are contiguous per source or refused whole.
     #[error("non-contiguous ack at event_id: {0}")]
@@ -165,6 +321,23 @@ pub enum BusError {
     /// A wire class value outside the closed list (0 included).
     #[error("unknown event class wire value: {0}")]
     UnknownClass(i32),
+    /// A wire preview over [`PREVIEW_MAX_CHARS`] chars (the count).
+    #[error("preview too long: {0} chars")]
+    PreviewTooLong(usize),
+    /// A wire event frame carrying no `event_id` at all.
+    #[error("event frame carries no event_id")]
+    MissingEventId,
+    /// A wire `follow_ref` that does not parse as the event's own
+    /// `<brain>:events:<event_id>` row pointer.
+    #[error("follow_ref is not the event's own row pointer: {0}")]
+    InvalidFollowRef(String),
+    /// A digest listing more than [`DIGEST_OLDEST_MAX`] oldest ids
+    /// (the listed count).
+    #[error("digest lists {0} oldest unacked ids, over the cap")]
+    DigestTooLong(usize),
+    /// A digest whose counts/truncation disagree with each other.
+    #[error("invalid digest: {0}")]
+    InvalidDigest(String),
     /// The supplied cursor can no longer be honored; the caller
     /// must surface a resync (never a silent skip) and replay
     /// from `cursor`.
@@ -193,16 +366,30 @@ pub trait EventSource: Send + Sync {
         cursor: Option<&OpaqueCursor>,
     ) -> Result<BusEventReceiver, BusError>;
 
+    /// Record that the outbound pump ACTUALLY SENT these events
+    /// to this session's stream — called after each successful
+    /// write, never on enqueue. This is the only evidence `ack`
+    /// accepts: an event the pump coalesced away, discarded on
+    /// overflow/disconnect, or simply has not reached yet stays
+    /// unmarked and cannot be acked. Marking never advances any
+    /// cursor; re-marking an id on redelivery is harmless.
+    async fn mark_sent(&self, session_id: &str, event_ids: &[String]) -> Result<(), BusError>;
+
     /// Advance the session's replay cursor over `event_ids` —
-    /// each must already have been delivered TO THIS SESSION and
-    /// the ack must be contiguous per source, else the whole ack
-    /// refuses (`UnknownEvent`/`ForeignEvent`/`NonContiguousAck`)
-    /// and the cursor is unchanged. Returns the new opaque cursor.
+    /// each must already have been SENT TO THIS SESSION
+    /// (`mark_sent`) and the batch must extend each named source
+    /// contiguously from its current position, else the WHOLE ack
+    /// refuses (`UnknownEvent`/`ForeignEvent`/`UnsentEvent`/
+    /// `NonContiguousAck`) and NO source's position moves.
+    /// Sources progress independently: acking source B never
+    /// requires source A to be acked first. Returns the new
+    /// opaque cursor.
     async fn ack(&self, session_id: &str, event_ids: &[String]) -> Result<OpaqueCursor, BusError>;
 
-    /// Mark `event_ids` explicitly read (blocker/delegation) and
-    /// return them. Distinct from ack: the replay cursor does
-    /// NOT advance.
+    /// Mark `event_ids` explicitly read (blocker/delegation),
+    /// recording the read state, and return them. Distinct from
+    /// ack: the replay cursor does NOT advance and the events
+    /// remain replayable until acked.
     async fn read(&self, session_id: &str, event_ids: &[String])
         -> Result<Vec<BusEvent>, BusError>;
 }
@@ -210,7 +397,7 @@ pub trait EventSource: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use std::sync::Mutex;
 
     fn ev(id: &str, class: EventClass, tag: &str) -> BusEvent {
@@ -218,34 +405,116 @@ mod tests {
             event_id: id.into(),
             class,
             tag: tag.into(),
-            preview: EventPreview {
-                text: format!("body of {id}"),
-                truncated: false,
-            },
+            preview: EventPreview::new(&format!("body of {id}")),
             follow_ref: format!("space:events:{id}"),
             at: "2026-11-27T00:00:00Z".into(),
         }
     }
 
-    /// In-memory EventSource: finite per-session delivery in order;
-    /// cursor = count of contiguously acked events (u64 LE) — a
-    /// TEST format only (epic 8 owns the real one).
+    fn sev(id: &str, brain: &str) -> BusEvent {
+        BusEvent {
+            event_id: id.into(),
+            class: EventClass::Chat,
+            tag: brain.into(),
+            preview: EventPreview::new(&format!("body of {id}")),
+            follow_ref: format!("{brain}:events:{id}"),
+            at: "2026-11-27T00:00:00Z".into(),
+        }
+    }
+
+    /// An event's source is the brain of its own row pointer
+    /// (`<brain>:events:<id>`; brain names never contain `:`).
+    fn source_of(event: &BusEvent) -> String {
+        event
+            .follow_ref
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[derive(Default)]
+    struct FakeSession {
+        /// Deliverable events in seeded order (per-source ordered).
+        events: Vec<BusEvent>,
+        /// Source brain -> count acked within that source.
+        acked: BTreeMap<String, usize>,
+        /// Ids the pump reported actually sent (`mark_sent`).
+        sent: HashSet<String>,
+        /// Ids explicitly read (`read`); never moves the cursor.
+        read: HashSet<String>,
+    }
+
+    /// In-memory EventSource: finite per-session delivery in order.
+    /// Cursor = JSON `{"v":1,"pos":{<brain>:<acked count>}}`
+    /// mirroring E2's frozen v1 shape — a TEST format only (epic 8
+    /// owns the real one).
     #[derive(Default)]
     struct FakeSource {
-        /// session_id -> (ordered deliverable events, acked count)
-        inner: Mutex<HashMap<String, (Vec<BusEvent>, usize)>>,
+        inner: Mutex<HashMap<String, FakeSession>>,
+    }
+
+    fn encode_cursor(acked: &BTreeMap<String, usize>) -> OpaqueCursor {
+        OpaqueCursor(
+            serde_json::json!({ "v": 1, "pos": acked })
+                .to_string()
+                .into_bytes(),
+        )
+    }
+
+    fn decode_cursor(cursor: Option<&OpaqueCursor>) -> BTreeMap<String, usize> {
+        let mut pos = BTreeMap::new();
+        if let Some(c) = cursor {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&c.0) {
+                if let Some(map) = v.get("pos").and_then(|p| p.as_object()) {
+                    for (brain, n) in map {
+                        if let Some(n) = n.as_u64() {
+                            pos.insert(brain.clone(), n as usize);
+                        }
+                    }
+                }
+            }
+        }
+        pos
     }
 
     impl FakeSource {
         fn seed(&self, session: &str, events: Vec<BusEvent>) {
-            self.inner
-                .lock()
-                .unwrap()
-                .insert(session.into(), (events, 0));
+            self.inner.lock().unwrap().insert(
+                session.into(),
+                FakeSession {
+                    events,
+                    ..Default::default()
+                },
+            );
         }
         fn cursor_of(&self, session: &str) -> OpaqueCursor {
-            let n = self.inner.lock().unwrap()[session].1 as u64;
-            OpaqueCursor(n.to_le_bytes().to_vec())
+            encode_cursor(&self.inner.lock().unwrap()[session].acked)
+        }
+        fn read_ids(&self, session: &str) -> Vec<String> {
+            let g = self.inner.lock().unwrap();
+            let mut ids: Vec<String> = g[session].read.iter().cloned().collect();
+            ids.sort();
+            ids
+        }
+        /// Unknown anywhere refuses as unknown; known-but-another-
+        /// session's refuses as foreign.
+        fn classify(
+            sessions: &HashMap<String, FakeSession>,
+            session_id: &str,
+            id: &str,
+        ) -> Result<(), BusError> {
+            let known = sessions
+                .values()
+                .any(|s| s.events.iter().any(|e| e.event_id == id));
+            if !known {
+                return Err(BusError::UnknownEvent(id.into()));
+            }
+            let own = sessions[session_id].events.iter().any(|e| e.event_id == id);
+            if !own {
+                return Err(BusError::ForeignEvent(id.into()));
+            }
+            Ok(())
         }
     }
 
@@ -258,18 +527,27 @@ mod tests {
             _prefixes: &[String],
             cursor: Option<&OpaqueCursor>,
         ) -> Result<BusEventReceiver, BusError> {
-            let from = match cursor {
-                Some(c) if c.0.len() == 8 => {
-                    u64::from_le_bytes(c.0[..8].try_into().unwrap()) as usize
-                }
-                _ => 0,
-            };
+            // Replay = every event at/after its OWN source's
+            // position. Subscribing marks nothing sent: the pump
+            // still has to write each frame and say so.
+            let pos = decode_cursor(cursor);
             let events: Vec<BusEvent> = {
                 let g = self.inner.lock().unwrap();
-                let (all, _) = g
+                let sess = g
                     .get(session_id)
                     .ok_or_else(|| BusError::Internal("unknown session".into()))?;
-                all[from.min(all.len())..].to_vec()
+                let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+                let mut out = Vec::new();
+                for e in &sess.events {
+                    let src = source_of(e);
+                    let idx = seen.entry(src.clone()).or_insert(0);
+                    let at = *idx;
+                    *idx += 1;
+                    if at >= pos.get(&src).copied().unwrap_or(0) {
+                        out.push(e.clone());
+                    }
+                }
+                out
             };
             let (tx, rx) = mpsc::channel(events.len().max(1));
             for e in events {
@@ -278,36 +556,59 @@ mod tests {
             Ok(rx)
         }
 
+        async fn mark_sent(&self, session_id: &str, event_ids: &[String]) -> Result<(), BusError> {
+            let mut g = self.inner.lock().unwrap();
+            if !g.contains_key(session_id) {
+                return Err(BusError::Internal("unknown session".into()));
+            }
+            for id in event_ids {
+                FakeSource::classify(&g, session_id, id)?;
+            }
+            let sess = g.get_mut(session_id).unwrap();
+            for id in event_ids {
+                sess.sent.insert(id.clone());
+            }
+            Ok(())
+        }
+
         async fn ack(
             &self,
             session_id: &str,
             event_ids: &[String],
         ) -> Result<OpaqueCursor, BusError> {
             let mut g = self.inner.lock().unwrap();
-            // Unknown anywhere in the fake's world refuses as unknown;
-            // known-but-another-session's refuses as foreign.
-            let known: Vec<String> = g
-                .values()
-                .flat_map(|(evs, _)| evs.iter().map(|e| e.event_id.clone()))
-                .collect();
-            let (all, acked) = g
-                .get_mut(session_id)
-                .ok_or_else(|| BusError::Internal("unknown session".into()))?;
-            for id in event_ids {
-                if !known.contains(id) {
-                    return Err(BusError::UnknownEvent(id.clone()));
-                }
-                if !all.iter().any(|e| &e.event_id == id) {
-                    return Err(BusError::ForeignEvent(id.clone()));
-                }
+            if !g.contains_key(session_id) {
+                return Err(BusError::Internal("unknown session".into()));
             }
+            // Validate the WHOLE batch against tentative per-source
+            // positions; commit only if every id passes, so a
+            // refused ack (gap/duplicate after a valid prefix,
+            // unknown/foreign/unsent id) moves nothing.
+            let mut tentative = g[session_id].acked.clone();
             for id in event_ids {
-                match all.get(*acked) {
-                    Some(e) if &e.event_id == id => *acked += 1,
+                FakeSource::classify(&g, session_id, id)?;
+                let sess = &g[session_id];
+                if !sess.sent.contains(id) {
+                    return Err(BusError::UnsentEvent(id.clone()));
+                }
+                let event = sess
+                    .events
+                    .iter()
+                    .find(|e| &e.event_id == id)
+                    .expect("classify proved the event is this session's");
+                let src = source_of(event);
+                let next = tentative.get(&src).copied().unwrap_or(0);
+                let expected = sess.events.iter().filter(|e| source_of(e) == src).nth(next);
+                match expected {
+                    Some(e) if &e.event_id == id => {
+                        *tentative.entry(src).or_insert(0) += 1;
+                    }
                     _ => return Err(BusError::NonContiguousAck(id.clone())),
                 }
             }
-            Ok(OpaqueCursor((*acked as u64).to_le_bytes().to_vec()))
+            let sess = g.get_mut(session_id).unwrap();
+            sess.acked = tentative;
+            Ok(encode_cursor(&sess.acked))
         }
 
         async fn read(
@@ -315,16 +616,24 @@ mod tests {
             session_id: &str,
             event_ids: &[String],
         ) -> Result<Vec<BusEvent>, BusError> {
-            let g = self.inner.lock().unwrap();
-            let (all, _) = g
-                .get(session_id)
-                .ok_or_else(|| BusError::Internal("unknown session".into()))?;
+            let mut g = self.inner.lock().unwrap();
+            if !g.contains_key(session_id) {
+                return Err(BusError::Internal("unknown session".into()));
+            }
+            for id in event_ids {
+                FakeSource::classify(&g, session_id, id)?;
+            }
+            let sess = g.get_mut(session_id).unwrap();
             let mut out = Vec::new();
             for id in event_ids {
-                match all.iter().find(|e| &e.event_id == id) {
-                    Some(e) => out.push(e.clone()),
-                    None => return Err(BusError::ForeignEvent(id.clone())),
-                }
+                sess.read.insert(id.clone());
+                out.push(
+                    sess.events
+                        .iter()
+                        .find(|e| &e.event_id == id)
+                        .expect("classify proved the event is this session's")
+                        .clone(),
+                );
             }
             Ok(out)
         }
@@ -334,11 +643,104 @@ mod tests {
     fn preview_elides_at_the_cap_on_char_boundaries() {
         let body = "é".repeat(PREVIEW_MAX_CHARS + 50);
         let p = EventPreview::new(&body);
-        assert!(p.truncated);
-        assert_eq!(p.text.chars().count(), PREVIEW_MAX_CHARS);
+        assert!(p.truncated());
+        assert_eq!(p.text().chars().count(), PREVIEW_MAX_CHARS);
         let short = EventPreview::new("hi");
-        assert!(!short.truncated);
-        assert_eq!(short.text, "hi");
+        assert!(!short.truncated());
+        assert_eq!(short.text(), "hi");
+        // Exactly at the cap: nothing elided.
+        let exact = EventPreview::new(&"é".repeat(PREVIEW_MAX_CHARS));
+        assert!(!exact.truncated());
+        assert_eq!(exact.text().chars().count(), PREVIEW_MAX_CHARS);
+    }
+
+    #[test]
+    fn preview_from_wire_checks_the_cap_and_preserves_the_flag() {
+        // 200 multibyte chars: accepted, flag preserved either way.
+        for flag in [true, false] {
+            let p = EventPreview::from_wire("é".repeat(200), flag).unwrap();
+            assert_eq!(p.text().chars().count(), 200);
+            assert_eq!(p.truncated(), flag);
+        }
+        // 201 multibyte chars: refused, flag notwithstanding.
+        assert_eq!(
+            EventPreview::from_wire("é".repeat(201), true),
+            Err(BusError::PreviewTooLong(201))
+        );
+        assert_eq!(
+            EventPreview::from_wire(String::new(), false)
+                .unwrap()
+                .text(),
+            ""
+        );
+    }
+
+    #[test]
+    fn project_tag_is_deterministic_and_match_independent() {
+        // No stored tags: the implicit source brain name.
+        assert_eq!(project_tag("space", &[]), "space");
+        // Smallest stored tag wins, whatever order storage (or the
+        // delivering subscription match) presents them in.
+        let tags: Vec<String> = vec!["topic/build".into(), "alerts".into(), "topic/ci".into()];
+        let mut reversed = tags.clone();
+        reversed.reverse();
+        assert_eq!(project_tag("space", &tags), "alerts");
+        assert_eq!(project_tag("space", &reversed), "alerts");
+        assert_eq!(project_tag("space", &["only".into()]), "only");
+    }
+
+    #[test]
+    fn digest_construction_enforces_bounds_counts_and_flag() {
+        let ids = |n: usize| (0..n).map(|i| format!("e{i}")).collect::<Vec<String>>();
+        // At the cap, complete: 20 listed of 20 unacked.
+        let d = BusDigest::new(vec![(EventClass::Chat, 20)], ids(20), false).unwrap();
+        assert_eq!(d.counts(), [(EventClass::Chat, 20)]);
+        assert_eq!(d.oldest_unacked_event_ids().len(), 20);
+        assert!(!d.truncated());
+        // 21 listed ids refuse outright.
+        assert_eq!(
+            BusDigest::new(vec![(EventClass::Chat, 21)], ids(21), false),
+            Err(BusError::DigestTooLong(21))
+        );
+        // At the cap with more behind: counts stay complete (21),
+        // truncated says the 21st exists.
+        let d = BusDigest::new(vec![(EventClass::Chat, 21)], ids(20), true).unwrap();
+        assert!(d.truncated());
+        assert_eq!(d.counts(), [(EventClass::Chat, 21)]);
+        // The same shape lying about the flag refuses, both ways.
+        assert!(matches!(
+            BusDigest::new(vec![(EventClass::Chat, 21)], ids(20), false),
+            Err(BusError::InvalidDigest(_))
+        ));
+        assert!(matches!(
+            BusDigest::new(vec![(EventClass::Chat, 20)], ids(20), true),
+            Err(BusError::InvalidDigest(_))
+        ));
+        // More ids listed than the counts account for refuses.
+        assert!(matches!(
+            BusDigest::new(vec![(EventClass::Chat, 1)], ids(2), false),
+            Err(BusError::InvalidDigest(_))
+        ));
+        // Duplicate class counts refuse (counts are per class).
+        assert!(matches!(
+            BusDigest::new(
+                vec![(EventClass::Chat, 1), (EventClass::Chat, 1)],
+                ids(2),
+                false
+            ),
+            Err(BusError::InvalidDigest(_))
+        ));
+        // Empty digest (absent digest = empty) is valid.
+        assert!(BusDigest::new(vec![], vec![], false).is_ok());
+        // Wire classes: 0 and 999 refuse, never default to chat.
+        assert_eq!(
+            BusDigest::from_wire(vec![(0, 1)], ids(1), false),
+            Err(BusError::UnknownClass(0))
+        );
+        assert_eq!(
+            BusDigest::from_wire(vec![(999, 1)], ids(1), false),
+            Err(BusError::UnknownClass(999))
+        );
     }
 
     #[test]
@@ -377,6 +779,11 @@ mod tests {
         assert_eq!(first.event_id, "e1");
         assert_eq!(second.event_id, "e2");
         assert!(rx.recv().await.is_none(), "finite fake stream ends");
+        // The pump wrote both frames to the stream: only now may
+        // the agent's ack name them.
+        src.mark_sent("s1", &["e1".into(), "e2".into()])
+            .await
+            .unwrap();
 
         let before = src.cursor_of("s1");
         let after = src.ack("s1", &["e1".into(), "e2".into()]).await.unwrap();
@@ -418,13 +825,119 @@ mod tests {
     async fn read_marks_without_advancing_the_cursor() {
         let src = FakeSource::default();
         src.seed("s1", vec![ev("b1", EventClass::Blocker, "bus/")]);
+        assert!(src.read_ids("s1").is_empty(), "nothing read yet");
         let before = src.cursor_of("s1");
         let got = src.read("s1", &["b1".into()]).await.unwrap();
         assert_eq!(got[0].class, EventClass::Blocker);
+        assert_eq!(src.read_ids("s1"), ["b1"], "read state is recorded");
         assert_eq!(src.cursor_of("s1"), before, "read never acks");
         // And the event still replays (unacked) on re-subscribe.
         let mut rx = src.subscribe("s1", &[], Some(&before)).await.unwrap();
         assert_eq!(rx.recv().await.unwrap().unwrap().event_id, "b1");
+    }
+
+    // Review codex-20261127-100653-af71 finding 1: a batch with a
+    // valid prefix then a gap/duplicate must advance NOTHING — the
+    // batch validates against tentative positions and commits
+    // only whole.
+    #[tokio::test]
+    async fn rejected_ack_after_valid_prefix_advances_nothing() {
+        let src = FakeSource::default();
+        src.seed(
+            "s1",
+            vec![
+                ev("e1", EventClass::Chat, "bus/"),
+                ev("e2", EventClass::Chat, "bus/"),
+                ev("e3", EventClass::Chat, "bus/"),
+            ],
+        );
+        let mut rx = src.subscribe("s1", &[], None).await.unwrap();
+        while rx.recv().await.is_some() {}
+        src.mark_sent("s1", &["e1".into(), "e2".into(), "e3".into()])
+            .await
+            .unwrap();
+        let before = src.cursor_of("s1");
+        assert_eq!(
+            src.ack("s1", &["e1".into(), "e3".into()]).await,
+            Err(BusError::NonContiguousAck("e3".into()))
+        );
+        assert_eq!(src.cursor_of("s1"), before, "gap after prefix: no advance");
+        assert_eq!(
+            src.ack("s1", &["e1".into(), "e1".into()]).await,
+            Err(BusError::NonContiguousAck("e1".into()))
+        );
+        assert_eq!(src.cursor_of("s1"), before, "duplicate: no advance");
+        // Replay from the untouched cursor still yields everything.
+        let mut rx2 = src.subscribe("s1", &[], Some(&before)).await.unwrap();
+        assert_eq!(rx2.recv().await.unwrap().unwrap().event_id, "e1");
+        assert_eq!(rx2.recv().await.unwrap().unwrap().event_id, "e2");
+        assert_eq!(rx2.recv().await.unwrap().unwrap().event_id, "e3");
+    }
+
+    // Finding 1: progress is PER-SOURCE — source B acks while
+    // source A has earlier unacked events, and neither source's
+    // position ever leaks into the other.
+    #[tokio::test]
+    async fn ack_is_per_source_independent() {
+        let src = FakeSource::default();
+        src.seed(
+            "s1",
+            vec![sev("a1", "alpha"), sev("b1", "beta"), sev("a2", "alpha")],
+        );
+        let mut rx = src.subscribe("s1", &[], None).await.unwrap();
+        while rx.recv().await.is_some() {}
+        src.mark_sent("s1", &["a1".into(), "b1".into(), "a2".into()])
+            .await
+            .unwrap();
+        // beta advances while alpha is fully unacked…
+        let after_b = src.ack("s1", &["b1".into()]).await.unwrap();
+        // …and replay from there yields only alpha's events.
+        let mut rx2 = src.subscribe("s1", &[], Some(&after_b)).await.unwrap();
+        assert_eq!(rx2.recv().await.unwrap().unwrap().event_id, "a1");
+        assert_eq!(rx2.recv().await.unwrap().unwrap().event_id, "a2");
+        assert!(rx2.recv().await.is_none());
+        // Within alpha, contiguity still binds.
+        assert_eq!(
+            src.ack("s1", &["a2".into()]).await,
+            Err(BusError::NonContiguousAck("a2".into()))
+        );
+        assert_eq!(src.cursor_of("s1"), after_b);
+        let done = src.ack("s1", &["a1".into(), "a2".into()]).await.unwrap();
+        let mut rx3 = src.subscribe("s1", &[], Some(&done)).await.unwrap();
+        assert!(rx3.recv().await.is_none());
+    }
+
+    // Finding 3: a seeded-but-never-sent id cannot ack — not
+    // before subscribe, and not after subscribe queued it either
+    // (queued/coalesced/discarded is not sent). Only the pump's
+    // mark_sent makes an id ackable, and a refused ack leaves
+    // replay bit-identical.
+    #[tokio::test]
+    async fn seeded_but_unsent_id_cannot_ack() {
+        let src = FakeSource::default();
+        src.seed("s1", vec![ev("e1", EventClass::Chat, "bus/")]);
+        let before = src.cursor_of("s1");
+        assert_eq!(
+            src.ack("s1", &["e1".into()]).await,
+            Err(BusError::UnsentEvent("e1".into())),
+            "never even subscribed: unsent"
+        );
+        // The pump takes e1 off the queue but coalesces/discards
+        // it instead of writing the frame: still unmarked.
+        let mut rx = src.subscribe("s1", &[], None).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().unwrap().event_id, "e1");
+        assert_eq!(
+            src.ack("s1", &["e1".into()]).await,
+            Err(BusError::UnsentEvent("e1".into())),
+            "queued then discarded unsent: still refuses"
+        );
+        assert_eq!(src.cursor_of("s1"), before, "cursor unmoved throughout");
+        // Replay is unchanged: e1 redelivers, and once the pump
+        // actually sends it, the same ack succeeds.
+        let mut rx2 = src.subscribe("s1", &[], Some(&before)).await.unwrap();
+        assert_eq!(rx2.recv().await.unwrap().unwrap().event_id, "e1");
+        src.mark_sent("s1", &["e1".into()]).await.unwrap();
+        src.ack("s1", &["e1".into()]).await.unwrap();
     }
 
     #[tokio::test]
@@ -437,13 +950,16 @@ mod tests {
                 ev("e2", EventClass::Chat, "bus/"),
             ],
         );
+        let mut rx = src.subscribe("s1", &[], None).await.unwrap();
+        while rx.recv().await.is_some() {}
+        src.mark_sent("s1", &["e1".into(), "e2".into()])
+            .await
+            .unwrap();
+        let before = src.cursor_of("s1");
         assert_eq!(
             src.ack("s1", &["e2".into()]).await,
             Err(BusError::NonContiguousAck("e2".into()))
         );
-        assert_eq!(
-            src.cursor_of("s1"),
-            OpaqueCursor(0u64.to_le_bytes().to_vec())
-        );
+        assert_eq!(src.cursor_of("s1"), before);
     }
 }

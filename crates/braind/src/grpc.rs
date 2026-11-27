@@ -43,12 +43,16 @@ pub use tonic::{Code, Request};
 // name one surface). The enum is `WireEventClass` here so it can
 // never be confused with the domain `bus::EventClass`.
 pub use pb::{
-    AckFrame, ClassCount, ClientFrame, DigestFrame, EventFrame, HeartbeatFrame, ReadFrame,
-    RegisterFrame, RegisteredFrame, ResyncFrame, ServerFrame, SubscribeFrame, UnsubscribeFrame,
+    AckFrame, ClassCount, ClientFrame, DigestFrame, ErrorFrame, EventFrame, HeartbeatFrame,
+    ReadFrame, RegisterFrame, RegisteredFrame, ResyncFrame, ServerFrame, SubscribeFrame,
+    UnsubscribeFrame,
 };
-pub use pb::{EventClass as WireEventClass, RestoreStatus as WireRestoreStatus};
+pub use pb::{
+    EventClass as WireEventClass, FrameErrorCode as WireFrameErrorCode,
+    RestoreStatus as WireRestoreStatus,
+};
 
-use crate::bus::{BusError, BusEvent, EventClass};
+use crate::bus::{BusDigest, BusError, BusEvent, EventClass, EventPreview};
 use crate::state::RestoreStatus;
 
 /// Map a wire class onto the closed domain list. UNSPECIFIED and
@@ -75,37 +79,80 @@ pub fn restore_status_to_wire(status: RestoreStatus) -> WireRestoreStatus {
 }
 
 /// One domain event as its `ServerFrame::Event` (preview already
-/// bounded by `bus::EventPreview`; the payload rides `follow_ref`).
+/// bounded by the `bus::EventPreview` type invariant; the payload
+/// rides `follow_ref`).
 pub fn bus_event_frame(event: &BusEvent) -> ServerFrame {
     ServerFrame {
         frame: Some(pb::server_frame::Frame::Event(EventFrame {
             event_id: event.event_id.clone(),
             class: event_class_to_wire(event.class) as i32,
             tag: event.tag.clone(),
-            preview: event.preview.text.clone(),
-            preview_truncated: event.preview.truncated,
+            preview: event.preview.text().to_string(),
+            preview_truncated: event.preview.truncated(),
             follow_ref: event.follow_ref.clone(),
             at: event.at.clone(),
         })),
     }
 }
 
-/// A wire `EventFrame` back to the domain event. An unspecified/
-/// unknown class refuses.
+/// A wire `EventFrame` back to the domain event — the checked
+/// boundary. An unspecified/unknown class refuses; `event_id`
+/// must be present; the preview must fit the cap
+/// ([`EventPreview::from_wire`]); and `follow_ref` must parse as
+/// THIS event's own row pointer `<brain>:events:<event_id>` (the
+/// one pointer grammar, `brain_core::Pointer`) — an absent or
+/// unrelated ref would strand the payload, so it refuses.
 pub fn bus_event_from_frame(frame: &EventFrame) -> Result<BusEvent, BusError> {
     let class =
         WireEventClass::try_from(frame.class).map_err(|_| BusError::UnknownClass(frame.class))?;
+    if frame.event_id.is_empty() {
+        return Err(BusError::MissingEventId);
+    }
+    let preview = EventPreview::from_wire(frame.preview.clone(), frame.preview_truncated)?;
+    match brain_core::Pointer::parse(&frame.follow_ref) {
+        Ok(brain_core::Pointer::Row {
+            collection, key, ..
+        }) if collection == "events" && key == frame.event_id => {}
+        _ => return Err(BusError::InvalidFollowRef(frame.follow_ref.clone())),
+    }
     Ok(BusEvent {
         event_id: frame.event_id.clone(),
         class: event_class_from_wire(class)?,
         tag: frame.tag.clone(),
-        preview: crate::bus::EventPreview {
-            text: frame.preview.clone(),
-            truncated: frame.preview_truncated,
-        },
+        preview,
         follow_ref: frame.follow_ref.clone(),
         at: frame.at.clone(),
     })
+}
+
+/// One domain digest as its `ServerFrame::Digest` (bounds already
+/// enforced by the `bus::BusDigest` type invariant).
+pub fn digest_frame(digest: &BusDigest) -> ServerFrame {
+    ServerFrame {
+        frame: Some(pb::server_frame::Frame::Digest(DigestFrame {
+            counts: digest
+                .counts()
+                .iter()
+                .map(|(class, count)| ClassCount {
+                    class: event_class_to_wire(*class) as i32,
+                    count: *count,
+                })
+                .collect(),
+            oldest_unacked_event_ids: digest.oldest_unacked_event_ids().to_vec(),
+            truncated: digest.truncated(),
+        })),
+    }
+}
+
+/// A wire `DigestFrame` back to the domain digest — checked:
+/// closed classes, the oldest-id cap, and counts/truncation
+/// consistency all enforce via [`BusDigest::from_wire`].
+pub fn digest_from_frame(frame: &DigestFrame) -> Result<BusDigest, BusError> {
+    BusDigest::from_wire(
+        frame.counts.iter().map(|c| (c.class, c.count)).collect(),
+        frame.oldest_unacked_event_ids.clone(),
+        frame.truncated,
+    )
 }
 
 /// The generated client over a plain HTTP/2 channel.
@@ -775,6 +822,15 @@ mod tests {
                     truncated: true,
                 })),
             },
+            // The recoverable in-stream refusal (item 23/30
+            // reconciliation): additive field 5, stream stays open.
+            ServerFrame {
+                frame: Some(server_frame::Frame::Error(ErrorFrame {
+                    code: WireFrameErrorCode::AckRefused as i32,
+                    message: "non-contiguous ack at event_id: e3".into(),
+                    event_ids: vec!["e3".into()],
+                })),
+            },
         ];
         for frame in &servers {
             let bytes = frame.encode_to_vec();
@@ -791,7 +847,7 @@ mod tests {
             class: EventClass::Delegation,
             tag: "plan/".into(),
             preview: crate::bus::EventPreview::new("do the thing"),
-            follow_ref: "space:items:9".into(),
+            follow_ref: "space:events:e9".into(),
             at: "2026-11-27T00:00:00Z".into(),
         };
         let frame = bus_event_frame(&event);
@@ -808,6 +864,122 @@ mod tests {
                 Err(BusError::UnknownClass(bad)),
                 "class {bad} must refuse, not become chat"
             );
+        }
+    }
+
+    // Review codex-20261127-100653-af71 finding 2: the preview
+    // cap holds THROUGH the wire conversions — 200 multibyte
+    // chars pass with the truncated flag preserved, 201 refuse.
+    #[test]
+    fn wire_preview_cap_holds_through_conversion() {
+        let base = EventFrame {
+            event_id: "e1".into(),
+            class: WireEventClass::Chat as i32,
+            tag: "bus/".into(),
+            preview: "é".repeat(200),
+            preview_truncated: true,
+            follow_ref: "space:events:e1".into(),
+            at: "2026-11-27T00:00:00Z".into(),
+        };
+        let event = bus_event_from_frame(&base).unwrap();
+        assert_eq!(event.preview.text().chars().count(), 200);
+        assert!(event.preview.truncated(), "valid flag preserved");
+        // …and back out at exactly the cap, never over.
+        let pb::server_frame::Frame::Event(wire) = bus_event_frame(&event).frame.unwrap() else {
+            panic!("expected Event frame");
+        };
+        assert_eq!(wire.preview.chars().count(), 200);
+
+        let over = EventFrame {
+            preview: "é".repeat(201),
+            preview_truncated: false,
+            ..base
+        };
+        assert_eq!(
+            bus_event_from_frame(&over),
+            Err(BusError::PreviewTooLong(201))
+        );
+    }
+
+    // Finding 5: event_id must be present and follow_ref must be
+    // the event's OWN `<brain>:events:<event_id>` row — absent,
+    // unrelated-collection and wrong-key refs all refuse; the
+    // corresponding row passes (see also the mapping test above).
+    #[test]
+    fn absent_or_unrelated_follow_ref_refuses() {
+        let bare = EventFrame {
+            class: WireEventClass::Chat as i32,
+            ..Default::default()
+        };
+        assert_eq!(
+            bus_event_from_frame(&bare),
+            Err(BusError::MissingEventId),
+            "a class-only frame has no id to ack and no payload path"
+        );
+        for bad_ref in ["space:items:9", "space:events:e8", "space:e9", ""] {
+            let wire = EventFrame {
+                event_id: "e9".into(),
+                class: WireEventClass::Chat as i32,
+                follow_ref: bad_ref.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                bus_event_from_frame(&wire),
+                Err(BusError::InvalidFollowRef(bad_ref.into())),
+                "follow_ref {bad_ref:?} must refuse"
+            );
+        }
+        let good = EventFrame {
+            event_id: "e9".into(),
+            class: WireEventClass::Chat as i32,
+            follow_ref: "plan/space:events:e9".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            bus_event_from_frame(&good).unwrap().follow_ref,
+            "plan/space:events:e9"
+        );
+    }
+
+    // Finding 6: the digest bound + closed classes hold THROUGH
+    // the wire conversions at the 20/21 boundary, with complete
+    // counts preserved across a domain->wire->domain round-trip.
+    #[test]
+    fn digest_wire_conversion_enforces_bounds_and_classes() {
+        let ids = |n: usize| (0..n).map(|i| format!("e{i}")).collect::<Vec<String>>();
+        let digest = BusDigest::new(
+            vec![(EventClass::Chat, 15), (EventClass::Blocker, 6)],
+            ids(20),
+            true,
+        )
+        .unwrap();
+        let pb::server_frame::Frame::Digest(wire) = digest_frame(&digest).frame.unwrap() else {
+            panic!("expected Digest frame");
+        };
+        assert_eq!(wire.oldest_unacked_event_ids.len(), 20);
+        assert_eq!(digest_from_frame(&wire).unwrap(), digest);
+
+        // 21 ids on the wire refuse, whatever the counts say.
+        let over = DigestFrame {
+            counts: vec![ClassCount {
+                class: WireEventClass::Chat as i32,
+                count: 21,
+            }],
+            oldest_unacked_event_ids: ids(21),
+            truncated: false,
+        };
+        assert_eq!(digest_from_frame(&over), Err(BusError::DigestTooLong(21)));
+        // Unspecified/unknown count classes refuse.
+        for bad in [WireEventClass::Unspecified as i32, 999] {
+            let wire = DigestFrame {
+                counts: vec![ClassCount {
+                    class: bad,
+                    count: 1,
+                }],
+                oldest_unacked_event_ids: ids(1),
+                truncated: false,
+            };
+            assert_eq!(digest_from_frame(&wire), Err(BusError::UnknownClass(bad)));
         }
     }
 

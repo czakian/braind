@@ -79,6 +79,17 @@ enum RestoreStatus {
   RESTORE_STATUS_EXPIRED_REBUILD = 3;
 }
 
+// Which client frame a recoverable ErrorFrame refused (closed list;
+// 0 unspecified/refusable). Item 23/30 reconciliation: a gapped,
+// foreign or never-sent ack is refused IN-STREAM and the stream
+// stays open — a tonic status would terminate the RPC, and Resync
+// already means the replay cursor itself can no longer be honored.
+enum FrameErrorCode {
+  FRAME_ERROR_CODE_UNSPECIFIED = 0;
+  FRAME_ERROR_CODE_ACK_REFUSED = 1;
+  FRAME_ERROR_CODE_READ_REFUSED = 2;
+}
+
 // First frame on the stream. Labels are self-described provenance
 // (trusted-local, no issuers/grants), mirroring the R1 agents row;
 // empty means absent. `cursor` is the opaque multi-source replay
@@ -172,12 +183,24 @@ message DigestFrame {
   bool truncated = 3;
 }
 
+// A RECOVERABLE refusal of one client frame (today: Ack/Read): the
+// named frame had NO effect (an ack refusal advances no cursor) and
+// the stream stays open for later frames. Distinct from Resync
+// (the cursor can no longer be honored) and from a tonic status
+// (the RPC is over). `event_ids` names the refused ids, when any.
+message ErrorFrame {
+  FrameErrorCode code = 1;
+  string message = 2;
+  repeated string event_ids = 3;
+}
+
 message ServerFrame {
   oneof frame {
     RegisteredFrame registered = 1;
     EventFrame event = 2;
     ResyncFrame resync = 3;
     DigestFrame digest = 4;
+    ErrorFrame error = 5;
   }
 }
 

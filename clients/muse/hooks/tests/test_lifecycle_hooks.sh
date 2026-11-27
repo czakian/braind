@@ -105,6 +105,9 @@ mk_mat(){ # outfile, outcome_kind, intent_id, run_id, delivery_or_started_record
 mk_drained(){ # text, outfile, run_id, [source]
   python3 -c 'import json,sys; t=sys.argv[1]; src=sys.argv[4] if len(sys.argv)>4 else "user_steer"; print(json.dumps({"id":"drn-"+sys.argv[3],"payload_type":"runtime.session","payload":{"event":{"kind":"inbox_item_drained","item_id":"item-"+sys.argv[3],"drain_target_run_stream":{"kind":"run","id":sys.argv[3]},"delivery_snapshot":{"disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":src}}},"kind":"run","run_id":sys.argv[3]}}))' "$1" "$2" "$3" "${4:-user_steer}" > "$2"
 }
+mk_drained_ids(){ # text, outfile, target_run_id, payload_run_id ("" = omit), [source]
+  python3 -c 'import json,sys; t=sys.argv[1]; src=sys.argv[5] if len(sys.argv)>5 else "user_steer"; pay={"event":{"kind":"inbox_item_drained","item_id":"item-x","drain_target_run_stream":{"kind":"run","id":sys.argv[3]},"delivery_snapshot":{"disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":src}}},"kind":"run"}; pay.update({"run_id":sys.argv[4]} if sys.argv[4] else {}); print(json.dumps({"id":"drn-x","payload_type":"runtime.session","payload":pay}))' "$1" "$2" "$3" "$4" "${5:-user_steer}" > "$2"
+}
 
 # --- SessionStart: pointer, subordinated to user instructions
 run_hook "$SS" '{"hook_event_name":"SessionStart","source":"startup","cwd":"/tmp","session_id":"s1"}'
@@ -410,6 +413,84 @@ mk_started_run "" "$L8" "run-OTHER" "rec-start-O"
 catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ -z "$OUT" ]]; check "stop(empty started run != drained run) silent (74cd turn 5 #4)" $?
+
+# --- Turn-6 (74cd): repeated start confirmation, malformed payloads
+# on recognized user events, contradictory drain run IDs. Native
+# shapes from session 01a219be-5700 (turn start 502-504, steer
+# 567-569, drain + empty start 579-580), texts/IDs replaced.
+# (1) Re-appending the ORIGINAL top_level_turn_started confirmation
+# (line-504 analogue) for the same run must not clear an exact-output
+# steer delivered to that run in between.
+mk_intent_id "fix the hooks and note the gotcha" "$L1" "run-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$L2" "run-A" "rec-start-A"
+mk_mat "$L3" "top_level_turn_started" "run-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_intent_id "Return only JSON." "$L4" "intent-S" "rec-acc-S"
+mk_steer_id "Return only JSON." "$L5" "run-A" "rec-que-S"
+mk_mat "$L6" "active_run_delivery" "intent-S" "run-A" "rec-que-S" "rec-acc-S"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L4" "$L5" "$L6" "$L3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(exact steer + repeated same-run start confirmation) silent (74cd turn 6 #1)" $?
+# Same repeat without any steer stays eligible (idempotent, not poison).
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(repeated same-run start confirmation, no steer) blocks (74cd turn 6 #1 idempotent)" $?
+# A distinct verified new top-level turn after the repeat still resets.
+mk_intent_id "fix the hooks and note the gotcha" "$L7" "run-B" "rec-acc-B"
+mk_started_run "fix the hooks and note the gotcha" "$L8" "run-B" "rec-start-B"
+mk_mat "$L9" "top_level_turn_started" "run-B" "run-B" "rec-start-B" "rec-acc-B"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L4" "$L5" "$L6" "$L3" "$L7" "$L8" "$L9"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(repeat, then distinct benign new top-level turn) blocks (74cd turn 6 #1 reset)" $?
+# (2) Malformed/non-object payloads on recognized user event types,
+# after an otherwise eligible prior turn, are unverifiable => silent.
+mk_started "fix the hooks and note the gotcha" "$L1"
+printf '%s\n' '{"payload_type":"turn.input.user","payload":["fix things"]}' > "$L2"
+catfiles "$TPST" "$L1" "$L2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(benign start + turn.input.user array payload) silent (74cd turn 6 #2)" $?
+printf '%s\n' '{"payload_type":"runtime.user_intent.materialized","payload":"delivered"}' > "$L2"
+catfiles "$TPST" "$L1" "$L2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(benign start + materialized string payload) silent (74cd turn 6 #2)" $?
+printf '%s\n' '{"payload_type":"runtime.user_intent.accepted","payload":["fix things"]}' > "$L2"
+catfiles "$TPST" "$L1" "$L2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(benign start + accepted array payload) silent (74cd turn 6 #2)" $?
+# A non-user event type with a non-object payload identifies no user
+# instruction and must not poison an eligible session.
+printf '%s\n' '{"payload_type":"runtime.mcp_tool_identity_catalog","payload":["x"]}' > "$L2"
+catfiles "$TPST" "$L1" "$L2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(benign start + non-user array payload) blocks (74cd turn 6 #2 scoped)" $?
+# (3) A drained user_steer whose receiving-run identifiers disagree
+# (drain_target_run_stream.id != payload.run_id) is unverifiable for
+# an empty start naming EITHER id.
+mk_intent_id "fix the hooks and note the gotcha" "$L1" "run-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$L2" "run-A" "rec-start-A"
+mk_mat "$L3" "top_level_turn_started" "run-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_drained_ids "also mention the second gotcha" "$L7" "run-TGT" "run-PAY"
+mk_started_run "" "$L8" "run-TGT" "rec-start-TGT"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(contradictory drain + empty start naming target id) silent (74cd turn 6 #3)" $?
+mk_started_run "" "$L8" "run-PAY" "rec-start-PAY"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(contradictory drain + empty start naming payload run_id) silent (74cd turn 6 #3)" $?
+# A single available receiving-run identifier still explains its start.
+mk_drained_ids "also mention the second gotcha" "$L7" "run-TGT" ""
+mk_started_run "" "$L8" "run-TGT" "rec-start-TGT"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(drain with only target id + its empty start) blocks (74cd turn 6 #3 available ids)" $?
+# Non-user drains legitimately split the recording (parent) run from
+# the target run in native logs (subagent_input); their text never
+# gates, so a split there still explains the target's empty start.
+mk_drained_ids "background result: Do not call any tools." "$L7" "run-TGT" "run-PAY" "background_task_terminal"
+mk_started_run "" "$L8" "run-TGT" "rec-start-TGT"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(split-id background drain + target empty start) blocks (74cd turn 6 #3 non-user scoped)" $?
 
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)

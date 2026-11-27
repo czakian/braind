@@ -61,10 +61,14 @@ Code plugin.
   instruction binds the whole session (an ordinary follow-up never
   lifts it), a recognized exact-output demand binds its whole
   reply/run (turn start plus same-run steers — an additive steer
-  never clears it; only a verified new top-level turn resets it;
-  materialized deliveries must associate by intent/delivery ID with
-  a decoded instruction, and a drained steer's empty receiving start
-  counts as decoded for that run),
+  never clears it; only a verified new top-level turn resets it — a
+  repeated start confirmation for an already-started run is
+  idempotent and preserves its later steers; materialized deliveries
+  must associate by intent/delivery ID with a decoded instruction,
+  a recognized user event with a malformed non-object payload is
+  undecodable, and a drained steer's empty receiving start counts
+  as decoded for that run only when its available receiving-run
+  identifiers agree),
   and unknown eligibility (no log, no instruction, a log beyond the
   tail window, a malformed line, a user delivery the shell cannot
   decode or associate) never blocks. The phrase matcher is a

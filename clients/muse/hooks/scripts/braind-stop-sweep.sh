@@ -45,7 +45,12 @@
 #      associate by intent/delivery/record ID with an already-decoded
 #      instruction, and an empty run start is decoded only when a
 #      decoded inbox drain (user_steer snapshot text, or a classified
-#      non-user snapshot) backs that run. The phrase matching is a
+#      non-user snapshot) backs that run. A repeated start
+#      confirmation for an already-started run is idempotent — it
+#      never clears that run's later steers; a recognized user event
+#      (by payload_type) with a malformed non-object payload, and a
+#      drained user_steer whose receiving-run identifiers disagree,
+#      are unverifiable (74cd turn 6). The phrase matching is a
 #      CONSERVATIVE HEURISTIC, not a proof: it errs silent (quoted or
 #      descriptive restriction vocabulary also suppresses the sweep)
 #      and it can miss paraphrases — guaranteed behavior needs the
@@ -191,6 +196,9 @@ seg_prompts = []  # instructions contributing to the CURRENT reply/run:
 # verified new top-level turn (74cd turn 5).
 verifiable = True
 current_run = None
+started_runs = set()  # runs whose top-level start was already processed:
+# a repeated start confirmation for one of these is idempotent and
+# must preserve steers delivered to that run since (74cd turn 6)
 decoded_ids = {}  # intent/delivery/record id -> decoded instruction texts
 drained_runs = set()  # runs whose empty started a decoded drain explains
 pending_drain = False  # drain seen, its (run-id-less) empty start pending
@@ -266,8 +274,18 @@ if path:
             continue
         if not isinstance(d, dict):
             continue
+        ptype = d.get("payload_type")
         payload = d.get("payload") or {}
         if not isinstance(payload, dict):
+            # Identify recognized user events by payload_type BEFORE
+            # skipping a malformed payload (74cd turn 6): the type
+            # names a user delivery whose text/association is
+            # undecodable, so eligibility is unknown. Other types
+            # name no user instruction and stay ignored.
+            if ptype in ("runtime.user_intent.accepted",
+                         "runtime.user_intent.materialized",
+                         "turn.input.user"):
+                verifiable = False
             continue
         event = payload.get("event") or {}
         if not isinstance(event, dict):
@@ -282,7 +300,6 @@ if path:
                         if isinstance(name, str) and name.startswith(
                                 ("mcp__brains__", "mcp__brains.")):
                             brains_use = True
-        ptype = d.get("payload_type")
         rec_id = d.get("id")
         run_id = payload.get("run_id") if isinstance(
             payload.get("run_id"), str) and payload.get("run_id") else None
@@ -320,16 +337,24 @@ if path:
                 if matched is None:
                     verifiable = False  # unmatched user delivery
                 elif okind == "top_level_turn_started":
-                    # Verified new top-level turn: its segment is
-                    # exactly its own decoded texts (the started line
-                    # normally already made it so; this also covers a
+                    # Verified new top-level turn ONLY when its run
+                    # has not already started: its segment is exactly
+                    # its own decoded texts (the started line normally
+                    # already made it so; this also covers a
                     # materialized turn whose started line is absent).
-                    if seg_prompts != matched:
-                        seg_prompts.clear()
-                        for t in matched:
-                            seg_add(t)
+                    # A repeated confirmation for an already-started
+                    # run is idempotent — it preserves steers delivered
+                    # to that run since its start (74cd turn 6), and a
+                    # confirmation naming no run proves no distinct
+                    # turn, so it likewise resets nothing.
                     orun = outcome.get("run_id")
-                    if isinstance(orun, str) and orun:
+                    if isinstance(orun, str) and orun \
+                            and orun not in started_runs:
+                        if seg_prompts != matched:
+                            seg_prompts.clear()
+                            for t in matched:
+                                seg_add(t)
+                        started_runs.add(orun)
                         current_run = orun
                 elif run_id or isinstance(outcome.get("run_id"), str):
                     orun = outcome.get("run_id")
@@ -373,10 +398,21 @@ if path:
             if run_id and run_id not in targets:
                 targets.append(run_id)
             if isinstance(snap, dict) and isinstance(sname, str) and sname:
-                drained_runs.update(targets)
-                pending_drain = True
-                if targets:
-                    current_run = targets[0]
+                if sname == "user_steer" and len(targets) > 1:
+                    # The available receiving-run identifiers
+                    # (drain_target_run_stream.id, payload.run_id)
+                    # disagree about which run received this user
+                    # instruction: unverifiable for an empty start
+                    # naming either (74cd turn 6). Register neither.
+                    # Non-user snapshots never gate and native ones
+                    # legitimately split parent/target runs, so they
+                    # keep explaining their starts as before.
+                    verifiable = False
+                else:
+                    drained_runs.update(targets)
+                    pending_drain = True
+                    if targets:
+                        current_run = targets[0]
                 if sname == "user_steer":
                     inner = snap.get("payload")
                     text = inner.get("prompt") if isinstance(
@@ -399,6 +435,7 @@ if path:
                 register([rec_id], [prompt])
                 add_instruction(prompt, new_turn=True)
                 if run_id:
+                    started_runs.add(run_id)
                     current_run = run_id
             else:
                 verifiable = False
@@ -416,6 +453,7 @@ if path:
                          [prompt])
                 add_instruction(prompt, new_turn=new_turn)
                 if run_id:
+                    started_runs.add(run_id)
                     current_run = run_id
                 pending_drain = False
             elif "prompt" in event or "prompt" in payload:
@@ -426,6 +464,7 @@ if path:
                 if prompt == "" and ((run_id and run_id in drained_runs)
                                       or (not run_id and pending_drain)):
                     if run_id:
+                        started_runs.add(run_id)
                         current_run = run_id
                     pending_drain = False
                 else:

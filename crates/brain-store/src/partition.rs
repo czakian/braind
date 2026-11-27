@@ -150,16 +150,27 @@ fn relative_candidate(dir: &Path) -> Option<BrainName> {
 /// directory is a catalog root when its parent is a braind home —
 /// the home carries its `catalog.sqlite` beside `brains/`
 /// ([`crate::BraindHome::catalog_path`], opened by the daemon at
-/// startup). A literal `brains` segment whose parent is no home
-/// proves nothing: inside a symlinked alias root
-/// (`brains -> store`) a brain NAME can itself contain a
-/// `brains` segment (`team/brains/sub/space`), and the physical
-/// cwd under that inner segment looks exactly like a cwd under a
-/// genuine root — the segment alone must never grant the
-/// cwd-tied exception below.
+/// startup) AND that file is a catalog this build owns: its
+/// `application_id` ownership marker ([`schema::CATALOG_APP_ID`])
+/// is verified through a READ-ONLY connection, so an empty or
+/// foreign leftover at the catalog path proves nothing. A literal
+/// `brains` segment whose parent is no such home proves nothing
+/// either: inside a symlinked alias root (`brains -> store`) a
+/// brain NAME can itself contain a `brains` segment
+/// (`team/brains/sub/space`), and the physical cwd under that
+/// inner segment looks exactly like a cwd under a genuine root —
+/// the segment alone must never grant the cwd-tied exception
+/// below.
 fn is_catalog_root(root: &Path) -> bool {
-    root.parent()
-        .is_some_and(|home| crate::BraindHome::new(home).catalog_path().is_file())
+    root.parent().is_some_and(|home| {
+        let path = crate::BraindHome::new(home).catalog_path();
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|conn| {
+                conn.busy_timeout(std::time::Duration::from_secs(5))?;
+                conn.query_row("PRAGMA application_id", [], |r| r.get::<_, i32>(0))
+            })
+            .is_ok_and(|id| id == schema::CATALOG_APP_ID)
+    })
 }
 
 /// The plain-relative-open contract: a RELATIVE spelling that is
@@ -181,14 +192,21 @@ fn is_catalog_root(root: &Path) -> bool {
 /// spelling stays untied and tagged bus appends fail closed
 /// until [`Partition::open_in`] / `set_source_name` supplies the
 /// root — the plain-relative contract. The single-segment
-/// exception is narrow: ONLY a normalized path of exactly one
-/// Normal component (`space` — not `../space`, whose leading
-/// `..` is a second component, and not a zero-component `.` or
-/// `child/..`, which spell no segment at all) keeps the
-/// outside-tree fallback, as does every absolute spelling, whose
-/// full lexical path is the evidence. `cwd` is the operation's
-/// one snapshot; `dest` is the lexical destination anchored
-/// to it.
+/// exception is narrower still: ONLY a normalized path of
+/// exactly one Normal component (`space` — not `../space`, whose
+/// leading `..` is a second component, and not a zero-component
+/// `.` or `child/..`, which spell no segment at all) whose
+/// anchored destination infers NO catalog candidate keeps the
+/// outside-tree fallback. A candidate inferred from the cwd
+/// ancestors (`space` opened from inside `.../brains/sub/`
+/// spells the candidate `sub/space` against that root) is a
+/// catalog identity claim, not a fallback: it needs the same
+/// verified-root evidence as any multi-segment spelling, paired
+/// with the root that produced it ([`source_identity_for`]).
+/// Every absolute spelling is exempt here — its full lexical
+/// path is the evidence the paired derivation measures. `cwd`
+/// is the operation's one snapshot; `dest` is the lexical
+/// destination anchored to it.
 fn relative_spelling_is_untied(dir: &Path, cwd: &Path, dest: &Path) -> bool {
     use std::path::Component;
     if dir.is_absolute() {
@@ -196,21 +214,26 @@ fn relative_spelling_is_untied(dir: &Path, cwd: &Path, dest: &Path) -> bool {
     }
     let normalized = normalize_lexical(dir);
     let comps: Vec<Component<'_>> = normalized.components().collect();
-    if matches!(comps.as_slice(), [Component::Normal(_)]) {
-        return false;
-    }
     if matches!(comps.first(), Some(Component::Normal(seg)) if *seg == BRAINS_DIR_NAME) {
         return false;
     }
     // The outermost `brains` root prefix of the physical cwd, if
-    // any: tied only when it is a KNOWN catalog root and the
-    // destination remains inside it.
+    // any: tied only when it is a VERIFIED catalog root and the
+    // destination remains inside it. A candidate inferred from
+    // an unverified cwd root — by ANY spelling, one component
+    // included — stays untied.
     let mut root = PathBuf::new();
     for c in normalize_lexical(cwd).components() {
         root.push(c.as_os_str());
         if matches!(c, Component::Normal(seg) if seg == BRAINS_DIR_NAME) {
             return !(dest.starts_with(&root) && is_catalog_root(&root));
         }
+    }
+    // No `brains` root in the cwd: the one-component fallback
+    // stands only when the anchored destination itself infers
+    // no catalog candidate.
+    if matches!(comps.as_slice(), [Component::Normal(_)]) {
+        return !catalog_candidates(dest).is_empty();
     }
     true
 }
@@ -242,40 +265,92 @@ fn brain_name_relative(cwd: &Path, brains_dir: &Path, dir: &Path) -> Option<Brai
     BrainName::parse(&segs.join("/")).ok()
 }
 
-/// Every catalog name a caller holding only the partition directory
-/// could derive: one per `brains/` ancestor whose suffix parses as a
-/// brain name, outermost root first. An ordinary layout has exactly
-/// ONE — including an imported partition at
+/// One inferred catalog identity, PAIRED with the `brains/` root
+/// that produced it: evidence for one root can never validate a
+/// name derived from another. `name` is `None` when the suffix
+/// under THIS root is not an addressable brain name (a dot
+/// segment like `staging.v1` — the catalog walk skips such a
+/// directory entirely): that root then addresses no partition
+/// here, whatever an inner root's suffix spells.
+struct CatalogCandidate {
+    root: PathBuf,
+    name: Option<BrainName>,
+}
+
+impl CatalogCandidate {
+    /// The candidate's name, kept only when its address under
+    /// ITS OWN root (`<root>/<name>`) is exactly the directory
+    /// the name was derived from.
+    fn addressed_name(&self, dir: &Path) -> Option<&BrainName> {
+        self.name
+            .as_ref()
+            .filter(|name| self.root.join(name.rel_path()) == dir)
+    }
+}
+
+/// Every catalog candidate a caller holding only the partition
+/// directory could derive: one per `brains/` ancestor, outermost
+/// root first, each paired with its root. An ordinary layout has
+/// exactly ONE — including an imported partition at
 /// `brains/<user>/<host>/<name>`, whose catalog name IS that
-/// origin-qualified path (§2) — and a directory outside any `brains/`
-/// tree has none. More than one is genuinely ambiguous from the path
-/// alone (a brain name with a literal `brains` segment, e.g.
-/// `team/brains/space` at `brains/team/brains/space`): no root may
-/// be chosen silently, so the caller must name the source through
+/// origin-qualified path (§2) — and a directory outside any
+/// `brains/` tree has none. More than one VALID candidate is
+/// genuinely ambiguous from the path alone (a brain name with a
+/// literal `brains` segment, e.g. `team/brains/space` at
+/// `brains/team/brains/space`): no root may be chosen silently,
+/// so the caller must name the source through
 /// [`Partition::open_in`] / `set_source_name`.
-fn catalog_relative_candidates(dir: &Path) -> Vec<BrainName> {
+fn catalog_candidates(dir: &Path) -> Vec<CatalogCandidate> {
+    use std::path::Component;
     // `open` passes a resolved directory (no `.` / `..` left); the
     // lexical normalization keeps that contract for any other
     // caller — a `..` must pop a segment, never be discarded.
     let dir = normalize_lexical(dir);
-    let comps: Vec<String> = dir
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
+    let comps: Vec<Component<'_>> = dir.components().collect();
     let mut candidates = Vec::new();
-    // An empty relative path (a brain literally named `brains`, or a
-    // trailing `brains` segment) names no partition and is skipped.
-    for (i, seg) in comps.iter().enumerate() {
-        if seg == BRAINS_DIR_NAME && i + 1 < comps.len() {
-            if let Ok(name) = BrainName::parse(&comps[i + 1..].join("/")) {
-                candidates.push(name);
+    let mut root = PathBuf::new();
+    for (i, c) in comps.iter().enumerate() {
+        root.push(c.as_os_str());
+        // An empty relative path (a brain literally named
+        // `brains`, or a trailing `brains` segment) names no
+        // partition and is skipped.
+        if !matches!(c, Component::Normal(seg) if *seg == BRAINS_DIR_NAME) || i + 1 >= comps.len() {
+            continue;
+        }
+        let mut segs: Vec<String> = Vec::new();
+        let mut addressable = true;
+        for suffix in &comps[i + 1..] {
+            match suffix {
+                Component::Normal(seg) => segs.push(seg.to_string_lossy().into_owned()),
+                _ => addressable = false,
+            }
+        }
+        let name = addressable
+            .then(|| BrainName::parse(&segs.join("/")).ok())
+            .flatten();
+        candidates.push(CatalogCandidate {
+            root: root.clone(),
+            name,
+        });
+    }
+    candidates
+}
+
+/// The names of the candidates addressing `dir`, outermost root
+/// first, duplicates removed.
+fn addressed_names<'a>(
+    candidates: impl IntoIterator<Item = &'a CatalogCandidate>,
+    dir: &Path,
+) -> Vec<BrainName> {
+    let mut names: Vec<BrainName> = Vec::new();
+    for candidate in candidates {
+        if let Some(name) = candidate.addressed_name(dir) {
+            if !names.contains(name) {
+                names.push(name.clone());
             }
         }
     }
-    candidates
+    names
 }
 
 /// What a partition handle knows about its own source name.
@@ -323,13 +398,30 @@ fn fallback_name(manifest_brain: &BrainName, dir: &Path) -> BrainName {
 }
 
 fn source_identity_for(dir: &Path) -> SourceIdentity {
-    let mut candidates = catalog_relative_candidates(dir).into_iter();
-    match (candidates.next(), candidates.next()) {
-        (None, _) => SourceIdentity::Unknown,
-        (Some(only), None) => SourceIdentity::Known(only),
-        (Some(first), Some(second)) => {
-            SourceIdentity::Ambiguous([first, second].into_iter().chain(candidates).collect())
-        }
+    let dir = normalize_lexical(dir);
+    let candidates = catalog_candidates(&dir);
+    // A VERIFIED catalog root among the ancestors owns the
+    // evidence: only names derived relative to a verified root —
+    // each checked against ITS root's address — may bind. When
+    // no verified root addresses this directory (its relative
+    // name is invalid, e.g. a dot segment under it), an explicit
+    // source is required: never fall through to a candidate an
+    // unverified inner root produced.
+    let verified: Vec<&CatalogCandidate> = candidates
+        .iter()
+        .filter(|candidate| is_catalog_root(&candidate.root))
+        .collect();
+    if !verified.is_empty() {
+        return match addressed_names(verified, &dir).as_slice() {
+            [] => SourceIdentity::Untied,
+            [only] => SourceIdentity::Known(only.clone()),
+            several => SourceIdentity::Ambiguous(several.to_vec()),
+        };
+    }
+    match addressed_names(&candidates, &dir).as_slice() {
+        [] => SourceIdentity::Unknown,
+        [only] => SourceIdentity::Known(only.clone()),
+        several => SourceIdentity::Ambiguous(several.to_vec()),
     }
 }
 
@@ -344,8 +436,8 @@ fn source_identity_for(dir: &Path) -> SourceIdentity {
 /// `brains/` ancestors stay Ambiguous; outside a `brains/` tree
 /// the identity is Unknown and `source_name()` falls back. When
 /// the spellings diverge — a symlink crossed by `..` — the
-/// identity stays Untied. A multi-component relative spelling the
-/// physical cwd cannot tie to a containing brains root (see
+/// identity stays Untied. A relative spelling the physical cwd
+/// cannot tie to a containing VERIFIED brains root (see
 /// [`relative_spelling_is_untied`]) must never silently bind the
 /// suggested identity either: the plausible names become the
 /// Ambiguous candidates when they disagree, Untied when only one

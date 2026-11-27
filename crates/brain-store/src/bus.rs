@@ -550,6 +550,23 @@ mod tests {
         }
     }
 
+    // A genuine braind home: its catalog carries the catalog
+    // ownership marker (turn-3 (3) — a bare file proves nothing).
+    fn init_catalog(home: &std::path::Path) {
+        drop(crate::Catalog::open(&home.join("catalog.sqlite")).unwrap());
+    }
+
+    // A foreign SQLite file at the catalog path: a real database,
+    // but carrying another application's ownership marker.
+    fn write_foreign_catalog(home: &std::path::Path) {
+        std::fs::create_dir_all(home).unwrap();
+        let conn = Connection::open(home.join("catalog.sqlite")).unwrap();
+        conn.pragma_update(None, "application_id", 0x4652_4E47)
+            .unwrap();
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS foreign_t (x)")
+            .unwrap();
+    }
+
     // (a) round-trip across drop+reopen; seq strictly increasing.
     #[test]
     fn append_read_round_trip_survives_reopen() {
@@ -1974,7 +1991,7 @@ mod tests {
         // The tied root is a genuine braind home: its catalog file
         // beside `brains/` is the known catalog-root evidence a
         // cwd-tied relative open binds from.
-        std::fs::write(dir.path().join("catalog.sqlite"), b"").unwrap();
+        init_catalog(dir.path());
 
         // Absolute standalone spelling: outside-tree fallback.
         let p = Partition::open(&standalone).unwrap();
@@ -2143,7 +2160,7 @@ mod tests {
         // The tied twin's root is a genuine braind home (catalog
         // file beside `brains/`) — the evidence its relative open
         // binds from; the aliased store above has none.
-        std::fs::write(dir.path().join("real").join("catalog.sqlite"), b"").unwrap();
+        init_catalog(&dir.path().join("real"));
 
         let _lock = CWD_LOCK.lock().unwrap();
         let _cwd = CwdGuard(std::env::current_dir().unwrap());
@@ -2330,11 +2347,14 @@ mod tests {
         let p = Partition::create(&aliased, &manifest()).unwrap();
         drop(p);
         std::os::unix::fs::symlink(&store, dir.path().join("brains")).unwrap();
+        // Turn-3 (3): an EMPTY file at the inner root's catalog
+        // path is not catalog-root evidence either.
+        std::fs::write(store.join("team").join("catalog.sqlite"), b"").unwrap();
 
         // Genuine-root twin: a real home carrying catalog.sqlite.
         let home = dir.path().join("realhome");
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("catalog.sqlite"), b"").unwrap();
+        init_catalog(&home);
         let twin = home.join("brains").join("sub").join("space");
         let p = Partition::create(&twin, &manifest()).unwrap();
         drop(p);
@@ -2365,6 +2385,56 @@ mod tests {
             .unwrap();
         drop(p);
 
+        // Turn-3 (1): the SAME partition by its one-component
+        // spelling from inside `sub/` — the `sub/space` candidate
+        // is inferred from the cwd ancestors, so the
+        // single-component fallback cannot bypass the
+        // catalog-root evidence check: neither spelling drops the
+        // distinct `sub/space` routing tag.
+        std::env::set_current_dir(store.join("team").join("brains").join("sub")).unwrap();
+        let p = Partition::open(std::path::Path::new("space")).unwrap();
+        assert_eq!(p.bus().count().unwrap(), 1, "same partition as sub/space");
+        let err = p.source_name().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::AmbiguousSourceName { .. } | StoreError::UntiedSourceName { .. }
+            ),
+            "one-component open must not bind `sub/space` from an unverified root: {err}"
+        );
+        let mut ev = NewEvent::new(E3, EventClass::Chat, "tagged one-component");
+        ev.tags = vec![
+            "sub/space".into(),
+            "team/brains/sub/space".into(),
+            "other-brain".into(),
+        ];
+        assert!(p.bus().append(&ev).is_err(), "tagged append fails closed");
+        assert_eq!(p.bus().count().unwrap(), 1, "zero rows on refusal");
+        assert!(p.bus().get(E3).unwrap().is_none());
+        p.bus()
+            .append(&NewEvent::new(E3, EventClass::Chat, "untagged"))
+            .unwrap();
+        drop(p);
+
+        // Turn-3 (3): a FOREIGN database beside the inner root is
+        // no evidence either — the same one-component open still
+        // fails closed for tagged appends.
+        write_foreign_catalog(&store.join("team"));
+        std::env::set_current_dir(store.join("team").join("brains").join("sub")).unwrap();
+        let p = Partition::open(std::path::Path::new("space")).unwrap();
+        let mut ev = NewEvent::new(
+            "01M8D0000000000000000000E4",
+            EventClass::Chat,
+            "tagged foreign",
+        );
+        ev.tags = vec!["sub/space".into(), "other-brain".into()];
+        assert!(
+            p.bus().append(&ev).is_err(),
+            "foreign catalog.sqlite must not validate the inner root"
+        );
+        assert_eq!(p.bus().count().unwrap(), 2, "zero rows on refusal");
+        drop(p);
+
         // open_in through the outer alias recovers the full name.
         let p = Partition::open_in(
             &dir.path().join("brains"),
@@ -2392,6 +2462,78 @@ mod tests {
         let p = Partition::open(std::path::Path::new("sub/space")).unwrap();
         assert_eq!(p.source_name().unwrap().as_str(), "sub/space");
         let mut ev = NewEvent::new(E1, EventClass::Chat, "tied twin");
+        ev.tags = vec!["space".into(), "sub/space".into(), "other-brain".into()];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+        drop(p);
+
+        // ... by its one-component spelling too: the candidate
+        // inferred from the cwd ancestors is paired with the
+        // VERIFIED root, so it binds the same `sub/space`.
+        std::env::set_current_dir(home.join("brains").join("sub")).unwrap();
+        let p = Partition::open(std::path::Path::new("space")).unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "sub/space");
+        let mut ev = NewEvent::new(E2, EventClass::Chat, "tied one-component");
+        ev.tags = vec!["space".into(), "sub/space".into(), "other-brain".into()];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+    }
+
+    // Turn-3 (2): evidence for a VERIFIED outer root cannot
+    // validate a name derived from an inner `brains` segment.
+    // From a genuine home's brains directory,
+    // `staging.v1/brains/sub/space` sits inside the verified
+    // root, but its name relative to THAT root is invalid (the
+    // dot segment — the catalog walk skips `staging.v1`
+    // entirely), so the inner `sub/space` candidate must never
+    // be accepted on the outer root's evidence: tagged appends
+    // fail closed until an explicit source is supplied.
+    #[test]
+    fn verified_outer_root_cannot_validate_inner_root_derived_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        init_catalog(&home);
+        let part = home
+            .join("brains")
+            .join("staging.v1")
+            .join("brains")
+            .join("sub")
+            .join("space");
+        let p = Partition::create(&part, &manifest()).unwrap();
+        drop(p);
+
+        // Absolute spelling: the verified outer root owns the
+        // evidence, and its relative name is unaddressable.
+        let p = Partition::open(&part).unwrap();
+        let err = p.source_name().unwrap_err();
+        assert!(
+            matches!(err, StoreError::UntiedSourceName { .. }),
+            "absolute open must not fall through to inner `sub/space`: {err}"
+        );
+        drop(p);
+
+        let _lock = CWD_LOCK.lock().unwrap();
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(home.join("brains")).unwrap();
+        let p = Partition::open(std::path::Path::new("staging.v1/brains/sub/space")).unwrap();
+        let err = p.source_name().unwrap_err();
+        assert!(
+            matches!(err, StoreError::UntiedSourceName { .. }),
+            "invalid verified-root-relative name requires an explicit source: {err}"
+        );
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "tagged staging");
+        ev.tags = vec!["sub/space".into(), "other-brain".into()];
+        assert!(p.bus().append(&ev).is_err(), "tagged append fails closed");
+        assert_eq!(p.bus().count().unwrap(), 0, "zero rows on refusal");
+        assert!(p.bus().get(E1).unwrap().is_none());
+        p.bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "untagged"))
+            .unwrap();
+
+        // An explicit source is the recovery: only the supplied
+        // name is then the implicit one.
+        p.set_source_name(BrainName::parse("sub/space").unwrap());
+        let mut ev = NewEvent::new(E2, EventClass::Chat, "explicit");
         ev.tags = vec!["space".into(), "sub/space".into(), "other-brain".into()];
         let stored = p.bus().append(&ev).unwrap();
         assert_eq!(stored.tags, ["other-brain", "space"]);

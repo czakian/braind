@@ -14,24 +14,32 @@
 # differs from both the source and the recorded digest is unmanaged
 # (hand-edited or foreign) and refused unless --replace; before such a
 # replace the old bytes are copied once to ~/.agents/AGENTS.md.bak-braind
-# (staged and verified, never overwritten). The same once-only backup
-# guards a regular file replaced at a symlink path (<path>.bak-braind).
-# The replacement stable file and marker are fully staged in the same
-# directory and published by rename only after every step succeeds, so a
-# failed install leaves the previous file and marker in place; the marker
-# is never written through a symlink or hard-link alias (an aliased or
-# malformed marker is refused), and the digest guarantee assumes the
-# owner trusts the marker itself. Existing symlinks that resolve to the
-# stable file (relative and equivalent spellings included) are kept and
-# adopted; regular files or wrong-target symlinks are refused unless
-# --replace; directories and other unsupported nodes at a destination are
-# refused even with --replace, and all destination types and parent paths
-# are preflighted before the first write. --uninstall treats links as
-# owned only when a valid marker records this script's install or
+# (staged and verified, never overwritten, permissions never broadened).
+# The same once-only backup guards a regular file replaced at a symlink
+# path (<path>.bak-braind). The stable file, every harness symlink and
+# the marker are fully staged before anything is published, then moved
+# into place by exact-destination rename (stable, links, marker LAST —
+# ownership is committed only once every path is in place); prior
+# entries are replicated first, so any publication failure rolls the
+# whole layout back. The marker must be byte-exactly one digest (with at
+# most one trailing newline) and is never written through a symlink or
+# hard-link alias (an aliased or malformed marker is refused); the
+# digest guarantee assumes the owner trusts the marker itself. Existing
+# symlinks whose chain passes through the stable path itself (relative
+# and equivalent spellings included) are kept and adopted; regular files
+# or wrong-target symlinks are refused unless --replace; directories and
+# other unsupported nodes at a destination are refused even with
+# --replace, two destinations resolving to the same directory entry
+# (aliased parents) are refused, and all destination types and parent
+# paths are preflighted before the first write. --uninstall treats links
+# as owned only when a valid marker records this script's install or
 # adoption (a pre-existing correct layout without a marker is left
-# entirely alone); it removes only owned symlinks that still resolve to
-# the stable file, and removes the stable file only when a successful
-# hash still matches the marker — a failed hash or read deletes nothing.
+# entirely alone) AND the link's chain reaches the stable path itself
+# (sharing a referent is not ownership); the stable file is hashed
+# before anything is unlinked (a failed hash deletes nothing), it is
+# removed only when that hash still matches the marker, and a completed
+# uninstall always retires the marker, even when an edited stable file
+# is kept.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,7 +53,7 @@ while [ $# -gt 0 ]; do
     --replace) REPLACE=1; shift ;;
     --dry-run) DRY=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
-    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
     *) echo "agents install: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -82,6 +90,33 @@ canon_path() {  # lexical/physical canonical form for path COMPARISONS
   local IFS=/; printf '/%s\n' "${out[*]}"
 }
 nlink_of() { stat -c %h -- "$1" 2>/dev/null || stat -f %l "$1" 2>/dev/null; }
+mode_of() { stat -c %a -- "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null; }
+rename_exact() {  # rename $1 onto the exact directory entry $2: a symlink
+  # destination (even a symlink to a directory) is replaced itself, never
+  # followed and never pre-unlinked, so a failed rename leaves it intact.
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os,sys; os.rename(sys.argv[1], sys.argv[2])' "$1" "$2"
+  else  # no rename tool: unlinking first is unavoidable here
+    if [ -L "$2" ]; then rm -f "$2" || return 1; fi
+    mv -- "$1" "$2"
+  fi
+}
+entry_identity() {  # resolved (symlink-free) parent + basename; the final
+  # component is NOT followed, so two spellings of one directory entry
+  # compare equal while distinct entries to one referent do not.
+  local dir base anc rest resolved
+  dir="$(dirname "$1")"; base="$(basename "$1")"
+  anc="$dir"; rest=
+  while [ ! -e "$anc" ] && [ ! -L "$anc" ]; do
+    rest="/$(basename "$anc")$rest"; anc="$(dirname "$anc")"
+  done
+  if command -v realpath >/dev/null 2>&1; then
+    resolved="$(realpath -- "$anc" 2>/dev/null)" || resolved="$anc"
+  else resolved="$anc"; fi
+  # Append the rest lexically: canonicalizing the full path would follow
+  # a final symlink and collapse distinct entries to one referent.
+  printf '%s%s/%s\n' "${resolved%/}" "$rest" "$base"
+}
 
 # HOME must be nonempty; a relative HOME is explicitly resolved against
 # the current directory and canonicalized, so symlink targets are always
@@ -107,15 +142,42 @@ read_marker() {  # sets MARKER_STATE=absent|valid|invalid (+ MARKER_DIGEST)
   [ "$n" = 1 ] || { MARKER_STATE=invalid; return; }
   content="$(cat "$MARKER" 2>/dev/null)" || { MARKER_STATE=invalid; return; }
   is_digest "$content" || { MARKER_STATE=invalid; return; }
+  # Command substitution strips NULs and trailing newlines, so the digest
+  # above is necessary but not sufficient: the file's exact bytes must be
+  # that digest alone, or with its single trailing newline.
+  { printf '%s\n' "$content" | cmp -s - "$MARKER"; } \
+    || { printf '%s' "$content" | cmp -s - "$MARKER"; } \
+    || { MARKER_STATE=invalid; return; }
   MARKER_STATE=valid; MARKER_DIGEST="$content"
 }
-link_points_to_stable() {  # symlink resolved against its containing dir
+link_points_to_stable() {  # the symlink CHAIN must reach the stable PATH
+  # itself (an entry identity), not merely a shared final referent: a link
+  # straight to the file the stable symlink points at is not ours.
   [ -L "$1" ] || return 1
-  local target
-  target="$(readlink "$1")" || return 1
-  [ -n "$target" ] || return 1
-  case "$target" in /*) ;; *) target="$(dirname "$1")/$target" ;; esac
-  [ "$(canon_path "$target" 2>/dev/null)" = "$(canon_path "$STABLE" 2>/dev/null)" ]
+  local cur="$1" target abs stable_id i=0
+  stable_id="$(entry_identity "$STABLE" 2>/dev/null)" || return 1
+  while [ "$i" -lt 40 ]; do
+    i=$((i+1))
+    [ -L "$cur" ] || return 1
+    target="$(readlink "$cur")" || return 1
+    [ -n "$target" ] || return 1
+    case "$target" in /*) abs="$target" ;; *) abs="$(dirname "$cur")/$target" ;; esac
+    [ "$(entry_identity "$abs" 2>/dev/null)" = "$stable_id" ] && return 0
+    cur="$abs"
+  done
+  return 1
+}
+check_destination_collisions() {  # no two destinations may be one entry
+  local dests=("$STABLE" "$MARKER" "$BACKUP") ids=() p i j
+  for p in "${LINKS[@]}"; do dests+=("$p" "$p.bak-braind"); done
+  for p in "${dests[@]}"; do ids+=("$(entry_identity "$p" 2>/dev/null)"); done
+  for ((i=0; i<${#dests[@]}; i++)); do
+    for ((j=i+1; j<${#dests[@]}; j++)); do
+      if [ -n "${ids[i]}" ] && [ "${ids[i]}" = "${ids[j]}" ]; then
+        die "destinations ${dests[i]} and ${dests[j]} resolve to the same directory entry (${ids[i]}); an aliased harness directory would make one planned write clobber another — refusing"
+      fi
+    done
+  done
 }
 check_parent_chain() {  # every existing ancestor of $1 must be a directory
   local dir="$1"
@@ -134,13 +196,17 @@ check_backup_usable() {  # an existing backup entry must be a regular file
   fi
 }
 backup_once() {  # backup_once <file> <backup>: staged, verified, once only
-  local file="$1" backup="$2" bdir tmp dfile dtmp
+  local file="$1" backup="$2" bdir tmp dfile dtmp mode
   check_backup_usable "$backup"
   [ -e "$backup" ] && return 0
   bdir="$(dirname "$backup")"
   tmp="$(mktemp "$bdir/.bak-braind-XXXXXX")" || die "cannot stage a backup of $file in $bdir"
   cp -- "$file" "$tmp" || { rm -f "$tmp"; die "cannot copy $file to stage its backup; nothing was replaced"; }
-  chmod 644 "$tmp" || { rm -f "$tmp"; die "cannot set permissions staging the backup of $file; nothing was replaced"; }
+  # The backup carries the original's permissions exactly (0600 stays
+  # 0600); an unreadable mode falls back to owner-only, never broader.
+  mode="$(mode_of "$file")" || mode=600
+  case "$mode" in *[!0-7]*|'') mode=600 ;; esac
+  chmod "$mode" "$tmp" || { rm -f "$tmp"; die "cannot set permissions staging the backup of $file; nothing was replaced"; }
   dfile="$(digest "$file")" || { rm -f "$tmp"; die "cannot hash $file to verify its backup; nothing was replaced"; }
   dtmp="$(digest "$tmp")" || { rm -f "$tmp"; die "cannot hash the staged backup of $file; nothing was replaced"; }
   [ "$dfile" = "$dtmp" ] || { rm -f "$tmp"; die "staged backup of $file does not match it; nothing was replaced"; }
@@ -165,31 +231,47 @@ if [ "$UNINSTALL" = 1 ]; then
     say "keeping $STABLE and every harness link (no valid install record at $MARKER — not ours to remove)"
     exit 0
   fi
+  check_destination_collisions
+  # The owned set and the stable file's fate are BOTH settled before
+  # anything is unlinked: a failed hash deletes nothing at all, links
+  # included, and leaves the marker recording that.
+  OWNED_LINKS=()
   for path in "${LINKS[@]}"; do
-    if link_points_to_stable "$path"; then
+    if link_points_to_stable "$path"; then OWNED_LINKS+=("$path"); fi
+  done
+  REMOVE_STABLE=0 KEEP_STABLE_WHY=
+  if [ -f "$STABLE" ] && [ ! -L "$STABLE" ]; then
+    if cur="$(digest "$STABLE")"; then
+      if [ "$cur" = "$MARKER_DIGEST" ]; then REMOVE_STABLE=1
+      else KEEP_STABLE_WHY="edited since install — not ours to delete"; fi
+    else
+      say "keeping $STABLE, every harness link and $MARKER (the stable file could not be hashed — nothing is deleted on a failed read)"
+      exit 0
+    fi
+  elif [ -e "$STABLE" ] || [ -L "$STABLE" ]; then
+    KEEP_STABLE_WHY="not a regular file installed by this script"
+  fi
+  for path in "${LINKS[@]}"; do
+    owned=0
+    for op in ${OWNED_LINKS[@]+"${OWNED_LINKS[@]}"}; do [ "$op" = "$path" ] && owned=1; done
+    if [ "$owned" = 1 ]; then
       if [ "$DRY" = 1 ]; then echo "  would remove link $path"
       else rm -f "$path" || die "cannot remove link $path"; say "removed link $path"; fi
     elif [ -e "$path" ] || [ -L "$path" ]; then
-      say "keeping $path (not a symlink to $STABLE)"
+      say "keeping $path (its chain does not reach $STABLE itself)"
     fi
   done
-  # The stable file goes only when a successful hash proves it is still
-  # what the marker recorded; any hash/read failure deletes nothing.
-  if [ -f "$STABLE" ] && [ ! -L "$STABLE" ]; then
-    if cur="$(digest "$STABLE")" && [ "$cur" = "$MARKER_DIGEST" ]; then
-      if [ "$DRY" = 1 ]; then
-        echo "  would remove $STABLE and $MARKER"
-      else
-        rm -f "$STABLE" || die "cannot remove $STABLE"
-        rm -f "$MARKER" || die "cannot remove $MARKER"
-        say "removed $STABLE (digest matched the installed record)"
-      fi
-    else
-      say "keeping $STABLE (edited since install or could not be hashed — not ours to delete)"
-    fi
-  elif [ -e "$STABLE" ] || [ -L "$STABLE" ]; then
-    say "keeping $STABLE (not a regular file installed by this script)"
+  if [ "$REMOVE_STABLE" = 1 ]; then
+    if [ "$DRY" = 1 ]; then echo "  would remove $STABLE"
+    else rm -f "$STABLE" || die "cannot remove $STABLE"; say "removed $STABLE (digest matched the installed record)"; fi
+  elif [ -n "$KEEP_STABLE_WHY" ]; then
+    say "keeping $STABLE ($KEEP_STABLE_WHY)"
   fi
+  # Retire the ownership record on every completed uninstall — even one
+  # that kept an edited stable file — so it can never claim links the
+  # owner creates later.
+  if [ "$DRY" = 1 ]; then echo "  would retire the install record $MARKER"
+  else rm -f "$MARKER" || die "cannot retire the install record $MARKER"; say "retired the install record $MARKER"; fi
   exit 0
 fi
 
@@ -203,6 +285,7 @@ if [ "$MARKER_STATE" = invalid ]; then
 fi
 check_parent_chain "$STABLE_DIR"
 for path in "${LINKS[@]}"; do check_parent_chain "$(dirname "$path")"; done
+check_destination_collisions
 
 STABLE_STATE=absent   # absent | same | managed | unmanaged
 if [ -L "$STABLE" ]; then
@@ -237,86 +320,180 @@ for path in "${LINKS[@]}"; do
   fi
 done
 
-# --- stable file + marker: stage both fully, then publish by rename ---------
-STAGED_STABLE= STAGED_MARKER= STAGED_LINK=
+# --- stage everything, replicate prior entries, then publish ----------------
+# Publication order is stable, links, marker LAST: the marker commits
+# ownership, so it lands only once every other path is in place. Each
+# destination's prior entry is replicated beside it beforehand (hard
+# link for a regular file, a twin symlink, or an ABSENT record), and any
+# publication failure restores every attempted entry from its replica.
+STAGED_STABLE= STAGED_MARKER=
+NEEDED_LINKS=() STAGED_LINKS=() RB_LINKS=() ATTEMPTED_LINKS=()
+RB_STABLE= RB_MARKER= PUB_STABLE=0 PUB_MARKER=0
 cleanup_staged() {
+  local p
   if [ -n "$STAGED_STABLE" ]; then rm -f "$STAGED_STABLE"; fi
   if [ -n "$STAGED_MARKER" ]; then rm -f "$STAGED_MARKER"; fi
-  if [ -n "$STAGED_LINK" ]; then rm -f "$STAGED_LINK"; fi
+  for p in ${STAGED_LINKS[@]+"${STAGED_LINKS[@]}"}; do [ -n "$p" ] && rm -f "$p"; done
+  if [ -n "$RB_STABLE" ] && [ "$RB_STABLE" != ABSENT ]; then rm -f "$RB_STABLE"; fi
+  if [ -n "$RB_MARKER" ] && [ "$RB_MARKER" != ABSENT ]; then rm -f "$RB_MARKER"; fi
+  for p in ${RB_LINKS[@]+"${RB_LINKS[@]}"}; do
+    if [ -n "$p" ] && [ "$p" != ABSENT ]; then rm -f "$p"; fi
+  done
   return 0
 }
 trap cleanup_staged EXIT
+make_replica() {  # make_replica <dest> -> replica path on stdout, or ABSENT
+  local dest="$1" parent tmp
+  if [ -L "$dest" ]; then
+    parent="$(dirname "$dest")"
+    tmp="$(mktemp "$parent/.braind-rollback-XXXXXX")" || return 1
+    rm -f "$tmp" || return 1
+    ln -s -- "$(readlink "$dest")" "$tmp" || return 1
+    printf '%s\n' "$tmp"
+  elif [ -f "$dest" ]; then
+    parent="$(dirname "$dest")"
+    tmp="$(mktemp "$parent/.braind-rollback-XXXXXX")" || return 1
+    rm -f "$tmp" || return 1
+    ln -- "$dest" "$tmp" || return 1
+    printf '%s\n' "$tmp"
+  elif [ -e "$dest" ]; then
+    return 1   # preflight refused every other node type at a destination
+  else
+    printf 'ABSENT\n'
+  fi
+}
+restore_entry() {  # restore_entry <dest> <replica|ABSENT>; consumes replica
+  local dest="$1" replica="$2"
+  if [ "$replica" = ABSENT ]; then
+    if [ -d "$dest" ] && [ ! -L "$dest" ]; then return 1; fi
+    rm -f "$dest"
+    return
+  fi
+  # A failed (atomic) rename left the destination untouched: if it is
+  # still exactly the replicated entry, dropping the replica restores it.
+  if [ -L "$replica" ] && [ -L "$dest" ] \
+     && [ "$(readlink "$replica")" = "$(readlink "$dest")" ]; then
+    rm -f "$replica"; return
+  fi
+  if [ -f "$replica" ] && [ ! -L "$replica" ] && [ "$dest" -ef "$replica" ]; then
+    rm -f "$replica"; return
+  fi
+  if [ -d "$dest" ] && [ ! -L "$dest" ]; then return 1; fi
+  rename_exact "$replica" "$dest"
+}
+rollback_publication() {  # restore every attempted entry; nonzero if any fails
+  local rc=0 i
+  if [ "$PUB_MARKER" = 1 ] && [ -n "$RB_MARKER" ]; then
+    restore_entry "$MARKER" "$RB_MARKER" || rc=1; RB_MARKER=
+  fi
+  for i in ${ATTEMPTED_LINKS[@]+"${ATTEMPTED_LINKS[@]}"}; do
+    restore_entry "${NEEDED_LINKS[i]}" "${RB_LINKS[i]}" || rc=1; RB_LINKS[i]=
+  done
+  if [ "$PUB_STABLE" = 1 ] && [ -n "$RB_STABLE" ]; then
+    restore_entry "$STABLE" "$RB_STABLE" || rc=1; RB_STABLE=
+  fi
+  return "$rc"
+}
+for path in "${LINKS[@]}"; do
+  link_points_to_stable "$path" || NEEDED_LINKS+=("$path")
+done
 if [ "$DRY" = 1 ]; then
   case "$STABLE_STATE" in
     same) echo "  would keep $STABLE (already byte-identical to $SOURCE)" ;;
     *) echo "  would install $SOURCE -> $STABLE" ;;
   esac
-else
-  mkdir -p "$STABLE_DIR" || die "cannot create $STABLE_DIR"
-  if [ "$STABLE_STATE" != same ]; then
-    # Back up the displaced regular file once, before staging anything:
-    # a backup failure leaves the old stable file exactly as it was.
-    if [ -f "$STABLE" ] && [ ! -L "$STABLE" ]; then backup_once "$STABLE" "$BACKUP"; fi
-    STAGED_STABLE="$(mktemp "$STABLE_DIR/.AGENTS.md.braind-XXXXXX")" \
-      || die "cannot stage the replacement in $STABLE_DIR; the previous $STABLE is untouched"
-    cp -- "$SOURCE" "$STAGED_STABLE" \
-      || die "cannot copy $SOURCE to the staged replacement; the previous $STABLE is untouched"
-    chmod 644 "$STAGED_STABLE" \
-      || die "cannot set permissions on the staged replacement; the previous $STABLE is untouched"
-    staged_digest="$(digest "$STAGED_STABLE")" && [ "$staged_digest" = "$SRC_DIGEST" ] \
-      || die "the staged replacement does not hash to the source digest; the previous $STABLE is untouched"
-  fi
-  # The marker is staged BEFORE anything is published and itself
-  # published by same-directory rename (after the stable file), so no
-  # failure here can truncate the old marker or its aliases — install
-  # already refused an aliased marker in preflight.
-  STAGED_MARKER="$(mktemp "$STABLE_DIR/.AGENTS.md.braind-marker-XXXXXX")" \
-    || die "cannot stage the install record in $STABLE_DIR; the previous $STABLE and record are untouched"
-  printf '%s\n' "$SRC_DIGEST" >"$STAGED_MARKER" \
-    || die "cannot write the staged install record; the previous $STABLE and record are untouched"
-  chmod 644 "$STAGED_MARKER" \
-    || die "cannot set permissions on the staged install record; the previous $STABLE and record are untouched"
-  if [ "$STABLE_STATE" != same ]; then
-    # A symlink destination is unlinked first (the replacement is already
-    # staged and verified): mv onto a symlink-to-directory would move
-    # the staged file INTO that directory instead of replacing the link.
-    if [ -L "$STABLE" ]; then rm -f "$STABLE" || die "cannot unlink the symlink at $STABLE"; fi
-    mv -- "$STAGED_STABLE" "$STABLE" \
-      || die "cannot publish the staged replacement at $STABLE; the previous file and record are untouched"
-    STAGED_STABLE=
-    say "installed $SOURCE -> $STABLE"
-  else
-    say "keeping $STABLE (already byte-identical)"
-  fi
-  mv -- "$STAGED_MARKER" "$MARKER" \
-    || die "cannot publish the install record at $MARKER"
-  STAGED_MARKER=
+  for path in "${LINKS[@]}"; do
+    needed=0
+    for np in ${NEEDED_LINKS[@]+"${NEEDED_LINKS[@]}"}; do [ "$np" = "$path" ] && needed=1; done
+    if [ "$needed" = 1 ]; then echo "  would link $path -> $STABLE"
+    else echo "  would keep link $path -> $STABLE"; fi
+  done
+  exit 0
 fi
-
-# --- harness symlinks --------------------------------------------------------
+mkdir -p "$STABLE_DIR" || die "cannot create $STABLE_DIR"
 for path in "${LINKS[@]}"; do
-  if link_points_to_stable "$path"; then
-    [ "$DRY" = 1 ] && echo "  would keep link $path -> $STABLE"
-    continue
-  fi
-  if [ "$DRY" = 1 ]; then echo "  would link $path -> $STABLE"; continue; fi
-  parent="$(dirname "$path")"
-  mkdir -p "$parent" || die "cannot create $parent"
-  if [ -f "$path" ] && [ ! -L "$path" ]; then backup_once "$path" "$path.bak-braind"; fi
-  # Exact-destination replacement: stage the symlink beside its target
-  # path and rename it over that path — never ln into a directory.
-  STAGED_LINK="$(mktemp "$parent/.braind-link-XXXXXX")" || die "cannot stage a link in $parent"
-  rm -f "$STAGED_LINK" || die "cannot clear the staged link name in $parent"
-  ln -s -- "$STABLE" "$STAGED_LINK" || die "cannot stage the symlink for $path"
-  if [ -d "$path" ] && [ ! -L "$path" ]; then
-    die "$path became a directory during install; refusing to replace it"
-  fi
-  # Same mv hazard as the stable file: unlink a symlink destination
-  # (the new link is already staged) so the rename lands exactly on $path.
-  if [ -L "$path" ]; then rm -f "$path" || die "cannot unlink the symlink at $path"; fi
-  mv -- "$STAGED_LINK" "$path" || die "cannot publish the symlink at $path"
-  STAGED_LINK=
-  say "linked $path -> $STABLE"
+  mkdir -p "$(dirname "$path")" || die "cannot create $(dirname "$path")"
 done
-[ "$DRY" = 1 ] || say "done"
+# Back up every displaced regular file once, before staging anything: a
+# backup failure leaves the old layout exactly as it was.
+if [ "$STABLE_STATE" != same ] && [ -f "$STABLE" ] && [ ! -L "$STABLE" ]; then
+  backup_once "$STABLE" "$BACKUP"
+fi
+for path in ${NEEDED_LINKS[@]+"${NEEDED_LINKS[@]}"}; do
+  if [ -f "$path" ] && [ ! -L "$path" ]; then backup_once "$path" "$path.bak-braind"; fi
+done
+if [ "$STABLE_STATE" != same ]; then
+  STAGED_STABLE="$(mktemp "$STABLE_DIR/.AGENTS.md.braind-XXXXXX")" \
+    || die "cannot stage the replacement in $STABLE_DIR; the previous $STABLE is untouched"
+  cp -- "$SOURCE" "$STAGED_STABLE" \
+    || die "cannot copy $SOURCE to the staged replacement; the previous $STABLE is untouched"
+  chmod 644 "$STAGED_STABLE" \
+    || die "cannot set permissions on the staged replacement; the previous $STABLE is untouched"
+  staged_digest="$(digest "$STAGED_STABLE")" && [ "$staged_digest" = "$SRC_DIGEST" ] \
+    || die "the staged replacement does not hash to the source digest; the previous $STABLE is untouched"
+fi
+# The marker is staged before anything is published and published by
+# same-directory rename, so no failure can truncate the old marker or
+# its aliases — install already refused an aliased marker in preflight.
+STAGED_MARKER="$(mktemp "$STABLE_DIR/.AGENTS.md.braind-marker-XXXXXX")" \
+  || die "cannot stage the install record in $STABLE_DIR; the previous $STABLE and record are untouched"
+printf '%s\n' "$SRC_DIGEST" >"$STAGED_MARKER" \
+  || die "cannot write the staged install record; the previous $STABLE and record are untouched"
+chmod 644 "$STAGED_MARKER" \
+  || die "cannot set permissions on the staged install record; the previous $STABLE and record are untouched"
+for path in ${NEEDED_LINKS[@]+"${NEEDED_LINKS[@]}"}; do
+  parent="$(dirname "$path")"
+  staged_link="$(mktemp "$parent/.braind-link-XXXXXX")" \
+    || die "cannot stage a link in $parent; nothing has been published"
+  STAGED_LINKS+=("$staged_link")
+  rm -f "$staged_link" || die "cannot clear the staged link name in $parent; nothing has been published"
+  ln -s -- "$STABLE" "$staged_link" || die "cannot stage the symlink for $path; nothing has been published"
+done
+if [ "$STABLE_STATE" != same ]; then
+  RB_STABLE="$(make_replica "$STABLE")" \
+    || die "cannot replicate the prior $STABLE for rollback; nothing has been published"
+fi
+RB_MARKER="$(make_replica "$MARKER")" \
+  || die "cannot replicate the prior install record for rollback; nothing has been published"
+for path in ${NEEDED_LINKS[@]+"${NEEDED_LINKS[@]}"}; do
+  replica="$(make_replica "$path")" \
+    || die "cannot replicate the prior $path for rollback; nothing has been published"
+  RB_LINKS+=("$replica")
+done
+# --- publish: stable, links, marker last; any failure rolls back -------------
+pub_fail=
+if [ "$STABLE_STATE" != same ]; then
+  PUB_STABLE=1
+  rename_exact "$STAGED_STABLE" "$STABLE" || pub_fail="cannot publish the staged replacement at $STABLE"
+  if [ -z "$pub_fail" ]; then STAGED_STABLE=; fi
+fi
+if [ -z "$pub_fail" ]; then
+  for ((i=0; i<${#NEEDED_LINKS[@]}; i++)); do
+    path="${NEEDED_LINKS[i]}"
+    ATTEMPTED_LINKS+=("$i")
+    if [ -d "$path" ] && [ ! -L "$path" ]; then
+      pub_fail="$path became a directory during install; refusing to replace it"; break
+    fi
+    if rename_exact "${STAGED_LINKS[i]}" "$path"; then STAGED_LINKS[i]=
+    else pub_fail="cannot publish the symlink at $path"; break; fi
+  done
+fi
+if [ -z "$pub_fail" ]; then
+  PUB_MARKER=1
+  rename_exact "$STAGED_MARKER" "$MARKER" || pub_fail="cannot publish the install record at $MARKER"
+  if [ -z "$pub_fail" ]; then STAGED_MARKER=; fi
+fi
+if [ -n "$pub_fail" ]; then
+  if rollback_publication; then
+    die "$pub_fail; the previous stable file, install record and links were restored"
+  else
+    die "$pub_fail; and restoring the previous layout ALSO failed — inspect $STABLE, $MARKER and the harness links by hand"
+  fi
+fi
+# Committed: drop the rollback replicas (the EXIT trap does the removal;
+# clearing here keeps the success messages below the point of no return).
+if [ "$STABLE_STATE" != same ]; then say "installed $SOURCE -> $STABLE"
+else say "keeping $STABLE (already byte-identical)"; fi
+for path in ${NEEDED_LINKS[@]+"${NEEDED_LINKS[@]}"}; do say "linked $path -> $STABLE"; done
+say "done"
 

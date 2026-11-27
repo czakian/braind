@@ -43,6 +43,14 @@ fail_stub() { # fail_stub <command> -> $STUBDIR with that command exiting 1
   mkdir -p -- "$STUBDIR" || exit 1
   printf '#!/bin/sh\nexit 1\n' >"$STUBDIR/$1" && chmod +x "$STUBDIR/$1" || exit 1
 }
+REAL_PY="$(command -v python3)"
+fail_rename_to() { # fail_rename_to <dst-substring> -> $STUBDIR python3 failing that rename
+  STUBDIR="$SCRATCH/stub-rename"
+  mkdir -p -- "$STUBDIR" || exit 1
+  { printf '#!/bin/sh\nfor a in "$@"; do case "$a" in *"%s"*) exit 1 ;; esac; done\nexec "%s" "$@"\n' "$1" "$REAL_PY"
+  } >"$STUBDIR/python3" && chmod +x "$STUBDIR/python3" || exit 1
+}
+mode_of() { stat -c %a -- "$1" 2>/dev/null || stat -f %Lp "$1"; }
 links_ok() { # links_ok <home> -> 0 iff all three links point at the stable file
   local home="$1" stable="$1/.agents/AGENTS.md" p
   for p in ".claude/CLAUDE.md" ".codex/AGENTS.md" ".gemini/config/AGENTS.md"; do
@@ -128,6 +136,10 @@ mkhome uninstall-edited; H7="$NEWHOME"; run_in "$H7" >/dev/null; echo "user edit
 rc="$(run_in "$H7" --uninstall)"; check "uninstall edited: exit 0" "$rc" 0
 [ -f "$H7/.agents/AGENTS.md" ] && ok "uninstall edited: stable kept" || bad "uninstall edited: stable kept"
 [ ! -L "$H7/.claude/CLAUDE.md" ] && ok "uninstall edited: links still removed" || bad "uninstall edited: links still removed"
+[ ! -e "$H7/.agents/.AGENTS.md.braind-agents" ] && ok "uninstall edited: marker retired" || bad "uninstall edited: marker retired"
+ln -s "$H7/.agents/AGENTS.md" "$H7/.claude/CLAUDE.md"
+rc="$(run_in "$H7" --uninstall)"; check "second uninstall after recreate: exit 0" "$rc" 0
+[ -L "$H7/.claude/CLAUDE.md" ] && ok "second uninstall: recreated link kept (marker retired)" || bad "second uninstall: recreated link kept (marker retired)"
 
 # --- managed update: a new source replaces an old install without --replace ---
 mkhome update; H8="$NEWHOME"; run_in "$H8" >/dev/null
@@ -140,7 +152,7 @@ setup_managed() { # setup_managed <name> -> $NEWHOME installed, backup present
   mkhome "$1"; run_in "$NEWHOME" >/dev/null
   cp "$NEWHOME/.agents/AGENTS.md" "$NEWHOME/.agents/AGENTS.md.bak-braind"
 }
-for cmd in mktemp cp chmod mv; do
+for cmd in mktemp cp chmod python3; do
   setup_managed "fail-$cmd"; FH="$NEWHOME"; fail_stub "$cmd"
   rc="$(run_stubbed "$FH" "$STUBDIR" --source "$NEWSRC")"
   check_ne "stable $cmd failure: exit nonzero" "$rc" 0
@@ -153,6 +165,10 @@ done
 # --- late link failure reports failure, not success -----------------------------
 mkhome late-link; LH="$NEWHOME"; fail_stub ln
 rc="$(run_stubbed "$LH" "$STUBDIR")"; check_ne "link ln failure: exit nonzero" "$rc" 0
+[ ! -e "$LH/.agents/AGENTS.md" ] && [ ! -e "$LH/.agents/.AGENTS.md.braind-agents" ] \
+  && ok "link ln failure: no stable or ownership committed" || bad "link ln failure: no stable or ownership committed"
+rc="$(run_in "$LH")"; check "link ln failure: retry succeeds" "$rc" 0
+links_ok "$LH" && ok "link ln failure: retry links in place" || bad "link ln failure: retry links in place"
 
 # --- uninstall before adoption: pre-existing correct links are NOT owned ------
 mkhome preexisting; PH="$NEWHOME"; mkdir -p "$PH/.agents" "$PH/.claude" "$PH/.codex" "$PH/.gemini/config"
@@ -199,6 +215,7 @@ mkhome hash-fail; HH="$NEWHOME"; run_in "$HH" >/dev/null; fail_stub sha256sum
 run_stubbed "$HH" "$STUBDIR" --uninstall >/dev/null
 [ -f "$HH/.agents/AGENTS.md" ] && ok "hash failure uninstall: stable NOT deleted" || bad "hash failure uninstall: stable NOT deleted"
 [ -f "$HH/.agents/.AGENTS.md.braind-agents" ] && ok "hash failure uninstall: marker kept" || bad "hash failure uninstall: marker kept"
+links_ok "$HH" && ok "hash failure uninstall: every link survives" || bad "hash failure uninstall: every link survives"
 
 # --- destination types + parent paths are preflighted before any write -------
 mkhome dir-at-link; DH="$NEWHOME"; mkdir -p "$DH/.codex/AGENTS.md"
@@ -301,6 +318,110 @@ case "$rout" in *".claude/skills/agent-review"*) ok "review --harnesses claude: 
   *) bad "review --harnesses claude: claude links planned" ;; esac
 case "$rout" in *".codex/skills/agent-review"*) bad "review --harnesses claude: codex links not planned" ;;
   *) ok "review --harnesses claude: codex links not planned" ;; esac
+
+# --- publication rollback: marker rename + final link rename -----------------
+setup_managed rollback-marker; RMH="$NEWHOME"; fail_rename_to ".AGENTS.md.braind-agents"
+rc="$(run_stubbed "$RMH" "$STUBDIR" --source "$NEWSRC")"
+check_ne "marker rename failure: exit nonzero" "$rc" 0
+cmp -s "$RMH/.agents/AGENTS.md" "$SRC" && ok "marker rename failure: old stable restored" || bad "marker rename failure: old stable restored"
+check "marker rename failure: old marker restored" "$(cat "$RMH/.agents/.AGENTS.md.braind-agents")" "$SRC_DIGEST"
+links_ok "$RMH" && ok "marker rename failure: links intact" || bad "marker rename failure: links intact"
+rc="$(HOME="$RMH" "$INSTALL" --source "$NEWSRC" >"$RMH.out" 2>&1; echo $?)"
+check "marker rename failure: retry succeeds" "$rc" 0
+cmp -s "$RMH/.agents/AGENTS.md" "$NEWSRC" && ok "marker rename failure: retry new bytes" || bad "marker rename failure: retry new bytes"
+
+mkhome rollback-final-link; RFH="$NEWHOME"; mkdir -p "$RFH/.claude"
+echo other >"$RFH/other.md"; ln -s "$RFH/other.md" "$RFH/.claude/CLAUDE.md"
+fail_rename_to ".gemini/config/AGENTS.md"
+rc="$(run_stubbed "$RFH" "$STUBDIR" --replace)"
+check_ne "final link rename failure: exit nonzero" "$rc" 0
+[ ! -e "$RFH/.agents/AGENTS.md" ] && ok "final link failure: stable rolled back to absent" || bad "final link failure: stable rolled back to absent"
+[ ! -e "$RFH/.agents/.AGENTS.md.braind-agents" ] && ok "final link failure: ownership not committed" || bad "final link failure: ownership not committed"
+check "final link failure: prior foreign link restored" "$(readlink "$RFH/.claude/CLAUDE.md")" "$RFH/other.md"
+[ ! -L "$RFH/.codex/AGENTS.md" ] && [ ! -L "$RFH/.gemini/config/AGENTS.md" ] \
+  && ok "final link failure: published links rolled back" || bad "final link failure: published links rolled back"
+rc="$(run_in "$RFH" --replace)"; check "final link failure: retry succeeds" "$rc" 0
+links_ok "$RFH" && ok "final link failure: retry links in place" || bad "final link failure: retry links in place"
+
+mkhome rollback-symlink-dest; RSH="$NEWHOME"; mkdir -p "$RSH/.agents" "$RSH/somedir"
+ln -s "$RSH/somedir" "$RSH/.agents/AGENTS.md"; fail_stub python3
+rc="$(run_stubbed "$RSH" "$STUBDIR" --replace)"
+check_ne "rename failure at symlink stable: exit nonzero" "$rc" 0
+check "rename failure: prior symlink not pre-unlinked" "$(readlink "$RSH/.agents/AGENTS.md")" "$RSH/somedir"
+
+# --- aliased harness directory collides with the stable entry ----------------
+mkhome alias-codex; AH="$NEWHOME"; mkdir -p "$AH/.agents"; ln -s "$AH/.agents" "$AH/.codex"
+rc="$(run_in "$AH")"; check_ne "codex dir aliased to .agents: refused" "$rc" 0
+[ ! -e "$AH/.agents/AGENTS.md" ] && [ ! -L "$AH/.agents/AGENTS.md" ] \
+  && ok "aliased codex: no stable (and no self-link) written" || bad "aliased codex: no stable (and no self-link) written"
+[ ! -e "$AH/.agents/.AGENTS.md.braind-agents" ] && ok "aliased codex: no marker written" || bad "aliased codex: no marker written"
+rc="$(run_in "$AH" --dry-run)"; check_ne "aliased codex: dry-run also refused" "$rc" 0
+
+# --- uninstall ownership: the link must go through the stable PATH itself ----
+mkhome same-referent; SRH="$NEWHOME"; run_in "$SRH" >/dev/null
+echo "shared referent" >"$SRH/shared.md"
+rm "$SRH/.agents/AGENTS.md"; ln -s "$SRH/shared.md" "$SRH/.agents/AGENTS.md"
+rm "$SRH/.claude/CLAUDE.md"; ln -s "$SRH/shared.md" "$SRH/.claude/CLAUDE.md"
+rc="$(run_in "$SRH" --uninstall)"; check "same-referent uninstall: exit 0" "$rc" 0
+[ -L "$SRH/.claude/CLAUDE.md" ] && ok "same-referent: independent link kept" || bad "same-referent: independent link kept"
+[ ! -L "$SRH/.codex/AGENTS.md" ] && ok "same-referent: through-stable link removed" || bad "same-referent: through-stable link removed"
+[ -L "$SRH/.agents/AGENTS.md" ] && ok "same-referent: stable symlink kept" || bad "same-referent: stable symlink kept"
+[ ! -e "$SRH/.agents/.AGENTS.md.braind-agents" ] && ok "same-referent: marker retired" || bad "same-referent: marker retired"
+
+# --- exact marker bytes: NUL / extra newlines are malformed -------------------
+mkhome marker-bytes; MBH="$NEWHOME"; run_in "$MBH" >/dev/null
+printf '%s\0\n\n' "$SRC_DIGEST" >"$MBH/.agents/.AGENTS.md.braind-agents"
+rc="$(run_in "$MBH" --uninstall)"; check "NUL+extra-newline marker uninstall: exit 0" "$rc" 0
+[ -f "$MBH/.agents/AGENTS.md" ] && ok "malformed marker bytes: stable kept" || bad "malformed marker bytes: stable kept"
+links_ok "$MBH" && ok "malformed marker bytes: every link kept" || bad "malformed marker bytes: every link kept"
+rc="$(run_in "$MBH")"; check_ne "malformed marker bytes: install refused" "$rc" 0
+
+# --- backup preserves a restrictive mode ---------------------------------------
+mkhome backup-mode; BMH="$NEWHOME"; mkdir -p "$BMH/.agents"
+echo "private instructions" >"$BMH/.agents/AGENTS.md"; chmod 600 "$BMH/.agents/AGENTS.md"
+rc="$(run_in "$BMH" --replace)"; check "0600 stable --replace: exit 0" "$rc" 0
+check "backup mode: 0600 stays 600" "$(mode_of "$BMH/.agents/AGENTS.md.bak-braind")" "600"
+
+# --- reviewer preview validates destination parents ----------------------------
+mkhome review-obstructed; ROH="$NEWHOME"; mkdir -p "$ROH/.agents"; echo blocker >"$ROH/.agents/skills"
+HOME="$ROH" "$REVIEW" --prefix "$ROH/prefix" --dry-run --harnesses "" >"$ROH.review.out" 2>&1; rc=$?
+check_ne "review preview: regular file at skills parent refused" "$rc" 0
+mkhome review-obstructed2; RO2="$NEWHOME"; echo blocker >"$RO2/blocker"
+HOME="$RO2" "$REVIEW" --prefix "$RO2/blocker/sub" --dry-run --harnesses "" >"$RO2.review.out" 2>&1; rc=$?
+check_ne "review preview: destination beneath a regular file refused" "$rc" 0
+
+# --- root preflight: conflict probes through the root entry point --------------
+ROOT_INSTALL="$ROOT/../../install.sh"
+mkrootstub() { # mkrootstub <name> <muse-body> -> $RSTUB, cargo log at $SCRATCH/$1.cargolog
+  RSTUB="$SCRATCH/rootstub-$1"; mkdir -p -- "$RSTUB" || exit 1
+  { printf '#!/bin/sh\necho cargo >>"%s"\n' "$SCRATCH/$1.cargolog"; } >"$RSTUB/cargo"
+  printf '#!/bin/sh\n%s\n' "$2" >"$RSTUB/muse"
+  chmod +x "$RSTUB/cargo" "$RSTUB/muse" || exit 1
+}
+run_root() { # run_root <home> <stubdir> [args...]
+  local home="$1" stub="$2"; shift 2
+  PATH="$stub:$PATH" HOME="$home" "$ROOT_INSTALL" --name braind-test \
+    --home "$home/braindhome" --prefix "$home/prefix" --port 28999 "$@" >"$home.root.out" 2>&1; echo $?
+}
+mkhome root-review-blocked; RRH="$NEWHOME"; mkdir -p "$RRH/.agents"; echo blocker >"$RRH/.agents/skills"
+mkrootstub reviewblocked 'echo "{\"servers\":[]}"'
+rc="$(run_root "$RRH" "$RSTUB" --agents)"; check_ne "root: obstructed reviewer parent refused" "$rc" 0
+[ ! -e "$RRH/.agents/AGENTS.md" ] && ok "root reviewer refusal: AGENTS not published" || bad "root reviewer refusal: AGENTS not published"
+[ ! -e "$SCRATCH/reviewblocked.cargolog" ] && ok "root reviewer refusal: cargo untouched" || bad "root reviewer refusal: cargo untouched"
+
+mkhome root-muse-fail; RMFH="$NEWHOME"; mkrootstub musefail 'exit 1'
+rc="$(run_root "$RMFH" "$RSTUB")"; check_ne "root: failing Muse query refused" "$rc" 0
+[ ! -e "$RMFH/.agents/AGENTS.md" ] && ok "root muse query refusal: AGENTS not published" || bad "root muse query refusal: AGENTS not published"
+[ ! -e "$SCRATCH/musefail.cargolog" ] && ok "root muse query refusal: cargo untouched" || bad "root muse query refusal: cargo untouched"
+
+mkhome root-muse-garbage; RMGH="$NEWHOME"; mkrootstub musegarbage 'echo not-json'
+rc="$(run_root "$RMGH" "$RSTUB")"; check_ne "root: unparseable Muse output refused" "$rc" 0
+[ ! -e "$RMGH/.agents/AGENTS.md" ] && ok "root muse parse refusal: AGENTS not published" || bad "root muse parse refusal: AGENTS not published"
+[ ! -e "$SCRATCH/musegarbage.cargolog" ] && ok "root muse parse refusal: cargo untouched" || bad "root muse parse refusal: cargo untouched"
+
+mkhome root-dry; RDH="$NEWHOME"; mkrootstub rootdry 'echo "{\"servers\":[]}"'
+rc="$(run_root "$RDH" "$RSTUB" --dry-run --agents)"; check "root dry-run --agents: exit 0" "$rc" 0
+[ -z "$(find "$RDH" -mindepth 1 -print -quit)" ] && ok "root dry-run: home still empty" || bad "root dry-run: home still empty"
 
 echo "---"; echo "pass=$PASS fail=$FAIL"
 [ "$FAIL" = 0 ]

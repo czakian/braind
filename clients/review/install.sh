@@ -113,8 +113,23 @@ harness_selected() { case "$TARGETS" in *",$1,"*) return 0 ;; *) return 1 ;; esa
 
 say() { printf '\033[1m[review install]\033[0m %s\n' "$*"; }
 FAILED=0
+check_parent_chain() {  # every existing ancestor of $1 must be a directory
+  local dir="$1"
+  while :; do
+    if [ -e "$dir" ] || [ -L "$dir" ]; then
+      if [ -d "$dir" ]; then return 0; fi
+      echo "review install: $dir (a parent of a destination) exists and is not a directory" >&2
+      return 1
+    fi
+    case "$dir" in /) return 0 ;; esac
+    dir="$(dirname "$dir")"
+  done
+}
 link() {  # link <target> <path>
   local target="$1" path="$2"
+  # Parents are validated in preview too: a dry run is the root
+  # installer's preflight, so an obstructed parent must fail HERE.
+  if ! check_parent_chain "$(dirname "$path")"; then FAILED=1; return; fi
   if [ -e "$path" ] && [ ! -L "$path" ]; then
     echo "review install: $path exists and is not a symlink; move it aside and rerun" >&2
     FAILED=1; return

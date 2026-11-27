@@ -126,16 +126,22 @@ run() { if [ "$DRY" = 1 ]; then echo "  would run: $*"; else "$@"; fi; }
 # (--name braind-v1) registers under its own name.
 MUSE_BRAINS_NAME=brains
 [ "$NAME" = braind ] || MUSE_BRAINS_NAME="$NAME"
-muse_state() {  # muse_state <name> <envkey-or-empty> <command> [args...] -> absent|same|different
-  muse mcp list --user --json 2>/dev/null | python3 -c '
+muse_state() {  # muse_state <name> <envkey-or-empty> <command> [args...] -> absent|same|different|unknown
+  # A failed muse query or unparseable output is `unknown`, never
+  # `absent`: callers deciding whether a conflict exists must not guess.
+  local out
+  out="$(muse mcp list --user --json 2>/dev/null)" || { printf 'unknown\n'; return 0; }
+  printf '%s' "$out" | python3 -c '
 import json, sys
 name, envkey, command, args = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 try:
     servers = json.load(sys.stdin).get("servers", [])
+    if not isinstance(servers, list):
+        raise ValueError("servers is not a list")
 except Exception:
-    print("absent"); raise SystemExit
+    print("unknown"); raise SystemExit
 for s in servers:
-    if s.get("name") == name:
+    if isinstance(s, dict) and s.get("name") == name:
         same = s.get("command") == command and (s.get("args") or []) == args
         if envkey:
             same = same and envkey in (s.get("env") or {})
@@ -159,6 +165,13 @@ register_muse() {  # register_muse <name> <env-or-empty> <command> [args...]
         run "${add[@]}"
       else
         die "muse: an MCP server named $name already exists with a different command. Rerun with --replace to replace it."
+      fi ;;
+    *)  # unknown: the query or its parse failed — never guess absent
+      if [ "$REPLACE" = 1 ]; then
+        run muse mcp remove "$name" --user
+        run "${add[@]}"
+      else
+        die "muse: cannot determine whether an MCP server named $name is already registered (the muse query failed or its output did not parse). Fix the muse CLI, or rerun with --replace to replace any such entry."
       fi ;;
   esac
 }
@@ -225,12 +238,19 @@ if [ "$AGENTS" = 1 ]; then
   fi
 fi
 if [ "$DRY" = 0 ] && command -v muse >/dev/null && [ "$REPLACE" = 0 ]; then
-  if [ "$(muse_state "$MUSE_BRAINS_NAME" BRAIND_HOME "$BIN/$NAME" connect)" = different ]; then
-    die "muse: an MCP server named $MUSE_BRAINS_NAME already exists with a different command. Rerun with --replace to replace it."
-  fi
-  if command -v uvx >/dev/null \
-     && [ "$(muse_state serena "" uvx --from git+https://github.com/oraios/serena serena start-mcp-server)" = different ]; then
-    die "muse: an MCP server named serena already exists with a different command. Rerun with --replace to replace it."
+  # Anything but a proven absent/same stops the run here: `different` is
+  # a known conflict, `unknown` (query or parse failure) might hide one.
+  case "$(muse_state "$MUSE_BRAINS_NAME" BRAIND_HOME "$BIN/$NAME" connect)" in
+    absent|same) ;;
+    different) die "muse: an MCP server named $MUSE_BRAINS_NAME already exists with a different command. Rerun with --replace to replace it." ;;
+    *) die "muse: cannot determine whether an MCP server named $MUSE_BRAINS_NAME is already registered (the muse query failed or its output did not parse); nothing has been changed yet. Fix the muse CLI, or rerun with --replace to replace any such entry." ;;
+  esac
+  if command -v uvx >/dev/null; then
+    case "$(muse_state serena "" uvx --from git+https://github.com/oraios/serena serena start-mcp-server)" in
+      absent|same) ;;
+      different) die "muse: an MCP server named serena already exists with a different command. Rerun with --replace to replace it." ;;
+      *) die "muse: cannot determine whether an MCP server named serena is already registered (the muse query failed or its output did not parse); nothing has been changed yet. Fix the muse CLI, or rerun with --replace to replace any such entry." ;;
+    esac
   fi
 fi
 

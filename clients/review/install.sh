@@ -28,6 +28,10 @@
 # separately: ./install.sh --seed (seeds/review -> skills/review).
 set -euo pipefail
 
+# HOME is validated before it seeds any default or derived path: an
+# empty HOME would otherwise turn $HOME/.agents into /.agents.
+[ -n "${HOME:-}" ] || { echo "review install: HOME is empty or unset" >&2; exit 2; }
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="$HOME/.local" DRY=0 PRINT_HARNESSES=0 HARNESSES_SET=0 HARNESSES_CSV=
 while [ $# -gt 0 ]; do
@@ -53,7 +57,7 @@ HARNESSES=("claude:$HOME/.claude:$HOME/.claude/skills" "codex:$HOME/.codex:$HOME
 # Entries the global-AGENTS installer (clients/agents) may create in a
 # harness home; anything else is evidence the harness itself lives there.
 agents_managed_name() {  # <harness> <entry basename>
-  case "$2" in .braind-link-*) return 0 ;; esac
+  case "$2" in .braind-link-*|.braind-rollback-*) return 0 ;; esac
   case "$1:$2" in
     claude:CLAUDE.md|claude:CLAUDE.md.bak-braind|claude:skills) return 0 ;;
     codex:AGENTS.md|codex:AGENTS.md.bak-braind|codex:skills) return 0 ;;
@@ -76,7 +80,7 @@ EOF
     while IFS= read -r entry; do
       [ -n "$entry" ] || continue
       base="${entry##*/}"
-      case "$base" in AGENTS.md|AGENTS.md.bak-braind|skills|.braind-link-*) ;;
+      case "$base" in AGENTS.md|AGENTS.md.bak-braind|skills|.braind-link-*|.braind-rollback-*) ;;
         *) return 0 ;; esac
     done <<EOF
 $(find "$home/config" -mindepth 1 -maxdepth 1 -print 2>/dev/null)
@@ -101,6 +105,72 @@ detect_harnesses() {
   done
   printf '%s\n' "$out"
 }
+say() { printf '\033[1m[review install]\033[0m %s\n' "$*"; }
+FAILED=0
+# Serialize with the global-AGENTS installer on the same non-truncating
+# lock: an flock of the ~/.agents directory descriptor itself (shared
+# for a preview or harness discovery, exclusive for a real run). The
+# lock is taken BEFORE harness discovery, so discovery — standalone
+# or via --print-harnesses for the root installer's snapshot — can
+# never observe another publisher's transient entries (a rollback
+# replica in a harness home) and select a harness from them. The
+# root installer holds the exclusive lock across both AGENTS
+# publication and this script and says so via BRAIND_AGENTS_LOCK_HELD,
+# so overlapping root --agents runs never mix one checkout's
+# instructions with another's reviewer links.
+lock_fd9() {  # lock_fd9 <ex|sh>: flock the already-open fd 9 in that mode
+  if [ "$1" = sh ]; then
+    if command -v flock >/dev/null 2>&1 && flock -s 9; then return 0; fi
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_SH)' 9>&9 2>/dev/null
+  else
+    if command -v flock >/dev/null 2>&1 && flock 9; then return 0; fi
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 9>&9 2>/dev/null
+  fi
+}
+fd9_is_dir() {  # fd9_is_dir <dir>: fd 9 is open on exactly that directory
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, stat, sys
+try: a = os.fstat(9)
+except OSError: sys.exit(1)
+try: b = os.stat(sys.argv[1])
+except OSError: sys.exit(1)
+sys.exit(0 if stat.S_ISDIR(a.st_mode) and (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) else 1)' "$1" 2>/dev/null
+    return $?
+  fi
+  [ -d /proc/self/fd/9 ] && [ /proc/self/fd/9 -ef "$1" ]
+}
+# The inherited claim is believed only with proof: fd 9 must be open
+# on the intended directory itself, and the exclusive lock is then
+# (re)acquired on that descriptor — a no-op for the root installer's
+# genuinely held lock (same open file description), an upgrade or a
+# wait otherwise. Exclusive even for a preview or discovery: a shared
+# flock on an inherited descriptor could DOWNGRADE an ancestor's
+# exclusive lock. A stale flag with fd 9 closed, or open on another
+# directory, falls through to ordinary acquisition below.
+inherited_lock_ok() {
+  [ "${BRAIND_AGENTS_LOCK_HELD:-}" = 1 ] || return 1
+  fd9_is_dir "$AGENTS" || return 1
+  lock_fd9 ex
+}
+acquire_agents_lock() {
+  if inherited_lock_ok; then return 0; fi
+  if [ "$DRY" = 0 ] && [ "$PRINT_HARNESSES" = 0 ]; then
+    mkdir -p "$AGENTS" || { echo "review install: cannot create $AGENTS for the install lock" >&2; exit 1; }
+  fi
+  if [ ! -e "$AGENTS" ] && [ ! -L "$AGENTS" ]; then return 0; fi
+  exec 9<"$AGENTS" || { echo "review install: cannot open $AGENTS for the install lock" >&2; exit 1; }
+  if [ "$DRY" = 1 ] || [ "$PRINT_HARNESSES" = 1 ]; then
+    lock_fd9 sh \
+      || { echo "review install: cannot take the shared install lock on $AGENTS (need flock or python3 fcntl)" >&2; exit 1; }
+  else
+    lock_fd9 ex \
+      || { echo "review install: cannot take the install lock on $AGENTS (need flock or python3 fcntl)" >&2; exit 1; }
+  fi
+}
+acquire_agents_lock
+
+# Discovery and target selection happen only now, under the lock and
+# before this run creates any harness entry.
 if [ "$PRINT_HARNESSES" = 1 ]; then detect_harnesses; exit 0; fi
 if [ "$HARNESSES_SET" = 1 ]; then
   TARGETS=",$HARNESSES_CSV,"
@@ -110,34 +180,6 @@ else
   TARGETS=",$(detect_harnesses),"
 fi
 harness_selected() { case "$TARGETS" in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
-
-say() { printf '\033[1m[review install]\033[0m %s\n' "$*"; }
-FAILED=0
-# Serialize with the global-AGENTS installer on the same non-truncating
-# lock: an flock of the ~/.agents directory descriptor itself (shared
-# for a preview, exclusive for a real run). The root installer holds
-# the exclusive lock across both AGENTS publication and this script
-# and says so via BRAIND_AGENTS_LOCK_HELD, so overlapping root
-# --agents runs never mix one checkout's instructions with another's
-# reviewer links.
-acquire_agents_lock() {
-  if [ "${BRAIND_AGENTS_LOCK_HELD:-}" = 1 ]; then return 0; fi
-  if [ "$DRY" = 0 ]; then
-    mkdir -p "$AGENTS" || { echo "review install: cannot create $AGENTS for the install lock" >&2; exit 1; }
-  fi
-  if [ ! -e "$AGENTS" ] && [ ! -L "$AGENTS" ]; then return 0; fi
-  exec 9<"$AGENTS" || { echo "review install: cannot open $AGENTS for the install lock" >&2; exit 1; }
-  if [ "$DRY" = 1 ]; then
-    if command -v flock >/dev/null 2>&1 && flock -s 9; then return 0; fi
-    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_SH)' 9>&9 2>/dev/null \
-      || { echo "review install: cannot take the shared install lock on $AGENTS (need flock or python3 fcntl)" >&2; exit 1; }
-  else
-    if command -v flock >/dev/null 2>&1 && flock 9; then return 0; fi
-    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 9>&9 2>/dev/null \
-      || { echo "review install: cannot take the install lock on $AGENTS (need flock or python3 fcntl)" >&2; exit 1; }
-  fi
-}
-acquire_agents_lock
 check_parent_chain() {  # every existing ancestor of $1 must be a directory
   local dir="$1"
   while :; do

@@ -614,6 +614,110 @@ check "root overlap: reviewer links from the same checkout as instructions" "$ck
 check "root overlap: skill link from the same checkout" "$(readlink "$ROHOME/.agents/skills/agent-review" 2>/dev/null)" "$CKB/clients/review/skills/agent-review"
 check "root overlap: marker matches stable" "$(cat "$ROHOME/.agents/.AGENTS.md.braind-agents")" "$(sha256sum "$ROHOME/.agents/AGENTS.md" | cut -d' ' -f1)"
 
+# --- turn 5: --name agent-review collides with the reviewer launcher ---------
+mkhome root-name-collision; NCH="$NEWHOME"; mkrootstub namecollision 'echo "{\"servers\":[]}"'
+PATH="$RSTUB:$PATH" HOME="$NCH" "$ROOT_INSTALL" --name agent-review --agents \
+  --home "$NCH/braindhome" --prefix "$NCH/prefix" --port 28999 >"$NCH.root.out" 2>&1; rc=$?
+check_ne "root --name agent-review --agents: refused" "$rc" 0
+case "$(cat "$NCH.root.out")" in *agent-review*) ok "root name collision: refusal names the destination" ;; *) bad "root name collision: refusal names the destination" ;; esac
+[ ! -e "$NCH/.agents/AGENTS.md" ] && ok "root name collision: AGENTS not published" || bad "root name collision: AGENTS not published"
+[ ! -e "$NCH/.agents/review" ] && [ ! -L "$NCH/prefix/bin/agent-review" ] \
+  && ok "root name collision: reviewer not published" || bad "root name collision: reviewer not published"
+[ ! -e "$SCRATCH/namecollision.cargolog" ] && ok "root name collision: cargo untouched" || bad "root name collision: cargo untouched"
+PATH="$RSTUB:$PATH" HOME="$NCH" "$ROOT_INSTALL" --name agent-review --agents --dry-run \
+  --home "$NCH/braindhome" --prefix "$NCH/prefix" --port 28999 >"$NCH.root-dry.out" 2>&1; rc=$?
+check_ne "root --name agent-review --agents --dry-run: also refused" "$rc" 0
+
+# --- turn 5: root validates HOME before deriving paths or any helper ----------
+mkrootstub emptyhome 'echo "{\"servers\":[]}"'
+printf '#!/bin/sh\necho "mkdir $@" >>"%s"\nexit 0\n' "$SCRATCH/emptyhome.mkdirlog" >"$RSTUB/mkdir"; chmod +x "$RSTUB/mkdir"
+PATH="$RSTUB:$PATH" HOME= "$ROOT_INSTALL" --name braind-test --agents \
+  --home "$SCRATCH/eh-braindhome" --prefix "$SCRATCH/eh-prefix" --port 28999 >"$SCRATCH/eh.out" 2>&1; rc=$?
+check_ne "root empty HOME: refused" "$rc" 0
+[ ! -e "$SCRATCH/emptyhome.mkdirlog" ] && ok "root empty HOME: mkdir never called (no /.agents)" \
+  || bad "root empty HOME: mkdir never called (no /.agents) (log: $(cat "$SCRATCH/emptyhome.mkdirlog"))"
+[ ! -e "$SCRATCH/emptyhome.cargolog" ] && ok "root empty HOME: cargo untouched" || bad "root empty HOME: cargo untouched"
+env -u HOME PATH="$RSTUB:$PATH" "$ROOT_INSTALL" --name braind-test \
+  --home "$SCRATCH/eh-braindhome" --prefix "$SCRATCH/eh-prefix" --port 28999 >"$SCRATCH/eh2.out" 2>&1; rc=$?
+check_ne "root unset HOME: refused" "$rc" 0
+HOME= "$REVIEW" --print-harnesses >"$SCRATCH/eh3.out" 2>&1; rc=$?
+check_ne "review empty HOME: refused" "$rc" 0
+
+# --- turn 5: harness snapshot is taken under the layout lock ------------------
+mkhome harness-snapshot; HSH="$NEWHOME"; mkdir -p "$HSH/.claude"
+echo other >"$HSH/other.md"; ln -s "$HSH/other.md" "$HSH/.claude/CLAUDE.md"
+pause_before_marker; rm -f "$STUBDIR/paused" "$STUBDIR/release"
+PATH="$STUBDIR:$PATH" HOME="$HSH" "$INSTALL" --replace >"$HSH.pub.out" 2>&1 & hspub=$!
+i=0; while [ ! -e "$STUBDIR/paused" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.05; done
+[ -e "$STUBDIR/paused" ] && ok "harness snapshot: publisher paused mid-publication" || bad "harness snapshot: publisher paused mid-publication"
+[ -n "$(find "$HSH/.claude" -name '.braind-rollback-*' -print -quit)" ] \
+  && ok "harness snapshot: rollback replica present in harness home during pause" \
+  || bad "harness snapshot: rollback replica present in harness home during pause"
+HOME="$HSH" "$REVIEW" --print-harnesses >"$HSH.print.out" 2>&1 & hsprint=$!
+mkrootstub harnesssnap 'echo "{\"servers\":[]}"'
+PATH="$RSTUB:$PATH" HOME="$HSH" "$ROOT_INSTALL" --name braind-test --home "$HSH/braindhome" \
+  --prefix "$HSH/prefix" --port 28999 --dry-run --agents >"$HSH.root.out" 2>&1 & hsroot=$!
+sleep 1
+kill -0 "$hsprint" 2>/dev/null && ok "harness snapshot: standalone discovery waits for the lock" || bad "harness snapshot: standalone discovery waits for the lock"
+: >"$STUBDIR/release"
+wait "$hspub"; hspubrc=$?; wait "$hsprint"; hsprrc=$?; wait "$hsroot"; hsrootrc=$?
+check "harness snapshot: publisher exit 0" "$hspubrc" 0
+check "harness snapshot: discovery exit 0" "$hsprrc" 0
+check "harness snapshot: rollback replica never selects claude" "$(cat "$HSH.print.out")" ""
+check "harness snapshot: root dry-run exit 0" "$hsrootrc" 0
+case "$(cat "$HSH.root.out")" in *".claude/skills"*) bad "harness snapshot: root --agents plans no claude skills from a replica" ;; *) ok "harness snapshot: root --agents plans no claude skills from a replica" ;; esac
+mkhome harness-snapshot-standalone; HS2="$NEWHOME"; mkdir -p "$HS2/.claude"
+echo other >"$HS2/other.md"; ln -s "$HS2/other.md" "$HS2/.claude/CLAUDE.md"
+pause_before_marker; rm -f "$STUBDIR/paused" "$STUBDIR/release"
+PATH="$STUBDIR:$PATH" HOME="$HS2" "$INSTALL" --replace >"$HS2.pub.out" 2>&1 & hs2pub=$!
+i=0; while [ ! -e "$STUBDIR/paused" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.05; done
+HOME="$HS2" "$REVIEW" --prefix "$HS2/rprefix" >"$HS2.review.out" 2>&1 & hsrev=$!
+sleep 1
+kill -0 "$hsrev" 2>/dev/null && ok "harness snapshot: standalone review install waits for the lock" || bad "harness snapshot: standalone review install waits for the lock"
+: >"$STUBDIR/release"
+wait "$hs2pub"; hs2pubrc=$?; wait "$hsrev"; hsrevrc=$?
+check "harness snapshot: standalone publisher exit 0" "$hs2pubrc" 0
+check "harness snapshot: standalone review exit 0" "$hsrevrc" 0
+[ ! -e "$HS2/.claude/skills" ] && ok "harness snapshot: standalone review links no claude skills from a replica" \
+  || bad "harness snapshot: standalone review links no claude skills from a replica"
+
+# --- turn 5: the inherited lock flag is verified against fd 9 ------------------
+setup_managed stale-flag; SFH="$NEWHOME"; pause_before_marker; rm -f "$STUBDIR/paused" "$STUBDIR/release"
+PATH="$STUBDIR:$PATH" HOME="$SFH" "$INSTALL" --source "$NEWSRC" >"$SFH.pub.out" 2>&1 & sfpub=$!
+i=0; while [ ! -e "$STUBDIR/paused" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.05; done
+[ -e "$STUBDIR/paused" ] && ok "inherited flag: publisher paused holding the lock" || bad "inherited flag: publisher paused holding the lock"
+BRAIND_AGENTS_LOCK_HELD=1 HOME="$SFH" "$INSTALL" --dry-run >"$SFH.stale.out" 2>&1 & sfstale=$!
+BRAIND_AGENTS_LOCK_HELD=1 HOME="$SFH" "$REVIEW" --prefix "$SFH/prefix" --dry-run --harnesses "" >"$SFH.rstale.out" 2>&1 & sfrstale=$!
+BRAIND_AGENTS_LOCK_HELD=1 HOME="$SFH" bash -c 'exec 9<"$1"; shift; exec "$@"' _ "$SFH/.claude" "$INSTALL" --dry-run >"$SFH.wrongfd.out" 2>&1 & sfwrong=$!
+BRAIND_AGENTS_LOCK_HELD=1 HOME="$SFH" bash -c 'exec 9<"$1"; shift; exec "$@"' _ "$SFH/.agents" "$INSTALL" --dry-run >"$SFH.unlockedfd.out" 2>&1 & sfunlocked=$!
+sleep 1
+kill -0 "$sfstale" 2>/dev/null && ok "stale flag, fd9 closed: agents preview waits (ordinary lock)" || bad "stale flag, fd9 closed: agents preview waits (ordinary lock)"
+kill -0 "$sfrstale" 2>/dev/null && ok "stale flag, fd9 closed: review preview waits (ordinary lock)" || bad "stale flag, fd9 closed: review preview waits (ordinary lock)"
+kill -0 "$sfwrong" 2>/dev/null && ok "flag with fd9 on another directory: waits (ordinary lock)" || bad "flag with fd9 on another directory: waits (ordinary lock)"
+kill -0 "$sfunlocked" 2>/dev/null && ok "flag with unlocked fd9 on the right directory: waits (locks the descriptor)" || bad "flag with unlocked fd9 on the right directory: waits (locks the descriptor)"
+: >"$STUBDIR/release"
+wait "$sfpub"; sfpubrc=$?; wait "$sfstale"; sfstaterc=$?; wait "$sfrstale"; sfrstalerc=$?
+wait "$sfwrong"; sfwrongrc=$?; wait "$sfunlocked"; sfunlockedrc=$?
+check "inherited flag: publisher exit 0" "$sfpubrc" 0
+check "stale flag: agents preview exit 0 after release" "$sfstaterc" 0
+check "stale flag: review preview exit 0 after release" "$sfrstalerc" 0
+check "wrong-directory fd9: exit 0 after release" "$sfwrongrc" 0
+check "unlocked fd9: exit 0 after release" "$sfunlockedrc" 0
+
+# --- turn 5: TERM at the commit transition still reports success ---------------
+mkhome commit-transition; CTH="$NEWHOME"
+CKT="$SCRATCH/ck-transition"; mkdir -p "$CKT/clients/agents" || exit 1
+cp "$SRC" "$CKT/AGENTS.md" || exit 1
+awk '{print} /^COMMITTED=1 PUBLISHING=0$/{print "kill -TERM $$"}' "$INSTALL" >"$CKT/clients/agents/install.sh" || exit 1
+chmod +x "$CKT/clients/agents/install.sh" || exit 1
+grep -qF 'kill -TERM $$' "$CKT/clients/agents/install.sh" && ok "commit transition: TERM injected right after COMMITTED=1" \
+  || bad "commit transition: TERM injected right after COMMITTED=1"
+HOME="$CTH" "$CKT/clients/agents/install.sh" >"$CTH.out" 2>&1; rc=$?
+check "commit transition TERM: exit 0 (committed success not reported as failure)" "$rc" 0
+cmp -s "$CTH/.agents/AGENTS.md" "$SRC" && ok "commit transition TERM: stable in place" || bad "commit transition TERM: stable in place"
+check "commit transition TERM: marker in place" "$(cat "$CTH/.agents/.AGENTS.md.braind-agents")" "$SRC_DIGEST"
+[ -z "$(find "$CTH" -name '.braind-rollback-*' -print -quit)" ] && ok "commit transition TERM: replicas cleaned up" || bad "commit transition TERM: replicas cleaned up"
+
 echo "---"; echo "pass=$PASS fail=$FAIL"
 [ "$FAIL" = 0 ]
 

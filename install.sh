@@ -40,6 +40,11 @@
 # time Claude Code connects.
 set -euo pipefail
 
+# HOME is validated before it seeds any default or derived path (and
+# long before the layout lock or a child installer can act on it): an
+# empty HOME would otherwise turn $HOME/.agents into /.agents.
+[ -n "${HOME:-}" ] || { echo "install: HOME is empty or unset" >&2; exit 2; }
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NAME=braind
 HOME_DIR="$HOME/.braind"
@@ -65,6 +70,12 @@ done
 case "$NAME" in (*[!a-z0-9_-]*|'') echo "install: --name must be [a-z0-9_-]+" >&2; exit 2 ;; esac
 # <name>-auth-headers is the helper path of the daemon <name>.
 case "$NAME" in (*-auth-headers) echo "install: --name must not end in -auth-headers (another daemon's helper path)" >&2; exit 2 ;; esac
+# With --agents, the reviewer child owns <prefix>/bin/agent-review:
+# a daemon (or helper) of that name would be installed over it later
+# in this same run. Refuse before any child publishes anything.
+if [ "$AGENTS" = 1 ] && { [ "$NAME" = agent-review ] || [ "$NAME-auth-headers" = agent-review ]; }; then
+  echo "install: --name $NAME with --agents would install over the reviewer launcher at <prefix>/bin/agent-review; pick another --name or drop --agents" >&2; exit 2
+fi
 case "$PORT" in (*[!0-9]*|'') echo "install: --port must be a number" >&2; exit 2 ;; esac
 # The unit runs from no particular directory: every path must be absolute.
 # Characters systemd would reinterpret in Environment=/ExecStart= are
@@ -253,26 +264,14 @@ say "plan: $NAME → $BIN/$NAME, home $HOME_DIR, port $PORT, features $FEATURES"
 [ "$DRY" = 1 ] && say "dry run — nothing will change"
 
 # --- downstream preflight, BEFORE the AGENTS step writes anything --------
-# The reviewer skills' harness set is snapshotted now, while no harness
-# directory in $HOME can have been created by this run's AGENTS step, and
-# the same set is handed to the reviewer install later — so a dry run
-# previews exactly the links a real run makes. Predictable downstream
-# refusals (a conflicting reviewer destination, a differing Muse MCP
-# registration) also fail here, before global instructions change or
-# Cargo runs. (The Muse probe runs the real CLI, so it is skipped in a
-# dry run, where nothing is at risk.)
+# Predictable downstream refusals fail before global instructions
+# change or Cargo runs: a differing Muse MCP registration is probed
+# here (the reviewer harness snapshot and its destination preflight
+# run below, under the layout lock — harness discovery must never be
+# able to observe another publisher's transient entries). (The Muse
+# probe runs the real CLI, so it is skipped in a dry run, where
+# nothing is at risk.)
 REVIEW_HARNESSES=
-if [ "$AGENTS" = 1 ]; then
-  REVIEW_HARNESSES="$("$REPO_ROOT/clients/review/install.sh" --print-harnesses)" \
-    || die "cannot determine which harnesses the reviewer skills should target"
-  if [ "$DRY" = 0 ]; then
-    if ! review_preflight="$("$REPO_ROOT/clients/review/install.sh" --prefix "$PREFIX" \
-          --dry-run --harnesses "$REVIEW_HARNESSES" 2>&1)"; then
-      printf '%s\n' "$review_preflight" >&2
-      die "the reviewer skill install would refuse (above); nothing has been changed yet"
-    fi
-  fi
-fi
 if [ "$DRY" = 0 ] && command -v muse >/dev/null && [ "$REPLACE" = 0 ]; then
   # Anything but a proven absent/same stops the run here: `different` is
   # a known conflict, `unknown` (query or parse failure) might hide one.
@@ -302,6 +301,24 @@ agents_args=()
 [ "$DRY" = 1 ] && agents_args+=(--dry-run)
 [ "$REPLACE" = 1 ] && agents_args+=(--replace)
 acquire_agents_lock
+# The reviewer harness set is snapshotted HERE — under the layout lock
+# (in a dry run the snapshot child takes the shared lock itself) and
+# before this run's AGENTS step creates any harness entry — so a
+# concurrent publisher's transient rollback replica can never select
+# a harness, and a dry run previews exactly the links a real run
+# makes. The reviewer destination preflight still runs before the
+# AGENTS child publishes, so its refusals change nothing.
+if [ "$AGENTS" = 1 ]; then
+  REVIEW_HARNESSES="$("$REPO_ROOT/clients/review/install.sh" --print-harnesses)" \
+    || die "cannot determine which harnesses the reviewer skills should target"
+  if [ "$DRY" = 0 ]; then
+    if ! review_preflight="$("$REPO_ROOT/clients/review/install.sh" --prefix "$PREFIX" \
+          --dry-run --harnesses "$REVIEW_HARNESSES" 2>&1)"; then
+      printf '%s\n' "$review_preflight" >&2
+      die "the reviewer skill install would refuse (above); nothing has been changed yet"
+    fi
+  fi
+fi
 "$REPO_ROOT/clients/agents/install.sh" ${agents_args[@]+"${agents_args[@]}"}
 if [ "$AGENTS" = 1 ]; then
   if [ "$DRY" = 1 ]; then

@@ -263,8 +263,42 @@ backup_once() {  # backup_once <file> <backup>: staged, verified, once only
 # reviewer publication) says so via BRAIND_AGENTS_LOCK_HELD. An
 # uninstall whose stable directory does not exist has nothing owned to
 # remove and creates nothing getting there.
+lock_fd9() {  # lock_fd9 <ex|sh>: flock the already-open fd 9 in that mode
+  if [ "$1" = sh ]; then
+    if command -v flock >/dev/null 2>&1 && flock -s 9; then return 0; fi
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_SH)' 9>&9 2>/dev/null
+  else
+    if command -v flock >/dev/null 2>&1 && flock 9; then return 0; fi
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 9>&9 2>/dev/null
+  fi
+}
+fd9_is_dir() {  # fd9_is_dir <dir>: fd 9 is open on exactly that directory
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, stat, sys
+try: a = os.fstat(9)
+except OSError: sys.exit(1)
+try: b = os.stat(sys.argv[1])
+except OSError: sys.exit(1)
+sys.exit(0 if stat.S_ISDIR(a.st_mode) and (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) else 1)' "$1" 2>/dev/null
+    return $?
+  fi
+  [ -d /proc/self/fd/9 ] && [ /proc/self/fd/9 -ef "$1" ]
+}
+# The inherited claim is believed only with proof: fd 9 must be open
+# on the intended directory itself, and the exclusive lock is then
+# (re)acquired on that descriptor — a no-op for the root installer's
+# genuinely held lock (same open file description), an upgrade or a
+# wait otherwise. Exclusive even for a preview: a shared flock on an
+# inherited descriptor could DOWNGRADE an ancestor's exclusive lock.
+# A stale flag with fd 9 closed, or open on another directory, falls
+# through to ordinary acquisition below.
+inherited_lock_ok() {
+  [ "${BRAIND_AGENTS_LOCK_HELD:-}" = 1 ] || return 1
+  fd9_is_dir "$STABLE_DIR" || return 1
+  lock_fd9 ex
+}
 acquire_lock() {
-  if [ "${BRAIND_AGENTS_LOCK_HELD:-}" = 1 ]; then return 0; fi
+  if inherited_lock_ok; then return 0; fi
   if [ "$UNINSTALL" = 1 ] && [ ! -e "$STABLE_DIR" ] && [ ! -L "$STABLE_DIR" ]; then
     say "keeping $STABLE and every harness link (no valid install record at $MARKER — not ours to remove)"
     exit 0
@@ -275,12 +309,10 @@ acquire_lock() {
   if [ ! -e "$STABLE_DIR" ] && [ ! -L "$STABLE_DIR" ]; then return 0; fi
   exec 9<"$STABLE_DIR" || die "cannot open $STABLE_DIR for the install lock"
   if [ "$DRY" = 1 ]; then
-    if command -v flock >/dev/null 2>&1 && flock -s 9; then return 0; fi
-    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_SH)' 9>&9 \
+    lock_fd9 sh \
       || die "cannot take the shared install lock on $STABLE_DIR (need flock or python3 fcntl)"
   else
-    if command -v flock >/dev/null 2>&1 && flock 9; then return 0; fi
-    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 9>&9 \
+    lock_fd9 ex \
       || die "cannot take the install lock on $STABLE_DIR (need flock or python3 fcntl)"
   fi
 }
@@ -588,9 +620,12 @@ fi
 # success messages below stay past the point of no return). Ignore
 # catchable signals from this point, so the short post-commit cleanup
 # in on_exit always removes every replica and this run reports the
-# success it already published rather than exiting 143/130/129.
-COMMITTED=1 PUBLISHING=0
+# success it already published rather than exiting 143/130/129. The
+# ignore is installed BEFORE the committed mark: publication has
+# already succeeded, so a signal in that gap must not be able to turn
+# this success into a reported failure either.
 trap '' TERM INT HUP
+COMMITTED=1 PUBLISHING=0
 if [ "$STABLE_STATE" != same ]; then say "installed $SOURCE -> $STABLE"
 else say "keeping $STABLE (already byte-identical)"; fi
 for path in ${NEEDED_LINKS[@]+"${NEEDED_LINKS[@]}"}; do say "linked $path -> $STABLE"; done

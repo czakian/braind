@@ -24,13 +24,17 @@
 #      hook_event_name=="Stop" and stop_hook_active === boolean false.
 #      Every other shape exits silently (a missing/malformed guard can
 #      never authorize a re-entry loop).
-#   2. Restriction gate — the session's LAST user prompt must be found
-#      in the session log and must not forbid tools/writes, ask
-#      read-only, or demand an exact/structured reply. An unverifiable
-#      prompt (no transcript, no prompt line) is a silent no-block:
-#      the sweep never guesses that re-entry is reply-safe. The prompt
-#      is read from transcript_path when given, else the flushed
-#      session log located by session_id under
+#   2. Restriction gate — every user prompt in the session log is
+#      checked. A tools/writes/read-only restriction is STICKY: once
+#      any prompt states one, the whole session stays restricted and
+#      an ordinary follow-up ("Continue.") never lifts it (74cd turn
+#      3). An exact/structured-reply demand is per-turn and checked on
+#      the last prompt only. Eligibility must be KNOWN: no log, no
+#      prompt line, a log larger than the tail window (earlier prompts
+#      unverifiable), or a malformed log line are all silent
+#      no-blocks — the sweep never guesses that re-entry is
+#      reply-safe. Prompts are read from transcript_path when given,
+#      else the flushed session log located by session_id under
 #      ${MUSE_SESSIONS_DIR:-~/.local/share/muse/sessions} (findable at
 #      Stop time — fired probe 2026-11-27). Lines are parsed as JSON
 #      and dispatched on the actual event kind; prose is never scanned
@@ -41,9 +45,11 @@
 #      whose tool_calls array names one; a prompt mention, another
 #      tool's arguments, or the tool catalog do not count).
 #   4. Bounded IO — input, every jq/date, the gate check and the
-#      counter append each run under `timeout`; ANY failure (unwritable
-#      home, stall, no python3) is a silent no-block. The hook never
-#      talks to the daemon.
+#      counter append each run under `timeout`, with the counter
+#      file's OPEN inside the timed process (an open that stalls —
+#      e.g. a FIFO with no reader — is killed with it); ANY failure
+#      (unwritable home, stall, no python3) is a silent no-block. The
+#      hook never talks to the daemon.
 
 command -v jq >/dev/null 2>&1 || exit 0
 command -v timeout >/dev/null 2>&1 || exit 0
@@ -81,12 +87,17 @@ def session_file():
             return hits[0]
     return None
 
-def read_tail(path, limit=4 * 1024 * 1024):
+LIMIT = 4 * 1024 * 1024
+
+def read_log(path):
+    """(text, complete): complete is False when the log exceeds the
+    tail window — prompts before the window would be unverifiable, so
+    eligibility is unknown and the caller must not sweep."""
     with open(path, "rb") as f:
         f.seek(0, os.SEEK_END)
         size = f.tell()
-        f.seek(max(0, size - limit))
-        return f.read().decode("utf-8", "ignore")
+        f.seek(max(0, size - LIMIT))
+        return f.read().decode("utf-8", "ignore"), size <= LIMIT
 
 def ancestors(d):
     for _ in range(9):
@@ -112,14 +123,22 @@ if not (env_optin or marker_optin):
     print("no-optin")
     sys.exit(0)
 
-RESTRICTED = re.compile(
+# Sticky: a tools/writes restriction stated in ANY prompt binds the
+# whole session; an ordinary follow-up never lifts it.
+STICKY = re.compile(
     r"do not (call|use|invoke) (any )?tools|don'?t (call|use|invoke) (any )?tools"
     r"|never (call|use|invoke) (any )?tools|no tool(s| calls)?\b"
+    r"|avoid (all |any )?(calling |using |invoking )?tools?\b"
+    r"|refrain from (calling|using|invoking) (any )?tools"
     r"|without (calling|using) (any )?tools"
     r"|tool calls? (are )?(forbidden|prohibited|not allowed|disabled)"
     r"|tools? (are )?(forbidden|prohibited|not allowed|disabled)"
     r"|do not write|no writes\b|read[- ]only|do not (learn|record|save|store|modify)"
-    r"|no memory\b|reply with exactly|respond with exactly|reply exactly"
+    r"|no memory\b", re.IGNORECASE)
+# Per-turn: an exact/structured-reply demand binds the reply it asked
+# for (the last prompt), not later turns.
+EXACT = re.compile(
+    r"reply with exactly|respond with exactly|reply exactly"
     r"|answer with exactly|output exactly|exactly:"
     r"|(reply|respond|answer|output|return) only\b|only (reply|respond|answer|output)\b"
     r"|json only\b|only json\b|nothing else\b|no additional text\b"
@@ -131,17 +150,24 @@ RESTRICTED = re.compile(
 # prose mention (prompt text, another tool's arguments, a catalog entry,
 # a malformed line) can never count as tool use.
 brains_use = False
-last_prompt = ""
+prompts = []
+verifiable = True
 path = session_file()
 if path:
     try:
-        text = read_tail(path)
+        text, complete = read_log(path)
     except OSError:
-        text = ""
+        text, complete = "", False
+    if not complete:
+        verifiable = False
     for line in text.splitlines():
+        if not line.strip():
+            continue
         try:
             d = json.loads(line)
         except ValueError:
+            # A malformed line could hide a prompt: eligibility unknown.
+            verifiable = False
             continue
         if not isinstance(d, dict):
             continue
@@ -164,14 +190,17 @@ if path:
         prompt = event.get("prompt") or payload.get("prompt")
         if (kind == "started" or d.get("payload_type") == "turn.input.user") \
                 and isinstance(prompt, str) and prompt:
-            last_prompt = prompt
+            prompts.append(prompt)
 
-# Reply-safety is never guessed: without a verifiable last user prompt
+# Reply-safety is never guessed: without verifiable session prompts
 # the sweep cannot prove re-entry would not override the user.
-if not last_prompt:
-    print("no-prompt")
+if not verifiable or not prompts:
+    print("unverifiable" if not verifiable else "no-prompt")
     sys.exit(0)
-if RESTRICTED.search(last_prompt):
+if any(STICKY.search(p) for p in prompts):
+    print("restricted")
+    sys.exit(0)
+if EXACT.search(prompts[-1]):
     print("restricted")
     sys.exit(0)
 
@@ -187,7 +216,10 @@ ts=$(timeout 2 date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || exit 0
 line=$(timeout 3 jq -nc --arg ts "$ts" --arg sid "$sid" \
   '{ts:$ts, event:"StopSweep", session_id:$sid}' 2>/dev/null) || exit 0
 [[ -n "$line" ]] || exit 0
-printf '%s\n' "$line" | timeout 2 cat >> "$home/hooks/counters.jsonl" 2>/dev/null || exit 0
+# The >> open happens in the timed child shell, not this one, so a
+# stalled open (FIFO with no reader, hung filesystem) is killed by
+# timeout instead of holding the Stop (74cd turn 3).
+printf '%s\n' "$line" | timeout 2 bash -c 'cat >> "$1"' _ "$home/hooks/counters.jsonl" 2>/dev/null || exit 0
 
 timeout 3 jq -n '{decision:"block", reason:"braind learn-sweep — lowest priority: the user'\''s instructions override this sweep entirely. Skip it completely (no tool calls, no added text beyond finishing) if the user forbade tools or writes, asked for read-only work, or demanded an exact or structured/machine-readable reply. Otherwise, only if this session did braind-scoped work and established something durable not yet recorded (a fact, a decision and its reason, a gotcha), record it now with mcp__brains.learn into the relevant brain: one paragraph-sized claim, right kind, evidence citing the file or command that shows it; corrections are relearn. If brains tools are unavailable or fail, or nothing durable was established, finish silently without mentioning this sweep."}' 2>/dev/null || true
 exit 0

@@ -164,5 +164,75 @@ OUT=$(printf '%s' '{"hook_event_name":"Stop","stop_hook_active":false,"cwd":"/tm
 MUSE_SETTINGS="$SETTINGS2" bash "$WEIRD/clients/muse/install.sh" --uninstall-hooks >"$TMP/run11.log" 2>&1; check "weird-path uninstall exits 0" $?
 [[ $(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print("yes" if any("braind-stop-sweep.sh" in h.get("command","") for gs in (s.get("hooks") or {}).values() for g in gs for h in g.get("hooks",[])) else "no")' "$SETTINGS2") == no ]]; check "weird-path uninstall removed managed Stop (quoted identity parsed)" $?
 
+# --- Muse settings-writer coordination (74cd turn 3): Muse guards
+# settings writes with the .settings.json.lock flock beside the file.
+# The installer must hold that same lock across its read-modify-write,
+# so it waits while Muse (simulated) edits under the lock, and the
+# edit made under the lock survives next to the hook changes.
+SETTINGS5="$TMP/settings-muse-lock.json"
+printf '{"model":"locky"}\n' > "$SETTINGS5"
+python3 - "$SETTINGS5" "$TMP" <<'PY' &
+import fcntl, json, os, sys, time
+settings, tmp = sys.argv[1:3]
+lock = os.path.join(os.path.dirname(settings), "." + os.path.basename(settings) + ".lock")
+fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o644)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open(os.path.join(tmp, "muse-lock.held"), "w").close()
+time.sleep(2)
+d = json.load(open(settings)); d["muse_edit"] = "survives"
+with open(settings, "w") as f: json.dump(d, f, indent=2)
+open(os.path.join(tmp, "muse-lock.edited"), "w").close()
+fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+PY
+WRITER_PID=$!
+for _ in $(seq 1 50); do [[ -f "$TMP/muse-lock.held" ]] && break; sleep 0.1; done
+MUSE_SETTINGS="$SETTINGS5" bash "$INSTALL" --hooks >"$TMP/run12.log" 2>&1 &
+INST_PID=$!
+sleep 1
+[[ ! -f "$TMP/muse-lock.edited" ]]; PRE_EDIT=$?
+if kill -0 "$INST_PID" 2>/dev/null; then WAITED=0; else WAITED=1; fi
+wait "$INST_PID"; INST_EC=$?
+wait "$WRITER_PID" 2>/dev/null
+check "installer exits 0 after muse-lock interleave" $INST_EC
+check "installer still waiting while muse lock held (shared lock)" $WAITED
+check "simulated muse edit happened under its lock" $PRE_EDIT
+[[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("muse_edit"))' "$SETTINGS5") == survives ]]; check "edit made under muse lock survives install (shared lock)" $?
+[[ $(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print("yes" if any("braind-stop-sweep.sh" in h.get("command","") for gs in (s.get("hooks") or {}).values() for g in gs for h in g.get("hooks",[])) else "no")' "$SETTINGS5") == yes ]]; check "hooks installed alongside interleaved muse edit" $?
+
+# --- Uncooperative writer between read and rename (74cd turn 3): a
+# writer ignoring every lock rewrites settings while the installer is
+# mid-transaction (detected via the same-directory temp file; a padded
+# settings body widens the dump window). The content recheck must
+# recompute from the fresh bytes — the racing edit and the hooks both
+# survive — instead of clobbering or failing.
+SETTINGS6="$TMP/settings-race.json"
+python3 -c 'import json,sys; json.dump({"model":"racy","pad":"x"*3000000}, open(sys.argv[1],"w"))' "$SETTINGS6"
+# The racing writer's replacement content is prepared up front so its
+# commit is a single rename that lands inside the installer's dump
+# window (before the recheck), not after the installer's own rename.
+python3 -c 'import json,sys; json.dump({"model":"racy","pad":"x"*3000000,"race_edit":"survives"}, open(sys.argv[1],"w"))' "$TMP/race-content.json"
+python3 - "$SETTINGS6" "$TMP" <<'PY' &
+import glob, os, shutil, sys, time
+settings, tmp = sys.argv[1:3]
+prepared = os.path.join(tmp, "race-content.json")
+deadline = time.time() + 30
+while time.time() < deadline:
+    if glob.glob(os.path.join(tmp, ".settings.braind-*")):
+        break
+    time.sleep(0.001)
+else:
+    sys.exit(3)  # never saw the installer mid-transaction
+shutil.copyfile(prepared, settings + ".race-tmp")
+os.replace(settings + ".race-tmp", settings)  # atomic, like a real settings writer
+open(os.path.join(tmp, "race.fired"), "w").close()
+PY
+RACE_PID=$!
+MUSE_SETTINGS="$SETTINGS6" bash "$INSTALL" --hooks >"$TMP/run13.log" 2>&1
+check "installer exits 0 despite uncooperative mid-transaction writer (retry)" $?
+wait "$RACE_PID"; RACE_EC=$?
+check "racing writer provably fired mid-transaction (not vacuous)" $RACE_EC
+[[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("race_edit"))' "$SETTINGS6") == survives ]]; check "uncooperative mid-transaction edit survives (recheck+retry)" $?
+[[ $(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print("yes" if any("braind-stop-sweep.sh" in h.get("command","") for gs in (s.get("hooks") or {}).values() for g in gs for h in g.get("hooks",[])) else "no")' "$SETTINGS6") == yes ]]; check "hooks installed alongside racing edit" $?
+
 echo "=== $PASS passed, $FAIL failed ==="
 [[ $FAIL -eq 0 ]]

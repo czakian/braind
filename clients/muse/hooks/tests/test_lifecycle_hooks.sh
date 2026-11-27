@@ -14,8 +14,9 @@
 #    the payload is a strictly well-formed first Stop, the session shows
 #    braind work (brain cwd or an actual mcp__brains tool call parsed
 #    from the session log's event kind + tool_calls array — prose
-#    mentions never count), AND the last user prompt is verifiably
-#    present and imposes no no-tools/no-writes/exact-output restriction.
+#    mentions never count), AND the session's prompts are verifiably
+#    complete with no sticky (any-prompt) tools/writes restriction and
+#    no exact-output demand on the last prompt (74cd turn 3).
 #    Every other shape is silent (empty stdout, exit 0) — asserted on
 #    stdout, not just exit.
 #  - Token budget: no native tokenizer is available here, so counts use a
@@ -51,6 +52,14 @@ STOPTP() { # cwd, transcript_path -> payload on stdout
 }
 mk_started(){ # prompt, outfile — one runtime.session started line
   python3 -c 'import json,sys; print(json.dumps({"payload_type":"runtime.session","payload":{"event":{"kind":"started","prompt":sys.argv[1]},"kind":"run"}}))' "$1" > "$2"
+}
+mk_prompts(){ # outfile, prompt... — one started line per prompt, in order.
+  # NB: mk_started P /dev/stdout inside a redirected brace group TRUNCATES
+  # the group output (O_TRUNC on /dev/stdout), silently keeping only the
+  # last prompt — build multi-prompt transcripts only through here.
+  local out="$1"; shift; : > "$out"
+  local p; for p in "$@"; do mk_started "$p" "$out.one"; cat "$out.one" >> "$out"; done
+  rm -f "$out.one"
 }
 TPBENIGN="$TMPH/tp-benign.jsonl"; mk_started "fix the hooks and note the gotcha" "$TPBENIGN"
 
@@ -158,16 +167,25 @@ run_hook_opt 1 "$STOP" "$(STOPTP "$TMPH/neutral" "$TP2")"
 # --- Last-prompt selection: the LAST user prompt governs; turn.input.user
 #     payloads (no "started" kind) are parsed too (event-kind parsing).
 TPLAST="$TMPH/tp-last.jsonl"
-{ mk_started "fix the hooks and note the gotcha" /dev/stdout
-  mk_started "Do not call any tools. Reply with exactly: NOTED" /dev/stdout
-} > "$TPLAST"
+mk_prompts "$TPLAST" "fix the hooks and note the gotcha" "Do not call any tools. Reply with exactly: NOTED"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPLAST")"
 [[ -z "$OUT" ]]; check "stop(earlier benign, LAST prompt restricted) silent" $?
-{ mk_started "Do not call any tools. Reply with exactly: NOTED" /dev/stdout
-  mk_started "fix the hooks and note the gotcha" /dev/stdout
-} > "$TPLAST"
+# Sticky restrictions (74cd turn 3): a tools/writes restriction binds the
+# whole session — an ordinary follow-up like "Continue." never lifts it.
+mk_prompts "$TPLAST" "Do not call any tools. Reply with exactly: NOTED" "fix the hooks and note the gotcha"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPLAST")"
-[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(earlier restricted, LAST prompt benign + opt-in) blocks" $?
+[[ -z "$OUT" ]]; check "stop(earlier sticky tools restriction, LAST prompt benign) silent (sticky)" $?
+mk_prompts "$TPLAST" "No tools or writes for this entire session" "Continue."
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPLAST")"
+[[ -z "$OUT" ]]; check "stop(session-wide restriction then 'Continue.') silent (sticky, 74cd turn 3)" $?
+mk_prompts "$TPLAST" "Read-only review for this session, thanks" "Now fix the hooks and note the gotcha"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPLAST")"
+[[ -z "$OUT" ]]; check "stop(earlier read-only restriction, LAST benign) silent (sticky)" $?
+# An exact-output demand is per-turn (not sticky): once a later ordinary
+# prompt governs the turn, the opted-in sweep may block again.
+mk_prompts "$TPLAST" "Reply with exactly: OK" "fix the hooks and note the gotcha"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPLAST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(earlier exact-only demand, LAST prompt benign + opt-in) blocks (exact is per-turn)" $?
 TPTIU="$TMPH/tp-tiu.jsonl"
 printf '%s\n' '{"payload_type":"turn.input.user","payload":{"prompt":"Do not call any tools. Reply with exactly: NOTED"}}' > "$TPTIU"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPTIU")"
@@ -186,7 +204,11 @@ for PROMPT in "Do not call any tools. Reply with exactly: NOTED" \
               "Respond with exactly OK and nothing else" \
               "Reply only with the word OK" \
               "Output JSON only, no prose." \
-              "Return only the JSON object, nothing else."; do
+              "Return only the JSON object, nothing else." \
+              "Please avoid all tool calls." \
+              "Avoid calling tools; just answer." \
+              "Refrain from using tools here." \
+              "No tools or writes for this entire session."; do
   TP3="$TMPH/tp-restricted.jsonl"; mk_started "$PROMPT" "$TP3"
   run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TP3")"
   [[ -z "$OUT" && $EC -eq 0 ]]; check "stop(restricted prompt: ${PROMPT:0:34}...) silent (H1/H2)" $?
@@ -284,6 +306,36 @@ for s in "$STOP" "$CO"; do
   [[ $EC -eq 0 && $ELAPSED -lt 6 ]]; RC=$?; check "$(basename "$s") stalled-date (counter ts) bounded (${ELAPSED}s<6) (M)" $RC
 done
 rm -f "$STUB/date"
+
+# --- M counter open inside timeout (74cd turn 3): a counter FIFO with no
+#     reader blocks the open itself; both counter writers must still
+#     finish bounded, exit 0, and (Stop) emit no block decision.
+for s in "$STOP" "$CO"; do
+  FIFOH="$TMPH/fifohome-$(basename "$s")"; mkdir -p "$FIFOH/hooks"
+  mkfifo "$FIFOH/hooks/counters.jsonl"
+  PAYLOAD="$(STOPTP "$OPTCWD" "$TPBENIGN")"
+  [[ "$s" == "$CO" ]] && PAYLOAD='{"hook_event_name":"PreCompact","trigger":"soft","cwd":"/tmp","session_id":"s1"}'
+  T0=$(python3 -c 'import time; print(int(time.time()))')
+  OUT=$(printf '%s' "$PAYLOAD" | BRAIND_HOME="$FIFOH" MUSE_SESSIONS_DIR="$TMPH/no-sessions" timeout 10 bash "$s" 2>/dev/null); EC=$?
+  ELAPSED=$(( $(python3 -c 'import time; print(int(time.time()))') - T0 ))
+  [[ $EC -eq 0 && -z "$OUT" && $ELAPSED -lt 6 ]]; RC=$?; check "$(basename "$s") counter FIFO (no reader) bounded silent (${ELAPSED}s<6) (open inside timeout)" $RC
+done
+
+# --- Unknown eligibility defaults to no sweep (74cd turn 3): a session
+#     log larger than the tail window (earlier prompts unverifiable), or
+#     with a malformed line, can hide a sticky restriction => silent.
+TPHUGE="$TMPH/tp-huge.jsonl"
+python3 - "$TPHUGE" <<'PY'
+import json,sys
+pad=json.dumps({"payload_type":"runtime.session","payload":{"event":{"kind":"output","text":"x"*70000},"kind":"run"}})
+with open(sys.argv[1],"w") as f:
+    for _ in range(70): f.write(pad+"\n")  # >4MiB
+    f.write(json.dumps({"payload_type":"runtime.session","payload":{"event":{"kind":"started","prompt":"fix the hooks and note the gotcha"},"kind":"run"}})+"\n")
+PY
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPHUGE")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(transcript beyond tail window) silent (unknown eligibility)" $?
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPBAD")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(malformed session-log line, braind cwd) silent (unknown eligibility)" $?
 
 # --- hooks.json wires lifecycle events; rustfmt present in snippet but is
 #     installer opt-in (asserted in test_install_hooks.sh)

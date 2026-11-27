@@ -18,11 +18,13 @@
 # path is foreign and kept); commands are built from the absolute
 # script path and shell-quoted once; the settings write is atomic
 # (same-directory temp + rename onto the symlink-resolved target, mode
-# preserved, coordinated by an advisory lock + a content recheck just
-# before the rename); the first pre-hooks backup
-# ($SETTINGS.bak-braind-hooks, beside the resolved settings file) is
-# created once under that lock and never overwritten by reinstalls or
-# concurrent installers. Installing the hooks does not enable the Stop
+# preserved, coordinated by Muse's own .settings.json.lock flock plus
+# our advisory lock held across the whole read-modify-write, with a
+# content recheck just before the rename that recomputes from fresh
+# bytes if an uncooperative writer raced us); the first pre-hooks
+# backup ($SETTINGS.bak-braind-hooks, beside the resolved settings
+# file) is created once under those locks and never overwritten by
+# reinstalls or concurrent installers. Installing the hooks does not enable the Stop
 # learn-sweep: it stays inert until a workspace opts in with
 # .braind/stop-sweep.enabled (or a session sets BRAIND_STOP_SWEEP=1).
 # The rustfmt-on-write PostToolUse hook is NOT part of --hooks: it is
@@ -103,37 +105,12 @@ def is_managed(command):
     return (len(parts) >= 6 and parts[-5:-1] == MANAGED_TAIL
             and parts[-1] in MANAGED)
 
-# Resolve symlinks so the atomic rename lands on the real settings file
-# (a dotfiles-managed symlink must survive the install, not be replaced
-# by a regular file). The lock and the backup live beside the target.
-settings_path = os.path.realpath(settings_path)
-settings_dir = os.path.dirname(settings_path)
-lock_fd = os.open(settings_path + ".braind-lock", os.O_CREAT | os.O_RDWR, 0o644)
-try:
-    fcntl.flock(lock_fd, fcntl.LOCK_EX)  # coordinate our read-modify-write
-    if not os.path.exists(settings_path):
-        fd = os.open(settings_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("{}\n")
-    before = os.stat(settings_path)
-    with open(settings_path, "rb") as f:
-        raw_before = f.read()
-    # The ORIGINAL pre-hooks backup is taken once, under the lock, and
-    # preserved forever: O_EXCL means a concurrent or later installer
-    # can never overwrite it with an already-hooked file.
-    backup_path = settings_path + ".bak-braind-hooks"
-    if not os.path.exists(backup_path):
-        try:
-            fd = os.open(backup_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                         before.st_mode & 0o7777)
-        except FileExistsError:
-            fd = None
-        if fd is not None:
-            with os.fdopen(fd, "wb") as f:
-                f.write(raw_before)
-                f.flush()
-                os.fsync(f.fileno())
-    settings = json.loads(raw_before.decode("utf-8"))
+import time
+
+def merged_settings(raw):
+    """The full settings document with hooks merged in, computed from
+    the raw on-disk bytes (so a retry starts from the freshest read)."""
+    settings = json.loads(raw.decode("utf-8"))
     hooks = settings.get("hooks") or {}
     # Strip exactly the managed entries from every event; keep the rest.
     stripped = {}
@@ -177,35 +154,91 @@ try:
                 built.append({**grp, "hooks": hooks_out})
             stripped[event] = stripped.get(event, []) + built
     settings["hooks"] = stripped
-    # Atomic replace: same-directory temp, fsync, preserve mode, rename.
-    fd, tmp_path = tempfile.mkstemp(dir=settings_dir, prefix=".settings.braind-", suffix=".tmp")
-    try:
+    return settings, stripped
+
+def _merge_under_locks():
+    """Read-modify-write the settings under both locks. A writer that
+    takes neither lock can still change the file between our read and
+    the rename; the content recheck catches that and the merge is
+    recomputed from the fresh bytes (bounded retries), so its edit is
+    preserved instead of clobbered."""
+    if not os.path.exists(settings_path):
+        fd = os.open(settings_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(settings, f, indent=2)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp_path, before.st_mode & 0o7777)
-        # Content recheck immediately before the rename: a writer that
-        # does not take our lock (e.g. Muse itself persisting settings)
-        # must not be clobbered by a merge computed from stale bytes.
-        with open(settings_path, "rb") as f:
-            if f.read() != raw_before:
-                raise SystemExit("settings changed on disk during merge; rerun to avoid clobbering it")
-        os.replace(tmp_path, settings_path)
-        dir_fd = os.open(settings_dir, os.O_RDONLY)
+            f.write("{}\n")
+    before = os.stat(settings_path)
+    with open(settings_path, "rb") as f:
+        raw_before = f.read()
+    # The ORIGINAL pre-hooks backup is taken once, under the locks, and
+    # preserved forever: O_EXCL means a concurrent or later installer
+    # can never overwrite it with an already-hooked file.
+    backup_path = settings_path + ".bak-braind-hooks"
+    if not os.path.exists(backup_path):
         try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except BaseException:
+            fd = os.open(backup_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                         before.st_mode & 0o7777)
+        except FileExistsError:
+            fd = None
+        if fd is not None:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw_before)
+                f.flush()
+                os.fsync(f.fileno())
+    for attempt in range(10):
+        settings, stripped = merged_settings(raw_before)
+        # Atomic replace: same-directory temp, fsync, preserve mode, rename.
+        fd, tmp_path = tempfile.mkstemp(dir=settings_dir, prefix=".settings.braind-", suffix=".tmp")
         try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(settings, f, indent=2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_path, before.st_mode & 0o7777)
+            with open(settings_path, "rb") as f:
+                now = f.read()
+            if now != raw_before:
+                raw_before = now  # an uncooperative writer raced us; recompute
+                os.unlink(tmp_path)
+                time.sleep(0.05 * (attempt + 1))
+                continue
+            os.replace(tmp_path, settings_path)
+            dir_fd = os.open(settings_dir, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+            return stripped
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+    raise SystemExit("settings kept changing on disk during merge; rerun to avoid clobbering it")
+
+# Resolve symlinks so the atomic rename lands on the real settings file
+# (a dotfiles-managed symlink must survive the install, not be replaced
+# by a regular file). The locks and the backup live beside the target.
+settings_path = os.path.realpath(settings_path)
+settings_dir = os.path.dirname(settings_path)
+# Two locks, always in this order: Muse's own settings lock
+# (.<name>.lock beside the file — the flock Muse itself holds across
+# its settings writes, 74cd turn 3) serializes us with Muse; our
+# .braind-lock additionally serializes with older braind installers
+# that predate the shared lock.
+muse_lock_path = os.path.join(settings_dir, "." + os.path.basename(settings_path) + ".lock")
+muse_lock_fd = os.open(muse_lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+try:
+    fcntl.flock(muse_lock_fd, fcntl.LOCK_EX)
+    lock_fd = os.open(settings_path + ".braind-lock", os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)  # coordinate our read-modify-write
+        stripped = _merge_under_locks()
+    finally:
+        os.close(lock_fd)
 finally:
-    os.close(lock_fd)
+    os.close(muse_lock_fd)
 print(f"{mode}: events now {', '.join(sorted(stripped)) or '(none)'}")
 PY
   say "$mode hooks in $settings (original backup preserved beside the resolved settings file as .bak-braind-hooks)"

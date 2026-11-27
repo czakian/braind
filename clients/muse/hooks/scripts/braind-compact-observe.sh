@@ -9,9 +9,10 @@
 # compaction loss is worth a stronger seam later, and emits nothing.
 #
 # Bounded fail-open (74cd M): input, every jq/date and the counter IO
-# run under `timeout`; an unwritable home, a stall, or garbage input
-# still exits 0 silently and never makes compaction wait on an
-# observational write.
+# run under `timeout`, with the counter file's OPEN inside the timed
+# process; an unwritable home, a stall, or garbage input still exits
+# 0 silently and never makes compaction wait on an observational
+# write.
 
 command -v timeout >/dev/null 2>&1 || exit 0
 input=$(timeout 3 cat 2>/dev/null) || exit 0
@@ -29,5 +30,6 @@ line=$(timeout 3 jq -nc --arg ts "$ts" \
   --arg event "$event" --arg trigger "$trigger" --arg sid "$sid" \
   '{ts:$ts, event:$event, trigger:$trigger, session_id:$sid}' 2>/dev/null) || exit 0
 [[ -n "$line" ]] || exit 0
-printf '%s\n' "$line" | timeout 2 cat >> "$home/hooks/counters.jsonl" 2>/dev/null || exit 0
+# Open inside the timed child shell (see braind-stop-sweep.sh).
+printf '%s\n' "$line" | timeout 2 bash -c 'cat >> "$1"' _ "$home/hooks/counters.jsonl" 2>/dev/null || exit 0
 exit 0

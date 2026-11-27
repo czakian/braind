@@ -48,11 +48,17 @@ Code plugin.
   `BRAIND_STOP_SWEEP=1`); even then the shell blocks only on a strictly
   well-formed first Stop (`stop_hook_active === false`) in a session
   that shows braind work (an actual `mcp__brains` tool call parsed from
-  the log's event kind and `tool_calls` array, or a brain cwd) and
-  whose last user prompt is verifiably free of any
-  no-tools/no-writes/exact-output restriction — an unverifiable prompt
-  never blocks — so read-only and structured-output runs are never
-  re-entered or written from), and
+  the log's event kind and `tool_calls` array, or a brain cwd) whose
+  prompts the shell can verify in full: a no-tools/no-writes/read-only
+  restriction in ANY prompt binds the whole session (an ordinary
+  follow-up never lifts it), an exact-output demand binds its own
+  turn, and unknown eligibility (no log, no prompt, a log beyond the
+  tail window, a malformed line) never blocks. What the shell
+  enforces is only that: sessions whose readable prompts state such a
+  restriction are never re-entered. Opting in accepts the channel's
+  limits — a sweep can duplicate/replay the final reply (Muse
+  concatenates the pre- and post-sweep answers), so never enable it
+  where terminal output must stay exact), and
   `braind-compact-observe.sh` (Pre/PostCompact are observe-only on this
   build, so it only appends a counter line to
   `$BRAIND_HOME/hooks/counters.jsonl`). Dev tooling: `rustfmt-on-write.sh`
@@ -61,7 +67,10 @@ Code plugin.
   `subagent_spawn`). Muse reads hooks from its settings;
   `clients/muse/install.sh --hooks` merges `hooks/hooks.json` into
   `~/.config/muse/settings.json` (exact managed identities only,
-  shell-quoted paths, atomic write, the original pre-hooks backup taken
+  shell-quoted paths, atomic write under Muse's own
+  `.settings.json.lock` flock plus the installer lock, with a
+  recheck-and-recompute if an uncooperative writer raced the merge,
+  the original pre-hooks backup taken
   once and preserved; `--uninstall-hooks` removes only managed entries;
   the rustfmt hook needs the extra `--rustfmt-hook` opt-in). All hooks
   are fail-open and none talks to the daemon. The codex-review hooks

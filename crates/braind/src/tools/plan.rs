@@ -155,7 +155,7 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
     let a: PlanArgs = parse_args(args)?;
     let name = parse_name(state, &a.brain)?;
     let brain = state.brain(&name).await?;
-    let actor = origin_json(state, session_id);
+    let actor = origin_json(state, session_id, &state.session(session_id));
     match a.op.as_str() {
         "add" => {
             let item_type = require(a.item_type, "item_type", "add")?;

@@ -232,9 +232,36 @@ fn canonical_links(state: &AppState, links: &[(String, String)]) -> Result<Vec<(
         .collect()
 }
 
-fn origin_json(state: &AppState, session_id: &str) -> String {
-    json!({ "host": state.origin.host, "user": state.origin.user, "session": session_id, "actor": "agent" })
-        .to_string()
+/// Write provenance stamp (T4a): who wrote this version/ledger event.
+/// Trusted-local and self-described — the stamp records what the
+/// session registered, it confers no authority. An unregistered
+/// session keeps the pre-registration bytes EXACTLY
+/// (`{host,user,session,actor:agent}`, no new keys); a registered one
+/// adds an `agent` object carrying its daemon-assigned `agent_id`
+/// plus each PRESENT registration label — absent labels are omitted,
+/// never null-stamped. Callers pass a FRESH `state.session(...)`
+/// snapshot per write, so labels refreshed by a later agent attach
+/// are what the next write stamps. (The system-generated descriptor
+/// origin in descriptors.rs is a different actor and stays as-is.)
+fn origin_json(state: &AppState, session_id: &str, session: &Session) -> String {
+    let mut origin = json!({ "host": state.origin.host, "user": state.origin.user, "session": session_id, "actor": "agent" });
+    if let Some(agent_id) = &session.agent_id {
+        let mut agent = serde_json::Map::new();
+        agent.insert("agent_id".into(), json!(agent_id));
+        for (key, label) in [
+            ("harness", &session.harness),
+            ("model", &session.model),
+            ("harness_session", &session.harness_session),
+            ("persona", &session.persona),
+            ("parent_agent_id", &session.parent_agent_id),
+        ] {
+            if let Some(label) = label {
+                agent.insert(key.into(), json!(label));
+            }
+        }
+        origin["agent"] = Value::Object(agent);
+    }
+    origin.to_string()
 }
 
 /// The retrieval window floor for one attached brain: attach override wins
@@ -717,5 +744,56 @@ mod tests {
             state.session_at("sess-idle", t).write_target.is_none(),
             "idle session expired from memory"
         );
+    }
+
+    // T4a (item 24): the provenance stamp's shape rule. Unregistered
+    // sessions serialize byte-identically to the pre-registration
+    // origin; registered ones add agent_id + present labels only.
+    #[test]
+    fn origin_json_stamp_shape_registered_vs_legacy() {
+        use brain_embed::hash_embed::HashEmbedder;
+        use brain_store::BraindHome;
+
+        let home = tempfile::tempdir().unwrap();
+        let embedder = Arc::new(HashEmbedder::new(64));
+        let mut config = crate::config::Config::default();
+        config.origin.user = Some("tester".into());
+        config.origin.host = Some("testhost".into());
+        let state = AppState::open(
+            BraindHome::new(home.path()),
+            config,
+            embedder.clone(),
+            embedder,
+        )
+        .unwrap();
+
+        // Legacy: exact pre-change bytes, even if stray labels sit on
+        // the session without a registration (no agent_id, no stamp).
+        let golden = r#"{"actor":"agent","host":"testhost","session":"s1","user":"tester"}"#;
+        assert_eq!(origin_json(&state, "s1", &Session::default()), golden);
+        let labels_only = Session {
+            harness: Some("muse".into()),
+            ..Default::default()
+        };
+        assert_eq!(origin_json(&state, "s1", &labels_only), golden);
+
+        // Registered with a subset of labels: present ones stamped
+        // (cwd is a session label but not a stamp field), absent
+        // ones omitted — never null.
+        let registered = Session {
+            agent_id: Some("01AGENT".into()),
+            harness: Some("muse".into()),
+            persona: Some("personas:01EXAMPLE".into()),
+            cwd: Some("/repo".into()),
+            ..Default::default()
+        };
+        let stamped: Value = serde_json::from_str(&origin_json(&state, "s1", &registered)).unwrap();
+        assert_eq!(stamped["actor"], "agent");
+        assert_eq!(stamped["session"], "s1");
+        let agent = stamped["agent"].as_object().expect("agent object");
+        let keys: Vec<&str> = agent.keys().map(|k| k.as_str()).collect();
+        assert_eq!(keys, ["agent_id", "harness", "persona"], "{stamped}");
+        assert_eq!(agent["agent_id"], "01AGENT");
+        assert!(agent.values().all(|v| !v.is_null()), "{stamped}");
     }
 }

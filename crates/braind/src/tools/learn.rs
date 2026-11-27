@@ -201,7 +201,7 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
         needs_evidence: verdict.needs_evidence,
         evidence: serde_json::to_string(&evidence).map_err(|e| refuse(e.to_string()))?,
         links,
-        origin: origin_json(state, session_id),
+        origin: origin_json(state, session_id, &state.session(session_id)),
         tombstone: false,
         reason: None,
         query,
@@ -307,7 +307,7 @@ pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<
             brain.partition.record_feedback(
                 &entity,
                 outcome,
-                &origin_json(state, session_id),
+                &origin_json(state, session_id, &state.session(session_id)),
                 None,
             )?;
             Ok(json!({ "ref": a.r#ref, "outcome": outcome.to_string() }))
@@ -339,7 +339,7 @@ pub async fn relearn(state: &AppState, session_id: &str, args: Value) -> Result<
             let mut next = current.clone();
             next.version_id = ulid::Ulid::new().to_string();
             next.created_at = now_ts();
-            next.origin = origin_json(state, session_id);
+            next.origin = origin_json(state, session_id, &state.session(session_id));
             next.reason = Some(reason.to_string());
             if let Some(t) = &changes.title {
                 // A rename is a new current title: same dup-gate as learn.
@@ -481,7 +481,7 @@ pub async fn forget(state: &AppState, session_id: &str, args: Value) -> Result<V
     let mut tomb = current.clone();
     tomb.version_id = ulid::Ulid::new().to_string();
     tomb.created_at = now_ts();
-    tomb.origin = origin_json(state, session_id);
+    tomb.origin = origin_json(state, session_id, &state.session(session_id));
     tomb.tombstone = true;
     tomb.reason = Some(a.reason.clone());
     tomb.links = vec![];

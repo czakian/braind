@@ -4545,3 +4545,211 @@ async fn labelled_failed_attach_does_not_revive_expired_target_after_restart() {
     .await;
     assert!(msg.contains("no write target"), "{msg}");
 }
+
+// ── T4a provenance stamping (plan/braind-next item 24) ──────────────────
+// The stored origin string of a record's current version. Origin is a
+// stored provenance field (the think record view does not surface it),
+// so the assertion reads the version the write published.
+async fn stored_origin(h: &Harness, brain: &str, record_ref: &str) -> String {
+    let brain = h
+        .state
+        .brain(&BrainName::parse(brain).unwrap())
+        .await
+        .unwrap();
+    let entity = record_ref.split(':').nth(1).expect("brain:entity ref");
+    let shadow = brain.partition.resolve(entity).unwrap().expect("shadow");
+    let rows = brain
+        .knowledge
+        .fetch_records(std::slice::from_ref(&shadow.current_version_id))
+        .await
+        .unwrap();
+    rows[0].origin.clone()
+}
+
+// (a)+(b): a registered session's learn, relearn revision, forget
+// tombstone, and plan ledger actor all carry the supplied labels under
+// origin.agent; absent labels (here: none of the stamped set — cwd is a
+// session label but not a provenance-stamp field) never appear.
+#[tokio::test]
+async fn registered_writes_stamp_agent_provenance() {
+    let h = harness();
+    let s = "sess-reg";
+    let mut labels = agent_labels();
+    labels["parent_agent_id"] = json!("01PARENT");
+    let resp = call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["alpha"], "create": true, "write": "alpha", "agent": labels }),
+    )
+    .await;
+    let agent_id = resp["agent"]["agent_id"].as_str().unwrap().to_string();
+
+    let learned = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "provenance fact", "kind": "fact", "body": "stamped body" }),
+    )
+    .await;
+    let r = learned["ref"].as_str().unwrap();
+    let check = |origin: &str| {
+        let o: Value = serde_json::from_str(origin).unwrap();
+        assert_eq!(o["host"], "testhost", "{origin}");
+        assert_eq!(o["user"], "tester", "{origin}");
+        assert_eq!(o["session"], s, "{origin}");
+        assert_eq!(o["actor"], "agent", "{origin}");
+        assert_eq!(o["agent"]["agent_id"], agent_id, "{origin}");
+        assert_eq!(o["agent"]["harness"], "muse", "{origin}");
+        assert_eq!(o["agent"]["model"], "model-x", "{origin}");
+        assert_eq!(o["agent"]["harness_session"], "hs-1", "{origin}");
+        assert_eq!(o["agent"]["persona"], "personas:01EXAMPLE", "{origin}");
+        assert_eq!(o["agent"]["parent_agent_id"], "01PARENT", "{origin}");
+        assert!(
+            o["agent"].get("cwd").is_none(),
+            "cwd is not stamped: {origin}"
+        );
+    };
+    check(&stored_origin(&h, "alpha", r).await);
+
+    call(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": r, "reason": "revise", "changes": { "body": "stamped body v2" } }),
+    )
+    .await;
+    check(&stored_origin(&h, "alpha", r).await);
+
+    // The ledger actor is the same origin_json seam.
+    let item = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "alpha", "op": "add", "item_type": "task", "title": "stamped task" }),
+    )
+    .await;
+    let ev = call(
+        &h,
+        s,
+        "query",
+        json!({ "brain": "alpha",
+                "sql": "SELECT actor FROM item_events WHERE item_id = ?1",
+                "params": [item["id"]] }),
+    )
+    .await;
+    check(ev["rows"][0][0].as_str().unwrap());
+
+    call(&h, s, "forget", json!({ "ref": r, "reason": "retire it" })).await;
+    check(&stored_origin(&h, "alpha", r).await);
+}
+
+// (c): a legacy unregistered session's origin bytes are EXACTLY the
+// pre-registration serialization — no agent key, no new keys at all.
+#[tokio::test]
+async fn legacy_writes_keep_exact_pre_registration_origin_bytes() {
+    let h = harness();
+    let s = "sess-legacy-origin";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["alpha"], "create": true, "write": "alpha" }),
+    )
+    .await;
+    let golden =
+        r#"{"actor":"agent","host":"testhost","session":"sess-legacy-origin","user":"tester"}"#;
+
+    let learned = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "legacy fact", "kind": "fact", "body": "unstamped body" }),
+    )
+    .await;
+    assert_eq!(
+        stored_origin(&h, "alpha", learned["ref"].as_str().unwrap()).await,
+        golden
+    );
+
+    let item = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "alpha", "op": "add", "item_type": "task", "title": "legacy task" }),
+    )
+    .await;
+    let ev = call(
+        &h,
+        s,
+        "query",
+        json!({ "brain": "alpha",
+                "sql": "SELECT actor FROM item_events WHERE item_id = ?1",
+                "params": [item["id"]] }),
+    )
+    .await;
+    assert_eq!(ev["rows"][0][0].as_str().unwrap(), golden);
+}
+
+// (d): labels refreshed by a second agent attach are what the NEXT
+// write stamps (the session snapshot is taken per write, never cached
+// across calls); a label the refresh omits is omitted, never nulled.
+#[tokio::test]
+async fn refreshed_labels_stamp_the_next_write() {
+    let h = harness();
+    let s = "sess-refresh";
+    let resp = call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["alpha"], "create": true, "write": "alpha",
+                "agent": agent_labels() }),
+    )
+    .await;
+    let agent_id = resp["agent"]["agent_id"].as_str().unwrap().to_string();
+    let first = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "before refresh", "kind": "fact", "body": "one" }),
+    )
+    .await;
+    let o: Value =
+        serde_json::from_str(&stored_origin(&h, "alpha", first["ref"].as_str().unwrap()).await)
+            .unwrap();
+    assert_eq!(o["agent"]["model"], "model-x", "{o}");
+    assert_eq!(o["agent"]["persona"], "personas:01EXAMPLE", "{o}");
+
+    let again = call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["alpha"],
+                "agent": { "harness": "muse", "model": "model-y" } }),
+    )
+    .await;
+    assert_eq!(
+        again["agent"]["agent_id"], agent_id,
+        "resume keeps agent_id"
+    );
+
+    let second = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "after refresh", "kind": "fact", "body": "two" }),
+    )
+    .await;
+    let o: Value =
+        serde_json::from_str(&stored_origin(&h, "alpha", second["ref"].as_str().unwrap()).await)
+            .unwrap();
+    assert_eq!(o["agent"]["agent_id"], agent_id, "{o}");
+    assert_eq!(
+        o["agent"]["model"], "model-y",
+        "next write stamps refreshed labels: {o}"
+    );
+    assert!(
+        o["agent"].get("persona").is_none(),
+        "omitted label is omitted, never null-stamped: {o}"
+    );
+}

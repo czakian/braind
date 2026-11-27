@@ -18,10 +18,14 @@
 # path is foreign and kept); commands are built from the absolute
 # script path and shell-quoted once; the settings write is atomic
 # (same-directory temp + rename onto the symlink-resolved target, mode
-# preserved, coordinated by Muse's own .settings.json.lock flock plus
-# our advisory lock held across the whole read-modify-write, with a
-# content recheck just before the rename that recomputes from fresh
-# bytes if an uncooperative writer raced us); the first pre-hooks
+# preserved — refreshed together with the bytes on every retry, so a
+# racing writer's permission tightening survives — coordinated by
+# Muse's own .settings.json.lock flock plus our advisory lock held
+# across the whole read-modify-write, with a best-effort content
+# recheck just before the rename that recomputes from fresh bytes if
+# an uncooperative (lock-ignoring) writer raced us; the recheck
+# cannot close the final compare-to-rename interval, so unlocked
+# writers are only best-effort); the first pre-hooks
 # backup ($SETTINGS.bak-braind-hooks, beside the resolved settings
 # file) is created once under those locks and never overwritten by
 # reinstalls or concurrent installers. Installing the hooks does not enable the Stop
@@ -156,19 +160,37 @@ def merged_settings(raw):
     settings["hooks"] = stripped
     return settings, stripped
 
+def read_snapshot(path):
+    """(bytes, mode) read together: fstat on the very descriptor the
+    bytes came from, so a concurrent replacement that changes both
+    contents and permissions is never merged with stale metadata
+    (74cd turn 4: a retry must not undo a 0644->0600 tightening)."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        mode = os.fstat(fd).st_mode & 0o7777
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks), mode
+    finally:
+        os.close(fd)
+
 def _merge_under_locks():
     """Read-modify-write the settings under both locks. A writer that
     takes neither lock can still change the file between our read and
-    the rename; the content recheck catches that and the merge is
-    recomputed from the fresh bytes (bounded retries), so its edit is
-    preserved instead of clobbered."""
+    the rename; the content recheck is BEST EFFORT for such writers:
+    it recomputes from fresh bytes+mode (bounded retries) when it
+    sees the change, but cannot protect the final compare-to-rename
+    interval. Lock-cooperating writers (native Muse included) are
+    fully serialized."""
     if not os.path.exists(settings_path):
         fd = os.open(settings_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write("{}\n")
-    before = os.stat(settings_path)
-    with open(settings_path, "rb") as f:
-        raw_before = f.read()
+    raw_before, cur_mode = read_snapshot(settings_path)
     # The ORIGINAL pre-hooks backup is taken once, under the locks, and
     # preserved forever: O_EXCL means a concurrent or later installer
     # can never overwrite it with an already-hooked file.
@@ -176,7 +198,7 @@ def _merge_under_locks():
     if not os.path.exists(backup_path):
         try:
             fd = os.open(backup_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                         before.st_mode & 0o7777)
+                         cur_mode)
         except FileExistsError:
             fd = None
         if fd is not None:
@@ -194,11 +216,12 @@ def _merge_under_locks():
                 f.write("\n")
                 f.flush()
                 os.fsync(f.fileno())
-            os.chmod(tmp_path, before.st_mode & 0o7777)
-            with open(settings_path, "rb") as f:
-                now = f.read()
+            os.chmod(tmp_path, cur_mode)
+            now, now_mode = read_snapshot(settings_path)
             if now != raw_before:
-                raw_before = now  # an uncooperative writer raced us; recompute
+                # An uncooperative writer raced us; recompute from its
+                # bytes AND its mode (never widen tightened perms).
+                raw_before, cur_mode = now, now_mode
                 os.unlink(tmp_path)
                 time.sleep(0.05 * (attempt + 1))
                 continue
@@ -226,7 +249,14 @@ settings_dir = os.path.dirname(settings_path)
 # (.<name>.lock beside the file — the flock Muse itself holds across
 # its settings writes, 74cd turn 3) serializes us with Muse; our
 # .braind-lock additionally serializes with older braind installers
-# that predate the shared lock.
+# that predate the shared lock. The lock is derived from the RESOLVED
+# path because native Muse 1.4.25 does the same (verified
+# 2026-11-27 in a scratch HOME: `muse mcp add` through a settings
+# symlink created .<target-name>.lock beside the TARGET, kept the
+# symlink, and blocked while that flock was held; holding a
+# configured-path .settings.json.lock did not block it) — so for
+# symlinked settings both writers hold the same lock while the
+# rename replaces the resolved target (74cd turn 4).
 muse_lock_path = os.path.join(settings_dir, "." + os.path.basename(settings_path) + ".lock")
 muse_lock_fd = os.open(muse_lock_path, os.O_CREAT | os.O_RDWR, 0o644)
 try:

@@ -19,22 +19,38 @@
 #      in the cwd or an ancestor) or this session (BRAIND_STOP_SWEEP=1
 #      in the hook's environment). No opt-in, no block — regardless of
 #      scope. This is the capture switch; installing the hook alone is
-#      inert.
+#      inert. An explicit per-run disable (BRAIND_STOP_SWEEP=0/false/
+#      no/off) wins over a workspace marker (74cd turn 4): callers that
+#      need guaranteed no-write or exact-output behavior use it,
+#      because the phrase gate below is only a conservative heuristic.
 #   1. Strict guard — block only on exactly one JSON object with
 #      hook_event_name=="Stop" and stop_hook_active === boolean false.
 #      Every other shape exits silently (a missing/malformed guard can
 #      never authorize a re-entry loop).
-#   2. Restriction gate — every user prompt in the session log is
-#      checked. A tools/writes/read-only restriction is STICKY: once
-#      any prompt states one, the whole session stays restricted and
+#   2. Restriction gate — every delivered user instruction in the
+#      session log is checked IN CHRONOLOGICAL ORDER. Instructions
+#      arrive as turn starts (started.prompt / turn.input.user) and,
+#      during an active turn, as user steers (74cd turn 4, observed
+#      Muse 1.4.25 shapes: runtime.user_intent.accepted with the text,
+#      runtime.session inbox_item_queued with source user_steer,
+#      runtime.user_intent.materialized confirming active_run_delivery).
+#      Background/subagent inbox deliveries are not user instructions.
+#      A tools/writes/read-only restriction is STICKY: once any
+#      instruction states one, the whole session stays restricted and
 #      an ordinary follow-up ("Continue.") never lifts it (74cd turn
 #      3). An exact/structured-reply demand is per-turn and checked on
-#      the last prompt only. Eligibility must be KNOWN: no log, no
-#      prompt line, a log larger than the tail window (earlier prompts
-#      unverifiable), or a malformed log line are all silent
-#      no-blocks — the sweep never guesses that re-entry is
-#      reply-safe. Prompts are read from transcript_path when given,
-#      else the flushed session log located by session_id under
+#      the last instruction only. The phrase matching is a
+#      CONSERVATIVE HEURISTIC, not a proof: it errs silent (quoted or
+#      descriptive restriction vocabulary also suppresses the sweep)
+#      and it can miss paraphrases — guaranteed behavior needs the
+#      explicit per-run disable above. Eligibility must be KNOWN: no
+#      log, no instruction line, a log larger than the tail window
+#      (earlier instructions unverifiable), a malformed log line, or
+#      a user delivery that cannot be decoded or associated (unknown
+#      materialized outcome, undecodable steer source/text) are all
+#      silent no-blocks — the sweep never guesses that re-entry is
+#      reply-safe. Instructions are read from transcript_path when
+#      given, else the flushed session log located by session_id under
 #      ${MUSE_SESSIONS_DIR:-~/.local/share/muse/sessions} (findable at
 #      Stop time — fired probe 2026-11-27). Lines are parsed as JSON
 #      and dispatched on the actual event kind; prose is never scanned
@@ -110,8 +126,12 @@ def ancestors(d):
         d = parent
 
 # 0. Explicit opt-in: per-session env, or per-workspace marker file.
-env_optin = os.environ.get("BRAIND_STOP_SWEEP", "").strip().lower() in (
-    "1", "true", "yes", "on")
+# An explicit per-run disable wins over the marker (74cd turn 4).
+env_val = os.environ.get("BRAIND_STOP_SWEEP", "").strip().lower()
+if env_val in ("0", "false", "no", "off"):
+    print("no-optin")
+    sys.exit(0)
+env_optin = env_val in ("1", "true", "yes", "on")
 brain_cwd = False
 marker_optin = False
 for d in ancestors(cwd):
@@ -133,7 +153,11 @@ STICKY = re.compile(
     r"|without (calling|using) (any )?tools"
     r"|tool calls? (are )?(forbidden|prohibited|not allowed|disabled)"
     r"|tools? (are )?(forbidden|prohibited|not allowed|disabled)"
-    r"|do not write|no writes\b|read[- ]only|do not (learn|record|save|store|modify)"
+    r"|do not write|no writes\b|read[- ]only|do not (learn|record|save|store|modify|persist)"
+    r"|don'?t (learn|record|save|store|write|modify|persist)"
+    r"|never (learn|record|save|store|write|persist)"
+    r"|no (saving|storing|recording|learning)\b"
+    r"|keep (this|it) out of (memory|braind)"
     r"|no memory\b", re.IGNORECASE)
 # Per-turn: an exact/structured-reply demand binds the reply it asked
 # for (the last prompt), not later turns.
@@ -143,6 +167,9 @@ EXACT = re.compile(
     r"|(reply|respond|answer|output|return) only\b|only (reply|respond|answer|output)\b"
     r"|json only\b|only json\b|nothing else\b|no additional text\b"
     r"|structured output|submit_result|machine[- ]readable"
+    r"|conform\w* [^\n]{0,40}schema|schema [^\n]{0,30}conform"
+    r"|(json|output|object|array|value) (conforming|matching|per) [^\n]{0,20}schema"
+    r"|valid against (the |this )?(json )?schema"
     r"|byte[- ]identical|byte for byte", re.IGNORECASE)
 
 # 2+3. Parse the session log structurally: dispatch on the actual event
@@ -150,8 +177,48 @@ EXACT = re.compile(
 # prose mention (prompt text, another tool's arguments, a catalog entry,
 # a malformed line) can never count as tool use.
 brains_use = False
-prompts = []
+prompts = []  # delivered user instructions, chronological (74cd turn 4)
 verifiable = True
+
+def add_instruction(text):
+    # One delivery is logged twice (user_intent.accepted + the inbox
+    # or started line carrying the same text): count consecutive
+    # duplicates once so per-turn (last-instruction) semantics hold.
+    if not prompts or prompts[-1] != text:
+        prompts.append(text)
+
+def intent_texts(payload):
+    """Texts of a runtime.user_intent.accepted payload, or None when
+    the user delivery cannot be decoded (eligibility unknown)."""
+    if payload.get("surface") != "main":
+        return None
+    sem = payload.get("semantic_kind")
+    if not isinstance(sem, dict) or sem.get("kind") != "chat":
+        return None
+    texts = []
+    msgs = payload.get("model_messages")
+    if isinstance(msgs, list) and msgs:
+        for m in msgs:
+            content = m.get("content") if isinstance(m, dict) else None
+            if not isinstance(content, list) or not content:
+                return None
+            for block in content:
+                if not isinstance(block, dict) or block.get("kind") != "text" \
+                        or not isinstance(block.get("text"), str) \
+                        or not block["text"]:
+                    return None
+                texts.append(block["text"])
+        return texts
+    blocks = payload.get("refill_blocks")
+    if isinstance(blocks, list) and blocks:
+        for block in blocks:
+            if not isinstance(block, dict) or block.get("kind") != "text" \
+                    or not isinstance(block.get("text"), str) \
+                    or not block["text"]:
+                return None
+            texts.append(block["text"])
+        return texts
+    return None
 path = session_file()
 if path:
     try:
@@ -187,12 +254,44 @@ if path:
                         if isinstance(name, str) and name.startswith(
                                 ("mcp__brains__", "mcp__brains.")):
                             brains_use = True
-        prompt = event.get("prompt") or payload.get("prompt")
-        if (kind == "started" or d.get("payload_type") == "turn.input.user") \
-                and isinstance(prompt, str) and prompt:
-            prompts.append(prompt)
+        ptype = d.get("payload_type")
+        if ptype == "runtime.user_intent.accepted":
+            texts = intent_texts(payload)
+            if texts is None:
+                verifiable = False  # user delivery we cannot decode
+            else:
+                for t in texts:
+                    add_instruction(t)
+        elif ptype == "runtime.user_intent.materialized":
+            outcome = payload.get("outcome")
+            okind = outcome.get("kind") if isinstance(outcome, dict) else None
+            if okind not in ("top_level_turn_started", "active_run_delivery"):
+                verifiable = False  # delivery we cannot associate
+        elif kind == "inbox_item_queued":
+            src = event.get("source")
+            sname = src.get("source") if isinstance(src, dict) else None
+            if not isinstance(sname, str) or not sname:
+                verifiable = False  # cannot tell whose delivery this is
+            elif sname == "user_steer":
+                inner = event.get("payload")
+                text = inner.get("prompt") if isinstance(inner, dict) else None
+                if not (isinstance(text, str) and text):
+                    text = event.get("body")
+                if isinstance(text, str) and text:
+                    add_instruction(text)
+                else:
+                    verifiable = False  # user steer with no decodable text
+            # background_task_terminal / subagent_* / goal_* deliveries
+            # are not user instructions: never gated on, never counted.
+        else:
+            prompt = event.get("prompt") or payload.get("prompt")
+            if (kind == "started" or ptype == "turn.input.user") \
+                    and isinstance(prompt, str) and prompt:
+                add_instruction(prompt)
+            elif kind == "started" and "prompt" in event:
+                verifiable = False  # a prompt we cannot decode
 
-# Reply-safety is never guessed: without verifiable session prompts
+# Reply-safety is never guessed: without verifiable user instructions
 # the sweep cannot prove re-entry would not override the user.
 if not verifiable or not prompts:
     print("unverifiable" if not verifiable else "no-prompt")

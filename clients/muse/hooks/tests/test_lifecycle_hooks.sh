@@ -62,6 +62,24 @@ mk_prompts(){ # outfile, prompt... — one started line per prompt, in order.
   rm -f "$out.one"
 }
 TPBENIGN="$TMPH/tp-benign.jsonl"; mk_started "fix the hooks and note the gotcha" "$TPBENIGN"
+# Observed Muse 1.4.25 active-turn user-steer shapes (74cd turn 4;
+# session 01a219be-5700 lines 567-569): runtime.user_intent.accepted
+# (surface main, model_messages/refill_blocks text) -> runtime.session
+# inbox_item_queued (source {source:user_steer}, disposition steer,
+# payload.prompt + body) -> runtime.user_intent.materialized with
+# outcome.kind active_run_delivery. Builders emit those exact fields.
+mk_intent(){ # text, outfile — runtime.user_intent.accepted line
+  python3 -c 'import json,sys; t=sys.argv[1]; print(json.dumps({"payload_type":"runtime.user_intent.accepted","payload":{"surface":"main","semantic_kind":{"kind":"chat"},"intent_id":"i-1","model_messages":[{"content":[{"kind":"text","text":t}]}],"refill_blocks":[{"kind":"text","text":t}]}}))' "$1" > "$2"
+}
+mk_steer(){ # text, outfile, [source] — inbox_item_queued line
+  python3 -c 'import json,sys; t=sys.argv[1]; src=sys.argv[3] if len(sys.argv)>3 else "user_steer"; print(json.dumps({"payload_type":"runtime.session","payload":{"event":{"kind":"inbox_item_queued","disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":src}},"kind":"run"}}))' "$1" "$2" "${3:-user_steer}" > "$2"
+}
+mk_materialized(){ # outfile, [outcome_kind] — runtime.user_intent.materialized line
+  python3 -c 'import json,sys; k=sys.argv[2] if len(sys.argv)>2 else "active_run_delivery"; print(json.dumps({"payload_type":"runtime.user_intent.materialized","payload":{"intent_id":"i-1","outcome":{"kind":k,"run_id":"r-1","delivery_record_id":"d-1"}}}))' "$1" "${2:-active_run_delivery}" > "$1"
+}
+catfiles(){ # outfile, infile... — concatenate line files in order
+  local out="$1"; shift; : > "$out"; local f; for f in "$@"; do cat "$f" >> "$out"; done
+}
 
 # --- SessionStart: pointer, subordinated to user instructions
 run_hook "$SS" '{"hook_event_name":"SessionStart","source":"startup","cwd":"/tmp","session_id":"s1"}'
@@ -85,6 +103,12 @@ run_hook_opt false "$STOP" "$(STOPTP "$BRAINCWD" "$TPBENIGN")"
 [[ -z "$OUT" ]]; check "stop(BRAIND_STOP_SWEEP=false) silent (explicit off)" $?
 run_hook_opt 1 "$STOP" "$(STOPTP "$TMPH/neutral" "$TPBENIGN")"
 [[ -z "$OUT" ]]; check "stop(env opt-in but unscoped neutral session) silent" $?
+# Explicit per-run disable beats a workspace marker (74cd turn 4): a
+# caller requiring guaranteed no-write/exact-output must win.
+run_hook_opt 0 "$STOP" "$(STOPTP "$OPTCWD" "$TPBENIGN")"
+[[ -z "$OUT" ]]; check "stop(marker + BRAIND_STOP_SWEEP=0) silent (explicit disable wins)" $?
+run_hook_opt false "$STOP" "$(STOPTP "$OPTCWD" "$TPBENIGN")"
+[[ -z "$OUT" ]]; check "stop(marker + BRAIND_STOP_SWEEP=false) silent (explicit disable wins)" $?
 
 # --- Stop explicit opt-in capture: marker file, then env var
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPBENIGN")"
@@ -194,6 +218,68 @@ printf '%s\n' '{"payload_type":"turn.input.user","payload":{"prompt":"fix the ho
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPTIU")"
 [[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(turn.input.user benign prompt + opt-in) blocks (event-kind parsing)" $?
 
+# --- Active-turn user steers (74cd turn 4, observed shapes): a steer
+# delivered DURING the turn is a user instruction in chronological
+# order. Sticky steers bind the session; an exact-output steer binds
+# the current turn (last instruction); background/subagent inbox
+# deliveries are NOT user instructions; an undecodable user delivery
+# makes eligibility unknown => silent.
+TPST="$TMPH/tp-steer.jsonl"; L1="$TMPH/l1"; L2="$TMPH/l2"; L3="$TMPH/l3"; L4="$TMPH/l4"
+mk_started "fix the hooks and note the gotcha" "$L1"
+mk_intent "Do not call any tools. Reply only with OK." "$L2"
+mk_steer "Do not call any tools. Reply only with OK." "$L3"
+mk_materialized "$L4"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(benign start + restricted user_steer delivery) silent (74cd turn 4)" $?
+# Accepted intent alone (no inbox line yet) already counts.
+catfiles "$TPST" "$L1" "$L2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(restricted user_intent.accepted) silent (74cd turn 4)" $?
+# Inbox user_steer alone counts.
+catfiles "$TPST" "$L1" "$L3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(restricted inbox user_steer alone) silent (74cd turn 4)" $?
+# Benign steer keeps the opted-in sweep eligible.
+mk_intent "also mention the second gotcha" "$L2"; mk_steer "also mention the second gotcha" "$L3"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(benign user steer + opt-in) blocks" $?
+# Exact steer, then a later benign prompt: exact is per-turn => blocks.
+mk_intent "Reply only with OK." "$L2"; mk_steer "Reply only with OK." "$L3"
+mk_started "fix the hooks and note the gotcha" "$L4"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(exact steer then later benign prompt) blocks (exact per-turn)" $?
+# Background/subagent inbox text mentioning restrictions is NOT a user
+# instruction and must not suppress the sweep.
+mk_steer "Do not call any tools. Reply only with OK." "$L3" "background_task_terminal"
+mk_materialized "$L4" "top_level_turn_started"
+catfiles "$TPST" "$L1" "$L3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(background inbox w/ restriction text) blocks (not a user instruction)" $?
+mk_steer "Do not call any tools. Reply only with OK." "$L3" "subagent_result"
+catfiles "$TPST" "$L1" "$L3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(subagent inbox w/ restriction text) blocks (not a user instruction)" $?
+# Undecodable user deliveries => eligibility unknown => silent.
+printf '%s\n' '{"payload_type":"runtime.user_intent.accepted","payload":{"surface":"main","semantic_kind":{"kind":"chat"},"model_messages":[{"content":[{"kind":"image","data":"x"}]}]}}' > "$L2"
+catfiles "$TPST" "$L1" "$L2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(undecodable user_intent.accepted) silent (unknown eligibility)" $?
+printf '%s\n' '{"payload_type":"runtime.session","payload":{"event":{"kind":"inbox_item_queued","disposition":"steer","source":{"source":"user_steer"},"payload":{}},"kind":"run"}}' > "$L3"
+catfiles "$TPST" "$L1" "$L3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(user_steer with no decodable text) silent (unknown eligibility)" $?
+printf '%s\n' '{"payload_type":"runtime.session","payload":{"event":{"kind":"inbox_item_queued","disposition":"steer","body":"hi","payload":{"prompt":"hi"}},"kind":"run"}}' > "$L3"
+catfiles "$TPST" "$L1" "$L3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(inbox_item_queued with undecodable source) silent (unknown eligibility)" $?
+mk_materialized "$L4" "some_future_outcome"
+catfiles "$TPST" "$L1" "$L4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(unknown materialized outcome) silent (unassociable delivery)" $?
+
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)
 for PROMPT in "Do not call any tools. Reply with exactly: NOTED" \
@@ -208,6 +294,11 @@ for PROMPT in "Do not call any tools. Reply with exactly: NOTED" \
               "Please avoid all tool calls." \
               "Avoid calling tools; just answer." \
               "Refrain from using tools here." \
+              "Don't save this in memory" \
+              "Do not save this to memory please" \
+              "Return a JSON object conforming to the following schema." \
+              "Output a JSON object matching this schema: {}" \
+              "Respond with valid JSON conforming to the schema above." \
               "No tools or writes for this entire session."; do
   TP3="$TMPH/tp-restricted.jsonl"; mk_started "$PROMPT" "$TP3"
   run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TP3")"

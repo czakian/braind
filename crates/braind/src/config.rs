@@ -60,6 +60,13 @@ pub struct ModelConfig {
     pub device: Option<String>,
 }
 
+/// Tonic's encoded-message ceiling for the gRPC front-end, both
+/// directions (`grpc::MAX_MESSAGE_BYTES` is this value). It lives here
+/// because `[grpc] frame_budget_bytes` validation needs it in builds
+/// without the `grpc` feature too: a budget above the ceiling can
+/// never be honored, since protobuf framing rides inside it.
+pub const GRPC_MESSAGE_CEILING_BYTES: usize = 64 * 1024 * 1024;
+
 /// The `braind.v1` gRPC front-end (plan/braind-next item 5), staged so a
 /// config written before it existed still loads: binary before keys.
 /// `enabled` is tri-state because enablement interacts with the build:
@@ -97,6 +104,18 @@ impl GrpcConfig {
         if self.frame_budget_bytes == 0 {
             return Err("[grpc] frame_budget_bytes must be at least 1".into());
         }
+        // The budget bounds ReplyChunk.data, but tonic caps the whole
+        // ENCODED ReplyChunk at the ceiling; a budget above it could
+        // never produce a sendable frame. Refuse it here rather than
+        // failing a large reply at encode time. A budget AT the
+        // ceiling loads: grpc subtracts framing headroom per reply.
+        if self.frame_budget_bytes > GRPC_MESSAGE_CEILING_BYTES {
+            return Err(format!(
+                "[grpc] frame_budget_bytes {} exceeds the {GRPC_MESSAGE_CEILING_BYTES}-byte \
+                 message ceiling; encoded frames could never fit it",
+                self.frame_budget_bytes
+            ));
+        }
         Ok(())
     }
 }
@@ -128,6 +147,29 @@ pub fn validate_loopback(bind: &str, port: u16) -> Result<Vec<SocketAddr>, Strin
         ));
     }
     Ok(addrs)
+}
+
+/// Bind the first of `addrs` that binds, trying each in order — the
+/// fallback `TcpListener::bind(&str)` gave before addresses were
+/// resolved for loopback validation: a hostname resolving to two
+/// loopback addresses must not abort startup when only the first
+/// fails. Callers log `listener.local_addr()` to say which one won.
+pub async fn bind_first(addrs: &[SocketAddr]) -> Result<tokio::net::TcpListener, String> {
+    let mut attempted = Vec::new();
+    for addr in addrs {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => return Ok(listener),
+            Err(e) => attempted.push(format!("{addr}: {e}")),
+        }
+    }
+    Err(format!(
+        "bind: no address bound ({})",
+        if attempted.is_empty() {
+            "no addresses given".to_string()
+        } else {
+            attempted.join("; ")
+        }
+    ))
 }
 
 impl Config {

@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use tokio_stream::Stream;
 use tonic::{Response, Status};
 
-use crate::config::validate_loopback;
+use crate::config::{bind_first, validate_loopback};
 use crate::state::AppState;
 use crate::tools;
 
@@ -42,10 +42,11 @@ pub type Client = pb::braind_client::BraindClient<tonic::transport::Channel>;
 pub const DEFAULT_FRAME_BUDGET_BYTES: usize = 256 * 1024;
 
 /// Tonic message ceiling, both directions. Reply FRAMES stay bounded by
-/// the frame budget; the ceiling exists for unary REQUESTS, whose
-/// `args_json` can carry a whole corpus document — the 4 MiB tonic
-/// default would refuse calls `/mcp` accepts.
-pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+/// the frame budget minus framing headroom (see
+/// `effective_data_budget`); the ceiling exists for unary REQUESTS,
+/// whose `args_json` can carry a whole corpus document — the 4 MiB
+/// tonic default would refuse calls `/mcp` accepts.
+pub const MAX_MESSAGE_BYTES: usize = crate::config::GRPC_MESSAGE_CEILING_BYTES;
 
 /// Connect a native client (`http://127.0.0.1:<port>`).
 pub async fn connect(addr: &str) -> Result<Client, tonic::transport::Error> {
@@ -55,87 +56,217 @@ pub async fn connect(addr: &str) -> Result<Client, tonic::transport::Error> {
         .max_encoding_message_size(MAX_MESSAGE_BYTES))
 }
 
+/// The terminal envelope for one reply (bus fields empty in T1 — the
+/// bus is not lit).
+fn terminal_envelope(is_error: bool, total_bytes: u64, request_id: &str) -> TerminalEnvelope {
+    TerminalEnvelope {
+        is_error,
+        agent_id: String::new(),
+        digest: String::new(),
+        total_bytes,
+        request_id: request_id.to_string(),
+    }
+}
+
+/// How many `data` bytes one chunk may carry so the whole ENCODED
+/// `ReplyChunk` fits `ceiling` — including the terminal chunk, whose
+/// echoed `request_id` rides inside the same ceiling. The configured
+/// frame budget bounds `data` alone, so protobuf framing (field tags,
+/// length varints, `seq`, the terminal submessage at its exact encoded
+/// length for THIS request) is subtracted here. Overestimates by a few
+/// bytes (worst-case varints; prost omits default-valued fields), so
+/// every chunk this sizes provably fits. Returns 0 when the terminal
+/// envelope alone cannot fit — the caller refuses before dispatch.
+fn effective_data_budget(
+    frame_budget: usize,
+    ceiling: usize,
+    terminal: &TerminalEnvelope,
+) -> usize {
+    let term_len = <TerminalEnvelope as prost::Message>::encoded_len(terminal);
+    let overhead = 1
+        + prost::encoding::encoded_len_varint(ceiling as u64)
+        + 1
+        + prost::encoding::encoded_len_varint(u64::MAX)
+        + 1
+        + prost::encoding::encoded_len_varint(term_len as u64)
+        + term_len;
+    ceiling.saturating_sub(overhead).min(frame_budget)
+}
+
+/// Lazy chunk source over ONE serialized result: each `next()` slices
+/// the next bounded chunk, so a small frame budget never materializes
+/// a `ReplyChunk` (and a fresh allocation) per slice ahead of the
+/// transport asking for it. Only the final chunk carries the terminal
+/// envelope; an empty result is exactly one empty terminal chunk.
+struct ChunkIter<D> {
+    data: D,
+    /// Effective data budget (framing headroom subtracted), at least 1
+    /// so iteration always progresses.
+    data_budget: usize,
+    offset: usize,
+    seq: u64,
+    terminal: TerminalEnvelope,
+    done: bool,
+}
+
+fn chunk_iter<D: AsRef<[u8]>>(
+    data: D,
+    frame_budget: usize,
+    ceiling: usize,
+    is_error: bool,
+    request_id: &str,
+) -> ChunkIter<D> {
+    let terminal = terminal_envelope(is_error, data.as_ref().len() as u64, request_id);
+    let data_budget = effective_data_budget(frame_budget.max(1), ceiling, &terminal).max(1);
+    ChunkIter {
+        data,
+        data_budget,
+        offset: 0,
+        seq: 0,
+        terminal,
+        done: false,
+    }
+}
+
+impl<D: AsRef<[u8]>> Iterator for ChunkIter<D> {
+    type Item = ReplyChunk;
+
+    fn next(&mut self) -> Option<ReplyChunk> {
+        if self.done {
+            return None;
+        }
+        let bytes = self.data.as_ref();
+        if bytes.is_empty() {
+            self.done = true;
+            return Some(ReplyChunk {
+                data: Vec::new(),
+                seq: 0,
+                terminal: Some(self.terminal.clone()),
+            });
+        }
+        if self.offset >= bytes.len() {
+            self.done = true;
+            return None;
+        }
+        let end = self
+            .offset
+            .saturating_add(self.data_budget)
+            .min(bytes.len());
+        let last = end == bytes.len();
+        let chunk = ReplyChunk {
+            data: bytes[self.offset..end].to_vec(),
+            seq: self.seq,
+            terminal: last.then(|| self.terminal.clone()),
+        };
+        self.offset = end;
+        self.seq += 1;
+        self.done = last;
+        Some(chunk)
+    }
+}
+
 /// Split one complete `result_json` into bounded chunks; only the last
 /// carries the terminal envelope (present with its bus fields empty in
 /// T1 — the bus is not lit). Pure: the chunking contract is unit-
-/// testable without a socket.
+/// testable without a socket. The server streams the same iterator
+/// lazily instead of collecting it (see `BraindService::verb`).
 pub fn chunk_result(
     result_json: &[u8],
     frame_budget: usize,
     is_error: bool,
     request_id: &str,
 ) -> Vec<ReplyChunk> {
-    let budget = frame_budget.max(1);
-    let total_bytes = result_json.len() as u64;
-    let terminal = |is_error| {
-        Some(TerminalEnvelope {
-            is_error,
-            agent_id: String::new(),
-            digest: String::new(),
-            total_bytes,
-            request_id: request_id.to_string(),
-        })
-    };
-    if result_json.is_empty() {
-        return vec![ReplyChunk {
-            data: Vec::new(),
-            seq: 0,
-            terminal: terminal(is_error),
-        }];
+    chunk_iter(
+        result_json,
+        frame_budget,
+        MAX_MESSAGE_BYTES,
+        is_error,
+        request_id,
+    )
+    .collect()
+}
+
+/// Incremental receiver for one streamed reply. Each chunk is
+/// validated and APPENDED as it arrives; nothing is ever allocated or
+/// reserved from the envelope's untrusted `total_bytes` (an extreme
+/// declared length must refuse, not panic in `Vec::with_capacity`).
+/// `finish` is the only way out, and only after a valid terminal.
+#[derive(Default)]
+struct Reassembler {
+    bytes: Vec<u8>,
+    next_seq: u64,
+    terminal: Option<TerminalEnvelope>,
+}
+
+impl Reassembler {
+    fn push(&mut self, chunk: &ReplyChunk) -> Result<(), String> {
+        if self.terminal.is_some() {
+            return Err(format!(
+                "chunk seq {} after the terminal envelope: no result",
+                chunk.seq
+            ));
+        }
+        if chunk.seq != self.next_seq {
+            return Err(format!(
+                "chunk seq {} at position {}: out of order",
+                chunk.seq, self.next_seq
+            ));
+        }
+        // Checked length accounting before appending; the accumulated
+        // length comes only from bytes actually received.
+        self.bytes
+            .len()
+            .checked_add(chunk.data.len())
+            .ok_or_else(|| "reassembled length overflow".to_string())?;
+        self.bytes.extend_from_slice(&chunk.data);
+        self.next_seq += 1;
+        if let Some(t) = &chunk.terminal {
+            self.terminal = Some(t.clone());
+        }
+        Ok(())
     }
-    let n = result_json.chunks(budget).count();
-    result_json
-        .chunks(budget)
-        .enumerate()
-        .map(|(i, data)| ReplyChunk {
-            data: data.to_vec(),
-            seq: i as u64,
-            terminal: (i + 1 == n).then(|| terminal(is_error)).flatten(),
-        })
-        .collect()
+
+    fn finish(self) -> Result<(Vec<u8>, TerminalEnvelope), String> {
+        let terminal = self
+            .terminal
+            .ok_or_else(|| "stream ended without a terminal envelope: no result".to_string())?;
+        // Compare in u64: a declared length above usize::MAX is simply
+        // a mismatch here, never a truncating cast or an allocation.
+        if self.bytes.len() as u64 != terminal.total_bytes {
+            return Err(format!(
+                "reassembled {} bytes, terminal envelope says {}",
+                self.bytes.len(),
+                terminal.total_bytes
+            ));
+        }
+        Ok((self.bytes, terminal))
+    }
 }
 
 /// Reassemble streamed chunks into the complete `result_json` bytes.
 /// Any gap — missing or early terminal, out-of-order `seq`, a
 /// `total_bytes` mismatch — is NO result, never a partial one.
 pub fn reassemble(chunks: &[ReplyChunk]) -> Result<(Vec<u8>, TerminalEnvelope), String> {
-    let last = chunks
-        .last()
-        .ok_or_else(|| "no chunks: stream ended without a result".to_string())?;
-    let terminal = last
-        .terminal
-        .clone()
-        .ok_or_else(|| "stream ended without a terminal envelope: no result".to_string())?;
-    let mut bytes = Vec::with_capacity(terminal.total_bytes as usize);
-    for (i, c) in chunks.iter().enumerate() {
-        if c.seq != i as u64 {
-            return Err(format!("chunk seq {} at position {i}: out of order", c.seq));
-        }
-        if i + 1 != chunks.len() && c.terminal.is_some() {
-            return Err(format!("terminal envelope on non-final chunk {}", c.seq));
-        }
-        bytes.extend_from_slice(&c.data);
+    let mut receiver = Reassembler::default();
+    for chunk in chunks {
+        receiver.push(chunk)?;
     }
-    if bytes.len() as u64 != terminal.total_bytes {
-        return Err(format!(
-            "reassembled {} bytes, terminal envelope says {}",
-            bytes.len(),
-            terminal.total_bytes
-        ));
-    }
-    Ok((bytes, terminal))
+    receiver.finish()
 }
 
-/// Drain one streaming verb reply into its reassembled result. A stream
-/// error or a missing terminal is an error here, not a partial body.
+/// Drain one streaming verb reply into its reassembled result: chunks
+/// are appended and validated incrementally (never retained whole),
+/// and bytes come back only after a valid terminal AND the stream's
+/// successful end. A stream error or a missing terminal is an error
+/// here, not a partial body.
 pub async fn collect(
     mut stream: tonic::Streaming<ReplyChunk>,
 ) -> Result<(Vec<u8>, TerminalEnvelope), Status> {
-    let mut chunks = Vec::new();
+    let mut receiver = Reassembler::default();
     while let Some(chunk) = stream.message().await? {
-        chunks.push(chunk);
+        receiver.push(&chunk).map_err(Status::data_loss)?;
     }
-    reassemble(&chunks).map_err(Status::data_loss)
+    receiver.finish().map_err(Status::data_loss)
 }
 
 /// Serve the gRPC front-end on an already-bound listener until it fails
@@ -175,9 +306,7 @@ pub async fn serve_addr(
     frame_budget: usize,
 ) -> Result<(), String> {
     let addrs = validate_loopback(bind, port)?;
-    let listener = tokio::net::TcpListener::bind(addrs[0])
-        .await
-        .map_err(|e| format!("bind {}: {e}", addrs[0]))?;
+    let listener = bind_first(&addrs).await?;
     serve_with(app, listener, frame_budget)
         .await
         .map_err(|e| format!("grpc serve: {e}"))
@@ -202,7 +331,23 @@ impl BraindService {
         request: Request<VerbRequest>,
     ) -> Result<Response<ReplyStream>, Status> {
         let req = request.into_inner();
-        let args: Value = if req.args_json.trim().is_empty() {
+        // The terminal chunk echoes request_id inside the message
+        // ceiling; one too large to leave room for any data refuses
+        // BEFORE dispatch does work whose reply could never encode.
+        // The probe prices the worst case (is_error present, widest
+        // total_bytes varint), so the real envelope always fits at
+        // least as well.
+        let probe = terminal_envelope(true, u64::MAX, &req.request_id);
+        if effective_data_budget(self.frame_budget, MAX_MESSAGE_BYTES, &probe) == 0 {
+            return Err(Status::invalid_argument(
+                "request_id is too large to echo in the terminal envelope \
+                 within the message ceiling",
+            ));
+        }
+        // Only the EMPTY string is the proto default ({}); every
+        // nonempty payload — whitespace-only included — is serde's to
+        // accept or refuse.
+        let args: Value = if req.args_json.is_empty() {
             json!({})
         } else {
             serde_json::from_str(&req.args_json).map_err(|e| {
@@ -214,14 +359,17 @@ impl BraindService {
                 Ok(body) => (body.to_string(), false),
                 Err(e) => (json!({ "error": e.to_string() }).to_string(), true),
             };
-        let chunks = chunk_result(
-            result_json.as_bytes(),
+        // Stream lazily from the one serialized result: chunks are
+        // sliced as tonic polls, never collected up front.
+        let iter = chunk_iter(
+            result_json.into_bytes(),
             self.frame_budget,
+            MAX_MESSAGE_BYTES,
             is_error,
             &req.request_id,
         );
         Ok(Response::new(
-            Box::pin(tokio_stream::iter(chunks.into_iter().map(Ok))) as ReplyStream,
+            Box::pin(tokio_stream::iter(iter.map(Ok))) as ReplyStream
         ))
     }
 }
@@ -318,5 +466,138 @@ impl pb::braind_server::Braind for BraindService {
         request: Request<VerbRequest>,
     ) -> Result<Response<Self::QueryStream>, Status> {
         self.verb("query", request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded(chunk: &ReplyChunk) -> usize {
+        <ReplyChunk as prost::Message>::encoded_len(chunk)
+    }
+
+    /// Finding 3, at the REAL ceiling: a full data frame AND a full
+    /// terminal frame (request_id echoed) encode within the ceiling
+    /// even when the configured budget equals the ceiling itself.
+    #[test]
+    fn full_frames_at_ceiling_budget_fit_the_encoded_ceiling() {
+        let terminal = terminal_envelope(true, MAX_MESSAGE_BYTES as u64, "req-boundary");
+        let budget = effective_data_budget(MAX_MESSAGE_BYTES, MAX_MESSAGE_BYTES, &terminal);
+        assert!(budget > 0);
+        assert!(
+            budget < MAX_MESSAGE_BYTES,
+            "framing headroom must come out of the budget"
+        );
+        let full_data = ReplyChunk {
+            data: vec![0u8; budget],
+            seq: 7,
+            terminal: None,
+        };
+        assert!(encoded(&full_data) <= MAX_MESSAGE_BYTES);
+        let full_terminal = ReplyChunk {
+            data: vec![0u8; budget],
+            seq: 7,
+            terminal: Some(terminal.clone()),
+        };
+        assert!(
+            encoded(&full_terminal) <= MAX_MESSAGE_BYTES,
+            "terminal frame with request_id must fit too"
+        );
+        // And the un-clamped budget would NOT have fit (the finding).
+        let naive = ReplyChunk {
+            data: vec![0u8; MAX_MESSAGE_BYTES],
+            seq: 7,
+            terminal: Some(terminal),
+        };
+        assert!(encoded(&naive) > MAX_MESSAGE_BYTES);
+    }
+
+    /// Finding 3 at a small ceiling (no 64 MiB fixtures): every chunk
+    /// the iterator emits — full data frames and the terminal frame —
+    /// encodes within the ceiling, with a long request_id priced in.
+    #[test]
+    fn every_chunk_fits_a_small_ceiling_including_terminal() {
+        let ceiling = 2048;
+        let request_id = "r".repeat(200);
+        let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let iter = chunk_iter(&data, 100_000, ceiling, true, &request_id);
+        let effective = iter.data_budget;
+        let chunks: Vec<ReplyChunk> = iter.collect();
+        assert!(chunks.len() > 2);
+        assert!(
+            chunks[..chunks.len() - 1]
+                .iter()
+                .all(|c| c.data.len() == effective),
+            "non-final chunks are full effective-budget frames"
+        );
+        for (i, c) in chunks.iter().enumerate() {
+            assert!(encoded(c) <= ceiling, "chunk {i} encodes over ceiling");
+        }
+        let (bytes, terminal) = reassemble(&chunks).unwrap();
+        assert_eq!(bytes, data);
+        assert_eq!(terminal.request_id, request_id);
+    }
+
+    /// Finding 3: a longer request_id leaves less room for data, and
+    /// one that cannot fit at all yields 0 (refused before dispatch).
+    #[test]
+    fn effective_budget_prices_request_id() {
+        let ceiling = 4096;
+        let short = effective_data_budget(ceiling, ceiling, &terminal_envelope(false, 10, "r"));
+        let long = effective_data_budget(
+            ceiling,
+            ceiling,
+            &terminal_envelope(false, 10, &"r".repeat(1000)),
+        );
+        assert!(long < short, "request_id bytes come out of the budget");
+        assert_eq!(
+            effective_data_budget(
+                ceiling,
+                ceiling,
+                &terminal_envelope(false, 10, &"r".repeat(ceiling)),
+            ),
+            0
+        );
+        // The configured budget still binds when it is the smaller side.
+        assert_eq!(
+            effective_data_budget(64, ceiling, &terminal_envelope(false, 10, "r")),
+            64
+        );
+    }
+
+    /// Finding 4 (server half): chunks are produced one `next()` at a
+    /// time from the one serialized result — pulling three 1-byte
+    /// chunks does not walk or materialize the remaining ten thousand.
+    #[test]
+    fn chunk_iter_is_lazy() {
+        let data = vec![b'x'; 10_000];
+        let mut iter = chunk_iter(data, 1, MAX_MESSAGE_BYTES, false, "lazy");
+        for seq in 0..3u64 {
+            let chunk = iter.next().unwrap();
+            assert_eq!(chunk.seq, seq);
+            assert_eq!(chunk.data, b"x");
+            assert!(chunk.terminal.is_none());
+        }
+        assert_eq!(iter.offset, 3, "only the pulled chunks were sliced");
+        // Dropped here without consuming the rest: no up-front Vec of
+        // 10,000 ReplyChunks ever existed.
+    }
+
+    /// Finding 2/4 (client half): the incremental receiver refuses a
+    /// chunk after the terminal and yields bytes only via `finish`.
+    #[test]
+    fn reassembler_rejects_chunks_after_terminal() {
+        let chunks = chunk_result(b"hello", 2, false, "r");
+        let mut receiver = Reassembler::default();
+        for c in &chunks {
+            receiver.push(c).unwrap();
+        }
+        let extra = ReplyChunk {
+            data: b"!".to_vec(),
+            seq: chunks.len() as u64,
+            terminal: None,
+        };
+        assert!(receiver.push(&extra).is_err());
     }
 }

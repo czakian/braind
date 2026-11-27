@@ -12,7 +12,8 @@ use brain_embed::hash_embed::HashEmbedder;
 use brain_store::BraindHome;
 use braind::config::Config;
 use braind::grpc::{
-    chunk_result, connect, reassemble, serve_with, Client, ReplyChunk, Request, VerbRequest,
+    chunk_result, collect, connect, reassemble, serve_with, Client, ReplyChunk, Request,
+    TerminalEnvelope, VerbRequest,
 };
 use braind::state::AppState;
 use braind::tools;
@@ -77,6 +78,77 @@ async fn call_ok(client: &mut Client, session: &str, verb: &str, args: Value) ->
     body
 }
 
+const HTTP_TOKEN: &str = "g1-http-token";
+
+/// One verb over the REAL `/mcp` HTTP socket (finding 1): returns the
+/// decoded `result.content[0].text` bytes and `result.isError`, the
+/// exact pair G1 compares against the reassembled gRPC reply.
+async fn mcp_call(
+    http_addr: std::net::SocketAddr,
+    session: &str,
+    tool: &str,
+    args: Value,
+) -> (Vec<u8>, bool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let payload = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": { "name": tool, "arguments": args } })
+    .to_string();
+    let mut sock = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nhost: {http_addr}\r\ncontent-type: application/json\r\n\
+         authorization: Bearer {HTTP_TOKEN}\r\nmcp-session-id: {session}\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).await.unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response must have a header block");
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    assert!(head.contains(" 200 "), "{tool} HTTP status: {head}");
+    let resp: Value = serde_json::from_slice(&raw[split + 4..])
+        .unwrap_or_else(|e| panic!("{tool} HTTP body: {e}"));
+    let text = resp
+        .pointer("/result/content/0/text")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("{tool} MCP result shape: {resp}"))
+        .to_string();
+    let is_error = resp
+        .pointer("/result/isError")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| panic!("{tool} MCP isError: {resp}"));
+    (text.into_bytes(), is_error)
+}
+
+/// One verb drained through the native `grpc::collect` (the incremental
+/// collector real clients use), not the test's raw-chunk path.
+async fn call_collect(
+    client: &mut Client,
+    session: &str,
+    verb: &str,
+    args: Value,
+) -> (Vec<u8>, bool) {
+    let req = Request::new(VerbRequest {
+        session_id: session.to_string(),
+        args_json: args.to_string(),
+        request_id: format!("g1-{verb}"),
+    });
+    let resp = match verb {
+        "think" => client.think(req).await,
+        "plan" => client.plan(req).await,
+        "discover" => client.discover(req).await,
+        other => panic!("test bug: collect helper has no {other}"),
+    }
+    .unwrap_or_else(|s| panic!("{verb} transport error: {s}"));
+    let (bytes, terminal) = collect(resp.into_inner())
+        .await
+        .unwrap_or_else(|s| panic!("{verb} collect: {s}"));
+    (bytes, terminal.is_error)
+}
+
 #[test]
 fn chunking_is_bounded_and_reassembles_byte_identical() {
     // Worst-case fixture: every byte JSON-escapes to six (\u0001).
@@ -121,6 +193,86 @@ fn chunking_is_bounded_and_reassembles_byte_identical() {
     assert!(reassemble(&bad).is_err());
 }
 
+/// Finding 2: a malformed terminal `total_bytes` must REFUSE (DataLoss
+/// upstream), never panic or pre-allocate from the untrusted length.
+/// Validation happens before any allocation sized by the envelope.
+#[test]
+fn malformed_terminal_lengths_refuse_without_panicking() {
+    let term = |total_bytes: u64| {
+        Some(TerminalEnvelope {
+            is_error: false,
+            agent_id: String::new(),
+            digest: String::new(),
+            total_bytes,
+            request_id: "r".into(),
+        })
+    };
+    let one = |total_bytes: u64| {
+        vec![ReplyChunk {
+            data: b"ab".to_vec(),
+            seq: 0,
+            terminal: term(total_bytes),
+        }]
+    };
+    // Extreme declared lengths (a `Vec::with_capacity` on either of
+    // these panics with capacity overflow before validation can run).
+    assert!(reassemble(&one(u64::MAX)).is_err());
+    assert!(reassemble(&one((isize::MAX as u64) + 1)).is_err());
+    assert!(reassemble(&one(u64::MAX - 1)).is_err());
+    // Ordinary mismatches, both directions.
+    assert!(reassemble(&one(999)).is_err());
+    assert!(reassemble(&one(1)).is_err());
+    assert!(reassemble(&one(0)).is_err());
+    // The honest envelope still reassembles.
+    let (bytes, _) = reassemble(&one(2)).unwrap();
+    assert_eq!(bytes, b"ab");
+
+    // Early terminal: a terminal envelope followed by MORE chunks is
+    // no result, whether or not the last chunk also carries one.
+    let early = vec![
+        ReplyChunk {
+            data: b"ab".to_vec(),
+            seq: 0,
+            terminal: term(4),
+        },
+        ReplyChunk {
+            data: b"cd".to_vec(),
+            seq: 1,
+            terminal: term(4),
+        },
+    ];
+    assert!(reassemble(&early).is_err());
+    let early = vec![
+        ReplyChunk {
+            data: b"ab".to_vec(),
+            seq: 0,
+            terminal: term(4),
+        },
+        ReplyChunk {
+            data: b"cd".to_vec(),
+            seq: 1,
+            terminal: None,
+        },
+    ];
+    assert!(reassemble(&early).is_err());
+    // A gap in seq with an honest-looking terminal total still refuses.
+    let gap = vec![
+        ReplyChunk {
+            data: b"ab".to_vec(),
+            seq: 0,
+            terminal: None,
+        },
+        ReplyChunk {
+            data: b"cd".to_vec(),
+            seq: 7,
+            terminal: term(4),
+        },
+    ];
+    assert!(reassemble(&gap).is_err());
+    // No chunks at all.
+    assert!(reassemble(&[]).is_err());
+}
+
 #[tokio::test]
 async fn native_g1_scripted_sequence_matches_dispatch() {
     let home = tempfile::tempdir().unwrap();
@@ -133,6 +285,15 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
     let addr = listener.local_addr().unwrap();
     let serve_state = state.clone();
     tokio::spawn(async move { serve_with(serve_state, listener, BUDGET).await.unwrap() });
+    // Finding 1: the /mcp HTTP router over the SAME AppState, on a real
+    // socket, so each fixture reads through BOTH adapters. The same
+    // session id strings ride both transports (one dispatch seam).
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_router = braind::mcp::router(state.clone(), HTTP_TOKEN.to_string());
+    tokio::spawn(async move {
+        axum::serve(http_listener, http_router).await.unwrap();
+    });
     let mut client = connect(&format!("http://{addr}")).await.unwrap();
     let s = "g1-session";
 
@@ -186,6 +347,30 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
         rec["body"], body_text,
         "quote/U+0001 fixture must round-trip"
     );
+    // Finding 1 (quote + U+0001 fixture over HTTP): decoded MCP
+    // content[0].text bytes == reassembled gRPC bytes, and the native
+    // collect() path agrees with both.
+    let (http_bytes, http_is_error) = mcp_call(
+        http_addr,
+        s,
+        "think",
+        json!({ "ref": r.clone(), "view": "record" }),
+    )
+    .await;
+    assert!(!http_is_error);
+    assert_eq!(
+        http_bytes, grpc_bytes,
+        "quote/U+0001 fixture: HTTP content bytes must equal reassembled gRPC"
+    );
+    let (collect_bytes, collect_is_error) = call_collect(
+        &mut client,
+        s,
+        "think",
+        json!({ "ref": r.clone(), "view": "record" }),
+    )
+    .await;
+    assert!(!collect_is_error);
+    assert_eq!(collect_bytes, http_bytes, "collect() must agree with HTTP");
 
     // relearn via gRPC.
     let rev = call_ok(
@@ -249,6 +434,28 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
         direct.to_string().into_bytes(),
         "chunked plan list must reassemble byte-identical to dispatch"
     );
+    // Finding 1 (huge plan list over HTTP): the oversized fixture reads
+    // through /mcp too; decoded content bytes == reassembled gRPC.
+    let (http_bytes, http_is_error) = mcp_call(
+        http_addr,
+        s,
+        "plan",
+        json!({ "brain": "plan/x", "op": "list" }),
+    )
+    .await;
+    assert!(!http_is_error);
+    assert_eq!(
+        http_bytes, list_bytes,
+        "huge plan list: HTTP content bytes must equal reassembled gRPC"
+    );
+    let (collect_bytes, _) = call_collect(
+        &mut client,
+        s,
+        "plan",
+        json!({ "brain": "plan/x", "op": "list" }),
+    )
+    .await;
+    assert_eq!(collect_bytes, http_bytes, "collect() must agree with HTTP");
 
     // state + query via gRPC.
     call_ok(
@@ -302,9 +509,23 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
     )
     .await;
     assert!(is_error);
-    assert!(String::from_utf8(bytes)
+    assert!(String::from_utf8(bytes.clone())
         .unwrap()
         .contains("invalid arguments"));
+    // Finding 1 (deterministic refusal over HTTP): FULL refusal body +
+    // isError flag, byte-identical across adapters — not a substring.
+    let (http_bytes, http_is_error) = mcp_call(
+        http_addr,
+        s,
+        "think",
+        json!({ "query": "x", "locus": true }),
+    )
+    .await;
+    assert!(http_is_error, "HTTP refusal must carry isError");
+    assert_eq!(
+        http_bytes, bytes,
+        "refusal body must be byte-identical on HTTP vs gRPC"
+    );
 
     // CAS miss.
     let (bytes, is_error) = call(
@@ -375,5 +596,47 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
         status.code(),
         braind::grpc::Code::InvalidArgument,
         "{status}"
+    );
+
+    // Finding 6: only the EMPTY string is the proto default ({}). A
+    // whitespace-only payload is nonempty input for serde, and serde
+    // refuses it; whitespace AROUND a valid object parses fine.
+    let resp = client
+        .discover(Request::new(VerbRequest {
+            session_id: s.into(),
+            args_json: String::new(),
+            request_id: "empty-args".into(),
+        }))
+        .await
+        .unwrap();
+    let (_, terminal) = collect(resp.into_inner()).await.unwrap();
+    assert!(!terminal.is_error, "empty args_json means {{}}");
+
+    let status = client
+        .discover(Request::new(VerbRequest {
+            session_id: s.into(),
+            args_json: "  \n\t ".into(),
+            request_id: "ws-args".into(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        status.code(),
+        braind::grpc::Code::InvalidArgument,
+        "whitespace-only args_json must reach serde and refuse: {status}"
+    );
+
+    let resp = client
+        .discover(Request::new(VerbRequest {
+            session_id: s.into(),
+            args_json: "  {}  ".into(),
+            request_id: "ws-obj".into(),
+        }))
+        .await
+        .unwrap();
+    let (_, terminal) = collect(resp.into_inner()).await.unwrap();
+    assert!(
+        !terminal.is_error,
+        "a valid object with surrounding whitespace parses"
     );
 }

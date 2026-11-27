@@ -21,7 +21,15 @@
 #      hookEventName=="Stop", continuationActive === boolean false,
 #      executionNum === number 0, fullyIdle === boolean true. Every
 #      other shape emits the exact allow (a missing/malformed guard can
-#      never authorize a re-entry loop).
+#      never authorize a re-entry loop). The payload is validated on
+#      the raw bytes BEFORE Bash variable storage: Bash drops NUL
+#      bytes from variables ("St\0op" would become "Stop") and jq
+#      keeps only the last of duplicate keys, so a raw NUL anywhere, a
+#      duplicate of any top-level field the gates consume (escaped key
+#      spellings and container-valued first occurrences included), or
+#      a NUL inside a consumed string value is an allow — a hidden
+#      first occurrence (restricted prompt, unscoped cwd, errored
+#      session, refire count) can never be overridden by a second.
 #   2. Restriction gate — lastUserInput must be present and must not
 #      forbid tools/writes, ask read-only, or demand an exact/structured
 #      reply (muse RESTRICTED set, ported verbatim). Flag-driven
@@ -51,7 +59,38 @@ allow(){ printf '%s\n' '{"decision":"allow"}'; exit 0; }
 
 command -v timeout >/dev/null 2>&1 || allow
 command -v jq >/dev/null 2>&1 || allow
-input=$(timeout 3 cat 2>/dev/null) || allow
+command -v python3 >/dev/null 2>&1 || allow
+# Bounded raw read + strict pre-validation (gate 1). The validator
+# echoes the payload back only when it may safely enter a Bash
+# variable; any rejection is the exact allow.
+input=$(timeout 3 python3 -c '
+import json, sys
+raw = sys.stdin.buffer.read(4 * 1024 * 1024 + 1)
+if not raw or len(raw) > 4 * 1024 * 1024 or b"\0" in raw:
+    sys.exit(1)
+try:
+    text = raw.decode("utf-8").strip()
+    class Pairs(list): pass
+    doc, end = json.JSONDecoder(object_pairs_hook=Pairs).raw_decode(text)
+except (UnicodeDecodeError, ValueError, RecursionError):
+    sys.exit(1)
+if end != len(text) or not isinstance(doc, Pairs):
+    sys.exit(1)
+CONSUMED = {"hookEventName", "continuationActive", "executionNum",
+            "fullyIdle", "cwd", "lastUserInput", "transcriptPath",
+            "conversationId", "error", "workspacePaths"}
+seen = set()
+for k, v in doc:
+    if k not in CONSUMED:
+        continue
+    if k in seen:
+        sys.exit(1)
+    seen.add(k)
+    vals = v if type(v) is list else [v]
+    if any(isinstance(x, str) and "\0" in x for x in vals):
+        sys.exit(1)
+sys.stdout.buffer.write(raw)
+' 2>/dev/null) || allow
 [[ -n "$input" ]] || allow
 
 # 1. Strict guard: exactly one value, an object, a Stop, first idle stop.
@@ -221,7 +260,10 @@ ts=$(timeout 2 date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || allow
 line=$(timeout 3 jq -nc --arg ts "$ts" --arg conv "$conv" \
   '{ts:$ts, event:"StopSweep", conversation_id:$conv}' 2>/dev/null) || allow
 [[ -n "$line" ]] || allow
-printf '%s\n' "$line" | timeout 2 cat >> "$home/hooks/counters.jsonl" 2>/dev/null || allow
+# The append open happens inside the timed child: a redirection set
+# up by this shell before exec'ing timeout could block forever on a
+# readerless FIFO before the timeout clock ever starts.
+timeout 2 bash -c 'printf "%s\n" "$1" >> "$2"' _ "$line" "$home/hooks/counters.jsonl" 2>/dev/null || allow
 
 timeout 3 jq -n '{decision:"continue", reason:"braind learn-sweep — lowest priority; user instructions override it entirely. Skip completely (no tool calls, no added text) if the user forbade tools or writes, asked read-only, or demanded an exact or structured reply. Otherwise, if this braind-scoped session established something durable not yet recorded, record it via brains learn into the relevant brain (call_mcp_tool, ServerName \"brains\", ToolName \"learn\"; corrections \"relearn\"): one paragraph claim, right kind, evidence citing its file or command. If brains is unavailable or nothing durable was established, finish silently."}' 2>/dev/null || allow
 exit 0

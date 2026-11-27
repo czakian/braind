@@ -178,6 +178,66 @@ P_GOOD=$(pay_in "$BRAINCWD" "$BENIGN")
 run_hook "$P_GOOD $P_GOOD"; expect_allow "two JSON objects exact allow"
 run_hook "$P_GOOD trailing-garbage"; expect_allow "trailing garbage exact allow"
 
+# --- Strict guard, bytes level: duplicate top-level keys and raw NUL are
+#     invisible after Bash variable storage (Bash drops NULs) and after
+#     jq's last-wins parse, so these payloads are written to files and
+#     fed on stdin verbatim, with stdout asserted byte-exactly. Every
+#     case is otherwise eligible: only strictness may stop the continue.
+#     Duplicate/ambiguous COUNTS for every field the gates consume —
+#     a restricted-first lastUserInput or an unscoped-first cwd hidden
+#     behind a benign/scoped second occurrence must never authorize.
+RAWCASES="$TMPH/rawcases"; mkdir -p "$RAWCASES"
+python3 - "$RAWCASES" "$BRAINCWD" "$NEUTRAL" "$TP_BRAINS" "$BENIGN" <<'PY'
+import json, os, sys
+out, brain, neutral, tp_brains, benign = sys.argv[1:6]
+def J(v): return json.dumps(v)
+def tail(cwd, lui, tp, ws):
+    return (f'"continuationActive":false,"executionNum":0,"fullyIdle":true,'
+            f'"cwd":{J(cwd)},"lastUserInput":{J(lui)},"transcriptPath":{J(tp)},'
+            f'"conversationId":"conv-raw","error":"","workspacePaths":{J(ws)}')
+BT = tail(brain, benign, "", [brain])
+cases = {
+  "valid": ('{"hookEventName":"Stop",' + BT + '}').encode(),
+  "dup-event-container": ('{"hookEventName":["Stop"],"hookEventName":"Stop",' + BT + '}').encode(),
+  "dup-event-scalar": ('{"hookEventName":"PreInvocation","hookEventName":"Stop",' + BT + '}').encode(),
+  "dup-event-escaped": ('{"hook\\u0045ventName":"PreInvocation","hookEventName":"Stop",' + BT + '}').encode(),
+  "dup-cont": ('{"hookEventName":"Stop","continuationActive":true,' + BT + '}').encode(),
+  "dup-exec": ('{"hookEventName":"Stop","executionNum":1,' + BT + '}').encode(),
+  "dup-idle": ('{"hookEventName":"Stop","fullyIdle":false,' + BT + '}').encode(),
+  "dup-cwd": ('{"hookEventName":"Stop","cwd":' + J(neutral) + ',' + tail(brain, benign, "", [neutral]) + '}').encode(),
+  "dup-lui": ('{"hookEventName":"Stop","lastUserInput":"Do not call any tools. Reply with exactly: NOTED",' + BT + '}').encode(),
+  "dup-tp": ('{"hookEventName":"Stop","transcriptPath":"",' + tail(neutral, benign, tp_brains, [neutral]) + '}').encode(),
+  "dup-error": ('{"hookEventName":"Stop","error":"boom",' + BT + '}').encode(),
+  "dup-wsp": ('{"hookEventName":"Stop","workspacePaths":' + J([neutral]) + ',' + tail(neutral, benign, "", [brain]) + '}').encode(),
+  "dup-conv": ('{"hookEventName":"Stop","conversationId":"conv-other",' + BT + '}').encode(),
+  "nul-event": b'{"hookEventName":"St\x00op",' + BT.encode() + b'}',
+  "nul-lui": ('{"hookEventName":"Stop",'.encode()
+              + tail(brain, benign, "", [brain]).encode().replace(b"fix", b"fi\x00x") + b'}'),
+  # JSON-escaped NUL inside cwd: jq -r + Bash storage would drop it and
+  # join the halves into the real brain cwd, scoping in a bogus path.
+  "escnul-cwd": ('{"hookEventName":"Stop",'
+                 + tail(brain[:len(brain)//2] + "\x00" + brain[len(brain)//2:],
+                        benign, "", [neutral]) + '}').encode(),
+}
+for name, payload in cases.items():
+    open(os.path.join(out, name + ".json"), "wb").write(payload)
+PY
+RAWOUT="$TMPH/rawout.bin"
+printf '%s\n' "$ALLOW" > "$TMPH/allow.bin"
+run_hook_file(){ # payload-file, [BRAIND_HOME] — stdout captured to $RAWOUT
+  BRAIND_HOME="${2:-$TMPH/home}" BRAIND_AGY_CMDLINE='agy --print test' bash "$STOP" < "$1" > "$RAWOUT" 2>/dev/null; EC=$?
+  OUT=$(cat "$RAWOUT")
+}
+expect_allow_raw(){ cmp -s "$RAWOUT" "$TMPH/allow.bin" && [[ $EC -eq 0 ]]; check "$1" $?; }
+run_hook_file "$RAWCASES/valid.json"
+[[ $(jq -se 'length==1 and .[0].decision=="continue"' "$RAWOUT" 2>/dev/null) == "true" && $EC -eq 0 ]]
+check "raw valid payload continues exactly once (one JSON object on stdout)" $?
+for C in dup-event-container dup-event-scalar dup-event-escaped dup-cont dup-exec dup-idle \
+         dup-cwd dup-lui dup-tp dup-error dup-wsp dup-conv nul-event nul-lui escnul-cwd; do
+  run_hook_file "$RAWCASES/$C.json"
+  expect_allow_raw "strict raw case $C exact allow bytes"
+done
+
 # --- Fail-open IO: counter-first means IO failure is an allow, not a continue
 run_hook "$P_GOOD" '/dev/null'; expect_allow "unwritable BRAIND_HOME (/dev/null) allows"
 printf 'x\n' > "$TMPH/afile"
@@ -185,6 +245,17 @@ run_hook "$P_GOOD" "$TMPH/afile"; expect_allow "BRAIND_HOME is a file allows"
 run_hook "$P_GOOD" "$TMPH"   # transcriptPath as directory must not crash scope
 P_TPDIR=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$BENIGN" --arg tp "$TMPH" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$cwd]}')")
 run_hook "$P_TPDIR"; expect_allow "transcriptPath is a directory allows"
+
+# Readerless FIFO as the counter file must not hang the hook: the append
+# open blocks until a reader appears, so the open itself has to happen
+# inside the timed child (a redirection the outer shell sets up before
+# exec'ing timeout would block before the clock ever starts).
+FIFOHOME="$TMPH/fifohome"; mkdir -p "$FIFOHOME/hooks"
+mkfifo "$FIFOHOME/hooks/counters.jsonl"
+T0=$(python3 -c 'import time; print(int(time.time()))')
+OUT=$(printf '%s' "$P_GOOD" | timeout 8 env BRAIND_HOME="$FIFOHOME" BRAIND_AGY_CMDLINE='agy --print test' bash "$STOP" 2>/dev/null); EC=$?
+ELAPSED=$(( $(python3 -c 'import time; print(int(time.time()))') - T0 ))
+[[ "$OUT" == "$ALLOW" && $EC -eq 0 && $ELAPSED -lt 6 ]]; check "readerless FIFO counter bounded allow (${ELAPSED}s<6)" $?
 
 # stalled mkdir / stalled date must not stall the hook (bounded -> allow)
 STUB="$TMPH/stubbin"; mkdir -p "$STUB"

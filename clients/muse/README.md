@@ -108,7 +108,16 @@ Code plugin.
   it, conflicting sources for one queue item (or a snapshot
   contradicting the stored source) stay ambiguous rather than
   last-write-wins, and a repeated start record ID carrying a
-  changed prompt or run is a contradiction, never a replay,
+  changed prompt or run is a contradiction, never a replay —
+  and, per the review's fourth turn, text plus chronology is never
+  identity (a pending entry is consumed only by an association
+  naming its owner, on drains and on delayed starts on both start
+  paths; uncertain text-only matches stay pending), both the
+  stored and snapshot decoded user texts apply to the receiving
+  run, queue conflicts carry into text-based drain recovery with
+  differing user texts for one item preserved, and a start replay
+  retains the first concrete run ID learned so a later disagreeing
+  one is unverifiable,
   and unknown eligibility (no log, no instruction, a log beyond the
   tail window, a malformed line, a user delivery the shell cannot
   decode or associate) never blocks. The phrase matcher is a

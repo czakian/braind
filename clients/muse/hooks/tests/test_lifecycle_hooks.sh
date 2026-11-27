@@ -74,7 +74,10 @@ mk_intent(){ # text, outfile — runtime.user_intent.accepted line
   python3 -c 'import json,sys; t=sys.argv[1]; print(json.dumps({"payload_type":"runtime.user_intent.accepted","payload":{"surface":"main","semantic_kind":{"kind":"chat"},"intent_id":"i-1","model_messages":[{"content":[{"kind":"text","text":t}]}],"refill_blocks":[{"kind":"text","text":t}]}}))' "$1" > "$2"
 }
 mk_steer(){ # text, outfile, [source] — inbox_item_queued line
-  python3 -c 'import json,sys; t=sys.argv[1]; src=sys.argv[3] if len(sys.argv)>3 else "user_steer"; print(json.dumps({"payload_type":"runtime.session","payload":{"event":{"kind":"inbox_item_queued","disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":src}},"kind":"run"}}))' "$1" "$2" "${3:-user_steer}" > "$2"
+  # Native shape: the queued line's top-level causation_id is the
+  # intent_id of its accepted line (session 01a219be-5700 L568),
+  # which is the identity binding it to that pending intent.
+  python3 -c 'import json,sys; t=sys.argv[1]; src=sys.argv[3] if len(sys.argv)>3 else "user_steer"; print(json.dumps({"causation_id":"i-1","payload_type":"runtime.session","payload":{"event":{"kind":"inbox_item_queued","disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":src}},"kind":"run"}}))' "$1" "$2" "${3:-user_steer}" > "$2"
 }
 mk_materialized(){ # outfile, [outcome_kind] — runtime.user_intent.materialized line
   python3 -c 'import json,sys; k=sys.argv[2] if len(sys.argv)>2 else "active_run_delivery"; print(json.dumps({"payload_type":"runtime.user_intent.materialized","payload":{"intent_id":"i-1","outcome":{"kind":k,"run_id":"r-1","delivery_record_id":"d-1"}}}))' "$1" "${2:-active_run_delivery}" > "$1"
@@ -133,6 +136,9 @@ mk_tiu_id(){ # prompt, outfile, run_id, record_id — turn.input.user start
 }
 mk_started_norun(){ # prompt, outfile, record_id — started with NO run_id
   python3 -c 'import json,sys; print(json.dumps({"id":sys.argv[3],"payload_type":"runtime.session","payload":{"event":{"kind":"started","prompt":sys.argv[1]},"kind":"run"}}))' "$1" "$2" "$3" > "$2"
+}
+mk_tiu_norun(){ # prompt, outfile, record_id — turn.input.user with NO run_id
+  python3 -c 'import json,sys; print(json.dumps({"id":sys.argv[3],"payload_type":"turn.input.user","payload":{"prompt":sys.argv[1]}}))' "$1" "$2" "$3" > "$2"
 }
 mk_queued_item(){ # text, outfile, item_id, source, run_id, record_id
   python3 -c 'import json,sys; t=sys.argv[1]; print(json.dumps({"id":sys.argv[6],"payload_type":"runtime.session","payload":{"event":{"kind":"inbox_item_queued","item_id":sys.argv[3],"disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":sys.argv[4]}},"kind":"run","run_id":sys.argv[5]}}))' "$1" "$2" "$3" "$4" "$5" "$6" > "$2"
@@ -1027,6 +1033,155 @@ mk_started_run "fix the hooks and note the gotcha" "$V2" "run-B" "rec-start-A"
 catfiles "$TPST" "$V1" "$V2"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ -z "$OUT" ]]; check "stop(started record replay with changed run) silent (7e30 t3 #4 run conflict)" $?
+
+# --- Turn 4 of fresh review 7e30: text+chronology never binds a
+# pending restriction to another delivery; both drain texts reach
+# the receiver; queue conflicts carry into text recovery; a start
+# replay retains the first concrete run ID it learns.
+W1="$TMPH/w4-1"; W2="$TMPH/w4-2"; W3="$TMPH/w4-3"; W4="$TMPH/w4-4"
+W5="$TMPH/w4-5"; W6="$TMPH/w4-6"; W7="$TMPH/w4-7"; W8="$TMPH/w4-8"
+W9="$TMPH/w4-9"; WA="$TMPH/w4-a"; WB="$TMPH/w4-b"; WC="$TMPH/w4-c"
+# (1a) B is accepted BEFORE steer X queues (chronology is not
+# identity): X is accepted, queued, materialized to A (consuming
+# only X's own entry) and drained; X's drain must not strip B's
+# shared-text exact block, so B's partial start stays silent.
+mk_intent_id "fix the hooks and note the gotcha" "$W1" "intent-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$W2" "run-A" "rec-start-A"
+mk_mat "$W3" "top_level_turn_started" "intent-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_intent_2blocks "Document the change." "Return only JSON." "$W4" "intent-B" "rec-acc-B"
+mk_intent_id "Return only JSON." "$W5" "intent-X" "rec-acc-X"
+mk_queued_item "Return only JSON." "$W6" "item-X" "user_steer" "run-A" "rec-que-X"
+mk_mat "$W7" "active_run_delivery" "intent-X" "run-A" "rec-que-X" "rec-acc-X"
+mk_drained_full "Return only JSON." "$W8" "item-X" "run-A" "run-A" '{"source":"user_steer"}' "rec-drn-X"
+mk_started_run "Document the change." "$W9" "run-B" "rec-start-B"
+catfiles "$TPST" "$W1" "$W2" "$W3" "$W4" "$W5" "$W6" "$W7" "$W8" "$W9"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(B pending before X queued + X materialized/drained + B partial start) silent (7e30 t4 #1 drain)" $?
+mk_intent_2blocks "Document the change." "Also note the gotcha." "$W4" "intent-B" "rec-acc-B"
+catfiles "$TPST" "$W1" "$W2" "$W3" "$W4" "$W5" "$W6" "$W7" "$W8" "$W9"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(B benign pending before X + X drained + B partial start) blocks (7e30 t4 #1 drain control)" $?
+# (1b) Same without X's own accepted line: the queue/drain lines
+# alone must not consume B's sole text-matching pending entry.
+mk_intent_2blocks "Document the change." "Return only JSON." "$W4" "intent-B" "rec-acc-B"
+catfiles "$TPST" "$W1" "$W2" "$W3" "$W4" "$W6" "$W8" "$W9"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(B pending + queue-only X drained + B partial start) silent (7e30 t4 #1 queue-only drain)" $?
+# (1c) A delayed turn.input.user start for already-confirmed A must
+# not consume B's sole text-matching pending entry either.
+mk_intent_id "Document the change." "$W1" "intent-A" "rec-acc-A"
+mk_started_run "Document the change." "$W2" "run-A" "rec-start-A"
+mk_mat "$W3" "top_level_turn_started" "intent-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_intent_2blocks "Document the change." "Return only JSON." "$W4" "intent-B" "rec-acc-B"
+mk_tiu_id "Document the change." "$W5" "run-A" "rec-tiu-A2"
+mk_started_run "Document the change." "$W6" "run-B" "rec-start-B"
+catfiles "$TPST" "$W1" "$W2" "$W3" "$W4" "$W5" "$W6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(delayed tiu for confirmed A + B exact pending + B partial start) silent (7e30 t4 #1 delayed tiu)" $?
+mk_intent_2blocks "Document the change." "Also note the gotcha." "$W4" "intent-B" "rec-acc-B"
+catfiles "$TPST" "$W1" "$W2" "$W3" "$W4" "$W5" "$W6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(delayed tiu for A + B benign pending + B partial start) blocks (7e30 t4 #1 delayed tiu control)" $?
+# (2) BOTH decoded drain texts apply to the receiving run: stored
+# benign + snapshot exact (and the reverse, and snapshot-only) all
+# hold across an intervening turn D to unstarted C's empty start.
+mk_intent_id "fix the hooks and note the gotcha" "$W1" "intent-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$W2" "run-A" "rec-start-A"
+mk_mat "$W3" "top_level_turn_started" "intent-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_queued_item "also check the tests" "$W4" "item-9" "user_steer" "run-A" "rec-que-9"
+mk_intent_id "summarize the second issue" "$W5" "intent-B" "rec-acc-B"
+mk_started_run "summarize the second issue" "$W6" "run-B" "rec-start-B"
+mk_mat "$W7" "top_level_turn_started" "intent-B" "run-B" "rec-start-B" "rec-acc-B"
+mk_drained_full "Return only JSON." "$W8" "item-9" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-9"
+mk_started_run "summarize the third issue" "$W9" "run-D" "rec-start-D"
+mk_started_run "" "$WA" "run-C" "rec-start-C"
+catfiles "$TPST" "$W1" "$W2" "$W3" "$W4" "$W5" "$W6" "$W7" "$W8" "$W9" "$WA"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(stored benign + snapshot exact to unstarted C + D + C empty start) silent (7e30 t4 #2 snap exact)" $?
+mk_queued_item "Return only JSON." "$W4" "item-9" "user_steer" "run-A" "rec-que-9"
+mk_drained_full "also check the tests" "$W8" "item-9" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-9"
+catfiles "$TPST" "$W1" "$W2" "$W3" "$W4" "$W5" "$W6" "$W7" "$W8" "$W9" "$WA"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(stored exact + snapshot benign to unstarted C + D + C empty start) silent (7e30 t4 #2 stored exact)" $?
+mk_drained_full "Return only JSON." "$W8" "item-9" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-9"
+catfiles "$TPST" "$W1" "$W2" "$W3" "$W5" "$W6" "$W7" "$W8" "$W9" "$WA"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(snapshot-only exact to unstarted C + D + C empty start) silent (7e30 t4 #2 snapshot-only)" $?
+mk_drained_full "also check the tests" "$W8" "item-9" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-9"
+catfiles "$TPST" "$W1" "$W2" "$W3" "$W5" "$W6" "$W7" "$W8" "$W9" "$WA"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(snapshot-only benign to unstarted C + D + C empty start) blocks (7e30 t4 #2 snapshot-only control)" $?
+# (3a) An ID-less malformed-source drain whose text recovery relies
+# solely on an item already queued under conflicting sources stays
+# silent; the same recovery from a non-conflicted item still works.
+mk_queued_item "Return only JSON." "$W4" "item-X" "user_steer" "run-A" "rec-que-X1"
+mk_queued_item "background finished ok" "$WB" "item-X" "background_task_terminal" "run-A" "rec-que-X2"
+mk_intent_id "summarize the second issue" "$W5" "intent-B" "rec-acc-B"
+mk_started_run "summarize the second issue" "$W6" "run-B" "rec-start-B"
+mk_mat "$W7" "top_level_turn_started" "intent-B" "run-B" "rec-start-B" "rec-acc-B"
+mk_drained_full "background finished ok" "$W8" "" "run-B" "run-B" '["user_steer"]' "rec-drn-X"
+catfiles "$TPST" "$W1" "$W2" "$W3" "$W4" "$WB" "$W5" "$W6" "$W7" "$W8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(ID-less drain text-recovered via source-conflicted item-X) silent (7e30 t4 #3 conflict recovery)" $?
+mk_queued_item "background finished ok" "$W4" "item-X" "background_task_terminal" "run-A" "rec-que-X1"
+catfiles "$TPST" "$W1" "$W2" "$W3" "$W4" "$W5" "$W6" "$W7" "$W8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(ID-less drain text-recovered via background-only item-X) blocks (7e30 t4 #3 conflict recovery control)" $?
+# (3b) Two user observations of one item with DIFFERING texts are
+# both preserved: a later textless drain applies the exact one too,
+# never last-write-wins.
+mk_queued_item "Return only JSON." "$W4" "item-X" "user_steer" "run-A" "rec-que-X1"
+mk_queued_item "also check the tests" "$WB" "item-X" "user_steer" "run-A" "rec-que-X2"
+mk_drained_full "" "$W8" "item-X" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-X"
+mk_started_run "" "$WA" "run-C" "rec-start-C"
+catfiles "$TPST" "$W1" "$W2" "$W3" "$W4" "$WB" "$W5" "$W6" "$W7" "$W8" "$WA"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(item-X user texts exact then benign + textless drain to C + C empty start) silent (7e30 t4 #3 differing texts)" $?
+mk_queued_item "also check the tests" "$W4" "item-X" "user_steer" "run-A" "rec-que-X1"
+catfiles "$TPST" "$W1" "$W2" "$W3" "$W4" "$WB" "$W5" "$W6" "$W7" "$W8" "$WA"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(item-X user texts benign/benign + textless drain to C + C empty start) blocks (7e30 t4 #3 differing texts control)" $?
+mk_queued_item "Return only JSON." "$WB" "item-X" "user_steer" "run-A" "rec-que-X2"
+catfiles "$TPST" "$W1" "$W2" "$W3" "$W4" "$WB" "$W5" "$W6" "$W7" "$W8" "$WA"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(item-X user texts benign then exact + textless drain to C + C empty start) silent (7e30 t4 #3 differing texts reverse)" $?
+# (4) Absent -> A -> B run IDs for one start record are a
+# contradiction on both paths and cross-path; omitted IDs stay
+# compatible with the first concrete run learned.
+mk_started_norun "fix the hooks and note the gotcha" "$W1" "rec-R"
+mk_started_run "fix the hooks and note the gotcha" "$W2" "run-A" "rec-R"
+mk_started_run "fix the hooks and note the gotcha" "$W3" "run-B" "rec-R"
+catfiles "$TPST" "$W1" "$W2" "$W3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(started record absent/A/B run ids) silent (7e30 t4 #4 started)" $?
+mk_started_norun "fix the hooks and note the gotcha" "$W3" "rec-R"
+catfiles "$TPST" "$W1" "$W2" "$W3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(started record absent/A/absent run ids) blocks (7e30 t4 #4 started control)" $?
+mk_tiu_norun "fix the hooks and note the gotcha" "$W1" "rec-R"
+mk_tiu_id "fix the hooks and note the gotcha" "$W2" "run-A" "rec-R"
+mk_tiu_id "fix the hooks and note the gotcha" "$W3" "run-B" "rec-R"
+catfiles "$TPST" "$W1" "$W2" "$W3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(tiu record absent/A/B run ids) silent (7e30 t4 #4 tiu)" $?
+mk_started_run "fix the hooks and note the gotcha" "$W3" "run-B" "rec-R"
+mk_tiu_norun "fix the hooks and note the gotcha" "$W1" "rec-R"
+mk_started_run "fix the hooks and note the gotcha" "$W2" "run-A" "rec-R"
+catfiles "$TPST" "$W1" "$W2" "$W3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(cross-path record absent(tiu)/A(started)/B(started) run ids) silent (7e30 t4 #4 cross-path)" $?
+mk_started_norun "fix the hooks and note the gotcha" "$W1" "rec-R"
+mk_tiu_id "fix the hooks and note the gotcha" "$W2" "run-A" "rec-R"
+mk_tiu_id "fix the hooks and note the gotcha" "$W3" "run-A" "rec-R"
+catfiles "$TPST" "$W1" "$W2" "$W3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(cross-path record absent/A/A run ids) blocks (7e30 t4 #4 cross-path control)" $?
+mk_started_norun "fix the hooks and note the gotcha" "$W1" "rec-R"
+mk_tiu_id "fix the hooks and note the gotcha" "$W2" "run-A" "rec-R"
+mk_started_run "fix the hooks and note the gotcha" "$W3" "run-B" "rec-R"
+catfiles "$TPST" "$W1" "$W2" "$W3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(cross-path record absent(started)/A(tiu)/B(started) run ids) silent (7e30 t4 #4 cross-path reverse)" $?
 
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)

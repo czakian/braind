@@ -308,14 +308,26 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
     )
     .await;
 
-    // learn with quote + U+0001 size/escape fixture.
-    let body_text = "he said \"hi\" \u{0001} then \u{0001}\u{0001} — café";
+    // learn with quote + U+0001 size/escape fixture. ae77: reuse the
+    // chunking unit test's 5000-char worst case (every U+0001 escapes
+    // sixfold as \u{5c}u0001) over the REAL sockets, plus a quote, so the
+    // escaped result_json itself is oversized against the frame budget.
+    let body_text = format!("he said \"hi\" {} — café", "\u{0001}".repeat(5000));
+    let escaped_body = serde_json::to_string(&body_text).unwrap();
+    assert!(
+        escaped_body.len() > BUDGET,
+        "escaped oversized fixture must exceed frame budget {BUDGET}: {}",
+        escaped_body.len()
+    );
+    // kind source: the 5000-char body is ~1254 est. tokens, over the
+    // 600-token cap every non-source kind refuses (§8.4); source is the
+    // cap-exempt kind for undistilled long material.
     let learned = call_ok(
         &mut client,
         s,
         "learn",
         json!({
-        "title": "quote fixture", "kind": "fact", "body": body_text }),
+        "title": "quote fixture", "kind": "source", "body": body_text.clone() }),
     )
     .await;
     let r = learned["ref"].as_str().unwrap().to_string();
@@ -344,12 +356,18 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
     );
     let rec: Value = serde_json::from_slice(&grpc_bytes).unwrap();
     assert_eq!(
-        rec["body"], body_text,
+        rec["body"],
+        body_text.as_str(),
         "quote/U+0001 fixture must round-trip"
     );
-    // Finding 1 (quote + U+0001 fixture over HTTP): decoded MCP
-    // content[0].text bytes == reassembled gRPC bytes, and the native
-    // collect() path agrees with both.
+    assert!(
+        grpc_bytes.len() > BUDGET,
+        "reassembled oversized escape reply must exceed frame budget {BUDGET}: {}",
+        grpc_bytes.len()
+    );
+    // ae77 / Finding 1 (oversized sixfold-escape fixture over HTTP):
+    // decoded MCP content[0].text bytes == reassembled gRPC bytes, and
+    // the native collect() path agrees with both.
     let (http_bytes, http_is_error) = mcp_call(
         http_addr,
         s,
@@ -360,7 +378,7 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
     assert!(!http_is_error);
     assert_eq!(
         http_bytes, grpc_bytes,
-        "quote/U+0001 fixture: HTTP content bytes must equal reassembled gRPC"
+        "oversized escape fixture: HTTP content bytes must equal reassembled gRPC"
     );
     let (collect_bytes, collect_is_error) = call_collect(
         &mut client,
@@ -370,7 +388,10 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
     )
     .await;
     assert!(!collect_is_error);
-    assert_eq!(collect_bytes, http_bytes, "collect() must agree with HTTP");
+    assert_eq!(
+        collect_bytes, http_bytes,
+        "oversized escape fixture: grpc::collect bytes must equal HTTP content bytes"
+    );
 
     // relearn via gRPC.
     let rev = call_ok(

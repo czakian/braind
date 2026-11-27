@@ -103,6 +103,25 @@ pub enum StoreError {
     #[error("ack refused: {0}")]
     AckRefused(String),
 
+    /// An ack named an event the session was never sent (T3a
+    /// `mark_sent` evidence): stored in the partition is not received.
+    #[error("event_id not yet sent to this session: {0}")]
+    UnsentEvent(String),
+
+    /// One event_id at two `(source, seq)` positions (or two ids in one
+    /// slot): per-partition uniqueness does not make them one event.
+    #[error("conflicting event position: {0}")]
+    ConflictingEventPosition(String),
+
+    /// The stored opaque cursor blob changed since an advance was
+    /// computed from it; the stale write is refused whole (the daemon
+    /// compares bytes only and owns no cursor semantics).
+    #[error(
+        "stale cursor checkpoint for session {0}: the stored blob changed since the \
+         advance was computed (nothing written)"
+    )]
+    StaleCursor(String),
+
     #[error(
         "ambiguous source name for partition {path}: multiple plausible brains roots give \
          {candidates:?}; open with Partition::open_in under a known brains root or call \

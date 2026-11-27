@@ -674,18 +674,38 @@ impl AppState {
         })
     }
 
-    /// Persist an acked delivery cursor (E2): the blob is validated by
-    /// brain-store's decoder — cursor semantics live ONLY there — and
-    /// then stored VERBATIM via the existing write-through, so the
-    /// cursor commits before the ack is honored and a restart can
-    /// never resurrect an older position. A corrupt or
-    /// foreign-version blob refuses BEFORE any session state is
-    /// touched (loud rebuild, never a silent reset). Attachments,
-    /// write target and subscriptions ride the full-row clone
-    /// unchanged.
-    pub fn ack_cursor(&self, id: &str, blob: Vec<u8>) -> Result<Session, StoreError> {
+    /// Persist an acked delivery cursor (E2) as a compare-and-swap
+    /// on the checkpoint it was computed from: `expected` is the
+    /// exact stored blob the advance started from (`None` = the
+    /// session never acked). The new blob is validated by
+    /// brain-store's decoder — cursor semantics live ONLY there; the
+    /// daemon compares opaque bytes under the session lock — and
+    /// stored VERBATIM via the existing write-through, so the cursor
+    /// commits before the ack is honored and a restart can never
+    /// resurrect an older position. A stale writer (an advance
+    /// computed from a superseded checkpoint, incl. an
+    /// expired-but-retained one it never saw) refuses whole with
+    /// [`StoreError::StaleCursor`]: the caller re-reads the current
+    /// blob, recomputes through brain-store and retries — two
+    /// disjoint advances can never erase each other's source. A
+    /// corrupt or foreign-version blob refuses BEFORE any session
+    /// state is touched (loud rebuild, never a silent reset).
+    /// Attachments, write target and subscriptions ride the full-row
+    /// clone unchanged.
+    pub fn ack_cursor(
+        &self,
+        id: &str,
+        expected: Option<&[u8]>,
+        blob: Vec<u8>,
+    ) -> Result<Session, StoreError> {
         brain_store::Cursor::decode(&blob)?;
-        self.update_session(id, |s| s.cursor_blob = Some(blob))
+        self.update_session_inner(id, None, |s| {
+            if s.cursor_blob.as_deref() != expected {
+                return Err(StoreError::StaleCursor(id.to_string()));
+            }
+            s.cursor_blob = Some(blob);
+            Ok(())
+        })
     }
 
     /// `update_session` with an optional registration committed in
@@ -1965,7 +1985,11 @@ mod tests {
         {
             let st = open_state(home.path());
             st.update_session("sess-a", attach_alpha).unwrap();
-            let s = st.ack_cursor("sess-a", blob.clone()).unwrap();
+            // CAS: attach_alpha left opaque bytes [9,8,7] stored; the
+            // advance must name exactly the checkpoint it started from.
+            let s = st
+                .ack_cursor("sess-a", Some(&[9u8, 8, 7][..]), blob.clone())
+                .unwrap();
             assert_eq!(s.cursor_blob.as_deref(), Some(blob.as_slice()));
             // Full-row write-through keeps the rest of the scope.
             assert_eq!(s.write_target, Some(BrainName::parse("plan/foo").unwrap()));
@@ -1981,8 +2005,18 @@ mod tests {
                 .unwrap();
             assert_eq!(row.cursor_blob.as_deref(), Some(blob.as_slice()));
 
-            for bad in [&b"garbage"[..], br#"{"v":99,"pos":{}}"#] {
-                let err = st.ack_cursor("sess-a", bad.to_vec()).unwrap_err();
+            // Strict decode (review b149 F1): sequence form, duplicate
+            // keys and non-canonical sources refuse like garbage does.
+            for bad in [
+                &b"garbage"[..],
+                br#"{"v":99,"pos":{}}"#,
+                br#"[1,{}]"#,
+                br#"{"v":1,"pos":{"u/h/a":1,"u/h/a":99}}"#,
+                br#"{"v":1,"pos":{"alpha":1}}"#,
+            ] {
+                let err = st
+                    .ack_cursor("sess-a", Some(blob.as_slice()), bad.to_vec())
+                    .unwrap_err();
                 assert!(
                     matches!(err, StoreError::InvalidCursor(_)),
                     "corrupt blob must refuse loudly: {err}"
@@ -2008,5 +2042,107 @@ mod tests {
         let s = st.session("sess-a");
         assert_eq!(s.cursor_blob.as_deref(), Some(blob.as_slice()));
         assert_eq!(st.restore_status("sess-a").unwrap(), RestoreStatus::Live);
+    }
+
+    // Review b149 F2: two advances computed from one checkpoint cannot
+    // both land — the stale one refuses whole (opaque CAS under the
+    // session lock) and succeeds only after recomputing from the
+    // stored blob.
+    #[test]
+    fn ack_cursor_cas_refuses_stale_advance_until_recomputed() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        st.update_session("sess-a", |_| {}).unwrap();
+        let blob_a: Vec<u8> = br#"{"v":1,"pos":{"tester/testhost/alpha":1}}"#.to_vec();
+        let blob_b: Vec<u8> = br#"{"v":1,"pos":{"tester/testhost/beta":1}}"#.to_vec();
+        st.ack_cursor("sess-a", None, blob_a.clone()).unwrap();
+        // Disjoint advance from the SAME (empty) base: stale.
+        let err = st.ack_cursor("sess-a", None, blob_b).unwrap_err();
+        assert!(matches!(err, StoreError::StaleCursor(_)), "{err}");
+        // Memory and registry still hold the first commit exactly.
+        assert_eq!(
+            st.session("sess-a").cursor_blob.as_deref(),
+            Some(blob_a.as_slice())
+        );
+        let row = st
+            .registry
+            .restore("sess-a")
+            .unwrap()
+            .unwrap()
+            .state
+            .unwrap();
+        assert_eq!(row.cursor_blob.as_deref(), Some(blob_a.as_slice()));
+        // Recompute from the current checkpoint through brain-store
+        // (here: the union blob) and the retry lands with BOTH
+        // sources — nothing was erased.
+        let merged: Vec<u8> =
+            br#"{"v":1,"pos":{"tester/testhost/alpha":1,"tester/testhost/beta":1}}"#.to_vec();
+        let s = st
+            .ack_cursor("sess-a", Some(blob_a.as_slice()), merged.clone())
+            .unwrap();
+        assert_eq!(s.cursor_blob.as_deref(), Some(merged.as_slice()));
+        let decoded = brain_store::Cursor::decode(&merged).unwrap();
+        assert_eq!(
+            decoded.position(&BrainName::parse("tester/testhost/alpha").unwrap()),
+            1
+        );
+        assert_eq!(
+            decoded.position(&BrainName::parse("tester/testhost/beta").unwrap()),
+            1
+        );
+    }
+
+    // Review b149 F2: an expired-but-retained checkpoint is part of
+    // the CAS — an advance computed from empty cannot overwrite it
+    // through the rebuild seed on a cache miss.
+    #[test]
+    fn ack_cursor_cas_covers_the_expired_retained_checkpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let retained: Vec<u8> = br#"{"v":1,"pos":{"tester/testhost/alpha":3}}"#.to_vec();
+        {
+            let reg = Registry::open(&home.path().join("registry.sqlite")).unwrap();
+            reg.upsert_state(&StoredState {
+                session_id: "sess-old".into(),
+                attachments: vec![],
+                write_target: None,
+                subscriptions: vec!["bus/".into()],
+                cursor_blob: Some(retained.clone()),
+                updated_at: Utc::now() - chrono::Duration::hours(25),
+            })
+            .unwrap();
+        }
+        let st = open_state(home.path());
+        assert_eq!(
+            st.restore_status("sess-old").unwrap(),
+            RestoreStatus::Expired
+        );
+        let fresh: Vec<u8> = br#"{"v":1,"pos":{"tester/testhost/beta":1}}"#.to_vec();
+        let err = st.ack_cursor("sess-old", None, fresh).unwrap_err();
+        assert!(matches!(err, StoreError::StaleCursor(_)), "{err}");
+        let row = st
+            .registry
+            .restore("sess-old")
+            .unwrap()
+            .unwrap()
+            .state
+            .unwrap();
+        assert_eq!(
+            row.cursor_blob.as_deref(),
+            Some(retained.as_slice()),
+            "the retained checkpoint survives the stale write"
+        );
+        // Naming the retained blob as the base lands the recomputed one.
+        let merged: Vec<u8> =
+            br#"{"v":1,"pos":{"tester/testhost/alpha":3,"tester/testhost/beta":1}}"#.to_vec();
+        st.ack_cursor("sess-old", Some(retained.as_slice()), merged.clone())
+            .unwrap();
+        let row = st
+            .registry
+            .restore("sess-old")
+            .unwrap()
+            .unwrap()
+            .state
+            .unwrap();
+        assert_eq!(row.cursor_blob.as_deref(), Some(merged.as_slice()));
     }
 }

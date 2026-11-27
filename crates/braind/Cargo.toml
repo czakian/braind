@@ -14,6 +14,7 @@ brain-embed.workspace = true
 brain-search.workspace = true
 brain-store.workspace = true
 chrono.workspace = true
+prost = { version = "0.14", optional = true }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -21,7 +22,10 @@ sha2.workspace = true
 tempfile = "3"
 thiserror.workspace = true
 tokio.workspace = true
+tokio-stream = { version = "0.1", features = ["net"], optional = true }
 toml.workspace = true
+tonic = { version = "0.14", default-features = false, features = ["codegen", "router", "transport"], optional = true }
+tonic-prost = { version = "0.14", optional = true }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ulid.workspace = true
@@ -29,6 +33,16 @@ ulid.workspace = true
 [features]
 candle = ["brain-embed/candle"]
 cuda = ["brain-embed/cuda"]
+grpc = [
+    "dep:prost",
+    "dep:tokio-stream",
+    "dep:tonic",
+    "dep:tonic-prost",
+    "dep:tonic-prost-build",
+]
+
+[build-dependencies]
+tonic-prost-build = { version = "0.14", optional = true }
 
 [dev-dependencies]
 futures.workspace = true

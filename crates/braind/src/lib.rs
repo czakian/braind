@@ -7,6 +7,8 @@ pub mod bridge;
 pub mod client;
 pub mod config;
 pub mod corpus;
+#[cfg(feature = "grpc")]
+pub mod grpc;
 pub mod mcp;
 pub mod migrate;
 pub mod projection;

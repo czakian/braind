@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package braind.v1;
+
+// T0 spike surface (plan/braind-next item 3): ONE generic unary verb call
+// carrying the same JSON the MCP front-end carries, so this proves the
+// tools::dispatch seam and nothing else. The ratified contract (proto v1
+// record) wants 11 unary verb RPCs over this same args_json/result_json
+// shape plus one session stream — splitting this RPC per verb is T1 work,
+// deliberately not done here.
+message CallRequest {
+  // One of the 11 closed wire verbs (attach, think, learn, ...).
+  string verb = 1;
+  // The transport session whose default scope applies, as over /mcp.
+  // Provenance/routing metadata, never a credential.
+  string session_id = 2;
+  // The verb's arguments as JSON, decoded against the same
+  // deny_unknown_fields structs MCP uses. Empty means {}.
+  string args_json = 3;
+}
+
+message CallResponse {
+  // The verb's result as JSON — byte-for-byte the body /mcp returns.
+  string result_json = 1;
+  // Tool refusals ride here ({"error": ...}, is_error true), mirroring the
+  // MCP isError channel; transport failures are gRPC statuses instead.
+  bool is_error = 2;
+}
+
+service Braind {
+  rpc Call(CallRequest) returns (CallResponse);
+}

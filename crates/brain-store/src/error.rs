@@ -72,6 +72,17 @@ pub enum StoreError {
     #[error("event body is {bytes} bytes (at most {max})")]
     EventBodyTooLarge { bytes: usize, max: usize },
 
+    #[error(
+        "event identity conflict: event_id {event_id} and source_event_id {source_event_id} identify different events"
+    )]
+    EventKeyConflict {
+        event_id: String,
+        source_event_id: String,
+    },
+
+    #[error("invalid timestamp {0:?}: expected RFC 3339")]
+    InvalidTimestamp(String),
+
     #[error("status conflict on item {id}: expected {expected:?}, is {actual:?}")]
     StatusConflict {
         id: i64,

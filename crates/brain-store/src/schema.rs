@@ -58,10 +58,13 @@ const CATALOG_MIGRATIONS: &[Option<&str>] = &[None];
 /// space brain name itself is implicit, never a tag row. These tables
 /// are exact-plane state: they are NEVER projected into the semantic
 /// plane (no `projection_texts` entry, no `events` collection).
-/// `IF NOT EXISTS` throughout: this one text serves both fresh init
-/// and the v3→v4 migration step, and re-running it must be harmless.
+/// NO `IF NOT EXISTS`: this one text serves fresh init (empty database)
+/// and the v3→v4 migration, and a genuine v3 database has no bus
+/// objects at all — a pre-existing one is foreign to that schema, so
+/// creation failing loudly (and the migration transaction rolling
+/// back at v3) is the correct answer, never absorb-and-stamp.
 const BUS_DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS bus_events (
+CREATE TABLE bus_events (
   seq                INTEGER PRIMARY KEY AUTOINCREMENT,
   event_id           TEXT UNIQUE NOT NULL,
   source_event_id    TEXT UNIQUE,
@@ -74,11 +77,11 @@ CREATE TABLE IF NOT EXISTS bus_events (
   body               TEXT NOT NULL,
   created_at         TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_bus_class_seq ON bus_events(class, seq);
-CREATE INDEX IF NOT EXISTS idx_bus_recipient_seq ON bus_events(recipient_agent_id, seq);
-CREATE INDEX IF NOT EXISTS idx_bus_item ON bus_events(item_id);
+CREATE INDEX idx_bus_class_seq ON bus_events(class, seq);
+CREATE INDEX idx_bus_recipient_seq ON bus_events(recipient_agent_id, seq);
+CREATE INDEX idx_bus_item ON bus_events(item_id);
 
-CREATE TABLE IF NOT EXISTS bus_events_archive (
+CREATE TABLE bus_events_archive (
   seq                INTEGER PRIMARY KEY,
   event_id           TEXT UNIQUE NOT NULL,
   source_event_id    TEXT UNIQUE,
@@ -93,13 +96,13 @@ CREATE TABLE IF NOT EXISTS bus_events_archive (
   archived_at        TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS bus_event_tags (
+CREATE TABLE bus_event_tags (
   event_id TEXT NOT NULL,
   tag      TEXT NOT NULL,
   PRIMARY KEY (event_id, tag)
 );
 
-CREATE TABLE IF NOT EXISTS bus_acks (
+CREATE TABLE bus_acks (
   event_id TEXT NOT NULL,
   agent_id TEXT NOT NULL,
   state    TEXT NOT NULL CHECK (state IN ('presented','read')),
@@ -108,8 +111,8 @@ CREATE TABLE IF NOT EXISTS bus_acks (
 );
 
 -- Schema only here; outbox semantics belong to E3.
-CREATE TABLE IF NOT EXISTS bus_outbox (
-  source_event_id    TEXT PRIMARY KEY,
+CREATE TABLE bus_outbox (
+  source_event_id    TEXT PRIMARY KEY NOT NULL,
   target_brain       TEXT NOT NULL,
   class              TEXT NOT NULL
                      CHECK (class IN ('chat','blocker','owner_question','delegation','completion','presence_delta')),
@@ -309,6 +312,11 @@ struct DbSpec {
     migrations: &'static [Option<&'static str>],
     supported: i32,
     app_id: i32,
+    /// State databases self-describe in a `manifest` table whose
+    /// `schema_version` row must move WITH `user_version` in the
+    /// migration transaction — fresh and upgraded partitions answer
+    /// the same. The catalog has no manifest table.
+    stamp_manifest: bool,
 }
 
 const STATE_SPEC: DbSpec = DbSpec {
@@ -316,6 +324,7 @@ const STATE_SPEC: DbSpec = DbSpec {
     migrations: STATE_MIGRATIONS,
     supported: STATE_SCHEMA_VERSION,
     app_id: STATE_APP_ID,
+    stamp_manifest: true,
 };
 
 const CATALOG_SPEC: DbSpec = DbSpec {
@@ -323,6 +332,7 @@ const CATALOG_SPEC: DbSpec = DbSpec {
     migrations: CATALOG_MIGRATIONS,
     supported: CATALOG_SCHEMA_VERSION,
     app_id: CATALOG_APP_ID,
+    stamp_manifest: false,
 };
 
 fn ensure(conn: &Connection, path: &str, spec: &DbSpec, create_if_empty: bool) -> Result<()> {
@@ -331,6 +341,7 @@ fn ensure(conn: &Connection, path: &str, spec: &DbSpec, create_if_empty: bool) -
         migrations,
         supported,
         app_id,
+        stamp_manifest,
     } = *spec;
     let ddl = ddl_parts.join("\n");
     let found = user_version(conn)?;
@@ -370,8 +381,17 @@ fn ensure(conn: &Connection, path: &str, spec: &DbSpec, create_if_empty: bool) -
     };
     apply_pragmas(conn)?;
     for (v, step) in (found..supported).zip(steps) {
+        let manifest_stamp = if stamp_manifest {
+            format!(
+                "INSERT INTO manifest (key, value) VALUES ('schema_version', '{}') \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;\n",
+                v + 1
+            )
+        } else {
+            String::new()
+        };
         conn.execute_batch(&format!(
-            "BEGIN;\n{step}\nPRAGMA application_id = {app_id};\nPRAGMA user_version = {};\nCOMMIT;",
+            "BEGIN;\n{step}\n{manifest_stamp}PRAGMA application_id = {app_id};\nPRAGMA user_version = {};\nCOMMIT;",
             v + 1
         ))?;
     }
@@ -395,4 +415,132 @@ pub fn check_state(conn: &Connection, path: &str) -> Result<()> {
 /// initializing an empty file there is always correct.
 pub fn init_catalog(conn: &Connection, path: &str) -> Result<()> {
     ensure(conn, path, &CATALOG_SPEC, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A genuine v3 database: the historical state DDL only (no bus
+    /// objects — they did not exist), stamped owned at user_version 3,
+    /// with one manifest row and one ledger row to preserve.
+    fn genuine_v3(dir: &std::path::Path) -> (Connection, String) {
+        let path = dir.join("state.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(STATE_DDL).unwrap();
+        conn.pragma_update(None, "application_id", STATE_APP_ID)
+            .unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        conn.execute(
+            "INSERT INTO manifest (key, value) VALUES ('schema_version', '3')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items (id, item_type, title, created_at, updated_at) \
+             VALUES (1, 'task', 'survives', '2026-01-01', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        (conn, path.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn genuine_v3_migrates_to_v4_and_stamps_the_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, path) = genuine_v3(dir.path());
+        check_state(&conn, &path).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 4);
+        let manifest: String = conn
+            .query_row(
+                "SELECT value FROM manifest WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(manifest, "4", "manifest migrates with user_version");
+        let title: String = conn
+            .query_row("SELECT title FROM items WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "survives");
+        let bus: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'bus_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bus, 5);
+    }
+
+    // Review fix (5): a pre-existing bus object in a v3 database is
+    // foreign to that schema — refuse, stay at v3, keep the ledger.
+    #[test]
+    fn incompatible_preexisting_bus_object_refuses_at_v3() {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, path) = genuine_v3(dir.path());
+        conn.execute_batch("CREATE TABLE bus_acks (junk TEXT);")
+            .unwrap();
+        assert!(
+            check_state(&conn, &path).is_err(),
+            "must not stamp an incompatible partial schema v4"
+        );
+        assert_eq!(user_version(&conn).unwrap(), 3, "refusal leaves v3");
+        let manifest: String = conn
+            .query_row(
+                "SELECT value FROM manifest WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(manifest, "3");
+        let title: String = conn
+            .query_row("SELECT title FROM items WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "survives", "refusal preserves the ledger");
+        let junk_cols: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('bus_acks')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            junk_cols, 1,
+            "the foreign object is untouched, not absorbed"
+        );
+    }
+
+    // Review fix (8): the outbox idempotency key is a real key.
+    #[test]
+    fn outbox_source_event_id_is_not_null_and_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        init_state(&conn, &path.to_string_lossy()).unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO bus_outbox (target_brain, class, payload_json, created_at) \
+                 VALUES ('b', 'chat', '{}', '2026-01-01')",
+                [],
+            )
+            .is_err(),
+            "an unkeyed outbox row must refuse"
+        );
+        conn.execute(
+            "INSERT INTO bus_outbox (source_event_id, target_brain, class, payload_json, created_at) \
+             VALUES ('src-1', 'b', 'chat', '{}', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO bus_outbox (source_event_id, target_brain, class, payload_json, created_at) \
+                 VALUES ('src-1', 'b', 'chat', '{}', '2026-01-01')",
+                [],
+            )
+            .is_err(),
+            "a duplicate outbox key must refuse"
+        );
+    }
 }

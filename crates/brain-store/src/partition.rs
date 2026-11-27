@@ -1719,10 +1719,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("b");
         Partition::create(&path, &manifest("b")).unwrap();
-        // Rewind to the v2 shape: a span-less link index, stamped current.
+        // Rewind to the v2 shape: a span-less link index, stamped current,
+        // and NO bus tables — a genuine v2 database predates them, and the
+        // strict v3->v4 migration refuses pre-existing bus objects rather
+        // than absorbing them.
         let raw = Connection::open(path.join(STATE_DB)).unwrap();
         raw.execute_batch(
-            "DROP TABLE link_index;
+            "DROP TABLE bus_outbox; DROP TABLE bus_acks; DROP TABLE bus_event_tags;
+             DROP TABLE bus_events_archive; DROP TABLE bus_events;
+             DROP TABLE link_index;
              CREATE TABLE link_index (from_entity TEXT NOT NULL, rel TEXT NOT NULL,
                to_ref TEXT NOT NULL, PRIMARY KEY (from_entity, rel, to_ref));
              INSERT INTO link_index VALUES ('e1', 'cites', 'b:e0');

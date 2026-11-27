@@ -18,6 +18,14 @@ use crate::partition::Partition;
 /// The reserved ledger collection name.
 pub const ITEMS: &str = "items";
 
+/// The reserved bus pointer namespace (state schema v4): an event is
+/// `Pointer::Row { collection: "events", key: event_id }`, so no NEW
+/// collection may take the name. A pre-v4 partition that ALREADY
+/// declared `events` keeps it (see `declare`/`put`): its documents and
+/// their pointers are grandfathered, and same-key bus/document
+/// collisions refuse in both directions instead of redirecting.
+pub const EVENTS: &str = "events";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldKind {
@@ -146,11 +154,11 @@ pub fn valid_key(key: &str) -> bool {
 }
 
 fn check_collection_name(name: &str) -> Result<()> {
-    if !brain_core::name::valid_segment(name) || name == ITEMS {
+    if !brain_core::name::valid_segment(name) || name == ITEMS || name == EVENTS {
         return Err(StoreError::UnknownVocab {
             what: "collection",
             value: name.to_string(),
-            expected: "a name segment other than the reserved `items`",
+            expected: "a name segment other than the reserved `items` and `events`",
         });
     }
     Ok(())
@@ -391,7 +399,17 @@ impl Collections<'_> {
     /// schema is not edited in place (declare a new one; migrate by
     /// copy).
     pub fn declare(&self, name: &str, schema: &CollectionSchema, description: &str) -> Result<()> {
-        check_collection_name(name)?;
+        // Segment validity first; the RESERVED check runs after the
+        // existence check below, so a pre-v4 `events` declaration is
+        // grandfathered as AlreadyExists — never re-declared over, and
+        // never silently redirected to the bus.
+        if !brain_core::name::valid_segment(name) {
+            return Err(StoreError::UnknownVocab {
+                what: "collection",
+                value: name.to_string(),
+                expected: "a name segment other than the reserved `items` and `events`",
+            });
+        }
         schema.validate_shape()?;
         self.p.check_writable()?;
         let mut conn = self.p.conn();
@@ -406,6 +424,7 @@ impl Collections<'_> {
         if exists.is_some() {
             return Err(StoreError::AlreadyExists(format!("collection {name}")));
         }
+        check_collection_name(name)?;
         tx.execute(
             "INSERT INTO collections (name, schema, description, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -495,6 +514,26 @@ impl Collections<'_> {
         let text = serde_json::to_string(&body).map_err(|e| invalid_doc(e.to_string()))?;
         let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Grandfathered `events` collections (declared pre-v4) share a
+        // pointer namespace with the bus: a document may never take a
+        // live-or-archived event's key (the bus refuses the mirror).
+        if collection == EVENTS {
+            if let Ok(canon) = crate::bus::canonical_event_id(key) {
+                let bus_row: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM bus_events WHERE event_id = ?1 \
+                         UNION ALL SELECT 1 FROM bus_events_archive WHERE event_id = ?1 LIMIT 1",
+                        params![canon],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if bus_row.is_some() {
+                    return Err(StoreError::AlreadyExists(format!(
+                        "bus event {canon} (the event log holds this pointer)"
+                    )));
+                }
+            }
+        }
         tx.execute(
             "INSERT INTO documents (collection, key, body, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?4)

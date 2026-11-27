@@ -10,7 +10,8 @@
 //! semantics are E2, outbox writes/publisher are E3, rate caps,
 //! archive movement and resync are E4/E5.
 
-use chrono::Utc;
+use brain_core::BrainName;
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 
@@ -196,7 +197,36 @@ fn with_tags(conn: &Connection, mut ev: Event) -> Result<Event> {
     Ok(ev)
 }
 
+/// The canonical (uppercase Crockford) spelling of a 128-bit ULID, or
+/// `InvalidId`. Deliberately NOT `brain_core::pointer::valid_entity_id`:
+/// that is a legacy compatibility check accepting short fixture ids,
+/// while an event_id is frozen as a caller-supplied stable ULID. The
+/// u128 round-trip rejects 130-bit text spellings (`8…`, `Z…`) that
+/// overflow the value, and case variants collapse to ONE stored key —
+/// SQLite TEXT comparison is case-sensitive and must never see two.
+pub(crate) fn canonical_event_id(raw: &str) -> Result<String> {
+    let parsed: ulid::Ulid = raw
+        .parse()
+        .map_err(|_| StoreError::InvalidId(raw.to_string()))?;
+    let canon = parsed.to_string();
+    if !canon.eq_ignore_ascii_case(raw) {
+        return Err(StoreError::InvalidId(raw.to_string()));
+    }
+    Ok(canon)
+}
+
+/// Lookup-side canonicalization: a valid ULID in any case finds its
+/// canonical row; anything else simply cannot match a stored id.
+fn lookup_id(raw: &str) -> String {
+    canonical_event_id(raw).unwrap_or_else(|_| raw.to_string())
+}
+
 fn get_from(conn: &Connection, table: &str, event_id: &str) -> Result<Option<Event>> {
+    get_from_by(conn, table, "event_id", event_id)
+}
+
+/// `column` is a trusted literal (`event_id` / `source_event_id`).
+fn get_from_by(conn: &Connection, table: &str, column: &str, value: &str) -> Result<Option<Event>> {
     let archived_col = if table == "bus_events_archive" {
         ", archived_at"
     } else {
@@ -204,8 +234,8 @@ fn get_from(conn: &Connection, table: &str, event_id: &str) -> Result<Option<Eve
     };
     let ev = conn
         .query_row(
-            &format!("SELECT {EVENT_COLS}{archived_col} FROM {table} WHERE event_id = ?1"),
-            params![event_id],
+            &format!("SELECT {EVENT_COLS}{archived_col} FROM {table} WHERE {column} = ?1"),
+            params![value],
             |r| {
                 let archived_at = if archived_col.is_empty() {
                     None
@@ -219,6 +249,27 @@ fn get_from(conn: &Connection, table: &str, event_id: &str) -> Result<Option<Eve
     match ev {
         Some(ev) => Ok(Some(with_tags(conn, ev)?)),
         None => Ok(None),
+    }
+}
+
+/// One logical event keeps its identity across archival: BOTH identity
+/// keys resolve live-then-archive, always.
+fn get_any(conn: &Connection, event_id: &str) -> Result<Option<Event>> {
+    match get_from(conn, "bus_events", event_id)? {
+        Some(ev) => Ok(Some(ev)),
+        None => get_from(conn, "bus_events_archive", event_id),
+    }
+}
+
+fn get_by_source_any(conn: &Connection, source_event_id: &str) -> Result<Option<Event>> {
+    match get_from_by(conn, "bus_events", "source_event_id", source_event_id)? {
+        Some(ev) => Ok(Some(ev)),
+        None => get_from_by(
+            conn,
+            "bus_events_archive",
+            "source_event_id",
+            source_event_id,
+        ),
     }
 }
 
@@ -245,37 +296,81 @@ impl Bus<'_> {
                 max: EVENT_BODY_MAX,
             });
         }
-        if !brain_core::pointer::valid_entity_id(&new.event_id) {
-            return Err(StoreError::InvalidId(new.event_id.clone()));
+        let event_id = canonical_event_id(&new.event_id)?;
+        // Every stored timestamp must be interpretable by retention
+        // (E4): parse + normalize to UTC, or refuse before any write.
+        let created_at = match &new.created_at {
+            Some(s) => DateTime::parse_from_rfc3339(s)
+                .map_err(|_| StoreError::InvalidTimestamp(s.clone()))?
+                .with_timezone(&Utc)
+                .to_rfc3339(),
+            None => Utc::now().to_rfc3339(),
+        };
+        // Tags are brain/topic paths in the ONE namespace (the shared
+        // `BrainName` grammar item 25 subscriptions match against).
+        // The source partition's own name is implicit — never a row —
+        // and repeats dedupe. All validation precedes the transaction,
+        // so a refusal leaves zero event/tag rows.
+        let own_brain = self.p.manifest()?.brain;
+        let mut tags: Vec<String> = Vec::new();
+        for tag in &new.tags {
+            BrainName::parse(tag).map_err(|_| StoreError::UnknownVocab {
+                what: "event tag",
+                value: tag.clone(),
+                expected: "a brain/topic path (lowercase segments joined by /)",
+            })?;
+            if tag != own_brain.as_str() && !tags.contains(tag) {
+                tags.push(tag.clone());
+            }
         }
         self.p.check_writable()?;
-        let created_at = new
-            .created_at
-            .clone()
-            .unwrap_or_else(|| Utc::now().to_rfc3339());
         let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(existing) = get_from(&tx, "bus_events", &new.event_id)? {
-            return Ok(existing);
-        }
-        if let Some(src) = &new.source_event_id {
-            let by_src: Option<Event> = tx
-                .query_row(
-                    &format!("SELECT {EVENT_COLS} FROM bus_events WHERE source_event_id = ?1"),
-                    params![src],
-                    |r| row_to_event(r, None),
-                )
-                .optional()?;
-            if let Some(existing) = by_src {
-                return with_tags(&tx, existing);
+        // Resolve BOTH identity keys across live+archive in this one
+        // immediate transaction: the original is returned only when
+        // the keys identify ONE row; crossed keys (each naming a
+        // different event) refuse rather than alias the wrong event.
+        let by_id = get_any(&tx, &event_id)?;
+        let by_src = match &new.source_event_id {
+            Some(src) => get_by_source_any(&tx, src)?,
+            None => None,
+        };
+        match (by_id, by_src) {
+            (Some(a), Some(b)) if a.event_id != b.event_id => {
+                return Err(StoreError::EventKeyConflict {
+                    event_id,
+                    source_event_id: new
+                        .source_event_id
+                        .clone()
+                        .expect("by_src matched, so a source key was supplied"),
+                });
             }
+            (Some(existing), _) => return Ok(existing),
+            (None, Some(existing)) => return Ok(existing),
+            (None, None) => {}
+        }
+        // Pointer compatibility: a pre-v4 partition may hold a declared
+        // `events` collection whose documents already own
+        // `space:events:<key>` pointers. A bus event must never take
+        // one over (collections refuse the mirror direction).
+        let legacy_doc: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM documents WHERE collection = 'events' AND key = ?1 COLLATE NOCASE",
+                params![event_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if legacy_doc.is_some() {
+            return Err(StoreError::AlreadyExists(format!(
+                "events document {event_id} (a legacy `events` collection holds this pointer)"
+            )));
         }
         tx.execute(
             "INSERT INTO bus_events (event_id, source_event_id, class, agent_id, \
              recipient_agent_id, item_id, reply_to, body, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
-                new.event_id,
+                event_id,
                 new.source_event_id,
                 new.class.as_str(),
                 new.agent_id,
@@ -289,11 +384,11 @@ impl Bus<'_> {
         {
             let mut put =
                 tx.prepare("INSERT OR IGNORE INTO bus_event_tags (event_id, tag) VALUES (?1, ?2)")?;
-            for tag in &new.tags {
-                put.execute(params![new.event_id, tag])?;
+            for tag in &tags {
+                put.execute(params![event_id, tag])?;
             }
         }
-        let ev = get_from(&tx, "bus_events", &new.event_id)?
+        let ev = get_from(&tx, "bus_events", &event_id)?
             .expect("the row just inserted is readable in its own transaction");
         tx.commit()?;
         Ok(ev)
@@ -302,10 +397,7 @@ impl Bus<'_> {
     /// Fetch one event by id: the live log first, then the archive.
     pub fn get(&self, event_id: &str) -> Result<Option<Event>> {
         let conn = self.p.conn();
-        match get_from(&conn, "bus_events", event_id)? {
-            Some(ev) => Ok(Some(ev)),
-            None => get_from(&conn, "bus_events_archive", event_id),
-        }
+        get_any(&conn, &lookup_id(event_id))
     }
 
     /// Events with `seq > after_seq`, in per-source total order,
@@ -324,9 +416,12 @@ impl Bus<'_> {
     /// archived), 0 when the log is empty. Monotonic across archival.
     pub fn head_seq(&self) -> Result<i64> {
         let conn = self.p.conn();
+        // Indexed per-table maxima (each `MAX(seq)` walks its INTEGER
+        // PRIMARY KEY index one step), combined as scalars — a
+        // UNION ALL scan would grow with the permanent archive.
         Ok(conn.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM \
-             (SELECT seq FROM bus_events UNION ALL SELECT seq FROM bus_events_archive)",
+            "SELECT MAX(COALESCE((SELECT MAX(seq) FROM bus_events), 0), \
+                        COALESCE((SELECT MAX(seq) FROM bus_events_archive), 0))",
             [],
             |r| r.get(0),
         )?)
@@ -347,7 +442,12 @@ impl Bus<'_> {
         conn.execute(
             "INSERT OR IGNORE INTO bus_acks (event_id, agent_id, state, at) \
              VALUES (?1, ?2, ?3, ?4)",
-            params![event_id, agent_id, state.as_str(), Utc::now().to_rfc3339()],
+            params![
+                lookup_id(event_id),
+                agent_id,
+                state.as_str(),
+                Utc::now().to_rfc3339()
+            ],
         )?;
         Ok(())
     }
@@ -517,7 +617,7 @@ mod tests {
         let (_d, p) = partition();
         let mut seqs = Vec::new();
         for i in 0..7u32 {
-            let id = format!("01M8D000000000000000000{i:04}");
+            let id = format!("01M8D00000000000000000{i:04}");
             let ev = p
                 .bus()
                 .append(&NewEvent::new(id, EventClass::Chat, format!("m{i}")))
@@ -562,6 +662,7 @@ mod tests {
         raw.execute_batch(
             "DROP TABLE bus_outbox; DROP TABLE bus_acks; DROP TABLE bus_event_tags; \
              DROP TABLE bus_events_archive; DROP TABLE bus_events; \
+             UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
              PRAGMA user_version = 3;",
         )
         .unwrap();
@@ -574,6 +675,17 @@ mod tests {
             .unwrap();
         assert_eq!(version, schema::STATE_SCHEMA_VERSION);
         assert_eq!(version, 4);
+        // The manifest self-description migrates in the same transaction:
+        // fresh and upgraded partitions answer schema version alike.
+        let manifest_version: String = p
+            .conn()
+            .query_row(
+                "SELECT value FROM manifest WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(manifest_version, "4");
         assert_eq!(p.ledger().get(item.id).unwrap().item.title, "survives");
         assert_eq!(p.bus().count().unwrap(), 0);
         assert_eq!(p.bus().head_seq().unwrap(), 0);
@@ -653,5 +765,304 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 2, "one row per (event, agent, state)");
+    }
+
+    /// Move one live row to the archive preserving its seq (what E4
+    /// will do; raw SQL here because movement is out of E1 scope).
+    fn archive(p: &Partition, event_id: &str) {
+        let conn = p.conn();
+        conn.execute(
+            "INSERT INTO bus_events_archive (seq, event_id, source_event_id, class, agent_id, \
+             recipient_agent_id, item_id, reply_to, body, created_at, archived_at) \
+             SELECT seq, event_id, source_event_id, class, agent_id, recipient_agent_id, \
+             item_id, reply_to, body, created_at, '2026-02-01T00:00:00Z' \
+             FROM bus_events WHERE event_id = ?1",
+            params![event_id],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM bus_events WHERE event_id = ?1",
+            params![event_id],
+        )
+        .unwrap();
+    }
+
+    // Review fix (1): a retry resolves BOTH keys across live+archive;
+    // an archived original is returned unchanged, never shadowed by a
+    // fresh live row under the same pointer.
+    #[test]
+    fn retry_after_archive_returns_the_original() {
+        let (_d, p) = partition();
+        let mut orig = NewEvent::new(E1, EventClass::Chat, "original");
+        orig.source_event_id = Some("src-1".into());
+        orig.tags = vec!["topic/build".into()];
+        let a = p.bus().append(&orig).unwrap();
+        archive(&p, E1);
+
+        let mut retry_id = NewEvent::new(E1, EventClass::Blocker, "rewritten");
+        retry_id.tags = vec!["topic/other".into()];
+        let again = p.bus().append(&retry_id).unwrap();
+        assert_eq!(again.seq, a.seq);
+        assert_eq!(again.body, "original");
+        assert_eq!(again.tags, ["topic/build"]);
+        assert!(again.archived_at.is_some());
+        assert_eq!(p.bus().count().unwrap(), 0, "no shadowing live row");
+        assert_eq!(p.bus().head_seq().unwrap(), a.seq);
+
+        let mut retry_src = NewEvent::new(E2, EventClass::Blocker, "rewritten");
+        retry_src.source_event_id = Some("src-1".into());
+        let again = p.bus().append(&retry_src).unwrap();
+        assert_eq!(again.event_id, E1, "source retry is one logical event");
+        assert_eq!(again.body, "original");
+        assert_eq!(p.bus().count().unwrap(), 0);
+        assert_eq!(p.bus().head_seq().unwrap(), a.seq);
+    }
+
+    // Review fix (1): keys identifying DIFFERENT rows refuse, writing
+    // nothing — no caller can mark the wrong event as its own.
+    #[test]
+    fn crossed_identity_keys_refuse() {
+        let (_d, p) = partition();
+        let mut a = NewEvent::new(E1, EventClass::Chat, "a");
+        a.source_event_id = Some("src-1".into());
+        p.bus().append(&a).unwrap();
+        let mut b = NewEvent::new(E2, EventClass::Chat, "b");
+        b.source_event_id = Some("src-2".into());
+        p.bus().append(&b).unwrap();
+
+        let mut crossed = NewEvent::new(E1, EventClass::Chat, "crossed");
+        crossed.source_event_id = Some("src-2".into());
+        let err = p.bus().append(&crossed).unwrap_err();
+        assert!(
+            matches!(err, StoreError::EventKeyConflict { .. }),
+            "crossed keys refuse: {err}"
+        );
+        assert_eq!(p.bus().count().unwrap(), 2);
+        assert_eq!(p.bus().get(E1).unwrap().unwrap().body, "a");
+        // A crossed pair spanning live/archive refuses the same way.
+        archive(&p, E2);
+        let err = p.bus().append(&crossed).unwrap_err();
+        assert!(matches!(err, StoreError::EventKeyConflict { .. }), "{err}");
+    }
+
+    // Review fix (3): event_id is a canonical 128-bit ULID for storage
+    // and lookup; the legacy pointer validator is untouched.
+    #[test]
+    fn event_id_must_be_a_canonical_ulid() {
+        let (_d, p) = partition();
+        for bad in [
+            "x",                           // too short
+            "not_a_ulid",                  // legacy-shaped, not a ULID
+            "01M8D00000000000000000E1",    // 24 chars
+            "01M8D00000000000000000000E1", // 27 chars
+            "01M8D0000000000000000000I1",  // I not in Crockford alphabet
+            "01M8D0000000000000000000L1",  // L likewise
+            "01M8D0000000000000000000O1",  // O likewise
+            "01M8D0000000000000000000U1",  // U likewise
+            "80000000000000000000000000",  // overflows 128 bits
+            "ZZZZZZZZZZZZZZZZZZZZZZZZZZ",  // overflows 128 bits
+        ] {
+            let err = p
+                .bus()
+                .append(&NewEvent::new(bad, EventClass::Chat, "x"))
+                .unwrap_err();
+            assert!(
+                matches!(err, StoreError::InvalidId(_)),
+                "{bad:?} must refuse as InvalidId, got {err}"
+            );
+        }
+        assert_eq!(p.bus().count().unwrap(), 0);
+
+        // Lowercase input is the same ULID: stored + returned canonical.
+        let lower = E1.to_lowercase();
+        let ev = p
+            .bus()
+            .append(&NewEvent::new(lower.clone(), EventClass::Chat, "canon"))
+            .unwrap();
+        assert_eq!(ev.event_id, E1);
+        let again = p
+            .bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "rewritten"))
+            .unwrap();
+        assert_eq!(again, ev, "case variants cannot occupy separate rows");
+        assert_eq!(p.bus().get(&lower).unwrap().unwrap(), ev);
+        assert_eq!(p.bus().count().unwrap(), 1);
+    }
+
+    // Review fix (4): tags are brain/topic paths in the ONE namespace;
+    // the source partition's own name is implicit, never a row.
+    #[test]
+    fn tags_are_validated_and_the_own_brain_name_is_omitted() {
+        let (_d, p) = partition();
+        for bad in [
+            "",
+            "Has Space",
+            "Upper/Case",
+            "/lead",
+            "trail/",
+            "a//b",
+            "dot.dot",
+        ] {
+            let mut ev = NewEvent::new(E1, EventClass::Chat, "x");
+            ev.tags = vec!["topic/build".into(), bad.into()];
+            assert!(p.bus().append(&ev).is_err(), "tag {bad:?} must refuse");
+        }
+        // Rejection is atomic: no event row, no tag rows, head unmoved.
+        assert_eq!(p.bus().count().unwrap(), 0);
+        assert_eq!(p.bus().head_seq().unwrap(), 0);
+        let tag_rows: i64 = p
+            .conn()
+            .query_row("SELECT COUNT(*) FROM bus_event_tags", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tag_rows, 0);
+
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "x");
+        ev.tags = vec![
+            "space".into(), // the source partition itself: implicit
+            "topic/build".into(),
+            "topic/build".into(), // a repeated valid topic dedupes
+            "other-brain".into(),
+        ];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "topic/build"]);
+    }
+
+    // Review fix (6): a supplied created_at is parsed + normalized to
+    // UTC; a malformed one refuses and leaves the log unchanged.
+    #[test]
+    fn created_at_is_parsed_and_normalized_to_utc() {
+        let (_d, p) = partition();
+        let mut bad = NewEvent::new(E1, EventClass::Chat, "x");
+        bad.created_at = Some("yesterday-ish".into());
+        assert!(p.bus().append(&bad).is_err());
+        assert_eq!(p.bus().count().unwrap(), 0);
+        assert_eq!(p.bus().head_seq().unwrap(), 0);
+
+        let mut offset = NewEvent::new(E1, EventClass::Chat, "x");
+        offset.created_at = Some("2026-01-01T03:00:00+03:00".into());
+        let ev = p.bus().append(&offset).unwrap();
+        assert_eq!(ev.created_at, "2026-01-01T00:00:00+00:00");
+        // The default stays now() (RFC 3339, parseable).
+        let now = p
+            .bus()
+            .append(&NewEvent::new(E2, EventClass::Chat, "y"))
+            .unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(&now.created_at).is_ok());
+    }
+
+    // Review fix (7): after the highest live row is archived, the head
+    // still reports it and the next append orders after it.
+    #[test]
+    fn head_and_next_append_after_archiving_the_highest_row() {
+        let (_d, p) = partition();
+        p.bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "one"))
+            .unwrap();
+        let top = p
+            .bus()
+            .append(&NewEvent::new(E2, EventClass::Chat, "two"))
+            .unwrap();
+        archive(&p, E2);
+        assert_eq!(p.bus().head_seq().unwrap(), top.seq);
+        let next = p
+            .bus()
+            .append(&NewEvent::new(E3, EventClass::Chat, "three"))
+            .unwrap();
+        assert_eq!(next.seq, top.seq + 1, "append-after-archive orders last");
+        assert_eq!(p.bus().head_seq().unwrap(), next.seq);
+    }
+
+    // Review fix (2): `events` is reserved for NEW collections, while a
+    // v3 partition's already-declared `events` collection keeps its
+    // documents and pointers; neither side can create a same-key
+    // collision with the other.
+    #[test]
+    fn events_collection_is_reserved_but_legacy_documents_survive() {
+        use crate::collections::{CollectionSchema, FieldKind, FieldSpec};
+        let schema = CollectionSchema {
+            fields: vec![FieldSpec {
+                name: "note".into(),
+                kind: FieldKind::Text,
+                required: false,
+                indexed: false,
+                project: true,
+            }],
+        };
+
+        // Fresh partition: declaring `events` refuses.
+        let (_d, fresh) = partition();
+        assert!(
+            fresh.collections().declare("events", &schema, "").is_err(),
+            "`events` is the bus pointer namespace now"
+        );
+
+        // Legacy v3 shape: an `events` collection + a document whose key
+        // is a valid ULID, rewound to user_version/manifest 3.
+        let (dir, p) = partition();
+        let path = dir.path().join("b");
+        {
+            let conn = p.conn();
+            conn.execute(
+                "INSERT INTO collections (name, schema, description, created_at) \
+                 VALUES ('events', ?1, 'legacy', '2026-01-01T00:00:00Z')",
+                params![serde_json::to_string(&schema).unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO documents (collection, key, body, created_at, updated_at) \
+                 VALUES ('events', ?1, '{\"note\":\"legacy doc\"}', \
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![E1],
+            )
+            .unwrap();
+        }
+        drop(p);
+        let raw = Connection::open(path.join("state.sqlite")).unwrap();
+        raw.execute_batch(
+            "DROP TABLE bus_outbox; DROP TABLE bus_acks; DROP TABLE bus_event_tags; \
+             DROP TABLE bus_events_archive; DROP TABLE bus_events; \
+             UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        drop(raw);
+
+        let p = Partition::open(&path).unwrap();
+        // The legacy document survives migration with its data intact…
+        let doc = p.collections().get("events", E1).unwrap().unwrap();
+        assert_eq!(doc.body["note"], "legacy doc");
+        // …its declaration is grandfathered (re-declare is AlreadyExists,
+        // not a redirect), and ordinary legacy writes keep working.
+        let err = p.collections().declare("events", &schema, "").unwrap_err();
+        assert!(matches!(err, StoreError::AlreadyExists(_)), "{err}");
+        p.collections()
+            .put("events", "plain-key", serde_json::json!({"note": "ok"}))
+            .unwrap();
+
+        // Bus side: an event may not take the document's pointer.
+        assert!(p
+            .bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "bus"))
+            .is_err());
+        assert_eq!(p.bus().count().unwrap(), 0);
+        // Document side: a document may not take a live event's pointer.
+        p.bus()
+            .append(&NewEvent::new(E2, EventClass::Chat, "bus"))
+            .unwrap();
+        assert!(p
+            .collections()
+            .put("events", E2, serde_json::json!({"note": "steal"}))
+            .is_err());
+        assert!(p.collections().get("events", E2).unwrap().is_none());
+        // …nor an archived event's pointer (case-insensitively).
+        archive(&p, E2);
+        assert!(p
+            .collections()
+            .put(
+                "events",
+                &E2.to_lowercase(),
+                serde_json::json!({"note": "steal"})
+            )
+            .is_err());
     }
 }

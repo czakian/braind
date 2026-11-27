@@ -5,6 +5,15 @@
 # Run by the root install.sh with --agents, or on its own. Idempotent.
 #
 #   clients/review/install.sh [--prefix <dir>] [--dry-run]
+#                             [--harnesses <claude,codex,agy>|--print-harnesses]
+#
+# A harness counts as present only on evidence the global-AGENTS installer
+# cannot create: its skill directory already exists, or its home holds
+# files beyond the AGENTS.md/CLAUDE.md links that installer manages.
+# --print-harnesses prints that determination (comma list, possibly
+# empty) and exits; the root installer takes it BEFORE running the
+# AGENTS step and passes it back via --harnesses, so the preview and the
+# real run always target the same set.
 #
 #   ~/.agents/review              -> this directory (runner, reviewers.toml, reviewer-prompt.md)
 #   ~/.agents/skills/<skill>      -> skills/<skill>
@@ -20,12 +29,16 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PREFIX="$HOME/.local" DRY=0
+PREFIX="$HOME/.local" DRY=0 PRINT_HARNESSES=0 HARNESSES_SET=0 HARNESSES_CSV=
 while [ $# -gt 0 ]; do
   case "$1" in
-    --prefix) PREFIX="$2"; shift 2 ;;
+    --prefix) [ $# -ge 2 ] || { echo "review install: --prefix needs a dir" >&2; exit 2; }
+              PREFIX="$2"; shift 2 ;;
+    --harnesses) [ $# -ge 2 ] || { echo "review install: --harnesses needs a list (possibly empty)" >&2; exit 2; }
+              HARNESSES_SET=1; HARNESSES_CSV="$2"; shift 2 ;;
+    --print-harnesses) PRINT_HARNESSES=1; shift ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) echo "review install: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -33,9 +46,70 @@ done
 AGENTS="$HOME/.agents"
 SKILLS=(agent-review codex-review claude-review gemini-review muse-review)
 RETIRED=(argon-review)
-# harness home : skill directory inside it
-HARNESSES=("$HOME/.claude:$HOME/.claude/skills" "$HOME/.codex:$HOME/.codex/skills"
-           "$HOME/.gemini:$HOME/.gemini/config/skills")
+# name : harness home : skill directory inside it
+HARNESSES=("claude:$HOME/.claude:$HOME/.claude/skills" "codex:$HOME/.codex:$HOME/.codex/skills"
+           "agy:$HOME/.gemini:$HOME/.gemini/config/skills")
+
+# Entries the global-AGENTS installer (clients/agents) may create in a
+# harness home; anything else is evidence the harness itself lives there.
+agents_managed_name() {  # <harness> <entry basename>
+  case "$2" in .braind-link-*) return 0 ;; esac
+  case "$1:$2" in
+    claude:CLAUDE.md|claude:CLAUDE.md.bak-braind|claude:skills) return 0 ;;
+    codex:AGENTS.md|codex:AGENTS.md.bak-braind|codex:skills) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+harness_present() {  # <name> <home> <skill dir>
+  local name="$1" home="$2" dir="$3" entry base
+  [ -d "$dir" ] && return 0   # the AGENTS installer never creates skills/
+  [ -d "$home" ] || return 1
+  if [ "$name" = agy ]; then
+    # agy's agents-managed file sits one level down, in ~/.gemini/config.
+    while IFS= read -r entry; do
+      [ -n "$entry" ] || continue
+      [ "${entry##*/}" = config ] && [ -d "$entry" ] || return 0
+    done <<EOF
+$(find "$home" -mindepth 1 -maxdepth 1 -print 2>/dev/null)
+EOF
+    [ -d "$home/config" ] || return 1
+    while IFS= read -r entry; do
+      [ -n "$entry" ] || continue
+      base="${entry##*/}"
+      case "$base" in AGENTS.md|AGENTS.md.bak-braind|skills|.braind-link-*) ;;
+        *) return 0 ;; esac
+    done <<EOF
+$(find "$home/config" -mindepth 1 -maxdepth 1 -print 2>/dev/null)
+EOF
+    return 1
+  fi
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    agents_managed_name "$name" "${entry##*/}" || return 0
+  done <<EOF
+$(find "$home" -mindepth 1 -maxdepth 1 -print 2>/dev/null)
+EOF
+  return 1
+}
+detect_harnesses() {
+  local h rest out=
+  for h in "${HARNESSES[@]}"; do
+    rest="${h#*:}"
+    if harness_present "${h%%:*}" "${rest%%:*}" "${rest#*:}"; then
+      out="${out:+$out,}${h%%:*}"
+    fi
+  done
+  printf '%s\n' "$out"
+}
+if [ "$PRINT_HARNESSES" = 1 ]; then detect_harnesses; exit 0; fi
+if [ "$HARNESSES_SET" = 1 ]; then
+  TARGETS=",$HARNESSES_CSV,"
+  check_csv="${HARNESSES_CSV//claude/}"; check_csv="${check_csv//codex/}"; check_csv="${check_csv//agy/}"
+  case "$check_csv" in *[!,]*) echo "review install: --harnesses must be a comma list of claude,codex,agy" >&2; exit 2 ;; esac
+else
+  TARGETS=",$(detect_harnesses),"
+fi
+harness_selected() { case "$TARGETS" in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 
 say() { printf '\033[1m[review install]\033[0m %s\n' "$*"; }
 FAILED=0
@@ -62,7 +136,7 @@ unlink_retired() {  # unlink_retired <path>
 link "$ROOT" "$AGENTS/review"
 for s in "${RETIRED[@]}"; do
   for h in "${HARNESSES[@]}"; do
-    dir="${h#*:}"
+    rest="${h#*:}"; dir="${rest#*:}"
     unlink_retired "$dir/$s"
   done
   unlink_retired "$AGENTS/skills/$s"
@@ -70,8 +144,8 @@ done
 for s in "${SKILLS[@]}"; do
   link "$ROOT/skills/$s" "$AGENTS/skills/$s"
   for h in "${HARNESSES[@]}"; do
-    home="${h%%:*}" dir="${h#*:}"
-    [ -d "$home" ] || continue   # that harness is not installed here
+    rest="${h#*:}"; dir="${rest#*:}"
+    harness_selected "${h%%:*}" || continue   # that harness is not installed here
     link "$AGENTS/skills/$s" "$dir/$s"
   done
 done

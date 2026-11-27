@@ -120,6 +120,49 @@ say() { printf '\033[1m[braind install]\033[0m %s\n' "$*"; }
 die() { echo "install: $*" >&2; exit 1; }
 run() { if [ "$DRY" = 1 ]; then echo "  would run: $*"; else "$@"; fi; }
 
+# Muse registration helpers, defined early so a conflicting registration
+# can be preflighted before any instruction file changes (see below).
+# The default daemon registers as `brains`; a side-by-side daemon
+# (--name braind-v1) registers under its own name.
+MUSE_BRAINS_NAME=brains
+[ "$NAME" = braind ] || MUSE_BRAINS_NAME="$NAME"
+muse_state() {  # muse_state <name> <envkey-or-empty> <command> [args...] -> absent|same|different
+  muse mcp list --user --json 2>/dev/null | python3 -c '
+import json, sys
+name, envkey, command, args = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+try:
+    servers = json.load(sys.stdin).get("servers", [])
+except Exception:
+    print("absent"); raise SystemExit
+for s in servers:
+    if s.get("name") == name:
+        same = s.get("command") == command and (s.get("args") or []) == args
+        if envkey:
+            same = same and envkey in (s.get("env") or {})
+        print("same" if same else "different")
+        raise SystemExit
+print("absent")
+' "$@"
+}
+register_muse() {  # register_muse <name> <env-or-empty> <command> [args...]
+  local name="$1" envkv="$2"; shift 2
+  local add=(muse mcp add "$name" --user)
+  [ -n "$envkv" ] && add+=(-e "$envkv")
+  add+=(-- "$@")
+  if [ "$DRY" = 1 ]; then echo "  would run: ${add[*]}"; return; fi
+  case "$(muse_state "$name" "${envkv%%=*}" "$@")" in
+    same) say "muse: $name already registered" ;;
+    absent) run "${add[@]}" ;;
+    different)
+      if [ "$REPLACE" = 1 ]; then
+        run muse mcp remove "$name" --user
+        run "${add[@]}"
+      else
+        die "muse: an MCP server named $name already exists with a different command. Rerun with --replace to replace it."
+      fi ;;
+  esac
+}
+
 # --- refuse to clobber what this installer did not create ---------------
 if [ -e "$BIN/$NAME" ] && [ ! -e "$BIN_MARKER" ] && [ "$REPLACE" = 0 ]; then
   die "$BIN/$NAME exists and was not installed by this script (another braind?). Pick another --name, or pass --replace."
@@ -159,6 +202,37 @@ if [ "$GPU" = auto ] && command -v nvcc >/dev/null && command -v nvidia-smi >/de
 fi
 say "plan: $NAME → $BIN/$NAME, home $HOME_DIR, port $PORT, features $FEATURES"
 [ "$DRY" = 1 ] && say "dry run — nothing will change"
+
+# --- downstream preflight, BEFORE the AGENTS step writes anything --------
+# The reviewer skills' harness set is snapshotted now, while no harness
+# directory in $HOME can have been created by this run's AGENTS step, and
+# the same set is handed to the reviewer install later — so a dry run
+# previews exactly the links a real run makes. Predictable downstream
+# refusals (a conflicting reviewer destination, a differing Muse MCP
+# registration) also fail here, before global instructions change or
+# Cargo runs. (The Muse probe runs the real CLI, so it is skipped in a
+# dry run, where nothing is at risk.)
+REVIEW_HARNESSES=
+if [ "$AGENTS" = 1 ]; then
+  REVIEW_HARNESSES="$("$REPO_ROOT/clients/review/install.sh" --print-harnesses)" \
+    || die "cannot determine which harnesses the reviewer skills should target"
+  if [ "$DRY" = 0 ]; then
+    if ! review_preflight="$("$REPO_ROOT/clients/review/install.sh" --prefix "$PREFIX" \
+          --dry-run --harnesses "$REVIEW_HARNESSES" 2>&1)"; then
+      printf '%s\n' "$review_preflight" >&2
+      die "the reviewer skill install would refuse (above); nothing has been changed yet"
+    fi
+  fi
+fi
+if [ "$DRY" = 0 ] && command -v muse >/dev/null && [ "$REPLACE" = 0 ]; then
+  if [ "$(muse_state "$MUSE_BRAINS_NAME" BRAIND_HOME "$BIN/$NAME" connect)" = different ]; then
+    die "muse: an MCP server named $MUSE_BRAINS_NAME already exists with a different command. Rerun with --replace to replace it."
+  fi
+  if command -v uvx >/dev/null \
+     && [ "$(muse_state serena "" uvx --from git+https://github.com/oraios/serena serena start-mcp-server)" = different ]; then
+    die "muse: an MCP server named serena already exists with a different command. Rerun with --replace to replace it."
+  fi
+fi
 
 # --- global AGENTS.md: every run, before the build so a refusal (an
 # unmanaged instruction file) fails fast with nothing half-installed. Not
@@ -253,9 +327,9 @@ fi
 
 if [ "$AGENTS" = 1 ]; then
   if [ "$DRY" = 1 ]; then
-    "$REPO_ROOT/clients/review/install.sh" --prefix "$PREFIX" --dry-run
+    "$REPO_ROOT/clients/review/install.sh" --prefix "$PREFIX" --dry-run --harnesses "$REVIEW_HARNESSES"
   else
-    "$REPO_ROOT/clients/review/install.sh" --prefix "$PREFIX"
+    "$REPO_ROOT/clients/review/install.sh" --prefix "$PREFIX" --harnesses "$REVIEW_HARNESSES"
   fi
 fi
 
@@ -268,44 +342,7 @@ fi
 # side-by-side daemon (--name braind-v1) registers under its own name so it
 # never clobbers the main registration. Serena is daemon-independent: the
 # same `uvx ... serena start-mcp-server` Claude's plugin runs.
-MUSE_BRAINS_NAME=brains
-[ "$NAME" = braind ] || MUSE_BRAINS_NAME="$NAME"
-muse_state() {  # muse_state <name> <envkey-or-empty> <command> [args...] -> absent|same|different
-  muse mcp list --user --json 2>/dev/null | python3 -c '
-import json, sys
-name, envkey, command, args = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
-try:
-    servers = json.load(sys.stdin).get("servers", [])
-except Exception:
-    print("absent"); raise SystemExit
-for s in servers:
-    if s.get("name") == name:
-        same = s.get("command") == command and (s.get("args") or []) == args
-        if envkey:
-            same = same and envkey in (s.get("env") or {})
-        print("same" if same else "different")
-        raise SystemExit
-print("absent")
-' "$@"
-}
-register_muse() {  # register_muse <name> <env-or-empty> <command> [args...]
-  local name="$1" envkv="$2"; shift 2
-  local add=(muse mcp add "$name" --user)
-  [ -n "$envkv" ] && add+=(-e "$envkv")
-  add+=(-- "$@")
-  if [ "$DRY" = 1 ]; then echo "  would run: ${add[*]}"; return; fi
-  case "$(muse_state "$name" "${envkv%%=*}" "$@")" in
-    same) say "muse: $name already registered" ;;
-    absent) run "${add[@]}" ;;
-    different)
-      if [ "$REPLACE" = 1 ]; then
-        run muse mcp remove "$name" --user
-        run "${add[@]}"
-      else
-        die "muse: an MCP server named $name already exists with a different command. Rerun with --replace to replace it."
-      fi ;;
-  esac
-}
+# (Helpers are defined near the top, for the preflight there.)
 if command -v muse >/dev/null; then
   register_muse "$MUSE_BRAINS_NAME" "BRAIND_HOME=$HOME_DIR" "$BIN/$NAME" connect
   if command -v uvx >/dev/null; then

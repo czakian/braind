@@ -1,20 +1,47 @@
 #!/usr/bin/env bash
-# Scratch-HOME proofs for clients/agents/install.sh. Never touches the
-# real HOME: every run overrides HOME to a fresh mktemp directory.
+# Scratch-HOME proofs for clients/agents/install.sh (and the harness
+# detection of clients/review/install.sh). Never touches the real HOME:
+# one checked scratch root is allocated before any fixture command and
+# every home, log, stub and temporary source lives beneath it; the root
+# is removed on exit. A failed allocation exits before the installer or
+# any fixture path is touched.
 #   clients/agents/test_install.sh
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL="$ROOT/install.sh"
+REVIEW="$ROOT/../review/install.sh"
 SRC="$ROOT/../../AGENTS.md"
+
+# --- the one checked scratch allocation, before anything else --------------
+SCRATCH="$(mktemp -d)" || { echo "test: cannot allocate scratch root" >&2; exit 1; }
+case "$SCRATCH" in /*) ;; *) echo "test: scratch root not absolute: $SCRATCH" >&2; exit 1 ;; esac
+[ -d "$SCRATCH" ] || { echo "test: scratch root missing: $SCRATCH" >&2; exit 1; }
+trap 'rm -rf -- "$SCRATCH"' EXIT
+
 PASS=0 FAIL=0
 ok()   { PASS=$((PASS+1)); echo "ok   - $1"; }
 bad()  { FAIL=$((FAIL+1)); echo "FAIL - $1" >&2; }
 check(){ if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (got [$2] want [$3])"; fi; }
+check_ne(){ if [ "$2" != "$3" ]; then ok "$1"; else bad "$1 (got [$2], wanted anything else)"; fi; }
 
+NEWHOME=
+mkhome() { # mkhome <name> -> $NEWHOME under the scratch root
+  mkdir -p -- "$SCRATCH/$1" || { echo "test: cannot create home $1" >&2; exit 1; }
+  NEWHOME="$SCRATCH/$1"
+}
 run_in() { # run_in <home> [args...] -> echoes exit code, output to $home.out
   local home="$1"; shift
   HOME="$home" "$INSTALL" "$@" >"$home.out" 2>&1; echo $?
+}
+run_stubbed() { # run_stubbed <home> <stubdir> [args...]
+  local home="$1" stub="$2"; shift 2
+  PATH="$stub:$PATH" HOME="$home" "$INSTALL" "$@" >"$home.out" 2>&1; echo $?
+}
+fail_stub() { # fail_stub <command> -> $STUBDIR with that command exiting 1
+  STUBDIR="$SCRATCH/stub-$1"
+  mkdir -p -- "$STUBDIR" || exit 1
+  printf '#!/bin/sh\nexit 1\n' >"$STUBDIR/$1" && chmod +x "$STUBDIR/$1" || exit 1
 }
 links_ok() { # links_ok <home> -> 0 iff all three links point at the stable file
   local home="$1" stable="$1/.agents/AGENTS.md" p
@@ -22,26 +49,40 @@ links_ok() { # links_ok <home> -> 0 iff all three links point at the stable file
     [ -L "$home/$p" ] && [ "$(readlink "$home/$p")" = "$stable" ] || return 1
   done
 }
+SRC_DIGEST="$(sha256sum "$SRC" | cut -d' ' -f1)"
+NEWSRC="$SCRATCH/new-source.md"; { cat "$SRC"; echo "<!-- v2 -->"; } >"$NEWSRC"
+
+# --- scratch allocation failure exits before any fixture runs ----------------
+if [ -z "${BRAIND_AGENTS_TEST_NESTED:-}" ]; then
+  fail_stub mktemp
+  nested_out="$(BRAIND_AGENTS_TEST_NESTED=1 PATH="$STUBDIR:$PATH" bash "$ROOT/test_install.sh" 2>&1)"
+  nested_rc=$?
+  check_ne "scratch alloc failure: suite exits nonzero" "$nested_rc" 0
+  case "$nested_out" in *"ok   -"*) bad "scratch alloc failure: no fixture ran" ;;
+    *) ok "scratch alloc failure: no fixture ran" ;; esac
+fi
 
 # --- fresh install + idempotent rerun ---------------------------------------
-H="$(mktemp -d)"
+mkhome fresh; H="$NEWHOME"
 check "fresh: exit 0" "$(run_in "$H")" 0
 cmp -s "$H/.agents/AGENTS.md" "$SRC" && ok "fresh: stable byte-identical" || bad "fresh: stable byte-identical"
 links_ok "$H" && ok "fresh: three symlinks" || bad "fresh: three symlinks"
 [ -f "$H/.agents/.AGENTS.md.braind-agents" ] && ok "fresh: marker written" || bad "fresh: marker written"
+check "fresh: marker holds the source digest" "$(cat "$H/.agents/.AGENTS.md.braind-agents")" "$SRC_DIGEST"
 check "rerun: exit 0" "$(run_in "$H")" 0
 cmp -s "$H/.agents/AGENTS.md" "$SRC" && ok "rerun: stable unchanged" || bad "rerun: stable unchanged"
 [ ! -e "$H/.agents/AGENTS.md.bak-braind" ] && ok "rerun: no backup on no-op" || bad "rerun: no backup on no-op"
 
 # --- existing correct layout is adopted --------------------------------------
-H2="$(mktemp -d)"; mkdir -p "$H2/.agents" "$H2/.claude" "$H2/.codex" "$H2/.gemini/config"
+mkhome adopt; H2="$NEWHOME"; mkdir -p "$H2/.agents" "$H2/.claude" "$H2/.codex" "$H2/.gemini/config"
 cp "$SRC" "$H2/.agents/AGENTS.md"
 for p in ".claude/CLAUDE.md" ".codex/AGENTS.md" ".gemini/config/AGENTS.md"; do ln -s "$H2/.agents/AGENTS.md" "$H2/$p"; done
 check "adopt: exit 0 without marker" "$(run_in "$H2")" 0
 links_ok "$H2" && ok "adopt: links kept" || bad "adopt: links kept"
+[ -f "$H2/.agents/.AGENTS.md.braind-agents" ] && ok "adopt: adoption recorded in marker" || bad "adopt: adoption recorded in marker"
 
 # --- edited unmanaged stable: refused, then --replace + backup ---------------
-H3="$(mktemp -d)"; mkdir -p "$H3/.agents"; echo "my own instructions" >"$H3/.agents/AGENTS.md"
+mkhome unmanaged; H3="$NEWHOME"; mkdir -p "$H3/.agents"; echo "my own instructions" >"$H3/.agents/AGENTS.md"
 rc="$(run_in "$H3")"; check "unmanaged: refused" "$rc" 1
 check "unmanaged: file untouched" "$(cat "$H3/.agents/AGENTS.md")" "my own instructions"
 rc="$(run_in "$H3" --replace)"; check "unmanaged --replace: exit 0" "$rc" 0
@@ -55,12 +96,13 @@ rc="$(run_in "$H3" --replace)"; check "backup-once: second replace ok" "$rc" 0
 check "backup-once: first backup preserved" "$(cat "$H3/.agents/AGENTS.md.bak-braind")" "my own instructions"
 
 # --- wrong-target symlink + regular file at a link path -----------------------
-H4="$(mktemp -d)"; mkdir -p "$H4/.codex" "$H4/.claude"
+mkhome links; H4="$NEWHOME"; mkdir -p "$H4/.codex" "$H4/.claude"
 echo other >"$H4/other.md"; ln -s "$H4/other.md" "$H4/.codex/AGENTS.md"
 rc="$(run_in "$H4")"; check "wrong symlink: refused" "$rc" 1
 [ ! -e "$H4/.agents/AGENTS.md" ] && ok "wrong symlink: preflight wrote nothing" || bad "wrong symlink: preflight wrote nothing"
 rc="$(run_in "$H4" --replace)"; check "wrong symlink --replace: exit 0" "$rc" 0
 links_ok "$H4" && ok "wrong symlink --replace: repointed" || bad "wrong symlink --replace: repointed"
+check "wrong symlink --replace: target file untouched" "$(cat "$H4/other.md")" "other"
 rm "$H4/.claude/CLAUDE.md"; echo "claude local" >"$H4/.claude/CLAUDE.md"
 rc="$(run_in "$H4")"; check "regular file at link: refused" "$rc" 1
 rc="$(run_in "$H4" --replace)"; check "regular file --replace: exit 0" "$rc" 0
@@ -68,12 +110,12 @@ check "regular file --replace: backed up" "$(cat "$H4/.claude/CLAUDE.md.bak-brai
 links_ok "$H4" && ok "regular file --replace: linked" || bad "regular file --replace: linked"
 
 # --- dry-run writes nothing -----------------------------------------------------
-H5="$(mktemp -d)"
+mkhome dry; H5="$NEWHOME"
 rc="$(run_in "$H5" --dry-run)"; check "dry-run: exit 0" "$rc" 0
 [ -z "$(find "$H5" -mindepth 1 -print -quit)" ] && ok "dry-run: home still empty" || bad "dry-run: home still empty"
 
 # --- uninstall: owned links + pristine stable go; edited stable stays ---------
-H6="$(mktemp -d)"; run_in "$H6" >/dev/null
+mkhome uninstall; H6="$NEWHOME"; run_in "$H6" >/dev/null
 echo foreign >"$H6/foreign.md"; rm "$H6/.codex/AGENTS.md"; ln -s "$H6/foreign.md" "$H6/.codex/AGENTS.md"
 rc="$(run_in "$H6" --uninstall --dry-run)"; check "uninstall dry-run: exit 0" "$rc" 0
 links_ok "$H6" || ok "uninstall dry-run: foreign link counts as not-ours"
@@ -82,17 +124,184 @@ rc="$(run_in "$H6" --uninstall)"; check "uninstall: exit 0" "$rc" 0
 [ ! -e "$H6/.claude/CLAUDE.md" ] && [ ! -L "$H6/.claude/CLAUDE.md" ] && ok "uninstall: owned link removed" || bad "uninstall: owned link removed"
 [ -L "$H6/.codex/AGENTS.md" ] && ok "uninstall: foreign link kept" || bad "uninstall: foreign link kept"
 [ ! -e "$H6/.agents/AGENTS.md" ] && ok "uninstall: pristine stable removed" || bad "uninstall: pristine stable removed"
-H7="$(mktemp -d)"; run_in "$H7" >/dev/null; echo "user edit" >>"$H7/.agents/AGENTS.md"
+mkhome uninstall-edited; H7="$NEWHOME"; run_in "$H7" >/dev/null; echo "user edit" >>"$H7/.agents/AGENTS.md"
 rc="$(run_in "$H7" --uninstall)"; check "uninstall edited: exit 0" "$rc" 0
 [ -f "$H7/.agents/AGENTS.md" ] && ok "uninstall edited: stable kept" || bad "uninstall edited: stable kept"
 [ ! -L "$H7/.claude/CLAUDE.md" ] && ok "uninstall edited: links still removed" || bad "uninstall edited: links still removed"
 
 # --- managed update: a new source replaces an old install without --replace ---
-H8="$(mktemp -d)"; run_in "$H8" >/dev/null
-NEWSRC="$(mktemp)"; { cat "$SRC"; echo "<!-- v2 -->"; } >"$NEWSRC"
-rc="$(HOME="$H8" "$INSTALL" --source "$NEWSRC" >/dev/null 2>&1; echo $?)"
+mkhome update; H8="$NEWHOME"; run_in "$H8" >/dev/null
+rc="$(HOME="$H8" "$INSTALL" --source "$NEWSRC" >"$H8.out" 2>&1; echo $?)"
 check "managed update: exit 0 without --replace" "$rc" 0
 cmp -s "$H8/.agents/AGENTS.md" "$NEWSRC" && ok "managed update: new bytes in place" || bad "managed update: new bytes in place"
 
+# --- staged stable replace: mktemp/cp/chmod/mv failure keeps old file+marker --
+setup_managed() { # setup_managed <name> -> $NEWHOME installed, backup present
+  mkhome "$1"; run_in "$NEWHOME" >/dev/null
+  cp "$NEWHOME/.agents/AGENTS.md" "$NEWHOME/.agents/AGENTS.md.bak-braind"
+}
+for cmd in mktemp cp chmod mv; do
+  setup_managed "fail-$cmd"; FH="$NEWHOME"; fail_stub "$cmd"
+  rc="$(run_stubbed "$FH" "$STUBDIR" --source "$NEWSRC")"
+  check_ne "stable $cmd failure: exit nonzero" "$rc" 0
+  cmp -s "$FH/.agents/AGENTS.md" "$SRC" && ok "stable $cmd failure: old stable survives" || bad "stable $cmd failure: old stable survives"
+  check "stable $cmd failure: old marker survives" "$(cat "$FH/.agents/.AGENTS.md.braind-agents")" "$SRC_DIGEST"
+  [ -z "$(find "$FH/.agents" -name '.AGENTS.md.braind-*' ! -name '.AGENTS.md.braind-agents' -print -quit)" ] \
+    && ok "stable $cmd failure: no staged temp left" || bad "stable $cmd failure: no staged temp left"
+done
+
+# --- late link failure reports failure, not success -----------------------------
+mkhome late-link; LH="$NEWHOME"; fail_stub ln
+rc="$(run_stubbed "$LH" "$STUBDIR")"; check_ne "link ln failure: exit nonzero" "$rc" 0
+
+# --- uninstall before adoption: pre-existing correct links are NOT owned ------
+mkhome preexisting; PH="$NEWHOME"; mkdir -p "$PH/.agents" "$PH/.claude" "$PH/.codex" "$PH/.gemini/config"
+cp "$SRC" "$PH/.agents/AGENTS.md"
+ln -s "$PH//.agents/./AGENTS.md" "$PH/.claude/CLAUDE.md"
+ln -s "../.agents/AGENTS.md" "$PH/.codex/AGENTS.md"
+ln -s "../../.agents/AGENTS.md" "$PH/.gemini/config/AGENTS.md"
+rc="$(run_in "$PH" --uninstall)"; check "pre-adoption uninstall: exit 0" "$rc" 0
+[ -L "$PH/.claude/CLAUDE.md" ] && [ -L "$PH/.codex/AGENTS.md" ] && [ -L "$PH/.gemini/config/AGENTS.md" ] \
+  && ok "pre-adoption uninstall: all links kept" || bad "pre-adoption uninstall: all links kept"
+[ -f "$PH/.agents/AGENTS.md" ] && ok "pre-adoption uninstall: stable kept" || bad "pre-adoption uninstall: stable kept"
+# Equivalent spellings (relative, //, ./) resolve to the stable file: adopted
+# without --replace, link texts left as they were.
+rc="$(run_in "$PH")"; check "equivalent-spelling links: adopted without --replace" "$rc" 0
+check "equivalent-spelling links: relative text kept" "$(readlink "$PH/.codex/AGENTS.md")" "../.agents/AGENTS.md"
+[ -f "$PH/.agents/.AGENTS.md.braind-agents" ] && ok "equivalent-spelling links: adoption recorded" || bad "equivalent-spelling links: adoption recorded"
+rc="$(run_in "$PH" --uninstall)"; check "post-adoption uninstall: exit 0" "$rc" 0
+[ ! -L "$PH/.claude/CLAUDE.md" ] && [ ! -L "$PH/.codex/AGENTS.md" ] && [ ! -L "$PH/.gemini/config/AGENTS.md" ] \
+  && ok "post-adoption uninstall: resolved links removed" || bad "post-adoption uninstall: resolved links removed"
+[ ! -e "$PH/.agents/AGENTS.md" ] && ok "post-adoption uninstall: stable removed" || bad "post-adoption uninstall: stable removed"
+
+# --- marker aliases never truncate another file; bad markers authorize nothing
+mkhome marker-symlink; MH="$NEWHOME"; run_in "$MH" >/dev/null
+echo "victim bytes" >"$MH/victim.md"; rm "$MH/.agents/.AGENTS.md.braind-agents"
+ln -s "$MH/victim.md" "$MH/.agents/.AGENTS.md.braind-agents"
+rc="$(run_in "$MH" --source "$NEWSRC")"; check_ne "marker symlink: install refused" "$rc" 0
+check "marker symlink: victim unchanged" "$(cat "$MH/victim.md")" "victim bytes"
+cmp -s "$MH/.agents/AGENTS.md" "$SRC" && ok "marker symlink: stable unchanged" || bad "marker symlink: stable unchanged"
+
+mkhome marker-hardlink; MH2="$NEWHOME"; run_in "$MH2" >/dev/null
+cp "$MH2/.agents/.AGENTS.md.braind-agents" "$MH2/other-name"
+rm "$MH2/.agents/.AGENTS.md.braind-agents"; ln "$MH2/other-name" "$MH2/.agents/.AGENTS.md.braind-agents"
+rc="$(run_in "$MH2" --source "$NEWSRC")"; check_ne "marker hardlink: install refused" "$rc" 0
+check "marker hardlink: other name unchanged" "$(cat "$MH2/other-name")" "$SRC_DIGEST"
+cmp -s "$MH2/.agents/AGENTS.md" "$SRC" && ok "marker hardlink: stable unchanged" || bad "marker hardlink: stable unchanged"
+
+mkhome marker-empty; MH3="$NEWHOME"; run_in "$MH3" >/dev/null
+: >"$MH3/.agents/.AGENTS.md.braind-agents"
+rc="$(run_in "$MH3" --uninstall)"; check "empty marker uninstall: exit 0" "$rc" 0
+[ -f "$MH3/.agents/AGENTS.md" ] && ok "empty marker uninstall: stable kept" || bad "empty marker uninstall: stable kept"
+[ -L "$MH3/.claude/CLAUDE.md" ] && ok "empty marker uninstall: links kept (not owned)" || bad "empty marker uninstall: links kept (not owned)"
+
+mkhome hash-fail; HH="$NEWHOME"; run_in "$HH" >/dev/null; fail_stub sha256sum
+run_stubbed "$HH" "$STUBDIR" --uninstall >/dev/null
+[ -f "$HH/.agents/AGENTS.md" ] && ok "hash failure uninstall: stable NOT deleted" || bad "hash failure uninstall: stable NOT deleted"
+[ -f "$HH/.agents/.AGENTS.md.braind-agents" ] && ok "hash failure uninstall: marker kept" || bad "hash failure uninstall: marker kept"
+
+# --- destination types + parent paths are preflighted before any write -------
+mkhome dir-at-link; DH="$NEWHOME"; mkdir -p "$DH/.codex/AGENTS.md"
+echo sentinel >"$DH/.codex/AGENTS.md/AGENTS.md"
+rc="$(run_in "$DH" --replace)"; check_ne "directory at link path: refused even with --replace" "$rc" 0
+check "directory at link path: child untouched" "$(cat "$DH/.codex/AGENTS.md/AGENTS.md")" "sentinel"
+[ -d "$DH/.codex/AGENTS.md" ] && ok "directory at link path: still a directory" || bad "directory at link path: still a directory"
+[ ! -e "$DH/.agents/AGENTS.md" ] && ok "directory at link path: preflight wrote nothing" || bad "directory at link path: preflight wrote nothing"
+
+mkhome obstructed-parent; OH="$NEWHOME"; mkdir -p "$OH/.gemini"; echo blocker >"$OH/.gemini/config"
+rc="$(run_in "$OH")"; check_ne "obstructed final parent: refused" "$rc" 0
+[ ! -e "$OH/.agents/AGENTS.md" ] && [ ! -e "$OH/.claude" ] \
+  && ok "obstructed final parent: preflight wrote nothing" || bad "obstructed final parent: preflight wrote nothing"
+
+mkhome dir-at-stable; SH="$NEWHOME"; mkdir -p "$SH/.agents/AGENTS.md"
+rc="$(run_in "$SH" --replace)"; check_ne "directory at stable path: refused even with --replace" "$rc" 0
+[ -d "$SH/.agents/AGENTS.md" ] && ok "directory at stable path: still a directory" || bad "directory at stable path: still a directory"
+
+mkhome stable-symlink; SSH="$NEWHOME"; mkdir -p "$SSH/.agents"
+echo "elsewhere" >"$SSH/elsewhere.md"; ln -s "$SSH/elsewhere.md" "$SSH/.agents/AGENTS.md"
+rc="$(run_in "$SSH")"; check "symlink at stable: refused" "$rc" 1
+rc="$(run_in "$SSH" --replace)"; check "symlink at stable --replace: exit 0" "$rc" 0
+cmp -s "$SSH/.agents/AGENTS.md" "$SRC" && [ ! -L "$SSH/.agents/AGENTS.md" ] \
+  && ok "symlink at stable --replace: regular stable installed" || bad "symlink at stable --replace: regular stable installed"
+check "symlink at stable --replace: old target untouched" "$(cat "$SSH/elsewhere.md")" "elsewhere"
+
+# --- backups: staged+verified, never overwrite, unusable entries refuse ------
+mkhome backup-dir; BH="$NEWHOME"; mkdir -p "$BH/.agents/AGENTS.md.bak-braind"
+echo "my own instructions" >"$BH/.agents/AGENTS.md"
+rc="$(run_in "$BH" --replace)"; check_ne "directory at backup path: refused" "$rc" 0
+check "directory at backup path: stable untouched" "$(cat "$BH/.agents/AGENTS.md")" "my own instructions"
+
+mkhome backup-dangling; BH2="$NEWHOME"; mkdir -p "$BH2/.agents"
+echo "my own instructions" >"$BH2/.agents/AGENTS.md"
+ln -s "$BH2/no-such-target" "$BH2/.agents/AGENTS.md.bak-braind"
+rc="$(run_in "$BH2" --replace)"; check_ne "dangling symlink at backup path: refused" "$rc" 0
+check "dangling backup: stable untouched" "$(cat "$BH2/.agents/AGENTS.md")" "my own instructions"
+
+mkhome backup-interrupted; BH3="$NEWHOME"; mkdir -p "$BH3/.agents"
+echo "my own instructions" >"$BH3/.agents/AGENTS.md"; fail_stub cp
+rc="$(run_stubbed "$BH3" "$STUBDIR" --replace)"
+check_ne "interrupted backup: first attempt fails" "$rc" 0
+check "interrupted backup: stable untouched" "$(cat "$BH3/.agents/AGENTS.md")" "my own instructions"
+[ ! -e "$BH3/.agents/AGENTS.md.bak-braind" ] && [ ! -L "$BH3/.agents/AGENTS.md.bak-braind" ] \
+  && ok "interrupted backup: no partial backup published" || bad "interrupted backup: no partial backup published"
+rc="$(run_in "$BH3" --replace)"; check "interrupted backup: retry succeeds" "$rc" 0
+check "interrupted backup: retry backup complete" "$(cat "$BH3/.agents/AGENTS.md.bak-braind")" "my own instructions"
+
+# --- HOME validation and resolution ---------------------------------------------
+rc="$(HOME= "$INSTALL" --dry-run >"$SCRATCH/empty-home.out" 2>&1; echo $?)"
+check_ne "empty HOME: refused" "$rc" 0
+rc="$(env -u HOME "$INSTALL" --dry-run >"$SCRATCH/unset-home.out" 2>&1; echo $?)"
+check_ne "unset HOME: refused" "$rc" 0
+rc="$(cd "$SCRATCH" && HOME=relhome "$INSTALL" >"$SCRATCH/rel-home.out" 2>&1; echo $?)"
+check "relative HOME: resolved against cwd, exit 0" "$rc" 0
+check "relative HOME: link target is the resolved absolute stable" \
+  "$(readlink "$SCRATCH/relhome/.codex/AGENTS.md")" "$SCRATCH/relhome/.agents/AGENTS.md"
+cmp -s "$SCRATCH/relhome/.agents/AGENTS.md" "$SRC" && ok "relative HOME: stable installed" || bad "relative HOME: stable installed"
+
+mkhome "home with spaces"; SPH="$NEWHOME"
+check "HOME with spaces: exit 0" "$(run_in "$SPH")" 0
+links_ok "$SPH" && ok "HOME with spaces: links correct" || bad "HOME with spaces: links correct"
+
+# --- exact-destination replacement + unsupported marker node -------------------
+mkhome link-to-dir; LDH="$NEWHOME"; mkdir -p "$LDH/.codex" "$LDH/somedir"
+echo keepme >"$LDH/somedir/AGENTS.md"; ln -s "$LDH/somedir" "$LDH/.codex/AGENTS.md"
+rc="$(run_in "$LDH" --replace)"; check "symlink-to-dir at link --replace: exit 0" "$rc" 0
+check "symlink-to-dir at link: directory child untouched" "$(cat "$LDH/somedir/AGENTS.md")" "keepme"
+links_ok "$LDH" && ok "symlink-to-dir at link: exact path repointed" || bad "symlink-to-dir at link: exact path repointed"
+
+mkhome stable-link-to-dir; SDH="$NEWHOME"; mkdir -p "$SDH/.agents" "$SDH/stabledir"
+echo keepme >"$SDH/stabledir/AGENTS.md"; ln -s "$SDH/stabledir" "$SDH/.agents/AGENTS.md"
+rc="$(run_in "$SDH" --replace)"; check "symlink-to-dir at stable --replace: exit 0" "$rc" 0
+check "symlink-to-dir at stable: directory child untouched" "$(cat "$SDH/stabledir/AGENTS.md")" "keepme"
+cmp -s "$SDH/.agents/AGENTS.md" "$SRC" && [ ! -L "$SDH/.agents/AGENTS.md" ] \
+  && ok "symlink-to-dir at stable: regular stable at exact path" || bad "symlink-to-dir at stable: regular stable at exact path"
+[ -z "$(find "$SDH/stabledir" ! -name AGENTS.md -mindepth 1 -print -quit)" ] \
+  && ok "symlink-to-dir at stable: nothing staged into directory" || bad "symlink-to-dir at stable: nothing staged into directory"
+
+mkhome marker-dir; MDH="$NEWHOME"; run_in "$MDH" >/dev/null
+rm "$MDH/.agents/.AGENTS.md.braind-agents"; mkdir "$MDH/.agents/.AGENTS.md.braind-agents"
+rc="$(run_in "$MDH")"; check_ne "directory at marker: install refused" "$rc" 0
+rc="$(run_in "$MDH" --uninstall)"; check "directory at marker uninstall: exit 0" "$rc" 0
+[ -f "$MDH/.agents/AGENTS.md" ] && [ -L "$MDH/.claude/CLAUDE.md" ] \
+  && ok "directory at marker uninstall: everything kept" || bad "directory at marker uninstall: everything kept"
+
+# --- reviewer harness detection is independent of agents-created dirs ---------
+mkhome review-detect; RH="$NEWHOME"; run_in "$RH" >/dev/null   # creates all 3 harness dirs
+found="$(HOME="$RH" "$REVIEW" --print-harnesses 2>"$RH.review.err")"; rc=$?
+check "review --print-harnesses: exit 0" "$rc" 0
+check "review detection: agents-created dirs alone prove nothing" "$found" ""
+mkdir -p "$RH/.codex/skills"; echo '{}' >"$RH/.claude/settings.json"
+found="$(HOME="$RH" "$REVIEW" --print-harnesses 2>/dev/null)"
+check "review detection: foreign harness state detected" "$found" "claude,codex"
+rout="$(HOME="$RH" "$REVIEW" --prefix "$RH/prefix" --dry-run --harnesses "" 2>&1)"
+case "$rout" in *".claude/skills"*|*".codex/skills"*|*".gemini/config/skills"*) bad "review --harnesses '': no harness links planned" ;;
+  *) ok "review --harnesses '': no harness links planned" ;; esac
+rout="$(HOME="$RH" "$REVIEW" --prefix "$RH/prefix" --dry-run --harnesses claude 2>&1)"
+case "$rout" in *".claude/skills/agent-review"*) ok "review --harnesses claude: claude links planned" ;;
+  *) bad "review --harnesses claude: claude links planned" ;; esac
+case "$rout" in *".codex/skills/agent-review"*) bad "review --harnesses claude: codex links not planned" ;;
+  *) ok "review --harnesses claude: codex links not planned" ;; esac
+
 echo "---"; echo "pass=$PASS fail=$FAIL"
 [ "$FAIL" = 0 ]
+

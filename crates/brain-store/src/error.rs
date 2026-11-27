@@ -93,6 +93,14 @@ pub enum StoreError {
         candidates: Vec<String>,
     },
 
+    #[error(
+        "source name for partition {path} cannot be tied to its lexical catalog spelling \
+         (the caller's path traverses to a different directory than the lexical `..` \
+         resolution, e.g. through a symlink); open with Partition::open_in under a known \
+         brains root or call set_source_name before a tagged bus append"
+    )]
+    UntiedSourceName { path: String },
+
     #[error("status conflict on item {id}: expected {expected:?}, is {actual:?}")]
     StatusConflict {
         id: i64,

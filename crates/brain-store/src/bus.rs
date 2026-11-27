@@ -334,11 +334,13 @@ impl Bus<'_> {
         //
         // Filtering needs the source name, so a TAGGED append on a
         // handle whose source is ambiguous (plain `open` under
-        // several plausible brains roots) fails closed here —
+        // several plausible brains roots) or untied (the lexical
+        // spelling designates a different directory than the
+        // caller's path traverses to) fails closed here —
         // `source_name()` refuses rather than silently dropping a
-        // routing tag that merely spells like the wrong root's
-        // source. An untagged append stores no tag rows and needs
-        // no source, so it proceeds on such a handle.
+        // routing tag that merely spells like the wrong root's (or
+        // the other directory's) source. An untagged append stores
+        // no tag rows and needs no source, so it proceeds.
         for tag in &new.tags {
             BrainName::parse(tag).map_err(|_| StoreError::UnknownVocab {
                 what: "event tag",
@@ -530,6 +532,16 @@ mod tests {
     const E1: &str = "01M8D0000000000000000000E1";
     const E2: &str = "01M8D0000000000000000000E2";
     const E3: &str = "01M8D0000000000000000000E3";
+
+    // Changing cwd is process-global: every cwd test serializes on
+    // this one lock and restores through the guard, even on panic.
+    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct CwdGuard(std::path::PathBuf);
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
 
     // (a) round-trip across drop+reopen; seq strictly increasing.
     #[test]
@@ -1531,16 +1543,6 @@ mod tests {
     // and an untagged append still works on the ambiguous handle.
     #[test]
     fn relative_and_dotdot_spellings_of_literal_brains_partition_stay_ambiguous() {
-        // Changing cwd is process-global: serialize this test and
-        // always restore, even on panic.
-        static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        struct CwdGuard(std::path::PathBuf);
-        impl Drop for CwdGuard {
-            fn drop(&mut self) {
-                let _ = std::env::set_current_dir(&self.0);
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let brains = dir.path().join("brains");
         let mut m = manifest();
@@ -1648,6 +1650,132 @@ mod tests {
         ];
         let stored = p.bus().append(&ev).unwrap();
         assert_eq!(stored.tags, ["other-brain", "space"]);
+        assert_eq!(p.bus().count().unwrap(), 1);
+        drop(p);
+
+        // Turn-7 (2): the same partition opened RELATIVE from inside
+        // the symlinked root. `current_dir()` reports the physical
+        // target (`store`), so the anchored path shows no `brains`
+        // segment and the stale manifest depth would recover only
+        // `space` — dropping the valid `space` routing tag. The
+        // relative spelling `team/space` is a competing, fuller
+        // candidate that cannot be tied down from the physical cwd,
+        // so the tagged append must fail closed until named.
+        let _lock = CWD_LOCK.lock().unwrap();
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(dir.path().join("brains")).unwrap();
+        let p = Partition::open(std::path::Path::new("team/space")).unwrap();
+        assert_eq!(p.bus().count().unwrap(), 1, "same database as the alias");
+        let err = p.source_name().unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                StoreError::AmbiguousSourceName { candidates, .. }
+                    if candidates == &["team/space".to_string(), "space".to_string()]
+            ),
+            "relative open inside a symlinked root must not bind the stale tail: {err}"
+        );
+        let mut ev = NewEvent::new(E2, EventClass::Chat, "tagged from inside alias");
+        ev.tags = vec![
+            "space".into(),
+            "team/space".into(),
+            "tester/testhost/team/space".into(),
+            "other-brain".into(),
+        ];
+        let err = p.bus().append(&ev).unwrap_err();
+        assert!(
+            matches!(err, StoreError::AmbiguousSourceName { .. }),
+            "tagged append must fail closed, not drop `space`: {err}"
+        );
+        assert_eq!(p.bus().count().unwrap(), 1, "zero rows on refusal");
+        assert!(p.bus().get(E2).unwrap().is_none());
+        let untagged = p
+            .bus()
+            .append(&NewEvent::new(E2, EventClass::Chat, "untagged"))
+            .unwrap();
+        assert!(untagged.tags.is_empty());
+        p.set_source_name(BrainName::parse("team/space").unwrap());
+        let mut ev = NewEvent::new(E3, EventClass::Chat, "named");
+        ev.tags = vec![
+            "space".into(),
+            "team/space".into(),
+            "tester/testhost/team/space".into(),
+            "other-brain".into(),
+        ];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+    }
+
+    // Turn-7 (1): a symlink followed by `..` designates, by OS
+    // traversal, a DIFFERENT directory than the lexical pop.
+    // `brains/link/../space` (link → `vault/sub`) means
+    // `vault/space`, never the lexical `brains/space`. Partition
+    // I/O must reach only the designated partition; the lexical
+    // catalog name `space` belongs to the OTHER partition, so it
+    // cannot be tied to the opened directory and tagged appends
+    // fail closed until the source is named. A missing
+    // intermediate still fails instead of resolving lexically.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_dotdot_opens_designated_partition_not_lexical_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let brains = dir.path().join("brains");
+        let vault = dir.path().join("vault");
+        let wrong = Partition::create(&brains.join("space"), &manifest()).unwrap();
+        drop(wrong);
+        let designated = Partition::create(&vault.join("space"), &manifest()).unwrap();
+        drop(designated);
+        std::fs::create_dir_all(vault.join("sub")).unwrap();
+        std::os::unix::fs::symlink(vault.join("sub"), brains.join("link")).unwrap();
+
+        // A missing intermediate is ENOENT by traversal; the
+        // lexical `brains/space` partition must not be opened.
+        let missing = brains.join("absent").join("..").join("space");
+        let err = Partition::open(&missing).unwrap_err();
+        assert!(
+            matches!(err, StoreError::NotAPartition(_)),
+            "missing intermediate must fail: {err}"
+        );
+
+        let p = Partition::open(&brains.join("link").join("..").join("space")).unwrap();
+        p.bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "designated"))
+            .unwrap();
+        assert_eq!(p.bus().count().unwrap(), 1);
+        assert!(
+            p.source_name().is_err(),
+            "the lexical `space` names the other partition and must not bind"
+        );
+        let mut ev = NewEvent::new(E2, EventClass::Chat, "tagged");
+        ev.tags = vec![
+            "space".into(),
+            "tester/testhost/space".into(),
+            "other-brain".into(),
+        ];
+        assert!(
+            p.bus().append(&ev).is_err(),
+            "untied source must fail closed on a tagged append"
+        );
+        assert_eq!(p.bus().count().unwrap(), 1, "zero rows on refusal");
+        assert!(p.bus().get(E2).unwrap().is_none());
+
+        p.set_source_name(BrainName::parse("space").unwrap());
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain"]);
+        drop(p);
+
+        // Every append reached only the designated partition.
+        let designated = Partition::open(&vault.join("space")).unwrap();
+        assert_eq!(designated.bus().count().unwrap(), 2);
+        assert_eq!(
+            designated.bus().get(E1).unwrap().unwrap().body,
+            "designated"
+        );
+        assert!(designated.bus().get(E2).unwrap().is_some());
+        drop(designated);
+        let wrong = Partition::open(&brains.join("space")).unwrap();
+        assert_eq!(wrong.bus().count().unwrap(), 0);
+        assert!(wrong.bus().get(E1).unwrap().is_none());
     }
 
     // Turn-5/6, the review's ordinary-directory case: with an

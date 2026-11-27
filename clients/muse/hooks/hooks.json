@@ -1,31 +1,43 @@
 {
-  "description": "braind Muse hooks — merge this \"hooks\" object into Muse settings (~/.config/muse/settings.json for every repo, or the project's settings) to wire them; clients/muse/install.sh --hooks does the merge. Muse reads hooks from settings, not from a hooks.json file; this file is the snippet. Paths assume the braind checkout stays put; point them at your checkout. Event and payload shapes were verified against Muse 1.4.25 by fired probes (SessionStart additionalContext delivered; Stop decision:block re-enters the main model, additionalContext unsupported there; Pre/PostCompact observe-only; PostToolUse tool_input.path; PreToolUse subagent_spawn).",
+  "description": "braind Muse hooks \u2014 merge this \"hooks\" object into Muse settings (~/.config/muse/settings.json) to wire them; clients/muse/install.sh --hooks does the merge safely (exact managed identities only, shell-quoted absolute paths, atomic write, original backup preserved; --uninstall-hooks removes only managed entries). The PostToolUse rustfmt-on-write entry is global dev tooling and is installed ONLY with --hooks --rustfmt-hook, never by --hooks alone. $BRAIND_REPO in a command names the braind checkout root; the installer replaces it with the shell-quoted absolute script path \u2014 shell-quote it yourself if merging by hand (checkout paths may contain spaces/$/quotes). Muse reads hooks from settings, not from a hooks.json file; this file is the snippet. Event and payload shapes verified against Muse 1.4.25 by fired probes (SessionStart additionalContext delivered; Stop decision:block re-enters the main model but concatenates replies, so the Stop sweep self-scopes to braind-work sessions without user restrictions; Pre/PostCompact observe-only).",
   "hooks": {
     "SessionStart": [
       {
         "hooks": [
-          { "type": "command", "command": "\"$BRAIND_REPO/clients/muse/hooks/scripts/braind-session-start.sh\"" }
+          {
+            "type": "command",
+            "command": "\"$BRAIND_REPO/clients/muse/hooks/scripts/braind-session-start.sh\""
+          }
         ]
       }
     ],
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "\"$BRAIND_REPO/clients/muse/hooks/scripts/braind-stop-sweep.sh\"" }
+          {
+            "type": "command",
+            "command": "\"$BRAIND_REPO/clients/muse/hooks/scripts/braind-stop-sweep.sh\""
+          }
         ]
       }
     ],
     "PreCompact": [
       {
         "hooks": [
-          { "type": "command", "command": "\"$BRAIND_REPO/clients/muse/hooks/scripts/braind-compact-observe.sh\"" }
+          {
+            "type": "command",
+            "command": "\"$BRAIND_REPO/clients/muse/hooks/scripts/braind-compact-observe.sh\""
+          }
         ]
       }
     ],
     "PostCompact": [
       {
         "hooks": [
-          { "type": "command", "command": "\"$BRAIND_REPO/clients/muse/hooks/scripts/braind-compact-observe.sh\"" }
+          {
+            "type": "command",
+            "command": "\"$BRAIND_REPO/clients/muse/hooks/scripts/braind-compact-observe.sh\""
+          }
         ]
       }
     ],
@@ -33,7 +45,10 @@
       {
         "matcher": "write_file|edit_file",
         "hooks": [
-          { "type": "command", "command": "\"$BRAIND_REPO/clients/muse/hooks/scripts/rustfmt-on-write.sh\"" }
+          {
+            "type": "command",
+            "command": "\"$BRAIND_REPO/clients/muse/hooks/scripts/rustfmt-on-write.sh\""
+          }
         ]
       }
     ],
@@ -41,7 +56,10 @@
       {
         "matcher": "subagent_spawn",
         "hooks": [
-          { "type": "command", "command": "\"$BRAIND_REPO/clients/muse/hooks/scripts/braind-dispatch-guard.sh\"" }
+          {
+            "type": "command",
+            "command": "\"$BRAIND_REPO/clients/muse/hooks/scripts/braind-dispatch-guard.sh\""
+          }
         ]
       }
     ]

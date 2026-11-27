@@ -41,8 +41,12 @@ Code plugin.
   1.4.25 by fired probes). Lifecycle (braind seams S1/S2):
   `braind-session-start.sh` (SessionStart `additionalContext` pointer
   naming the registered `brains` server), `braind-stop-sweep.sh` (Stop
-  `decision:block` learn-sweep — the proven re-entry channel, with a
-  nothing-durable escape and the `stop_hook_active` loop guard), and
+  `decision:block` learn-sweep — the proven re-entry channel, hardened
+  per the 74cd review: the shell blocks only on a strictly well-formed
+  first Stop (`stop_hook_active === false`) in a session that shows
+  braind work and whose last user prompt carries no
+  no-tools/no-writes/exact-output restriction, so read-only and
+  structured-output runs are never re-entered or written from), and
   `braind-compact-observe.sh` (Pre/PostCompact are observe-only on this
   build, so it only appends a counter line to
   `$BRAIND_HOME/hooks/counters.jsonl`). Dev tooling: `rustfmt-on-write.sh`
@@ -50,7 +54,10 @@ Code plugin.
   `braind-dispatch-guard.sh` (advisory only; `PreToolUse` fires on
   `subagent_spawn`). Muse reads hooks from its settings;
   `clients/muse/install.sh --hooks` merges `hooks/hooks.json` into
-  `~/.config/muse/settings.json` (idempotent, with a backup). All hooks
+  `~/.config/muse/settings.json` (exact managed identities only,
+  shell-quoted paths, atomic write, the original pre-hooks backup taken
+  once and preserved; `--uninstall-hooks` removes only managed entries;
+  the rustfmt hook needs the extra `--rustfmt-hook` opt-in). All hooks
   are fail-open and none talks to the daemon. The codex-review hooks
   have no Muse equivalent (they gate Claude's ExitPlanMode through the
   Codex plugin) and are not ported.

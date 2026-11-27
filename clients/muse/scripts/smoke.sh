@@ -36,6 +36,12 @@ else
   fail "hooks/tests/test_lifecycle_hooks.sh"
 fi
 
+if bash "$ROOT/hooks/tests/test_install_hooks.sh" >/dev/null 2>&1; then
+  ok "hooks/tests/test_install_hooks.sh"
+else
+  fail "hooks/tests/test_install_hooks.sh"
+fi
+
 frontmatter() {
   python3 - "$@" <<'PY'
 import sys

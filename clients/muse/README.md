@@ -62,15 +62,20 @@ Code plugin.
   lifts it), a recognized exact-output demand binds its whole
   reply/run (turn start plus same-run steers — an additive steer
   never clears it; only a verified new top-level turn resets it — the
-  first start confirmation for a run retains every decoded accepted
-  block of that turn alongside intervening same-run steers, and only
-  subsequent confirmations are idempotent; materialized deliveries
-  must associate by intent/delivery ID with a decoded instruction,
-  a recognized user event with a malformed non-object payload is
-  undecodable, a drained steer's empty receiving start counts
-  as decoded for that run only when its available receiving-run
-  identifiers agree, and a split non-user drain backs only its
-  explicit target run, not the recording run),
+  first start confirmation for the active run retains every decoded
+  accepted block of that turn alongside intervening same-run
+  steers, and only subsequent confirmations are idempotent — a
+  delayed first confirmation for an already-started run that is no
+  longer active is recorded only and never switches the active run
+  back or unions its blocks into the active segment; materialized
+  deliveries must associate by intent/delivery ID with a decoded
+  instruction, a recognized user event with a malformed non-object
+  payload is undecodable, a drained steer's empty receiving start
+  counts as decoded for that run only when its available
+  receiving-run identifiers agree, and a split non-user drain backs
+  only its explicit target run, not the recording run — the
+  recording run is a fallback only when the target is absent, and
+  a present-but-undecodable target backs no run at all),
   and unknown eligibility (no log, no instruction, a log beyond the
   tail window, a malformed line, a user delivery the shell cannot
   decode or associate) never blocks. The phrase matcher is a

@@ -46,12 +46,17 @@
 #      instruction, and an empty run start is decoded only when a
 #      decoded inbox drain (user_steer snapshot text, or a classified
 #      non-user snapshot) backs that run. The FIRST start
-#      confirmation for a run retains every decoded accepted block
-#      of that turn alongside intervening same-run steers; only
-#      subsequent confirmations are idempotent, and a split
-#      non-user drain backs only its explicit target run (the
-#      recording run is a fallback only when no target is named)
-#      (74cd turn 7). A repeated start confirmation never clears
+#      confirmation for the active run retains every decoded
+#      accepted block of that turn alongside intervening same-run
+#      steers; only subsequent confirmations are idempotent, and a
+#      split non-user drain backs only its explicit target run
+#      (the recording run is a fallback only when no target is
+#      named) (74cd turn 7). A delayed first confirmation for an
+#      already-started run that is no longer active is recorded
+#      only — it never switches the active run back or unions its
+#      blocks into the active segment — and a non-user drain whose
+#      target is present but undecodable backs no run at all (74cd
+#      turn 8). A repeated start confirmation never clears
 #      that run's later steers; a recognized user event (by
 #      payload_type) with a malformed non-object payload, and a
 #      drained user_steer whose receiving-run identifiers disagree,
@@ -345,13 +350,19 @@ if path:
                 if matched is None:
                     verifiable = False  # unmatched user delivery
                 elif okind == "top_level_turn_started":
-                    # The FIRST associated confirmation for a run
-                    # retains ALL decoded accepted blocks of that turn
-                    # (74cd turn 7): the started line may carry only
-                    # the first block and reset the segment to it, so
-                    # a first confirmation for an already-started run
-                    # unions the full decoded texts back in, alongside
-                    # any intervening same-run steers. Only SUBSEQUENT
+                    # The FIRST associated confirmation for the
+                    # ACTIVE run retains ALL decoded accepted blocks
+                    # of that turn (74cd turn 7): the started line
+                    # may carry only the first block and reset the
+                    # segment to it, so it unions the full decoded
+                    # texts back in, alongside any intervening
+                    # same-run steers. A first confirmation for an
+                    # already-started run that is NOT active is
+                    # delayed evidence for an earlier segment (74cd
+                    # turn 8): record it only — neither union its
+                    # texts into the active segment nor switch
+                    # current_run back (a repeated active-run start
+                    # would then reset the active segment). Only SUBSEQUENT
                     # confirmations are idempotent — they preserve
                     # steers delivered since (74cd turn 6). A first
                     # confirmation for a run that has not started is a
@@ -363,17 +374,21 @@ if path:
                     orun = outcome.get("run_id")
                     if isinstance(orun, str) and orun \
                             and orun not in confirmed_runs:
-                        if orun in started_runs or orun == current_run:
+                        confirmed_runs.add(orun)
+                        if orun == current_run:
+                            started_runs.add(orun)
                             for t in matched:
                                 if t not in seg_prompts:
                                     seg_add(t)
-                        elif seg_prompts != matched:
-                            seg_prompts.clear()
-                            for t in matched:
-                                seg_add(t)
-                        confirmed_runs.add(orun)
-                        started_runs.add(orun)
-                        current_run = orun
+                        elif orun in started_runs:
+                            pass  # record only (74cd turn 8)
+                        else:
+                            if seg_prompts != matched:
+                                seg_prompts.clear()
+                                for t in matched:
+                                    seg_add(t)
+                            started_runs.add(orun)
+                            current_run = orun
                 elif run_id or isinstance(outcome.get("run_id"), str):
                     orun = outcome.get("run_id")
                     if isinstance(orun, str) and orun:
@@ -408,16 +423,34 @@ if path:
             snap = event.get("delivery_snapshot")
             ssrc = snap.get("source") if isinstance(snap, dict) else None
             sname = ssrc.get("source") if isinstance(ssrc, dict) else None
+            tgt_present = "drain_target_run_stream" in event
             tgt = event.get("drain_target_run_stream")
             tgt_id = tgt.get("id") if isinstance(tgt, dict) else None
             tgt_id = tgt_id if isinstance(tgt_id, str) and tgt_id else None
             # The receiver is the explicit drain target when named;
-            # the recording (payload) run is only a fallback when no
-            # target is present (74cd turn 7): native non-user drains
-            # legitimately split parent/target runs, and the parent
-            # delivery supplies no instruction for an empty parent
-            # start, so it must not be registered beside the target.
-            targets = [tgt_id or run_id] if (tgt_id or run_id) else []
+            # the recording (payload) run is only a fallback when
+            # the target key is ABSENT (74cd turn 7): native non-user
+            # drains legitimately split parent/target runs, and the
+            # parent delivery supplies no instruction for an empty
+            # parent start, so it must not be registered beside the
+            # target. A NON-USER target that is present but
+            # undecodable (non-object target, or an id that is not
+            # a non-empty string) names a receiver the gate cannot
+            # identify (74cd turn 8): it registers no run at all —
+            # the fallback would credit the recording parent with
+            # a delivery the log never shows it receiving. Scoped
+            # to non-user drains: for a user_steer the payload run
+            # is itself an available receiving-run identifier
+            # (74cd turn 6), while for a split non-user drain it
+            # is only the recording parent (74cd turn 7).
+            no_fallback = tgt_present and not tgt_id \
+                and sname != "user_steer"
+            if tgt_id:
+                targets = [tgt_id]
+            elif no_fallback:
+                targets = []
+            else:
+                targets = [run_id] if run_id else []
             if isinstance(snap, dict) and isinstance(sname, str) and sname:
                 if sname == "user_steer" and tgt_id and run_id \
                         and tgt_id != run_id:
@@ -429,7 +462,8 @@ if path:
                     verifiable = False
                 else:
                     drained_runs.update(targets)
-                    pending_drain = True
+                    if not no_fallback:
+                        pending_drain = True
                     if targets:
                         current_run = targets[0]
                 if sname == "user_steer":

@@ -114,6 +114,9 @@ mk_drained_notgt(){ # text, outfile, payload_run_id, [source] — drain with NO 
 mk_drained_ids(){ # text, outfile, target_run_id, payload_run_id ("" = omit), [source]
   python3 -c 'import json,sys; t=sys.argv[1]; src=sys.argv[5] if len(sys.argv)>5 else "user_steer"; pay={"event":{"kind":"inbox_item_drained","item_id":"item-x","drain_target_run_stream":{"kind":"run","id":sys.argv[3]},"delivery_snapshot":{"disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":src}}},"kind":"run"}; pay.update({"run_id":sys.argv[4]} if sys.argv[4] else {}); print(json.dumps({"id":"drn-x","payload_type":"runtime.session","payload":pay}))' "$1" "$2" "$3" "$4" "${5:-user_steer}" > "$2"
 }
+mk_drained_rawtgt(){ # text, outfile, raw drain_target_run_stream JSON, payload_run_id, [source]
+  python3 -c 'import json,sys; t=sys.argv[1]; src=sys.argv[5] if len(sys.argv)>5 else "subagent_input"; pay={"event":{"kind":"inbox_item_drained","item_id":"item-raw","drain_target_run_stream":json.loads(sys.argv[3]),"delivery_snapshot":{"disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":src}}},"kind":"run","run_id":sys.argv[4]}; print(json.dumps({"id":"drn-raw","payload_type":"runtime.session","payload":pay}))' "$1" "$2" "$3" "$4" "${5:-subagent_input}" > "$2"
+}
 
 # --- SessionStart: pointer, subordinated to user instructions
 run_hook "$SS" '{"hook_event_name":"SessionStart","source":"startup","cwd":"/tmp","session_id":"s1"}'
@@ -559,6 +562,79 @@ mk_started_run "" "$L8" "run-PAY" "rec-start-PAY"
 catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(non-user drain without target + recording-run empty start) blocks (74cd turn 7 #2 fallback)" $?
+
+# --- Turn-8 (74cd): a delayed first confirmation for an already-
+# started NON-current run must not switch the active run backward,
+# and a present-but-undecodable drain target must not fall back to
+# the recording run.
+# (1) Runs A then B; B carries an exact steer. A's DELAYED first
+# confirmation (A's started line already ran, B is current) records
+# the confirmation only: B's segment and current_run are untouched,
+# so a repeated B started line is a same-run re-log, never a reset.
+A1="$TMPH/t8-a1"; A2="$TMPH/t8-a2"; A3="$TMPH/t8-a3"
+B1="$TMPH/t8-b1"; B2="$TMPH/t8-b2"; B3="$TMPH/t8-b3"
+S1="$TMPH/t8-s1"; S2="$TMPH/t8-s2"; S3="$TMPH/t8-s3"
+mk_intent_id "fix the hooks and note the gotcha" "$A1" "run-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$A2" "run-A" "rec-start-A"
+mk_mat "$A3" "top_level_turn_started" "run-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_intent_id "summarize the second issue" "$B1" "run-B" "rec-acc-B"
+mk_started_run "summarize the second issue" "$B2" "run-B" "rec-start-B"
+mk_mat "$B3" "top_level_turn_started" "run-B" "run-B" "rec-start-B" "rec-acc-B"
+mk_intent_id "Return only JSON." "$S1" "intent-S" "rec-acc-S"
+mk_steer_id "Return only JSON." "$S2" "run-B" "rec-que-S"
+mk_mat "$S3" "active_run_delivery" "intent-S" "run-B" "rec-que-S" "rec-acc-S"
+catfiles "$TPST" "$A1" "$A2" "$B1" "$B2" "$B3" "$S1" "$S2" "$S3" "$A3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(B exact steer + delayed A first confirmation) silent (74cd turn 8 #1)" $?
+catfiles "$TPST" "$A1" "$A2" "$B1" "$B2" "$B3" "$S1" "$S2" "$S3" "$A3" "$B2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(B exact steer + delayed A confirmation + repeated B started) silent (74cd turn 8 #1)" $?
+# The delayed confirmation also never unions A's blocks into B's
+# segment: A's exact second block must not restrict a benign B turn.
+mk_intent_2blocks "Document the change." "Return only JSON." "$A1" "run-A" "rec-acc-A"
+mk_started_run "Document the change." "$A2" "run-A" "rec-start-A"
+catfiles "$TPST" "$A1" "$A2" "$B1" "$B2" "$B3" "$A3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(benign B + delayed A first confirmation with exact block) blocks (74cd turn 8 #1 no segment pollution)" $?
+# (2) Split non-user drain whose drain_target_run_stream is PRESENT
+# but undecodable (array/object/non-string/empty id, non-object
+# target): no recording-run fallback — neither the parent (recording)
+# empty start nor the would-be target empty start is explained.
+mk_intent_id "fix the hooks and note the gotcha" "$L1" "run-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$L2" "run-A" "rec-start-A"
+mk_mat "$L3" "top_level_turn_started" "run-A" "run-A" "rec-start-A" "rec-acc-A"
+T8_TGTS=('{"kind":"run","id":["run-TGT"]}' '{"kind":"run","id":{"run":"run-TGT"}}' '{"kind":"run","id":123}' '{"kind":"run","id":""}' '["run-TGT"]' '"run-TGT"')
+T8_TGT_NAMES=('array id' 'object id' 'numeric id' 'empty id' 'array target' 'string target')
+for i in "${!T8_TGTS[@]}"; do
+  mk_drained_rawtgt "child assignment text" "$L7" "${T8_TGTS[$i]}" "run-PAY" "subagent_input"
+  mk_started_run "" "$L8" "run-PAY" "rec-start-PAY"
+  catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
+  run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+  [[ -z "$OUT" ]]; check "stop(split subagent_input drain, undecodable ${T8_TGT_NAMES[$i]}, + parent empty start) silent (74cd turn 8 #2)" $?
+  mk_started_run "" "$L8" "run-TGT" "rec-start-TGT"
+  catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
+  run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+  [[ -z "$OUT" ]]; check "stop(split subagent_input drain, undecodable ${T8_TGT_NAMES[$i]}, + target empty start) silent (74cd turn 8 #2)" $?
+done
+# The undecodable non-user target also registers no run-id-less
+# pending drain, while an absent target keeps that legacy path.
+mk_drained_rawtgt "child assignment text" "$L7" '{"kind":"run","id":["run-TGT"]}' "run-PAY" "subagent_input"
+mk_started "" "$L8"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(split subagent_input drain, undecodable array id, + run-id-less empty start) silent (74cd turn 8 #2 no pending)" $?
+mk_drained_notgt "background result text" "$L7" "run-PAY"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(non-user drain without target + run-id-less empty start) blocks (74cd turn 8 #2 absent-target pending kept)" $?
+# Scoped to non-user drains: for a user_steer the payload run remains
+# an available receiving-run identifier when the target is
+# undecodable (74cd turn 6 available-ids semantics preserved).
+mk_drained_rawtgt "also mention the second gotcha" "$L7" '{"kind":"run","id":["run-TGT"]}' "run-PAY" "user_steer"
+mk_started_run "" "$L8" "run-PAY" "rec-start-PAY"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(user_steer drain, undecodable target + payload-run empty start) blocks (74cd turn 8 #2 non-user scoped)" $?
 
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)

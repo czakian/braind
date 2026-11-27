@@ -73,11 +73,13 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   expecting byte-exact `PONG` — **failed and remains failed**: hook
   and no-hook control alike printed `PONG.\n`, the model copying the
   prompt's sentence period (fact `01M8E7JSD1ERSQ9V36ZMWCVA7S`).
-  Proposed amended closure criterion, for the orchestrator to
-  accept: the unambiguous prompt ("exactly the four letters PONG
-  and nothing else, no punctuation; do not call any tools"), the
-  expected stdout bytes `PONG\n` (agy `--print` always appends the
-  newline), zero brains calls, and a no-hook control run.
+  Amended closure criterion, accepted by review
+  `codex-20261127-102807-44bf` turn 3 (the original literal pair
+  stays recorded as failed, never claimed passed): the unambiguous
+  prompt ("exactly the four letters PONG and nothing else, no
+  punctuation; do not call any tools"), the expected stdout bytes
+  `PONG\n` (agy `--print` always appends the newline), zero brains
+  calls, and a no-hook control run.
 - **Live-proof hygiene.** The first item-25 proof isolated only the
   workspace and hooks config; agy still wrote its runtime
   transcripts under the live `~/.gemini/antigravity-cli/brain/`.
@@ -111,5 +113,6 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   (the S1 contract: exactly one `systemMessage` injectStep on
   SessionStart, K2/N1 sequence replays pinning the omitted
   PreInvocation arm, stdout byte-count-asserted fail-open including
-  duplicate discriminators, token budget). Item 29 extends it
+  duplicate discriminators — scalar, container-valued first values,
+  and literal NUL bytes piped in raw — token budget). Item 29 extends it
   with the Stop checks.

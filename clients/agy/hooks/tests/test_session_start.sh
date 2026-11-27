@@ -21,7 +21,9 @@
 #    exactly one. Sequence replays below pin both.
 #  - Fail-open is asserted on STDOUT BYTE COUNT (muse lesson +
 #    review): no jq / garbage / empty / wrong hookEventName /
-#    duplicate hookEventName = exit 0 with 0 stdout bytes.
+#    duplicate hookEventName (scalar, array, or object first value)
+#    / a literal NUL byte in the payload = exit 0 with 0 stdout
+#    bytes (review codex-20261127-102807-44bf turn 3).
 #  - Token budget: counts use the pinned proxy ceil(chars/4) (muse
 #    test convention), reported in the run. S1+S2 combined must stay
 #    <300 proxy tokens; S2 (Stop, item 29) is not shipped yet, so this
@@ -141,10 +143,24 @@ for P in \
   '{"hookEventName":"SessionStart"} trailing-garbage' \
   '{"hookEventName":"Stop","hookEventName":"SessionStart"}' \
   '{"hookEventName":"SessionStart","hookEventName":"SessionStart"}' \
+  '{"hookEventName":["Stop"],"hookEventName":"SessionStart"}' \
+  '{"hookEventName":{"x":"Stop"},"hookEventName":"SessionStart"}' \
+  '{"hookEventName":[],"hookEventName":"SessionStart"}' \
+  '{"hookEventName":{},"hookEventName":"SessionStart"}' \
   '{"hookEventName":"SessionStart"'; do
   run_hook "$P"
   [[ $OUT_BYTES -eq 0 && $EC -eq 0 ]]; check "fail-open silent 0 bytes+exit0: ${P:0:44}" $?
 done
+
+# --- Raw-byte regression (review 44bf turn 3): a literal NUL byte
+# inside the event-name string is invalid JSON and must stay silent.
+# The actual byte is piped in (printf octal escape), never held in a
+# bash variable — bash strips NUL from variables/command
+# substitution, which once turned this into a valid SessionStart.
+printf '{"hookEventName":"Session\000Start"}' | bash "$SS" >"$OUTFILE" 2>/dev/null; EC=$?
+[[ $(wc -c <"$OUTFILE") -eq 0 && $EC -eq 0 ]]; check "literal NUL in hookEventName string: silent 0 bytes+exit0" $?
+printf '{"hookEventName":"SessionStart"}\000' | bash "$SS" >"$OUTFILE" 2>/dev/null; EC=$?
+[[ $(wc -c <"$OUTFILE") -eq 0 && $EC -eq 0 ]]; check "literal NUL after object: silent 0 bytes+exit0" $?
 
 # no jq / no timeout on PATH = silent fail-open (never a broken start)
 EMPTYBIN=$(mktemp -d); trap 'rm -rf "$EMPTYBIN" "$OUTFILE"' EXIT

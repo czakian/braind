@@ -113,6 +113,31 @@ harness_selected() { case "$TARGETS" in *",$1,"*) return 0 ;; *) return 1 ;; esa
 
 say() { printf '\033[1m[review install]\033[0m %s\n' "$*"; }
 FAILED=0
+# Serialize with the global-AGENTS installer on the same non-truncating
+# lock: an flock of the ~/.agents directory descriptor itself (shared
+# for a preview, exclusive for a real run). The root installer holds
+# the exclusive lock across both AGENTS publication and this script
+# and says so via BRAIND_AGENTS_LOCK_HELD, so overlapping root
+# --agents runs never mix one checkout's instructions with another's
+# reviewer links.
+acquire_agents_lock() {
+  if [ "${BRAIND_AGENTS_LOCK_HELD:-}" = 1 ]; then return 0; fi
+  if [ "$DRY" = 0 ]; then
+    mkdir -p "$AGENTS" || { echo "review install: cannot create $AGENTS for the install lock" >&2; exit 1; }
+  fi
+  if [ ! -e "$AGENTS" ] && [ ! -L "$AGENTS" ]; then return 0; fi
+  exec 9<"$AGENTS" || { echo "review install: cannot open $AGENTS for the install lock" >&2; exit 1; }
+  if [ "$DRY" = 1 ]; then
+    if command -v flock >/dev/null 2>&1 && flock -s 9; then return 0; fi
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_SH)' 9>&9 2>/dev/null \
+      || { echo "review install: cannot take the shared install lock on $AGENTS (need flock or python3 fcntl)" >&2; exit 1; }
+  else
+    if command -v flock >/dev/null 2>&1 && flock 9; then return 0; fi
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 9>&9 2>/dev/null \
+      || { echo "review install: cannot take the install lock on $AGENTS (need flock or python3 fcntl)" >&2; exit 1; }
+  fi
+}
+acquire_agents_lock
 check_parent_chain() {  # every existing ancestor of $1 must be a directory
   local dir="$1"
   while :; do

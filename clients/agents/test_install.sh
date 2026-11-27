@@ -65,6 +65,12 @@ pause_before_marker() { # -> $STUBDIR python3 pausing before the marker rename u
     printf 'case "$dest" in */.agents/.AGENTS.md.braind-agents) if [ ! -e "%s/paused" ]; then : >"%s/paused"; i=0; while [ ! -e "%s/release" ] && [ "$i" -lt 400 ]; do i=$((i+1)); sleep 0.05; done; fi ;;\nesac\nexec "%s" "$@"\n' "$STUBDIR" "$STUBDIR" "$STUBDIR" "$REAL_PY"
   } >"$STUBDIR/python3" && chmod +x "$STUBDIR/python3" || exit 1
 }
+REAL_RM="$(command -v rm)"
+term_on_postcommit_rm() { # term_on_postcommit_rm <home> <new-digest> -> $STUBDIR rm TERMing installer on first post-commit replica removal
+  STUBDIR="$SCRATCH/stub-rmterm"; mkdir -p -- "$STUBDIR" || exit 1
+  { printf '#!/bin/sh\nfor a in "$@"; do case "$a" in *.braind-rollback-*) if [ ! -e "%s/fired" ] && grep -qx "%s" "%s/.agents/.AGENTS.md.braind-agents" 2>/dev/null; then : >"%s/fired"; kill -TERM "$PPID" 2>/dev/null; fi ;; esac; done\nexec "%s" "$@"\n' "$STUBDIR" "$2" "$1" "$STUBDIR" "$REAL_RM"
+  } >"$STUBDIR/rm" && chmod +x "$STUBDIR/rm" || exit 1
+}
 restricted_path() { # restricted_path <name> <cmd...> -> $RPDIR symlinking ONLY those commands
   local name="$1"; shift
   RPDIR="$SCRATCH/rp-$name"; mkdir -p -- "$RPDIR" || exit 1
@@ -513,6 +519,100 @@ mkhome root-muse-nullentry; RMNH="$NEWHOME"; mkrootstub musenull 'echo "{\"serve
 rc="$(run_root "$RMNH" "$RSTUB")"; check_ne "root: malformed muse server entry refused" "$rc" 0
 [ ! -e "$RMNH/.agents/AGENTS.md" ] && ok "root muse malformed refusal: AGENTS not published" || bad "root muse malformed refusal: AGENTS not published"
 [ ! -e "$SCRATCH/musenull.cargolog" ] && ok "root muse malformed refusal: cargo untouched" || bad "root muse malformed refusal: cargo untouched"
+
+# --- turn 4: lock acquisition never truncates or follows a lock alias -------
+mkhome lock-alias; LAH="$NEWHOME"; mkdir -p "$LAH/.agents"
+echo "lock victim bytes" >"$LAH/victim.md"; ln -s "$LAH/victim.md" "$LAH/.agents/.braind-agents.lock"
+rc="$(run_in "$LAH")"; check "lock symlink alias: install exit 0" "$rc" 0
+check "lock symlink alias: victim bytes preserved" "$(cat "$LAH/victim.md")" "lock victim bytes"
+mkhome lock-regular; LRH="$NEWHOME"; mkdir -p "$LRH/.agents"
+printf 'lock sentinel bytes\n' >"$LRH/.agents/.braind-agents.lock"
+rc="$(run_in "$LRH")"; check "lock regular file: install exit 0" "$rc" 0
+check "lock regular file: sentinel not truncated" "$(cat "$LRH/.agents/.braind-agents.lock")" "lock sentinel bytes"
+mkhome lock-alias-refused; LARH="$NEWHOME"; mkdir -p "$LARH/.agents"
+echo "my own instructions" >"$LARH/.agents/AGENTS.md"; echo "refused victim" >"$LARH/victim2.md"
+ln -s "$LARH/victim2.md" "$LARH/.agents/.braind-agents.lock"
+rc="$(run_in "$LARH")"; check_ne "lock alias refused install: exit nonzero" "$rc" 0
+check "lock alias refused install: victim preserved" "$(cat "$LARH/victim2.md")" "refused victim"
+
+# --- turn 4: uninstall on a never-installed HOME creates nothing --------------
+mkhome never-installed; NIH="$NEWHOME"
+rc="$(run_in "$NIH" --uninstall)"; check "never-installed uninstall: exit 0" "$rc" 0
+[ -z "$(find "$NIH" -mindepth 1 -print -quit)" ] && ok "never-installed uninstall: home still empty" || bad "never-installed uninstall: home still empty"
+NHABS="$SCRATCH/never-home-absent"
+rc="$(HOME="$NHABS" "$INSTALL" --uninstall >"$SCRATCH/never-home.out" 2>&1; echo $?)"
+check "absent-HOME uninstall: exit 0" "$rc" 0
+[ ! -e "$NHABS" ] && [ ! -L "$NHABS" ] && ok "absent-HOME uninstall: HOME still absent" || bad "absent-HOME uninstall: HOME still absent"
+
+# --- turn 4: dry-run reads a consistent layout during publication ------------
+setup_managed dry-during-publish; DPH="$NEWHOME"; pause_before_marker
+rm -f "$STUBDIR/paused" "$STUBDIR/release"
+PATH="$STUBDIR:$PATH" HOME="$DPH" "$INSTALL" --source "$NEWSRC" >"$DPH.pub.out" 2>&1 & ppid_pub=$!
+i=0; while [ ! -e "$STUBDIR/paused" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.05; done
+[ -e "$STUBDIR/paused" ] && ok "dry during publish: publisher paused" || bad "dry during publish: publisher paused"
+HOME="$DPH" "$INSTALL" --dry-run --source "$NEWSRC" >"$DPH.dry.out" 2>&1 & dpid=$!
+sleep 1
+kill -0 "$dpid" 2>/dev/null && ok "dry during publish: preview waits for a consistent layout" || bad "dry during publish: preview waits for a consistent layout"
+case "$(cat "$DPH.dry.out" 2>/dev/null)" in *"Inspect and remove it by hand"*|*"not a regular single-link"*) bad "dry during publish: never diagnoses valid marker corrupt" ;; *) ok "dry during publish: never diagnoses valid marker corrupt" ;; esac
+: >"$STUBDIR/release"
+wait "$ppid_pub"; prc=$?; wait "$dpid"; drc=$?
+check "dry during publish: publisher exit 0" "$prc" 0
+check "dry during publish: preview exit 0 after publish" "$drc" 0
+case "$(cat "$DPH.dry.out")" in *"Inspect and remove it by hand"*|*"not a regular single-link"*) bad "dry after publish: no corruption diagnosis" ;; *) ok "dry after publish: no corruption diagnosis" ;; esac
+check "dry during publish: marker matches stable" "$(cat "$DPH/.agents/.AGENTS.md.braind-agents")" "$(sha256sum "$DPH/.agents/AGENTS.md" | cut -d' ' -f1)"
+
+# --- turn 4: TERM during post-commit replica cleanup still succeeds cleanly --
+setup_managed postcommit-term; PTH="$NEWHOME"
+NEW_DIGEST="$(sha256sum "$NEWSRC" | cut -d' ' -f1)"
+term_on_postcommit_rm "$PTH" "$NEW_DIGEST"
+rc="$(run_stubbed "$PTH" "$STUBDIR" --source "$NEWSRC")"
+check "post-commit TERM: exit 0 (success not reported as failure)" "$rc" 0
+[ -e "$STUBDIR/fired" ] && ok "post-commit TERM: signal actually delivered" || bad "post-commit TERM: signal actually delivered"
+cmp -s "$PTH/.agents/AGENTS.md" "$NEWSRC" && ok "post-commit TERM: new stable in place" || bad "post-commit TERM: new stable in place"
+check "post-commit TERM: marker is new digest" "$(cat "$PTH/.agents/.AGENTS.md.braind-agents")" "$NEW_DIGEST"
+[ -z "$(find "$PTH" -name '.braind-rollback-*' -print -quit)" ] && ok "post-commit TERM: every replica cleaned up" || bad "post-commit TERM: every replica cleaned up"
+
+# --- turn 4: overlapping root --agents from distinct checkouts stay coherent -
+mk_checkout() { # mk_checkout <name> <tag> -> $CKOUT minimal root-installable copy
+  CKOUT="$SCRATCH/checkout-$1"; mkdir -p "$CKOUT/clients/agents" "$CKOUT/clients/claude-code/bin" || exit 1
+  cp "$ROOT_INSTALL" "$CKOUT/install.sh" || exit 1
+  { cat "$SRC"; printf '<!-- checkout %s -->\n' "$2"; } >"$CKOUT/AGENTS.md" || exit 1
+  cp "$INSTALL" "$CKOUT/clients/agents/install.sh" || exit 1
+  cp -r "$ROOT/../review" "$CKOUT/clients/review" || exit 1
+  cp "$ROOT/../../clients/claude-code/bin/braind-auth-headers.sh" "$CKOUT/clients/claude-code/bin/" || exit 1
+  printf '[workspace]\n' >"$CKOUT/Cargo.toml" || exit 1
+}
+mk_root_cargo_stub() { # mk_root_cargo_stub <name> <checkout> <pause:0|1>
+  RSTUB="$SCRATCH/rootstub-$1"; mkdir -p -- "$RSTUB" || exit 1
+  printf '#!/bin/sh\n%s\n' 'echo "{\"servers\":[]}"' >"$RSTUB/muse" || exit 1
+  { printf '#!/bin/sh\nmkdir -p "%s/target/release" || exit 1\nprintf "dummy-daemon\\n" >"%s/target/release/braind" || exit 1\nchmod +x "%s/target/release/braind" || exit 1\n' "$2" "$2" "$2"
+    if [ "$3" = 1 ]; then printf ': >"%s/cargo-paused"\ni=0; while [ ! -e "%s/cargo-release" ] && [ "$i" -lt 400 ]; do i=$((i+1)); sleep 0.05; done\n' "$RSTUB" "$RSTUB"; fi
+  } >"$RSTUB/cargo" || exit 1
+  chmod +x "$RSTUB/muse" "$RSTUB/cargo" || exit 1
+}
+mkhome root-overlap; ROHOME="$NEWHOME"
+mk_checkout a A; CKA="$CKOUT"; mk_checkout b B; CKB="$CKOUT"
+mk_root_cargo_stub rootoverlap-a "$CKA" 1; RSTUB_A="$RSTUB"
+mk_root_cargo_stub rootoverlap-b "$CKB" 0; RSTUB_B="$RSTUB"
+PATH="$RSTUB_A:$PATH" HOME="$ROHOME" "$CKA/install.sh" --name braind-test --home "$ROHOME/braindhome" \
+  --prefix "$ROHOME/prefix" --port 28999 --agents >"$ROHOME.root-a.out" 2>&1 & rapid=$!
+i=0; while [ ! -e "$RSTUB_A/cargo-paused" ] && [ "$i" -lt 400 ]; do i=$((i+1)); sleep 0.05; done
+[ -e "$RSTUB_A/cargo-paused" ] && ok "root overlap: checkout A paused at cargo" || bad "root overlap: checkout A paused at cargo"
+PATH="$RSTUB_B:$PATH" HOME="$ROHOME" "$CKB/install.sh" --name braind-test --home "$ROHOME/braindhome" \
+  --prefix "$ROHOME/prefix" --port 28999 --agents >"$ROHOME.root-b.out" 2>&1; rbrc=$?
+check "root overlap: checkout B root exit 0" "$rbrc" 0
+: >"$RSTUB_A/cargo-release"
+wait "$rapid"; rarc=$?
+check "root overlap: checkout A root exit 0" "$rarc" 0
+ck_stable= ck_review=
+cmp -s "$ROHOME/.agents/AGENTS.md" "$CKA/AGENTS.md" && ck_stable=A
+cmp -s "$ROHOME/.agents/AGENTS.md" "$CKB/AGENTS.md" && ck_stable=B
+[ "$(readlink "$ROHOME/.agents/review" 2>/dev/null)" = "$CKA/clients/review" ] && ck_review=A
+[ "$(readlink "$ROHOME/.agents/review" 2>/dev/null)" = "$CKB/clients/review" ] && ck_review=B
+check "root overlap: instructions from a single checkout" "$ck_stable" "B"
+check "root overlap: reviewer links from the same checkout as instructions" "$ck_review" "$ck_stable"
+check "root overlap: skill link from the same checkout" "$(readlink "$ROHOME/.agents/skills/agent-review" 2>/dev/null)" "$CKB/clients/review/skills/agent-review"
+check "root overlap: marker matches stable" "$(cat "$ROHOME/.agents/.AGENTS.md.braind-agents")" "$(sha256sum "$ROHOME/.agents/AGENTS.md" | cut -d' ' -f1)"
 
 echo "---"; echo "pass=$PASS fail=$FAIL"
 [ "$FAIL" = 0 ]

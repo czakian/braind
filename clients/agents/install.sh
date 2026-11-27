@@ -42,9 +42,11 @@
 # is kept. Physical-parent resolution (realpath) and the exact rename
 # primitive (python3) are required up front: without either, the
 # installer refuses before writing anything rather than degrading its
-# guarantees. Mutating installs and uninstalls serialize on a lock in
-# the stable directory, held from the ownership check through commit
-# or rollback, and a catchable signal (TERM/INT/HUP) or unexpected
+# guarantees. Mutating installs and uninstalls serialize on an flock
+# of the stable directory itself (never a truncating lock file), held
+# from the ownership check through commit or rollback; dry runs read
+# under the shared lock, and signals are ignored once committed so
+# post-commit cleanup always finishes. A TERM/INT/HUP or unexpected
 # exit between the first publication rename and commit rolls the prior
 # layout back before the staged replicas are cleaned up.
 set -euo pipefail
@@ -60,7 +62,7 @@ while [ $# -gt 0 ]; do
     --replace) REPLACE=1; shift ;;
     --dry-run) DRY=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
-    -h|--help) sed -n '2,50p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,51p' "$0"; exit 0 ;;
     *) echo "agents install: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -245,21 +247,42 @@ backup_once() {  # backup_once <file> <backup>: staged, verified, once only
   say "backed up $1 -> $2 (kept forever; delete it by hand if unwanted)"
 }
 
-# Serialize mutating operations on this layout: the lock is taken here,
-# BEFORE the ownership (marker) check, and the fd stays open until the
-# process exits — so it covers preflight, publication and rollback (the
-# EXIT trap's rollback runs while the lock is still held), an install
-# through the root script just as much as a standalone run, and an
-# install against an uninstall. Two overlapping updates can therefore
-# never interleave a stable rename with another run's marker rename.
-# A dry run mutates nothing and takes no lock (and creates no file).
+# Serialize operations on this layout by flocking the EXISTING stable
+# directory's own descriptor, opened read-only: acquiring the lock can
+# never truncate a file or follow a lock-path alias to one (there is no
+# lock file at all). The lock is taken here, BEFORE the ownership
+# (marker) check, and the fd stays open until the process exits — so it
+# covers preflight, publication and rollback (the EXIT trap's rollback
+# runs while the lock is still held), an install through the root
+# script just as much as a standalone run, and an install against an
+# uninstall. Two overlapping updates can therefore never interleave a
+# stable rename with another run's marker rename. A dry run takes the
+# SHARED lock instead, so it reads a consistent layout (never a marker
+# mid-replication) while creating nothing; an ancestor that already
+# holds the exclusive lock (the root installer, across AGENTS and
+# reviewer publication) says so via BRAIND_AGENTS_LOCK_HELD. An
+# uninstall whose stable directory does not exist has nothing owned to
+# remove and creates nothing getting there.
 acquire_lock() {
-  [ "$DRY" = 1 ] && return 0
-  mkdir -p "$STABLE_DIR" || die "cannot create $STABLE_DIR for the install lock"
-  exec 9>"$STABLE_DIR/.braind-agents.lock" || die "cannot open the install lock in $STABLE_DIR"
-  if command -v flock >/dev/null 2>&1 && flock 9; then return 0; fi
-  python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 9>&9 \
-    || die "cannot take the install lock in $STABLE_DIR (need flock or python3 fcntl)"
+  if [ "${BRAIND_AGENTS_LOCK_HELD:-}" = 1 ]; then return 0; fi
+  if [ "$UNINSTALL" = 1 ] && [ ! -e "$STABLE_DIR" ] && [ ! -L "$STABLE_DIR" ]; then
+    say "keeping $STABLE and every harness link (no valid install record at $MARKER — not ours to remove)"
+    exit 0
+  fi
+  if [ "$DRY" = 0 ] && [ "$UNINSTALL" = 0 ]; then
+    mkdir -p "$STABLE_DIR" || die "cannot create $STABLE_DIR for the install lock"
+  fi
+  if [ ! -e "$STABLE_DIR" ] && [ ! -L "$STABLE_DIR" ]; then return 0; fi
+  exec 9<"$STABLE_DIR" || die "cannot open $STABLE_DIR for the install lock"
+  if [ "$DRY" = 1 ]; then
+    if command -v flock >/dev/null 2>&1 && flock -s 9; then return 0; fi
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_SH)' 9>&9 \
+      || die "cannot take the shared install lock on $STABLE_DIR (need flock or python3 fcntl)"
+  else
+    if command -v flock >/dev/null 2>&1 && flock 9; then return 0; fi
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 9>&9 \
+      || die "cannot take the install lock on $STABLE_DIR (need flock or python3 fcntl)"
+  fi
 }
 acquire_lock
 
@@ -386,7 +409,10 @@ on_exit() {  # rollback BEFORE cleanup discards the replicas: a
   # catchable termination or unexpected exit after the first
   # publication rename but before commit restores the prior layout,
   # instead of leaving new bytes under the old marker. Signals are
-  # ignored during that rollback so it runs to completion.
+  # ignored during that rollback so it runs to completion — and once
+  # committed, during the replica cleanup below, so a signal there can
+  # neither leave replicas behind nor turn success into failure.
+  if [ "$COMMITTED" = 1 ]; then trap '' TERM INT HUP; fi
   if [ "$PUBLISHING" = 1 ] && [ "$COMMITTED" = 0 ]; then
     trap '' TERM INT HUP
     PUBLISHING=0
@@ -559,8 +585,12 @@ if [ -n "$pub_fail" ]; then
   fi
 fi
 # Committed: on_exit only drops the rollback replicas from here (the
-# success messages below stay past the point of no return).
+# success messages below stay past the point of no return). Ignore
+# catchable signals from this point, so the short post-commit cleanup
+# in on_exit always removes every replica and this run reports the
+# success it already published rather than exiting 143/130/129.
 COMMITTED=1 PUBLISHING=0
+trap '' TERM INT HUP
 if [ "$STABLE_STATE" != same ]; then say "installed $SOURCE -> $STABLE"
 else say "keeping $STABLE (already byte-identical)"; fi
 for path in ${NEEDED_LINKS[@]+"${NEEDED_LINKS[@]}"}; do say "linked $path -> $STABLE"; done

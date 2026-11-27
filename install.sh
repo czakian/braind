@@ -15,7 +15,8 @@
 #                     (needs --start or a running daemon)
 #     --agents        link the reviewer skills (codex-review, claude-review,
 #                     gemini-review, muse-review) into ~/.agents and each
-#                     harness: clients/review/install.sh
+#                     harness: clients/review/install.sh, run inside the
+#                     same serialized section as the AGENTS.md publication
 #
 # Muse, when the `muse` CLI is on PATH, is always registered (no flag):
 # the `brains` stdio bridge and the `serena` MCP server are added to its
@@ -57,7 +58,7 @@ while [ $# -gt 0 ]; do
     --agents) AGENTS=1; shift ;;
     --replace) REPLACE=1; shift ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
     *) echo "install: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -119,6 +120,32 @@ HELPER_MARKER="$BIN/.$NAME-auth-headers.braind-v1-helper"
 say() { printf '\033[1m[braind install]\033[0m %s\n' "$*"; }
 die() { echo "install: $*" >&2; exit 1; }
 run() { if [ "$DRY" = 1 ]; then echo "  would run: $*"; else "$@"; fi; }
+
+# The AGENTS/reviewer serialized section: flock the ~/.agents directory
+# descriptor itself (read-only, so acquiring it never truncates a file
+# or follows a lock-path alias), hold it across BOTH the AGENTS child
+# and the reviewer child, and tell those children via
+# BRAIND_AGENTS_LOCK_HELD not to lock again. Overlapping root --agents
+# runs from different checkouts then each publish instructions and
+# reviewer links as one unit, never mixed. Only this script may set
+# the claim, and only after actually taking the lock.
+unset BRAIND_AGENTS_LOCK_HELD
+acquire_agents_lock() {
+  [ "$DRY" = 1 ] && return 0
+  mkdir -p "$HOME/.agents" || die "cannot create $HOME/.agents for the install lock"
+  exec 9<"$HOME/.agents" || die "cannot open $HOME/.agents for the install lock"
+  if command -v flock >/dev/null 2>&1 && flock 9; then
+    export BRAIND_AGENTS_LOCK_HELD=1; return 0
+  fi
+  python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 9>&9 2>/dev/null \
+    || die "cannot take the install lock on $HOME/.agents (need flock or python3 fcntl)"
+  export BRAIND_AGENTS_LOCK_HELD=1
+}
+release_agents_lock() {
+  [ "$DRY" = 1 ] && return 0
+  exec 9>&-
+  unset BRAIND_AGENTS_LOCK_HELD
+}
 
 # Muse registration helpers, defined early so a conflicting registration
 # can be preflighted before any instruction file changes (see below).
@@ -263,13 +290,27 @@ if [ "$DRY" = 0 ] && command -v muse >/dev/null && [ "$REPLACE" = 0 ]; then
   fi
 fi
 
-# --- global AGENTS.md: every run, before the build so a refusal (an
-# unmanaged instruction file) fails fast with nothing half-installed. Not
-# gated on --agents (that flag is the reviewer skills only).
+# --- global AGENTS.md + reviewer links: one serialized section ------------
+# Every run, before the build so a refusal (an unmanaged instruction
+# file) fails fast with nothing half-installed. Not gated on --agents
+# (that flag is the reviewer skills only). The reviewer child runs
+# HERE — still inside the lock held across the AGENTS publication, fed
+# the harness set snapshotted above — not after Cargo, so two
+# overlapping root --agents runs can never leave instructions from one
+# checkout beside reviewer links from the other.
 agents_args=()
 [ "$DRY" = 1 ] && agents_args+=(--dry-run)
 [ "$REPLACE" = 1 ] && agents_args+=(--replace)
+acquire_agents_lock
 "$REPO_ROOT/clients/agents/install.sh" ${agents_args[@]+"${agents_args[@]}"}
+if [ "$AGENTS" = 1 ]; then
+  if [ "$DRY" = 1 ]; then
+    "$REPO_ROOT/clients/review/install.sh" --prefix "$PREFIX" --dry-run --harnesses "$REVIEW_HARNESSES"
+  else
+    "$REPO_ROOT/clients/review/install.sh" --prefix "$PREFIX" --harnesses "$REVIEW_HARNESSES"
+  fi
+fi
+release_agents_lock
 
 # --- build + install ----------------------------------------------------
 run cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p braind --features "$FEATURES"
@@ -354,13 +395,8 @@ if [ "$SEED" = 1 ]; then
     --description "agent roles: mandate, constraints and focus for each persona")
 fi
 
-if [ "$AGENTS" = 1 ]; then
-  if [ "$DRY" = 1 ]; then
-    "$REPO_ROOT/clients/review/install.sh" --prefix "$PREFIX" --dry-run --harnesses "$REVIEW_HARNESSES"
-  else
-    "$REPO_ROOT/clients/review/install.sh" --prefix "$PREFIX" --harnesses "$REVIEW_HARNESSES"
-  fi
-fi
+# (The --agents reviewer links were published above, inside the
+# serialized AGENTS section, not here.)
 
 # --- Muse: always registered when the CLI is present ---------------------
 # Muse has no headersHelper, so it gets the same stdio bridge as codex/agy

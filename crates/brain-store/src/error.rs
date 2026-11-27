@@ -88,6 +88,9 @@ pub enum StoreError {
     #[error("unknown collection: {0}")]
     UnknownCollection(String),
 
+    #[error("session {0} has ended; re-register to resume it")]
+    SessionEnded(String),
+
     #[error("invalid query: {0}")]
     InvalidQuery(String),
 

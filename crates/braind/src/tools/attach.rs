@@ -158,35 +158,53 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
     // Explicit `write` wins; the auto-attach cwd default is conditional on
     // the write target being unset AT THIS INSTANT — deciding it from an
     // earlier snapshot let a concurrent explicit choice be clobbered.
+    // The commit revalidates every exact brain (and the write target)
+    // at persist time under the lock delete holds, so a brain deleted
+    // between the opens above and here refuses instead of persisting
+    // a stale target; the durable commit precedes the ack below.
+    let mut require: Vec<BrainName> = specs
+        .iter()
+        .filter_map(|sp| match sp {
+            NameSpec::Exact(n) => Some(n.clone()),
+            NameSpec::Prefix(_) => None,
+        })
+        .collect();
+    if let Some(w) = &write {
+        if !require.contains(w) {
+            require.push(w.clone());
+        }
+    }
     let mut union_ok = true;
-    let session = state.update_session(session_id, |s| {
-        for spec in &specs {
-            match s.attachments.iter_mut().find(|x| &x.spec == spec) {
-                Some(existing) => {
-                    if override_days.is_some() {
-                        existing.window = override_days;
+    let session = state
+        .update_session_validated(session_id, &require, |s| {
+            for spec in &specs {
+                match s.attachments.iter_mut().find(|x| &x.spec == spec) {
+                    Some(existing) => {
+                        if override_days.is_some() {
+                            existing.window = override_days;
+                        }
+                    }
+                    None => s.attachments.push(Attachment {
+                        spec: spec.clone(),
+                        window: override_days,
+                    }),
+                }
+            }
+            match (&write, &cwd_brain) {
+                (Some(w), _) => {
+                    // Re-checked under the session lock: a detach racing in
+                    // between the pre-check and here must not slip through.
+                    if s.covers(w) {
+                        s.write_target = Some(w.clone());
+                    } else {
+                        union_ok = false;
                     }
                 }
-                None => s.attachments.push(Attachment {
-                    spec: spec.clone(),
-                    window: override_days,
-                }),
+                (None, Some(b)) if s.write_target.is_none() => s.write_target = Some(b.clone()),
+                _ => {}
             }
-        }
-        match (&write, &cwd_brain) {
-            (Some(w), _) => {
-                // Re-checked under the session lock: a detach racing in
-                // between the pre-check and here must not slip through.
-                if s.covers(w) {
-                    s.write_target = Some(w.clone());
-                } else {
-                    union_ok = false;
-                }
-            }
-            (None, Some(b)) if s.write_target.is_none() => s.write_target = Some(b.clone()),
-            _ => {}
-        }
-    });
+        })
+        .await?;
     if !union_ok {
         return Err(write_target_refusal(write.as_ref().expect("checked")));
     }
@@ -216,7 +234,7 @@ pub async fn detach(state: &AppState, session_id: &str, args: Value) -> Result<V
                 s.write_target = None;
             }
         }
-    });
+    })?;
     Ok(attachment_json(&session))
 }
 

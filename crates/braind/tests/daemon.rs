@@ -4167,9 +4167,12 @@ async fn restart_does_not_rehydrate_expired_session() {
     }
     let embedder = Arc::new(HashEmbedder::new(64));
     let h = harness_at(home, embedder.clone(), embedder);
-    assert_eq!(h.state.restore_status("sess-old"), RestoreStatus::Expired);
     assert_eq!(
-        h.state.restore_status("sess-never"),
+        h.state.restore_status("sess-old").unwrap(),
+        RestoreStatus::Expired
+    );
+    assert_eq!(
+        h.state.restore_status("sess-never").unwrap(),
         RestoreStatus::NeverSeen
     );
     // Not resurrected as a silent default-with-old-target.

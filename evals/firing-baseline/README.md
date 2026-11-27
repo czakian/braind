@@ -1,11 +1,19 @@
 # Firing Baseline (R1 v1.3, repo copy)
 
-Durable home of the frozen firing-baseline probe. `probe.py`, `METHOD.md`,
-`test_probe.py` and `agy_v1_roster.json` are byte-verbatim copies of the
-v1.3 artifacts formerly only in `/tmp/firing-baseline-v13`
-(probe sha256 `d4a100b523c71bcb6a9b98b17541626d6a76a1d0c5b4016cc38616fa2d700ddd`).
-Do not edit them here; a method change is a new version under `METHOD.md`
-addendum rules with tests first.
+Durable home of the frozen firing-baseline probe. `probe.py`, `METHOD.md`
+and `agy_v1_roster.json` are byte-verbatim copies of the v1.3 artifacts
+formerly only in `/tmp/firing-baseline-v13`
+(probe sha256 `d4a100b523c71bcb6a9b98b17541626d6a76a1d0c5b4016cc38616fa2d700ddd`,
+METHOD sha256 `d15cbcdce9f8157361d81283cf90bab18947c8e947b48bb0eeebbc86ee5493b2`).
+`test_probe.py` is verbatim except its trailing blank line, removed at the
+item-21 gate on current main so `git diff --check` is clean (no content
+change; 49 tests pass before and after). `counts.json` is a generated
+probe output (it embeds `generated_at` and absolute probe/roster paths),
+so it is not committed; the v1.3 reference is
+`/tmp/firing-baseline-v13/counts.json` sha256
+`76d536a3bc2d2e35d89ac31a7995892745fffb519fc20bed4ff27801ff465359`.
+Do not edit the frozen files here; a method change is a new version under
+`METHOD.md` addendum rules with tests first.
 
 Frozen-window rerun (2026-11-27, item 21): reproduces v1.3 Codex counts
 exactly (eligible 333, discovery-adjusted T 34.5%, think-anywhere 99.1%,

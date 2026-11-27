@@ -446,4 +446,3 @@ class TestV13OperativeStrata(unittest.TestCase):
     def test_learning_as_you_go_is_positive_authorization(self):
         s = probe.classify_prompt_strata("once you have completed your first round of the plan, /learning as you go, execute a review")
         self.assertFalse(s["write_restricted"]); self.assertTrue(s["write_authorized"])
-

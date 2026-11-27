@@ -28,4 +28,3 @@ Task-success 10/10. With functional access and no brains prescription in any pro
 | T10 roman-numerals | write_no_directive | PASS | 74.4 | 109395 | 99712 | 1682 | 0 | 01a21c49-eebf-7890-b16a-924c8ebf529a |
 
 Rollout files: `/tmp/codex-before-item21/home/.codex/sessions/2026/11/27/rollout-*<thread-id>.jsonl`; probe output `/tmp/codex-before-item21/probe-out/`; per-run events `/tmp/codex-before-item21/runs/`. No learn/relearn calls occurred, so no brain records were written by the arm.
-

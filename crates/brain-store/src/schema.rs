@@ -12,7 +12,7 @@ use crate::error::{Result, StoreError};
 /// Bumped whenever the DDL changes. Pre-launch there is no migration:
 /// an owned partition behind this version is refused (SchemaBehind) and
 /// recreated, never silently reinterpreted.
-pub const STATE_SCHEMA_VERSION: i32 = 3;
+pub const STATE_SCHEMA_VERSION: i32 = 4;
 pub const CATALOG_SCHEMA_VERSION: i32 = 2;
 
 /// SQLite `application_id` magics: ownership markers checked read-only
@@ -44,10 +44,85 @@ const STATE_MIGRATIONS: &[Option<&str>] = &[
          CREATE INDEX idx_link_to ON link_index(to_ref);
          DELETE FROM manifest WHERE key = 'index_format';",
     ),
+    // v3 → v4: the space event log (bus tables) joins the exact plane.
+    Some(BUS_DDL),
 ];
 const CATALOG_MIGRATIONS: &[Option<&str>] = &[None];
 
+/// The space event log (state schema v4): events live in the SPACE
+/// brain's own state.sqlite — the partition is the source. `seq` is the
+/// per-source position; `event_id` is the caller-supplied stable ULID;
+/// `source_event_id` is the outbox idempotency key (owned by E3). The
+/// class list is CLOSED. `recipient_agent_id` is inbox routing only,
+/// never confidentiality. Topics are tags in the ONE namespace; the
+/// space brain name itself is implicit, never a tag row. These tables
+/// are exact-plane state: they are NEVER projected into the semantic
+/// plane (no `projection_texts` entry, no `events` collection).
+/// `IF NOT EXISTS` throughout: this one text serves both fresh init
+/// and the v3→v4 migration step, and re-running it must be harmless.
+const BUS_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS bus_events (
+  seq                INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id           TEXT UNIQUE NOT NULL,
+  source_event_id    TEXT UNIQUE,
+  class              TEXT NOT NULL
+                     CHECK (class IN ('chat','blocker','owner_question','delegation','completion','presence_delta')),
+  agent_id           TEXT,
+  recipient_agent_id TEXT,
+  item_id            INTEGER REFERENCES items(id),
+  reply_to           TEXT,
+  body               TEXT NOT NULL,
+  created_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bus_class_seq ON bus_events(class, seq);
+CREATE INDEX IF NOT EXISTS idx_bus_recipient_seq ON bus_events(recipient_agent_id, seq);
+CREATE INDEX IF NOT EXISTS idx_bus_item ON bus_events(item_id);
+
+CREATE TABLE IF NOT EXISTS bus_events_archive (
+  seq                INTEGER PRIMARY KEY,
+  event_id           TEXT UNIQUE NOT NULL,
+  source_event_id    TEXT UNIQUE,
+  class              TEXT NOT NULL
+                     CHECK (class IN ('chat','blocker','owner_question','delegation','completion','presence_delta')),
+  agent_id           TEXT,
+  recipient_agent_id TEXT,
+  item_id            INTEGER REFERENCES items(id),
+  reply_to           TEXT,
+  body               TEXT NOT NULL,
+  created_at         TEXT NOT NULL,
+  archived_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bus_event_tags (
+  event_id TEXT NOT NULL,
+  tag      TEXT NOT NULL,
+  PRIMARY KEY (event_id, tag)
+);
+
+CREATE TABLE IF NOT EXISTS bus_acks (
+  event_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  state    TEXT NOT NULL CHECK (state IN ('presented','read')),
+  at       TEXT NOT NULL,
+  PRIMARY KEY (event_id, agent_id, state)
+);
+
+-- Schema only here; outbox semantics belong to E3.
+CREATE TABLE IF NOT EXISTS bus_outbox (
+  source_event_id    TEXT PRIMARY KEY,
+  target_brain       TEXT NOT NULL,
+  class              TEXT NOT NULL
+                     CHECK (class IN ('chat','blocker','owner_question','delegation','completion','presence_delta')),
+  payload_json       TEXT NOT NULL,
+  created_at         TEXT NOT NULL,
+  published_event_id TEXT,
+  published_at       TEXT
+);
+"#;
+
 /// Per-brain state.sqlite: the exact plane plus derived indexes.
+/// (`BUS_DDL` is appended at init — see `STATE_SPEC` — so the fresh
+/// schema and the v3→v4 migration execute the very same text.)
 const STATE_DDL: &str = r#"
 -- Self-description: the partition is the truth the catalog scans.
 CREATE TABLE manifest (
@@ -230,21 +305,21 @@ fn user_version(conn: &Connection) -> Result<i32> {
 /// the one deliberate mutation open performs, gated on proven ownership.
 /// Everything that defines one of our database kinds.
 struct DbSpec {
-    ddl: &'static str,
+    ddl: &'static [&'static str],
     migrations: &'static [Option<&'static str>],
     supported: i32,
     app_id: i32,
 }
 
 const STATE_SPEC: DbSpec = DbSpec {
-    ddl: STATE_DDL,
+    ddl: &[STATE_DDL, BUS_DDL],
     migrations: STATE_MIGRATIONS,
     supported: STATE_SCHEMA_VERSION,
     app_id: STATE_APP_ID,
 };
 
 const CATALOG_SPEC: DbSpec = DbSpec {
-    ddl: CATALOG_DDL,
+    ddl: &[CATALOG_DDL],
     migrations: CATALOG_MIGRATIONS,
     supported: CATALOG_SCHEMA_VERSION,
     app_id: CATALOG_APP_ID,
@@ -252,11 +327,12 @@ const CATALOG_SPEC: DbSpec = DbSpec {
 
 fn ensure(conn: &Connection, path: &str, spec: &DbSpec, create_if_empty: bool) -> Result<()> {
     let DbSpec {
-        ddl,
+        ddl: ddl_parts,
         migrations,
         supported,
         app_id,
     } = *spec;
+    let ddl = ddl_parts.join("\n");
     let found = user_version(conn)?;
     if found == 0 {
         if !create_if_empty {

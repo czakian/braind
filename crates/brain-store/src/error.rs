@@ -69,6 +69,9 @@ pub enum StoreError {
     #[error("item not found: {0}")]
     ItemNotFound(i64),
 
+    #[error("event body is {bytes} bytes (at most {max})")]
+    EventBodyTooLarge { bytes: usize, max: usize },
+
     #[error("status conflict on item {id}: expected {expected:?}, is {actual:?}")]
     StatusConflict {
         id: i64,

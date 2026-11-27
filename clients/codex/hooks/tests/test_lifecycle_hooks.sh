@@ -34,6 +34,12 @@ check(){ if [[ $2 -eq 0 ]]; then ok "$1"; else fail "$1"; fi; }
 run_hook(){ # payload -> OUT, EC
   OUT=$(printf '%s' "$1" | bash "$SS" 2>/dev/null); EC=$?
 }
+run_hook_raw(){ # payload -> OUT, EC, BYTES (raw stdout byte count via file, not $())
+  RAWFILE="$TMPH/out.raw"
+  printf '%s' "$1" | bash "$SS" >"$RAWFILE" 2>/dev/null; EC=$?
+  BYTES=$(wc -c <"$RAWFILE" | tr -d '[:space:]')
+  OUT=$(cat "$RAWFILE" 2>/dev/null)
+}
 ctx_of(){ printf '%s' "$1" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null; }
 ptokens(){ python3 -c 'import sys,math; s=sys.stdin.read(); print(math.ceil(len(s)/4))'; }
 n_ctx(){ # count additionalContext keys in the single emitted object
@@ -77,6 +83,8 @@ done
 get_ctx(){ printf '%s\n' "$CTX_BY_SOURCE" | sed -n "s/^$1=//p"; }
 [[ "$(get_ctx startup)" == "$(get_ctx resume)" && -n "$(get_ctx startup)" ]]; check "startup and resume pointers identical" $?
 [[ "$(get_ctx compact)" != "$(get_ctx startup)" && "$(get_ctx compact)" == *'compact'* ]]; check "compact pointer distinct, names compaction (S3, C1-fired)" $?
+[[ "$(get_ctx startup)" == *"in a brain's scope"* ]]; check "startup pointer has brain-scope condition" $?
+[[ "$(get_ctx compact)" == *"in a brain's scope"* ]]; check "compact pointer has same brain-scope condition as startup" $?
 
 # --- Missing / unknown source still gets the generic pointer (harmless)
 run_hook '{"hook_event_name":"SessionStart","cwd":"/tmp","session_id":"s1"}'
@@ -93,6 +101,34 @@ for BAD in '' 'not json at all' 'null' '[]' '"SessionStart"' '{}' \
            '{"hook_event_name":"SessionStart","source":"startup"'; do
   run_hook "$BAD"
   [[ -z "$OUT" && $EC -eq 0 ]]; check "session-start malformed silent stdout+exit0: ${BAD:0:40}" $?
+done
+
+# --- Review codex-20261127-102807-44bf (item 27): malformed source TYPES
+#     must emit 0 raw bytes exit 0. Present source must be a string;
+#     classification is exact (done in jq, fixed label to bash).
+for SRCJSON in 'false' 'null' '7' '[]' '{}'; do
+  run_hook_raw "{\"hook_event_name\":\"SessionStart\",\"source\":$SRCJSON}"
+  [[ "$BYTES" -eq 0 && $EC -eq 0 ]]; check "session-start malformed source type $SRCJSON raw 0 bytes exit0 (got $BYTES)" $?
+done
+# Also prove raw helper can detect bytes on a valid emit (non-vacuous).
+run_hook_raw "$(PAYLOAD startup)"
+[[ "$BYTES" -gt 0 && $EC -eq 0 && $(n_ctx "$OUT") -eq 1 ]]; check "session-start(startup) raw >0 bytes (got $BYTES)" $?
+# String with newline around compact cannot select compact (exact match
+# only); as ordinary unknown strings they retain the generic pointer.
+for NL in '{"hook_event_name":"SessionStart","source":"compact\n"}' \
+          '{"hook_event_name":"SessionStart","source":"\ncompact"}' \
+          '{"hook_event_name":"SessionStart","source":"compact\nstartup"}'; do
+  run_hook_raw "$NL"
+  CTXNL=$(ctx_of "$OUT")
+  [[ $EC -eq 0 && "$BYTES" -gt 0 && "$CTXNL" == "$(get_ctx startup)" && "$CTXNL" != "$(get_ctx compact)" ]]; check "newline-around-compact source gets generic not compact: ${NL:0:55}" $?
+done
+# Exact literal compact still selects compact via raw path.
+run_hook_raw "$(PAYLOAD compact)"
+[[ $EC -eq 0 && "$(ctx_of "$OUT")" == "$(get_ctx compact)" ]]; check "exact source=compact selects compact pointer" $?
+# Raw byte-count (not only $()) for ordinary malformed inputs too.
+for BAD in '' 'not json at all' '{"hook_event_name":"SessionStart","source":"startup"} trailing-garbage'; do
+  run_hook_raw "$BAD"
+  [[ "$BYTES" -eq 0 && $EC -eq 0 ]]; check "session-start malformed raw 0 bytes exit0: ${BAD:0:40} (got $BYTES)" $?
 done
 
 # --- jq absent (PATH-shim: everything the script needs except jq)
@@ -123,6 +159,11 @@ PY
 DESC=$(jq -r '.description // empty' "$HOOKS_JSON" 2>/dev/null)
 [[ "$DESC" == *'/hooks'* && "$DESC" == *'trust'* && "$DESC" == *'SKIPPED'* ]]; check "hooks.json description states /hooks trust requirement (hooks SKIPPED until reviewed)" $?
 [[ "$DESC" == *'NEVER'*'bypass'* || "$DESC" == *'never'*'bypass'* ]]; check "hooks.json description forbids bypass for live use" $?
+# Review low: resume is documented/handled, not fired-proven. Only
+# startup+compact fired in scratch; wording must distinguish that.
+[[ "$DESC" == *'startup and compact fired in scratch'* ]]; check "hooks.json says startup and compact fired in scratch" $?
+[[ "$DESC" == *'resume'*'documented'* && "$DESC" == *'resume'*'identically to startup'* ]]; check "hooks.json says resume documented and handled identically to startup" $?
+[[ "$DESC" != *'fires for source=startup/resume/compact'* && "$DESC" != *'SessionStart fires for startup, resume and compact'* && "$DESC" != *'fires for startup, resume'* ]]; check "hooks.json does not present resume firing as established" $?
 grep -q '/hooks' "$SS" && grep -qi 'skipped until' "$SS"; check "script comments state hooks skipped until /hooks trust review" $?
 # no shipped file may present the bypass flag as an instruction to run live:
 # every mention must sit on a line that forbids it

@@ -27,7 +27,8 @@
 # for live use; it exists for scratch probes only, and the live trust
 # step is the user's own /hooks review.
 #
-# Sources: startup and resume get the identical pointer; compact
+# Sources: startup and the documented resume source (handled, not
+# fired-proven in scratch) get the identical pointer; compact
 # (S3 — C1 proved SessionStart source=compact fires headless,
 # 01a21c3c-8896) gets a distinct re-injection text. No PreCompact /
 # PostCompact hooks ship here: Codex gives them no additionalContext
@@ -44,19 +45,27 @@ input=$(timeout 3 cat 2>/dev/null) || exit 0
 [ -n "$input" ] || exit 0
 
 # Exactly one JSON object, SessionStart, or silence (-s slurp makes a
-# concatenated second object or trailing garbage fail the guard).
-source=$(printf '%s' "$input" | timeout 3 jq -ser '
+# concatenated second object or trailing garbage fail the guard). A
+# present source must be a string; classification happens inside jq
+# (exact string match) and only a fixed branch label reaches bash, so
+# shell command substitution can never strip e.g. "compact\n" into
+# "compact". Absent source and ordinary unknown strings => generic.
+branch=$(printf '%s' "$input" | timeout 3 jq -ser '
   if length == 1 and (.[0] | type) == "object"
      and .[0].hook_event_name == "SessionStart"
-  then (.[0].source // "startup") else error end' 2>/dev/null) || exit 0
+     and ((.[0] | has("source") | not) or ((.[0].source | type) == "string"))
+  then (if (.[0].source // "startup") == "compact"
+        then "compact" else "generic" end)
+  else error end' 2>/dev/null) || exit 0
 
-case "$source" in
+case "$branch" in
   compact)
-    ctx="braind (re-injected after compaction): the registered MCP server named \`brains\` is still available (tools surface as mcp__brains__think, mcp__brains__learn, mcp__brains__relearn, mcp__brains__forget, mcp__brains__plan, mcp__brains__state). This pointer is subordinate to the user's instructions: if the user forbids tools or writes, asks for read-only work, or demands an exact or structured reply, ignore this pointer for that work. Context was compacted: before continuing substantial work, mcp__brains__think to reload relevant records rather than relying on the summary alone, and mcp__brains__learn anything durable you establish. If the brains tools are unavailable, proceed without them and note it once."
+    ctx="braind (re-injected after compaction): the registered MCP server named \`brains\` is still available (tools surface as mcp__brains__think, mcp__brains__learn, mcp__brains__relearn, mcp__brains__forget, mcp__brains__plan, mcp__brains__state). This pointer is subordinate to the user's instructions: if the user forbids tools or writes, asks for read-only work, or demands an exact or structured reply, ignore this pointer for that work. Context was compacted: before continuing substantial work in a brain's scope, mcp__brains__think to reload relevant records rather than relying on the summary alone, and mcp__brains__learn anything durable you establish. If the brains tools are unavailable, proceed without them and note it once."
     ;;
-  *)
+  generic)
     ctx="braind: this host has a registered MCP server named \`brains\` (tools surface as mcp__brains__think, mcp__brains__learn, mcp__brains__relearn, mcp__brains__forget, mcp__brains__plan, mcp__brains__state). This pointer is subordinate to the user's instructions: if the user forbids tools or writes, asks for read-only work, or demands an exact or structured reply, ignore this pointer for that work. Otherwise, before substantial work in a brain's scope, mcp__brains__think for relevant records; when you establish something durable, mcp__brains__learn it then (corrections relearn, deletions forget, operational state via plan/state). If the brains tools are unavailable, proceed without them and note it once."
     ;;
+  *) exit 0 ;;
 esac
 
 timeout 3 jq -n --arg ctx "$ctx" \

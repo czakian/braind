@@ -16,7 +16,7 @@
 
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use brain_core::{BrainName, NameSpec};
 use chrono::{DateTime, Utc};
@@ -190,13 +190,60 @@ fn check_session_id(session_id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// One-shot test seam: fires between the version read and the
+    /// app/schema reads in `registry_markers`, so a test can force a
+    /// creator to commit mid-check. Thread-local so parallel tests
+    /// never consume each other's hook.
+    static BETWEEN_MARKERS_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+    /// One-shot test seam: fires just before the first WAL attempt.
+    static BEFORE_WAL_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_between_markers_hook() {
+    BETWEEN_MARKERS_HOOK.with(|h| {
+        if let Some(mut f) = h.borrow_mut().take() {
+            f();
+        }
+    });
+}
+
+#[cfg(test)]
+fn run_before_wal_hook() {
+    BEFORE_WAL_HOOK.with(|h| {
+        if let Some(mut f) = h.borrow_mut().take() {
+            f();
+        }
+    });
+}
+
 /// `(user_version, application_id, schema_is_empty)` — read-only, so
 /// safe to call on a file we may end up refusing.
 fn registry_markers(conn: &Connection) -> Result<(i32, i32, bool)> {
     let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    #[cfg(test)]
+    run_between_markers_hook();
     let app: i32 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let objects: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))?;
     Ok((version, app, objects == 0))
+}
+
+/// The initial markers come from ONE deferred snapshot: separate
+/// autocommit reads can straddle a concurrent creator's commit and
+/// combine (version from before, app/schema from after) into a tuple
+/// that looks foreign. The snapshot is rolled back before returning —
+/// holding SHARED into the `BEGIN IMMEDIATE` recheck / WAL switch
+/// below would block the creator's commit and trip SQLite's
+/// lock-upgrade deadlock avoidance.
+fn registry_markers_snapshot(conn: &mut Connection) -> Result<(i32, i32, bool)> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let markers = registry_markers(&tx)?;
+    tx.rollback()?;
+    Ok(markers)
 }
 
 /// Create-or-open gate mirroring schema.rs: version and ownership are
@@ -210,7 +257,7 @@ fn ensure_registry(conn: &mut Connection, path: &str) -> Result<()> {
     // Connection-local only (never persisted): lets a concurrent
     // first-open wait out the creator's initialization below.
     conn.pragma_update(None, "busy_timeout", 5_000)?;
-    let (found, app, schema_empty) = registry_markers(conn)?;
+    let (found, app, schema_empty) = registry_markers_snapshot(conn)?;
     if found == REGISTRY_SCHEMA_VERSION && app == REGISTRY_APP_ID {
         return apply_pragmas(conn);
     }
@@ -255,8 +302,33 @@ fn ensure_registry(conn: &mut Connection, path: &str) -> Result<()> {
     apply_pragmas(conn)
 }
 
+/// Switch to WAL with a bounded SQLITE_BUSY retry. The creator
+/// commits its schema before this runs, and another opener that saw
+/// the still-empty file can hold RESERVED (`BEGIN IMMEDIATE` recheck)
+/// in that gap; the journal-mode switch upgrades its read transaction
+/// to a write one, and that upgrade returns SQLITE_BUSY immediately
+/// (busy_timeout is not consulted — deadlock avoidance). The failed
+/// pragma has released its read lock, so retrying is safe; the bound
+/// matches the connection busy_timeout.
+fn enable_wal(conn: &Connection) -> Result<()> {
+    #[cfg(test)]
+    run_before_wal_hook();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Ok(()) => return Ok(()),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 fn apply_pragmas(conn: &Connection) -> Result<()> {
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    enable_wal(conn)?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5_000)?;
@@ -1147,5 +1219,115 @@ mod tests {
         assert_eq!(got.agent.unwrap().agent_id, agent);
         assert_eq!(got.state.unwrap().cursor_blob, Some(vec![7, 7, 7]));
         assert_eq!(reg.presence_events(&agent).unwrap().len(), 1);
+    }
+
+    // (4b) The initial ownership markers must come from ONE snapshot:
+    // a creator forced to commit between this opener's version read
+    // and its app/schema reads must not produce a mixed
+    // (version 0, app BNDR, nonempty) tuple misread as foreign.
+    #[test]
+    fn registry_first_open_markers_single_snapshot() {
+        use std::sync::mpsc::channel;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("registry.sqlite");
+        let (go_tx, go_rx) = channel::<()>();
+        let (committing_tx, committing_rx) = channel::<()>();
+        let (committed_tx, committed_rx) = channel::<()>();
+        let creator_path = path.clone();
+        let creator = std::thread::spawn(move || {
+            go_rx.recv().unwrap();
+            let conn = Connection::open(&creator_path).unwrap();
+            conn.pragma_update(None, "busy_timeout", 10_000).unwrap();
+            conn.execute_batch(&format!(
+                "BEGIN IMMEDIATE;\n{REGISTRY_DDL}\nPRAGMA application_id = {REGISTRY_APP_ID};\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+            ))
+            .unwrap();
+            committing_tx.send(()).unwrap();
+            conn.execute_batch("COMMIT").unwrap();
+            // The receiver lives in the one-shot hook, which may
+            // already have returned (and dropped it) post-fix.
+            let _ = committed_tx.send(());
+        });
+        BETWEEN_MARKERS_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                go_tx.send(()).unwrap();
+                committing_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("creator reaches its commit");
+                // Without a snapshot the creator's commit lands now,
+                // mid-check; with one it cannot (our SHARED lock blocks
+                // its EXCLUSIVE). Either way a bounded wait: pre-fix the
+                // commit arrives within milliseconds, post-fix this
+                // times out and the commit lands after we release.
+                let _ = committed_rx.recv_timeout(std::time::Duration::from_millis(500));
+            }));
+        });
+        let reg = Registry::open(&path).expect(
+            "a creator committing between the version and schema reads \
+             must not misclassify this opener's file as foreign",
+        );
+        creator.join().unwrap();
+        let agent = reg.register(&labels("sess-a"), t(0)).unwrap();
+        let got = reg.restore("sess-a").unwrap().expect("same registry");
+        assert_eq!(got.agent.unwrap().agent_id, agent);
+    }
+
+    // (4c) The WAL switch races another opener's BEGIN IMMEDIATE
+    // recheck: the RESERVED lock makes the journal-mode upgrade fail
+    // with SQLITE_BUSY (busy_timeout is not consulted on upgrade), so
+    // the first open must retry, not propagate the error.
+    #[test]
+    fn registry_open_retries_wal_transition_busy() {
+        use std::sync::mpsc::channel;
+        let home = tempfile::tempdir().unwrap();
+        let path = Arc::new(home.path().join("registry.sqlite"));
+        // A committed registry still in delete mode: the creator's
+        // post-commit position, just before its WAL switch.
+        {
+            let conn = Connection::open(path.as_path()).unwrap();
+            conn.execute_batch(&format!(
+                "{REGISTRY_DDL}\nPRAGMA application_id = {REGISTRY_APP_ID};\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+            ))
+            .unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, "delete", "precondition: not yet WAL");
+        }
+        // The second opener, frozen inside its initialization recheck.
+        let holder = Connection::open(path.as_path()).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (attempting_tx, attempting_rx) = channel::<()>();
+        let opener_path = path.clone();
+        let opener = std::thread::spawn(move || {
+            BEFORE_WAL_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    attempting_tx.send(()).unwrap();
+                }));
+            });
+            Registry::open(opener_path.as_path()).map_err(|e| e.to_string())
+        });
+        attempting_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("opener reaches the WAL switch");
+        // Let the first WAL attempt hit the RESERVED lock, then let
+        // the "second opener" finish its recheck and release.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        holder.execute_batch("ROLLBACK").unwrap();
+        drop(holder);
+        let reg = opener
+            .join()
+            .unwrap()
+            .expect("WAL transition must wait out a racing BEGIN IMMEDIATE");
+        let mode: String = reg
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let agent = reg.register(&labels("sess-a"), t(0)).unwrap();
+        let got = reg.restore("sess-a").unwrap().expect("same registry");
+        assert_eq!(got.agent.unwrap().agent_id, agent);
     }
 }

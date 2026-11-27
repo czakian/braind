@@ -6,13 +6,6 @@
         "command": "\"$BRAIND_REPO/clients/agy/hooks/scripts/braind-session-start.sh\"",
         "timeout": 10
       }
-    ],
-    "PreInvocation": [
-      {
-        "type": "command",
-        "command": "\"$BRAIND_REPO/clients/agy/hooks/scripts/braind-session-start.sh\"",
-        "timeout": 10
-      }
     ]
   }
 }

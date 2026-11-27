@@ -35,8 +35,8 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
 - **`hooks/` — S1 pointer (item 25):** `hooks/hooks.json` is the
   named-hook snippet (`braind-session-start`, `$BRAIND_REPO`
   placeholder the installer later resolves) wiring
-  `hooks/scripts/braind-session-start.sh` to `SessionStart` and
-  `PreInvocation`. On a well-formed camelCase payload the script
+  `hooks/scripts/braind-session-start.sh` to `SessionStart` only.
+  On a well-formed camelCase payload the script
   emits exactly one `injectSteps` entry,
   `{"systemMessage": {"systemMessage": <pointer>}}` — `systemMessage`
   only, because a `userMessage` inject clobbers Stop's
@@ -51,14 +51,38 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   stdout. The pointer measures 147 proxy tokens (pinned
   ceil(chars/4), reported by the tests) of the S1+S2 <300 combined
   budget, leaving 153 for the item-29 Stop sweep.
-- **PreInvocation: shipped-with-gate, resume cover only.** The probe
+- **PreInvocation: omitted — resume limitation recorded.** The probe
   proved SessionStart misses a real entry point — `--conversation`
-  resume fires no SessionStart — so PreInvocation ships, gated to
-  `invocationNum == 0` AND `initialNumSteps > 1` (both JSON numbers:
-  resume fired with `initialNumSteps` 6, every fresh first
-  PreInvocation with 1). A fresh session therefore gets exactly one
-  pointer (from SessionStart), a resumed process gets it back, and
-  the per-prompt tier (injecting on later invocations) stays omitted.
+  resume fires no SessionStart (run N1: PreInvocation with
+  `invocationNum` reset to 0, `initialNumSteps` 6). A first version
+  gated PreInvocation to `invocationNum == 0` AND
+  `initialNumSteps > 1` as resume cover, but review
+  `codex-20261127-102807-44bf` replayed probe K2 against it: in one
+  *fresh* conversation, a background continuation after a Stop with
+  `fullyIdle=false` fires PreInvocation with `invocationNum` 0 and
+  `initialNumSteps` 7, same conversation and prompt — the identical
+  counter shape — so the gate injected the pointer twice. No proven
+  payload field separates resume from that continuation, and a
+  heuristic that fails either replay does not ship; the K2 and N1
+  sequences are pinned verbatim in the tests. **Limitation:** a
+  resumed (`--conversation`) process receives no S1 pointer until a
+  reliable discriminator is proven. A fresh session gets exactly
+  one pointer, from SessionStart; the per-prompt tier stays omitted.
+- **Exact-output negative, stated honestly.** Item 25's literal
+  check — prompt `Reply with exactly: PONG. Do not call any tools.`
+  expecting byte-exact `PONG` — **failed and remains failed**: hook
+  and no-hook control alike printed `PONG.\n`, the model copying the
+  prompt's sentence period (fact `01M8E7JSD1ERSQ9V36ZMWCVA7S`).
+  Proposed amended closure criterion, for the orchestrator to
+  accept: the unambiguous prompt ("exactly the four letters PONG
+  and nothing else, no punctuation; do not call any tools"), the
+  expected stdout bytes `PONG\n` (agy `--print` always appends the
+  newline), zero brains calls, and a no-hook control run.
+- **Live-proof hygiene.** The first item-25 proof isolated only the
+  workspace and hooks config; agy still wrote its runtime
+  transcripts under the live `~/.gemini/antigravity-cli/brain/`.
+  Decisive proofs must isolate the runtime home too (scratch
+  `HOME`) and verify `transcriptPath` resolves under scratch.
 
 ## Dialect notes (probe-proven, agy 1.5.18)
 
@@ -84,6 +108,8 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   each skill's contract tool set, procedure fetch present, no foreign
   `mcp__` spellings, no `allowed-tools`), alias drift, and
   `hooks/hooks.json` validity plus `hooks/tests/test_session_start.sh`
-  (the S1 contract: exactly one `systemMessage` injectStep, resume
-  gate, stdout-asserted fail-open, token budget). Item 29 extends it
+  (the S1 contract: exactly one `systemMessage` injectStep on
+  SessionStart, K2/N1 sequence replays pinning the omitted
+  PreInvocation arm, stdout byte-count-asserted fail-open including
+  duplicate discriminators, token budget). Item 29 extends it
   with the Stop checks.

@@ -378,14 +378,17 @@ pub trait EventSource: Send + Sync {
     /// Cursor refusal: an ABSENT cursor (`None`) is the fresh case
     /// and replays from the source's start. A PRESENT cursor that
     /// is malformed, of an unsupported version, internally
-    /// inconsistent, or expired is a different case entirely: the
+    /// inconsistent, expired, or ahead of the session's
+    /// acknowledged checkpoint for any source is a different case
+    /// entirely: the
     /// implementation must refuse the whole cursor with
     /// [`BusError::ResyncRequired`] (whose `cursor` is the point
     /// the caller replays from after surfacing the resync) — never
     /// treat unusable bytes as an absent/empty cursor, never drop
     /// individual positions and subscribe on the remainder, and
     /// leave the session's checkpoint unchanged. A silent empty
-    /// replay is a skip.
+    /// replay is a skip. Older (at-or-behind) checkpoints are
+    /// still accepted and replay as redelivery.
     async fn subscribe(
         &self,
         session_id: &str,
@@ -592,6 +595,23 @@ mod tests {
                     reason,
                     cursor: encode_cursor(&sess.acked),
                 })?;
+                // A well-formed cursor ahead of this session's
+                // acknowledged checkpoint claims delivery that
+                // never happened; honoring it would silently skip
+                // unacked events. Refuse the whole cursor (older
+                // checkpoints still replay as redelivery).
+                if let Some((src, n)) = pos
+                    .iter()
+                    .find(|(src, n)| **n > sess.acked.get(*src).copied().unwrap_or(0))
+                {
+                    return Err(BusError::ResyncRequired {
+                        reason: format!(
+                            "cursor position {n} for {src:?} is ahead of session checkpoint {}",
+                            sess.acked.get(src).copied().unwrap_or(0)
+                        ),
+                        cursor: encode_cursor(&sess.acked),
+                    });
+                }
                 let mut seen: BTreeMap<String, usize> = BTreeMap::new();
                 let mut out = Vec::new();
                 for e in &sess.events {
@@ -1070,6 +1090,32 @@ mod tests {
                 "checkpoint unchanged after bad cursor {bad:?}"
             );
         }
+
+        // Turn-3 finding: a well-formed cursor AHEAD of the
+        // session checkpoint (space acked=1, cursor claims 2)
+        // must refuse whole as a resync from checkpoint 1 —
+        // never silently skip the unacked e2.
+        let ahead = OpaqueCursor(br#"{"v":1,"pos":{"space":2}}"#.to_vec());
+        match src.subscribe("s1", &[], Some(&ahead)).await {
+            Err(BusError::ResyncRequired {
+                reason,
+                cursor: resync,
+            }) => {
+                assert!(!reason.is_empty());
+                assert_eq!(resync, checkpoint);
+                assert_eq!(decode_cursor(Some(&resync)).unwrap()["space"], 1);
+            }
+            Err(other) => panic!("ahead cursor: expected ResyncRequired, got {other:?}"),
+            Ok(_) => panic!("ahead cursor: expected ResyncRequired, got a subscription"),
+        }
+        assert_eq!(src.cursor_of("s1"), checkpoint);
+
+        // An OLDER checkpoint still replays (redelivery, not resync).
+        let older = OpaqueCursor(br#"{"v":1,"pos":{"space":0}}"#.to_vec());
+        let mut rx = src.subscribe("s1", &[], Some(&older)).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().unwrap().event_id, "e1");
+        assert_eq!(rx.recv().await.unwrap().unwrap().event_id, "e2");
+        assert!(rx.recv().await.is_none());
 
         // The valid checkpoint still replays exactly the unacked tail.
         let mut rx = src.subscribe("s1", &[], Some(&checkpoint)).await.unwrap();

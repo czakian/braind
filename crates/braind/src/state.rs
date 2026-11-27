@@ -2232,4 +2232,102 @@ mod tests {
             Some(token.next_cursor().encode().as_slice())
         );
     }
+
+    // Item 20/R4 retention composition: presence prune + daemon
+    // restart must leave an expired session's recovery state
+    // (cursor + subscriptions — the addressed inbox) recoverable,
+    // with expired still distinguishable from never-seen; only past
+    // the 90d tombstone window does the id become never-seen again
+    // (the explicit-resync signal).
+    #[test]
+    fn prune_then_restart_keeps_expired_recoverable_vs_never_seen() {
+        let home = tempfile::tempdir().unwrap();
+        let ttl = Duration::from_secs(24 * 3600);
+        let t0 = Utc::now() - chrono::Duration::hours(49);
+        let agent_id;
+        {
+            let reg = Registry::open(&home.path().join("registry.sqlite")).unwrap();
+            agent_id = reg
+                .register(
+                    &RegisterAgent {
+                        session_id: "sess-blocked".into(),
+                        harness: Some("muse".into()),
+                        ..Default::default()
+                    },
+                    t0,
+                )
+                .unwrap();
+            reg.upsert_state(&StoredState {
+                session_id: "sess-blocked".into(),
+                attachments: vec![AttachmentState {
+                    spec: NameSpec::parse("plan/foo").unwrap(),
+                    window: None,
+                }],
+                write_target: Some(BrainName::parse("plan/foo").unwrap()),
+                subscriptions: vec!["bus/blockers".into()],
+                cursor_blob: Some(vec![4, 2]),
+                updated_at: t0,
+            })
+            .unwrap();
+            // Presence prune at t0+48h (past TTL): presence events go,
+            // tombstone + cursor recovery stay.
+            let report = reg.prune(t0 + chrono::Duration::hours(48), ttl).unwrap();
+            assert!(report.presence_events_deleted >= 1, "{report:?}");
+            assert_eq!(report.agents_deleted, 0, "{report:?}");
+            assert_eq!(report.session_states_deleted, 0, "{report:?}");
+        }
+        // Daemon restart (open prunes + rehydrates): expired, loud,
+        // scope NOT silently restored — but recovery state survives.
+        let st = open_state(home.path());
+        assert_eq!(
+            st.restore_status("sess-blocked").unwrap(),
+            RestoreStatus::Expired
+        );
+        assert_eq!(
+            st.restore_status("never-seen").unwrap(),
+            RestoreStatus::NeverSeen
+        );
+        let fresh = st.update_session("never-seen", |_| {}).unwrap();
+        assert!(fresh.cursor_blob.is_none() && fresh.subscriptions.is_empty());
+        let rebuilt = st
+            .update_session("sess-blocked", |s| {
+                s.attachments.push(Attachment {
+                    spec: NameSpec::parse("toolbox").unwrap(),
+                    window: None,
+                });
+            })
+            .unwrap();
+        assert_eq!(rebuilt.cursor_blob.as_deref(), Some(&[4u8, 2][..]));
+        assert_eq!(rebuilt.subscriptions, ["bus/blockers"]);
+        assert_eq!(rebuilt.attachments.len(), 1, "old scope cleared");
+        assert_eq!(
+            rebuilt.attachments[0].spec,
+            NameSpec::parse("toolbox").unwrap(),
+            "only the requested attachment is rebuilt"
+        );
+        assert_eq!(
+            rebuilt.agent_id.as_deref(),
+            Some(agent_id.as_str()),
+            "the recovered recipient is the registered agent"
+        );
+        assert_eq!(
+            rebuilt.write_target, None,
+            "the expired write target is cleared, never silently restored"
+        );
+        drop(st);
+        // Past the 90d window the tombstone prunes too: the same id
+        // reads never-seen after restart (explicit resync, no cursor).
+        {
+            let reg = Registry::open(&home.path().join("registry.sqlite")).unwrap();
+            // Well past the rebuild's own fresh activity + 90d.
+            let report = reg.prune(t0 + chrono::Duration::days(200), ttl).unwrap();
+            assert_eq!(report.agents_deleted, 1, "{report:?}");
+            assert!(report.session_states_deleted >= 1, "{report:?}");
+        }
+        let st = open_state(home.path());
+        assert_eq!(
+            st.restore_status("sess-blocked").unwrap(),
+            RestoreStatus::NeverSeen
+        );
+    }
 }

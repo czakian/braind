@@ -3,9 +3,10 @@
 //! request per connection, bearer token from the home — enough for the
 //! daemon's plain-JSON streamable-HTTP endpoint without a client stack.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::config::Config;
@@ -15,6 +16,190 @@ pub struct McpClient {
     token: String,
     session: Option<String>,
     next_id: u64,
+    /// A resumed session (R4) must not be replaced by the fresh id the
+    /// daemon mints at `initialize` — continuity IS presenting the
+    /// stored id on every later request.
+    resumed: bool,
+    /// The held relaunch claim (R4): its flock is the one-live-bridge
+    /// exclusion and its store file is where a freshly assigned
+    /// session id is persisted for the next relaunch. `None` for a
+    /// plain client (corpus, in-process) and for a collision-fresh
+    /// bridge, which must never overwrite the owner's stored session.
+    claim: Option<SessionClaim>,
+    /// A freshly assigned session whose relaunch mapping has not yet
+    /// persisted: no work is acknowledged or accepted until the store
+    /// write succeeds, and every later message retries it first.
+    pending_persist: Option<String>,
+}
+
+/// The frozen relaunch key (bus epic 1 / R4): (parent pid, parent
+/// start time, slot). The slot is `BRAIND_CONNECT_SLOT`, set per
+/// conversation by the registration wrapper, default `main`. One
+/// LIVE bridge per key: a second live claim starts fresh loudly
+/// rather than resuming. Trusted-local addressing only — this key is
+/// continuity, never a credential (item 4 trusted-local supersede).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelaunchKey {
+    pub parent_pid: u32,
+    pub parent_start: String,
+    /// The EXACT bytes of `BRAIND_CONNECT_SLOT` (or `main` when the
+    /// variable is absent): never trimmed or lossily decoded, so two
+    /// distinct explicit values can never select the same store.
+    pub slot: Vec<u8>,
+}
+
+/// `(ppid, starttime)` from one `/proc/<pid>/stat` body: fields after
+/// the parenthesized comm are state(3), ppid(4), …, starttime(22).
+/// Parsed from BYTES after the final `)`: a comm can make the whole
+/// record invalid UTF-8 while the numeric fields stay readable.
+fn parse_proc_stat(bytes: &[u8]) -> Option<(u32, String)> {
+    let close = bytes.iter().rposition(|&b| b == b')')?;
+    let fields: Vec<&[u8]> = bytes[close + 1..]
+        .split(|b: &u8| b.is_ascii_whitespace())
+        .filter(|f| !f.is_empty())
+        .collect();
+    let ppid: u32 = std::str::from_utf8(fields.get(1)?).ok()?.parse().ok()?;
+    let start = std::str::from_utf8(fields.get(19)?).ok()?;
+    if start.is_empty() || !start.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((ppid, start.to_string()))
+}
+
+/// The slot identity: the exact environment bytes when the variable
+/// is set (even empty or non-Unicode), `main` only when it is absent.
+fn slot_from_env(value: Option<std::ffi::OsString>) -> Vec<u8> {
+    use std::os::unix::ffi::OsStringExt as _;
+    match value {
+        None => b"main".to_vec(),
+        Some(v) => v.into_vec(),
+    }
+}
+
+impl RelaunchKey {
+    pub fn new(parent_pid: u32, parent_start: impl Into<String>, slot: impl AsRef<[u8]>) -> Self {
+        RelaunchKey {
+            parent_pid,
+            parent_start: parent_start.into(),
+            slot: slot.as_ref().to_vec(),
+        }
+    }
+
+    /// This process's key: its parent from `/proc/self/stat`, the
+    /// parent's start time from `/proc/<ppid>/stat` (a recycled pid
+    /// with a different start is a different conversation), and the
+    /// slot env. `None` when either identity component is
+    /// unavailable: the caller starts fresh WITHOUT the claim store,
+    /// because a synthetic (0, "0") key would let unrelated parents
+    /// resume each other's stored session.
+    pub fn current() -> Option<Self> {
+        Self::current_from(Path::new("/proc"), std::env::var_os("BRAIND_CONNECT_SLOT"))
+    }
+
+    fn current_from(proc_root: &Path, slot_env: Option<std::ffi::OsString>) -> Option<Self> {
+        let self_stat = std::fs::read(proc_root.join("self/stat")).ok()?;
+        let (ppid, _) = parse_proc_stat(&self_stat)?;
+        if ppid == 0 {
+            return None;
+        }
+        let parent_stat = std::fs::read(proc_root.join(ppid.to_string()).join("stat")).ok()?;
+        let (_, start) = parse_proc_stat(&parent_stat)?;
+        Some(RelaunchKey {
+            parent_pid: ppid,
+            parent_start: start,
+            slot: slot_from_env(slot_env),
+        })
+    }
+
+    fn file_stem(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(self.parent_pid.to_string().as_bytes());
+        h.update(b"\0");
+        h.update(self.parent_start.as_bytes());
+        h.update(b"\0");
+        h.update(&self.slot);
+        format!("{:x}", h.finalize())
+    }
+}
+
+/// A held relaunch claim: the flock file stays open for the bridge's
+/// lifetime (death releases it, so kill+relaunch can re-claim), and
+/// `store` names the file holding the daemon-assigned session id.
+pub struct SessionClaim {
+    _lock: std::fs::File,
+    store: PathBuf,
+}
+
+impl SessionClaim {
+    fn persist(&self, session: &str) -> std::io::Result<()> {
+        let tmp = self.store.with_extension("tmp");
+        std::fs::write(&tmp, format!("{session}\n"))?;
+        std::fs::rename(&tmp, &self.store)
+    }
+}
+
+pub enum ClaimOutcome {
+    /// First bridge for this key: no stored session yet.
+    Fresh(SessionClaim),
+    /// A previous bridge under this key stored a session: resume it.
+    Resumed {
+        session: String,
+        claim: SessionClaim,
+    },
+    /// Another LIVE bridge holds this key: start fresh, and never
+    /// touch the owner's stored session.
+    Collision,
+}
+
+/// Claim `key` under `<home>/connect/`: try the key's flock; on
+/// success return the stored session if a dead predecessor left one.
+pub fn claim_session(home: &Path, key: &RelaunchKey) -> Result<ClaimOutcome, String> {
+    let dir = home.join("connect");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("connect claim dir {}: {e}", dir.display()))?;
+    let stem = key.file_stem();
+    let lock_path = dir.join(format!("{stem}.lock"));
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("connect claim lock {}: {e}", lock_path.display()))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        // Only contention is a live owner; a backend lock failure is
+        // an error, never a false collision diagnosis.
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(ClaimOutcome::Collision),
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(format!("connect claim lock {}: {e}", lock_path.display()))
+        }
+    }
+    let store = dir.join(format!("{stem}.session"));
+    // Only NotFound is an absent store. Any other read failure — or
+    // content that is not exactly one session id — refuses loudly
+    // and leaves the existing mapping untouched: claiming fresh here
+    // would let the next initialize overwrite the only local
+    // reference to a recoverable session.
+    let stored = match std::fs::read_to_string(&store) {
+        Ok(text) => {
+            let id = text.trim();
+            if id.is_empty() || id.chars().any(char::is_whitespace) {
+                return Err(format!(
+                    "connect session store {} is malformed (expected one session id); \
+                     preserved untouched — fix or remove it to start fresh",
+                    store.display()
+                ));
+            }
+            Some(id.to_string())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("connect session store {}: {e}", store.display())),
+    };
+    let claim = SessionClaim { _lock: lock, store };
+    Ok(match stored {
+        Some(session) => ClaimOutcome::Resumed { session, claim },
+        None => ClaimOutcome::Fresh(claim),
+    })
 }
 
 /// One HTTP response: status, the session header if any, the body.
@@ -63,7 +248,92 @@ impl McpClient {
             token,
             session: None,
             next_id: 1,
+            resumed: false,
+            claim: None,
+            pending_persist: None,
         })
+    }
+
+    /// The `braind connect` client (R4): claim this process's relaunch
+    /// key and resume the stored session a previous bridge under the
+    /// same (parent, slot) left behind, so a killed bridge's relaunch
+    /// restores its own attach state from the daemon's durable
+    /// registry. A second LIVE claim on the key starts fresh loudly.
+    /// Stdout is the MCP protocol channel, so every notice goes to
+    /// stderr.
+    pub fn for_connect(home: &Path, config: &Config) -> Result<Self, String> {
+        let mut client = Self::for_home(home, config)?;
+        // No parent identity, no claim: a synthetic key would be
+        // shared by unrelated parents and cross-restore a stranger's
+        // session, so start fresh and say so.
+        let Some(key) = RelaunchKey::current() else {
+            eprintln!(
+                "braind connect: parent identity unavailable (no readable parent pid/start \
+                 time in /proc) — starting a fresh session without relaunch continuity; \
+                 attach state will NOT be restored on relaunch"
+            );
+            return Ok(client);
+        };
+        let slot = String::from_utf8_lossy(&key.slot).into_owned();
+        match claim_session(home, &key)? {
+            ClaimOutcome::Fresh(claim) => client.claim = Some(claim),
+            ClaimOutcome::Resumed { session, claim } => {
+                eprintln!(
+                    "braind connect: resuming session {session} for slot {slot:?} (parent {})",
+                    key.parent_pid
+                );
+                client.session = Some(session);
+                client.resumed = true;
+                client.claim = Some(claim);
+            }
+            ClaimOutcome::Collision => {
+                eprintln!(
+                    "braind connect: slot {slot:?} under parent {} is already claimed by a live \
+                     bridge — starting a fresh session; the live bridge's attach state will \
+                     NOT be restored here (one live bridge per slot)",
+                    key.parent_pid
+                );
+            }
+        }
+        Ok(client)
+    }
+
+    /// Retry the pending relaunch-mapping write, if any. Called
+    /// before every forwarded message: while a fresh claimed session
+    /// is unpersisted, no session work is accepted.
+    fn ensure_persisted(&mut self) -> Result<(), String> {
+        let Some(session) = self.pending_persist.clone() else {
+            return Ok(());
+        };
+        let claim = self
+            .claim
+            .as_ref()
+            .expect("a pending persist only exists under a claim");
+        claim.persist(&session).map_err(|e| {
+            format!(
+                "cannot store session for relaunch at {}: {e}",
+                claim.store.display()
+            )
+        })?;
+        self.pending_persist = None;
+        Ok(())
+    }
+
+    /// Adopt the session id the daemon assigned at `initialize`. A
+    /// resumed client ignores it (continuity is the stored id). A
+    /// fresh CLAIMED client must persist it before the initialize
+    /// reply is acknowledged: on failure the id is kept pending and
+    /// every later message retries the write before any work.
+    fn note_assigned_session(&mut self, session: String) -> Result<(), String> {
+        if self.resumed || self.session.as_deref() == Some(session.as_str()) {
+            return Ok(());
+        }
+        self.session = Some(session.clone());
+        if self.claim.is_some() {
+            self.pending_persist = Some(session);
+            self.ensure_persisted()?;
+        }
+        Ok(())
     }
 
     async fn post(&self, body: &Value) -> Result<Response, String> {
@@ -137,6 +407,9 @@ impl McpClient {
     /// an accepted notification (202). The session the daemon assigns at
     /// `initialize` rides every later message.
     pub async fn forward(&mut self, msg: &Value) -> Result<Option<Value>, String> {
+        // An unpersisted fresh mapping blocks all work until the
+        // store write lands (retried here, before anything is sent).
+        self.ensure_persisted()?;
         let resp = self.post(msg).await?;
         match resp.status {
             200 => {}
@@ -144,8 +417,14 @@ impl McpClient {
             401 => return Err("the daemon refused the token (401)".into()),
             s => return Err(format!("HTTP {s}: {}", String::from_utf8_lossy(&resp.body))),
         }
-        if resp.session.is_some() {
-            self.session = resp.session;
+        // A resumed client ignores the id minted at `initialize`: it
+        // keeps presenting the stored session, whose durable state the
+        // daemon rehydrated (R2). A fresh claimed client persists the
+        // assigned id BEFORE this reply is acknowledged, so its own
+        // relaunch can resume it; a collision-fresh client (no claim)
+        // never writes the store.
+        if let Some(session) = resp.session {
+            self.note_assigned_session(session)?;
         }
         serde_json::from_slice(&resp.body)
             .map(Some)
@@ -193,6 +472,217 @@ impl McpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proc_stat_fields_parse_past_a_spaced_comm() {
+        // comm may contain spaces/parens; fields count from the last ')'.
+        let stat = b"123 (weird ) name) S 42 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 999 20";
+        assert_eq!(parse_proc_stat(stat), Some((42, "999".to_string())));
+        assert_eq!(parse_proc_stat(b"garbage"), None);
+    }
+
+    #[test]
+    fn proc_stat_parses_numeric_fields_from_non_utf8_bytes() {
+        // A comm may make the whole record invalid UTF-8 while the
+        // numeric fields after the final ')' stay readable.
+        let mut stat = b"123 (weird ".to_vec();
+        stat.push(0xff);
+        stat.extend_from_slice(b") S 42 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 999 20");
+        assert!(std::str::from_utf8(&stat).is_err());
+        assert_eq!(parse_proc_stat(&stat), Some((42, "999".to_string())));
+    }
+
+    fn fake_stat(pid: u32, ppid: u32, start: u64) -> Vec<u8> {
+        // After ')': state(0) ppid(1), 17 filler fields, starttime(19).
+        let mut s = format!("{pid} (bridge) S {ppid}");
+        for _ in 0..17 {
+            s.push_str(" 1");
+        }
+        s.push_str(&format!(" {start} 0"));
+        s.into_bytes()
+    }
+
+    #[test]
+    fn current_key_needs_a_real_parent_identity() {
+        let root = tempfile::tempdir().unwrap();
+        // Nothing readable: no key — never a synthetic (0, "0") that
+        // unrelated parents would share.
+        assert!(RelaunchKey::current_from(root.path(), None).is_none());
+        std::fs::create_dir_all(root.path().join("self")).unwrap();
+        std::fs::write(root.path().join("self/stat"), fake_stat(100, 50, 1)).unwrap();
+        // Self known but the parent's start is not: still no key.
+        assert!(RelaunchKey::current_from(root.path(), None).is_none());
+        std::fs::create_dir_all(root.path().join("50")).unwrap();
+        let mut parent = b"50 (par".to_vec();
+        parent.push(0xff);
+        parent.extend_from_slice(b"ent) S 1");
+        for _ in 0..17 {
+            parent.extend_from_slice(b" 1");
+        }
+        parent.extend_from_slice(b" 777 0");
+        std::fs::write(root.path().join("50/stat"), &parent).unwrap();
+        let key = RelaunchKey::current_from(root.path(), None).unwrap();
+        assert_eq!(key.parent_pid, 50);
+        assert_eq!(key.parent_start, "777");
+        assert_eq!(key.slot, b"main".to_vec(), "absent env defaults");
+        // A ppid of 0 is not a parent identity.
+        std::fs::write(root.path().join("self/stat"), fake_stat(100, 0, 1)).unwrap();
+        assert!(RelaunchKey::current_from(root.path(), None).is_none());
+    }
+
+    #[test]
+    fn slot_identity_is_the_exact_env_bytes() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let os = |b: &[u8]| std::ffi::OsString::from_vec(b.to_vec());
+        assert_eq!(slot_from_env(None), b"main".to_vec());
+        assert_eq!(slot_from_env(Some(os(b"alpha"))), b"alpha".to_vec());
+        assert_eq!(slot_from_env(Some(os(b"alpha "))), b"alpha ".to_vec());
+        assert_eq!(slot_from_env(Some(os(b""))), Vec::<u8>::new());
+        assert_eq!(slot_from_env(Some(os(&[0xff]))), vec![0xff]);
+
+        // Sequential claims: values that used to alias (trimmed /
+        // non-Unicode-to-default) are distinct stores now.
+        let home = tempfile::tempdir().unwrap();
+        let alpha = RelaunchKey::new(7, "100", b"alpha");
+        let ClaimOutcome::Fresh(claim) = claim_session(home.path(), &alpha).unwrap() else {
+            panic!("alpha claim is fresh");
+        };
+        claim.persist("sess-alpha").unwrap();
+        drop(claim);
+        for other in [b"alpha ".to_vec(), vec![0xff], b"main".to_vec()] {
+            let key = RelaunchKey::new(7, "100", other.clone());
+            assert!(
+                matches!(
+                    claim_session(home.path(), &key).unwrap(),
+                    ClaimOutcome::Fresh(_)
+                ),
+                "slot {other:?} must not resume alpha's session"
+            );
+        }
+        let ClaimOutcome::Resumed { session, .. } = claim_session(home.path(), &alpha).unwrap()
+        else {
+            panic!("the exact slot still resumes its own session");
+        };
+        assert_eq!(session, "sess-alpha");
+    }
+
+    #[test]
+    fn fresh_session_must_persist_before_it_is_acknowledged() {
+        let home = tempfile::tempdir().unwrap();
+        let key = RelaunchKey::new(7, "100", "alpha");
+        let ClaimOutcome::Fresh(claim) = claim_session(home.path(), &key).unwrap() else {
+            panic!("first claim is fresh");
+        };
+        let store = claim.store.clone();
+        let mut client = McpClient {
+            addr: "127.0.0.1:1".into(),
+            token: "t".into(),
+            session: None,
+            next_id: 1,
+            resumed: false,
+            claim: Some(claim),
+            pending_persist: None,
+        };
+        // Sabotage the atomic-write tmp path: initialize must fail
+        // loudly, and no later work is accepted while unpersisted.
+        std::fs::create_dir(store.with_extension("tmp")).unwrap();
+        let err = client
+            .note_assigned_session("sess-new".to_string())
+            .unwrap_err();
+        assert!(err.contains("cannot store session"), "{err}");
+        assert!(!store.exists(), "nothing was stored");
+        assert!(client.ensure_persisted().is_err());
+        // Storage recovers: the pending mapping persists on retry.
+        std::fs::remove_dir(store.with_extension("tmp")).unwrap();
+        client.ensure_persisted().unwrap();
+        assert_eq!(std::fs::read_to_string(&store).unwrap().trim(), "sess-new");
+        assert_eq!(client.session.as_deref(), Some("sess-new"));
+    }
+
+    #[test]
+    fn relaunch_claims_are_slot_distinct_and_single_live() {
+        let home = tempfile::tempdir().unwrap();
+        let alpha = RelaunchKey::new(7, "100", "alpha");
+        let beta = RelaunchKey::new(7, "100", "beta");
+        let ClaimOutcome::Fresh(claim_a) = claim_session(home.path(), &alpha).unwrap() else {
+            panic!("first alpha claim is fresh");
+        };
+        // Same key while live: collision, no claim handed out.
+        assert!(matches!(
+            claim_session(home.path(), &alpha).unwrap(),
+            ClaimOutcome::Collision
+        ));
+        // Distinct slot under the same parent: its own claim.
+        let ClaimOutcome::Fresh(_claim_b) = claim_session(home.path(), &beta).unwrap() else {
+            panic!("beta claim is its own");
+        };
+        // Same pid, different parent start: a different conversation.
+        let recycled = RelaunchKey::new(7, "200", "alpha");
+        assert!(matches!(
+            claim_session(home.path(), &recycled).unwrap(),
+            ClaimOutcome::Fresh(_)
+        ));
+        claim_a.persist("sess-alpha").unwrap();
+        drop(claim_a);
+        // After the owner dies its stored session resumes.
+        let ClaimOutcome::Resumed { session, .. } = claim_session(home.path(), &alpha).unwrap()
+        else {
+            panic!("relaunch resumes");
+        };
+        assert_eq!(session, "sess-alpha");
+    }
+
+    #[test]
+    fn malformed_existing_store_is_a_loud_error_and_preserved() {
+        let home = tempfile::tempdir().unwrap();
+        let key = RelaunchKey::new(7, "100", "alpha");
+        let ClaimOutcome::Fresh(claim) = claim_session(home.path(), &key).unwrap() else {
+            panic!("first claim is fresh");
+        };
+        let store = claim.store.clone();
+        drop(claim);
+        for bad in ["two tokens\n", "", "  \n"] {
+            std::fs::write(&store, bad).unwrap();
+            let err = match claim_session(home.path(), &key) {
+                Ok(_) => panic!("malformed store {bad:?} must refuse, not claim fresh"),
+                Err(e) => e,
+            };
+            assert!(err.contains("session store"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(&store).unwrap(),
+                bad,
+                "malformed store is preserved untouched"
+            );
+        }
+        std::fs::write(&store, [0xff, 0xfe]).unwrap();
+        assert!(
+            claim_session(home.path(), &key).is_err(),
+            "non-UTF8 store must refuse, not claim fresh"
+        );
+        assert_eq!(std::fs::read(&store).unwrap(), [0xff, 0xfe]);
+    }
+
+    #[test]
+    fn unreadable_existing_store_is_not_treated_as_absent() {
+        let home = tempfile::tempdir().unwrap();
+        let key = RelaunchKey::new(7, "100", "alpha");
+        let ClaimOutcome::Fresh(claim) = claim_session(home.path(), &key).unwrap() else {
+            panic!("first claim is fresh");
+        };
+        let store = claim.store.clone();
+        claim.persist("sess-x").unwrap();
+        drop(claim);
+        // A read failure other than NotFound (here: the store path is a
+        // directory) must surface, never fall through to Fresh.
+        std::fs::remove_file(&store).unwrap();
+        std::fs::create_dir(&store).unwrap();
+        let err = match claim_session(home.path(), &key) {
+            Ok(_) => panic!("unreadable store must refuse, not claim fresh"),
+            Err(e) => e,
+        };
+        assert!(err.contains("session store"), "{err}");
+        assert!(store.is_dir(), "existing store path is preserved");
+    }
 
     #[test]
     fn chunked_bodies_decode() {

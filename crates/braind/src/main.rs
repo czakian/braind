@@ -393,7 +393,10 @@ async fn reembed(home: PathBuf, mut args: Args) {
 
 async fn connect(home: PathBuf) {
     let config = load_config(&home);
-    let mut client = braind::client::McpClient::for_home(&home, &config).unwrap_or_else(|e| die(e));
+    // R4: claim the (parent, slot) relaunch key so a relaunched
+    // bridge resumes its own session; corpus keeps the plain client.
+    let mut client =
+        braind::client::McpClient::for_connect(&home, &config).unwrap_or_else(|e| die(e));
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     braind::bridge::bridge(&mut client, stdin, tokio::io::stdout())
         .await

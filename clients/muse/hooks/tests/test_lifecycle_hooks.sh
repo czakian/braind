@@ -105,6 +105,12 @@ mk_mat(){ # outfile, outcome_kind, intent_id, run_id, delivery_or_started_record
 mk_drained(){ # text, outfile, run_id, [source]
   python3 -c 'import json,sys; t=sys.argv[1]; src=sys.argv[4] if len(sys.argv)>4 else "user_steer"; print(json.dumps({"id":"drn-"+sys.argv[3],"payload_type":"runtime.session","payload":{"event":{"kind":"inbox_item_drained","item_id":"item-"+sys.argv[3],"drain_target_run_stream":{"kind":"run","id":sys.argv[3]},"delivery_snapshot":{"disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":src}}},"kind":"run","run_id":sys.argv[3]}}))' "$1" "$2" "$3" "${4:-user_steer}" > "$2"
 }
+mk_intent_2blocks(){ # text1, text2, outfile, intent_id, record_id — accepted with TWO text blocks
+  python3 -c 'import json,sys; print(json.dumps({"id":sys.argv[5],"payload_type":"runtime.user_intent.accepted","payload":{"surface":"main","semantic_kind":{"kind":"chat"},"intent_id":sys.argv[4],"model_messages":[{"content":[{"kind":"text","text":sys.argv[1]},{"kind":"text","text":sys.argv[2]}]}]}}))' "$1" "$2" "$3" "$4" "$5" > "$3"
+}
+mk_drained_notgt(){ # text, outfile, payload_run_id, [source] — drain with NO drain_target_run_stream
+  python3 -c 'import json,sys; t=sys.argv[1]; src=sys.argv[4] if len(sys.argv)>4 else "background_task_terminal"; print(json.dumps({"id":"drn-nt","payload_type":"runtime.session","payload":{"event":{"kind":"inbox_item_drained","item_id":"item-nt","delivery_snapshot":{"disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":src}}},"kind":"run","run_id":sys.argv[3]}}))' "$1" "$2" "$3" "${4:-background_task_terminal}" > "$2"
+}
 mk_drained_ids(){ # text, outfile, target_run_id, payload_run_id ("" = omit), [source]
   python3 -c 'import json,sys; t=sys.argv[1]; src=sys.argv[5] if len(sys.argv)>5 else "user_steer"; pay={"event":{"kind":"inbox_item_drained","item_id":"item-x","drain_target_run_stream":{"kind":"run","id":sys.argv[3]},"delivery_snapshot":{"disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":src}}},"kind":"run"}; pay.update({"run_id":sys.argv[4]} if sys.argv[4] else {}); print(json.dumps({"id":"drn-x","payload_type":"runtime.session","payload":pay}))' "$1" "$2" "$3" "$4" "${5:-user_steer}" > "$2"
 }
@@ -491,6 +497,68 @@ mk_started_run "" "$L8" "run-TGT" "rec-start-TGT"
 catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(split-id background drain + target empty start) blocks (74cd turn 6 #3 non-user scoped)" $?
+
+# --- Turn-7 (74cd): first start confirmation retains ALL decoded
+# accepted blocks; split non-user drain registers only its target.
+# (1) Two-block accepted turn whose started prompt carries only the
+# first block: the FIRST associated confirmation must restore the
+# second (exact) block, not skip it as an already-started run.
+mk_intent_2blocks "Document the change." "Return only JSON." "$L1" "run-A" "rec-acc-A"
+mk_started_run "Document the change." "$L2" "run-A" "rec-start-A"
+mk_mat "$L3" "top_level_turn_started" "run-A" "run-A" "rec-start-A" "rec-acc-A"
+catfiles "$TPST" "$L1" "$L2" "$L3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(two-block accepted exact + first confirmation) silent (74cd turn 7 #1)" $?
+# Benign two-block variant stays eligible through the same path.
+mk_intent_2blocks "Document the change." "Also note the gotcha." "$L1" "run-A" "rec-acc-A"
+catfiles "$TPST" "$L1" "$L2" "$L3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(two-block accepted benign + first confirmation) blocks (74cd turn 7 #1)" $?
+# First confirmation also keeps an intervening same-run exact steer.
+mk_intent_2blocks "Document the change." "Also note the gotcha." "$L1" "run-A" "rec-acc-A"
+mk_intent_id "Return only JSON." "$L4" "intent-S" "rec-acc-S"
+mk_steer_id "Return only JSON." "$L5" "run-A" "rec-que-S"
+mk_mat "$L6" "active_run_delivery" "intent-S" "run-A" "rec-que-S" "rec-acc-S"
+catfiles "$TPST" "$L1" "$L2" "$L4" "$L5" "$L6" "$L3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(two-block + intervening exact steer + first confirmation) silent (74cd turn 7 #1)" $?
+# Only SUBSEQUENT confirmations are idempotent: a repeat after the
+# first still cannot clear the restored exact block or later steers.
+mk_intent_2blocks "Document the change." "Return only JSON." "$L1" "run-A" "rec-acc-A"
+mk_intent_id "Also include the session id as a field." "$L4" "intent-S" "rec-acc-S"
+mk_steer_id "Also include the session id as a field." "$L5" "run-A" "rec-que-S"
+mk_mat "$L6" "active_run_delivery" "intent-S" "run-A" "rec-que-S" "rec-acc-S"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L4" "$L5" "$L6" "$L3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(two-block exact + first + repeated confirmation) silent (74cd turn 7 #1)" $?
+# A distinct verified benign turn after the restored exact still resets.
+mk_intent_id "fix the hooks and note the gotcha" "$L7" "run-B" "rec-acc-B"
+mk_started_run "fix the hooks and note the gotcha" "$L8" "run-B" "rec-start-B"
+mk_mat "$L9" "top_level_turn_started" "run-B" "run-B" "rec-start-B" "rec-acc-B"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8" "$L9"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(two-block exact, then distinct benign turn) blocks (74cd turn 7 #1 reset)" $?
+# (2) Split non-user drain (native subagent_input shape: recording
+# parent run != drain target child run): the TARGET empty start is
+# explained, an otherwise unbacked PARENT empty start is not.
+mk_intent_id "fix the hooks and note the gotcha" "$L1" "run-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$L2" "run-A" "rec-start-A"
+mk_mat "$L3" "top_level_turn_started" "run-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_drained_ids "child assignment text" "$L7" "run-TGT" "run-PAY" "subagent_input"
+mk_started_run "" "$L8" "run-TGT" "rec-start-TGT"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(split subagent_input drain + target empty start) blocks (74cd turn 7 #2)" $?
+mk_started_run "" "$L8" "run-PAY" "rec-start-PAY"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(split subagent_input drain + parent empty start) silent (74cd turn 7 #2)" $?
+# With no explicit target, the recording run is the fallback receiver.
+mk_drained_notgt "background result text" "$L7" "run-PAY"
+mk_started_run "" "$L8" "run-PAY" "rec-start-PAY"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(non-user drain without target + recording-run empty start) blocks (74cd turn 7 #2 fallback)" $?
 
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)

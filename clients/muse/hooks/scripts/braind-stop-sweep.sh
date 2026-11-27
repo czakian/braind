@@ -45,10 +45,15 @@
 #      associate by intent/delivery/record ID with an already-decoded
 #      instruction, and an empty run start is decoded only when a
 #      decoded inbox drain (user_steer snapshot text, or a classified
-#      non-user snapshot) backs that run. A repeated start
-#      confirmation for an already-started run is idempotent — it
-#      never clears that run's later steers; a recognized user event
-#      (by payload_type) with a malformed non-object payload, and a
+#      non-user snapshot) backs that run. The FIRST start
+#      confirmation for a run retains every decoded accepted block
+#      of that turn alongside intervening same-run steers; only
+#      subsequent confirmations are idempotent, and a split
+#      non-user drain backs only its explicit target run (the
+#      recording run is a fallback only when no target is named)
+#      (74cd turn 7). A repeated start confirmation never clears
+#      that run's later steers; a recognized user event (by
+#      payload_type) with a malformed non-object payload, and a
 #      drained user_steer whose receiving-run identifiers disagree,
 #      are unverifiable (74cd turn 6). The phrase matching is a
 #      CONSERVATIVE HEURISTIC, not a proof: it errs silent (quoted or
@@ -199,6 +204,9 @@ current_run = None
 started_runs = set()  # runs whose top-level start was already processed:
 # a repeated start confirmation for one of these is idempotent and
 # must preserve steers delivered to that run since (74cd turn 6)
+confirmed_runs = set()  # runs whose FIRST associated start confirmation
+# was processed: that first one must retain every decoded block of its
+# turn even when the started line already ran (74cd turn 7)
 decoded_ids = {}  # intent/delivery/record id -> decoded instruction texts
 drained_runs = set()  # runs whose empty started a decoded drain explains
 pending_drain = False  # drain seen, its (run-id-less) empty start pending
@@ -337,23 +345,33 @@ if path:
                 if matched is None:
                     verifiable = False  # unmatched user delivery
                 elif okind == "top_level_turn_started":
-                    # Verified new top-level turn ONLY when its run
-                    # has not already started: its segment is exactly
-                    # its own decoded texts (the started line normally
-                    # already made it so; this also covers a
-                    # materialized turn whose started line is absent).
-                    # A repeated confirmation for an already-started
-                    # run is idempotent — it preserves steers delivered
-                    # to that run since its start (74cd turn 6), and a
-                    # confirmation naming no run proves no distinct
-                    # turn, so it likewise resets nothing.
+                    # The FIRST associated confirmation for a run
+                    # retains ALL decoded accepted blocks of that turn
+                    # (74cd turn 7): the started line may carry only
+                    # the first block and reset the segment to it, so
+                    # a first confirmation for an already-started run
+                    # unions the full decoded texts back in, alongside
+                    # any intervening same-run steers. Only SUBSEQUENT
+                    # confirmations are idempotent — they preserve
+                    # steers delivered since (74cd turn 6). A first
+                    # confirmation for a run that has not started is a
+                    # verified distinct turn and resets the segment to
+                    # exactly its own decoded texts (this also covers
+                    # a materialized turn whose started line is
+                    # absent). A confirmation naming no run proves no
+                    # distinct turn, so it resets nothing.
                     orun = outcome.get("run_id")
                     if isinstance(orun, str) and orun \
-                            and orun not in started_runs:
-                        if seg_prompts != matched:
+                            and orun not in confirmed_runs:
+                        if orun in started_runs or orun == current_run:
+                            for t in matched:
+                                if t not in seg_prompts:
+                                    seg_add(t)
+                        elif seg_prompts != matched:
                             seg_prompts.clear()
                             for t in matched:
                                 seg_add(t)
+                        confirmed_runs.add(orun)
                         started_runs.add(orun)
                         current_run = orun
                 elif run_id or isinstance(outcome.get("run_id"), str):
@@ -390,23 +408,24 @@ if path:
             snap = event.get("delivery_snapshot")
             ssrc = snap.get("source") if isinstance(snap, dict) else None
             sname = ssrc.get("source") if isinstance(ssrc, dict) else None
-            targets = []
             tgt = event.get("drain_target_run_stream")
-            if isinstance(tgt, dict) and isinstance(tgt.get("id"), str) \
-                    and tgt["id"]:
-                targets.append(tgt["id"])
-            if run_id and run_id not in targets:
-                targets.append(run_id)
+            tgt_id = tgt.get("id") if isinstance(tgt, dict) else None
+            tgt_id = tgt_id if isinstance(tgt_id, str) and tgt_id else None
+            # The receiver is the explicit drain target when named;
+            # the recording (payload) run is only a fallback when no
+            # target is present (74cd turn 7): native non-user drains
+            # legitimately split parent/target runs, and the parent
+            # delivery supplies no instruction for an empty parent
+            # start, so it must not be registered beside the target.
+            targets = [tgt_id or run_id] if (tgt_id or run_id) else []
             if isinstance(snap, dict) and isinstance(sname, str) and sname:
-                if sname == "user_steer" and len(targets) > 1:
+                if sname == "user_steer" and tgt_id and run_id \
+                        and tgt_id != run_id:
                     # The available receiving-run identifiers
                     # (drain_target_run_stream.id, payload.run_id)
                     # disagree about which run received this user
                     # instruction: unverifiable for an empty start
                     # naming either (74cd turn 6). Register neither.
-                    # Non-user snapshots never gate and native ones
-                    # legitimately split parent/target runs, so they
-                    # keep explaining their starts as before.
                     verifiable = False
                 else:
                     drained_runs.update(targets)

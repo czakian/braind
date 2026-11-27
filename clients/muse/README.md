@@ -75,7 +75,20 @@ Code plugin.
   receiving-run identifiers agree, and a split non-user drain backs
   only its explicit target run, not the recording run — the
   recording run is a fallback only when the target is absent, and
-  a present-but-undecodable target backs no run at all),
+  a present-but-undecodable target backs no run at all; the active
+  top-level reply is tracked independently of inbox receivers, so
+  a child drain or a delayed delivery never makes a repeated
+  started line look like a new turn, accepted blocks stay pending
+  by intent until the receiving turn is established (a partial
+  start keeps every block, an active-run delivery applies its
+  matched blocks to the receiving run, and an unresolved exact
+  demand stays silent), a present-but-invalid `run_id` never
+  consumes drain credit and an intervening drain or distinct turn
+  invalidates a pending ID-less drain, a present drain snapshot
+  with an undecodable source is unverifiable unless a decoded
+  queued delivery establishes its identity, and a run start
+  missing its prompt is unverifiable while task starts stay
+  ignored),
   and unknown eligibility (no log, no instruction, a log beyond the
   tail window, a malformed line, a user delivery the shell cannot
   decode or associate) never blocks. The phrase matcher is a

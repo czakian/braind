@@ -117,6 +117,15 @@ mk_drained_ids(){ # text, outfile, target_run_id, payload_run_id ("" = omit), [s
 mk_drained_rawtgt(){ # text, outfile, raw drain_target_run_stream JSON, payload_run_id, [source]
   python3 -c 'import json,sys; t=sys.argv[1]; src=sys.argv[5] if len(sys.argv)>5 else "subagent_input"; pay={"event":{"kind":"inbox_item_drained","item_id":"item-raw","drain_target_run_stream":json.loads(sys.argv[3]),"delivery_snapshot":{"disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":src}}},"kind":"run","run_id":sys.argv[4]}; print(json.dumps({"id":"drn-raw","payload_type":"runtime.session","payload":pay}))' "$1" "$2" "$3" "$4" "${5:-subagent_input}" > "$2"
 }
+mk_started_badid(){ # prompt, outfile, raw run_id JSON, record_id — started with present-but-invalid run_id
+  python3 -c 'import json,sys; print(json.dumps({"id":sys.argv[4],"payload_type":"runtime.session","payload":{"event":{"kind":"started","prompt":sys.argv[1]},"kind":"run","run_id":json.loads(sys.argv[3])}}))' "$1" "$2" "$3" "$4" > "$2"
+}
+mk_started_noprompt(){ # outfile, payload_kind (run|task) — started with NO prompt field anywhere
+  python3 -c 'import json,sys; k=sys.argv[2]; ev={"kind":"started"}; pay={"event":ev,"kind":k}; pay.update({"run_id":"run-Z"} if k=="run" else {}); ev.update({"task_id":"task-1"} if k=="task" else {}); print(json.dumps({"id":"rec-noprompt-"+k,"payload_type":"runtime.session","payload":pay}))' "$1" "$2" > "$1"
+}
+mk_drained_rawsrc(){ # text, outfile, target_run_id, payload_run_id, raw snapshot source JSON
+  python3 -c 'import json,sys; t=sys.argv[1]; pay={"event":{"kind":"inbox_item_drained","item_id":"item-src","drain_target_run_stream":{"kind":"run","id":sys.argv[3]},"delivery_snapshot":{"disposition":"steer","body":t,"payload":{"prompt":t},"source":json.loads(sys.argv[5])}},"kind":"run","run_id":sys.argv[4]}; print(json.dumps({"id":"drn-src","payload_type":"runtime.session","payload":pay}))' "$1" "$2" "$3" "$4" "$5" > "$2"
+}
 
 # --- SessionStart: pointer, subordinated to user instructions
 run_hook "$SS" '{"hook_event_name":"SessionStart","source":"startup","cwd":"/tmp","session_id":"s1"}'
@@ -635,6 +644,136 @@ mk_started_run "" "$L8" "run-PAY" "rec-start-PAY"
 catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(user_steer drain, undecodable target + payload-run empty start) blocks (74cd turn 8 #2 non-user scoped)" $?
+
+# --- Fresh review codex-20261127-132505-7e30 (atop 74cd turn 8): the
+# active top-level reply is tracked independently of inbox receivers;
+# accepted blocks stay pending by intent until the receiving turn is
+# established; present-invalid run_ids never consume drain credit; a
+# present snapshot with an undecodable source and a prompt-less run
+# start are unverifiable (ordinary task starts stay ignored).
+G1="$TMPH/f9-1"; G2="$TMPH/f9-2"; G3="$TMPH/f9-3"; G4="$TMPH/f9-4"
+G5="$TMPH/f9-5"; G6="$TMPH/f9-6"; G7="$TMPH/f9-7"; G8="$TMPH/f9-8"
+G9="$TMPH/f9-9"; GA="$TMPH/f9-a"; GB="$TMPH/f9-b"; GC="$TMPH/f9-c"
+# (1a) Child drain must not steal the active reply: parent exact steer
+# survives a split subagent_input drain + repeated parent started.
+mk_intent_id "fix the hooks and note the gotcha" "$G1" "run-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$G2" "run-A" "rec-start-A"
+mk_mat "$G3" "top_level_turn_started" "run-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_intent_id "Return only JSON." "$G4" "intent-S" "rec-acc-S"
+mk_steer_id "Return only JSON." "$G5" "run-A" "rec-que-S"
+mk_mat "$G6" "active_run_delivery" "intent-S" "run-A" "rec-que-S" "rec-acc-S"
+mk_drained_ids "child assignment text" "$G7" "run-C" "run-A" "subagent_input"
+catfiles "$TPST" "$G1" "$G2" "$G3" "$G4" "$G5" "$G6" "$G7" "$G2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(parent exact steer + child drain + repeated parent started) silent (7e30 #1 drain replay)" $?
+mk_intent_id "also mention the second gotcha" "$G4" "intent-S" "rec-acc-S"
+mk_steer_id "also mention the second gotcha" "$G5" "run-A" "rec-que-S"
+catfiles "$TPST" "$G1" "$G2" "$G3" "$G4" "$G5" "$G6" "$G7" "$G2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(parent benign steer + child drain + repeated parent started) blocks (7e30 #1 control)" $?
+# (1b) A delayed active_run_delivery for an older run must not steal
+# the active reply either: B's exact steer survives it + a B repeat.
+mk_intent_id "also check the tests" "$GA" "intent-SA" "rec-acc-SA"
+mk_steer_id "also check the tests" "$GB" "run-A" "rec-que-SA"
+mk_mat "$GC" "active_run_delivery" "intent-SA" "run-A" "rec-que-SA" "rec-acc-SA"
+mk_intent_id "summarize the second issue" "$G7" "run-B" "rec-acc-B"
+mk_started_run "summarize the second issue" "$G8" "run-B" "rec-start-B"
+mk_mat "$G9" "top_level_turn_started" "run-B" "run-B" "rec-start-B" "rec-acc-B"
+mk_intent_id "Return only JSON." "$G4" "intent-S" "rec-acc-S"
+mk_steer_id "Return only JSON." "$G5" "run-B" "rec-que-S"
+mk_mat "$G6" "active_run_delivery" "intent-S" "run-B" "rec-que-S" "rec-acc-S"
+catfiles "$TPST" "$G1" "$G2" "$G3" "$GA" "$GB" "$G7" "$G8" "$G9" "$G4" "$G5" "$G6" "$GC" "$G8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(B exact steer + delayed A active delivery + repeated B started) silent (7e30 #1 delayed delivery)" $?
+# (2) Partial start must not discard accepted blocks: verdict at EACH
+# prefix of a two-block exact turn (accepted / started / confirmed).
+mk_intent_2blocks "Document the change." "Return only JSON." "$G1" "run-A" "rec-acc-A"
+mk_started_run "Document the change." "$G2" "run-A" "rec-start-A"
+mk_mat "$G3" "top_level_turn_started" "run-A" "run-A" "rec-start-A" "rec-acc-A"
+catfiles "$TPST" "$G1"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(two-block exact, prefix=accepted) silent (7e30 #2 prefix)" $?
+catfiles "$TPST" "$G1" "$G2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(two-block exact, prefix=started-first-block) silent (7e30 #2 prefix)" $?
+catfiles "$TPST" "$G1" "$G2" "$G3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(two-block exact, prefix=confirmed) silent (7e30 #2 prefix)" $?
+mk_intent_2blocks "Document the change." "Also note the gotcha." "$G1" "run-A" "rec-acc-A"
+catfiles "$TPST" "$G1" "$G2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(two-block benign, prefix=started-first-block) blocks (7e30 #2 prefix control)" $?
+# (2b) Exact accepted before B started, then confirmed as an
+# active_run_delivery to B (no queued line in the window): silent
+# while the association is unresolved AND after it lands on B.
+mk_intent_id "fix the hooks and note the gotcha" "$G1" "run-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$G2" "run-A" "rec-start-A"
+mk_mat "$G3" "top_level_turn_started" "run-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_intent_id "Return only JSON." "$G4" "intent-X" "rec-acc-X"
+mk_intent_id "summarize the second issue" "$G7" "run-B" "rec-acc-B"
+mk_started_run "summarize the second issue" "$G8" "run-B" "rec-start-B"
+mk_mat "$G9" "top_level_turn_started" "run-B" "run-B" "rec-start-B" "rec-acc-B"
+mk_mat "$GA" "active_run_delivery" "intent-X" "run-B" "rec-que-X" "rec-acc-X"
+catfiles "$TPST" "$G1" "$G2" "$G3" "$G4" "$G7" "$G8" "$G9"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(exact accepted pre-B, B established, delivery unresolved) silent (7e30 #2 unresolved)" $?
+catfiles "$TPST" "$G1" "$G2" "$G3" "$G4" "$G7" "$G8" "$G9" "$GA"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(exact accepted pre-B + active delivery to B) silent (7e30 #2 applied)" $?
+mk_intent_id "also check the tests" "$G4" "intent-X" "rec-acc-X"
+catfiles "$TPST" "$G1" "$G2" "$G3" "$G4" "$G7" "$G8" "$G9" "$GA"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(benign accepted pre-B + active delivery to B) blocks (7e30 #2 control)" $?
+# (3) Present-but-invalid run_id on an empty start never consumes a
+# prior drain's credit; an intervening drain or distinct turn
+# invalidates a pending ID-less drain association.
+mk_intent_id "fix the hooks and note the gotcha" "$G1" "run-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$G2" "run-A" "rec-start-A"
+mk_mat "$G3" "top_level_turn_started" "run-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_drained_ids "child assignment text" "$G7" "run-C" "run-A" "subagent_input"
+mk_started_badid "" "$G8" '{"run":"run-Z"}' "rec-start-Z"
+catfiles "$TPST" "$G1" "$G2" "$G3" "$G7" "$G8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(valid drain + empty start with object run_id) silent (7e30 #3 present-invalid)" $?
+mk_drained_notgt "background result text" "$G7" "run-A"
+mk_drained_rawtgt "child assignment text" "$GA" '{"kind":"run","id":["run-C"]}' "run-A" "subagent_input"
+mk_started "" "$G8"
+catfiles "$TPST" "$G1" "$G2" "$G3" "$G7" "$GA" "$G8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(valid drain + intervening undecodable-target drain + ID-less empty start) silent (7e30 #3 intervening drain)" $?
+mk_started_run "summarize the second issue" "$GB" "run-B" "rec-start-B"
+catfiles "$TPST" "$G1" "$G2" "$G3" "$G7" "$GB" "$G8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(valid drain + distinct turn + ID-less empty start) silent (7e30 #3 distinct turn)" $?
+# (4a) Present drain snapshot with undecodable source is unverifiable
+# unless an independently decoded delivery (the queued line for the
+# same text) establishes its identity.
+mk_drained_rawsrc "background result text" "$G7" "run-T" "run-A" '["background_task_terminal"]'
+catfiles "$TPST" "$G1" "$G2" "$G3" "$G7"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(drain snapshot with array source, no queue) silent (7e30 #4 snapshot)" $?
+mk_started_run "" "$G8" "run-T" "rec-start-T"
+catfiles "$TPST" "$G1" "$G2" "$G3" "$G7" "$G8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(drain snapshot with array source + target empty start, no queue) silent (7e30 #4 snapshot)" $?
+mk_steer "background result text" "$GA" "background_task_terminal"
+catfiles "$TPST" "$G1" "$G2" "$G3" "$GA" "$G7"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(queued background + same-text drain snapshot array source) blocks (7e30 #4 identity established)" $?
+catfiles "$TPST" "$G1" "$G2" "$G3" "$GA" "$G7" "$G8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(identity-established drain + target empty start) blocks (7e30 #4 identity established)" $?
+# (4b) A runtime.session RUN start missing its prompt is unverifiable;
+# an ordinary TASK start without a prompt remains ignored.
+mk_started "fix the hooks and note the gotcha" "$G1"
+mk_started_noprompt "$G2" "run"
+catfiles "$TPST" "$G1" "$G2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(benign start + run started without prompt) silent (7e30 #4 run start)" $?
+mk_started_noprompt "$G2" "task"
+catfiles "$TPST" "$G1" "$G2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(benign start + task started without prompt) blocks (7e30 #4 task ignored)" $?
 
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)

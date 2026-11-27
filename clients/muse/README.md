@@ -88,7 +88,19 @@ Code plugin.
   with an undecodable source is unverifiable unless a decoded
   queued delivery establishes its identity, and a run start
   missing its prompt is unverifiable while task starts stay
-  ignored),
+  ignored — pending accepted entries are keyed by intent/record
+  ID so a materialization consumes only its own entry (a delayed
+  confirmation never releases another intent's shared-text
+  blocks, and an ambiguous partial start retains every matching
+  intent), an identical start record replayed on either start
+  path (`turn.input.user` or `runtime.session` started) is
+  recognized by its already-processed record ID and never clears
+  the segment while a distinct-ID line remains a genuine new
+  turn, and queue recovery stores source and text together by
+  item ID (the text fallback is rejected when known item IDs
+  conflict, a matched user item's stored text is applied to the
+  receiving run even when the drain snapshot has no text, and
+  ambiguous recovery stays silent),
   and unknown eligibility (no log, no instruction, a log beyond the
   tail window, a malformed line, a user delivery the shell cannot
   decode or associate) never blocks. The phrase matcher is a

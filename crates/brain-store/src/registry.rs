@@ -190,18 +190,29 @@ fn check_session_id(session_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// `(user_version, application_id, schema_is_empty)` — read-only, so
+/// safe to call on a file we may end up refusing.
+fn registry_markers(conn: &Connection) -> Result<(i32, i32, bool)> {
+    let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let app: i32 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    let objects: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))?;
+    Ok((version, app, objects == 0))
+}
+
 /// Create-or-open gate mirroring schema.rs: version and ownership are
-/// read BEFORE any pragma, so a foreign file at the registry path is
-/// refused untouched. Unlike the derived catalog, this store is
-/// authoritative — a foreign or outdated file is never replaced.
-fn ensure_registry(conn: &Connection, path: &str) -> Result<()> {
-    let found: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if found == 0 {
-        apply_pragmas(conn)?;
-        conn.execute_batch(&format!(
-            "BEGIN;\n{REGISTRY_DDL}\nPRAGMA application_id = {REGISTRY_APP_ID};\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};\nCOMMIT;"
-        ))?;
-        return Ok(());
+/// read BEFORE any pragma that touches the file, so a foreign file at
+/// the registry path is refused untouched (header, schema, journal
+/// mode preserved). A version-0 file is adoptable only when it is
+/// unmarked-or-ours AND its schema is empty — an ordinary SQLite
+/// database has user_version 0 too. Unlike the derived catalog, this
+/// store is authoritative — a foreign or outdated file is never replaced.
+fn ensure_registry(conn: &mut Connection, path: &str) -> Result<()> {
+    // Connection-local only (never persisted): lets a concurrent
+    // first-open wait out the creator's initialization below.
+    conn.pragma_update(None, "busy_timeout", 5_000)?;
+    let (found, app, schema_empty) = registry_markers(conn)?;
+    if found == REGISTRY_SCHEMA_VERSION && app == REGISTRY_APP_ID {
+        return apply_pragmas(conn);
     }
     if found > REGISTRY_SCHEMA_VERSION {
         return Err(StoreError::SchemaTooNew {
@@ -210,17 +221,37 @@ fn ensure_registry(conn: &Connection, path: &str) -> Result<()> {
             supported: REGISTRY_SCHEMA_VERSION,
         });
     }
-    let actual_app: i32 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-    if actual_app != REGISTRY_APP_ID {
-        return Err(StoreError::NotAPartition(path.to_string()));
-    }
-    if found < REGISTRY_SCHEMA_VERSION {
+    if found != 0 {
+        if app != REGISTRY_APP_ID {
+            return Err(StoreError::NotAPartition(path.to_string()));
+        }
         return Err(StoreError::SchemaBehind {
             path: path.to_string(),
             found,
             supported: REGISTRY_SCHEMA_VERSION,
         });
     }
+    // Version 0: only an unmarked-or-ours, schema-empty file is a
+    // fresh registry. Refuse before WAL or any DDL touches it.
+    if (app != 0 && app != REGISTRY_APP_ID) || !schema_empty {
+        return Err(StoreError::NotAPartition(path.to_string()));
+    }
+    // Serialize the initialization decision: re-check under
+    // BEGIN IMMEDIATE so two concurrent first-opens cannot both run
+    // the DDL — the loser sees the winner's committed registry.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (found, app, schema_empty) = registry_markers(&tx)?;
+    if found == REGISTRY_SCHEMA_VERSION && app == REGISTRY_APP_ID {
+        tx.rollback()?;
+        return apply_pragmas(conn);
+    }
+    if found != 0 || (app != 0 && app != REGISTRY_APP_ID) || !schema_empty {
+        return Err(StoreError::NotAPartition(path.to_string()));
+    }
+    tx.execute_batch(&format!(
+        "{REGISTRY_DDL}\nPRAGMA application_id = {REGISTRY_APP_ID};\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+    ))?;
+    tx.commit()?;
     apply_pragmas(conn)
 }
 
@@ -315,8 +346,8 @@ impl Registry {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)?;
-        ensure_registry(&conn, &path.display().to_string())?;
+        let mut conn = Connection::open(path)?;
+        ensure_registry(&mut conn, &path.display().to_string())?;
         Ok(Registry {
             conn: Mutex::new(conn),
         })
@@ -340,7 +371,10 @@ impl Registry {
                harness = excluded.harness, model = excluded.model, \
                harness_session = excluded.harness_session, cwd = excluded.cwd, \
                persona = excluded.persona, parent_agent_id = excluded.parent_agent_id, \
-               last_heartbeat_at = excluded.last_heartbeat_at, ended_at = NULL \
+               last_heartbeat_at = MAX(last_heartbeat_at, \
+                                       COALESCE(ended_at, last_heartbeat_at), \
+                                       excluded.last_heartbeat_at), \
+               ended_at = NULL \
              RETURNING agent_id",
             params![
                 candidate,
@@ -365,7 +399,10 @@ impl Registry {
 
     /// Refresh `last_heartbeat_at` and append a `heartbeat` event.
     /// `Ok(false)` for an unknown or already-ended agent — never a
-    /// fabricated row; re-register is the resume path.
+    /// fabricated row; re-register is the resume path. Activity
+    /// timestamps are monotonic (an out-of-order write never moves
+    /// retention/presence backwards); the event log keeps the
+    /// caller-supplied timestamp verbatim.
     pub fn heartbeat(&self, agent_id: &str, at: DateTime<Utc>) -> Result<bool> {
         let at = fmt_ts(at);
         let mut conn = self.conn.lock().unwrap();
@@ -373,7 +410,8 @@ impl Registry {
         // An ended agent does not heartbeat back to life; re-register
         // is the resume path. Unknown or ended -> Ok(false), no event.
         let changed = tx.execute(
-            "UPDATE agents SET last_heartbeat_at = ?1 WHERE agent_id = ?2 AND ended_at IS NULL",
+            "UPDATE agents SET last_heartbeat_at = MAX(last_heartbeat_at, ?1) \
+             WHERE agent_id = ?2 AND ended_at IS NULL",
             params![at, agent_id],
         )?;
         if changed == 0 {
@@ -426,7 +464,7 @@ impl Registry {
                write_target = excluded.write_target, \
                subscriptions_json = excluded.subscriptions_json, \
                cursor_blob = excluded.cursor_blob, \
-               updated_at = excluded.updated_at",
+               updated_at = MAX(updated_at, excluded.updated_at)",
             params![
                 state.session_id,
                 attachments_json,
@@ -446,16 +484,22 @@ impl Registry {
     /// heartbeat, which is exactly how callers tell expired from
     /// never-seen and rebuild loudly.
     pub fn restore(&self, session_id: &str) -> Result<Option<RestoredSession>> {
-        let conn = self.conn.lock().unwrap();
-        restored(&conn, session_id)
+        // One deferred read transaction: the agent and state halves
+        // come from a single committed snapshot even when another
+        // handle commits a prune between the two SELECTs.
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        restored(&tx, session_id)
     }
 
     /// Every restorable session (the daemon's rehydration seam, R2),
     /// ordered by session_id. Same no-TTL rule as `restore`.
     pub fn restore_all(&self) -> Result<Vec<RestoredSession>> {
-        let conn = self.conn.lock().unwrap();
+        // ID enumeration and every row read share one snapshot.
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let ids: Vec<String> = {
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT session_id FROM (\
                    SELECT session_id FROM agents \
                    UNION SELECT session_id FROM session_state) ORDER BY session_id",
@@ -464,7 +508,7 @@ impl Registry {
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
         ids.iter()
-            .filter_map(|id| restored(&conn, id).transpose())
+            .filter_map(|id| restored(&tx, id).transpose())
             .collect()
     }
 
@@ -502,30 +546,42 @@ impl Registry {
     /// older than `now - max(presence_ttl, TOMBSTONE_RETENTION)`, so
     /// an expired session's mapping and cursor survive presence pruning.
     pub fn prune(&self, now: DateTime<Utc>, presence_ttl: Duration) -> Result<PruneReport> {
-        let presence_cutoff = fmt_ts(now - to_chrono(presence_ttl));
+        // Checked: a TTL whose cutoff falls below the representable
+        // range (e.g. Duration::MAX) means nothing is old enough to
+        // delete — skip that deletion instead of panicking.
+        let presence_cutoff = now.checked_sub_signed(to_chrono(presence_ttl)).map(fmt_ts);
         let retention = presence_ttl.max(TOMBSTONE_RETENTION);
-        let tombstone_cutoff = fmt_ts(now - to_chrono(retention));
+        let tombstone_cutoff = now.checked_sub_signed(to_chrono(retention)).map(fmt_ts);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let presence_events_deleted = tx.execute(
-            "DELETE FROM presence_events WHERE at < ?1",
-            params![presence_cutoff],
-        )?;
-        // A session counts as active at the later of its heartbeat and
-        // its last state write: neither half is deleted out from under
-        // a still-retained other half.
-        let agents_deleted = tx.execute(
-            "DELETE FROM agents \
-             WHERE COALESCE(ended_at, last_heartbeat_at) < ?1 \
-               AND session_id NOT IN (SELECT session_id FROM session_state WHERE updated_at >= ?1)",
-            params![tombstone_cutoff],
-        )?;
-        let session_states_deleted = tx.execute(
-            "DELETE FROM session_state \
-             WHERE updated_at < ?1 \
-               AND session_id NOT IN (SELECT session_id FROM agents)",
-            params![tombstone_cutoff],
-        )?;
+        let presence_events_deleted = match &presence_cutoff {
+            Some(cutoff) => {
+                tx.execute("DELETE FROM presence_events WHERE at < ?1", params![cutoff])?
+            }
+            None => 0,
+        };
+        // A session counts as active at the LATEST of its heartbeat,
+        // its end, and its last state write: an out-of-order (clock-
+        // skewed) timestamp can never shorten retention, and neither
+        // half is deleted out from under a still-retained other half.
+        let (agents_deleted, session_states_deleted) = match &tombstone_cutoff {
+            Some(cutoff) => {
+                let agents_deleted = tx.execute(
+                    "DELETE FROM agents \
+                     WHERE MAX(last_heartbeat_at, COALESCE(ended_at, last_heartbeat_at)) < ?1 \
+                       AND session_id NOT IN (SELECT session_id FROM session_state WHERE updated_at >= ?1)",
+                    params![cutoff],
+                )?;
+                let session_states_deleted = tx.execute(
+                    "DELETE FROM session_state \
+                     WHERE updated_at < ?1 \
+                       AND session_id NOT IN (SELECT session_id FROM agents)",
+                    params![cutoff],
+                )?;
+                (agents_deleted, session_states_deleted)
+            }
+            None => (0, 0),
+        };
         tx.commit()?;
         Ok(PruneReport {
             presence_events_deleted,
@@ -594,6 +650,7 @@ fn decode_attachments(json: &str) -> Result<Vec<AttachmentState>> {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use std::sync::{Arc, Barrier};
 
     fn t(hour: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 27, hour, 0, 0).unwrap()
@@ -824,5 +881,271 @@ mod tests {
         assert!(got.agent.is_none());
         assert_eq!(got.state.unwrap().write_target.unwrap().as_str(), "braind");
         assert_eq!(reg.restore_all().unwrap().len(), 1);
+    }
+
+    // ── Codex review a2f4 regressions ────────────────────────────────
+
+    fn day(offset: i64) -> DateTime<Utc> {
+        t(0) + chrono::Duration::days(offset)
+    }
+
+    fn cursor_state(session_id: &str, updated_at: DateTime<Utc>) -> SessionState {
+        SessionState {
+            session_id: session_id.into(),
+            attachments: vec![],
+            write_target: None,
+            subscriptions: vec![],
+            cursor_blob: Some(vec![7, 7, 7]),
+            updated_at,
+        }
+    }
+
+    // (1) A foreign version-0 file at the registry path is refused
+    // untouched: header, schema and journal mode all preserved.
+    fn foreign_db_refused(app_id: Option<i32>) {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("registry.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounting (id INTEGER PRIMARY KEY, note TEXT);
+                 INSERT INTO accounting VALUES (1, 'keep me');",
+            )
+            .unwrap();
+            if let Some(id) = app_id {
+                conn.pragma_update(None, "application_id", id).unwrap();
+            }
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, "delete", "precondition: default journal mode");
+        }
+        match Registry::open(&path) {
+            Ok(_) => panic!("foreign database must be refused"),
+            Err(e) => assert!(
+                matches!(e, StoreError::NotAPartition(_)),
+                "expected NotAPartition, got {e:?}"
+            ),
+        }
+        let conn = Connection::open(&path).unwrap();
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        let app: i32 = conn
+            .query_row("PRAGMA application_id", [], |r| r.get(0))
+            .unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 0, "user_version preserved");
+        assert_eq!(app, app_id.unwrap_or(0), "application_id preserved");
+        assert_eq!(mode, "delete", "journal mode preserved (no WAL flip)");
+        let note: String = conn
+            .query_row("SELECT note FROM accounting WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(note, "keep me");
+        let registry_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE name IN ('agents','session_state','presence_events')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(registry_tables, 0, "no registry DDL in a foreign file");
+    }
+
+    #[test]
+    fn registry_refuses_unmarked_foreign_db() {
+        foreign_db_refused(None);
+    }
+
+    #[test]
+    fn registry_refuses_foreign_application_id_db() {
+        foreign_db_refused(Some(123));
+    }
+
+    // (2) A delayed (older) heartbeat must not move last_heartbeat_at
+    // backwards, and retention must run from the latest activity.
+    #[test]
+    fn registry_delayed_heartbeat_does_not_shorten_retention() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let agent = reg.register(&labels("sess-a"), day(0)).unwrap();
+        reg.heartbeat(&agent, day(2)).unwrap();
+        reg.heartbeat(&agent, day(0)).unwrap(); // delayed / clock-skewed
+        assert_eq!(
+            reg.roster_rows().unwrap()[0].last_heartbeat_at,
+            day(2),
+            "heartbeat must be monotonic"
+        );
+        // The event log keeps the supplied timestamps verbatim.
+        let ats: Vec<_> = reg
+            .presence_events(&agent)
+            .unwrap()
+            .iter()
+            .map(|e| e.at)
+            .collect();
+        assert_eq!(ats, [day(0), day(2), day(0)]);
+        // State activity is old, so only the Jan-3 heartbeat can save
+        // the row against a Jan-2 tombstone cutoff.
+        reg.upsert_state(&cursor_state("sess-a", day(0))).unwrap();
+        let report = reg
+            .prune(
+                day(1) + chrono::Duration::days(90),
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+        assert_eq!(report.agents_deleted, 0);
+        assert_eq!(report.session_states_deleted, 0);
+        let got = reg.restore("sess-a").unwrap().expect("retained session");
+        assert_eq!(got.agent.unwrap().agent_id, agent);
+        assert_eq!(got.state.unwrap().cursor_blob, Some(vec![7, 7, 7]));
+    }
+
+    // (2) A backdated end must not override a later heartbeat for prune.
+    #[test]
+    fn registry_backdated_end_does_not_shorten_retention() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let agent = reg.register(&labels("sess-a"), day(0)).unwrap();
+        reg.heartbeat(&agent, day(2)).unwrap();
+        reg.end(&agent, day(0)).unwrap(); // end timestamped before heartbeat
+        reg.upsert_state(&cursor_state("sess-a", day(0))).unwrap();
+        let report = reg
+            .prune(
+                day(1) + chrono::Duration::days(90),
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+        assert_eq!(report.agents_deleted, 0, "prune must use latest activity");
+        assert_eq!(report.session_states_deleted, 0);
+        let got = reg.restore("sess-a").unwrap().expect("retained session");
+        assert_eq!(got.agent.unwrap().agent_id, agent);
+        assert_eq!(got.state.unwrap().cursor_blob, Some(vec![7, 7, 7]));
+    }
+
+    // (2) Re-register and state upserts keep activity timestamps monotonic.
+    #[test]
+    fn registry_reregister_and_state_upsert_activity_is_monotonic() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let agent = reg.register(&labels("sess-a"), day(2)).unwrap();
+        let again = reg.register(&labels("sess-a"), day(0)).unwrap();
+        assert_eq!(agent, again);
+        assert_eq!(reg.roster_rows().unwrap()[0].last_heartbeat_at, day(2));
+        reg.upsert_state(&cursor_state("sess-a", day(2))).unwrap();
+        reg.upsert_state(&cursor_state("sess-a", day(0))).unwrap();
+        assert_eq!(
+            reg.restore("sess-a")
+                .unwrap()
+                .unwrap()
+                .state
+                .unwrap()
+                .updated_at,
+            day(2),
+            "state updated_at must be monotonic"
+        );
+    }
+
+    // (3) restore_all is one snapshot: a prune committed from a second
+    // handle mid-read yields either every session (both halves) or none,
+    // never a partial set or an agent without its state.
+    #[test]
+    fn registry_restore_all_single_snapshot_under_concurrent_prune() {
+        const N: usize = 1000;
+        for _trial in 0..3 {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("registry.sqlite");
+            {
+                let reg = Registry::open(&path).unwrap();
+                let conn = reg.conn.lock().unwrap();
+                let ts = fmt_ts(day(0));
+                conn.execute_batch("BEGIN").unwrap();
+                for i in 0..N {
+                    conn.execute(
+                        "INSERT INTO agents (agent_id, session_id, registered_at, last_heartbeat_at) \
+                         VALUES (?1, ?2, ?3, ?3)",
+                        params![format!("agent-{i:04}"), format!("sess-{i:04}"), ts],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "INSERT INTO session_state (session_id, cursor_blob, updated_at) \
+                         VALUES (?1, x'0707', ?2)",
+                        params![format!("sess-{i:04}"), ts],
+                    )
+                    .unwrap();
+                }
+                conn.execute_batch("COMMIT").unwrap();
+            }
+            let reader = Arc::new(Registry::open(&path).unwrap());
+            let pruner = Arc::new(Registry::open(&path).unwrap());
+            let barrier = Arc::new(Barrier::new(2));
+            let (r, b) = (reader.clone(), barrier.clone());
+            let restore_thread = std::thread::spawn(move || {
+                b.wait();
+                r.restore_all().unwrap()
+            });
+            barrier.wait();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            pruner.prune(day(91), Duration::from_secs(3600)).unwrap();
+            let got = restore_thread.join().unwrap();
+            assert!(
+                got.is_empty() || got.len() == N,
+                "restore_all must be all-or-none under a concurrent prune, got {} of {N}",
+                got.len()
+            );
+            for s in &got {
+                assert!(s.agent.is_some() && s.state.is_some(), "never a split pair");
+            }
+            drop(reader);
+        }
+    }
+
+    // (4) Concurrent first opens of a fresh registry all succeed and
+    // see the same store.
+    #[test]
+    fn registry_concurrent_first_open_all_succeed() {
+        for _trial in 0..10 {
+            let home = tempfile::tempdir().unwrap();
+            let path = Arc::new(home.path().join("registry.sqlite"));
+            let barrier = Arc::new(Barrier::new(4));
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let (p, b) = (path.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        b.wait();
+                        Registry::open(&p).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            let mut regs = Vec::new();
+            for h in handles {
+                regs.push(
+                    h.join()
+                        .unwrap()
+                        .expect("every concurrent first open succeeds"),
+                );
+            }
+            let agent = regs[0].register(&labels("sess-a"), t(0)).unwrap();
+            let got = regs[1].restore("sess-a").unwrap().expect("same registry");
+            assert_eq!(got.agent.unwrap().agent_id, agent);
+        }
+    }
+
+    // (5) Duration::MAX TTL: the cutoff is below the representable
+    // range, so nothing is old enough to delete — and nothing panics.
+    #[test]
+    fn registry_prune_duration_max_skips_deletion() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let agent = reg.register(&labels("sess-a"), t(0)).unwrap();
+        reg.upsert_state(&cursor_state("sess-a", t(0))).unwrap();
+        let report = reg.prune(t(5), Duration::MAX).unwrap();
+        assert_eq!(report, PruneReport::default());
+        let got = reg.restore("sess-a").unwrap().expect("row survives");
+        assert_eq!(got.agent.unwrap().agent_id, agent);
+        assert_eq!(got.state.unwrap().cursor_blob, Some(vec![7, 7, 7]));
+        assert_eq!(reg.presence_events(&agent).unwrap().len(), 1);
     }
 }

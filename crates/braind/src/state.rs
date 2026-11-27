@@ -61,8 +61,8 @@ pub struct Attachment {
 /// before the in-memory clone is returned, and `AppState::open`
 /// rehydrates the live sessions. The label fields mirror the R1
 /// `agents` row — self-described provenance, populated at rehydration
-/// (the intake surface is R3); a legacy unregistered session has them
-/// all `None` and behaves exactly as before R2.
+/// and by the attach `agent` intake (R3); a legacy unregistered
+/// session has them all `None` and behaves exactly as before R2.
 #[derive(Debug, Clone, Default)]
 pub struct Session {
     pub attachments: Vec<Attachment>,
@@ -93,6 +93,20 @@ pub enum RestoreStatus {
     Live,
     Expired,
     NeverSeen,
+}
+
+/// One roster entry (R3): a registered agent's labels, its derived
+/// presence at the roster's `now`, and its durable session scope.
+/// Legacy unregistered sessions never appear — the roster is the
+/// registered agents' projection, stale and ended included (as
+/// `present: false`) until retention prunes their rows.
+#[derive(Debug, Clone)]
+pub struct RosterEntry {
+    pub agent: brain_store::AgentRow,
+    pub present: bool,
+    pub attachments: Vec<Attachment>,
+    pub write_target: Option<BrainName>,
+    pub subscriptions: Vec<String>,
 }
 
 impl Session {
@@ -510,10 +524,25 @@ impl AppState {
     // ── sessions (transport-keyed default scope, §8) ────────────────────
 
     pub fn session(&self, id: &str) -> Session {
+        self.session_at(id, Utc::now())
+    }
+
+    /// Refresh one live session's activity at `now` without returning
+    /// its scope — the dispatch-entry heartbeat (R3): every verb
+    /// traverses `tools::dispatch`, including query/state/pointer-
+    /// follow, which never call `session()`. Unknown ids stay
+    /// never-seen (no row is fabricated), exactly as `session()`.
+    pub fn touch_session_at(&self, id: &str, now: DateTime<Utc>) {
+        let _ = self.session_at(id, now);
+    }
+
+    /// `session()` at an injected clock (the daemon owns time; tests
+    /// step it past the TTL).
+    pub fn session_at(&self, id: &str, now: DateTime<Utc>) -> Session {
         let mut sessions = self.sessions.lock().unwrap();
-        // Sampled under the lock: touches serialize in lock order,
-        // and activity never moves backwards (see `next_activity`).
-        let now = Utc::now();
+        // Sampled by the caller, applied under the lock: touches
+        // serialize in lock order, and activity never moves
+        // backwards (see `next_activity`).
         self.expire_locked(&mut sessions, now);
         // An unknown id returns a default WITHOUT inserting or
         // persisting one — a never-seen session stays never-seen in
@@ -680,6 +709,51 @@ impl AppState {
             Some(_) => Ok(RestoreStatus::Expired),
             None => Ok(RestoreStatus::NeverSeen),
         }
+    }
+
+    /// The roster at `now` (R3): every registered agent with the
+    /// frozen presence derivation (present = not ended AND heartbeat
+    /// age < session TTL — `AgentRow::is_present`), joined with its
+    /// durable session scope. Reads the registry, the authoritative
+    /// rows — never the in-memory map, so a stale-but-retained agent
+    /// still lists (not present) with the scope it would rebuild from.
+    pub fn roster_at(&self, now: DateTime<Utc>) -> Result<Vec<RosterEntry>, StoreError> {
+        let ttl = Duration::from_secs(self.config.daemon.session_ttl_secs);
+        let states: HashMap<String, brain_store::SessionState> = self
+            .registry
+            .restore_all()?
+            .into_iter()
+            .filter_map(|r| r.state.map(|s| (r.session_id, s)))
+            .collect();
+        self.registry
+            .roster_rows()?
+            .into_iter()
+            .map(|agent| {
+                let present = agent.is_present(now, ttl);
+                let (attachments, write_target, subscriptions) = match states.get(&agent.session_id)
+                {
+                    Some(st) => (
+                        st.attachments
+                            .iter()
+                            .map(|a| Attachment {
+                                spec: a.spec.clone(),
+                                window: a.window,
+                            })
+                            .collect(),
+                        st.write_target.clone(),
+                        st.subscriptions.clone(),
+                    ),
+                    None => (Vec::new(), None, Vec::new()),
+                };
+                Ok(RosterEntry {
+                    agent,
+                    present,
+                    attachments,
+                    write_target,
+                    subscriptions,
+                })
+            })
+            .collect()
     }
 
     /// Wall-clock expiry: the persisted `last_heartbeat_at` against
@@ -1260,5 +1334,54 @@ mod tests {
         assert_eq!(s.window_for(&n("plan/foo")), Some(None));
         assert_eq!(s.window_for(&n("plan/bar")), Some(Some(7)));
         assert_eq!(s.window_for(&n("skills")), None);
+    }
+
+    // R3 roster derivation: present = not-ended AND heartbeat age <
+    // session TTL at the injected `now`; stale and ended agents stay
+    // listed as not-present, legacy state-only sessions are absent,
+    // and each entry joins the session's durable scope.
+    #[test]
+    fn roster_derives_presence_and_joins_scope() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state_ttl(home.path(), 3600);
+        let t0 = Utc::now();
+        let reg = |id: &str| RegisterAgent {
+            session_id: id.into(),
+            harness: Some("muse".into()),
+            ..Default::default()
+        };
+        st.registry.register(&reg("sess-live"), t0).unwrap();
+        st.registry.register(&reg("sess-stale"), t0).unwrap();
+        let ended = st.registry.register(&reg("sess-ended"), t0).unwrap();
+        st.registry.end(&ended, t0).unwrap();
+        st.update_session("sess-live", attach_alpha).unwrap();
+        // Legacy: durable state, no agent row.
+        st.update_session("sess-legacy", attach_alpha).unwrap();
+        // Only the live one heartbeats forward.
+        let live_id = st
+            .registry
+            .restore("sess-live")
+            .unwrap()
+            .unwrap()
+            .agent
+            .unwrap()
+            .agent_id;
+        let later = t0 + chrono::Duration::seconds(7200);
+        st.registry.heartbeat(&live_id, later).unwrap();
+
+        let roster = st.roster_at(later).unwrap();
+        let by = |id: &str| roster.iter().find(|e| e.agent.session_id == id);
+        assert_eq!(roster.len(), 3, "legacy session is not a roster agent");
+        assert!(by("sess-legacy").is_none());
+        let live = by("sess-live").unwrap();
+        assert!(live.present);
+        assert_eq!(live.attachments.len(), 3);
+        assert_eq!(
+            live.write_target,
+            Some(BrainName::parse("plan/foo").unwrap())
+        );
+        assert_eq!(live.subscriptions, ["bus/"]);
+        assert!(!by("sess-stale").unwrap().present, "heartbeat past TTL");
+        assert!(!by("sess-ended").unwrap().present, "ended is never present");
     }
 }

@@ -454,8 +454,28 @@ pub async fn dispatch(
     name: &str,
     args: Value,
 ) -> Result<Value> {
+    dispatch_at(state, session_id, name, args, chrono::Utc::now()).await
+}
+
+/// Dispatch at an injected clock. The heartbeat lives HERE, at the
+/// entry point every verb traverses (R3, corrected): refreshing in
+/// `AppState::session()` misses query/state/pointer-follow, which
+/// never call it, so a session active only through them would
+/// expire mid-work. The touch precedes the handler — a refused call
+/// is still the agent alive and talking. Unknown verbs refuse
+/// without touching (no verb was traversed).
+pub async fn dispatch_at(
+    state: &AppState,
+    session_id: &str,
+    name: &str,
+    args: Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Value> {
     match registry().into_iter().find(|t| t.name == name) {
-        Some(t) => (t.run)(state, session_id, args).await,
+        Some(t) => {
+            state.touch_session_at(session_id, now);
+            (t.run)(state, session_id, args).await
+        }
         None => Err(refuse(format!("unknown tool {name:?}"))),
     }
 }
@@ -563,5 +583,139 @@ mod tests {
         let think = (tools.iter().find(|t| t.name == "think").unwrap().schema)();
         assert_eq!(think["properties"]["filter"]["additionalProperties"], false);
         assert!(think["properties"]["ref"]["description"].is_string());
+    }
+
+    // R3 corrected heartbeat (item 19): activity refreshes at the
+    // dispatch ENTRY POINT, so a registered session calling ONLY
+    // query + state — verbs that never call AppState::session() —
+    // stays present beyond one TTL (injected clock), write target
+    // intact, while an idle peer goes stale.
+    #[tokio::test]
+    async fn dispatch_heartbeat_keeps_query_state_only_session_present() {
+        use brain_embed::hash_embed::HashEmbedder;
+        use brain_store::BraindHome;
+        use chrono::{Duration as ChronoDuration, Utc};
+
+        let home = tempfile::tempdir().unwrap();
+        let embedder = Arc::new(HashEmbedder::new(64));
+        let mut config = crate::config::Config::default();
+        config.origin.user = Some("tester".into());
+        config.origin.host = Some("testhost".into());
+        config.daemon.session_ttl_secs = 3600;
+        let state = AppState::open(
+            BraindHome::new(home.path()),
+            config,
+            embedder.clone(),
+            embedder,
+        )
+        .unwrap();
+
+        let t0 = Utc::now();
+        let agent = json!({ "harness": "muse", "cwd": "/repo" });
+        for sess in ["sess-active", "sess-idle"] {
+            dispatch_at(
+                &state,
+                sess,
+                "attach",
+                json!({ "brains": ["alpha"], "create": true, "write": "alpha",
+                        "agent": agent }),
+                t0,
+            )
+            .await
+            .unwrap();
+        }
+        // Legacy unregistered peer, same treatment.
+        dispatch_at(
+            &state,
+            "sess-legacy",
+            "attach",
+            json!({ "brains": ["alpha"], "write": "alpha" }),
+            t0,
+        )
+        .await
+        .unwrap();
+        dispatch_at(
+            &state,
+            "sess-active",
+            "state",
+            json!({ "brain": "alpha", "op": "declare", "collection": "facts",
+                    "description": "d",
+                    "schema": { "fields": [{ "name": "v", "kind": "string" }] } }),
+            t0,
+        )
+        .await
+        .unwrap();
+        dispatch_at(
+            &state,
+            "sess-active",
+            "state",
+            json!({ "brain": "alpha", "op": "put", "collection": "facts",
+                    "key": "k1", "body": { "v": "one" } }),
+            t0,
+        )
+        .await
+        .unwrap();
+
+        // Advance past one TTL in sub-TTL steps; ONLY query + state get.
+        let mut t = t0;
+        for _ in 0..4 {
+            t += ChronoDuration::seconds(1800);
+            for sess in ["sess-active", "sess-legacy"] {
+                dispatch_at(
+                    &state,
+                    sess,
+                    "query",
+                    json!({ "brain": "alpha", "sql": "SELECT count(*) AS n FROM items" }),
+                    t,
+                )
+                .await
+                .unwrap();
+                dispatch_at(
+                    &state,
+                    sess,
+                    "state",
+                    json!({ "brain": "alpha", "op": "get", "collection": "facts",
+                            "key": "k1" }),
+                    t,
+                )
+                .await
+                .unwrap();
+            }
+        }
+        assert!(t - t0 > ChronoDuration::seconds(3600), "beyond one TTL");
+
+        let roster = state.roster_at(t).unwrap();
+        let by_session = |id: &str| {
+            roster
+                .iter()
+                .find(|e| e.agent.session_id == id)
+                .unwrap_or_else(|| panic!("{id} in roster"))
+        };
+        assert!(by_session("sess-active").present, "active stays present");
+        assert!(!by_session("sess-idle").present, "idle goes stale");
+        assert_eq!(
+            by_session("sess-active").write_target,
+            Some(BrainName::parse("alpha").unwrap())
+        );
+        assert!(
+            roster.iter().all(|e| e.agent.session_id != "sess-legacy"),
+            "legacy unregistered sessions are not roster agents"
+        );
+
+        // Write targets survive in memory too — the sessions did not
+        // expire out from under their own activity.
+        assert_eq!(
+            state.session_at("sess-active", t).write_target,
+            Some(BrainName::parse("alpha").unwrap())
+        );
+        assert_eq!(
+            state.session_at("sess-legacy", t).write_target,
+            Some(BrainName::parse("alpha").unwrap()),
+            "legacy session activity also refreshes at dispatch"
+        );
+        assert!(
+            state.session_at("sess-idle", t).write_target.is_none(),
+            "idle session expired from memory"
+        );
     }
 }

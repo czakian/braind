@@ -4187,3 +4187,195 @@ async fn restart_does_not_rehydrate_expired_session() {
     .await;
     assert!(msg.contains("no write target"), "{msg}");
 }
+
+// ── R3 registration intake + roster (plan/braind-next item 19) ──────────
+
+fn agent_labels() -> Value {
+    json!({
+        "harness": "muse",
+        "model": "model-x",
+        "harness_session": "hs-1",
+        "cwd": "/home/user/code/proj",
+        "persona": "personas:01EXAMPLE",
+    })
+}
+
+// Attach with an `agent` object registers the session (daemon-assigned
+// agent_id, labels verbatim) and the roster derives presence from it.
+#[tokio::test]
+async fn attach_with_agent_registers_and_rosters() {
+    let h = harness();
+    let resp = call(
+        &h,
+        "sess-a",
+        "attach",
+        json!({ "brains": ["alpha"], "create": true, "write": "alpha",
+                "agent": agent_labels() }),
+    )
+    .await;
+    assert_eq!(resp["attached"], json!(["alpha"]));
+    assert_eq!(resp["write"], "alpha");
+    let agent_id = resp["agent"]["agent_id"].as_str().expect("agent_id echoed");
+    assert!(!agent_id.is_empty());
+    assert_eq!(resp["agent"]["harness"], "muse");
+    assert_eq!(resp["agent"]["cwd"], "/home/user/code/proj");
+
+    // Durable immediately: the registry row carries the labels.
+    let restored = h.state.registry.restore("sess-a").unwrap().expect("row");
+    let agent = restored.agent.expect("agent row");
+    assert_eq!(agent.agent_id, agent_id);
+    assert_eq!(agent.model.as_deref(), Some("model-x"));
+    assert_eq!(agent.persona.as_deref(), Some("personas:01EXAMPLE"));
+
+    // Roster via discover {agents:true}: present, scope joined in.
+    let disc = call(&h, "sess-a", "discover", json!({ "agents": true })).await;
+    let agents = disc["agents"].as_array().expect("agents roster");
+    assert_eq!(agents.len(), 1, "{disc}");
+    assert_eq!(agents[0]["agent_id"], agent_id);
+    assert_eq!(agents[0]["session_id"], "sess-a");
+    assert_eq!(agents[0]["present"], true);
+    assert_eq!(agents[0]["attached"], json!(["alpha"]));
+    assert_eq!(agents[0]["write"], "alpha");
+
+    // Default discover is unchanged: no agents key.
+    let disc = call(&h, "sess-a", "discover", json!({})).await;
+    assert!(disc.get("agents").is_none(), "{disc}");
+}
+
+// The hard criterion: a legacy attach with NO agent object is
+// byte-unchanged in shape and registers nothing.
+#[tokio::test]
+async fn legacy_attach_without_agent_unchanged() {
+    let h = harness();
+    let resp = call(
+        &h,
+        "sess-legacy",
+        "attach",
+        json!({ "brains": ["alpha"], "create": true, "write": "alpha" }),
+    )
+    .await;
+    let keys: Vec<&str> = resp
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    assert_eq!(keys, ["attached", "write"], "{resp}");
+    assert_eq!(resp, json!({ "attached": ["alpha"], "write": "alpha" }));
+
+    let restored = h
+        .state
+        .registry
+        .restore("sess-legacy")
+        .unwrap()
+        .expect("state row");
+    assert!(restored.agent.is_none(), "legacy session has no agent row");
+    assert!(h.state.registry.roster_rows().unwrap().is_empty());
+    let s = h.state.session("sess-legacy");
+    assert!(s.agent_id.is_none() && s.harness.is_none() && s.cwd.is_none());
+}
+
+// Registration itself creates zero knowledge records and opens no
+// partition: an agent-only attach on a fresh home leaves brains/ empty.
+#[tokio::test]
+async fn agent_registration_creates_zero_knowledge_records() {
+    let h = harness();
+    let resp = call(&h, "sess-a", "attach", json!({ "agent": agent_labels() })).await;
+    assert_eq!(resp["attached"], json!([]));
+    assert!(resp["agent"]["agent_id"].as_str().is_some());
+    let brains = h.home.path().join("brains");
+    let entries: Vec<_> = std::fs::read_dir(&brains)
+        .map(|d| d.collect::<Vec<_>>())
+        .unwrap_or_default();
+    assert!(entries.is_empty(), "no partition may appear: {entries:?}");
+    assert_eq!(h.state.registry.roster_rows().unwrap().len(), 1);
+}
+
+// Two same-cwd registrations stay distinct agents; re-registering the
+// same session resumes the SAME agent_id with refreshed labels.
+#[tokio::test]
+async fn same_cwd_agents_distinct_and_reregister_idempotent() {
+    let h = harness();
+    call(
+        &h,
+        "sess-a",
+        "attach",
+        json!({ "brains": ["alpha"], "create": true, "write": "alpha" }),
+    )
+    .await;
+    let a = call(
+        &h,
+        "sess-a",
+        "attach",
+        json!({ "brains": ["alpha"], "agent": agent_labels() }),
+    )
+    .await;
+    let b = call(
+        &h,
+        "sess-b",
+        "attach",
+        json!({ "brains": ["alpha"], "agent": agent_labels() }),
+    )
+    .await;
+    let (id_a, id_b) = (
+        a["agent"]["agent_id"].as_str().unwrap(),
+        b["agent"]["agent_id"].as_str().unwrap(),
+    );
+    assert_ne!(id_a, id_b, "same-cwd sessions are distinct agents");
+
+    let mut relabel = agent_labels();
+    relabel["model"] = json!("model-y");
+    let again = call(
+        &h,
+        "sess-a",
+        "attach",
+        json!({ "brains": ["alpha"], "agent": relabel }),
+    )
+    .await;
+    assert_eq!(again["agent"]["agent_id"], id_a, "resume keeps agent_id");
+    assert_eq!(again["agent"]["model"], "model-y");
+
+    let disc = call(&h, "sess-a", "discover", json!({ "agents": true })).await;
+    assert_eq!(disc["agents"].as_array().unwrap().len(), 2, "{disc}");
+}
+
+// An ended session refuses an ordinary attach after restart, but an
+// attach WITH an agent object is the explicit re-registration path:
+// it clears ended_at and resumes the same agent_id.
+#[tokio::test]
+async fn ended_agent_reregisters_via_attach_agent() {
+    let h = harness();
+    let resp = call(
+        &h,
+        "sess-a",
+        "attach",
+        json!({ "brains": ["alpha"], "create": true, "write": "alpha",
+                "agent": agent_labels() }),
+    )
+    .await;
+    let agent_id = resp["agent"]["agent_id"].as_str().unwrap().to_string();
+    h.state.registry.end(&agent_id, chrono::Utc::now()).unwrap();
+
+    let h = restart(h);
+    let msg = call_err(
+        &h,
+        "sess-a",
+        "attach",
+        json!({ "brains": ["alpha"], "write": "alpha" }),
+    )
+    .await;
+    assert!(msg.contains("has ended"), "{msg}");
+
+    let resp = call(
+        &h,
+        "sess-a",
+        "attach",
+        json!({ "brains": ["alpha"], "write": "alpha", "agent": agent_labels() }),
+    )
+    .await;
+    assert_eq!(resp["agent"]["agent_id"], agent_id);
+    assert_eq!(resp["write"], "alpha");
+    let disc = call(&h, "sess-a", "discover", json!({ "agents": true })).await;
+    assert_eq!(disc["agents"][0]["present"], true, "{disc}");
+    assert_eq!(disc["agents"][0]["ended_at"], Value::Null);
+}

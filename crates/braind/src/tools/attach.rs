@@ -6,14 +6,14 @@ pub(super) fn tools() -> Vec<Tool> {
     vec![
         tool!(
             "attach",
-            "Bind brain partitions (names or prefixes like plan/) to this session, composing its merged search space. create:true creates-then-attaches (description: what discover ranks it by); write names the session's learn target.",
+            "Bind brain partitions (names or prefixes like plan/) to this session, composing its merged search space. create:true creates-then-attaches (description: what discover ranks it by); write names the session's learn target. agent:{...} registers this session's self-described labels (harness/model/cwd/persona — provenance only, no authority) and returns its daemon-assigned agent_id; an agent-only attach registers without binding brains.",
             AttachArgs,
             attach
         ),
         tool!("detach", "Unbind names or prefixes from this session.", DetachArgs, detach),
         tool!(
             "discover",
-            "The catalog: every partition with manifest detail. With query (or cwd context) partitions are ranked semantically by name + description; attach:<threshold> attaches those scoring at or above it, plus skills/ always (confirm with the user first). rescan rebuilds the catalog from disk.",
+            "The catalog: every partition with manifest detail. With query (or cwd context) partitions are ranked semantically by name + description; attach:<threshold> attaches those scoring at or above it, plus skills/ always (confirm with the user first). rescan rebuilds the catalog from disk. agents:true adds the agent roster with derived presence (present = not ended and heartbeat younger than the session TTL).",
             DiscoverArgs,
             discover
         ),
@@ -53,6 +53,38 @@ struct AttachArgs {
     #[serde(default)]
     /// With create: the new brain's description — what discover ranks it by.
     description: Option<String>,
+    #[serde(default)]
+    /// Register (or re-register) this session as an agent: self-described provenance labels, stored verbatim, conferring no authority. The daemon assigns (or resumes) the agent_id.
+    agent: Option<AgentLabels>,
+}
+
+/// Self-described registration labels (R3 intake). Every field is
+/// provenance the agent asserts about itself; the daemon stores it
+/// verbatim and never validates it as authority (trusted-local).
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AgentLabels {
+    #[serde(default)]
+    /// The harness driving this session (e.g. muse, claude, codex).
+    harness: Option<String>,
+    #[serde(default)]
+    /// The model serving this session.
+    model: Option<String>,
+    #[serde(default)]
+    /// The harness's own session label/id for this conversation.
+    harness_session: Option<String>,
+    #[serde(default)]
+    /// Working directory the agent runs in (defaults to attach's cwd).
+    cwd: Option<String>,
+    #[serde(default)]
+    /// Composed persona label or record pointer.
+    persona: Option<String>,
+    #[serde(default)]
+    /// The spawning agent's agent_id, when this is a child session.
+    parent_agent_id: Option<String>,
+    #[serde(default)]
+    /// Topic/tag-prefix subscriptions; replaces the session's set when present.
+    subscriptions: Option<Vec<String>>,
 }
 
 /// `.braind/brain.toml` marker: maps a repo to its project brain (§2).
@@ -102,7 +134,7 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
             }
         }
     }
-    if specs.is_empty() {
+    if specs.is_empty() && a.agent.is_none() {
         return Err(refuse(
             "nothing to attach: name brains (or prefixes like plan/), or pass auto with a cwd that has a .braind/brain.toml marker",
         ));
@@ -154,6 +186,35 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
         }
     }
 
+    // Registration intake (R3): after every refusal above, before the
+    // session commit. register() is idempotent on session_id (same
+    // agent_id, labels refreshed) and clears ended_at — which is what
+    // makes an agent-carrying attach the explicit resume path for an
+    // ended session whose seed would otherwise refuse. It writes only
+    // registry.sqlite: zero knowledge records, no partition opened.
+    // If the session commit below then fails, the agent row stands as
+    // provenance with a fresh heartbeat; the next attach resumes it.
+    let registered: Option<(String, AgentLabels)> = match a.agent {
+        Some(labels) => {
+            let input = brain_store::RegisterAgent {
+                session_id: session_id.to_string(),
+                harness: labels.harness.clone(),
+                model: labels.model.clone(),
+                harness_session: labels.harness_session.clone(),
+                cwd: labels.cwd.clone().or_else(|| a.cwd.clone()),
+                persona: labels.persona.clone(),
+                parent_agent_id: labels.parent_agent_id.clone(),
+            };
+            let agent_id = state.registry.register(&input, chrono::Utc::now())?;
+            // The stored cwd may be the attach-level fallback; the
+            // session (and the ack) mirror what was registered.
+            let mut labels = labels;
+            labels.cwd = input.cwd;
+            Some((agent_id, labels))
+        }
+        None => None,
+    };
+
     // ONE session update: attachments and the write target land together.
     // Explicit `write` wins; the auto-attach cwd default is conditional on
     // the write target being unset AT THIS INSTANT — deciding it from an
@@ -177,6 +238,18 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
     let mut union_ok = true;
     let session = state
         .update_session_validated(session_id, &require, |s| {
+            if let Some((agent_id, labels)) = &registered {
+                s.agent_id = Some(agent_id.clone());
+                s.harness = labels.harness.clone();
+                s.model = labels.model.clone();
+                s.harness_session = labels.harness_session.clone();
+                s.cwd = labels.cwd.clone();
+                s.persona = labels.persona.clone();
+                s.parent_agent_id = labels.parent_agent_id.clone();
+                if let Some(subs) = &labels.subscriptions {
+                    s.subscriptions = subs.clone();
+                }
+            }
             for spec in &specs {
                 match s.attachments.iter_mut().find(|x| &x.spec == spec) {
                     Some(existing) => {
@@ -209,7 +282,51 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
         return Err(write_target_refusal(write.as_ref().expect("checked")));
     }
 
-    Ok(attachment_json(&session))
+    // The agent echo appears ONLY when this call carried the intake:
+    // a legacy no-agent attach returns exactly {attached, write}.
+    let mut out = attachment_json(&session);
+    if registered.is_some() {
+        out["agent"] = agent_json(&session);
+    }
+    Ok(out)
+}
+
+/// The registered identity as committed on the session: the daemon-
+/// assigned agent_id plus the labels verbatim.
+fn agent_json(session: &Session) -> Value {
+    json!({
+        "agent_id": session.agent_id,
+        "harness": session.harness,
+        "model": session.model,
+        "harness_session": session.harness_session,
+        "cwd": session.cwd,
+        "persona": session.persona,
+        "parent_agent_id": session.parent_agent_id,
+        "subscriptions": session.subscriptions,
+    })
+}
+
+/// One roster entry for discover {agents:true} (R3): labels, derived
+/// presence, and the session's durable scope.
+fn roster_json(entry: &crate::state::RosterEntry) -> Value {
+    let a = &entry.agent;
+    json!({
+        "agent_id": a.agent_id,
+        "session_id": a.session_id,
+        "harness": a.harness,
+        "model": a.model,
+        "harness_session": a.harness_session,
+        "cwd": a.cwd,
+        "persona": a.persona,
+        "parent_agent_id": a.parent_agent_id,
+        "registered_at": a.registered_at.to_rfc3339(),
+        "last_heartbeat_at": a.last_heartbeat_at.to_rfc3339(),
+        "ended_at": a.ended_at.map(|t| t.to_rfc3339()),
+        "present": entry.present,
+        "attached": entry.attachments.iter().map(|x| x.spec.to_string()).collect::<Vec<_>>(),
+        "write": entry.write_target.as_ref().map(|w| w.to_string()),
+        "subscriptions": entry.subscriptions,
+    })
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -253,6 +370,9 @@ struct DiscoverArgs {
     #[serde(default)]
     /// Rebuild the catalog from disk (how a copied-in partition appears).
     rescan: bool,
+    #[serde(default)]
+    /// Also return the agent roster: every registered agent's labels, derived presence, and session scope.
+    agents: bool,
 }
 
 /// The utility namespace every discover-attach includes (§8.1).
@@ -395,6 +515,12 @@ pub async fn discover(state: &AppState, session_id: &str, args: Value) -> Result
         })
         .collect();
     let mut out = json!({ "brains": brains });
+    if a.agents {
+        // Opt-in only: default discover output is unchanged.
+        let roster = state.roster_at(chrono::Utc::now())?;
+        out["agents"] = Value::Array(roster.iter().map(roster_json).collect());
+        out["session_ttl_secs"] = json!(state.config.daemon.session_ttl_secs);
+    }
     if context.is_some() {
         out["ranked_by"] = json!(
             if a.query.as_deref().is_some_and(|q| !q.trim().is_empty()) {

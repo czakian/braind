@@ -371,6 +371,10 @@ impl AppState {
             });
         }
         let partition = Partition::open(&dir)?;
+        // The daemon knows the catalog identity exactly: stamp it as
+        // the bus source name (E2) so cursor keys never depend on
+        // path inference at open.
+        partition.set_source_name(name.clone());
         let manifest = partition.manifest()?;
         // The COMPLETE model pin must match (§12): same model name with a
         // different revision would silently mix incompatible embeddings;
@@ -666,6 +670,79 @@ impl AppState {
     ) -> Result<Session, StoreError> {
         self.update_session_inner(id, None, |s| {
             f(s);
+            Ok(())
+        })
+    }
+
+    /// Persist an acked delivery cursor (E2) as a compare-and-swap
+    /// on the checkpoint it was computed from: `expected` is the
+    /// exact stored blob the advance started from (`None` = the
+    /// session never acked). The new blob is validated by
+    /// brain-store's decoder — cursor semantics live ONLY there; the
+    /// daemon compares opaque bytes under the session lock — and
+    /// stored VERBATIM via the existing write-through, so the cursor
+    /// commits before the ack is honored and a restart can never
+    /// resurrect an older position. A stale writer (an advance
+    /// computed from a superseded checkpoint, incl. an
+    /// expired-but-retained one it never saw) refuses whole with
+    /// [`StoreError::StaleCursor`]: the caller re-reads the current
+    /// blob, recomputes through brain-store and retries — two
+    /// disjoint advances can never erase each other's source. A
+    /// corrupt or foreign-version blob refuses BEFORE any session
+    /// state is touched (loud rebuild, never a silent reset).
+    /// Attachments, write target and subscriptions ride the full-row
+    /// clone unchanged.
+    pub fn ack_cursor(
+        &self,
+        id: &str,
+        expected: Option<&[u8]>,
+        blob: Vec<u8>,
+    ) -> Result<Session, StoreError> {
+        brain_store::Cursor::decode(&blob)?;
+        self.update_session_inner(id, None, |s| {
+            if s.cursor_blob.as_deref() != expected {
+                return Err(StoreError::StaleCursor(id.to_string()));
+            }
+            s.cursor_blob = Some(blob);
+            Ok(())
+        })
+    }
+
+    /// Persist a brain-store [`brain_store::ValidatedAck`]'s cursor:
+    /// the token's bound session/agent must BE this checkpoint's
+    /// target (B's sent evidence can never advance A's checkpoint,
+    /// even when both started from equal blobs), `expected` must be
+    /// the blob the token's advance was computed from
+    /// ([`brain_store::ValidatedAck::base_cursor`]; `None` only for
+    /// an empty base), and the same opaque CAS as
+    /// [`AppState::ack_cursor`] then applies. The daemon still owns
+    /// no cursor semantics — it asks the token to check its target
+    /// and compares bytes.
+    pub fn ack_cursor_validated(
+        &self,
+        id: &str,
+        expected: Option<&[u8]>,
+        validated: &brain_store::ValidatedAck,
+    ) -> Result<Session, StoreError> {
+        validated.check_checkpoint_target(id, None)?;
+        match expected {
+            Some(bytes) => {
+                if brain_store::Cursor::decode(bytes)? != *validated.base_cursor() {
+                    return Err(StoreError::StaleCursor(id.to_string()));
+                }
+            }
+            None if *validated.base_cursor() != brain_store::Cursor::new() => {
+                return Err(StoreError::StaleCursor(id.to_string()));
+            }
+            None => {}
+        }
+        let blob = validated.next_cursor().encode();
+        self.update_session_inner(id, None, |s| {
+            validated.check_checkpoint_target(id, s.agent_id.as_deref())?;
+            if s.cursor_blob.as_deref() != expected {
+                return Err(StoreError::StaleCursor(id.to_string()));
+            }
+            s.cursor_blob = Some(blob.clone());
             Ok(())
         })
     }
@@ -1934,5 +2011,225 @@ mod tests {
         assert_eq!(live.subscriptions, ["bus/"]);
         assert!(!by("sess-stale").unwrap().present, "heartbeat past TTL");
         assert!(!by("sess-ended").unwrap().present, "ended is never present");
+    }
+
+    // E2 (item 25): ack_cursor writes the blob through verbatim and
+    // nothing else moves; a corrupt/foreign-version blob refuses with
+    // the session untouched (loud rebuild, never a silent reset); the
+    // acked blob survives prune-at-open + restart (test f).
+    #[test]
+    fn ack_cursor_is_verbatim_write_through_and_corrupt_blobs_refuse() {
+        let home = tempfile::tempdir().unwrap();
+        let blob: Vec<u8> = br#"{"v":1,"pos":{"tester/testhost/space":3}}"#.to_vec();
+        {
+            let st = open_state(home.path());
+            st.update_session("sess-a", attach_alpha).unwrap();
+            // CAS: attach_alpha left opaque bytes [9,8,7] stored; the
+            // advance must name exactly the checkpoint it started from.
+            let s = st
+                .ack_cursor("sess-a", Some(&[9u8, 8, 7][..]), blob.clone())
+                .unwrap();
+            assert_eq!(s.cursor_blob.as_deref(), Some(blob.as_slice()));
+            // Full-row write-through keeps the rest of the scope.
+            assert_eq!(s.write_target, Some(BrainName::parse("plan/foo").unwrap()));
+            assert_eq!(s.attachments.len(), 3);
+            assert_eq!(s.subscriptions, ["bus/"]);
+            // Committed BEFORE the return: the registry row has it.
+            let row = st
+                .registry
+                .restore("sess-a")
+                .unwrap()
+                .unwrap()
+                .state
+                .unwrap();
+            assert_eq!(row.cursor_blob.as_deref(), Some(blob.as_slice()));
+
+            // Strict decode (review b149 F1): sequence form, duplicate
+            // keys and non-canonical sources refuse like garbage does.
+            for bad in [
+                &b"garbage"[..],
+                br#"{"v":99,"pos":{}}"#,
+                br#"[1,{}]"#,
+                br#"{"v":1,"pos":{"u/h/a":1,"u/h/a":99}}"#,
+                br#"{"v":1,"pos":{"alpha":1}}"#,
+            ] {
+                let err = st
+                    .ack_cursor("sess-a", Some(blob.as_slice()), bad.to_vec())
+                    .unwrap_err();
+                assert!(
+                    matches!(err, StoreError::InvalidCursor(_)),
+                    "corrupt blob must refuse loudly: {err}"
+                );
+            }
+            // Untouched, in memory and in the registry — never reset.
+            assert_eq!(
+                st.session("sess-a").cursor_blob.as_deref(),
+                Some(blob.as_slice())
+            );
+            let row = st
+                .registry
+                .restore("sess-a")
+                .unwrap()
+                .unwrap()
+                .state
+                .unwrap();
+            assert_eq!(row.cursor_blob.as_deref(), Some(blob.as_slice()));
+        }
+        // Restart: prune runs at open, the live session rehydrates with
+        // the acked blob byte-for-byte.
+        let st = open_state(home.path());
+        let s = st.session("sess-a");
+        assert_eq!(s.cursor_blob.as_deref(), Some(blob.as_slice()));
+        assert_eq!(st.restore_status("sess-a").unwrap(), RestoreStatus::Live);
+    }
+
+    // Review b149 F2: two advances computed from one checkpoint cannot
+    // both land — the stale one refuses whole (opaque CAS under the
+    // session lock) and succeeds only after recomputing from the
+    // stored blob.
+    #[test]
+    fn ack_cursor_cas_refuses_stale_advance_until_recomputed() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        st.update_session("sess-a", |_| {}).unwrap();
+        let blob_a: Vec<u8> = br#"{"v":1,"pos":{"tester/testhost/alpha":1}}"#.to_vec();
+        let blob_b: Vec<u8> = br#"{"v":1,"pos":{"tester/testhost/beta":1}}"#.to_vec();
+        st.ack_cursor("sess-a", None, blob_a.clone()).unwrap();
+        // Disjoint advance from the SAME (empty) base: stale.
+        let err = st.ack_cursor("sess-a", None, blob_b).unwrap_err();
+        assert!(matches!(err, StoreError::StaleCursor(_)), "{err}");
+        // Memory and registry still hold the first commit exactly.
+        assert_eq!(
+            st.session("sess-a").cursor_blob.as_deref(),
+            Some(blob_a.as_slice())
+        );
+        let row = st
+            .registry
+            .restore("sess-a")
+            .unwrap()
+            .unwrap()
+            .state
+            .unwrap();
+        assert_eq!(row.cursor_blob.as_deref(), Some(blob_a.as_slice()));
+        // Recompute from the current checkpoint through brain-store
+        // (here: the union blob) and the retry lands with BOTH
+        // sources — nothing was erased.
+        let merged: Vec<u8> =
+            br#"{"v":1,"pos":{"tester/testhost/alpha":1,"tester/testhost/beta":1}}"#.to_vec();
+        let s = st
+            .ack_cursor("sess-a", Some(blob_a.as_slice()), merged.clone())
+            .unwrap();
+        assert_eq!(s.cursor_blob.as_deref(), Some(merged.as_slice()));
+        let decoded = brain_store::Cursor::decode(&merged).unwrap();
+        assert_eq!(
+            decoded.position(&BrainName::parse("tester/testhost/alpha").unwrap()),
+            1
+        );
+        assert_eq!(
+            decoded.position(&BrainName::parse("tester/testhost/beta").unwrap()),
+            1
+        );
+    }
+
+    // Review b149 F2: an expired-but-retained checkpoint is part of
+    // the CAS — an advance computed from empty cannot overwrite it
+    // through the rebuild seed on a cache miss.
+    #[test]
+    fn ack_cursor_cas_covers_the_expired_retained_checkpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let retained: Vec<u8> = br#"{"v":1,"pos":{"tester/testhost/alpha":3}}"#.to_vec();
+        {
+            let reg = Registry::open(&home.path().join("registry.sqlite")).unwrap();
+            reg.upsert_state(&StoredState {
+                session_id: "sess-old".into(),
+                attachments: vec![],
+                write_target: None,
+                subscriptions: vec!["bus/".into()],
+                cursor_blob: Some(retained.clone()),
+                updated_at: Utc::now() - chrono::Duration::hours(25),
+            })
+            .unwrap();
+        }
+        let st = open_state(home.path());
+        assert_eq!(
+            st.restore_status("sess-old").unwrap(),
+            RestoreStatus::Expired
+        );
+        let fresh: Vec<u8> = br#"{"v":1,"pos":{"tester/testhost/beta":1}}"#.to_vec();
+        let err = st.ack_cursor("sess-old", None, fresh).unwrap_err();
+        assert!(matches!(err, StoreError::StaleCursor(_)), "{err}");
+        let row = st
+            .registry
+            .restore("sess-old")
+            .unwrap()
+            .unwrap()
+            .state
+            .unwrap();
+        assert_eq!(
+            row.cursor_blob.as_deref(),
+            Some(retained.as_slice()),
+            "the retained checkpoint survives the stale write"
+        );
+        // Naming the retained blob as the base lands the recomputed one.
+        let merged: Vec<u8> =
+            br#"{"v":1,"pos":{"tester/testhost/alpha":3,"tester/testhost/beta":1}}"#.to_vec();
+        st.ack_cursor("sess-old", Some(retained.as_slice()), merged.clone())
+            .unwrap();
+        let row = st
+            .registry
+            .restore("sess-old")
+            .unwrap()
+            .unwrap()
+            .state
+            .unwrap();
+        assert_eq!(row.cursor_blob.as_deref(), Some(merged.as_slice()));
+    }
+
+    // Turn-2 b149: a validated token persists ONLY onto its bound
+    // session's checkpoint — B's evidence, from an equal (empty)
+    // starting checkpoint, cannot advance A's cursor; the same
+    // token lands on B's.
+    #[test]
+    fn ack_cursor_validated_binds_the_checkpoint_target() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        st.update_session("sess-a", |_| {}).unwrap();
+        st.update_session("sess-b", |_| {}).unwrap();
+
+        let ev = brain_store::SourcedEvent {
+            source: BrainName::parse("tester/testhost/alpha").unwrap(),
+            event: brain_store::Event {
+                seq: 1,
+                event_id: format!("01M8D00000000000000000{:04}", 1400),
+                source_event_id: None,
+                class: brain_store::EventClass::Chat,
+                agent_id: None,
+                recipient_agent_id: None,
+                item_id: None,
+                reply_to: None,
+                body: "x".into(),
+                tags: vec![],
+                created_at: "2026-01-01T00:00:00Z".into(),
+                archived_at: None,
+            },
+        };
+        let mut sent_b = brain_store::SentIds::new("sess-b", "agent-b");
+        sent_b.mark_sent_events(std::slice::from_ref(&ev)).unwrap();
+        let token = brain_store::Cursor::new()
+            .validate_ack(&[ev], &sent_b)
+            .unwrap();
+
+        let err = st.ack_cursor_validated("sess-a", None, &token).unwrap_err();
+        assert!(matches!(err, StoreError::AckRefused(_)), "{err}");
+        assert!(
+            st.session("sess-a").cursor_blob.is_none(),
+            "A's checkpoint untouched by B's token"
+        );
+
+        let s = st.ack_cursor_validated("sess-b", None, &token).unwrap();
+        assert_eq!(
+            s.cursor_blob.as_deref(),
+            Some(token.next_cursor().encode().as_slice())
+        );
     }
 }

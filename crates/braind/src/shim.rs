@@ -1,0 +1,359 @@
+//! `braind shim` (T2a, plan/braind-next item 22) — a stdio MCP server
+//! whose `tools/call`s ride the daemon's tonic verb RPCs
+//! ([`crate::grpc`]) instead of `/mcp` HTTP. A NEW subcommand beside
+//! `braind connect`: connect keeps its HTTP behavior through the soak
+//! (ratified transport charter), so each harness flips registrations
+//! one at a time.
+//!
+//! The shim owns the MCP edge. `initialize` (protocolVersion echoed,
+//! `serverInfo` braind, NO `Mcp-Session-Id` semantics), `ping` and
+//! `tools/list` are answered locally — `tools/list` from
+//! [`crate::tools::schemas`], which is sound only under the
+//! same-binary invariant (daemon and shim are one installed binary):
+//! a shim running against a DIFFERENT daemon build would advertise
+//! its own schemas while calls dispatch against the daemon's, so skew
+//! surfaces as ordinary argument refusals, never silent drift.
+//! `tools/call` maps the closed eleven names 1:1 to the per-verb RPCs;
+//! an unknown name synthesizes the dispatch refusal verbatim
+//! (there is no RPC for it). Replies reassemble via
+//! [`crate::grpc::collect`]; `terminal.is_error` becomes MCP
+//! `isError`, with `content[0].text` the reassembled bytes verbatim —
+//! never truncated, no paging. A stream error or missing terminal is
+//! NO result: a JSON-RPC error naming the cause for a request, stderr
+//! for a notification. Nothing is queued offline and nothing is
+//! retried (receipt retry is T2b); a down daemon answers immediately
+//! rather than hanging. Messages are handled one at a time
+//! (unacked window = 1, like the bridge).
+//!
+//! Session: one shim process mints one ULID session id (parent-key
+//! resume is T2c, not here), presented as `VerbRequest.session_id`,
+//! and registers once via an agent-only Attach before the first
+//! forwarded `tools/call`. A refused registration is loud — stderr
+//! plus that call's error reply — and the call does not proceed
+//! unregistered; the next call re-attempts registration, so a daemon
+//! that comes up later still gets a registered shim.
+
+use serde_json::{json, Map, Value};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::grpc::{collect, connect, Client, Request, VerbRequest};
+use crate::tools;
+
+/// Self-described registration labels (provenance only, stored
+/// verbatim by the daemon, conferring no authority). Populated from
+/// `--harness`/`--model`/`--persona` flags over `BRAIND_SHIM_*` env
+/// vars, with `cwd` falling back to the process working directory.
+#[derive(Debug, Clone, Default)]
+pub struct ShimLabels {
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub harness_session: Option<String>,
+    pub cwd: Option<String>,
+    pub persona: Option<String>,
+}
+
+impl ShimLabels {
+    /// Labels from the `BRAIND_SHIM_*` environment; `cwd` is
+    /// best-effort from the process working directory when unset.
+    pub fn from_env() -> Self {
+        let var = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        ShimLabels {
+            harness: var("BRAIND_SHIM_HARNESS"),
+            model: var("BRAIND_SHIM_MODEL"),
+            harness_session: var("BRAIND_SHIM_HARNESS_SESSION"),
+            cwd: var("BRAIND_SHIM_CWD").or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            }),
+            persona: var("BRAIND_SHIM_PERSONA"),
+        }
+    }
+
+    /// The agent-only attach arguments: only present labels are sent,
+    /// no brains are bound and nothing is created.
+    fn registration_args(&self) -> Value {
+        let mut agent = Map::new();
+        for (key, label) in [
+            ("harness", &self.harness),
+            ("model", &self.model),
+            ("harness_session", &self.harness_session),
+            ("cwd", &self.cwd),
+            ("persona", &self.persona),
+        ] {
+            if let Some(label) = label {
+                agent.insert(key.into(), json!(label));
+            }
+        }
+        json!({ "agent": Value::Object(agent) })
+    }
+}
+
+/// The closed eleven, in registry order — membership decides the RPC.
+const VERBS: [&str; 11] = [
+    "attach", "detach", "discover", "delete", "think", "learn", "relearn", "forget", "plan",
+    "state", "query",
+];
+
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn tool_result(id: Value, text: String, is_error: bool) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "content": [{ "type": "text", "text": text }],
+            "isError": is_error,
+        }
+    })
+}
+
+/// One shim process's client: a lazy channel, one minted session id,
+/// and registration state for the agent-only Attach sent before the
+/// first forwarded call.
+pub struct ShimClient {
+    addr: String,
+    session_id: String,
+    labels: ShimLabels,
+    client: Option<Client>,
+    registered: bool,
+    next_request: u64,
+}
+
+impl ShimClient {
+    /// A shim client for `addr` (`http://127.0.0.1:<port>`) with a
+    /// freshly minted session id.
+    pub fn new(addr: String, labels: ShimLabels) -> Self {
+        ShimClient {
+            addr,
+            session_id: ulid::Ulid::new().to_string(),
+            labels,
+            client: None,
+            registered: false,
+            next_request: 1,
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    fn request_id(&mut self) -> String {
+        let id = format!("shim-{}", self.next_request);
+        self.next_request += 1;
+        id
+    }
+
+    fn unreachable(&self, cause: impl std::fmt::Display) -> String {
+        format!(
+            "cannot reach the daemon at {} ({cause}): is braind running?",
+            self.addr
+        )
+    }
+
+    /// The channel, connected on first use: the daemon may be down
+    /// when the harness spawns the shim, and locally answered methods
+    /// must work regardless.
+    async fn grpc_client(&mut self) -> Result<Client, String> {
+        if let Some(c) = &self.client {
+            return Ok(c.clone());
+        }
+        let c = connect(&self.addr).await.map_err(|e| self.unreachable(e))?;
+        self.client = Some(c.clone());
+        Ok(c)
+    }
+
+    /// One verb RPC drained through [`collect`]. A failed call drops
+    /// the cached channel: the next call reconnects from scratch, so
+    /// a daemon bounced between calls is found again rather than
+    /// wedging behind a dead connection.
+    async fn call_verb(&mut self, verb: &str, args: Value) -> Result<(Vec<u8>, bool), String> {
+        match self.call_verb_inner(verb, args).await {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                self.client = None;
+                Err(e)
+            }
+        }
+    }
+
+    async fn call_verb_inner(
+        &mut self,
+        verb: &str,
+        args: Value,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let mut client = self.grpc_client().await?;
+        let req = Request::new(VerbRequest {
+            session_id: self.session_id.clone(),
+            args_json: args.to_string(),
+            request_id: self.request_id(),
+        });
+        let resp = match verb {
+            "attach" => client.attach(req).await,
+            "detach" => client.detach(req).await,
+            "discover" => client.discover(req).await,
+            "delete" => client.delete(req).await,
+            "think" => client.think(req).await,
+            "learn" => client.learn(req).await,
+            "relearn" => client.relearn(req).await,
+            "forget" => client.forget(req).await,
+            "plan" => client.plan(req).await,
+            "state" => client.state(req).await,
+            "query" => client.query(req).await,
+            // Gated on VERBS membership by callers; refuse loudly
+            // rather than guess an RPC if that ever drifts.
+            other => return Err(format!("no verb RPC for tool {other:?}")),
+        }
+        .map_err(|s| self.rpc_failure(verb, s))?;
+        let (bytes, terminal) = collect(resp.into_inner())
+            .await
+            .map_err(|s| self.rpc_failure(verb, s))?;
+        Ok((bytes, terminal.is_error))
+    }
+
+    /// A transport failure names the daemon as unreachable; any other
+    /// status is the RPC's own refusal, named with its verb. Either
+    /// way the cause is in the message — never a bare hang or a
+    /// partial result.
+    fn rpc_failure(&self, verb: &str, status: tonic::Status) -> String {
+        use tonic::Code;
+        match status.code() {
+            Code::Unavailable => self.unreachable(status.message()),
+            _ => format!("{verb} RPC failed: {status}"),
+        }
+    }
+
+    /// The agent-only Attach, sent once (on success) before the first
+    /// forwarded call. A refusal — transport or `is_error` — is loud
+    /// on stderr and fails the call that triggered it, so a shim is
+    /// never silently unregistered.
+    async fn ensure_registered(&mut self) -> Result<(), String> {
+        if self.registered {
+            return Ok(());
+        }
+        let args = self.labels.registration_args();
+        match self.call_verb("attach", args).await {
+            Ok((bytes, true)) => {
+                let cause = format!(
+                    "agent registration refused: {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+                eprintln!("braind shim: {cause}");
+                Err(cause)
+            }
+            Ok((_, false)) => {
+                self.registered = true;
+                Ok(())
+            }
+            Err(e) => {
+                let cause = format!("agent registration failed: {e}");
+                eprintln!("braind shim: {cause}");
+                Err(cause)
+            }
+        }
+    }
+
+    async fn call_tool(&mut self, id: Value, msg: &Value) -> Result<Value, String> {
+        let name = msg
+            .pointer("/params/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let args = msg
+            .pointer("/params/arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if !VERBS.contains(&name) {
+            // No RPC exists for an unknown tool: synthesize the
+            // dispatch refusal verbatim (`tools::dispatch_at`), as the
+            // `isError` result the daemon would have returned — and,
+            // like dispatch, do it without touching the session.
+            let refusal = json!({ "error": format!("unknown tool {name:?}") }).to_string();
+            return Ok(tool_result(id, refusal, true));
+        }
+        self.ensure_registered().await?;
+        let (bytes, is_error) = self.call_verb(name, args).await?;
+        let text =
+            String::from_utf8(bytes).map_err(|e| format!("{name} reply was not UTF-8: {e}"))?;
+        Ok(tool_result(id, text, is_error))
+    }
+
+    /// Answer one JSON-RPC message: `Ok(None)` for a notification
+    /// (never executed, never replied to — as over `/mcp`, where it
+    /// draws a bare 202), `Ok(Some(reply))` for a request, `Err` when
+    /// the daemon could not answer a `tools/call` (the caller in
+    /// [`shim`] renders it as a JSON-RPC error for a request).
+    pub async fn forward(&mut self, msg: &Value) -> Result<Option<Value>, String> {
+        let Some(id) = msg.get("id").cloned() else {
+            return Ok(None);
+        };
+        let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let reply = match method {
+            "initialize" => {
+                let client_version = msg
+                    .pointer("/params/protocolVersion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("2025-03-26");
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": client_version,
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "braind", "version": env!("CARGO_PKG_VERSION") },
+                    }
+                })
+            }
+            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            "tools/list" => {
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools::schemas() } })
+            }
+            "tools/call" => self.call_tool(id, msg).await?,
+            other => rpc_error(id, -32601, &format!("unknown method {other:?}")),
+        };
+        Ok(Some(reply))
+    }
+}
+
+/// Relay newline-delimited JSON-RPC from `input` through the shim to
+/// `output`, one message at a time until `input` closes — the
+/// bridge's loop, with the MCP edge owned locally: a line that does
+/// not parse is a `-32700`, a request the daemon cannot answer is a
+/// `-32000` naming the cause, a failed notification is stderr. The
+/// process neither hangs nor exits on a down daemon.
+pub async fn shim<R, W>(client: &mut ShimClient, input: R, mut output: W) -> std::io::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut lines = input.lines();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(&line) {
+            Err(e) => Some(rpc_error(Value::Null, -32700, &format!("parse error: {e}"))),
+            Ok(msg) => match client.forward(&msg).await {
+                Ok(reply) => reply,
+                Err(e) => match msg.get("id") {
+                    Some(id) => Some(rpc_error(id.clone(), -32000, &format!("braind: {e}"))),
+                    None => {
+                        eprintln!("braind shim: {e}");
+                        None
+                    }
+                },
+            },
+        };
+        if let Some(reply) = reply {
+            output.write_all(format!("{reply}\n").as_bytes()).await?;
+            output.flush().await?;
+        }
+    }
+    Ok(())
+}

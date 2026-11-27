@@ -100,7 +100,15 @@ Code plugin.
   item ID (the text fallback is rejected when known item IDs
   conflict, a matched user item's stored text is applied to the
   receiving run even when the drain snapshot has no text, and
-  ambiguous recovery stays silent),
+  ambiguous recovery stays silent) — and, per the same review's
+  third turn, an older queued delivery's drain and a delayed start
+  for an already-started run consume a pending entry only by
+  identity, never by shared text against a newer intent, stored
+  text reaches its receiver even when the snapshot merely repeats
+  it, conflicting sources for one queue item (or a snapshot
+  contradicting the stored source) stay ambiguous rather than
+  last-write-wins, and a repeated start record ID carrying a
+  changed prompt or run is a contradiction, never a replay,
   and unknown eligibility (no log, no instruction, a log beyond the
   tail window, a malformed line, a user delivery the shell cannot
   decode or associate) never blocks. The phrase matcher is a

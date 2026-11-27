@@ -83,7 +83,17 @@
 #      ID — the text fallback is rejected when known item IDs
 #      conflict, a matched user item applies its stored text to
 #      the receiving run even when the drain snapshot carries no
-#      text, and ambiguous recovery stays silent (7e30 turn 2). A repeated start confirmation never clears
+#      text, and ambiguous recovery stays silent (7e30 turn 2). An
+#      older queued delivery's drain, and a delayed start for an
+#      already-started run, consume a pending entry only by identity
+#      (their own delivery/intent IDs, or an entry already pending
+#      when that delivery queued) — never by shared text against a
+#      newer intent; stored text applies to its receiver even when
+#      the snapshot repeats it; conflicting sources observed for one
+#      queue item (or a snapshot contradicting the stored source)
+#      stay ambiguous instead of last-write-wins; and a repeated
+#      start record ID carrying a changed prompt or run is a
+#      contradiction, never a skippable replay (7e30 turn 3). A repeated start confirmation never clears
 #      that run's later steers; a recognized user event (by
 #      payload_type) with a malformed non-object payload, and a
 #      drained user_steer whose receiving-run identifiers disagree,
@@ -249,11 +259,17 @@ pending_drain = False  # drain seen, its (run-id-less) empty start pending
 # run's first start (record id + prompt) so a repeated started line
 # is recognized as a replay of that run, not a new turn.
 started_identity = {}  # run_id -> (record id, prompt) of its first start
-seen_start_ids = set()  # top-level record ids of start records already
-# processed (either start path): native logs carry a unique id on
-# every start record, so an identical start record seen again is a
-# replay, never a new turn, and must not clear the segment — while a
-# repeated line with a DISTINCT id stays a genuine new turn (7e30 t2 #2)
+start_records = {}  # top-level record id -> (prompt, run_id) of the
+# start record first processed under it (either start path): native
+# logs carry a unique id on every start record, so an identical
+# start record seen again is a replay, never a new turn, and must
+# not clear the segment — while a repeated line with a DISTINCT id
+# stays a genuine new turn (7e30 t2 #2). The same ID carrying a
+# DIFFERENT prompt or run is contradictory evidence, never a replay
+# (7e30 t3 #4); an omitted run_id on either sighting is compatible.
+cur_seq = 0  # log-line counter: a queued delivery can only be the
+# re-log of a pending entry that already existed when it queued
+# (7e30 t3 #1)
 unbound = []  # decoded accepted entries not yet associated with a
 # receiving run, each {"ids": {intent/record ids}, "texts": [...]}
 # (7e30 #2, keyed by intent per 7e30 t2 #1): materialization consumes
@@ -262,9 +278,12 @@ unbound = []  # decoded accepted entries not yet associated with a
 # association, and an unbound exact demand stays silent at the end.
 run_texts = {}  # run_id -> user texts delivered to it before its start
 drained_user_runs = set()  # drained_runs subset fed by a user_steer
-queued_items = {}  # item_id -> (source, text) of a decoded queued
-# delivery, stored together by item id (7e30 t2 #3)
-queued_by_text = {}  # text -> {(source, item_id)} (drain identity
+queued_items = {}  # item_id -> (source, text, first-queued seq) of a
+# decoded queued delivery, stored together by item id (7e30 t2 #3)
+queued_conflicts = set()  # item ids observed queued under CONFLICTING
+# sources: neither observation wins, and a drain relying on the item
+# is unverifiable (7e30 t3 #3)
+queued_by_text = {}  # text -> {(source, item_id, seq)} (drain identity
 # fallback, 7e30 #4): a set, so conflicting sources/ids for one text
 # read as ambiguity instead of last-write-wins (7e30 t2 #3)
 
@@ -305,17 +324,25 @@ def apply_receiver_text(text, targets):
         if text not in run_texts.get(recv, []):
             run_texts.setdefault(recv, []).append(text)
 
-def unbound_consume_text(text):
+def unbound_consume_text(text, birth_seq=None, ids=()):
     # One delivery logged twice (accepted + queued/drained line): the
     # re-logged text leaves its pending entry ONLY when exactly one
-    # entry contains it. When several pending intents share the text
-    # the association is ambiguous and every entry keeps it (7e30 t2 #1).
+    # entry contains it AND that entry can be THIS delivery (7e30
+    # t2 #1, t3 #1): an entry named by the consuming line's own IDs
+    # wins outright; otherwise the entry must already have been
+    # pending when this delivery queued (birth_seq) — a drain of an
+    # older item can never strip a shared-text block from an intent
+    # accepted after that item queued. Several candidates keep it.
     hits = [e for e in unbound if text in e["texts"]]
-    if len(hits) == 1:
-        while text in hits[0]["texts"]:
-            hits[0]["texts"].remove(text)
-        if not hits[0]["texts"]:
-            unbound.remove(hits[0])
+    id_hits = [e for e in hits if any(
+        isinstance(i, str) and i and i in e["ids"] for i in ids)]
+    pool = id_hits if id_hits else [
+        e for e in hits if birth_seq is None or e["seq"] <= birth_seq]
+    if len(pool) == 1:
+        while text in pool[0]["texts"]:
+            pool[0]["texts"].remove(text)
+        if not pool[0]["texts"]:
+            unbound.remove(pool[0])
 
 def unbound_bind_id(matched_id):
     # Associate the pending accepted entry the materialization NAMES
@@ -331,33 +358,67 @@ def unbound_bind_id(matched_id):
                 return
 
 def unbound_matches(prompt, ids=()):
-    # Pending accepted entries a started prompt could belong to
-    # (7e30 t2 #1): an entry named by one of the start's ids wins
-    # outright; otherwise every entry whose block equals the prompt,
-    # or (for joined prompts) contains / is contained by it when both
-    # sides are long enough to be sure. Several text matches mean the
-    # partial start cannot distinguish the intents: the caller keeps
-    # ALL of them pending and unions their texts into the segment.
+    # (entries, by_id): pending accepted entries a started prompt
+    # could belong to (7e30 t2 #1). An entry named by one of the
+    # start's ids wins outright (by_id True); otherwise every entry
+    # whose block equals the prompt, or (for joined prompts) contains
+    # / is contained by it when both sides are long enough to be
+    # sure. Several text matches mean the partial start cannot
+    # distinguish the intents: the caller keeps ALL of them pending
+    # and unions their texts into the segment. A text-only match is
+    # no identity: a delayed start for an already-established run
+    # must not consume it (7e30 t3 #1).
     by_id = [e for e in unbound
              if any(isinstance(i, str) and i and i in e["ids"] for i in ids)]
     if by_id:
-        return by_id
+        return by_id, True
     return [e for e in unbound if any(
         t == prompt or (min(len(t), len(prompt)) >= 20
                         and (t in prompt or prompt in t))
-        for t in e["texts"])]
+        for t in e["texts"])], False
+
+def start_replay(rec_id, prompt, run_id):
+    # Classify a start record (7e30 t2 #2, t3 #4): "new" (record it
+    # and process), "replay" (same record ID, compatible prompt/run
+    # — skip), or "conflict" (same ID, changed prompt or run —
+    # contradictory evidence; the caller marks unverifiable and
+    # skips). A run_id omitted on either sighting is compatible.
+    if not (isinstance(rec_id, str) and rec_id):
+        return "new"
+    pkey = prompt if isinstance(prompt, str) else None
+    prev = start_records.get(rec_id)
+    if prev is None:
+        for r, (first, p0) in started_identity.items():
+            if rec_id == first:
+                prev = (p0 if isinstance(p0, str) else None, r)
+                break
+    if prev is None:
+        start_records[rec_id] = (pkey, run_id)
+        return "new"
+    if prev[0] != pkey or (prev[1] and run_id and prev[1] != run_id):
+        return "conflict"
+    return "replay"
 
 def queue_note(source, text, item_id):
     # Remember a decoded queued delivery by item id and by text
     # together (7e30 t2 #3), so a later drain can recover BOTH its
     # source and its instruction from the item that actually queued.
+    # The same item queued again under a DIFFERENT source is a
+    # contradiction, never an overwrite: the item's source becomes
+    # ambiguous (None) and the conflict is remembered (7e30 t3 #3).
     item = item_id if isinstance(item_id, str) and item_id else None
     body = text if isinstance(text, str) and text else None
     if item:
         prev = queued_items.get(item)
-        queued_items[item] = (source, body if body else (prev[1] if prev else None))
+        if prev is None:
+            queued_items[item] = (source, body, cur_seq)
+        elif prev[0] is not None and prev[0] != source:
+            queued_conflicts.add(item)
+            queued_items[item] = (None, body if body else prev[1], prev[2])
+        else:
+            queued_items[item] = (prev[0], body if body else prev[1], prev[2])
     if body:
-        queued_by_text.setdefault(body, set()).add((source, item))
+        queued_by_text.setdefault(body, set()).add((source, item, cur_seq))
 
 def add_instruction(text, new_turn=False):
     # One delivery is logged twice (user_intent.accepted + the inbox
@@ -421,6 +482,7 @@ if path:
             continue
         if not isinstance(d, dict):
             continue
+        cur_seq += 1
         ptype = d.get("payload_type")
         payload = d.get("payload") or {}
         if not isinstance(payload, dict):
@@ -460,7 +522,7 @@ if path:
                 unbound.append({  # pending, keyed by intent (7e30 t2 #1)
                     "ids": {i for i in (payload.get("intent_id"), rec_id)
                             if isinstance(i, str) and i},
-                    "texts": list(texts)})
+                    "texts": list(texts), "seq": cur_seq})
                 for t in texts:
                     add_instruction(t)
         elif ptype == "runtime.user_intent.materialized":
@@ -571,7 +633,9 @@ if path:
                 if isinstance(text, str) and text:
                     register([rec_id, event.get("item_id")], [text])
                     queue_note(sname, text, event.get("item_id"))
-                    unbound_consume_text(text)
+                    unbound_consume_text(
+                        text, birth_seq=cur_seq,
+                        ids=[rec_id, event.get("item_id")])
                     add_instruction(text)
                     if run_id:
                         run_texts.setdefault(run_id, []).append(text)
@@ -609,7 +673,18 @@ if path:
             iid = event.get("item_id")
             iid = iid if isinstance(iid, str) and iid else None
             stored_item = queued_items.get(iid) if iid else None
-            if snap_present and not (isinstance(sname, str) and sname):
+            snap_decoded = isinstance(sname, str) and bool(sname)
+            if snap_present and iid and iid in queued_conflicts:
+                # The item was queued under conflicting sources: no
+                # drain relying on it can be classified (7e30 t3 #3).
+                verifiable = False
+            if snap_present and snap_decoded and stored_item \
+                    and stored_item[0] and stored_item[0] != sname:
+                # The snapshot and the queue disagree about whether
+                # this item carries a user instruction: neither
+                # establishes safe eligibility (7e30 t3 #3).
+                verifiable = False
+            if snap_present and not snap_decoded:
                 # A PRESENT snapshot whose source cannot be decoded
                 # names a delivery the gate cannot classify (7e30
                 # #4) — unverifiable UNLESS an independently decoded
@@ -627,7 +702,7 @@ if path:
                     for cand in (stext, snap.get("body")):
                         if not (isinstance(cand, str) and cand):
                             continue
-                        usable = {s for (s, qi) in queued_by_text.get(
+                        usable = {s for (s, qi, _sq) in queued_by_text.get(
                             cand, ()) if qi is None or iid is None
                             or qi == iid}
                         if len(usable) == 1:
@@ -696,22 +771,42 @@ if path:
                     stored_text = stored_item[1] if stored_item \
                         and stored_item[0] == "user_steer" \
                         and stored_item[1] else None
+                    # This delivery's birth: when its item queued
+                    # (else its earliest matching queue observation,
+                    # else now). Pending entries accepted AFTER the
+                    # birth cannot be this delivery, however their
+                    # text collides (7e30 t3 #1).
+                    if stored_item:
+                        birth = stored_item[2]
+                    else:
+                        obs = [sq for (_s, qi, sq) in queued_by_text.get(
+                            snap_text, ()) if qi is None or iid is None
+                            or qi == iid] if snap_text else []
+                        birth = min(obs) if obs else cur_seq
                     if snap_text:
                         register([rec_id, event.get("item_id")], [snap_text])
-                        unbound_consume_text(snap_text)
+                        unbound_consume_text(
+                            snap_text, birth_seq=birth, ids=[rec_id, iid])
                         add_instruction(snap_text)
-                    if stored_text and stored_text != snap_text:
+                    if stored_text:
                         # The item id identifies a decoded user
                         # delivery: apply its STORED text to the
                         # receiving run even when the snapshot
                         # carries no text — the queued line counted
                         # it in an earlier segment, which a new turn
-                        # may have reset — and also when the snapshot
-                        # claims a different text for the same item
-                        # (the stored instruction is never dropped)
-                        # (7e30 t2 #3).
+                        # may have reset — when the snapshot claims a
+                        # different text for the same item (both are
+                        # retained), AND when it merely repeats the
+                        # stored text: the snapshot alone lands only
+                        # in the current segment, which an intervening
+                        # turn clears before an unstarted receiver's
+                        # start (7e30 t2 #3, t3 #2). Applied once:
+                        # apply_receiver_text dedupes per destination.
                         register([rec_id, iid], [stored_text])
-                        unbound_consume_text(stored_text)
+                        if stored_text != snap_text:
+                            unbound_consume_text(
+                                stored_text, birth_seq=birth,
+                                ids=[rec_id, iid])
                         apply_receiver_text(stored_text, targets)
                     if not snap_text and not stored_text:
                         verifiable = False  # drained steer, no text
@@ -720,18 +815,21 @@ if path:
             # prompt that is not decodable text is a user instruction
             # whose restrictions are unknown (74cd turn 5). Replaying
             # the SAME start record (its top-level id was already
-            # processed) opens nothing: it never clears the segment
-            # a same-run steer has since joined (7e30 t2 #2).
-            if isinstance(rec_id, str) and rec_id:
-                if rec_id in seen_start_ids:
-                    continue
-                seen_start_ids.add(rec_id)
+            # processed with a compatible prompt/run) opens nothing:
+            # it never clears the segment a same-run steer has since
+            # joined (7e30 t2 #2). The same ID with a CHANGED prompt
+            # or run is contradictory evidence (7e30 t3 #4).
             prompt = payload.get("prompt")
             if not (isinstance(prompt, str) and prompt):
                 prompt = event.get("prompt")
+            replay = start_replay(rec_id, prompt, run_id)
+            if replay != "new":
+                if replay == "conflict":
+                    verifiable = False
+                continue
             if isinstance(prompt, str) and prompt:
                 register([rec_id], [prompt])
-                entries = unbound_matches(prompt, ids=[rec_id])
+                entries, _by_id = unbound_matches(prompt, ids=[rec_id])
                 add_instruction(prompt, new_turn=True)
                 if len(entries) == 1:
                     texts = list(entries[0]["texts"])
@@ -758,18 +856,19 @@ if path:
             # identity also recorded in started_identity — was
             # already processed, so even with run_id absent it can
             # never clear the segment or switch the active reply.
-            if isinstance(rec_id, str) and rec_id:
-                if rec_id in seen_start_ids or any(
-                        rec_id == first for first, _prompt0
-                        in started_identity.values()):
-                    continue
-                seen_start_ids.add(rec_id)
+            # The same ID with a CHANGED prompt or run is
+            # contradictory evidence (7e30 t3 #4).
             prompt = event["prompt"] if "prompt" in event else payload.get(
                 "prompt")
+            replay = start_replay(rec_id, prompt, run_id)
+            if replay != "new":
+                if replay == "conflict":
+                    verifiable = False
+                continue
             if isinstance(prompt, str) and prompt:
                 register([rec_id, payload.get("source_run_record_id")],
                          [prompt])
-                entries = unbound_matches(
+                entries, matched_by_id = unbound_matches(
                     prompt, ids=[rec_id, payload.get("source_run_record_id")])
                 if run_id and (run_id in started_runs
                                or run_id == current_run):
@@ -779,10 +878,13 @@ if path:
                     # reply (7e30 #1) — a child drain or a delayed
                     # delivery may have intervened without opening a
                     # turn. Its accepted blocks bind to that run; only
-                    # the active run's texts touch the segment. A
-                    # single pending entry binds; several text matches
-                    # stay pending until an id resolves them (t2 #1).
-                    if len(entries) == 1:
+                    # the active run's texts touch the segment. Only
+                    # an entry this start NAMES by id binds here: a
+                    # text-only match may be a DIFFERENT pending
+                    # intent sharing the prompt, and this delayed
+                    # start — which opens nothing — must never
+                    # consume it (t2 #1, t3 #1).
+                    if matched_by_id and len(entries) == 1:
                         unbound.remove(entries[0])
                     if run_id == current_run:
                         for e in entries:

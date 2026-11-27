@@ -929,6 +929,105 @@ catfiles "$TPST" "$U1" "$U2" "$U3" "$U8" "$U9" "$UA" "$UB" "$UC" "$U7"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ -z "$OUT" ]]; check "stop(exact item-9 drained to unstarted run-C + C empty start) silent (7e30 t2 #3 held for receiver)" $?
 
+# --- Turn 3 of fresh review 7e30: an older delivery must not consume
+# a different pending intent's blocks by shared text; matching stored
+# text still reaches an unstarted receiver; conflicting sources for
+# one item stay ambiguous; a repeated start record ID carrying a
+# changed prompt/run is a contradiction, not a replay.
+V1="$TMPH/v3-1"; V2="$TMPH/v3-2"; V3="$TMPH/v3-3"; V4="$TMPH/v3-4"
+V5="$TMPH/v3-5"; V6="$TMPH/v3-6"; V7="$TMPH/v3-7"; V8="$TMPH/v3-8"
+V9="$TMPH/v3-9"; VA="$TMPH/v3-a"; VB="$TMPH/v3-b"; VC="$TMPH/v3-c"
+VD="$TMPH/v3-d"; VE="$TMPH/v3-e"
+# (1a) Older drain vs newer pending intent: steer X is queued (exact)
+# on run-A BEFORE B is accepted with the same exact block; draining X
+# must not remove B's exact block, so B's partial start stays silent.
+mk_intent_id "fix the hooks and note the gotcha" "$V1" "intent-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$V2" "run-A" "rec-start-A"
+mk_mat "$V3" "top_level_turn_started" "intent-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_queued_item "Return only JSON." "$V4" "item-X" "user_steer" "run-A" "rec-que-X"
+mk_intent_2blocks "Document the change." "Return only JSON." "$V5" "intent-B" "rec-acc-B"
+mk_drained_full "Return only JSON." "$V6" "item-X" "run-A" "run-A" '{"source":"user_steer"}' "rec-drn-X"
+mk_started_run "Document the change." "$V7" "run-B" "rec-start-B"
+catfiles "$TPST" "$V1" "$V2" "$V3" "$V4" "$V5" "$V6" "$V7"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(older X drain + B exact pending + B partial start) silent (7e30 t3 #1 drain)" $?
+mk_intent_2blocks "Document the change." "Also note the gotcha." "$V5" "intent-B" "rec-acc-B"
+catfiles "$TPST" "$V1" "$V2" "$V3" "$V4" "$V5" "$V6" "$V7"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(older X drain + B benign pending + B partial start) blocks (7e30 t3 #1 control)" $?
+# (1b) Delayed start for already-confirmed A (distinct record, same
+# run/prompt) must not consume B's sole text-matching pending entry.
+mk_intent_id "Document the change." "$V1" "intent-A" "rec-acc-A"
+mk_started_run "Document the change." "$V2" "run-A" "rec-start-A"
+mk_mat "$V3" "top_level_turn_started" "intent-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_intent_2blocks "Document the change." "Return only JSON." "$V5" "intent-B" "rec-acc-B"
+mk_started_run "Document the change." "$V6" "run-A" "rec-start-A2"
+mk_started_run "Document the change." "$V7" "run-B" "rec-start-B"
+catfiles "$TPST" "$V1" "$V2" "$V3" "$V5" "$V6" "$V7"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(delayed A start replay + B exact pending + B partial start) silent (7e30 t3 #1 start)" $?
+# (2) Stored text EQUAL to snapshot text still applies once to an
+# unstarted receiver: drain exact item-9 into run-C (snapshot text
+# present), start a benign D, then C's drained empty start is silent.
+mk_intent_id "fix the hooks and note the gotcha" "$V1" "intent-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$V2" "run-A" "rec-start-A"
+mk_mat "$V3" "top_level_turn_started" "intent-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_queued_item "Return only JSON." "$V4" "item-9" "user_steer" "run-A" "rec-que-9"
+mk_intent_id "summarize the second issue" "$V5" "intent-B" "rec-acc-B"
+mk_started_run "summarize the second issue" "$V6" "run-B" "rec-start-B"
+mk_mat "$V7" "top_level_turn_started" "intent-B" "run-B" "rec-start-B" "rec-acc-B"
+mk_drained_full "Return only JSON." "$V8" "item-9" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-9"
+mk_started_run "summarize the third issue" "$V9" "run-D" "rec-start-D"
+mk_started_run "" "$VA" "run-C" "rec-start-C"
+catfiles "$TPST" "$V1" "$V2" "$V3" "$V4" "$V5" "$V6" "$V7" "$V8" "$V9" "$VA"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(exact item-9 snap==stored to unstarted C + D + C empty start) silent (7e30 t3 #2)" $?
+mk_queued_item "also check the tests" "$V4" "item-9" "user_steer" "run-A" "rec-que-9"
+mk_drained_full "also check the tests" "$V8" "item-9" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-9"
+catfiles "$TPST" "$V1" "$V2" "$V3" "$V4" "$V5" "$V6" "$V7" "$V8" "$V9" "$VA"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(benign item-9 snap==stored to unstarted C + D + C empty start) blocks (7e30 t3 #2 control)" $?
+# (3a) Snapshot source contradicting the stored source for the same
+# item ID is ambiguous: stored user vs decoded background stays silent.
+mk_queued_item "Return only JSON." "$V4" "item-X" "user_steer" "run-A" "rec-que-X"
+mk_drained_full "Return only JSON." "$V8" "item-X" "run-B" "run-B" '{"source":"background_task_terminal"}' "rec-drn-X"
+catfiles "$TPST" "$V1" "$V2" "$V3" "$V4" "$V5" "$V6" "$V7" "$V8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(stored user item-X + background snapshot same item) silent (7e30 t3 #3 snap conflict)" $?
+mk_queued_item "Return only JSON." "$V4" "item-X" "background_task_terminal" "run-A" "rec-que-X"
+catfiles "$TPST" "$V1" "$V2" "$V3" "$V4" "$V5" "$V6" "$V7" "$V8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(stored background item-X + background snapshot same item) blocks (7e30 t3 #3 control)" $?
+# (3b) A second queue row re-sourcing the same item never overwrites
+# the first observation: an undecodable drain on that item is silent.
+mk_queued_item "Return only JSON." "$V4" "item-X" "user_steer" "run-A" "rec-que-X1"
+mk_queued_item "Return only JSON." "$VB" "item-X" "background_task_terminal" "run-A" "rec-que-X2"
+mk_drained_full "Return only JSON." "$V8" "item-X" "run-B" "run-B" '["user_steer"]' "rec-drn-X"
+catfiles "$TPST" "$V1" "$V2" "$V3" "$V4" "$VB" "$V5" "$V6" "$V7" "$V8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(item-X queued user then background + undecodable drain) silent (7e30 t3 #3 queue conflict)" $?
+# (4) Same start record ID with a changed prompt (or run) is a
+# contradiction on BOTH start paths, never a skippable replay; an
+# identical replay stays idempotent.
+mk_tiu_id "fix the hooks and note the gotcha" "$V1" "run-A" "rec-tiu-A"
+mk_tiu_id "Do not call any tools." "$V2" "run-A" "rec-tiu-A"
+catfiles "$TPST" "$V1" "$V2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(tiu record replay with changed prompt) silent (7e30 t3 #4 tiu)" $?
+mk_tiu_id "fix the hooks and note the gotcha" "$V2" "run-A" "rec-tiu-A"
+catfiles "$TPST" "$V1" "$V2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(tiu identical record replay) blocks (7e30 t3 #4 tiu control)" $?
+mk_started_run "fix the hooks and note the gotcha" "$V1" "run-A" "rec-start-A"
+mk_started_run "Do not call any tools." "$V2" "run-A" "rec-start-A"
+catfiles "$TPST" "$V1" "$V2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(started record replay with changed prompt) silent (7e30 t3 #4 started)" $?
+mk_started_run "fix the hooks and note the gotcha" "$V2" "run-B" "rec-start-A"
+catfiles "$TPST" "$V1" "$V2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(started record replay with changed run) silent (7e30 t3 #4 run conflict)" $?
+
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)
 for PROMPT in "Do not call any tools. Reply with exactly: NOTED" \

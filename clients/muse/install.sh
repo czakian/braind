@@ -218,9 +218,11 @@ def _merge_under_locks():
                 os.fsync(f.fileno())
             os.chmod(tmp_path, cur_mode)
             now, now_mode = read_snapshot(settings_path)
-            if now != raw_before:
-                # An uncooperative writer raced us; recompute from its
-                # bytes AND its mode (never widen tightened perms).
+            if now != raw_before or now_mode != cur_mode:
+                # An uncooperative writer raced us (74cd turn 5: a
+                # chmod-only change counts too — compare the complete
+                # (bytes, mode) snapshot); recompute from its bytes
+                # AND its mode (never widen tightened perms).
                 raw_before, cur_mode = now, now_mode
                 os.unlink(tmp_path)
                 time.sleep(0.05 * (attempt + 1))

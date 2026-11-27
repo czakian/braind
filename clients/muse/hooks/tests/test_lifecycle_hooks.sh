@@ -16,7 +16,9 @@
 #    from the session log's event kind + tool_calls array — prose
 #    mentions never count), AND the session's prompts are verifiably
 #    complete with no sticky (any-prompt) tools/writes restriction and
-#    no exact-output demand on the last prompt (74cd turn 3).
+#    no exact-output demand anywhere in the current reply/run segment
+#    (same-run steers included; reset only at a new top-level turn —
+#    74cd turns 3+5).
 #    Every other shape is silent (empty stdout, exit 0) — asserted on
 #    stdout, not just exit.
 #  - Token budget: no native tokenizer is available here, so counts use a
@@ -79,6 +81,29 @@ mk_materialized(){ # outfile, [outcome_kind] — runtime.user_intent.materialize
 }
 catfiles(){ # outfile, infile... — concatenate line files in order
   local out="$1"; shift; : > "$out"; local f; for f in "$@"; do cat "$f" >> "$out"; done
+}
+# Native-shape builders WITH the record/run IDs the real log carries
+# (session 01a219be-5700 lines 502-504, 567-569, 579-580): accepted
+# top-level id = materialized envelope_record_id; queued top-level id
+# = outcome delivery_record_id; started top-level id = outcome
+# run_started_session_record_id; payload.run_id on every run line;
+# inbox_item_drained carries the steer text in delivery_snapshot and
+# drain_target_run_stream.id = the receiving run, whose started line
+# then carries an empty prompt.
+mk_started_run(){ # prompt, outfile, run_id, record_id
+  python3 -c 'import json,sys; print(json.dumps({"id":sys.argv[4],"payload_type":"runtime.session","payload":{"event":{"kind":"started","prompt":sys.argv[1]},"kind":"run","run_id":sys.argv[3],"source_run_record_id":"src-"+sys.argv[3]}}))' "$1" "$2" "$3" "$4" > "$2"
+}
+mk_intent_id(){ # text, outfile, intent_id, record_id
+  python3 -c 'import json,sys; t=sys.argv[1]; print(json.dumps({"id":sys.argv[4],"payload_type":"runtime.user_intent.accepted","payload":{"surface":"main","semantic_kind":{"kind":"chat"},"intent_id":sys.argv[3],"model_messages":[{"content":[{"kind":"text","text":t}]}],"refill_blocks":[{"kind":"text","text":t}]}}))' "$1" "$2" "$3" "$4" > "$2"
+}
+mk_steer_id(){ # text, outfile, run_id, record_id
+  python3 -c 'import json,sys; t=sys.argv[1]; print(json.dumps({"id":sys.argv[4],"payload_type":"runtime.session","payload":{"event":{"kind":"inbox_item_queued","disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":"user_steer"}},"kind":"run","run_id":sys.argv[3]}}))' "$1" "$2" "$3" "$4" > "$2"
+}
+mk_mat(){ # outfile, outcome_kind, intent_id, run_id, delivery_or_started_record_id, envelope_record_id
+  python3 -c 'import json,sys; k=sys.argv[2]; out={"kind":k,"run_id":sys.argv[4]}; key="delivery_record_id" if k=="active_run_delivery" else "run_started_session_record_id"; out[key]=sys.argv[5]; print(json.dumps({"id":"mat-"+sys.argv[3],"payload_type":"runtime.user_intent.materialized","payload":{"intent_id":sys.argv[3],"envelope_record_id":sys.argv[6],"outcome":out}}))' "$1" "$2" "$3" "$4" "$5" "$6" > "$1"
+}
+mk_drained(){ # text, outfile, run_id, [source]
+  python3 -c 'import json,sys; t=sys.argv[1]; src=sys.argv[4] if len(sys.argv)>4 else "user_steer"; print(json.dumps({"id":"drn-"+sys.argv[3],"payload_type":"runtime.session","payload":{"event":{"kind":"inbox_item_drained","item_id":"item-"+sys.argv[3],"drain_target_run_stream":{"kind":"run","id":sys.argv[3]},"delivery_snapshot":{"disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":src}}},"kind":"run","run_id":sys.argv[3]}}))' "$1" "$2" "$3" "${4:-user_steer}" > "$2"
 }
 
 # --- SessionStart: pointer, subordinated to user instructions
@@ -279,6 +304,112 @@ mk_materialized "$L4" "some_future_outcome"
 catfiles "$TPST" "$L1" "$L4"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ -z "$OUT" ]]; check "stop(unknown materialized outcome) silent (unassociable delivery)" $?
+
+# --- Turn-5 (74cd): same-run exact persistence, materialized
+# association by ID, drained-steer empty starts. Native shapes from
+# session 01a219be-5700 (turn start 502-504, active steer 567-569,
+# drain + receiving start 579-580), texts replaced.
+# (1) Exact demand on the turn start survives an ADDITIVE steer to
+# the SAME run; only a verified new top-level turn resets it.
+mk_intent_id "Return only JSON." "$L1" "run-A" "rec-acc-A"
+mk_started_run "Return only JSON." "$L2" "run-A" "rec-start-A"
+mk_mat "$L3" "top_level_turn_started" "run-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_intent_id "Also include the session id as a field." "$L4" "intent-S" "rec-acc-S"
+L5="$TMPH/l5"; L6="$TMPH/l6"
+mk_steer_id "Also include the session id as a field." "$L5" "run-A" "rec-que-S"
+mk_mat "$L6" "active_run_delivery" "intent-S" "run-A" "rec-que-S" "rec-acc-S"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L4" "$L5" "$L6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(exact turn start + additive same-run steer) silent (74cd turn 5 #1)" $?
+# Same, then a benign NEW top-level turn (accepted+started+materialized): blocks.
+L7="$TMPH/l7"; L8="$TMPH/l8"; L9="$TMPH/l9"
+mk_intent_id "fix the hooks and note the gotcha" "$L7" "run-B" "rec-acc-B"
+mk_started_run "fix the hooks and note the gotcha" "$L8" "run-B" "rec-start-B"
+mk_mat "$L9" "top_level_turn_started" "run-B" "run-B" "rec-start-B" "rec-acc-B"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L4" "$L5" "$L6" "$L7" "$L8" "$L9"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(same-run exact, then benign new top-level turn) blocks (74cd turn 5 #1 reset)" $?
+# Exact demand introduced by the steer (same run) also binds that reply.
+mk_intent_id "fix the hooks and note the gotcha" "$L1" "run-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$L2" "run-A" "rec-start-A"
+mk_mat "$L3" "top_level_turn_started" "run-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_intent_id "Return only JSON." "$L4" "intent-S" "rec-acc-S"
+mk_steer_id "Return only JSON." "$L5" "run-A" "rec-que-S"
+mk_mat "$L6" "active_run_delivery" "intent-S" "run-A" "rec-que-S" "rec-acc-S"
+L7b="$TMPH/l7b"; L8b="$TMPH/l8b"; L9b="$TMPH/l9b"
+mk_intent_id "Also include the session id as a field." "$L7b" "intent-S2" "rec-acc-S2"
+mk_steer_id "Also include the session id as a field." "$L8b" "run-A" "rec-que-S2"
+mk_mat "$L9b" "active_run_delivery" "intent-S2" "run-A" "rec-que-S2" "rec-acc-S2"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L4" "$L5" "$L6" "$L7b" "$L8b" "$L9b"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(exact steer + later additive same-run steer) silent (74cd turn 5 #1)" $?
+# (3) A materialized delivery with NO decoded instruction behind its
+# intent/delivery IDs is unverifiable, even after a benign start.
+mk_intent_id "fix the hooks and note the gotcha" "$L1" "run-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$L2" "run-A" "rec-start-A"
+mk_mat "$L3" "top_level_turn_started" "run-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_mat "$L4" "active_run_delivery" "intent-UNKNOWN" "run-A" "rec-que-UNKNOWN" "rec-acc-UNKNOWN"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(benign start + unmatched active_run_delivery) silent (74cd turn 5 #3)" $?
+mk_mat "$L4" "top_level_turn_started" "intent-UNKNOWN" "run-UNKNOWN" "rec-start-UNKNOWN" "rec-acc-UNKNOWN"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(benign start + unmatched top_level_turn_started) silent (74cd turn 5 #3)" $?
+# Association by delivery_record_id alone (queued user_steer decoded,
+# no accepted line in the window) counts as decoded.
+mk_steer_id "also mention the second gotcha" "$L4" "run-A" "rec-que-S"
+mk_mat "$L5" "active_run_delivery" "intent-S" "run-A" "rec-que-S" "rec-acc-S"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L4" "$L5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(materialized associated by delivery_record_id to decoded steer) blocks (74cd turn 5 #3)" $?
+# (3b) An explicit turn.input.user whose prompt is not text, after an
+# otherwise eligible start, is unverifiable => silent.
+mk_started "fix the hooks and note the gotcha" "$L1"
+printf '%s\n' '{"payload_type":"turn.input.user","payload":{"prompt":{"kind":"image","data":"x"}}}' > "$L2"
+catfiles "$TPST" "$L1" "$L2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(benign start + non-text turn.input.user) silent (74cd turn 5 #3)" $?
+printf '%s\n' '{"payload_type":"turn.input.user","payload":{"prompt":["fix things"]}}' > "$L2"
+catfiles "$TPST" "$L1" "$L2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(benign start + list turn.input.user prompt) silent (74cd turn 5 #3)" $?
+# (4) Normal drained user_steer: queued steer drains into a receiving
+# run whose started prompt is empty. Decoded for that run => the
+# opted-in sweep stays eligible (not permanently unverifiable).
+mk_intent_id "fix the hooks and note the gotcha" "$L1" "run-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$L2" "run-A" "rec-start-A"
+mk_mat "$L3" "top_level_turn_started" "run-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_intent_id "also mention the second gotcha" "$L4" "intent-S" "rec-acc-S"
+mk_steer_id "also mention the second gotcha" "$L5" "run-A" "rec-que-S"
+mk_mat "$L6" "active_run_delivery" "intent-S" "run-A" "rec-que-S" "rec-acc-S"
+mk_drained "also mention the second gotcha" "$L7" "intent-S"
+mk_started_run "" "$L8" "intent-S" "rec-start-S"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L4" "$L5" "$L6" "$L7" "$L8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(benign drained user_steer + empty receiving start) blocks (74cd turn 5 #4)" $?
+# Drained restriction text (snapshot only backing) binds: silent.
+mk_drained "Do not call any tools. Reply only with OK." "$L7" "intent-S"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(restricted drained user_steer snapshot + empty start) silent (74cd turn 5 #4)" $?
+# Background/subagent drain text is not a user instruction: a decoded
+# non-user drain still explains its receiving empty start (no hidden
+# user text), and its restriction-looking text never gates.
+mk_drained "Do not call any tools. Reply only with OK." "$L7" "intent-S" "background_task_terminal"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(background drain + empty start) blocks (not a user instruction)" $?
+# Unmatched empty start (no drain at all) remains conservative.
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(empty started with no backing drain) silent (74cd turn 5 #4 conservative)" $?
+# Empty start for a DIFFERENT run than the drained one: conservative.
+mk_drained "also mention the second gotcha" "$L7" "intent-S"
+mk_started_run "" "$L8" "run-OTHER" "rec-start-O"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L7" "$L8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" ]]; check "stop(empty started run != drained run) silent (74cd turn 5 #4)" $?
 
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)

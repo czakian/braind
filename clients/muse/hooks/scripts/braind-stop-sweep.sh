@@ -38,8 +38,14 @@
 #      A tools/writes/read-only restriction is STICKY: once any
 #      instruction states one, the whole session stays restricted and
 #      an ordinary follow-up ("Continue.") never lifts it (74cd turn
-#      3). An exact/structured-reply demand is per-turn and checked on
-#      the last instruction only. The phrase matching is a
+#      3). An exact/structured-reply demand binds every instruction
+#      contributing to the same reply/run — an additive steer to the
+#      same run never clears it; it resets only at a verified new
+#      top-level turn (74cd turn 5). Materialized deliveries must
+#      associate by intent/delivery/record ID with an already-decoded
+#      instruction, and an empty run start is decoded only when a
+#      decoded inbox drain (user_steer snapshot text, or a classified
+#      non-user snapshot) backs that run. The phrase matching is a
 #      CONSERVATIVE HEURISTIC, not a proof: it errs silent (quoted or
 #      descriptive restriction vocabulary also suppresses the sweep)
 #      and it can miss paraphrases — guaranteed behavior needs the
@@ -159,8 +165,9 @@ STICKY = re.compile(
     r"|no (saving|storing|recording|learning)\b"
     r"|keep (this|it) out of (memory|braind)"
     r"|no memory\b", re.IGNORECASE)
-# Per-turn: an exact/structured-reply demand binds the reply it asked
-# for (the last prompt), not later turns.
+# Per-reply: an exact/structured-reply demand binds its whole
+# reply/run segment (turn start plus any same-run steers), and resets
+# only at a verified new top-level turn (74cd turn 5).
 EXACT = re.compile(
     r"reply with exactly|respond with exactly|reply exactly"
     r"|answer with exactly|output exactly|exactly:"
@@ -178,14 +185,35 @@ EXACT = re.compile(
 # a malformed line) can never count as tool use.
 brains_use = False
 prompts = []  # delivered user instructions, chronological (74cd turn 4)
+seg_prompts = []  # instructions contributing to the CURRENT reply/run:
+# exact/structured demands bind this segment as a whole, so an additive
+# steer to the same run never clears one; the segment resets only at a
+# verified new top-level turn (74cd turn 5).
 verifiable = True
+current_run = None
+decoded_ids = {}  # intent/delivery/record id -> decoded instruction texts
+drained_runs = set()  # runs whose empty started a decoded drain explains
+pending_drain = False  # drain seen, its (run-id-less) empty start pending
 
-def add_instruction(text):
+def register(ids, texts):
+    for i in ids:
+        if isinstance(i, str) and i:
+            decoded_ids[i] = list(texts)
+
+def seg_add(text):
+    if not seg_prompts or seg_prompts[-1] != text:
+        seg_prompts.append(text)
+
+def add_instruction(text, new_turn=False):
     # One delivery is logged twice (user_intent.accepted + the inbox
     # or started line carrying the same text): count consecutive
-    # duplicates once so per-turn (last-instruction) semantics hold.
+    # duplicates once in each list, so a re-logged delivery neither
+    # clears nor duplicates the segment it belongs to.
+    if new_turn:
+        seg_prompts.clear()
     if not prompts or prompts[-1] != text:
         prompts.append(text)
+    seg_add(text)
 
 def intent_texts(payload):
     """Texts of a runtime.user_intent.accepted payload, or None when
@@ -255,11 +283,15 @@ if path:
                                 ("mcp__brains__", "mcp__brains.")):
                             brains_use = True
         ptype = d.get("payload_type")
+        rec_id = d.get("id")
+        run_id = payload.get("run_id") if isinstance(
+            payload.get("run_id"), str) and payload.get("run_id") else None
         if ptype == "runtime.user_intent.accepted":
             texts = intent_texts(payload)
             if texts is None:
                 verifiable = False  # user delivery we cannot decode
             else:
+                register([payload.get("intent_id"), rec_id], texts)
                 for t in texts:
                     add_instruction(t)
         elif ptype == "runtime.user_intent.materialized":
@@ -267,6 +299,42 @@ if path:
             okind = outcome.get("kind") if isinstance(outcome, dict) else None
             if okind not in ("top_level_turn_started", "active_run_delivery"):
                 verifiable = False  # delivery we cannot associate
+            else:
+                # The delivery must associate by an available intent /
+                # delivery / record ID with an instruction already
+                # decoded (74cd turn 5): an unmatched materialized
+                # line names user text the gate has never seen.
+                # outcome.run_id alone never associates an active
+                # delivery — it names the receiving (already known)
+                # run, not the delivered instruction.
+                candidates = [payload.get("intent_id"),
+                              payload.get("envelope_record_id"),
+                              outcome.get("delivery_record_id"),
+                              outcome.get("run_started_session_record_id"),
+                              outcome.get("run_started_source_record_id")]
+                matched = None
+                for c in candidates:
+                    if isinstance(c, str) and c in decoded_ids:
+                        matched = decoded_ids[c]
+                        break
+                if matched is None:
+                    verifiable = False  # unmatched user delivery
+                elif okind == "top_level_turn_started":
+                    # Verified new top-level turn: its segment is
+                    # exactly its own decoded texts (the started line
+                    # normally already made it so; this also covers a
+                    # materialized turn whose started line is absent).
+                    if seg_prompts != matched:
+                        seg_prompts.clear()
+                        for t in matched:
+                            seg_add(t)
+                    orun = outcome.get("run_id")
+                    if isinstance(orun, str) and orun:
+                        current_run = orun
+                elif run_id or isinstance(outcome.get("run_id"), str):
+                    orun = outcome.get("run_id")
+                    if isinstance(orun, str) and orun:
+                        current_run = orun
         elif kind == "inbox_item_queued":
             src = event.get("source")
             sname = src.get("source") if isinstance(src, dict) else None
@@ -278,18 +346,90 @@ if path:
                 if not (isinstance(text, str) and text):
                     text = event.get("body")
                 if isinstance(text, str) and text:
+                    register([rec_id, event.get("item_id")], [text])
                     add_instruction(text)
+                    if run_id:
+                        current_run = run_id
                 else:
                     verifiable = False  # user steer with no decodable text
             # background_task_terminal / subagent_* / goal_* deliveries
             # are not user instructions: never gated on, never counted.
-        else:
-            prompt = event.get("prompt") or payload.get("prompt")
-            if (kind == "started" or ptype == "turn.input.user") \
-                    and isinstance(prompt, str) and prompt:
-                add_instruction(prompt)
-            elif kind == "started" and "prompt" in event:
-                verifiable = False  # a prompt we cannot decode
+        elif kind == "inbox_item_drained":
+            # Consumption of a queued item into its receiving run. A
+            # decoded user_steer snapshot IS that run's user
+            # instruction (its started line then carries an empty
+            # prompt — 74cd turn 5); a decoded non-user snapshot
+            # explains the empty start without gating on its text. A
+            # drain with no snapshot classifies nothing new (the
+            # queued line already did) and is ignored.
+            snap = event.get("delivery_snapshot")
+            ssrc = snap.get("source") if isinstance(snap, dict) else None
+            sname = ssrc.get("source") if isinstance(ssrc, dict) else None
+            targets = []
+            tgt = event.get("drain_target_run_stream")
+            if isinstance(tgt, dict) and isinstance(tgt.get("id"), str) \
+                    and tgt["id"]:
+                targets.append(tgt["id"])
+            if run_id and run_id not in targets:
+                targets.append(run_id)
+            if isinstance(snap, dict) and isinstance(sname, str) and sname:
+                drained_runs.update(targets)
+                pending_drain = True
+                if targets:
+                    current_run = targets[0]
+                if sname == "user_steer":
+                    inner = snap.get("payload")
+                    text = inner.get("prompt") if isinstance(
+                        inner, dict) else None
+                    if not (isinstance(text, str) and text):
+                        text = snap.get("body")
+                    if isinstance(text, str) and text:
+                        register([rec_id, event.get("item_id")], [text])
+                        add_instruction(text)
+                    else:
+                        verifiable = False  # drained steer, no text
+        elif ptype == "turn.input.user":
+            # An explicit user-input event opens a top-level turn; a
+            # prompt that is not decodable text is a user instruction
+            # whose restrictions are unknown (74cd turn 5).
+            prompt = payload.get("prompt")
+            if not (isinstance(prompt, str) and prompt):
+                prompt = event.get("prompt")
+            if isinstance(prompt, str) and prompt:
+                register([rec_id], [prompt])
+                add_instruction(prompt, new_turn=True)
+                if run_id:
+                    current_run = run_id
+            else:
+                verifiable = False
+        elif kind == "started":
+            prompt = event["prompt"] if "prompt" in event else payload.get(
+                "prompt")
+            if isinstance(prompt, str) and prompt:
+                # A non-empty started prompt for a run other than the
+                # current one (or with no run ids logged) is a new
+                # top-level turn; a re-logged start of the SAME run
+                # never resets its own segment.
+                new_turn = not (run_id and current_run
+                                and run_id == current_run)
+                register([rec_id, payload.get("source_run_record_id")],
+                         [prompt])
+                add_instruction(prompt, new_turn=new_turn)
+                if run_id:
+                    current_run = run_id
+                pending_drain = False
+            elif "prompt" in event or "prompt" in payload:
+                # Empty prompt: decoded only when a decoded drain
+                # backs THIS run (74cd turn 5); unmatched empty
+                # starts stay conservative. Non-text prompts are
+                # undecodable user deliveries.
+                if prompt == "" and ((run_id and run_id in drained_runs)
+                                      or (not run_id and pending_drain)):
+                    if run_id:
+                        current_run = run_id
+                    pending_drain = False
+                else:
+                    verifiable = False
 
 # Reply-safety is never guessed: without verifiable user instructions
 # the sweep cannot prove re-entry would not override the user.
@@ -299,7 +439,7 @@ if not verifiable or not prompts:
 if any(STICKY.search(p) for p in prompts):
     print("restricted")
     sys.exit(0)
-if EXACT.search(prompts[-1]):
+if any(EXACT.search(p) for p in seg_prompts):
     print("restricted")
     sys.exit(0)
 

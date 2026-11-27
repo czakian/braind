@@ -263,6 +263,32 @@ wait "$MRACE_PID"; check "mode-racing writer provably fired mid-transaction (not
 [[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("mode_edit"))' "$SETTINGS7") == survives ]]; check "mode-race key edit survives (recheck+retry)" $?
 [[ $(stat -c %a "$SETTINGS7") == 600 ]]; check "retry preserves tightened 0600 (bytes+metadata together)" $?
 
+# --- Chmod-only race (74cd turn 5 #2): the racing writer changes
+# ONLY the mode (0644 -> 0600), no bytes. The final comparison must
+# compare the complete (bytes, mode) snapshot and retry, or the
+# replacement resurrects 0644 and undoes the tightening it observed.
+SETTINGS7B="$TMP/settings-chmod-race.json"
+python3 -c 'import json,os,sys; json.dump({"model":"chmoddy","pad":"x"*3000000}, open(sys.argv[1],"w")); os.chmod(sys.argv[1],0o644)' "$SETTINGS7B"
+python3 - "$SETTINGS7B" "$TMP" <<'PY' &
+import glob, os, sys, time
+settings, tmp = sys.argv[1:3]
+deadline = time.time() + 30
+while time.time() < deadline:
+    if glob.glob(os.path.join(tmp, ".settings.braind-*")):
+        break
+    time.sleep(0.001)
+else:
+    sys.exit(3)
+os.chmod(settings, 0o600)  # permissions only; bytes untouched
+open(os.path.join(tmp, "chmod-race.fired"), "w").close()
+PY
+CRACE_PID=$!
+MUSE_SETTINGS="$SETTINGS7B" bash "$INSTALL" --hooks >"$TMP/run14b.log" 2>&1
+check "installer exits 0 despite chmod-only race (retry)" $?
+wait "$CRACE_PID"; check "chmod-only writer provably fired mid-transaction (not vacuous)" $?
+[[ $(stat -c %a "$SETTINGS7B") == 600 ]]; check "chmod-only 0644->0600 tightening preserved ((bytes,mode) snapshot retry)" $?
+[[ $(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print("yes" if any("braind-stop-sweep.sh" in h.get("command","") for gs in (s.get("hooks") or {}).values() for g in gs for h in g.get("hooks",[])) else "no")' "$SETTINGS7B") == yes ]]; check "hooks installed alongside chmod-only race" $?
+
 # --- Symlinked settings shared lock (74cd turn 4): native Muse 1.4.25
 # resolves the settings symlink before deriving .<name>.lock (verified
 # 2026-11-27: scratch-HOME `muse mcp add` through a symlink created

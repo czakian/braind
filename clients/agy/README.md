@@ -72,14 +72,36 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   still-applicable transcript attach `write:` binding (the
   `MODEL/GENERIC` result ack; failed/unacked requests, one-off learn
   `brain:` values, and detached/superseded bindings never qualify)
-  or a narrow explicit user authorization (`Write target: …`) —
+  or a narrow explicit user authorization —
   because a shell hook cannot learn the daemon session write target
-  and the model must never discover or choose a brain. The
+  and the model must never discover or choose a brain. Both forms
+  must belong to the **governing turn** (the last explicit user
+  turn, the one `lastUserInput` was corroborated against): a
+  resumed conversation keeps the whole transcript but a new
+  `braind connect` bridge starts with no write target and the
+  transcript carries no transport-boundary marker, so an attach
+  acknowledged in an earlier turn cannot be attributed to the
+  current transport and fails closed (re-attach in the governing
+  turn re-establishes it; a confirmed delete of the bound brain
+  clears it; the daemon ack is parsed as whole JSON in any member
+  order, `agent` member included; parallel read batches create no
+  pairing uncertainty). The documented authorization is a
+  declaration as its own line or sentence in the governing turn —
+  `Write target: <brain>` (also `Destination brain:` /
+  `Target brain:`, `=` spelling) — with the complete destination
+  token validated against the BrainName grammar; quoted or
+  code-fenced examples, questions, negations, invalid tokens
+  (`team.alpha`), and declarations from earlier turns never
+  authorize. The
   brain.toml marker (parsed as the daemon parses it: TOML, `brain=`
   over legacy `name=`, `plan--x`→`plan/x`, BrainName grammar) is
   scope/conflict only, never a destination and never a veto. The
   rendered reason must keep S1+S2 <300 proxy tokens for that
-  destination or the hook allows before any counter IO. The nothing-durable escape
+  destination or the hook allows before any counter IO. The
+  transcript bound is enforced on the bytes the bounded read
+  actually returns, not only the pre-open size, so a transcript
+  growing past 4 MiB mid-read is never taken as its own prefix.
+  The nothing-durable escape
   is one short, composed, no-tools sentence; agy rejects empty model
   output, so "finish silently" is never instructed (and a canned
   literal escape sentence became the low-effort exit in live runs,

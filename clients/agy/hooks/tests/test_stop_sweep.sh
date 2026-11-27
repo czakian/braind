@@ -24,8 +24,17 @@
 #    call-shaped records never count; the marker is scope/conflict
 #    ONLY, never a destination) + a CONFIRMED write destination (an
 #    acknowledged, still-applicable brains attach write binding — the
-#    MODEL/GENERIC result ack, never a failed/unacked request or a
-#    one-off learn brain: — or a narrow explicit user authorization)
+#    MODEL/GENERIC result ack parsed as whole JSON in any member
+#    order, never a failed/unacked request, a one-off learn brain:,
+#    a confirmed delete of the bound brain, or an ack from an
+#    earlier explicit turn, which no transcript marker can attribute
+#    to the current MCP transport after a resume/new bridge — or a
+#    narrow explicit user authorization: a documented
+#    "Write target: <brain>" line/sentence declaration in the
+#    GOVERNING turn only, complete token BrainName-validated, with
+#    quoted/code examples, questions, negations, invalid tokens and
+#    expired earlier-turn declarations rejected; transcript bound
+#    enforced on returned bytes, not only pre-open size)
 #    + rendered S1+S2 <300 for that destination + counter append
 #    succeeds first. Every consumed payload field must be present.
 #    Any IO failure or unestablished contract fails open to allow.
@@ -163,9 +172,48 @@ def result(ok, payload):
                  "status": "DONE" if ok else "ERROR",
                  "content": "Created At: 2026-11-27T00:00:00Z\n" + payload})
     step += 1
+def multi(calls):
+    global step
+    recs.append({"step_index": step, "source": "MODEL",
+                 "type": "PLANNER_RESPONSE", "status": "DONE", "content": "",
+                 "tool_calls": [{"name": "call_mcp_tool", "args": {
+                     "ServerName": "brains", "ToolName": t,
+                     "Arguments": a}} for t, a in calls]})
+    step += 1
 for ev in events:
+    if ev.startswith("user:"):
+        recs.append({"step_index": step, "source": "USER_EXPLICIT",
+                     "type": "USER_INPUT", "status": "DONE",
+                     "content": "<USER_REQUEST>\n" + ev[5:] + "\n</USER_REQUEST>"})
+        step += 1
+        continue
     kind, name, res = (ev.split(":") + ["", ""])[:3]
-    if kind == "attach":
+    if kind == "attachagent":
+        # Daemon attach with agent registration: agent member precedes
+        # attached/write in the serialized ack (attach.rs).
+        call("attach", {"brains": [name], "write": name,
+                        "agent": {"harness": "agy"}})
+        result(True, json.dumps({"agent": {"agent_id": "01A", "harness": "agy"},
+                                 "attached": [name], "write": name}))
+    elif kind == "attachrev":
+        call("attach", {"brains": [name], "write": name})
+        result(True, '{"write": ' + json.dumps(name)
+               + ', "attached": [' + json.dumps(name) + ']}')
+    elif kind == "delete":
+        call("delete", {"brain": name, "confirm": name})
+        result(res == "OK",
+               json.dumps({"deleted": name}) if res == "OK"
+               else '{"error":"refused"}')
+    elif kind == "parallelthink":
+        multi([("think", {"query": "x"}), ("think", {"query": "y"})])
+        result(True, '{"results":[]}')
+        result(True, '{"results":[]}')
+    elif kind == "parallelattach":
+        multi([("think", {"query": "x"}),
+               ("attach", {"brains": [name], "write": name})])
+        result(True, '{"results":[]}')
+        result(True, json.dumps({"attached": [name], "write": name}))
+    elif kind == "attach":
         call("attach", {"brains": [name], "write": name})
         if res == "OK":
             result(True, json.dumps({"attached": [name], "write": name}))
@@ -279,6 +327,166 @@ P_WS=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$BENIGN" --arg ws "$BRAINCWD
 run_hook "$P_WS"; expect_continue "workspacePath under brain.toml scopes in (acked target)"
 P_NL=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$BENIGN" --arg ws "$NLROOT" --arg tp "$TP_ACK" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$ws]}')")
 run_hook "$P_NL"; expect_continue "workspacePath containing newline preserved as one array element"
+
+# --- Turn-3 (bac1) findings: discussed/quoted/negated/invalid/expired
+# write-target text never authorizes; only a documented unambiguous
+# declaration in the GOVERNING (last explicit) turn does, with the
+# complete destination token validated as a BrainName.
+TP_T3="$TMPH/tp-t3.jsonl"
+auth_case(){ # prompt, expect(continue|allow), label
+  mktp "$TP_T3" "$1"
+  run_hook "$(pay_in "$BRAINCWD" "$1" "$TP_T3")"
+  if [[ "$2" == continue ]]; then expect_continue "$3"; else expect_allow "$3"; fi
+}
+auth_case "Does the example 'Write target: plan/braind-hooks' still appear in the README?" allow "quoted example in a question never authorizes"
+auth_case "The write target is not set" allow "negated write-target discussion never authorizes (not != brain)"
+auth_case "Write target is not braind. fix the hooks and note the gotcha" allow "is-not declaration never authorizes"
+auth_case "Write target: team.alpha. fix the hooks and note the gotcha" allow "invalid full token team.alpha never authorizes via prefix"
+auth_case "Write target: Braind. fix the hooks and note the gotcha" allow "uppercase full token fails BrainName grammar"
+auth_case "Write target: braind? fix the hooks and note the gotcha" allow "questioned declaration never authorizes"
+auth_case "The README example says Write target: braind in it. fix the hooks and note the gotcha" allow "mid-prose mention of the form never authorizes"
+auth_case "No write target: braind. fix the hooks and note the gotcha" allow "negation-prefixed declaration never authorizes"
+auth_case "Write target: braind was for the previous turn only. fix the hooks and note the gotcha" allow "expired/past declaration in governing turn never authorizes"
+auth_case "fix the hooks and note the gotcha. Write target: braind" continue "sentence-anchored declaration in governing turn authorizes"
+auth_case "Write target: braind applied to the last request only. fix the hooks and note the gotcha" allow "past-applied declaration in governing turn never authorizes"
+auth_case '`Write target: braind` fix the hooks and note the gotcha' allow "backtick-quoted declaration never authorizes"
+auth_case "> Write target: braind. fix the hooks and note the gotcha" allow "blockquoted declaration never authorizes"
+FENCED=$'fix the hooks, the README example is:\n```\nWrite target: braind\n```\nnote the gotcha'
+mktp "$TP_T3" "$FENCED"
+run_hook "$(pay_in "$BRAINCWD" "$FENCED" "$TP_T3")"
+expect_allow "fenced-code declaration example never authorizes"
+INDENTED=$'fix the hooks, the example is:\n    Write target: braind\nnote the gotcha'
+mktp "$TP_T3" "$INDENTED"
+run_hook "$(pay_in "$BRAINCWD" "$INDENTED" "$TP_T3")"
+expect_allow "indented-code declaration example never authorizes"
+# Expired across turns: authorization lives only in the governing turn.
+mktp "$TP_T3" "Write target: braind. fix the hooks" "user:$BENIGN"
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_T3")"
+expect_allow "earlier-turn Write-target authorization expires (governing turn has none)"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "expired authorization appended no counter line" $?
+mktp "$TP_T3" "Write target: braind, for that turn only. fix the hooks" "user:$BENIGN"
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_T3")"
+expect_allow "turn-limited earlier authorization does not carry to later turn"
+mktp "$TP_T3" "$BENIGN" "user:Write target: braind. fix the hooks and note the gotcha"
+run_hook "$(pay_in "$BRAINCWD" "Write target: braind. fix the hooks and note the gotcha" "$TP_T3")"
+expect_continue "authorization in governing (second) turn authorizes"
+mktp "$TP_T3" "$BENIGN" "user:Does the example 'Write target: braind' still appear?"
+run_hook "$(pay_in "$BRAINCWD" "Does the example 'Write target: braind' still appear?" "$TP_T3")"
+expect_allow "quoted example in governing turn never authorizes (multi-turn)"
+NGOV=$'fix the hooks and note the gotcha\nWrite target: braind'
+mktp "$TP_T3" "$NGOV"
+run_hook "$(pay_in "$BRAINCWD" "$NGOV" "$TP_T3")"
+expect_continue "line-anchored declaration in governing turn authorizes"
+
+# --- Turn-3: binding freshness — an ack is attributable only to the
+# MCP transport serving the governing turn. A resumed conversation /
+# new bridge has no transcript marker, so an ack from an earlier
+# explicit turn cannot be established as current and fails closed;
+# re-attach in the governing turn re-establishes it. A confirmed
+# delete of the bound brain clears the binding (state.rs).
+mktp "$TP_T3" "first turn please" attach:alpha:OK "user:$BENIGN"
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_allow "prior-turn ack (resume/new-bridge shape) fails closed"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "stale binding appended no counter line" $?
+mktp "$TP_T3" "first turn please" attach:alpha:OK "user:$BENIGN" attach:alpha:OK
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "re-attach acked in governing turn re-establishes binding"
+REASON_F=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_F" == *'"alpha"'* ]]; check "governing-turn ack pins alpha" $?
+mktp "$TP_T3" "$BENIGN" attach:alpha:OK delete:alpha:OK
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_allow "confirmed delete of bound brain after attach clears binding"
+mktp "$TP_T3" "$BENIGN" attach:alpha:OK delete:beta:OK
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "confirmed delete of other brain leaves binding"
+mktp "$TP_T3" "$BENIGN" attach:alpha:OK delete:alpha:ERR
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "failed delete of bound brain leaves binding"
+mktp "$TP_T3" "$BENIGN" attach:alpha:OK delete:alpha:OK attach:alpha:OK
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "attach ack after delete re-establishes binding"
+
+# --- Turn-3: attach ack JSON parsed whole, field-order independent
+# (daemon adds an agent member on agent-registering attaches).
+mktp "$TP_T3" "$BENIGN" attachagent:alpha:OK
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "agent-member attach ack establishes binding"
+REASON_G=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_G" == *'"alpha"'* ]]; check "agent ack pins alpha" $?
+mktp "$TP_T3" "$BENIGN" attachrev:alpha:OK
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "write-before-attached ack establishes binding"
+
+# --- Turn-3: parallel READ batches create no pairing uncertainty and
+# never permanently suppress a later unambiguously paired ack; a
+# parallel batch containing a binding mutator still fails closed
+# until a later single ack re-establishes the binding.
+mktp "$TP_T3" "$BENIGN" parallelthink attach:alpha:OK
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "parallel thinks then single acked attach continues"
+mktp "$TP_T3" "$BENIGN" parallelattach:alpha
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_allow "parallel batch containing attach is pairing-unprovable"
+mktp "$TP_T3" "$BENIGN" parallelattach:alpha attach:beta:OK
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "later single ack re-establishes after parallel mutator batch"
+REASON_P=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_P" == *'"beta"'* ]]; check "re-established binding pins beta" $?
+
+# --- Turn-3: bounded transcript read must check the RETURNED byte
+# count, not only the pre-open size — a file that grows past 4 MiB
+# between size check and read must not be accepted as its complete
+# eligible prefix (the omitted tail may hold a detach/restriction).
+# Deterministic half: extract read_transcript from the shipped script
+# and lie about getsize, reviewer-style. E2E half: the same >4 MiB
+# file through the real hook allows.
+TP_GROW="$TMPH/tp-grow.jsonl"
+python3 - "$STOP" "$TP_GROW" "$BENIGN" > "$TMPH/grow.out" 2>"$TMPH/grow.err" <<'PY'
+import json, os, sys
+src = open(sys.argv[1]).read()
+start = src.index("def read_transcript(path):")
+end = src.index("\nrecords = read_transcript(tp)")
+MAX = 4 * 1024 * 1024
+def bad_const(x):
+    raise ValueError(x)
+g = {"json": json, "os": os, "bad_const": bad_const}
+exec(src[start:end], g)
+path, benign = sys.argv[2], sys.argv[3]
+line0 = json.dumps({"step_index": 0, "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT", "status": "DONE",
+                    "content": "<USER_REQUEST>\n" + benign
+                    + "\n</USER_REQUEST>"}) + "\n"
+filler = json.dumps({"step_index": 1, "source": "MODEL",
+                     "type": "PLANNER_RESPONSE", "status": "DONE",
+                     "content": "x" * 900}) + "\n"
+body = line0
+while len(body) + len(filler) <= MAX + 1 - 300:
+    body += filler
+pad = MAX + 1 - len(body)
+empty_pad = json.dumps({"step_index": 2, "source": "MODEL",
+                        "type": "PLANNER_RESPONSE", "status": "DONE",
+                        "content": ""}) + "\n"
+body += json.dumps({"step_index": 2, "source": "MODEL",
+                    "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "content": "y" * (pad - len(empty_pad))}) + "\n"
+assert len(body.encode()) == MAX + 1, len(body.encode())
+tail = json.dumps({"step_index": 3, "source": "MODEL", "type": "GENERIC",
+                   "status": "DONE", "content": "beyond the bound"}) + "\n"
+open(path, "w").write(body + tail)
+real = os.path.getsize
+os.path.getsize = lambda p: 1024  # lie: file "grew" after the size check
+try:
+    recs = g["read_transcript"](path)
+finally:
+    os.path.getsize = real
+print("NONE" if recs is None else "ACCEPTED")
+PY
+GROWOUT=$(cat "$TMPH/grow.out")
+[[ "$GROWOUT" == "NONE" ]]; check "grown transcript rejected on returned bytes (got: $GROWOUT)" $?
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_GROW")"
+expect_allow "oversized (>4MiB) transcript allows end-to-end"
 
 # --- Marker parsing matches the daemon (turn-2 finding 3), for the
 # scope/conflict value only: TOML top-level brain= wins over legacy

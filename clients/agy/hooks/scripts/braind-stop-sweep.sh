@@ -69,11 +69,21 @@
 #      marker I4 session had no confirmed target. Destination: an
 #      ACKNOWLEDGED, still-applicable attach write binding (the
 #      MODEL/GENERIC result record carries the daemon's
-#      attachment_json; a failed or unacked request, a one-off learn
-#      brain:, an unparsable ack, or a later detach/supersede makes
-#      it unprovable), or a narrow explicit user authorization
-#      (Write target: forms in a USER_EXPLICIT turn
-#      — a bare mention never authorizes). Conflicts (several
+#      attachment_json, parsed whole in any member order — an
+#      agent-registering attach adds an agent member; a failed or
+#      unacked request, a one-off learn brain:, an unparsable ack,
+#      a later detach/supersede, or a confirmed delete of the
+#      bound brain makes it unprovable; parallel READ batches
+#      move nothing), attributed to the CURRENT MCP transport —
+#      a resumed conversation/new bridge keeps the transcript but
+#      starts with no write target and leaves no transport marker,
+#      so binding state resets at each explicit user turn and
+#      only a governing-turn ack counts — or a narrow explicit
+#      user authorization (a documented "Write target: <brain>"
+#      declaration as its own line/sentence in the GOVERNING
+#      USER_EXPLICIT turn, complete token BrainName-validated;
+#      quoted examples, questions, negations, invalid tokens,
+#      and earlier-turn declarations never authorize). Conflicts (several
 #      markers, attach vs authorization, several authorized names)
 #      allow; a marker never vetoes a confirmed destination (the S3
 #      proof authorized plan/braind-hooks from a braind-marked ws).
@@ -356,6 +366,12 @@ def read_transcript(path):
             return None
         with open(path, "rb") as f:
             raw = f.read(4 * 1024 * 1024 + 1)
+        # The pre-open size is not proof: a file that grew past the
+        # bound between getsize and read would decode as a complete
+        # eligible prefix and omit the tail (a later detach or
+        # restriction). The RETURNED byte count governs.
+        if len(raw) > 4 * 1024 * 1024:
+            return None
         text = raw.decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return None
@@ -422,24 +438,57 @@ def call_args(call):
     return args
 
 
+def result_objects(content):
+    """Every complete top-level JSON object decodable in a result
+    content, in order. The daemon reply follows Agy metadata lines
+    and its member order is not fixed (an agent-registering attach
+    serializes an "agent" member alongside attached/write), so the
+    whole JSON value is parsed wherever it starts — never matched
+    by a literal member-order prefix."""
+    if not isinstance(content, str):
+        return []
+    dec = json.JSONDecoder(parse_constant=bad_const)
+    objs = []
+    for m in re.finditer(r"\{", content):
+        try:
+            obj, _ = dec.raw_decode(content, m.start())
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            objs.append(obj)
+    return objs
+
+
 def ack_write(content):
     """(found, write) from a MODEL/GENERIC result record: the daemon's
     attach/detach reply is attachment_json {"attached":[...],
-    "write":...}, carried as a JSON line in the result content."""
-    if not isinstance(content, str):
-        return False, None
-    idx = content.rfind('{"attached"')
-    if idx < 0:
-        return False, None
-    try:
-        obj, _ = json.JSONDecoder(
-            parse_constant=bad_const).raw_decode(content, idx)
-    except ValueError:
-        return False, None
-    if not (isinstance(obj, dict) and isinstance(obj.get("attached"), list)
-            and "write" in obj):
-        return False, None
-    return True, obj["write"]
+    "write":...} (plus "agent" on agent-registering attaches),
+    carried as JSON in the result content, any member order."""
+    found, write = False, None
+    for obj in result_objects(content):
+        if isinstance(obj.get("attached"), list) and "write" in obj:
+            found, write = True, obj["write"]
+    return found, write
+
+
+def ack_deleted(content):
+    """The brain name a delete result confirms ({"deleted": name}),
+    or None when no complete confirmation object is present."""
+    deleted = None
+    for obj in result_objects(content):
+        if isinstance(obj.get("deleted"), str):
+            deleted = obj["deleted"]
+    return deleted
+
+
+def tool_arguments(args):
+    a = args.get("Arguments")
+    if isinstance(a, str):
+        try:
+            a = json.loads(a, parse_constant=bad_const)
+        except ValueError:
+            return None
+    return a if isinstance(a, dict) else None
 
 
 # Only an observed MODEL/PLANNER_RESPONSE envelope counts as tool use;
@@ -447,14 +496,35 @@ def ack_write(content):
 # The write binding follows ACKNOWLEDGED attach/detach results only
 # (MODEL/GENERIC after the call, in order): a request alone, a failed
 # request, or a one-off learn brain: never sets it, and anything that
-# makes acknowledgment or current applicability unprovable (multi-
-# call pairing, unparsable/other-status ack, unacked attach/detach)
-# voids it — the sweep then needs explicit authorization or allows.
+# makes acknowledgment or current applicability unprovable (a
+# mutator in a multi-call batch, an unparsable/other-status ack, an
+# unacked mutator) voids it until a later unambiguously paired
+# attach/detach ack — which reports the daemon's full attachment
+# state — re-establishes it. Parallel READ batches move nothing and
+# create no uncertainty. A confirmed delete of the bound brain
+# clears it (the daemon drops that session's write target).
+#
+# FRESHNESS: an ack proves a binding only for the MCP transport that
+# served it, and a new braind-connect bridge starts with no write
+# target (crates/braind/tests/bridge.rs). A resumed conversation
+# keeps the whole transcript but its records carry no transport
+# boundary marker (item-22 N1: the resumed turn is just the next
+# USER_EXPLICIT record), so an ack from an earlier turn can never be
+# attributed to the transport serving THIS Stop. Binding state
+# therefore resets at every explicit user turn: only an ack in the
+# governing turn — the same invocation chain as this Stop — counts.
+MUTATORS = ("attach", "detach", "delete")
 brains_use = False
 binding = None
 binding_known = True
-pending = []
+pending = []  # (args, pairing_ambiguous) in call order
 for d in records:
+    if (d.get("type") == "USER_INPUT"
+            and d.get("source") == "USER_EXPLICIT"):
+        binding = None
+        binding_known = True
+        pending = []
+        continue
     if d.get("source") != "MODEL":
         continue
     if d.get("type") == "PLANNER_RESPONSE":
@@ -467,43 +537,101 @@ for d in records:
         parsed = [call_args(c) for c in calls]
         if any(p is not None for p in parsed):
             brains_use = True
-            if len(calls) != 1:
-                binding_known = False  # result pairing unprovable
-        pending.extend(parsed)
+        ambiguous = len(calls) != 1 and any(
+            p is not None and p.get("ToolName") in MUTATORS
+            for p in parsed)
+        if ambiguous:
+            binding_known = False  # mutator result pairing unprovable
+        pending.extend((p, ambiguous) for p in parsed)
     elif d.get("type") == "GENERIC" and pending:
-        args = pending.pop(0)
+        args, ambiguous = pending.pop(0)
         if args is None:
             continue
         tool = args.get("ToolName")
-        if tool not in ("attach", "detach"):
+        if tool not in MUTATORS:
             continue  # e.g. a one-off learn never moves the binding
+        if ambiguous:
+            continue  # already voided; this result cannot re-establish
         status = d.get("status")
         if status == "ERROR":
             continue  # refused: daemon left session state untouched
         if status != "DONE":
             binding_known = False
             continue
+        if tool == "delete":
+            targs = tool_arguments(args)
+            name = targs.get("brain") if targs else None
+            if (not valid_brain(name) or targs.get("confirm") != name
+                    or ack_deleted(d.get("content")) != name):
+                binding_known = False
+            elif binding == name:
+                binding = None  # daemon clears a deleted write target
+            continue
         found, write = ack_write(d.get("content"))
         if not found or not (write is None or valid_brain(write)):
             binding_known = False
         else:
             binding = write
-if any(p is not None and p.get("ToolName") in ("attach", "detach")
-       for p in pending):
-    binding_known = False  # unacked attach/detach: applicability unproven
+            binding_known = True  # full-state ack re-establishes
+if any(p is not None and p.get("ToolName") in MUTATORS
+       for p, _ in pending):
+    binding_known = False  # unacked mutator: applicability unproven
 attach_target = binding if binding_known else None
 
-# Narrow explicit user authorization in a real user turn. Only the
-# Write-target / destination-brain / target-brain forms count; a
-# bare brain-name mention or slug in prose never authorizes a write.
+# Narrow explicit user authorization: ONLY a documented,
+# unambiguous declaration in the GOVERNING (last explicit) turn —
+# the same turn corroboration pinned to lastUserInput. A
+# declaration is a whole line/sentence segment that STARTS with
+# "Write target:" / "Destination brain:" / "Target brain:" (or the
+# "=" spelling), so quoted examples, questions about the form,
+# mid-prose mentions, and negation-prefixed text never match; the
+# destination is the COMPLETE following token (team.alpha is one
+# invalid token, never its valid prefix team), validated whole
+# against the BrainName grammar; and a segment carrying a
+# negation or past/expiry qualifier, or naming a stopword
+# (not/no/none/unset...), never authorizes. An authorization in an
+# earlier turn has expired by this Stop: it is not the governing
+# turn's declaration.
 AUTHRE = re.compile(
-    r"(?:write target|destination brain|target brain)\s*(?:is|:|=)"
-    r"\s*`?([a-z0-9][a-z0-9_/-]*)`?", re.IGNORECASE)
-authorized = set()
-for t in explicit:
-    for m in AUTHRE.finditer(t):
-        if valid_brain(m.group(1)):
-            authorized.add(m.group(1))
+    r"(?:write target|destination brain|target brain)\s*[:=]"
+    r"\s*`?([A-Za-z0-9][A-Za-z0-9_./-]*)`?(.*)$", re.IGNORECASE)
+AUTH_VOID = re.compile(
+    r"\b(not|no|never|none|unset|without|was|were|previous|earlier"
+    r"|prior|formerly|expired|expir\w*|applied|no longer)\b"
+    r"|last (turn|request)\b|that (turn|request) only\b",
+    re.IGNORECASE)
+AUTH_STOPWORDS = {"not", "no", "none", "never", "unset", "null"}
+
+
+def authorized_targets(text):
+    # Fenced or indented code is quoted material, not a declaration.
+    kept, in_fence = [], False
+    for line in text.split("\n"):
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or line.startswith(("    ", "\t")):
+            continue
+        kept.append(line)
+    targets = set()
+    for seg in re.split(r"[\n;]+|(?<=[.!?])\s+", "\n".join(kept)):
+        seg = seg.strip()
+        if not seg or "?" in seg or any(
+                q in seg for q in "'\"‘’“”"):
+            continue  # a question or quoted example, not a declaration
+        m = AUTHRE.match(seg)
+        if not m:
+            continue
+        token = m.group(1).removesuffix(".")
+        if (token.lower() in AUTH_STOPWORDS
+                or AUTH_VOID.search(m.group(2))):
+            continue
+        if valid_brain(token):
+            targets.add(token)
+    return targets
+
+
+authorized = authorized_targets(explicit[-1])
 if len(authorized) > 1:
     print("ambiguous-target")
     sys.exit(0)

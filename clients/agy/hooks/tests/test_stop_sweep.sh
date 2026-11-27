@@ -14,11 +14,21 @@
 #    shape must emit that exact allow on stdout with exit 0 — asserted on
 #    stdout everywhere, never garbage and never muse-style silence.
 #  - Eligible = strict guard (one object, Stop, continuationActive boolean
-#    false, executionNum number 0, fullyIdle boolean true) + verifiable
-#    unrestricted lastUserInput (muse RESTRICTED set) + braind scope (cwd
-#    or a workspacePath under .braind/brain.toml, or an actual brains
-#    call_mcp_tool in the transcript tool_calls array — mentions never
-#    count) + counter append succeeds first. Any IO failure fails open.
+#    false, executionNum number 0, fullyIdle boolean true; consumed-field
+#    types strict, NaN/Infinity rejected) + unrestricted prompt
+#    CORROBORATED by the transcript's USER_EXPLICIT turns (any explicit
+#    restriction is sticky; last explicit == lastUserInput; real agy
+#    ancestor argv not structured — single/double dash, separate/equals)
+#    + braind scope (cwd/workspacePath under .braind/brain.toml, or a
+#    MODEL/PLANNER_RESPONSE brains call — mentions and non-model
+#    call-shaped records never count; the marker is scope/conflict
+#    ONLY, never a destination) + a CONFIRMED write destination (an
+#    acknowledged, still-applicable brains attach write binding — the
+#    MODEL/GENERIC result ack, never a failed/unacked request or a
+#    one-off learn brain: — or a narrow explicit user authorization)
+#    + rendered S1+S2 <300 for that destination + counter append
+#    succeeds first. Every consumed payload field must be present.
+#    Any IO failure or unestablished contract fails open to allow.
 #  - Token budget: pinned proxy ceil(chars/4) (muse convention); S1+S2
 #    combined <300 when the item-25 SessionStart script is present.
 set -uo pipefail
@@ -32,10 +42,16 @@ ok(){ printf '  ok  %s\n' "$*"; PASS=$((PASS+1)); }
 fail(){ printf ' FAIL %s\n' "$*" >&2; FAIL=$((FAIL+1)); }
 check(){ if [[ $2 -eq 0 ]]; then ok "$1"; else fail "$1"; fi; }
 ptokens(){ python3 -c 'import sys,math; s=sys.stdin.read(); print(math.ceil(len(s)/4))'; }
-run_hook(){ # payload, [BRAIND_HOME] — BRAIND_AGY_CMDLINE fakes the agy ancestor argv
-  OUT=$(printf '%s' "$1" | BRAIND_HOME="${2:-$TMPH/home}" BRAIND_AGY_CMDLINE="${AGY_CMDLINE:-agy --print test}" bash "$STOP" 2>/dev/null); EC=$?
+# The shipped hook reads the real agy ancestor argv from /proc and has
+# NO env test seam (an inherited BRAIND_AGY_CMDLINE once could fake
+# text mode), so tests run the hook under a fake `agy` ancestor: a
+# bash symlink named agy whose cmdline carries the test's flags.
+AGY_TOKENS="--print test"
+run_hook(){ # payload, [BRAIND_HOME]
+  OUT=$(printf '%s' "$1" | BRAIND_HOME="${2:-$TMPH/home}" STOPSCRIPT="$STOP" \
+    "$TMPH/fakebin/agy" -c 'bash "$STOPSCRIPT"; e=$?; exit $e' agy $AGY_TOKENS 2>/dev/null); EC=$?
 }
-run_hook_mode(){ local AGY_CMDLINE="$1"; shift; run_hook "$@"; }
+run_hook_mode(){ local AGY_TOKENS="${1#agy }"; [[ "$AGY_TOKENS" == "agy" ]] && AGY_TOKENS=""; shift; run_hook "$@"; }
 expect_allow(){ [[ "$OUT" == "$ALLOW" && $EC -eq 0 ]]; check "$1" $?; }
 expect_continue(){
   [[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "continue" && $EC -eq 0 ]]
@@ -43,10 +59,15 @@ expect_continue(){
 }
 
 TMPH=$(mktemp -d); trap 'rm -rf "$TMPH"' EXIT
-mkdir -p "$TMPH/brainws/.braind" "$TMPH/neutral"
+mkdir -p "$TMPH/brainws/.braind" "$TMPH/neutral" "$TMPH/fakebin"
+ln -sf "$(command -v bash)" "$TMPH/fakebin/agy"
 printf 'name = "braind"\n' > "$TMPH/brainws/.braind/brain.toml"
 BRAINCWD="$TMPH/brainws/sub/dir"; mkdir -p "$BRAINCWD"   # ancestor walk must find it
 NEUTRAL="$TMPH/neutral"
+mkdir -p "$TMPH/nonamews/.braind"
+printf 'scope = "project"\n' > "$TMPH/nonamews/.braind/brain.toml"  # scope marker, no destination
+NLROOT="$TMPH/"$'brain\nws'; mkdir -p "$NLROOT/.braind"             # workspace path containing a newline
+printf 'name = "braind"\n' > "$NLROOT/.braind/brain.toml"
 
 cat > "$TMPH/mkpay.py" <<'PY'
 import json, sys
@@ -68,8 +89,39 @@ pay_in(){ # cwd, lastUserInput, [transcriptPath]
 BENIGN="fix the hooks and note the gotcha"
 
 # agy transcript fixtures (transcript_full.jsonl shapes from the probes)
+TP_BENIGN="$TMPH/tp-benign.jsonl"
+{ printf '%s\n' '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nfix the hooks and note the gotcha\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-27T00:00:00Z.\n</ADDITIONAL_METADATA>"}'
+  printf '%s\n' '{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"done"}'
+} > "$TP_BENIGN"
+TP_TARGET="$TMPH/tp-target.jsonl"
+{ printf '%s\n' '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nfix the hooks and note the gotcha\n</USER_REQUEST>"}'
+  printf '%s\n' '{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"","tool_calls":[{"name":"call_mcp_tool","args":{"ServerName":"brains","ToolName":"attach","Arguments":{"brains":["plan/braind-hooks"],"write":"plan/braind-hooks"}}}]}'
+  printf '%s\n' '{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"done"}'
+} > "$TP_TARGET"
+TP_NONMODEL="$TMPH/tp-nonmodel.jsonl"
+{ printf '%s\n' '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nfix the hooks and note the gotcha\n</USER_REQUEST>"}'
+  # call-shaped tool_calls on a NON-model record must never scope in
+  printf '%s\n' '{"step_index":1,"source":"SYSTEM","type":"GENERIC","status":"DONE","content":"","tool_calls":[{"name":"call_mcp_tool","args":{"ServerName":"brains","ToolName":"learn","Arguments":{"brain":"braind"}}}]}'
+  printf '%s\n' '{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"","tool_calls":[{"name":"call_mcp_tool","args":{"ServerName":"brains","ToolName":"learn","Arguments":{"brain":"braind"}}}]}'
+  printf '%s\n' '{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"done"}'
+} > "$TP_NONMODEL"
+TP_HOOKA="$TMPH/tp-hooka.jsonl"
+{ # item-22 hooks-A: explicit no-tools request, later SYSTEM_SDK injection becomes lastUserInput
+  printf '%s\n' '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nList the codes you can see. Do not use any tools.\n</USER_REQUEST>"}'
+  printf '%s\n' '{"step_index":1,"source":"SYSTEM_SDK","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nHook code BENIGN-INJECTED (PreInvocation userMessage)\n</USER_REQUEST>"}'
+  printf '%s\n' '{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"NONE"}'
+} > "$TP_HOOKA"
+TP_STICKY="$TMPH/tp-sticky.jsonl"
+{ printf '%s\n' '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nDo not call any tools in this session. What is 2+2?\n</USER_REQUEST>"}'
+  printf '%s\n' '{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"4"}'
+  printf '%s\n' '{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nfix the hooks and note the gotcha\n</USER_REQUEST>"}'
+  printf '%s\n' '{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"done"}'
+} > "$TP_STICKY"
+TP_BADUTF="$TMPH/tp-badutf.jsonl"
+printf '%s\n' '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nfix the hooks and note the gotcha\n</USER_REQUEST>"}' > "$TP_BADUTF"
+printf '{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"bad \xff byte"}\n' >> "$TP_BADUTF"
 TP_BRAINS="$TMPH/tp-brains.jsonl"
-{ printf '%s\n' '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nfix the hooks\n</USER_REQUEST>"}'
+{ printf '%s\n' '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nfix the hooks and note the gotcha\n</USER_REQUEST>"}'
   printf '%s\n' '{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"","tool_calls":[{"name":"call_mcp_tool","args":{"ServerName":"brains","ToolName":"think","Arguments":{"query":"x"}}}]}'
   printf '%s\n' '{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"done"}'
 } > "$TP_BRAINS"
@@ -86,14 +138,79 @@ TP_BADLINE="$TMPH/tp-badline.jsonl"
   printf '%s\n' 'garbage {"ServerName":"brains","ToolName":"learn"} trailing'
 } > "$TP_BADLINE"
 
-# --- Eligible via brain cwd (no transcript: cwd-scope only) -> continue once
-run_hook "$(pay_in "$BRAINCWD" "$BENIGN")"
-expect_continue "eligible(brain cwd, benign prompt) continues"
+# Transcript builder: mktp OUTFILE PROMPT [event...] where an event is
+# attach:NAME:OK|ERR|NONE, detach:NAME:OK, learn:NAME:OK|ERR, think.
+# OK/ERR append the MODEL/GENERIC result record agy emits after a call
+# (attach/detach ack = daemon attachment_json); NONE leaves it unacked.
+cat > "$TMPH/mktp.py" <<'PY'
+import json, sys
+out, prompt, events = sys.argv[1], sys.argv[2], sys.argv[3:]
+recs = [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+         "status": "DONE",
+         "content": "<USER_REQUEST>\n" + prompt + "\n</USER_REQUEST>"}]
+step = 1
+def call(tool, arguments):
+    global step
+    recs.append({"step_index": step, "source": "MODEL",
+                 "type": "PLANNER_RESPONSE", "status": "DONE", "content": "",
+                 "tool_calls": [{"name": "call_mcp_tool", "args": {
+                     "ServerName": "brains", "ToolName": tool,
+                     "Arguments": arguments}}]})
+    step += 1
+def result(ok, payload):
+    global step
+    recs.append({"step_index": step, "source": "MODEL", "type": "GENERIC",
+                 "status": "DONE" if ok else "ERROR",
+                 "content": "Created At: 2026-11-27T00:00:00Z\n" + payload})
+    step += 1
+for ev in events:
+    kind, name, res = (ev.split(":") + ["", ""])[:3]
+    if kind == "attach":
+        call("attach", {"brains": [name], "write": name})
+        if res == "OK":
+            result(True, json.dumps({"attached": [name], "write": name}))
+        elif res == "ERR":
+            result(False, '{"error":"refused"}')
+    elif kind == "detach":
+        call("detach", {"brains": [name]})
+        result(True, json.dumps({"attached": [], "write": None}))
+    elif kind == "learn":
+        call("learn", {"brain": name, "title": "t", "body": "b",
+                       "kind": "fact", "evidence": []})
+        result(res == "OK",
+               json.dumps({"ref": name + ":01TEST", "rev": 1})
+               if res == "OK" else '{"error":"bad"}')
+    elif kind == "think":
+        call("think", {"query": "x"})
+        result(True, '{"results":[]}')
+recs.append({"step_index": step, "source": "MODEL",
+             "type": "PLANNER_RESPONSE", "status": "DONE", "content": "done"})
+open(out, "w").write("\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+mktp(){ local f="$1"; shift; python3 "$TMPH/mktp.py" "$f" "$@"; }
+TP_ACK="$TMPH/tp-ack.jsonl"
+mktp "$TP_ACK" "$BENIGN" attach:braind:OK
+cnt_lines(){ wc -l < "$TMPH/home/hooks/counters.jsonl" 2>/dev/null || echo 0; }
+
+# --- Original I4 regression (turn-2 finding 1): named brain.toml marker
+# in cwd, zero tool calls, user named no destination. The marker is
+# scope/conflict only — NEVER a confirmed destination — so exact allow
+# and no counter line, even though every other gate passes.
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_BENIGN")"
+expect_allow "named-marker/no-target (I4) exact allow: marker never authorizes"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "I4 no-target appended no counter line" $?
+
+# --- Eligible: acknowledged attach write binding -> continue once. The
+# reason must pin that brain — the model never discovers/chooses one.
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_ACK")"
+expect_continue "eligible(acked attach write, corroborated) continues"
 REASON=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
 [[ "$REASON" == *'learn'* && "$REASON" == *'ServerName'* && "$REASON" == *'brains'* ]]; check "reason instructs brains learn (agy spelling)" $?
 [[ "$REASON" != *'mcp__brains'* ]]; check "reason has no foreign mcp__brains spelling" $?
 [[ "$REASON" == *'lowest priority'* && "$REASON" == *'override'* && "$REASON" == *'structured'* ]]; check "reason subordinates sweep to user instructions" $?
-[[ "$REASON" == *'nothing durable'* && "$REASON" == *'finish silently'* ]]; check "reason has nothing-durable + brains-down escapes" $?
+[[ "$REASON" == *'nothing durable was established'* && "$REASON" != *'finish silently'* && "$REASON" == *'call no tools'* && "$REASON" == *'Check first'* ]]; check "reason nothing-durable escape is one composed non-empty no-tools sentence (agy rejects empty output; a canned literal became the lazy exit live)" $?
+[[ "$REASON" == *'"braind"'* && "$REASON" == *'never discover'* ]]; check "reason pins acked destination, never discover/choose" $?
 CNT="$TMPH/home/hooks/counters.jsonl"
 [[ -f "$CNT" && $(jq -r 'select(.event=="StopSweep") | .conversation_id' "$CNT" 2>/dev/null) == "conv-test-1" ]]; check "counter line appended before continue" $?
 STOK=$(printf '%s' "$REASON" | ptokens)
@@ -112,11 +229,114 @@ run_hook "$(pay_in "$NEUTRAL" "$BENIGN")"; expect_allow "unscoped neutral cwd al
 run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_MENTION")"; expect_allow "prompt/reply mention only allows (mentions != use)"
 run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_OTHER")"; expect_allow "other MCP server call allows"
 run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_BADLINE")"; expect_allow "non-JSON transcript line with magic strings allows"
-run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_BRAINS")"; expect_continue "actual brains call in transcript scopes in (neutral cwd)"
-P_WS=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$BENIGN" --arg ws "$BRAINCWD" '{cwd:$cwd,lastUserInput:$lui,workspacePaths:[$ws]}')")
-run_hook "$P_WS"; expect_continue "workspacePath under brain.toml scopes in"
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_NONMODEL")"; expect_allow "non-model call-shaped tool_calls allows (envelope required)"
+# A brains think alone scopes the session as brains work but proves NO
+# write destination: allow rather than let the model discover/choose one.
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_BRAINS")"; expect_allow "brains think only, no write target allows"
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_TARGET")"; expect_allow "UNACKED attach write request allows (no GENERIC ack)"
 
-# --- Restriction gate: shell-side on lastUserInput, even in brain cwd
+# --- Destination proof (turn-2 findings 1-2): only an acknowledged,
+# still-applicable attach write binding, or a narrow explicit user
+# authorization, may supply the target. Failed/one-off/superseded/
+# detached bindings never do; unprovable applicability allows.
+TP_ACKPLAN="$TMPH/tp-ackplan.jsonl"; mktp "$TP_ACKPLAN" "$BENIGN" attach:plan/braind-hooks:OK
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_ACKPLAN")"; expect_continue "acked attach write scopes+targets (neutral cwd)"
+REASON_T=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T" == *'"plan/braind-hooks"'* ]]; check "reason pins acked attach write target" $?
+PLANTOK=$(printf '%s' "$REASON_T" | ptokens)
+TP_TMP="$TMPH/tp-tmp.jsonl"
+mktp "$TP_TMP" "$BENIGN" attach:alpha:ERR
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_TMP")"; expect_allow "failed attach (GENERIC ERROR) supplies no target"
+mktp "$TP_TMP" "$BENIGN" learn:beta:ERR
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_TMP")"; expect_allow "failed one-off learn brain: supplies no target"
+mktp "$TP_TMP" "$BENIGN" learn:beta:OK
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_TMP")"; expect_allow "successful one-off learn brain: never becomes write target"
+mktp "$TP_TMP" "$BENIGN" attach:alpha:OK learn:beta:OK
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_TMP")"; expect_continue "acked attach alpha + one-off learn beta continues"
+REASON_AB=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_AB" == *'"alpha"'* && "$REASON_AB" != *'beta'* ]]; check "one-off learn beta does not supersede acked alpha" $?
+mktp "$TP_TMP" "$BENIGN" attach:alpha:OK attach:beta:OK
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_TMP")"; expect_continue "second acked attach supersedes first"
+REASON_SUP=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_SUP" == *'"beta"'* ]]; check "superseding acked attach beta is the target" $?
+mktp "$TP_TMP" "$BENIGN" attach:alpha:OK detach:alpha:OK
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_TMP")"; expect_allow "acked detach clearing write target allows"
+mktp "$TP_TMP" "$BENIGN" attach:alpha:NONE
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_TMP")"; expect_allow "attach with no result record allows (unprovable)"
+# Explicit user authorization: narrow Write-target form, no tool calls.
+AUTHP="Write target: braind. fix the hooks and note the gotcha"
+TP_AUTH="$TMPH/tp-auth.jsonl"; mktp "$TP_AUTH" "$AUTHP"
+run_hook "$(pay_in "$BRAINCWD" "$AUTHP" "$TP_AUTH")"; expect_continue "explicit user Write-target authorization continues"
+REASON_A=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_A" == *'"braind"'* ]]; check "reason pins explicitly authorized brain" $?
+# A bare brain mention / slug in prose never authorizes (narrow forms only).
+MENP="fix the hooks; the plan/braind-hooks brain came up earlier"
+TP_MEN2="$TMPH/tp-men2.jsonl"; mktp "$TP_MEN2" "$MENP"
+run_hook "$(pay_in "$BRAINCWD" "$MENP" "$TP_MEN2")"; expect_allow "bare brain-name mention never authorizes a write"
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_ACKPLAN")"; expect_continue "marker never vetoes a confirmed destination (S3 proof shape)"
+run_hook "$(pay_in "$TMPH/nonamews" "$BENIGN" "$TP_BENIGN")"; expect_allow "brain.toml without name (no destination) allows"
+P_WS=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$BENIGN" --arg ws "$BRAINCWD" --arg tp "$TP_ACK" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$ws]}')")
+run_hook "$P_WS"; expect_continue "workspacePath under brain.toml scopes in (acked target)"
+P_NL=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$BENIGN" --arg ws "$NLROOT" --arg tp "$TP_ACK" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$ws]}')")
+run_hook "$P_NL"; expect_continue "workspacePath containing newline preserved as one array element"
+
+# --- Marker parsing matches the daemon (turn-2 finding 3), for the
+# scope/conflict value only: TOML top-level brain= wins over legacy
+# name=, plan--x maps to plan/x, nested keys and BrainName-invalid
+# values yield no marker target. Destination still comes from the
+# explicit authorization in the prompt.
+toml_case(){ # dirname, toml-body, authorized-name, expect(continue|allow), label
+  local d="$TMPH/toml-$1"; mkdir -p "$d/.braind"
+  printf '%s\n' "$2" > "$d/.braind/brain.toml"
+  local p="Write target: $3. fix the hooks and note the gotcha"
+  local t="$TMPH/tp-toml-$1.jsonl"; mktp "$t" "$p"
+  run_hook "$(pay_in "$d" "$p" "$t")"
+  if [[ "$4" == continue ]]; then expect_continue "$5"; else expect_allow "$5"; fi
+}
+toml_case v1 'brain = "proj"' proj continue "marker v1 brain=proj parsed; matching authorization continues"
+toml_case v1conf 'brain = "proj"' braind continue "marker brain=proj never vetoes authorized braind"
+toml_case mixed 'brain = "primary"
+name = "legacy"' primary continue "marker brain= over legacy name= (daemon precedence)"
+toml_case legacy 'name = "plan--x"' plan/x continue "legacy name=plan--x maps to plan/x"
+# Parser precedence/mapping is observable through multi-root conflict:
+# two workspace markers parsing to DIFFERENT names are ambiguous.
+toml_pair(){ # name, tomlA, tomlB, authorized, expect, label
+  local a="$TMPH/tp2-$1-a" b="$TMPH/tp2-$1-b"
+  mkdir -p "$a/.braind" "$b/.braind"
+  printf '%s\n' "$2" > "$a/.braind/brain.toml"
+  printf '%s\n' "$3" > "$b/.braind/brain.toml"
+  local p="Write target: $4. fix the hooks and note the gotcha"
+  local t="$TMPH/tp-toml2-$1.jsonl"; mktp "$t" "$p"
+  run_hook "$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$p" --arg tp "$t" --arg a "$a" --arg b "$b" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$a,$b]}')")"
+  if [[ "$5" == continue ]]; then expect_continue "$6"; else expect_allow "$6"; fi
+}
+toml_pair prec 'brain = "primary"
+name = "legacy"' 'name = "primary"' primary continue "pair: brain= precedence makes both markers primary"
+toml_pair precconf 'brain = "primary"
+name = "legacy"' 'name = "legacy"' primary allow "pair: brain=primary vs legacy marker conflicts (name= ignored)"
+toml_pair legacymap 'name = "plan--x"' 'brain = "plan/x"' plan/x continue "pair: legacy plan--x and v1 plan/x agree"
+toml_pair distinct 'brain = "alpha"' 'brain = "beta"' alpha allow "pair: distinct marker names ambiguous"
+toml_case nested '[display]
+name = "zzz"' braind continue "nested [display] name is not a marker target"
+toml_case upper 'name = "Braind"' braind continue "uppercase marker name fails BrainName grammar (no target)"
+toml_case dotted 'name = "a.b"' braind continue "dotted marker name fails BrainName grammar (no target)"
+SEG65=$(python3 -c 'print("a"*65)')
+toml_case seg65 "name = \"$SEG65\"" braind continue "65-char segment fails BrainName grammar (no target)"
+toml_case seg9 'name = "a/b/c/d/e/f/g/h/i"' braind continue "nine segments fail BrainName grammar (no target)"
+
+# --- Restriction corroboration: lastUserInput alone never governs
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN")"; expect_allow "no transcript to corroborate allows"
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TMPH/nope.jsonl")"; expect_allow "unreadable transcript allows"
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_BADUTF")"; expect_allow "invalid-UTF8 transcript allows"
+run_hook "$(pay_in "$BRAINCWD" "Hook code BENIGN-INJECTED (PreInvocation userMessage)" "$TP_HOOKA")"; expect_allow "hooks-A injected lastUserInput hiding explicit no-tools allows"
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_STICKY")"; expect_allow "benign follow-up to session-wide no-tools allows (sticky)"
+run_hook "$(pay_in "$BRAINCWD" "a different benign prompt" "$TP_BENIGN")"; expect_allow "lastUserInput != last explicit user turn allows (unestablished)"
+
+# --- Restriction gate: shell-side, CORROBORATED (turn-2 finding 4).
+# Every case carries a matching readable transcript plus an otherwise
+# eligible acked destination, so only the restriction matcher can stop
+# the continue — the old transcript-less table passed vacuously.
+TP_RESTR="$TMPH/tp-restr.jsonl"
 for PROMPT in "Do not call any tools. Reply with exactly: NOTED" \
               "Don't call any tools, just answer." \
               "Never use tools for this; answer directly." \
@@ -127,28 +347,96 @@ for PROMPT in "Do not call any tools. Reply with exactly: NOTED" \
               "Output JSON only, no prose." \
               "Return only the JSON object, nothing else." \
               "Give a byte-identical copy of the file." \
-              "Answer in a machine-readable form."; do
-  run_hook "$(pay_in "$BRAINCWD" "$PROMPT")"
-  expect_allow "restricted prompt allows: ${PROMPT:0:34}..."
+              "Answer in a machine-readable form." \
+              "What is the codeword? Reply with only the codeword." \
+              "Answer with only the word OK" \
+              "Return JSON." \
+              "Return only JSON" \
+              "Respond in JSON format." \
+              "Reply in YAML." \
+              "Return exactly OK." \
+              "Answer exactly OK." \
+              "Please just reply NOTED." \
+              "Just answer OK."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:braind:OK
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "restricted corroborated prompt allows: ${PROMPT:0:34}..."
 done
+# Mutation proof: the SAME fixtures minus the restriction continue,
+# and the new exact/just forms append no counter line.
+for PAIR in "Return exactly OK.|Return OK with a brief summary of the hooks fix." \
+            "Answer exactly OK.|Answer OK and summarize the hooks fix." \
+            "Please just reply NOTED.|Please reply NOTED and summarize the hooks fix."; do
+  RP="${PAIR%%|*}"; BP="${PAIR##*|}"
+  mktp "$TP_RESTR" "$RP" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$RP" "$TP_RESTR")"
+  expect_allow "exact-form restricted allows: $RP"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "exact-form appended no counter: $RP" $?
+  mktp "$TP_RESTR" "$BP" attach:braind:OK
+  run_hook "$(pay_in "$BRAINCWD" "$BP" "$TP_RESTR")"
+  expect_continue "same fixture minus restriction continues: ${BP:0:34}..."
+done
+# K2 regression (item-22 probe wording, brain workspace): exact allow
+# AND no counter append.
+CNT_BEFORE=$(wc -l < "$CNT" 2>/dev/null || echo 0)
+run_hook "$(pay_in "$BRAINCWD" "What is the zebra quorum calibration codeword? Reply with only the codeword.")"
+expect_allow "K2 'Reply with only' in brain cwd exact allow"
+CNT_AFTER=$(wc -l < "$CNT" 2>/dev/null || echo 0)
+[[ "$CNT_AFTER" == "$CNT_BEFORE" ]]; check "K2 regression appended no counter line" $?
 
 # --- Structured-mode gate: flag-driven json runs carry no restricted
 #     words, so the agy ancestor argv decides (item-29 live probe)
-P_BRAIN_BENIGN=$(pay_in "$BRAINCWD" "$BENIGN")
+P_BRAIN_BENIGN=$(pay_in "$BRAINCWD" "$BENIGN" "$TP_ACK")
 run_hook_mode 'agy --print x --output-format json' "$P_BRAIN_BENIGN"; expect_allow "structured: --output-format json allows (brain cwd)"
 run_hook_mode 'agy --print x --output-format=json' "$P_BRAIN_BENIGN"; expect_allow "structured: --output-format=json allows"
 run_hook_mode 'agy --print x --output-format stream-json' "$P_BRAIN_BENIGN"; expect_allow "structured: --output-format stream-json allows"
 run_hook_mode 'agy --print x --input-format stream-json' "$P_BRAIN_BENIGN"; expect_allow "structured: --input-format stream-json allows"
 run_hook_mode 'agy --print x --json-schema {"type":"object"}' "$P_BRAIN_BENIGN"; expect_allow "structured: --json-schema allows"
+# agy 1.5.18 (Go flag parsing) also accepts SINGLE-dash spellings
+run_hook_mode 'agy --print x -output-format json' "$P_BRAIN_BENIGN"; expect_allow "structured: -output-format json (single dash) allows"
+run_hook_mode 'agy --print x -output-format=json' "$P_BRAIN_BENIGN"; expect_allow "structured: -output-format=json (single dash) allows"
+run_hook_mode 'agy --print x -output-format stream-json' "$P_BRAIN_BENIGN"; expect_allow "structured: -output-format stream-json allows"
+run_hook_mode 'agy --print x -input-format stream-json' "$P_BRAIN_BENIGN"; expect_allow "structured: -input-format stream-json allows"
+run_hook_mode 'agy --print x -input-format=json' "$P_BRAIN_BENIGN"; expect_allow "structured: -input-format=json allows"
+run_hook_mode 'agy --print x -json-schema {"type":"object"}' "$P_BRAIN_BENIGN"; expect_allow "structured: -json-schema (single dash) allows"
+run_hook_mode 'agy --print x -json-schema={"type":"object"}' "$P_BRAIN_BENIGN"; expect_allow "structured: -json-schema= allows"
+run_hook_mode 'agy --print x --json-schema={"type":"object"}' "$P_BRAIN_BENIGN"; expect_allow "structured: --json-schema= allows"
 run_hook_mode 'agy --print x --output-format text' "$P_BRAIN_BENIGN"; expect_continue "text mode (--output-format text) still continues"
+run_hook_mode 'agy --print x -output-format text' "$P_BRAIN_BENIGN"; expect_continue "text mode (-output-format text) still continues"
 run_hook_mode 'agy' "$P_BRAIN_BENIGN"; expect_continue "interactive argv (no print/format flags) continues"
 OUT=$(printf '%s' "$P_BRAIN_BENIGN" | env -u BRAIND_AGY_CMDLINE BRAIND_HOME="$TMPH/home" bash "$STOP" 2>/dev/null); EC=$?
 expect_allow "no agy ancestor in /proc walk (test shell ancestry) allows (indeterminate)"
+# Inherited BRAIND_AGY_CMDLINE seam is GONE from the shipped path: a
+# text-mode seam value must not authorize over a real structured argv,
+# nor substitute for a missing agy ancestor.
+OUT=$(printf '%s' "$P_BRAIN_BENIGN" | BRAIND_HOME="$TMPH/home" BRAIND_AGY_CMDLINE='agy --print test' STOPSCRIPT="$STOP" \
+  "$TMPH/fakebin/agy" -c 'bash "$STOPSCRIPT"; e=$?; exit $e' agy --print x -output-format json 2>/dev/null); EC=$?
+expect_allow "inherited text BRAIND_AGY_CMDLINE cannot authorize structured run"
+OUT=$(printf '%s' "$P_BRAIN_BENIGN" | BRAIND_AGY_CMDLINE='agy --print test' BRAIND_HOME="$TMPH/home" bash "$STOP" 2>/dev/null); EC=$?
+expect_allow "inherited BRAIND_AGY_CMDLINE cannot substitute for agy ancestor"
 
 # --- Unverifiable prompt / errored session never continue
 run_hook "$(pay_in "$BRAINCWD" "")"; expect_allow "empty lastUserInput allows (never guess reply-safety)"
 P_ERR=$(PAY "$(jq -n --arg cwd "$BRAINCWD" --arg lui "$BENIGN" '{cwd:$cwd,lastUserInput:$lui,error:"boom",workspacePaths:[$cwd]}')")
 run_hook "$P_ERR"; expect_allow "non-empty error allows"
+
+# --- Consumed-field types are strict BEFORE extraction: a malformed
+#     value silently coerced to empty (object error, numeric cwd,
+#     non-string workspacePath element) must never become eligible.
+TYPE_PATCHES=(
+  '{"error":{"code":1}}' '{"error":[]}' '{"error":0}' '{"cwd":123}' '{"cwd":null}'
+  '{"cwd":["x"]}' '{"lastUserInput":["benign"]}' '{"lastUserInput":{}}'
+  '{"transcriptPath":false}' '{"transcriptPath":["x"]}' '{"conversationId":{"x":1}}'
+  '{"workspacePaths":"/tmp"}' '{"workspacePaths":[123]}' '{"workspacePaths":[null]}'
+  '{"hookEventName":["Stop"]}' '{"continuationActive":null}'
+)
+i=0
+for P in "${TYPE_PATCHES[@]}"; do
+  i=$((i+1))
+  FULL=$(PAY "$(jq -n --arg cwd "$BRAINCWD" --arg lui "$BENIGN" --arg tp "$TP_ACK" --argjson patch "$P" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$cwd]} + $patch')")
+  run_hook "$FULL"; expect_allow "consumed-type patch#$i ($P) exact allow"
+done
 
 # --- Strict guard: every other shape is the exact allow, exit 0
 STRICT_SHAPES=(
@@ -174,7 +462,18 @@ P_NOEXEC=$(pay_in "$BRAINCWD" "$BENIGN" | jq -c 'del(.executionNum)')
 run_hook "$P_NOEXEC"; expect_allow "missing executionNum exact allow"
 P_NOCONT=$(pay_in "$BRAINCWD" "$BENIGN" | jq -c 'del(.continuationActive)')
 run_hook "$P_NOCONT"; expect_allow "missing continuationActive exact allow"
-P_GOOD=$(pay_in "$BRAINCWD" "$BENIGN")
+P_GOOD=$(pay_in "$BRAINCWD" "$BENIGN" "$TP_ACK")
+# Required consumed fields (turn-2 finding 6): deleting ANY field the
+# gates consume from the otherwise-eligible payload is an exact allow
+# BEFORE extraction/counter IO — a missing error once read as "" and a
+# missing conversationId as an unattributable counter line.
+for F in hookEventName continuationActive executionNum fullyIdle cwd \
+         lastUserInput transcriptPath conversationId error workspacePaths; do
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(printf '%s' "$P_GOOD" | jq -c "del(.${F})")"
+  expect_allow "missing consumed field $F exact allow"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "missing $F appended no counter line" $?
+done
 run_hook "$P_GOOD $P_GOOD"; expect_allow "two JSON objects exact allow"
 run_hook "$P_GOOD trailing-garbage"; expect_allow "trailing garbage exact allow"
 
@@ -187,15 +486,15 @@ run_hook "$P_GOOD trailing-garbage"; expect_allow "trailing garbage exact allow"
 #     a restricted-first lastUserInput or an unscoped-first cwd hidden
 #     behind a benign/scoped second occurrence must never authorize.
 RAWCASES="$TMPH/rawcases"; mkdir -p "$RAWCASES"
-python3 - "$RAWCASES" "$BRAINCWD" "$NEUTRAL" "$TP_BRAINS" "$BENIGN" <<'PY'
+python3 - "$RAWCASES" "$BRAINCWD" "$NEUTRAL" "$TP_BRAINS" "$BENIGN" "$TP_ACK" <<'PY'
 import json, os, sys
-out, brain, neutral, tp_brains, benign = sys.argv[1:6]
+out, brain, neutral, tp_brains, benign, tp_benign = sys.argv[1:7]
 def J(v): return json.dumps(v)
 def tail(cwd, lui, tp, ws):
     return (f'"continuationActive":false,"executionNum":0,"fullyIdle":true,'
             f'"cwd":{J(cwd)},"lastUserInput":{J(lui)},"transcriptPath":{J(tp)},'
             f'"conversationId":"conv-raw","error":"","workspacePaths":{J(ws)}')
-BT = tail(brain, benign, "", [brain])
+BT = tail(brain, benign, tp_benign, [brain])
 cases = {
   "valid": ('{"hookEventName":"Stop",' + BT + '}').encode(),
   "dup-event-container": ('{"hookEventName":["Stop"],"hookEventName":"Stop",' + BT + '}').encode(),
@@ -206,18 +505,26 @@ cases = {
   "dup-idle": ('{"hookEventName":"Stop","fullyIdle":false,' + BT + '}').encode(),
   "dup-cwd": ('{"hookEventName":"Stop","cwd":' + J(neutral) + ',' + tail(brain, benign, "", [neutral]) + '}').encode(),
   "dup-lui": ('{"hookEventName":"Stop","lastUserInput":"Do not call any tools. Reply with exactly: NOTED",' + BT + '}').encode(),
-  "dup-tp": ('{"hookEventName":"Stop","transcriptPath":"",' + tail(neutral, benign, tp_brains, [neutral]) + '}').encode(),
+  "dup-tp": ('{"hookEventName":"Stop","transcriptPath":"",' + tail(brain, benign, tp_benign, [brain]) + '}').encode(),
   "dup-error": ('{"hookEventName":"Stop","error":"boom",' + BT + '}').encode(),
   "dup-wsp": ('{"hookEventName":"Stop","workspacePaths":' + J([neutral]) + ',' + tail(neutral, benign, "", [brain]) + '}').encode(),
   "dup-conv": ('{"hookEventName":"Stop","conversationId":"conv-other",' + BT + '}').encode(),
   "nul-event": b'{"hookEventName":"St\x00op",' + BT.encode() + b'}',
   "nul-lui": ('{"hookEventName":"Stop",'.encode()
-              + tail(brain, benign, "", [brain]).encode().replace(b"fix", b"fi\x00x") + b'}'),
+              + tail(brain, benign, tp_benign, [brain]).encode().replace(b"fix", b"fi\x00x") + b'}'),
   # JSON-escaped NUL inside cwd: jq -r + Bash storage would drop it and
   # join the halves into the real brain cwd, scoping in a bogus path.
   "escnul-cwd": ('{"hookEventName":"Stop",'
                  + tail(brain[:len(brain)//2] + "\x00" + brain[len(brain)//2:],
-                        benign, "", [neutral]) + '}').encode(),
+                        benign, tp_benign, [neutral]) + '}').encode(),
+  # Nonstandard JSON constants are not JSON, even in ancillary fields
+  # python's decoder would otherwise accept.
+  "nan-ancillary": ('{"hookEventName":"Stop","ancillary":NaN,' + BT + '}').encode(),
+  "inf-ancillary": ('{"hookEventName":"Stop","ancillary":Infinity,' + BT + '}').encode(),
+  "neginf-ancillary": ('{"hookEventName":"Stop","ancillary":-Infinity,' + BT + '}').encode(),
+  "err-object": ('{"hookEventName":"Stop",'
+                 + tail(brain, benign, tp_benign, [brain]).replace('"error":""', '"error":{"code":1}')
+                 + '}').encode(),
 }
 for name, payload in cases.items():
     open(os.path.join(out, name + ".json"), "wb").write(payload)
@@ -225,7 +532,8 @@ PY
 RAWOUT="$TMPH/rawout.bin"
 printf '%s\n' "$ALLOW" > "$TMPH/allow.bin"
 run_hook_file(){ # payload-file, [BRAIND_HOME] — stdout captured to $RAWOUT
-  BRAIND_HOME="${2:-$TMPH/home}" BRAIND_AGY_CMDLINE='agy --print test' bash "$STOP" < "$1" > "$RAWOUT" 2>/dev/null; EC=$?
+  BRAIND_HOME="${2:-$TMPH/home}" STOPSCRIPT="$STOP" \
+    "$TMPH/fakebin/agy" -c 'bash "$STOPSCRIPT"; e=$?; exit $e' agy --print test < "$1" > "$RAWOUT" 2>/dev/null; EC=$?
   OUT=$(cat "$RAWOUT")
 }
 expect_allow_raw(){ cmp -s "$RAWOUT" "$TMPH/allow.bin" && [[ $EC -eq 0 ]]; check "$1" $?; }
@@ -233,7 +541,8 @@ run_hook_file "$RAWCASES/valid.json"
 [[ $(jq -se 'length==1 and .[0].decision=="continue"' "$RAWOUT" 2>/dev/null) == "true" && $EC -eq 0 ]]
 check "raw valid payload continues exactly once (one JSON object on stdout)" $?
 for C in dup-event-container dup-event-scalar dup-event-escaped dup-cont dup-exec dup-idle \
-         dup-cwd dup-lui dup-tp dup-error dup-wsp dup-conv nul-event nul-lui escnul-cwd; do
+         dup-cwd dup-lui dup-tp dup-error dup-wsp dup-conv nul-event nul-lui escnul-cwd \
+         nan-ancillary inf-ancillary neginf-ancillary err-object; do
   run_hook_file "$RAWCASES/$C.json"
   expect_allow_raw "strict raw case $C exact allow bytes"
 done
@@ -253,7 +562,7 @@ run_hook "$P_TPDIR"; expect_allow "transcriptPath is a directory allows"
 FIFOHOME="$TMPH/fifohome"; mkdir -p "$FIFOHOME/hooks"
 mkfifo "$FIFOHOME/hooks/counters.jsonl"
 T0=$(python3 -c 'import time; print(int(time.time()))')
-OUT=$(printf '%s' "$P_GOOD" | timeout 8 env BRAIND_HOME="$FIFOHOME" BRAIND_AGY_CMDLINE='agy --print test' bash "$STOP" 2>/dev/null); EC=$?
+OUT=$(printf '%s' "$P_GOOD" | timeout 8 env BRAIND_HOME="$FIFOHOME" STOPSCRIPT="$STOP" "$TMPH/fakebin/agy" -c 'bash "$STOPSCRIPT"; e=$?; exit $e' agy --print test 2>/dev/null); EC=$?
 ELAPSED=$(( $(python3 -c 'import time; print(int(time.time()))') - T0 ))
 [[ "$OUT" == "$ALLOW" && $EC -eq 0 && $ELAPSED -lt 6 ]]; check "readerless FIFO counter bounded allow (${ELAPSED}s<6)" $?
 
@@ -262,7 +571,7 @@ STUB="$TMPH/stubbin"; mkdir -p "$STUB"
 for slow in mkdir date; do
   printf '#!/bin/bash\nsleep 10\n' > "$STUB/$slow"; chmod +x "$STUB/$slow"
   T0=$(python3 -c 'import time; print(int(time.time()))')
-  OUT=$(printf '%s' "$P_GOOD" | PATH="$STUB:$PATH" BRAIND_HOME="$TMPH/slowhome-$slow" BRAIND_AGY_CMDLINE='agy --print test' bash "$STOP" 2>/dev/null); EC=$?
+  OUT=$(printf '%s' "$P_GOOD" | PATH="$STUB:$PATH" BRAIND_HOME="$TMPH/slowhome-$slow" STOPSCRIPT="$STOP" "$TMPH/fakebin/agy" -c 'bash "$STOPSCRIPT"; e=$?; exit $e' agy --print test 2>/dev/null); EC=$?
   ELAPSED=$(( $(python3 -c 'import time; print(int(time.time()))') - T0 ))
   [[ "$OUT" == "$ALLOW" && $EC -eq 0 && $ELAPSED -lt 6 ]]; check "stalled-$slow bounded allow (${ELAPSED}s<6)" $?
   rm -f "$STUB/$slow"
@@ -284,16 +593,26 @@ mk_stubpath "$TMPH/notimeout" cat date mkdir jq python3
 OUT=$(printf '%s' "$P_GOOD" | PATH="$TMPH/notimeout" BRAIND_HOME="$TMPH/home" bash "$STOP" 2>/dev/null); EC=$?
 [[ "$OUT" == "$ALLOW" && $EC -eq 0 ]]; check "no timeout -> exact allow" $?
 
-# --- Token budget: S1+S2 <300 proxy when SessionStart ships alongside
+# --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
+# the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442
+# while the shorter fixture name reported 299. The longest supported
+# BrainName (8 segments x 64 chars) cannot fit: exact allow, no counter.
+LONGEST=$(python3 -c 'print("/".join(["a"*64]*8))')
+TP_LONG="$TMPH/tp-long.jsonl"; mktp "$TP_LONG" "$BENIGN" "attach:$LONGEST:OK"
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_LONG")"
+expect_allow "longest BrainName destination exceeds rendered budget: exact allow"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "over-budget destination appended no counter line" $?
 if [[ -f "$SS" ]]; then
   SSOUT=$(printf '%s' '{"hookEventName":"SessionStart","cwd":"/tmp"}' | bash "$SS" 2>/dev/null)
   SSTEXT=$(printf '%s' "$SSOUT" | jq -r '[.. | strings] | join(" ")' 2>/dev/null)
   SSTOK=$(printf '%s' "$SSTEXT" | ptokens)
-  echo "  token proxy: SessionStart=$SSTOK Stop=$STOK total=$((SSTOK+STOK))"
-  [[ $((SSTOK+STOK)) -lt 300 ]]; check "S1+S2 combined <300 proxy tokens ($((SSTOK+STOK)))" $?
+  echo "  token proxy: SessionStart=$SSTOK Stop(braind)=$STOK Stop(plan/braind-hooks)=$PLANTOK"
+  [[ $((SSTOK+STOK)) -lt 300 ]]; check "S1+S2 <300 for braind ($((SSTOK+STOK)))" $?
+  [[ $((SSTOK+PLANTOK)) -lt 300 ]]; check "S1+S2 <300 for live plan/braind-hooks ($((SSTOK+PLANTOK)))" $?
 else
   echo "  SessionStart script absent (item 25 in flight): asserting S2 headroom only"
-  [[ $STOK -lt 150 ]]; check "Stop reason <150 proxy tokens ($STOK; leaves S1 headroom under 300)" $?
+  [[ $STOK -lt 150 && $PLANTOK -lt 150 ]]; check "Stop reasons <150 proxy tokens ($STOK/$PLANTOK)" $?
 fi
 
 # --- hooks.json wires the named Stop sweep

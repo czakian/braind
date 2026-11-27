@@ -56,10 +56,28 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// operation derives, checks, opens, and retains must come from
 /// this one snapshot, so a process cwd change mid-operation can
 /// never split the checked directory from the opened one (or the
-/// retained `lance_dir()` from the SQLite side). An unreadable cwd
-/// degrades to the empty path, leaving relative spellings as-is.
-fn cwd_snapshot() -> PathBuf {
-    std::env::current_dir().unwrap_or_default()
+/// retained `lance_dir()` from the SQLite side). The snapshot is
+/// taken through [`cwd_snapshot_for`] at the very top of each
+/// entry point, before any filesystem access.
+fn cwd_snapshot() -> Result<PathBuf> {
+    Ok(std::env::current_dir()?)
+}
+
+/// The operation's one cwd snapshot. When an input requires
+/// anchoring (a relative partition or root path), an unreadable
+/// cwd — e.g. the process's cwd directory was deleted — is an io
+/// error, never an empty anchor: an empty anchor would leave the
+/// checked, opened, and retained directories relative, free to
+/// diverge on the next cwd change. When every input is absolute
+/// the snapshot cannot influence any derivation, so the operation
+/// proceeds independently of the cwd and an unreadable one
+/// degrades to the (unused) empty path.
+fn cwd_snapshot_for(anchoring_required: bool) -> Result<PathBuf> {
+    if anchoring_required {
+        cwd_snapshot()
+    } else {
+        Ok(std::env::current_dir().unwrap_or_default())
+    }
 }
 
 /// The caller's own path anchored to a captured cwd (relative
@@ -128,27 +146,49 @@ fn relative_candidate(dir: &Path) -> Option<BrainName> {
     BrainName::parse(&segs.join("/")).ok()
 }
 
-/// The plain-relative-open contract: a multi-component RELATIVE
-/// spelling cannot by itself prove a catalog identity, because
-/// anchoring uses the PHYSICAL cwd — a brains root entered
-/// through a symlink alias (`brains -> store`) shows no `brains`
-/// segment there, so the true catalog name may carry a prefix
-/// (even a literal inner `brains` segment) that the physical
-/// path cannot reveal, whatever equivalent spelling reaches the
-/// directory (`team/space`, `../store/team/space`,
-/// `team/brains/space`, `../space`). Such a spelling is tied
-/// down ONLY when the cwd itself sits under a real `brains`
-/// directory visible in its physical path AND that root still
-/// CONTAINS the destination (the derivation then measures from
-/// that root), or when the spelling's first component IS
-/// `brains` (the caller spelled the root explicitly). The
-/// single-segment exception is narrow: ONLY a normalized path of
-/// exactly one Normal component (`space`, not `../space` — a
-/// leading `..` is a second component, never filtered away)
-/// keeps the outside-tree fallback, as does every absolute
-/// spelling, whose full lexical path is the evidence. `cwd` is
-/// the operation's one snapshot; `dest` is the lexical
-/// destination anchored to it.
+/// Known catalog-root evidence, in store terms: a `brains`
+/// directory is a catalog root when its parent is a braind home —
+/// the home carries its `catalog.sqlite` beside `brains/`
+/// ([`crate::BraindHome::catalog_path`], opened by the daemon at
+/// startup). A literal `brains` segment whose parent is no home
+/// proves nothing: inside a symlinked alias root
+/// (`brains -> store`) a brain NAME can itself contain a
+/// `brains` segment (`team/brains/sub/space`), and the physical
+/// cwd under that inner segment looks exactly like a cwd under a
+/// genuine root — the segment alone must never grant the
+/// cwd-tied exception below.
+fn is_catalog_root(root: &Path) -> bool {
+    root.parent()
+        .is_some_and(|home| crate::BraindHome::new(home).catalog_path().is_file())
+}
+
+/// The plain-relative-open contract: a RELATIVE spelling that is
+/// not exactly one Normal component cannot by itself prove a
+/// catalog identity, because anchoring uses the PHYSICAL cwd — a
+/// brains root entered through a symlink alias
+/// (`brains -> store`) shows no `brains` segment there, so the
+/// true catalog name may carry a prefix (even a literal inner
+/// `brains` segment) that the physical path cannot reveal,
+/// whatever equivalent spelling reaches the directory
+/// (`team/space`, `../store/team/space`, `team/brains/space`,
+/// `../space`, `.`, `child/..`). Such a spelling is tied down
+/// ONLY with known catalog-root evidence: the cwd sits under a
+/// `brains` directory visible in its physical path that IS a
+/// catalog root ([`is_catalog_root`]) and still CONTAINS the
+/// destination (the derivation then measures from that root), or
+/// the spelling's first component IS `brains` (the caller
+/// spelled the root explicitly). Without that evidence the
+/// spelling stays untied and tagged bus appends fail closed
+/// until [`Partition::open_in`] / `set_source_name` supplies the
+/// root — the plain-relative contract. The single-segment
+/// exception is narrow: ONLY a normalized path of exactly one
+/// Normal component (`space` — not `../space`, whose leading
+/// `..` is a second component, and not a zero-component `.` or
+/// `child/..`, which spell no segment at all) keeps the
+/// outside-tree fallback, as does every absolute spelling, whose
+/// full lexical path is the evidence. `cwd` is the operation's
+/// one snapshot; `dest` is the lexical destination anchored
+/// to it.
 fn relative_spelling_is_untied(dir: &Path, cwd: &Path, dest: &Path) -> bool {
     use std::path::Component;
     if dir.is_absolute() {
@@ -156,19 +196,20 @@ fn relative_spelling_is_untied(dir: &Path, cwd: &Path, dest: &Path) -> bool {
     }
     let normalized = normalize_lexical(dir);
     let comps: Vec<Component<'_>> = normalized.components().collect();
-    if comps.len() <= 1 && comps.iter().all(|c| matches!(c, Component::Normal(_))) {
+    if matches!(comps.as_slice(), [Component::Normal(_)]) {
         return false;
     }
     if matches!(comps.first(), Some(Component::Normal(seg)) if *seg == BRAINS_DIR_NAME) {
         return false;
     }
     // The outermost `brains` root prefix of the physical cwd, if
-    // any: tied only when the destination remains inside it.
+    // any: tied only when it is a KNOWN catalog root and the
+    // destination remains inside it.
     let mut root = PathBuf::new();
     for c in normalize_lexical(cwd).components() {
         root.push(c.as_os_str());
         if matches!(c, Component::Normal(seg) if seg == BRAINS_DIR_NAME) {
-            return !dest.starts_with(&root);
+            return !(dest.starts_with(&root) && is_catalog_root(&root));
         }
     }
     true
@@ -639,11 +680,22 @@ impl Partition {
     /// directory is retained, so a later cwd change cannot split
     /// `lance_dir()` from the opened SQLite side.
     pub fn create(dir: &Path, manifest: &Manifest) -> Result<Self> {
-        let cwd = cwd_snapshot();
+        let cwd = cwd_snapshot_for(dir.is_relative())?;
         Self::create_at(&anchored_with(&cwd, dir), &cwd, dir, manifest)
     }
 
     fn create_at(io_dir: &Path, cwd: &Path, spelling: &Path, manifest: &Manifest) -> Result<Self> {
+        // The retained directory is the checked one — never relative.
+        if io_dir.is_relative() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "partition directory {} was not anchored to a cwd snapshot",
+                    spelling.display()
+                ),
+            )
+            .into());
+        }
         let state_path = io_dir.join(STATE_DB);
         if state_path.exists() {
             return Err(StoreError::AlreadyExists(spelling.display().to_string()));
@@ -678,7 +730,7 @@ impl Partition {
     /// to that snapshot and the anchored target directory is what
     /// creation opens and retains.
     pub fn create_in(brains_dir: &Path, manifest: &Manifest) -> Result<Self> {
-        let cwd = cwd_snapshot();
+        let cwd = cwd_snapshot_for(brains_dir.is_relative())?;
         let target = anchored_with(&cwd, brains_dir).join(manifest.brain.rel_path());
         let p = Self::create_at(&target, &cwd, &target, manifest)?;
         p.set_source_name(manifest.brain.clone());
@@ -690,18 +742,39 @@ impl Partition {
     /// version before applying any pragma), and there is no crash repair
     /// because nothing tears (DESIGN-v1 §2).
     pub fn open(dir: &Path) -> Result<Self> {
-        // The cwd is captured ONCE: I/O uses ONLY the caller's own
-        // path anchored to that snapshot, traversed by the OS
-        // exactly as spelled (`..`, symlinks, and missing
-        // intermediates included), and that anchored path stays the
-        // handle's own directory, so later `lance_dir()` joins name
-        // the same designated directory even if the cwd moves. The
-        // refusal still names the caller's own spelling.
-        let cwd = cwd_snapshot();
-        let io_dir = anchored_with(&cwd, dir);
+        // The cwd is captured ONCE, before any filesystem access —
+        // a relative spelling under an unreadable cwd refuses with
+        // the cwd io error rather than anchoring to nothing. I/O
+        // uses ONLY the caller's own path anchored to that
+        // snapshot, traversed by the OS exactly as spelled (`..`,
+        // symlinks, and missing intermediates included), and that
+        // anchored path stays the handle's own directory, so later
+        // `lance_dir()` joins name the same designated directory
+        // even if the cwd moves. The refusal still names the
+        // caller's own spelling.
+        let cwd = cwd_snapshot_for(dir.is_relative())?;
+        Self::open_at(&anchored_with(&cwd, dir), &cwd, dir)
+    }
+
+    /// Open the ALREADY-ANCHORED `io_dir` an entry point derived
+    /// from its one cwd snapshot: the directory checked, opened,
+    /// and retained is exactly this path — never re-anchored and
+    /// never relative. `spelling` is the caller's own path, kept
+    /// for refusals and for the plain-relative source derivation.
+    fn open_at(io_dir: &Path, cwd: &Path, spelling: &Path) -> Result<Self> {
+        if io_dir.is_relative() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "partition directory {} was not anchored to a cwd snapshot",
+                    spelling.display()
+                ),
+            )
+            .into());
+        }
         let state_path = io_dir.join(STATE_DB);
         if !state_path.is_file() {
-            return Err(StoreError::NotAPartition(dir.display().to_string()));
+            return Err(StoreError::NotAPartition(spelling.display().to_string()));
         }
         let conn = Connection::open(&state_path)?;
         schema::check_state(&conn, &state_path.display().to_string())?;
@@ -709,13 +782,14 @@ impl Partition {
             // Placeholder until the manifest validates below; the
             // real identity derives from it in the same step.
             source_name: Mutex::new(SourceIdentity::Unknown),
-            dir: io_dir.clone(),
+            dir: io_dir.to_path_buf(),
             conn: Mutex::new(conn),
             ro: Mutex::new(open_readonly(&state_path)?),
             poisoned: std::sync::atomic::AtomicBool::new(false),
         };
         let manifest = p.manifest()?; // validate completeness on open — refuse a hollow partition loudly
-        *p.source_name.lock().unwrap() = plain_source_identity(dir, &cwd, &io_dir, &manifest.brain);
+        *p.source_name.lock().unwrap() =
+            plain_source_identity(spelling, cwd, io_dir, &manifest.brain);
         Ok(p)
     }
 
@@ -741,7 +815,7 @@ impl Partition {
     /// the check is what gets opened — the caller's relative
     /// spelling is never resolved a second time.
     pub fn open_in(brains_dir: &Path, dir: &Path) -> Result<Self> {
-        let cwd = cwd_snapshot();
+        let cwd = cwd_snapshot_for(brains_dir.is_relative() || dir.is_relative())?;
         let name = brain_name_relative(&cwd, brains_dir, dir).ok_or_else(|| {
             StoreError::NotAPartition(format!(
                 "{} is not a partition directory under brains root {}",
@@ -759,7 +833,10 @@ impl Partition {
                 path: dir.display().to_string(),
             });
         }
-        let p = Self::open(&caller_dir)?;
+        // The exact checked anchored directory opens through the
+        // private helper — the caller's spelling is never
+        // re-anchored against a second cwd snapshot.
+        let p = Self::open_at(&caller_dir, &cwd, dir)?;
         p.set_source_name(name);
         Ok(p)
     }

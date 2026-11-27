@@ -1955,12 +1955,13 @@ mod tests {
     // Turn-8 (1), the plain-relative contract pinned as a pair:
     // a multi-segment relative spelling cannot prove a catalog
     // identity (the physical cwd may have lost a brains-root
-    // alias), so outside a real brains root it fails closed for
-    // tagged appends — while the SAME standalone partition by
-    // absolute spelling keeps the outside-tree fallback, a
-    // single-segment relative spelling keeps the fallback, and a
-    // multi-segment relative spelling from inside a REAL brains
-    // root is tied to that root and binds exactly.
+    // alias), so without known catalog-root evidence it fails
+    // closed for tagged appends — while the SAME standalone
+    // partition by absolute spelling keeps the outside-tree
+    // fallback, a single-segment relative spelling keeps the
+    // fallback, and a multi-segment relative spelling from
+    // inside a KNOWN catalog root (a braind home carrying
+    // catalog.sqlite) is tied to that root and binds exactly.
     #[test]
     fn plain_relative_open_contract_standalone_and_tied_pairs() {
         let dir = tempfile::tempdir().unwrap();
@@ -1970,6 +1971,10 @@ mod tests {
         let tied_path = dir.path().join("brains").join("team").join("space");
         let p = Partition::create(&tied_path, &manifest()).unwrap();
         drop(p);
+        // The tied root is a genuine braind home: its catalog file
+        // beside `brains/` is the known catalog-root evidence a
+        // cwd-tied relative open binds from.
+        std::fs::write(dir.path().join("catalog.sqlite"), b"").unwrap();
 
         // Absolute standalone spelling: outside-tree fallback.
         let p = Partition::open(&standalone).unwrap();
@@ -2119,8 +2124,9 @@ mod tests {
     // partition is NOT the single-Normal-component exception.
     // From a physical cwd outside any brains root it is untied
     // (tagged refusal, untagged success, open_in recovery); from
-    // inside a real brains root whose tree still CONTAINS the
-    // destination it stays tied and binds exactly.
+    // inside a KNOWN catalog root (a braind home carrying
+    // catalog.sqlite) whose tree still CONTAINS the destination
+    // it stays tied and binds exactly.
     #[cfg(unix)]
     #[test]
     fn leading_parentdir_relative_open_is_not_single_segment() {
@@ -2134,6 +2140,10 @@ mod tests {
         let p = Partition::create(&tied.join("team").join("space"), &manifest()).unwrap();
         drop(p);
         std::fs::create_dir_all(tied.join("team").join("sibling")).unwrap();
+        // The tied twin's root is a genuine braind home (catalog
+        // file beside `brains/`) — the evidence its relative open
+        // binds from; the aliased store above has none.
+        std::fs::write(dir.path().join("real").join("catalog.sqlite"), b"").unwrap();
 
         let _lock = CWD_LOCK.lock().unwrap();
         let _cwd = CwdGuard(std::env::current_dir().unwrap());
@@ -2237,5 +2247,210 @@ mod tests {
             std::fs::canonicalize(opened.dir()).unwrap(),
             std::fs::canonicalize(dir.path().join("brains").join("space")).unwrap()
         );
+    }
+
+    // Turn-2 (1): a spelling that normalizes to ZERO components
+    // (`.` from inside the partition, or `child/..`) is not the
+    // single-Normal-component exception. From inside an aliased
+    // partition (`brains -> store`, catalog name `team/space`,
+    // stale manifest `space`) it cannot prove a catalog identity:
+    // tagged appends fail closed, untagged appends work, and
+    // open_in through the alias root recovers `team/space`.
+    #[cfg(unix)]
+    #[test]
+    fn zero_component_relative_open_inside_aliased_partition_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let part = store.join("team").join("space");
+        let p = Partition::create(&part, &manifest()).unwrap();
+        drop(p);
+        std::fs::create_dir_all(part.join("child")).unwrap();
+        std::os::unix::fs::symlink(&store, dir.path().join("brains")).unwrap();
+
+        let _lock = CWD_LOCK.lock().unwrap();
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&part).unwrap();
+
+        for (count, (spelling, tagged_id, untagged_id)) in [
+            (".", E1, E2),
+            ("child/..", E3, "01M8D0000000000000000000E4"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = Partition::open(std::path::Path::new(spelling)).unwrap();
+            let err = p.source_name().unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    StoreError::AmbiguousSourceName { .. } | StoreError::UntiedSourceName { .. }
+                ),
+                "{spelling:?} must not bind the fallback `space`: {err}"
+            );
+            let mut ev = NewEvent::new(tagged_id, EventClass::Chat, "tagged zero-component");
+            ev.tags = vec!["space".into(), "team/space".into(), "other-brain".into()];
+            assert!(
+                p.bus().append(&ev).is_err(),
+                "{spelling:?} tagged append fails closed"
+            );
+            assert_eq!(p.bus().count().unwrap(), count, "zero rows on refusal");
+            p.bus()
+                .append(&NewEvent::new(untagged_id, EventClass::Chat, "untagged"))
+                .unwrap();
+            drop(p);
+        }
+
+        // Explicit-root recovery binds the full catalog name.
+        let p = Partition::open_in(
+            &dir.path().join("brains"),
+            &dir.path().join("brains").join("team").join("space"),
+        )
+        .unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "team/space");
+        let mut ev = NewEvent::new("01M8D0000000000000000000E5", EventClass::Chat, "recovered");
+        ev.tags = vec!["space".into(), "team/space".into(), "other-brain".into()];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+    }
+
+    // Turn-2 (2): a literal `brains` segment in the PHYSICAL cwd
+    // cannot by itself establish the catalog root. With
+    // `brains -> store` and catalog name `team/brains/sub/space`,
+    // entering the inner `store/team/brains` and opening
+    // `sub/space` must fail closed for tagged appends until
+    // open_in supplies the root. The genuine-root twin — a real
+    // braind home (its `catalog.sqlite` beside `brains/` is the
+    // known catalog-root evidence) — still binds `sub/space`.
+    #[cfg(unix)]
+    #[test]
+    fn inner_brains_segment_in_physical_cwd_cannot_impersonate_catalog_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let aliased = store.join("team").join("brains").join("sub").join("space");
+        let p = Partition::create(&aliased, &manifest()).unwrap();
+        drop(p);
+        std::os::unix::fs::symlink(&store, dir.path().join("brains")).unwrap();
+
+        // Genuine-root twin: a real home carrying catalog.sqlite.
+        let home = dir.path().join("realhome");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("catalog.sqlite"), b"").unwrap();
+        let twin = home.join("brains").join("sub").join("space");
+        let p = Partition::create(&twin, &manifest()).unwrap();
+        drop(p);
+
+        let _lock = CWD_LOCK.lock().unwrap();
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+
+        std::env::set_current_dir(store.join("team").join("brains")).unwrap();
+        let p = Partition::open(std::path::Path::new("sub/space")).unwrap();
+        let err = p.source_name().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::AmbiguousSourceName { .. } | StoreError::UntiedSourceName { .. }
+            ),
+            "inner brains segment must not bind `sub/space`: {err}"
+        );
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "tagged via inner brains");
+        ev.tags = vec![
+            "sub/space".into(),
+            "team/brains/sub/space".into(),
+            "other-brain".into(),
+        ];
+        assert!(p.bus().append(&ev).is_err(), "tagged append fails closed");
+        assert_eq!(p.bus().count().unwrap(), 0, "zero rows on refusal");
+        p.bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "untagged"))
+            .unwrap();
+        drop(p);
+
+        // open_in through the outer alias recovers the full name.
+        let p = Partition::open_in(
+            &dir.path().join("brains"),
+            &dir.path()
+                .join("brains")
+                .join("team")
+                .join("brains")
+                .join("sub")
+                .join("space"),
+        )
+        .unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "team/brains/sub/space");
+        let mut ev = NewEvent::new(E2, EventClass::Chat, "recovered");
+        ev.tags = vec![
+            "sub/space".into(),
+            "team/brains/sub/space".into(),
+            "other-brain".into(),
+        ];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "sub/space"]);
+        drop(p);
+
+        // Genuine-root twin: tied relative open binds exactly.
+        std::env::set_current_dir(home.join("brains")).unwrap();
+        let p = Partition::open(std::path::Path::new("sub/space")).unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "sub/space");
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "tied twin");
+        ev.tags = vec!["space".into(), "sub/space".into(), "other-brain".into()];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+    }
+
+    // Turn-2 (3): when the cwd cannot be read (deleted cwd), any
+    // input that requires anchoring refuses with the cwd io error
+    // BEFORE filesystem access; absolute inputs proceed and the
+    // retained directory is never relative.
+    #[cfg(unix)]
+    #[test]
+    fn failed_cwd_snapshot_refuses_relative_paths_before_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("space");
+        let p = Partition::create(&existing, &manifest()).unwrap();
+        drop(p);
+        let brains = dir.path().join("brains");
+        let p = Partition::create_in(&brains, &manifest()).unwrap();
+        drop(p);
+        let doomed = dir.path().join("doomed");
+        std::fs::create_dir_all(&doomed).unwrap();
+
+        let _lock = CWD_LOCK.lock().unwrap();
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&doomed).unwrap();
+        std::fs::remove_dir(&doomed).unwrap();
+        assert!(
+            std::env::current_dir().is_err(),
+            "precondition: the cwd is gone, so anchoring cannot be read"
+        );
+
+        // Relative inputs: the cwd error itself, not a path verdict.
+        let err = Partition::open(std::path::Path::new("space")).unwrap_err();
+        assert!(matches!(err, StoreError::Io(_)), "open relative: {err}");
+        let err =
+            Partition::open_in(std::path::Path::new("brains"), &brains.join("space")).unwrap_err();
+        assert!(matches!(err, StoreError::Io(_)), "open_in relative: {err}");
+        let err = Partition::create(std::path::Path::new("fresh"), &manifest()).unwrap_err();
+        assert!(matches!(err, StoreError::Io(_)), "create relative: {err}");
+        let err = Partition::create_in(std::path::Path::new("brains"), &manifest()).unwrap_err();
+        assert!(
+            matches!(err, StoreError::Io(_)),
+            "create_in relative: {err}"
+        );
+        assert!(
+            !existing.join("fresh").exists() && !dir.path().join("fresh").exists(),
+            "a refused relative create writes nothing"
+        );
+
+        // Absolute inputs proceed independently of the cwd.
+        let p = Partition::open(&existing).unwrap();
+        assert!(p.dir().is_absolute(), "retained dir is absolute");
+        drop(p);
+        let p = Partition::open_in(&brains, &brains.join("space")).unwrap();
+        assert!(p.dir().is_absolute(), "retained dir is absolute");
+        drop(p);
+        let fresh = dir.path().join("fresh-absolute");
+        let p = Partition::create(&fresh, &manifest()).unwrap();
+        assert_eq!(p.dir(), fresh.as_path());
+        assert!(p.lance_dir().is_absolute());
     }
 }

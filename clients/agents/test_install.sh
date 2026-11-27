@@ -44,11 +44,31 @@ fail_stub() { # fail_stub <command> -> $STUBDIR with that command exiting 1
   printf '#!/bin/sh\nexit 1\n' >"$STUBDIR/$1" && chmod +x "$STUBDIR/$1" || exit 1
 }
 REAL_PY="$(command -v python3)"
+BASH_BIN="$(command -v bash)"
 fail_rename_to() { # fail_rename_to <dst-substring> -> $STUBDIR python3 failing that rename
   STUBDIR="$SCRATCH/stub-rename"
   mkdir -p -- "$STUBDIR" || exit 1
   { printf '#!/bin/sh\nfor a in "$@"; do case "$a" in *"%s"*) exit 1 ;; esac; done\nexec "%s" "$@"\n' "$1" "$REAL_PY"
   } >"$STUBDIR/python3" && chmod +x "$STUBDIR/python3" || exit 1
+}
+term_after_stable_rename() { # -> $STUBDIR python3: stable rename lands, then TERM the installer (once)
+  STUBDIR="$SCRATCH/stub-term"; mkdir -p -- "$STUBDIR" || exit 1
+  { printf '#!/bin/sh\ncase "$*" in *"os.rename"*) ;; *) exec "%s" "$@" ;; esac\n' "$REAL_PY"
+    printf 'for a in "$@"; do dest="$a"; done\n'
+    printf 'case "$dest" in */.agents/AGENTS.md) if [ ! -e "%s/fired" ]; then "%s" "$@" || exit 1; : >"%s/fired"; kill -TERM "$PPID" || exit 1; exit 0; fi ;;\nesac\nexec "%s" "$@"\n' "$STUBDIR" "$REAL_PY" "$STUBDIR" "$REAL_PY"
+  } >"$STUBDIR/python3" && chmod +x "$STUBDIR/python3" || exit 1
+}
+pause_before_marker() { # -> $STUBDIR python3 pausing before the marker rename until $STUBDIR/release
+  STUBDIR="$SCRATCH/stub-pause"; mkdir -p -- "$STUBDIR" || exit 1
+  { printf '#!/bin/sh\ncase "$*" in *"os.rename"*) ;; *) exec "%s" "$@" ;; esac\n' "$REAL_PY"
+    printf 'for a in "$@"; do dest="$a"; done\n'
+    printf 'case "$dest" in */.agents/.AGENTS.md.braind-agents) if [ ! -e "%s/paused" ]; then : >"%s/paused"; i=0; while [ ! -e "%s/release" ] && [ "$i" -lt 400 ]; do i=$((i+1)); sleep 0.05; done; fi ;;\nesac\nexec "%s" "$@"\n' "$STUBDIR" "$STUBDIR" "$STUBDIR" "$REAL_PY"
+  } >"$STUBDIR/python3" && chmod +x "$STUBDIR/python3" || exit 1
+}
+restricted_path() { # restricted_path <name> <cmd...> -> $RPDIR symlinking ONLY those commands
+  local name="$1"; shift
+  RPDIR="$SCRATCH/rp-$name"; mkdir -p -- "$RPDIR" || exit 1
+  local c; for c in "$@"; do ln -s "$(command -v "$c")" "$RPDIR/$c" || exit 1; done
 }
 mode_of() { stat -c %a -- "$1" 2>/dev/null || stat -f %Lp "$1"; }
 links_ok() { # links_ok <home> -> 0 iff all three links point at the stable file
@@ -422,6 +442,77 @@ rc="$(run_root "$RMGH" "$RSTUB")"; check_ne "root: unparseable Muse output refus
 mkhome root-dry; RDH="$NEWHOME"; mkrootstub rootdry 'echo "{\"servers\":[]}"'
 rc="$(run_root "$RDH" "$RSTUB" --dry-run --agents)"; check "root dry-run --agents: exit 0" "$rc" 0
 [ -z "$(find "$RDH" -mindepth 1 -print -quit)" ] && ok "root dry-run: home still empty" || bad "root dry-run: home still empty"
+
+# --- turn 3: TERM between the stable and marker renames rolls back ------------
+setup_managed term-publish; TH="$NEWHOME"; term_after_stable_rename
+rc="$(run_stubbed "$TH" "$STUBDIR" --source "$NEWSRC")"
+check "TERM mid-publication: exit 143" "$rc" 143
+cmp -s "$TH/.agents/AGENTS.md" "$SRC" && ok "TERM mid-publication: prior stable restored" || bad "TERM mid-publication: prior stable restored"
+check "TERM mid-publication: prior marker restored" "$(cat "$TH/.agents/.AGENTS.md.braind-agents")" "$SRC_DIGEST"
+links_ok "$TH" && ok "TERM mid-publication: links intact" || bad "TERM mid-publication: links intact"
+rc="$(run_in "$TH" --source "$NEWSRC")"; check "TERM mid-publication: retry succeeds" "$rc" 0
+cmp -s "$TH/.agents/AGENTS.md" "$NEWSRC" && ok "TERM mid-publication: retry new bytes" || bad "TERM mid-publication: retry new bytes"
+check "TERM mid-publication: retry marker matches stable" "$(cat "$TH/.agents/.AGENTS.md.braind-agents")" "$(sha256sum "$NEWSRC" | cut -d' ' -f1)"
+
+# --- turn 3: overlapping installs serialize; final digest matches the stable --
+setup_managed overlap; OVH="$NEWHOME"; SRC3="$SCRATCH/new-source-3.md"
+{ cat "$NEWSRC"; echo "<!-- v3 -->"; } >"$SRC3"
+pause_before_marker
+PATH="$STUBDIR:$PATH" HOME="$OVH" "$INSTALL" --source "$NEWSRC" >"$OVH.a.out" 2>&1 & apid=$!
+i=0; while [ ! -e "$STUBDIR/paused" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.05; done
+[ -e "$STUBDIR/paused" ] && ok "overlap: first install paused mid-publication" || bad "overlap: first install paused mid-publication"
+HOME="$OVH" "$INSTALL" --source "$SRC3" >"$OVH.b.out" 2>&1 & bpid=$!
+sleep 1
+kill -0 "$bpid" 2>/dev/null && ok "overlap: second install waits (serialized)" || bad "overlap: second install waits (serialized)"
+: >"$STUBDIR/release"
+wait "$apid"; arc=$?; wait "$bpid"; brc=$?
+check "overlap: first install exit 0" "$arc" 0
+check "overlap: second install exit 0" "$brc" 0
+cmp -s "$OVH/.agents/AGENTS.md" "$SRC3" && ok "overlap: second (serialized) bytes win" || bad "overlap: second (serialized) bytes win"
+check "overlap: marker digest matches actual stable bytes" "$(cat "$OVH/.agents/.AGENTS.md.braind-agents")" "$(sha256sum "$OVH/.agents/AGENTS.md" | cut -d' ' -f1)"
+links_ok "$OVH" && ok "overlap: links intact" || bad "overlap: links intact"
+
+# --- turn 3: rollback restores a regular hard link, never leaves our symlink --
+setup_managed rollback-hardlink; HLH="$NEWHOME"
+rm "$HLH/.claude/CLAUDE.md"; ln "$HLH/.agents/AGENTS.md" "$HLH/.claude/CLAUDE.md"
+fail_rename_to ".AGENTS.md.braind-agents"
+rc="$(run_stubbed "$HLH" "$STUBDIR" --replace)"
+check_ne "hard-link marker failure: exit nonzero" "$rc" 0
+if [ -f "$HLH/.claude/CLAUDE.md" ] && [ ! -L "$HLH/.claude/CLAUDE.md" ] && [ "$HLH/.claude/CLAUDE.md" -ef "$HLH/.agents/AGENTS.md" ]; then
+  ok "hard-link rollback: regular hard link to stable restored"
+else bad "hard-link rollback: regular hard link to stable restored"; fi
+cmp -s "$HLH/.agents/AGENTS.md" "$SRC" && ok "hard-link rollback: stable intact" || bad "hard-link rollback: stable intact"
+check "hard-link rollback: marker intact" "$(cat "$HLH/.agents/.AGENTS.md.braind-agents")" "$SRC_DIGEST"
+rc="$(run_in "$HLH" --replace)"; check "hard-link rollback: retry succeeds" "$rc" 0
+links_ok "$HLH" && ok "hard-link rollback: retry links in place" || bad "hard-link rollback: retry links in place"
+
+# --- turn 3: missing realpath/python3 refuse early, layout intact -------------
+setup_managed missing-realpath; MRH="$NEWHOME"
+restricted_path norealpath dirname basename python3 sha256sum stat cat cmp readlink mktemp cp chmod ln rm mv mkdir
+rc="$(PATH="$RPDIR" HOME="$MRH" "$BASH_BIN" "$INSTALL" --source "$NEWSRC" >"$MRH.out" 2>&1; echo $?)"
+check_ne "missing realpath: early refusal" "$rc" 0
+cmp -s "$MRH/.agents/AGENTS.md" "$SRC" && ok "missing realpath: stable untouched" || bad "missing realpath: stable untouched"
+check "missing realpath: marker untouched" "$(cat "$MRH/.agents/.AGENTS.md.braind-agents")" "$SRC_DIGEST"
+links_ok "$MRH" && ok "missing realpath: links untouched" || bad "missing realpath: links untouched"
+
+setup_managed missing-python; MPH="$NEWHOME"
+restricted_path nopython dirname basename realpath sha256sum stat cat cmp readlink mktemp cp chmod ln rm mv mkdir
+rc="$(PATH="$RPDIR" HOME="$MPH" "$BASH_BIN" "$INSTALL" --source "$NEWSRC" >"$MPH.out" 2>&1; echo $?)"
+check_ne "missing python3: early refusal" "$rc" 0
+cmp -s "$MPH/.agents/AGENTS.md" "$SRC" && ok "missing python3: stable untouched" || bad "missing python3: stable untouched"
+check "missing python3: marker untouched" "$(cat "$MPH/.agents/.AGENTS.md.braind-agents")" "$SRC_DIGEST"
+links_ok "$MPH" && ok "missing python3: links untouched (no pre-unlink fallback)" || bad "missing python3: links untouched (no pre-unlink fallback)"
+
+# --- turn 3: error/malformed Muse list responses are unknown at the root -----
+mkhome root-muse-error; RMEH="$NEWHOME"; mkrootstub museerror 'echo "{\"error\":\"settings unavailable\"}"'
+rc="$(run_root "$RMEH" "$RSTUB")"; check_ne "root: muse error object refused" "$rc" 0
+[ ! -e "$RMEH/.agents/AGENTS.md" ] && ok "root muse error refusal: AGENTS not published" || bad "root muse error refusal: AGENTS not published"
+[ ! -e "$SCRATCH/museerror.cargolog" ] && ok "root muse error refusal: cargo untouched" || bad "root muse error refusal: cargo untouched"
+
+mkhome root-muse-nullentry; RMNH="$NEWHOME"; mkrootstub musenull 'echo "{\"servers\":[null]}"'
+rc="$(run_root "$RMNH" "$RSTUB")"; check_ne "root: malformed muse server entry refused" "$rc" 0
+[ ! -e "$RMNH/.agents/AGENTS.md" ] && ok "root muse malformed refusal: AGENTS not published" || bad "root muse malformed refusal: AGENTS not published"
+[ ! -e "$SCRATCH/musenull.cargolog" ] && ok "root muse malformed refusal: cargo untouched" || bad "root muse malformed refusal: cargo untouched"
 
 echo "---"; echo "pass=$PASS fail=$FAIL"
 [ "$FAIL" = 0 ]

@@ -127,21 +127,30 @@ run() { if [ "$DRY" = 1 ]; then echo "  would run: $*"; else "$@"; fi; }
 MUSE_BRAINS_NAME=brains
 [ "$NAME" = braind ] || MUSE_BRAINS_NAME="$NAME"
 muse_state() {  # muse_state <name> <envkey-or-empty> <command> [args...] -> absent|same|different|unknown
-  # A failed muse query or unparseable output is `unknown`, never
-  # `absent`: callers deciding whether a conflict exists must not guess.
+  # `absent` is returned ONLY for a recognized successful list
+  # response: a JSON object with no `error`, a `servers` list, and
+  # every entry an object with a string `name`. A failed query, an
+  # error object ({"error": ...} has no `servers` at all), an
+  # unparseable body, or a malformed entry ({"servers": [null]}) is
+  # `unknown`, never `absent`: callers deciding whether a conflict
+  # exists must not guess.
   local out
   out="$(muse mcp list --user --json 2>/dev/null)" || { printf 'unknown\n'; return 0; }
   printf '%s' "$out" | python3 -c '
 import json, sys
 name, envkey, command, args = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 try:
-    servers = json.load(sys.stdin).get("servers", [])
-    if not isinstance(servers, list):
-        raise ValueError("servers is not a list")
+    doc = json.load(sys.stdin)
 except Exception:
     print("unknown"); raise SystemExit
+if not isinstance(doc, dict) or "error" in doc or not isinstance(doc.get("servers"), list):
+    print("unknown"); raise SystemExit
+servers = doc["servers"]
 for s in servers:
-    if isinstance(s, dict) and s.get("name") == name:
+    if not isinstance(s, dict) or not isinstance(s.get("name"), str):
+        print("unknown"); raise SystemExit
+for s in servers:
+    if s.get("name") == name:
         same = s.get("command") == command and (s.get("args") or []) == args
         if envkey:
             same = same and envkey in (s.get("env") or {})

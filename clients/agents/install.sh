@@ -39,7 +39,14 @@
 # before anything is unlinked (a failed hash deletes nothing), it is
 # removed only when that hash still matches the marker, and a completed
 # uninstall always retires the marker, even when an edited stable file
-# is kept.
+# is kept. Physical-parent resolution (realpath) and the exact rename
+# primitive (python3) are required up front: without either, the
+# installer refuses before writing anything rather than degrading its
+# guarantees. Mutating installs and uninstalls serialize on a lock in
+# the stable directory, held from the ownership check through commit
+# or rollback, and a catchable signal (TERM/INT/HUP) or unexpected
+# exit between the first publication rename and commit rolls the prior
+# layout back before the staged replicas are cleaned up.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -53,7 +60,7 @@ while [ $# -gt 0 ]; do
     --replace) REPLACE=1; shift ;;
     --dry-run) DRY=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
-    -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,50p' "$0"; exit 0 ;;
     *) echo "agents install: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -94,12 +101,10 @@ mode_of() { stat -c %a -- "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null; }
 rename_exact() {  # rename $1 onto the exact directory entry $2: a symlink
   # destination (even a symlink to a directory) is replaced itself, never
   # followed and never pre-unlinked, so a failed rename leaves it intact.
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import os,sys; os.rename(sys.argv[1], sys.argv[2])' "$1" "$2"
-  else  # no rename tool: unlinking first is unavoidable here
-    if [ -L "$2" ]; then rm -f "$2" || return 1; fi
-    mv -- "$1" "$2"
-  fi
+  # There is NO unlink-first fallback: require_tools has already refused
+  # to run without python3, and its absence here fails closed.
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 -c 'import os,sys; os.rename(sys.argv[1], sys.argv[2])' "$1" "$2"
 }
 entry_identity() {  # resolved (symlink-free) parent + basename; the final
   # component is NOT followed, so two spellings of one directory entry
@@ -110,13 +115,27 @@ entry_identity() {  # resolved (symlink-free) parent + basename; the final
   while [ ! -e "$anc" ] && [ ! -L "$anc" ]; do
     rest="/$(basename "$anc")$rest"; anc="$(dirname "$anc")"
   done
-  if command -v realpath >/dev/null 2>&1; then
-    resolved="$(realpath -- "$anc" 2>/dev/null)" || resolved="$anc"
-  else resolved="$anc"; fi
+  # Fail closed when the physical parent cannot be resolved: falling
+  # back to the unresolved spelling would let an aliased parent compare
+  # unequal to itself. require_tools refuses up front without realpath.
+  resolved="$(realpath -- "$anc" 2>/dev/null)" || return 1
+  [ -n "$resolved" ] || return 1
   # Append the rest lexically: canonicalizing the full path would follow
   # a final symlink and collapse distinct entries to one referent.
   printf '%s%s/%s\n' "${resolved%/}" "$rest" "$base"
 }
+
+# The two primitives the guarantees below are built on, required BEFORE
+# anything is written: physical-parent resolution (realpath, used by
+# entry_identity) and the exact-destination rename (python3 os.rename).
+# A missing or non-working tool is an early refusal, never a fallback.
+require_tools() {
+  command -v realpath >/dev/null 2>&1 && realpath -- . >/dev/null 2>&1 || {
+    echo "agents install: realpath (physical parent resolution) is required but missing or not working; refusing before writing anything" >&2; exit 1; }
+  command -v python3 >/dev/null 2>&1 && python3 -c 'import os' >/dev/null 2>&1 || {
+    echo "agents install: python3 (the exact-destination rename primitive) is required but missing or not working; refusing before writing anything" >&2; exit 1; }
+}
+require_tools
 
 # HOME must be nonempty; a relative HOME is explicitly resolved against
 # the current directory and canonicalized, so symlink targets are always
@@ -168,9 +187,13 @@ link_points_to_stable() {  # the symlink CHAIN must reach the stable PATH
   return 1
 }
 check_destination_collisions() {  # no two destinations may be one entry
-  local dests=("$STABLE" "$MARKER" "$BACKUP") ids=() p i j
+  local dests=("$STABLE" "$MARKER" "$BACKUP") ids=() p i j id
   for p in "${LINKS[@]}"; do dests+=("$p" "$p.bak-braind"); done
-  for p in "${dests[@]}"; do ids+=("$(entry_identity "$p" 2>/dev/null)"); done
+  for p in "${dests[@]}"; do
+    id="$(entry_identity "$p" 2>/dev/null)" \
+      || die "cannot resolve the physical parent of $p; refusing before writing anything"
+    ids+=("$id")
+  done
   for ((i=0; i<${#dests[@]}; i++)); do
     for ((j=i+1; j<${#dests[@]}; j++)); do
       if [ -n "${ids[i]}" ] && [ "${ids[i]}" = "${ids[j]}" ]; then
@@ -221,6 +244,24 @@ backup_once() {  # backup_once <file> <backup>: staged, verified, once only
   rm -f "$tmp"
   say "backed up $1 -> $2 (kept forever; delete it by hand if unwanted)"
 }
+
+# Serialize mutating operations on this layout: the lock is taken here,
+# BEFORE the ownership (marker) check, and the fd stays open until the
+# process exits — so it covers preflight, publication and rollback (the
+# EXIT trap's rollback runs while the lock is still held), an install
+# through the root script just as much as a standalone run, and an
+# install against an uninstall. Two overlapping updates can therefore
+# never interleave a stable rename with another run's marker rename.
+# A dry run mutates nothing and takes no lock (and creates no file).
+acquire_lock() {
+  [ "$DRY" = 1 ] && return 0
+  mkdir -p "$STABLE_DIR" || die "cannot create $STABLE_DIR for the install lock"
+  exec 9>"$STABLE_DIR/.braind-agents.lock" || die "cannot open the install lock in $STABLE_DIR"
+  if command -v flock >/dev/null 2>&1 && flock 9; then return 0; fi
+  python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 9>&9 \
+    || die "cannot take the install lock in $STABLE_DIR (need flock or python3 fcntl)"
+}
+acquire_lock
 
 if [ "$UNINSTALL" = 1 ]; then
   # Ownership comes from the marker alone: without a valid record of an
@@ -328,7 +369,7 @@ done
 # publication failure restores every attempted entry from its replica.
 STAGED_STABLE= STAGED_MARKER=
 NEEDED_LINKS=() STAGED_LINKS=() RB_LINKS=() ATTEMPTED_LINKS=()
-RB_STABLE= RB_MARKER= PUB_STABLE=0 PUB_MARKER=0
+RB_STABLE= RB_MARKER= PUB_STABLE=0 PUB_MARKER=0 PUBLISHING=0 COMMITTED=0
 cleanup_staged() {
   local p
   if [ -n "$STAGED_STABLE" ]; then rm -f "$STAGED_STABLE"; fi
@@ -341,7 +382,26 @@ cleanup_staged() {
   done
   return 0
 }
-trap cleanup_staged EXIT
+on_exit() {  # rollback BEFORE cleanup discards the replicas: a
+  # catchable termination or unexpected exit after the first
+  # publication rename but before commit restores the prior layout,
+  # instead of leaving new bytes under the old marker. Signals are
+  # ignored during that rollback so it runs to completion.
+  if [ "$PUBLISHING" = 1 ] && [ "$COMMITTED" = 0 ]; then
+    trap '' TERM INT HUP
+    PUBLISHING=0
+    if rollback_publication; then
+      echo "agents install: interrupted during publication; the previous stable file, install record and links were restored" >&2
+    else
+      echo "agents install: interrupted during publication and restoring the previous layout ALSO failed — inspect $STABLE, $MARKER and the harness links by hand" >&2
+    fi
+  fi
+  cleanup_staged
+}
+trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 make_replica() {  # make_replica <dest> -> replica path on stdout, or ABSENT
   local dest="$1" parent tmp
   if [ -L "$dest" ]; then
@@ -375,7 +435,12 @@ restore_entry() {  # restore_entry <dest> <replica|ABSENT>; consumes replica
      && [ "$(readlink "$replica")" = "$(readlink "$dest")" ]; then
     rm -f "$replica"; return
   fi
-  if [ -f "$replica" ] && [ ! -L "$replica" ] && [ "$dest" -ef "$replica" ]; then
+  # -ef follows a destination SYMLINK, so the shortcut is sound only
+  # when the destination itself is a regular, non-symlink entry: a
+  # just-published symlink to the unchanged stable file is -ef a
+  # replica hard-linked to it, yet is not the prior entry.
+  if [ -f "$replica" ] && [ ! -L "$replica" ] \
+     && [ -f "$dest" ] && [ ! -L "$dest" ] && [ "$dest" -ef "$replica" ]; then
     rm -f "$replica"; return
   fi
   if [ -d "$dest" ] && [ ! -L "$dest" ]; then return 1; fi
@@ -462,6 +527,7 @@ for path in ${NEEDED_LINKS[@]+"${NEEDED_LINKS[@]}"}; do
 done
 # --- publish: stable, links, marker last; any failure rolls back -------------
 pub_fail=
+PUBLISHING=1   # until COMMITTED (or the rollback below), on_exit owns rollback
 if [ "$STABLE_STATE" != same ]; then
   PUB_STABLE=1
   rename_exact "$STAGED_STABLE" "$STABLE" || pub_fail="cannot publish the staged replacement at $STABLE"
@@ -484,14 +550,17 @@ if [ -z "$pub_fail" ]; then
   if [ -z "$pub_fail" ]; then STAGED_MARKER=; fi
 fi
 if [ -n "$pub_fail" ]; then
+  trap '' TERM INT HUP
+  PUBLISHING=0   # this rollback runs once; on_exit must not repeat it
   if rollback_publication; then
     die "$pub_fail; the previous stable file, install record and links were restored"
   else
     die "$pub_fail; and restoring the previous layout ALSO failed — inspect $STABLE, $MARKER and the harness links by hand"
   fi
 fi
-# Committed: drop the rollback replicas (the EXIT trap does the removal;
-# clearing here keeps the success messages below the point of no return).
+# Committed: on_exit only drops the rollback replicas from here (the
+# success messages below stay past the point of no return).
+COMMITTED=1 PUBLISHING=0
 if [ "$STABLE_STATE" != same ]; then say "installed $SOURCE -> $STABLE"
 else say "keeping $STABLE (already byte-identical)"; fi
 for path in ${NEEDED_LINKS[@]+"${NEEDED_LINKS[@]}"}; do say "linked $path -> $STABLE"; done

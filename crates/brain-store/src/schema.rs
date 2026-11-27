@@ -32,8 +32,8 @@ const STATE_MIGRATIONS: &[Option<&str>] = &[
     // is DERIVED, so it is recreated empty and the index stamp cleared:
     // the next open's heal rebuilds it from the records.
     Some(
-        "DROP TABLE link_index;
-         CREATE TABLE link_index (
+        "DROP TABLE main.link_index;
+         CREATE TABLE main.link_index (
            from_entity TEXT NOT NULL,
            rel         TEXT NOT NULL,
            to_ref      TEXT NOT NULL,
@@ -41,8 +41,8 @@ const STATE_MIGRATIONS: &[Option<&str>] = &[
            span_end    INTEGER NOT NULL DEFAULT -1,
            PRIMARY KEY (from_entity, rel, to_ref, span_start, span_end)
          );
-         CREATE INDEX idx_link_to ON link_index(to_ref);
-         DELETE FROM manifest WHERE key = 'index_format';",
+         CREATE INDEX main.idx_link_to ON link_index(to_ref);
+         DELETE FROM main.manifest WHERE key = 'index_format';",
     ),
     // v3 → v4: the space event log (bus tables) joins the exact plane.
     Some(BUS_DDL),
@@ -63,8 +63,12 @@ const CATALOG_MIGRATIONS: &[Option<&str>] = &[None];
 /// objects at all — a pre-existing one is foreign to that schema, so
 /// creation failing loudly (and the migration transaction rolling
 /// back at v3) is the correct answer, never absorb-and-stamp.
+/// Every object is `main`-qualified: `check_state` runs on a borrowed
+/// connection, and same-named TEMP tables must never shadow the
+/// durable reads/writes (the manifest stamp in `ensure` is qualified
+/// the same way).
 const BUS_DDL: &str = r#"
-CREATE TABLE bus_events (
+CREATE TABLE main.bus_events (
   seq                INTEGER PRIMARY KEY AUTOINCREMENT,
   event_id           TEXT UNIQUE NOT NULL,
   source_event_id    TEXT UNIQUE,
@@ -77,11 +81,11 @@ CREATE TABLE bus_events (
   body               TEXT NOT NULL,
   created_at         TEXT NOT NULL
 );
-CREATE INDEX idx_bus_class_seq ON bus_events(class, seq);
-CREATE INDEX idx_bus_recipient_seq ON bus_events(recipient_agent_id, seq);
-CREATE INDEX idx_bus_item ON bus_events(item_id);
+CREATE INDEX main.idx_bus_class_seq ON bus_events(class, seq);
+CREATE INDEX main.idx_bus_recipient_seq ON bus_events(recipient_agent_id, seq);
+CREATE INDEX main.idx_bus_item ON bus_events(item_id);
 
-CREATE TABLE bus_events_archive (
+CREATE TABLE main.bus_events_archive (
   seq                INTEGER PRIMARY KEY,
   event_id           TEXT UNIQUE NOT NULL,
   source_event_id    TEXT UNIQUE,
@@ -96,13 +100,13 @@ CREATE TABLE bus_events_archive (
   archived_at        TEXT NOT NULL
 );
 
-CREATE TABLE bus_event_tags (
+CREATE TABLE main.bus_event_tags (
   event_id TEXT NOT NULL,
   tag      TEXT NOT NULL,
   PRIMARY KEY (event_id, tag)
 );
 
-CREATE TABLE bus_acks (
+CREATE TABLE main.bus_acks (
   event_id TEXT NOT NULL,
   agent_id TEXT NOT NULL,
   state    TEXT NOT NULL CHECK (state IN ('presented','read')),
@@ -111,7 +115,7 @@ CREATE TABLE bus_acks (
 );
 
 -- Schema only here; outbox semantics belong to E3.
-CREATE TABLE bus_outbox (
+CREATE TABLE main.bus_outbox (
   source_event_id    TEXT PRIMARY KEY NOT NULL,
   target_brain       TEXT NOT NULL,
   class              TEXT NOT NULL
@@ -134,11 +138,11 @@ CREATE TABLE bus_outbox (
 -- lowercase legacy key owns its canonical-case spelling): the bus
 -- consults this table on every append, and the lookup must be an
 -- index SEARCH, never a scan over every key ever retained.
-CREATE TABLE bus_legacy_keys (
+CREATE TABLE main.bus_legacy_keys (
   key TEXT PRIMARY KEY COLLATE NOCASE
 );
-INSERT OR IGNORE INTO bus_legacy_keys (key)
-  SELECT key FROM documents WHERE collection = 'events';
+INSERT OR IGNORE INTO main.bus_legacy_keys (key)
+  SELECT key FROM main.documents WHERE collection = 'events';
 "#;
 
 /// Per-brain state.sqlite: the exact plane plus derived indexes.
@@ -495,7 +499,7 @@ fn ensure(conn: &Connection, path: &str, spec: &DbSpec, create_if_empty: bool) -
         for (v, step) in (now..supported).zip(steps) {
             let manifest_stamp = if stamp_manifest {
                 format!(
-                    "INSERT INTO manifest (key, value) VALUES ('schema_version', '{}') \
+                    "INSERT INTO main.manifest (key, value) VALUES ('schema_version', '{}') \
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value;\n",
                     v + 1
                 )
@@ -584,6 +588,82 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bus, 6);
+    }
+
+    // Fresh-review (1): a borrowed connection carrying TEMP tables
+    // that shadow durable names must not redirect the migration:
+    // the legacy-key seed reads main.documents into
+    // main.bus_legacy_keys, the manifest stamp lands in
+    // main.manifest, and every TEMP table stays untouched.
+    #[test]
+    fn temp_shadow_tables_do_not_redirect_the_v4_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, path) = genuine_v3(dir.path());
+        const KEY: &str = "01M8D0000000000000000000E1";
+        conn.execute_batch(
+            "INSERT INTO collections (name, schema, created_at) \
+             VALUES ('events', '{}', '2026-01-01');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO documents (collection, key, body, created_at, updated_at) \
+             VALUES ('events', ?1, '{}', '2026-01-01', '2026-01-01')",
+            [KEY],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TABLE documents (collection TEXT, key TEXT); \
+             INSERT INTO temp.documents VALUES ('events', 'DECOYKEY000000000000000000'); \
+             CREATE TEMP TABLE manifest (key TEXT PRIMARY KEY, value TEXT); \
+             INSERT INTO temp.manifest VALUES ('schema_version', 'temp-3'); \
+             CREATE TEMP TABLE bus_legacy_keys (key TEXT PRIMARY KEY); \
+             INSERT INTO temp.bus_legacy_keys VALUES ('temp-key');",
+        )
+        .unwrap();
+
+        check_state(&conn, &path).unwrap();
+
+        assert_eq!(user_version(&conn).unwrap(), 4);
+        let main_manifest: String = conn
+            .query_row(
+                "SELECT value FROM main.manifest WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(main_manifest, "4", "the stamp lands in main.manifest");
+        let temp_manifest: String = conn
+            .query_row(
+                "SELECT value FROM temp.manifest WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(temp_manifest, "temp-3", "TEMP manifest untouched");
+        let main_keys: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT key FROM main.bus_legacy_keys ORDER BY key")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        assert_eq!(
+            main_keys,
+            [KEY],
+            "the seed reads main.documents into main.bus_legacy_keys"
+        );
+        let temp_keys: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT key FROM temp.bus_legacy_keys ORDER BY key")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        assert_eq!(temp_keys, ["temp-key"], "TEMP legacy keys untouched");
+        let temp_docs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM temp.documents", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(temp_docs, 1, "TEMP documents untouched");
     }
 
     fn schema_snapshot(conn: &Connection) -> Vec<(String, String, String)> {

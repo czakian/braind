@@ -52,20 +52,28 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// The caller's own path anchored to the cwd AT OPEN (relative
+/// The cwd captured ONCE per open/create operation: every path an
+/// operation derives, checks, opens, and retains must come from
+/// this one snapshot, so a process cwd change mid-operation can
+/// never split the checked directory from the opened one (or the
+/// retained `lance_dir()` from the SQLite side). An unreadable cwd
+/// degrades to the empty path, leaving relative spellings as-is.
+fn cwd_snapshot() -> PathBuf {
+    std::env::current_dir().unwrap_or_default()
+}
+
+/// The caller's own path anchored to a captured cwd (relative
 /// paths only), with `.` / `..` LEFT IN PLACE. This is the ONLY
 /// spelling partition I/O may use: the OS traverses it component
 /// by component, so a symlink followed by `..` designates the
 /// directory the caller actually named and a missing intermediate
 /// fails. Lexically popping `..` for I/O instead can open (and
 /// migrate, and write events into) a different partition entirely.
-fn anchored_dir(dir: &Path) -> PathBuf {
+fn anchored_with(cwd: &Path, dir: &Path) -> PathBuf {
     if dir.is_absolute() {
         dir.to_path_buf()
     } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(dir))
-            .unwrap_or_else(|_| dir.to_path_buf())
+        cwd.join(dir)
     }
 }
 
@@ -78,11 +86,11 @@ fn anchored_dir(dir: &Path) -> PathBuf {
 /// segment (canonicalizing to a target not named `brains` would
 /// lose the catalog name entirely). A name derived here may be
 /// used ONLY when this spelling is provably the same directory as
-/// the one [`anchored_dir`] traverses to ([`same_directory`]);
+/// the one [`anchored_with`] traverses to ([`same_directory`]);
 /// through a symlink crossed by `..` the two diverge and the
 /// lexical name belongs to a different directory.
-fn lexical_dir(dir: &Path) -> PathBuf {
-    normalize_lexical(&anchored_dir(dir))
+fn lexical_with(cwd: &Path, dir: &Path) -> PathBuf {
+    normalize_lexical(&anchored_with(cwd, dir))
 }
 
 /// Whether two path spellings designate ONE directory on disk:
@@ -120,7 +128,7 @@ fn relative_candidate(dir: &Path) -> Option<BrainName> {
     BrainName::parse(&segs.join("/")).ok()
 }
 
-/// The plain-relative-open contract: a multi-segment RELATIVE
+/// The plain-relative-open contract: a multi-component RELATIVE
 /// spelling cannot by itself prove a catalog identity, because
 /// anchoring uses the PHYSICAL cwd — a brains root entered
 /// through a symlink alias (`brains -> store`) shows no `brains`
@@ -128,49 +136,57 @@ fn relative_candidate(dir: &Path) -> Option<BrainName> {
 /// (even a literal inner `brains` segment) that the physical
 /// path cannot reveal, whatever equivalent spelling reaches the
 /// directory (`team/space`, `../store/team/space`,
-/// `team/brains/space`). Such a spelling is tied down ONLY when
-/// the cwd itself sits under a real `brains` directory visible
-/// in its physical path (the derivation then measures from that
-/// root), or when the spelling's first segment IS `brains`
-/// (the caller spelled the root explicitly). A single-segment
-/// spelling keeps the outside-tree fallback, as does every
-/// absolute spelling, whose full lexical path is the evidence.
-fn relative_spelling_is_untied(dir: &Path) -> bool {
+/// `team/brains/space`, `../space`). Such a spelling is tied
+/// down ONLY when the cwd itself sits under a real `brains`
+/// directory visible in its physical path AND that root still
+/// CONTAINS the destination (the derivation then measures from
+/// that root), or when the spelling's first component IS
+/// `brains` (the caller spelled the root explicitly). The
+/// single-segment exception is narrow: ONLY a normalized path of
+/// exactly one Normal component (`space`, not `../space` — a
+/// leading `..` is a second component, never filtered away)
+/// keeps the outside-tree fallback, as does every absolute
+/// spelling, whose full lexical path is the evidence. `cwd` is
+/// the operation's one snapshot; `dest` is the lexical
+/// destination anchored to it.
+fn relative_spelling_is_untied(dir: &Path, cwd: &Path, dest: &Path) -> bool {
+    use std::path::Component;
     if dir.is_absolute() {
         return false;
     }
-    let segs: Vec<String> = normalize_lexical(dir)
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    if segs.len() < 2 || segs.first().map(String::as_str) == Some(BRAINS_DIR_NAME) {
+    let normalized = normalize_lexical(dir);
+    let comps: Vec<Component<'_>> = normalized.components().collect();
+    if comps.len() <= 1 && comps.iter().all(|c| matches!(c, Component::Normal(_))) {
         return false;
     }
-    let cwd_tied = std::env::current_dir()
-        .map(|cwd| {
-            normalize_lexical(&cwd)
-                .components()
-                .any(|c| matches!(c, std::path::Component::Normal(seg) if seg == BRAINS_DIR_NAME))
-        })
-        .unwrap_or(false);
-    !cwd_tied
+    if matches!(comps.first(), Some(Component::Normal(seg)) if *seg == BRAINS_DIR_NAME) {
+        return false;
+    }
+    // The outermost `brains` root prefix of the physical cwd, if
+    // any: tied only when the destination remains inside it.
+    let mut root = PathBuf::new();
+    for c in normalize_lexical(cwd).components() {
+        root.push(c.as_os_str());
+        if matches!(c, Component::Normal(seg) if seg == BRAINS_DIR_NAME) {
+            return !dest.starts_with(&root);
+        }
+    }
+    true
 }
 
 /// The brain name of a partition directory relative to a known
 /// brains root — the catalog's directory-derived identity, at its
 /// FULL depth. Both paths are spelled lexically first
-/// ([`lexical_dir`]), so a relative or `..` spelling of either
-/// still measures against the same root. This is a purely lexical
-/// derivation: whether it names the directory I/O would reach is
-/// the caller's to tie down ([`same_directory`]). `None` when
-/// `dir` is not under `brains_dir` or the relative path is not an
-/// addressable brain name.
-fn brain_name_relative(brains_dir: &Path, dir: &Path) -> Option<BrainName> {
-    let brains_dir = lexical_dir(brains_dir);
-    let dir = lexical_dir(dir);
+/// ([`lexical_with`] on the operation's one cwd snapshot), so a
+/// relative or `..` spelling of either still measures against
+/// the same root. This is a purely lexical derivation: whether
+/// it names the directory I/O would reach is the caller's to tie
+/// down ([`same_directory`]). `None` when `dir` is not under
+/// `brains_dir` or the relative path is not an addressable brain
+/// name.
+fn brain_name_relative(cwd: &Path, brains_dir: &Path, dir: &Path) -> Option<BrainName> {
+    let brains_dir = lexical_with(cwd, brains_dir);
+    let dir = lexical_with(cwd, dir);
     let rel = dir.strip_prefix(&brains_dir).ok()?;
     let mut segs: Vec<String> = Vec::new();
     for c in rel.components() {
@@ -274,6 +290,61 @@ fn source_identity_for(dir: &Path) -> SourceIdentity {
             SourceIdentity::Ambiguous([first, second].into_iter().chain(candidates).collect())
         }
     }
+}
+
+/// The source identity a PLAIN open/create establishes from the
+/// designated directory alone — one derivation shared by both, so
+/// a partition's creation handle and a later reopened handle can
+/// never disagree about its source name. Catalog identity is
+/// derived from the lexical spelling and recorded only when that
+/// spelling provably designates the directory I/O reached
+/// (canonical equality): under a `brains/` root the lexical path
+/// at FULL depth is then authoritative; several plausible
+/// `brains/` ancestors stay Ambiguous; outside a `brains/` tree
+/// the identity is Unknown and `source_name()` falls back. When
+/// the spellings diverge — a symlink crossed by `..` — the
+/// identity stays Untied. A multi-component relative spelling the
+/// physical cwd cannot tie to a containing brains root (see
+/// [`relative_spelling_is_untied`]) must never silently bind the
+/// suggested identity either: the plausible names become the
+/// Ambiguous candidates when they disagree, Untied when only one
+/// unprovable name remains. `dir` is the caller's own spelling,
+/// `cwd` the operation's one snapshot, `io_dir` its anchoring.
+fn plain_source_identity(
+    dir: &Path,
+    cwd: &Path,
+    io_dir: &Path,
+    manifest_brain: &BrainName,
+) -> SourceIdentity {
+    let lexical = normalize_lexical(io_dir);
+    let mut identity = if same_directory(io_dir, &lexical) {
+        source_identity_for(&lexical)
+    } else {
+        SourceIdentity::Untied
+    };
+    if relative_spelling_is_untied(dir, cwd, &lexical)
+        && matches!(identity, SourceIdentity::Known(_) | SourceIdentity::Unknown)
+    {
+        let mut candidates: Vec<BrainName> = Vec::new();
+        let plausible = relative_candidate(dir)
+            .into_iter()
+            .chain(match &identity {
+                SourceIdentity::Known(name) => Some(name.clone()),
+                _ => None,
+            })
+            .chain([fallback_name(manifest_brain, &lexical)]);
+        for name in plausible {
+            if !candidates.contains(&name) {
+                candidates.push(name);
+            }
+        }
+        identity = if candidates.len() > 1 {
+            SourceIdentity::Ambiguous(candidates)
+        } else {
+            SourceIdentity::Untied
+        };
+    }
+    identity
 }
 
 /// Feedback outcomes — closed vocabulary (DESIGN-v1 §6).
@@ -560,22 +631,37 @@ impl fmt::Debug for Partition {
 impl Partition {
     /// Create a new partition directory with a fresh state.sqlite carrying
     /// the manifest. Refuses a directory that already holds a partition.
+    /// The source identity is established from the designated
+    /// directory under the SAME rules as plain [`Partition::open`]
+    /// ([`plain_source_identity`]) — never from the manifest name
+    /// alone, which a deeper directory (`brains/team/space` for
+    /// brain `space`) would contradict on reopen. The anchored
+    /// directory is retained, so a later cwd change cannot split
+    /// `lance_dir()` from the opened SQLite side.
     pub fn create(dir: &Path, manifest: &Manifest) -> Result<Self> {
-        let state_path = dir.join(STATE_DB);
+        let cwd = cwd_snapshot();
+        Self::create_at(&anchored_with(&cwd, dir), &cwd, dir, manifest)
+    }
+
+    fn create_at(io_dir: &Path, cwd: &Path, spelling: &Path, manifest: &Manifest) -> Result<Self> {
+        let state_path = io_dir.join(STATE_DB);
         if state_path.exists() {
-            return Err(StoreError::AlreadyExists(dir.display().to_string()));
+            return Err(StoreError::AlreadyExists(spelling.display().to_string()));
         }
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(io_dir)?;
         let conn = Connection::open(&state_path)?;
         schema::init_state(&conn, &state_path.display().to_string())?;
         let p = Partition {
-            dir: dir.to_path_buf(),
+            dir: io_dir.to_path_buf(),
             conn: Mutex::new(conn),
             ro: Mutex::new(open_readonly(&state_path)?),
             poisoned: std::sync::atomic::AtomicBool::new(false),
-            // At creation the manifest name IS the directory name
-            // (the daemon creates at brains/<name>).
-            source_name: Mutex::new(SourceIdentity::Known(manifest.brain.clone())),
+            source_name: Mutex::new(plain_source_identity(
+                spelling,
+                cwd,
+                io_dir,
+                &manifest.brain,
+            )),
         };
         p.write_manifest(manifest)?;
         // A freshly created partition is, definitionally, on the current
@@ -587,9 +673,16 @@ impl Partition {
 
     /// Create a partition at its catalog address under a known brains
     /// root (`<brains_dir>/<manifest.brain>`): the source name the bus
-    /// stamps is the full catalog-relative name by construction.
+    /// stamps is the explicit root-relative name this call
+    /// constructs. The cwd is captured once: the root is anchored
+    /// to that snapshot and the anchored target directory is what
+    /// creation opens and retains.
     pub fn create_in(brains_dir: &Path, manifest: &Manifest) -> Result<Self> {
-        Self::create(&brains_dir.join(manifest.brain.rel_path()), manifest)
+        let cwd = cwd_snapshot();
+        let target = anchored_with(&cwd, brains_dir).join(manifest.brain.rel_path());
+        let p = Self::create_at(&target, &cwd, &target, manifest)?;
+        p.set_source_name(manifest.brain.clone());
+        Ok(p)
     }
 
     /// Open an existing partition. Never mutates: an uninitialized or
@@ -597,87 +690,32 @@ impl Partition {
     /// version before applying any pragma), and there is no crash repair
     /// because nothing tears (DESIGN-v1 §2).
     pub fn open(dir: &Path) -> Result<Self> {
-        // I/O uses ONLY the caller's own anchored path, traversed
-        // by the OS exactly as spelled (`..`, symlinks, and missing
+        // The cwd is captured ONCE: I/O uses ONLY the caller's own
+        // path anchored to that snapshot, traversed by the OS
+        // exactly as spelled (`..`, symlinks, and missing
         // intermediates included), and that anchored path stays the
         // handle's own directory, so later `lance_dir()` joins name
         // the same designated directory even if the cwd moves. The
         // refusal still names the caller's own spelling.
-        let io_dir = anchored_dir(dir);
+        let cwd = cwd_snapshot();
+        let io_dir = anchored_with(&cwd, dir);
         let state_path = io_dir.join(STATE_DB);
         if !state_path.is_file() {
             return Err(StoreError::NotAPartition(dir.display().to_string()));
         }
         let conn = Connection::open(&state_path)?;
         schema::check_state(&conn, &state_path.display().to_string())?;
-        // Catalog identity is derived SEPARATELY, from the lexical
-        // spelling, and recorded only when that spelling provably
-        // designates the directory just opened (canonical
-        // equality). Under a `brains/` root the lexical path at
-        // FULL depth is then the authoritative source name — never
-        // inferred from the manifest name's depth, which a
-        // depth-changing rename-by-mv makes stale. Several
-        // plausible `brains/` ancestors stay Ambiguous (never the
-        // nearest root silently); outside a `brains/` tree the
-        // identity is Unknown and `source_name()` falls back as
-        // before. When the spellings diverge — a symlink crossed
-        // by `..` — the lexical name belongs to another directory:
-        // the identity stays Untied and fails closed until
-        // `open_in` / `set_source_name` names the source.
-        let lexical = lexical_dir(dir);
-        let identity = if same_directory(&io_dir, &lexical) {
-            source_identity_for(&lexical)
-        } else {
-            SourceIdentity::Untied
-        };
         let p = Partition {
-            source_name: Mutex::new(identity),
-            dir: io_dir,
+            // Placeholder until the manifest validates below; the
+            // real identity derives from it in the same step.
+            source_name: Mutex::new(SourceIdentity::Unknown),
+            dir: io_dir.clone(),
             conn: Mutex::new(conn),
             ro: Mutex::new(open_readonly(&state_path)?),
             poisoned: std::sync::atomic::AtomicBool::new(false),
         };
         let manifest = p.manifest()?; // validate completeness on open — refuse a hollow partition loudly
-                                      // A multi-segment relative open the physical cwd cannot
-                                      // tie to a real brains root (see
-                                      // `relative_spelling_is_untied`) must never silently
-                                      // bind the identity the anchored path suggests — the
-                                      // stale manifest-depth tail under Unknown, or the
-                                      // inner-root name under a literal `brains` segment:
-                                      // either can drop a valid routing tag. The plausible
-                                      // names (the relative spelling itself, any lexical
-                                      // derivation, the fallback) become the Ambiguous
-                                      // candidates when they disagree, Untied when only
-                                      // one unprovable name remains; both fail tagged
-                                      // appends closed until `open_in` / `set_source_name`
-                                      // supplies a provably tied source. An already
-                                      // Ambiguous/Untied identity needs no second refusal.
-        if relative_spelling_is_untied(dir) {
-            let mut identity = p.source_name.lock().unwrap();
-            if matches!(
-                *identity,
-                SourceIdentity::Known(_) | SourceIdentity::Unknown
-            ) {
-                let mut candidates: Vec<BrainName> = Vec::new();
-                let plausible = relative_candidate(dir)
-                    .into_iter()
-                    .chain(match &*identity {
-                        SourceIdentity::Known(name) => Some(name.clone()),
-                        _ => None,
-                    })
-                    .chain([fallback_name(&manifest.brain, &lexical)]);
-                for name in plausible {
-                    if !candidates.contains(&name) {
-                        candidates.push(name);
-                    }
-                }
-                *identity = if candidates.len() > 1 {
-                    SourceIdentity::Ambiguous(candidates)
-                } else {
-                    SourceIdentity::Untied
-                };
-            }
-        }
+        *p.source_name.lock().unwrap() = plain_source_identity(dir, &cwd, &io_dir, &manifest.brain);
         Ok(p)
     }
 
@@ -695,29 +733,33 @@ impl Partition {
     /// equality); a symlink crossed by `..` in either spelling
     /// refuses with [`StoreError::UntiedSourceName`] instead of
     /// stamping the other directory's name on this partition. The
-    /// address check joins the name to the ANCHORED root
-    /// ([`anchored_dir`], `..` left in place for the OS) and runs
-    /// BEFORE the database is opened, so a mismatched pair is
-    /// refused untouched — never migrated.
+    /// cwd is captured ONCE: the name, the checked caller
+    /// directory, and the addressed root all anchor to that one
+    /// snapshot, the address check runs BEFORE the database is
+    /// opened (a mismatched pair is refused untouched — never
+    /// migrated), and the exact anchored `caller_dir` that passed
+    /// the check is what gets opened — the caller's relative
+    /// spelling is never resolved a second time.
     pub fn open_in(brains_dir: &Path, dir: &Path) -> Result<Self> {
-        let name = brain_name_relative(brains_dir, dir).ok_or_else(|| {
+        let cwd = cwd_snapshot();
+        let name = brain_name_relative(&cwd, brains_dir, dir).ok_or_else(|| {
             StoreError::NotAPartition(format!(
                 "{} is not a partition directory under brains root {}",
                 dir.display(),
                 brains_dir.display()
             ))
         })?;
-        let caller_dir = anchored_dir(dir);
+        let caller_dir = anchored_with(&cwd, dir);
         if !caller_dir.join(STATE_DB).is_file() {
             return Err(StoreError::NotAPartition(dir.display().to_string()));
         }
-        let addressed = anchored_dir(brains_dir).join(name.rel_path());
+        let addressed = anchored_with(&cwd, brains_dir).join(name.rel_path());
         if !same_directory(&addressed, &caller_dir) {
             return Err(StoreError::UntiedSourceName {
                 path: dir.display().to_string(),
             });
         }
-        let p = Self::open(dir)?;
+        let p = Self::open(&caller_dir)?;
         p.set_source_name(name);
         Ok(p)
     }

@@ -11,7 +11,7 @@
 //! archive movement and resync are E4/E5.
 
 use brain_core::BrainName;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 
@@ -316,11 +316,20 @@ impl Bus<'_> {
             .transpose()?;
         // Every stored timestamp must be interpretable by retention
         // (E4): parse + normalize to UTC, or refuse before any write.
+        // The normalized year must stay in 0000..=9999: outside it
+        // the RFC 3339 spelling gains a sign/fifth digit that the
+        // store's own parser rejects, so the row would be stored
+        // already unparseable.
         let created_at = match &new.created_at {
-            Some(s) => DateTime::parse_from_rfc3339(s)
-                .map_err(|_| StoreError::InvalidTimestamp(s.clone()))?
-                .with_timezone(&Utc)
-                .to_rfc3339(),
+            Some(s) => {
+                let utc = DateTime::parse_from_rfc3339(s)
+                    .map_err(|_| StoreError::InvalidTimestamp(s.clone()))?
+                    .with_timezone(&Utc);
+                if !(0..=9999).contains(&utc.year()) {
+                    return Err(StoreError::InvalidTimestamp(s.clone()));
+                }
+                utc.to_rfc3339()
+            }
             None => Utc::now().to_rfc3339(),
         };
         // Tags are brain/topic paths in the ONE namespace (the shared
@@ -483,17 +492,15 @@ impl Bus<'_> {
     /// Minimal ack write for E2: record that `agent_id` reached
     /// `state` for `event_id`. Idempotent per (event, agent, state).
     pub fn record_ack(&self, event_id: &str, agent_id: &str, state: AckState) -> Result<()> {
+        // Write path: canonicalize strictly — a malformed id must
+        // refuse, never persist an ack that can join to no event.
+        let event_id = canonical_event_id(event_id)?;
         self.p.check_writable()?;
         let conn = self.p.conn();
         conn.execute(
             "INSERT OR IGNORE INTO bus_acks (event_id, agent_id, state, at) \
              VALUES (?1, ?2, ?3, ?4)",
-            params![
-                lookup_id(event_id),
-                agent_id,
-                state.as_str(),
-                Utc::now().to_rfc3339()
-            ],
+            params![event_id, agent_id, state.as_str(), Utc::now().to_rfc3339()],
         )?;
         Ok(())
     }
@@ -2015,5 +2022,220 @@ mod tests {
         ev.tags = vec!["space".into(), "team/space".into(), "other-brain".into()];
         let stored = p.bus().append(&ev).unwrap();
         assert_eq!(stored.tags, ["other-brain", "space"]);
+    }
+
+    // Fresh-review (5): the ack write path canonicalizes its
+    // event_id — malformed input refuses and leaves bus_acks
+    // unchanged; lowercase valid input records the canonical id.
+    #[test]
+    fn record_ack_refuses_malformed_event_ids() {
+        let (_d, p) = partition();
+        p.bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "x"))
+            .unwrap();
+        let err = p
+            .bus()
+            .record_ack("not-a-ulid", "agent-a", AckState::Read)
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidId(_)),
+            "malformed ack id refuses as InvalidId: {err}"
+        );
+        let n: i64 = p
+            .conn()
+            .query_row("SELECT COUNT(*) FROM bus_acks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "a refused ack writes nothing");
+        p.bus()
+            .record_ack(&E1.to_lowercase(), "agent-a", AckState::Read)
+            .unwrap();
+        let stored: String = p
+            .conn()
+            .query_row("SELECT event_id FROM bus_acks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, E1, "the stored ack id is canonical");
+    }
+
+    // Fresh-review (6): a created_at whose UTC normalization
+    // crosses out of the four-digit year range refuses — the
+    // stored spelling must stay parseable by the store's own
+    // RFC 3339 parser.
+    #[test]
+    fn created_at_normalized_year_must_stay_four_digits() {
+        let (_d, p) = partition();
+        for (id, ts) in [
+            (E1, "9999-12-31T23:59:59-01:00"), // UTC year 10000
+            (E2, "0000-01-01T00:00:00+01:00"), // UTC year -1
+        ] {
+            let mut ev = NewEvent::new(id, EventClass::Chat, "x");
+            ev.created_at = Some(ts.into());
+            let err = p.bus().append(&ev).unwrap_err();
+            assert!(
+                matches!(err, StoreError::InvalidTimestamp(_)),
+                "{ts} must refuse as InvalidTimestamp: {err}"
+            );
+        }
+        assert_eq!(p.bus().count().unwrap(), 0, "refusals write nothing");
+        // Offsets landing just inside each boundary still accept.
+        let mut hi = NewEvent::new(E1, EventClass::Chat, "hi");
+        hi.created_at = Some("9999-12-31T23:59:59+01:00".into());
+        let ev = p.bus().append(&hi).unwrap();
+        assert_eq!(ev.created_at, "9999-12-31T22:59:59+00:00");
+        assert!(chrono::DateTime::parse_from_rfc3339(&ev.created_at).is_ok());
+        let mut lo = NewEvent::new(E2, EventClass::Chat, "lo");
+        lo.created_at = Some("0000-01-01T00:00:00-01:00".into());
+        let ev = p.bus().append(&lo).unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(&ev.created_at).is_ok());
+    }
+
+    // Fresh-review (3): plain create derives its source identity
+    // from the designated directory under the same rules as plain
+    // open — a partition created at brains/team/space with
+    // manifest name `space` stamps `team/space` on BOTH the
+    // creation handle and a reopened one, so the same tagged
+    // append keeps the same routing rows.
+    #[test]
+    fn plain_create_source_identity_agrees_with_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("brains").join("team").join("space");
+        let created = Partition::create(&path, &manifest()).unwrap();
+        assert_eq!(created.source_name().unwrap().as_str(), "team/space");
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "on creation");
+        ev.tags = vec!["space".into(), "team/space".into(), "other-brain".into()];
+        let on_create = created.bus().append(&ev).unwrap();
+        assert_eq!(on_create.tags, ["other-brain", "space"]);
+        drop(created);
+
+        let reopened = Partition::open(&path).unwrap();
+        assert_eq!(reopened.source_name().unwrap().as_str(), "team/space");
+        let mut ev = NewEvent::new(E2, EventClass::Chat, "on reopen");
+        ev.tags = vec!["space".into(), "team/space".into(), "other-brain".into()];
+        let on_reopen = reopened.bus().append(&ev).unwrap();
+        assert_eq!(on_reopen.tags, on_create.tags);
+    }
+
+    // Fresh-review (2): a leading `..` is a real component of the
+    // relative spelling: `../space` from a sibling of the
+    // partition is NOT the single-Normal-component exception.
+    // From a physical cwd outside any brains root it is untied
+    // (tagged refusal, untagged success, open_in recovery); from
+    // inside a real brains root whose tree still CONTAINS the
+    // destination it stays tied and binds exactly.
+    #[cfg(unix)]
+    #[test]
+    fn leading_parentdir_relative_open_is_not_single_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let p = Partition::create(&store.join("team").join("space"), &manifest()).unwrap();
+        drop(p);
+        std::fs::create_dir_all(store.join("team").join("sibling")).unwrap();
+        std::os::unix::fs::symlink(&store, dir.path().join("brains")).unwrap();
+        let tied = dir.path().join("real").join("brains");
+        let p = Partition::create(&tied.join("team").join("space"), &manifest()).unwrap();
+        drop(p);
+        std::fs::create_dir_all(tied.join("team").join("sibling")).unwrap();
+
+        let _lock = CWD_LOCK.lock().unwrap();
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+
+        std::env::set_current_dir(store.join("team").join("sibling")).unwrap();
+        let p = Partition::open(std::path::Path::new("../space")).unwrap();
+        let err = p.source_name().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::AmbiguousSourceName { .. } | StoreError::UntiedSourceName { .. }
+            ),
+            "../space must not bind the fallback `space`: {err}"
+        );
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "tagged via dotdot");
+        ev.tags = vec!["space".into(), "team/space".into(), "other-brain".into()];
+        assert!(p.bus().append(&ev).is_err(), "tagged append fails closed");
+        assert_eq!(p.bus().count().unwrap(), 0, "zero rows on refusal");
+        p.bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "untagged"))
+            .unwrap();
+        drop(p);
+
+        // open_in through the alias root recovers team/space.
+        let p = Partition::open_in(
+            &dir.path().join("brains"),
+            &dir.path().join("brains").join("team").join("space"),
+        )
+        .unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "team/space");
+        let mut ev = NewEvent::new(E2, EventClass::Chat, "recovered");
+        ev.tags = vec!["space".into(), "team/space".into(), "other-brain".into()];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+        drop(p);
+
+        // The tied twin: cwd inside a real brains root and the
+        // destination still inside that root binds team/space.
+        std::env::set_current_dir(tied.join("team").join("sibling")).unwrap();
+        let p = Partition::open(std::path::Path::new("../space")).unwrap();
+        assert_eq!(p.source_name().unwrap().as_str(), "team/space");
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "tied dotdot");
+        ev.tags = vec!["space".into(), "team/space".into(), "other-brain".into()];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+    }
+
+    // Fresh-review (4): open_in/create_in anchor their relative
+    // paths ONCE and retain the anchored directory: a later cwd
+    // change cannot redirect lance_dir() away from the partition
+    // whose SQLite side is open.
+    #[test]
+    fn known_root_relative_paths_retain_the_anchored_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("elsewhere")).unwrap();
+
+        let _lock = CWD_LOCK.lock().unwrap();
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(dir.path()).unwrap();
+
+        let created = Partition::create_in(std::path::Path::new("brains"), &manifest()).unwrap();
+        assert_eq!(created.source_name().unwrap().as_str(), "space");
+        let created_dir = created.dir().to_path_buf();
+        let created_lance = created.lance_dir();
+        assert!(
+            created_dir.is_absolute(),
+            "creation retains the anchored directory: {}",
+            created_dir.display()
+        );
+        assert_eq!(
+            std::fs::canonicalize(&created_dir).unwrap(),
+            std::fs::canonicalize(dir.path().join("brains").join("space")).unwrap()
+        );
+        std::env::set_current_dir(dir.path().join("elsewhere")).unwrap();
+        assert_eq!(
+            created.lance_dir(),
+            created_lance,
+            "cwd cannot redirect lance"
+        );
+        created
+            .bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "anchored"))
+            .unwrap();
+        drop(created);
+
+        std::env::set_current_dir(dir.path()).unwrap();
+        let opened = Partition::open_in(
+            std::path::Path::new("brains"),
+            std::path::Path::new("brains/space"),
+        )
+        .unwrap();
+        assert_eq!(
+            opened.bus().count().unwrap(),
+            1,
+            "the checked partition opened"
+        );
+        let opened_lance = opened.lance_dir();
+        std::env::set_current_dir(dir.path().join("elsewhere")).unwrap();
+        assert_eq!(opened.lance_dir(), opened_lance);
+        assert_eq!(
+            std::fs::canonicalize(opened.dir()).unwrap(),
+            std::fs::canonicalize(dir.path().join("brains").join("space")).unwrap()
+        );
     }
 }

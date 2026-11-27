@@ -12,6 +12,7 @@ pub mod error;
 pub mod knowledge;
 pub mod ledger;
 pub mod partition;
+pub mod registry;
 pub mod schema;
 
 use std::path::{Path, PathBuf};
@@ -30,6 +31,10 @@ pub use ledger::{Item, ItemDetail, ItemFilter, ItemUpdate, Ledger, NewItem};
 pub use partition::{
     Backlink, Edge, Manifest, Outcome, Partition, QueryResult, RebuildStats, ShadowEntry,
     VersionMeta,
+};
+pub use registry::{
+    AgentRow, AttachmentState, PresenceEvent, PruneReport, RegisterAgent, Registry,
+    RestoredSession, SessionState, TOMBSTONE_RETENTION,
 };
 
 pub use brain_core::{BrainName, HostOrigin, NameSpec, Pointer};
@@ -51,6 +56,12 @@ impl BraindHome {
 
     pub fn catalog_path(&self) -> PathBuf {
         self.root.join("catalog.sqlite")
+    }
+
+    /// The durable agent registry's own file — authoritative session
+    /// state, deliberately NOT a knowledge partition.
+    pub fn registry_path(&self) -> PathBuf {
+        self.root.join("registry.sqlite")
     }
 
     pub fn lock_path(&self) -> PathBuf {
@@ -112,6 +123,10 @@ mod tests {
     fn home_paths() {
         let home = BraindHome::new("/tmp/x");
         assert_eq!(home.catalog_path(), PathBuf::from("/tmp/x/catalog.sqlite"));
+        assert_eq!(
+            home.registry_path(),
+            PathBuf::from("/tmp/x/registry.sqlite")
+        );
         assert_eq!(
             home.brain_dir(&BrainName::parse("alpha").unwrap()),
             PathBuf::from("/tmp/x/brains/alpha")

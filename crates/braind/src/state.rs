@@ -189,6 +189,24 @@ fn session_from_restored(r: &RestoredSession) -> Session {
     s
 }
 
+fn stored_state(id: &str, s: &Session, updated_at: DateTime<Utc>) -> brain_store::SessionState {
+    brain_store::SessionState {
+        session_id: id.to_string(),
+        attachments: s
+            .attachments
+            .iter()
+            .map(|a| AttachmentState {
+                spec: a.spec.clone(),
+                window: a.window,
+            })
+            .collect(),
+        write_target: s.write_target.clone(),
+        subscriptions: s.subscriptions.clone(),
+        cursor_blob: s.cursor_blob.clone(),
+        updated_at,
+    }
+}
+
 pub struct AppState {
     pub home: BraindHome,
     pub config: Config,
@@ -444,15 +462,23 @@ impl AppState {
         // In-flight operations on already-shared Arc handles fail benignly
         // (POSIX keeps their open fds valid until dropped).
         let mut open = self.open.write().await;
-        open.remove(name);
+        // The cached handle STAYS in the map until the delete has
+        // fully succeeded (it is removed at the bottom): dropping it
+        // up front let a later open allocate a SECOND writer mutex
+        // for the surviving partition while an in-flight caller
+        // still held the first handle.
         // Detach it from every session so a stale default scope can't
         // resurrect the name. Prefix subscriptions stay: they cover
-        // whatever exists, and this no longer does. The durable clear
-        // commits BEFORE the in-memory publish and BEFORE any file is
-        // removed — a persist failure aborts the delete with the
-        // partition intact, so the caller can simply retry (R2).
+        // whatever exists, and this no longer does. ALL durable
+        // clears — live and retained — commit in ONE registry
+        // transaction BEFORE any in-memory publish and BEFORE any
+        // file is removed: a persist failure anywhere aborts the
+        // delete with every scope intact, so the caller can simply
+        // retry (R2).
         {
             let mut sessions = self.sessions.lock().unwrap();
+            let mut batch: Vec<brain_store::SessionState> = Vec::new();
+            let mut live_updates: Vec<(String, Session)> = Vec::new();
             let ids: Vec<String> = sessions.keys().cloned().collect();
             for id in &ids {
                 let mut proposed = sessions[id].clone();
@@ -467,15 +493,15 @@ impl AppState {
                     // Not session activity: keep the stored activity
                     // time and skip the agent heartbeat.
                     let updated_at = proposed.last_heartbeat_at.unwrap_or_else(Utc::now);
-                    self.persist(id, &proposed, updated_at, false)?;
-                    sessions.insert(id.clone(), proposed);
+                    batch.push(stored_state(id, &proposed, updated_at));
+                    live_updates.push((id.clone(), proposed));
                 }
             }
             // Retained rows too: a session past the TTL is absent from
             // memory but its registry row still names this brain, and
             // a later TTL raise would rehydrate the deleted target.
-            // Live ids are already cleared above; this sweep is
-            // idempotent, so a failed delete retries cleanly. Cursor,
+            // Live ids are handled above; this sweep is idempotent,
+            // so a failed delete retries cleanly. Cursor,
             // subscriptions, prefixes, and the activity timestamp are
             // preserved verbatim.
             for restored in self.registry.restore_all()? {
@@ -492,8 +518,12 @@ impl AppState {
                     st.write_target = None;
                 }
                 if (st.attachments.len(), st.write_target.clone()) != before {
-                    self.registry.upsert_state(&st)?;
+                    batch.push(st);
                 }
+            }
+            self.registry.upsert_states(&batch)?;
+            for (id, proposed) in live_updates {
+                sessions.insert(id, proposed);
             }
         }
         for f in [
@@ -517,6 +547,9 @@ impl AppState {
             std::fs::remove_dir(&dir)?;
         }
         self.catalog.rescan(&self.home.brains_dir())?;
+        // Only now drop the cached handle (see the top of this fn):
+        // every fallible step above left it in place.
+        open.remove(name);
         drop(open);
         Ok(())
     }
@@ -562,6 +595,13 @@ impl AppState {
             Ok(()) => {
                 sessions.insert(id.to_string(), proposed.clone());
                 proposed
+            }
+            // The agent was ended after this session was cached: the
+            // scope is dead, not merely stale — evict it so the id
+            // reports Expired (not Live) until re-registration.
+            Err(StoreError::SessionEnded(_)) => {
+                sessions.remove(id);
+                Session::default()
             }
             Err(e) => {
                 tracing::error!(session = %id, error = %e, "session touch write-through failed");
@@ -619,7 +659,16 @@ impl AppState {
         let activity = next_activity(proposed.last_heartbeat_at, now);
         proposed.last_seen = Some(Instant::now());
         proposed.last_heartbeat_at = Some(activity);
-        self.persist(id, &proposed, activity, true)?;
+        match self.persist(id, &proposed, activity, true) {
+            Ok(()) => {}
+            // Ended after caching: evict so the id stops reporting
+            // Live and no zombie scope is acknowledged.
+            Err(e @ StoreError::SessionEnded(_)) => {
+                sessions.remove(id);
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        }
         sessions.insert(id.to_string(), proposed.clone());
         Ok(proposed)
     }
@@ -656,9 +705,11 @@ impl AppState {
     /// clone is published or returned and no stale clone can
     /// overwrite a newer row. Failures PROPAGATE: scope mutations
     /// refuse rather than acknowledge a target a restart would undo.
-    /// The heartbeat goes first — if the state upsert then fails,
-    /// only activity advanced durably, never a scope the caller
-    /// could not publish.
+    /// With `heartbeat`, the agent heartbeat + presence event +
+    /// scope commit as ONE registry transaction (`commit_session`)
+    /// and an ended agent refuses — a split commit could strand a
+    /// fresh heartbeat over the old scope and revive an expired
+    /// session's target on restart.
     fn persist(
         &self,
         id: &str,
@@ -666,29 +717,21 @@ impl AppState {
         updated_at: DateTime<Utc>,
         heartbeat: bool,
     ) -> Result<(), StoreError> {
+        let stored = stored_state(id, s, updated_at);
         if heartbeat {
-            if let Some(agent) = &s.agent_id {
-                // Ok(false) (unknown/ended agent) is not an error:
-                // the session_state row below is the durable scope.
-                self.registry.heartbeat(agent, updated_at)?;
-            }
+            self.registry.commit_session(&stored, s.agent_id.as_deref())
+        } else {
+            self.registry.upsert_state(&stored)
         }
-        let stored = brain_store::SessionState {
-            session_id: id.to_string(),
-            attachments: s
-                .attachments
-                .iter()
-                .map(|a| AttachmentState {
-                    spec: a.spec.clone(),
-                    window: a.window,
-                })
-                .collect(),
-            write_target: s.write_target.clone(),
-            subscriptions: s.subscriptions.clone(),
-            cursor_blob: s.cursor_blob.clone(),
-            updated_at,
-        };
-        self.registry.upsert_state(&stored)
+    }
+
+    /// Is this partition currently open or present on disk? The
+    /// attach commit uses it to tell an observed exact target
+    /// (revalidate at persist time) from an initially absent,
+    /// prefix-covered future target (bind now, usable once created).
+    pub async fn partition_exists(&self, name: &BrainName) -> bool {
+        self.open.read().await.contains_key(name)
+            || self.home.brain_dir(name).join(STATE_DB).is_file()
     }
 
     /// Expired vs never-seen vs live, against the retained registry
@@ -703,6 +746,18 @@ impl AppState {
         let mut sessions = self.sessions.lock().unwrap();
         self.expire_locked(&mut sessions, Utc::now());
         if sessions.contains_key(id) {
+            // A session cached before its agent was ended must not
+            // keep reporting Live off the stale memory entry alone.
+            if let Some(restored) = self.registry.restore(id)? {
+                if restored
+                    .agent
+                    .as_ref()
+                    .is_some_and(|a| a.ended_at.is_some())
+                {
+                    sessions.remove(id);
+                    return Ok(RestoreStatus::Expired);
+                }
+            }
             return Ok(RestoreStatus::Live);
         }
         match self.registry.restore(id)? {
@@ -1298,6 +1353,264 @@ mod tests {
             RestoreStatus::NeverSeen
         );
         assert!(st.session("sess-race").write_target.is_none());
+    }
+
+    /// Fault injection for ONE session's row only: a retained-row
+    /// failure lands AFTER a live clear in a row-at-a-time delete.
+    fn fail_state_writes_for(home: &std::path::Path, session: &str, on: bool) {
+        let conn = rusqlite::Connection::open(home.join("registry.sqlite")).unwrap();
+        if on {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER fail_one_ins BEFORE INSERT ON session_state \
+                 WHEN NEW.session_id = '{session}' \
+                 BEGIN SELECT RAISE(ABORT, 'injected persist failure'); END; \
+                 CREATE TRIGGER fail_one_upd BEFORE UPDATE ON session_state \
+                 WHEN NEW.session_id = '{session}' \
+                 BEGIN SELECT RAISE(ABORT, 'injected persist failure'); END;"
+            ))
+            .unwrap();
+        } else {
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS fail_one_ins; DROP TRIGGER IF EXISTS fail_one_upd;",
+            )
+            .unwrap();
+        }
+    }
+
+    // (1) Registered rebuild is atomic: if the scope upsert aborts,
+    // the heartbeat + presence event must roll back with it — a
+    // fresh heartbeat over the OLD scope would revive the expired
+    // session's target on reopen.
+    #[test]
+    fn registered_expired_failed_rebuild_stays_expired() {
+        let home = tempfile::tempdir().unwrap();
+        let old = Utc::now() - chrono::Duration::hours(25);
+        let agent = {
+            let reg = Registry::open(&home.path().join("registry.sqlite")).unwrap();
+            let agent = reg
+                .register(
+                    &RegisterAgent {
+                        session_id: "sess-reg".into(),
+                        ..Default::default()
+                    },
+                    old,
+                )
+                .unwrap();
+            reg.upsert_state(&StoredState {
+                session_id: "sess-reg".into(),
+                attachments: vec![AttachmentState {
+                    spec: NameSpec::parse("plan/foo").unwrap(),
+                    window: None,
+                }],
+                write_target: Some(BrainName::parse("plan/foo").unwrap()),
+                subscriptions: vec![],
+                cursor_blob: Some(vec![9]),
+                updated_at: old,
+            })
+            .unwrap();
+            agent
+        };
+        {
+            let st = open_state(home.path());
+            assert_eq!(
+                st.restore_status("sess-reg").unwrap(),
+                RestoreStatus::Expired
+            );
+            let events_before = st.registry.presence_events(&agent).unwrap().len();
+            fail_state_writes(home.path(), true);
+            let err = st.update_session("sess-reg", |s| {
+                s.attachments.push(Attachment {
+                    spec: NameSpec::parse("toolbox").unwrap(),
+                    window: None,
+                });
+                s.write_target = Some(BrainName::parse("toolbox").unwrap());
+            });
+            assert!(err.is_err(), "aborted scope write must refuse: {err:?}");
+            fail_state_writes(home.path(), false);
+            let restored = st.registry.restore("sess-reg").unwrap().unwrap();
+            assert!(
+                restored.agent.unwrap().last_heartbeat_at
+                    < Utc::now() - chrono::Duration::hours(24),
+                "heartbeat must roll back with the aborted scope"
+            );
+            assert_eq!(
+                st.registry.presence_events(&agent).unwrap().len(),
+                events_before,
+                "presence event must roll back with the aborted scope"
+            );
+        }
+        let st = open_state(home.path());
+        assert_eq!(
+            st.restore_status("sess-reg").unwrap(),
+            RestoreStatus::Expired,
+            "failed rebuild must not revive the expired write target"
+        );
+        let s = st.session("sess-reg");
+        assert!(s.attachments.is_empty() && s.write_target.is_none());
+    }
+
+    // (4) A session cached BEFORE `Registry::end` refuses an
+    // ordinary scope commit afterwards; explicit re-registration
+    // is the resume path.
+    #[test]
+    fn cached_ended_session_refuses_ordinary_attach_until_reregister() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let agent = st
+            .registry
+            .register(
+                &RegisterAgent {
+                    session_id: "sess-cached".into(),
+                    ..Default::default()
+                },
+                Utc::now(),
+            )
+            .unwrap();
+        st.update_session("sess-cached", |s| {
+            s.attachments.push(Attachment {
+                spec: NameSpec::parse("toolbox").unwrap(),
+                window: None,
+            });
+            s.write_target = Some(BrainName::parse("toolbox").unwrap());
+            s.cursor_blob = Some(vec![1]);
+        })
+        .unwrap();
+        assert_eq!(
+            st.restore_status("sess-cached").unwrap(),
+            RestoreStatus::Live
+        );
+        st.registry.end(&agent, Utc::now()).unwrap();
+        let err = st.update_session("sess-cached", |s| {
+            s.attachments.push(Attachment {
+                spec: NameSpec::parse("plan/foo").unwrap(),
+                window: None,
+            });
+        });
+        assert!(
+            matches!(err, Err(StoreError::SessionEnded(_))),
+            "cached ended id must refuse ordinary attach: {err:?}"
+        );
+        assert_eq!(
+            st.restore_status("sess-cached").unwrap(),
+            RestoreStatus::Expired
+        );
+        assert!(st.session("sess-cached").write_target.is_none());
+        let row = st
+            .registry
+            .restore("sess-cached")
+            .unwrap()
+            .unwrap()
+            .state
+            .unwrap();
+        assert_eq!(row.attachments.len(), 1, "no zombie scope acknowledged");
+        drop(st);
+        let st = open_state(home.path());
+        assert_eq!(
+            st.restore_status("sess-cached").unwrap(),
+            RestoreStatus::Expired
+        );
+        st.registry
+            .register(
+                &RegisterAgent {
+                    session_id: "sess-cached".into(),
+                    ..Default::default()
+                },
+                Utc::now(),
+            )
+            .unwrap();
+        let s = st
+            .update_session("sess-cached", |s| {
+                s.attachments.push(Attachment {
+                    spec: NameSpec::parse("toolbox").unwrap(),
+                    window: None,
+                });
+                s.write_target = Some(BrainName::parse("toolbox").unwrap());
+            })
+            .unwrap();
+        assert_eq!(s.attachments.len(), 1, "rebuild clears the old scope");
+        assert_eq!(s.cursor_blob.as_deref(), Some(&[1u8][..]));
+        assert_eq!(
+            st.restore_status("sess-cached").unwrap(),
+            RestoreStatus::Live
+        );
+    }
+
+    // (2) A failed delete keeps the cached handle: an in-flight
+    // holder and the next lookup must share ONE writer mutex.
+    #[tokio::test]
+    async fn failed_delete_retains_cached_handle_pointer() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let doomed = BrainName::parse("doomed").unwrap();
+        st.create_brain(&doomed, "x").await.unwrap();
+        let held = st.brain(&doomed).await.unwrap();
+        st.update_session("sess-a", |s| {
+            s.attachments.push(Attachment {
+                spec: NameSpec::Exact(doomed.clone()),
+                window: None,
+            });
+            s.write_target = Some(doomed.clone());
+        })
+        .unwrap();
+        fail_state_writes(home.path(), true);
+        assert!(st.delete_brain(&doomed).await.is_err());
+        fail_state_writes(home.path(), false);
+        let next = st.brain(&doomed).await.unwrap();
+        assert!(
+            Arc::ptr_eq(&held, &next),
+            "failed delete must not split the partition's writer lock"
+        );
+        st.delete_brain(&doomed).await.unwrap();
+        assert!(st.brain(&doomed).await.is_err());
+    }
+
+    // (3) Delete clears are all-or-nothing: a failure on a RETAINED
+    // row must not leave a live session durably detached.
+    #[tokio::test]
+    async fn failed_delete_on_retained_row_leaves_live_and_retained_intact() {
+        let home = tempfile::tempdir().unwrap();
+        let old = Utc::now() - chrono::Duration::hours(25);
+        let doomed = BrainName::parse("doomed").unwrap();
+        seed_state(
+            home.path(),
+            StoredState {
+                session_id: "sess-retained".into(),
+                attachments: vec![AttachmentState {
+                    spec: NameSpec::parse("doomed").unwrap(),
+                    window: None,
+                }],
+                write_target: Some(doomed.clone()),
+                subscriptions: vec![],
+                cursor_blob: Some(vec![1, 2]),
+                updated_at: old,
+            },
+        );
+        let st = open_state(home.path());
+        st.create_brain(&doomed, "x").await.unwrap();
+        st.update_session("sess-live", |s| {
+            s.attachments.push(Attachment {
+                spec: NameSpec::Exact(doomed.clone()),
+                window: None,
+            });
+            s.write_target = Some(doomed.clone());
+        })
+        .unwrap();
+        fail_state_writes_for(home.path(), "sess-retained", true);
+        assert!(st.delete_brain(&doomed).await.is_err());
+        fail_state_writes_for(home.path(), "sess-retained", false);
+        assert_eq!(
+            st.session("sess-live").write_target,
+            Some(doomed.clone()),
+            "refused delete must not publish the live clear"
+        );
+        for id in ["sess-live", "sess-retained"] {
+            let row = st.registry.restore(id).unwrap().unwrap().state.unwrap();
+            assert_eq!(row.write_target, Some(doomed.clone()), "{id}");
+            assert_eq!(row.attachments.len(), 1, "{id}");
+        }
+        assert!(home.path().join("brains/doomed/state.sqlite").is_file());
+        st.delete_brain(&doomed).await.unwrap();
+        assert_eq!(st.session("sess-live").write_target, None);
     }
 
     #[test]

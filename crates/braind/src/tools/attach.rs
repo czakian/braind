@@ -151,8 +151,13 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
         .as_deref()
         .map(|w| parse_name(state, w))
         .transpose()?;
+    let mut write_was_exact = false;
     if let Some(w) = &write {
         let current = state.session(session_id);
+        write_was_exact = current
+            .attachments
+            .iter()
+            .any(|a| matches!(&a.spec, NameSpec::Exact(n) if n == w));
         if !specs.iter().any(|sp| sp.covers(w)) && !current.covers(w) {
             return Err(write_target_refusal(w));
         }
@@ -219,10 +224,16 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
     // Explicit `write` wins; the auto-attach cwd default is conditional on
     // the write target being unset AT THIS INSTANT — deciding it from an
     // earlier snapshot let a concurrent explicit choice be clobbered.
-    // The commit revalidates every exact brain (and the write target)
-    // at persist time under the lock delete holds, so a brain deleted
-    // between the opens above and here refuses instead of persisting
-    // a stale target; the durable commit precedes the ack below.
+    // The commit revalidates every exact brain at persist time
+    // under the lock delete holds, so a brain deleted between the
+    // opens above and here refuses instead of persisting a stale
+    // target; the durable commit precedes the ack below. The write
+    // target joins that revalidation only when it was OBSERVED
+    // during this attach — an exact attachment (new or prior) or a
+    // partition that exists now. A target covered solely by a
+    // prefix that does not exist yet is a future target: it binds
+    // now (legacy behavior) and becomes usable once the partition
+    // is created, so requiring it would refuse an empty prefix.
     let mut require: Vec<BrainName> = specs
         .iter()
         .filter_map(|sp| match sp {
@@ -231,7 +242,7 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
         })
         .collect();
     if let Some(w) = &write {
-        if !require.contains(w) {
+        if !require.contains(w) && (write_was_exact || state.partition_exists(w).await) {
             require.push(w.clone());
         }
     }

@@ -400,6 +400,33 @@ fn state_by_session(conn: &Connection, session_id: &str) -> Result<Option<Sessio
     }))
 }
 
+fn upsert_state_on(conn: &Connection, state: &SessionState) -> Result<()> {
+    check_session_id(&state.session_id)?;
+    let attachments_json = encode_attachments(&state.attachments)?;
+    let subscriptions_json = serde_json::to_string(&state.subscriptions)
+        .map_err(|e| StoreError::InvalidDocument(format!("registry subscriptions_json: {e}")))?;
+    conn.execute(
+        "INSERT INTO session_state (session_id, attachments_json, write_target, \
+                                     subscriptions_json, cursor_blob, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(session_id) DO UPDATE SET \
+           attachments_json = excluded.attachments_json, \
+           write_target = excluded.write_target, \
+           subscriptions_json = excluded.subscriptions_json, \
+           cursor_blob = excluded.cursor_blob, \
+           updated_at = MAX(updated_at, excluded.updated_at)",
+        params![
+            state.session_id,
+            attachments_json,
+            state.write_target.as_ref().map(|n| n.as_str()),
+            subscriptions_json,
+            state.cursor_blob,
+            fmt_ts(state.updated_at),
+        ],
+    )?;
+    Ok(())
+}
+
 fn restored(conn: &Connection, session_id: &str) -> Result<Option<RestoredSession>> {
     let agent = agent_by_session(conn, session_id)?;
     let state = state_by_session(conn, session_id)?;
@@ -521,31 +548,61 @@ impl Registry {
     /// Write-through upsert of one session's durable state (full-row
     /// replace). The SQL row commits before this returns.
     pub fn upsert_state(&self, state: &SessionState) -> Result<()> {
-        check_session_id(&state.session_id)?;
-        let attachments_json = encode_attachments(&state.attachments)?;
-        let subscriptions_json = serde_json::to_string(&state.subscriptions).map_err(|e| {
-            StoreError::InvalidDocument(format!("registry subscriptions_json: {e}"))
-        })?;
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO session_state (session_id, attachments_json, write_target, \
-                                         subscriptions_json, cursor_blob, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-             ON CONFLICT(session_id) DO UPDATE SET \
-               attachments_json = excluded.attachments_json, \
-               write_target = excluded.write_target, \
-               subscriptions_json = excluded.subscriptions_json, \
-               cursor_blob = excluded.cursor_blob, \
-               updated_at = MAX(updated_at, excluded.updated_at)",
-            params![
-                state.session_id,
-                attachments_json,
-                state.write_target.as_ref().map(|n| n.as_str()),
-                subscriptions_json,
-                state.cursor_blob,
-                fmt_ts(state.updated_at),
-            ],
-        )?;
+        upsert_state_on(&conn, state)
+    }
+
+    /// Batch upsert of session states in ONE transaction: every row
+    /// commits or none does. The delete-brain sweep relies on this —
+    /// a failure on any affected row must not leave earlier rows
+    /// durably cleared while the delete itself is refused.
+    pub fn upsert_states(&self, states: &[SessionState]) -> Result<()> {
+        if states.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for state in states {
+            upsert_state_on(&tx, state)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomic registered-session commit: the agent heartbeat, its
+    /// presence event, and the session scope land in ONE transaction.
+    /// Splitting them let a failed (or crashed) scope write leave a
+    /// fresh heartbeat over the OLD scope, reviving an expired
+    /// session's write target on restart (activity is the max of
+    /// heartbeat and state write). An ended agent's session refuses
+    /// with `SessionEnded` — an ordinary scope commit never
+    /// resurrects it; re-register is the resume path. A legacy or
+    /// unknown agent (`agent_id` absent or no matching row) commits
+    /// the scope alone, exactly as the old heartbeat-then-upsert did
+    /// when `heartbeat` returned `Ok(false)`.
+    pub fn commit_session(&self, state: &SessionState, agent_id: Option<&str>) -> Result<()> {
+        check_session_id(&state.session_id)?;
+        let at = fmt_ts(state.updated_at);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(agent) = agent_by_session(&tx, &state.session_id)? {
+            if agent.ended_at.is_some() {
+                return Err(StoreError::SessionEnded(state.session_id.clone()));
+            }
+            if agent_id == Some(agent.agent_id.as_str()) {
+                tx.execute(
+                    "UPDATE agents SET last_heartbeat_at = MAX(last_heartbeat_at, ?1) \
+                     WHERE agent_id = ?2 AND ended_at IS NULL",
+                    params![at, agent.agent_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO presence_events (agent_id, at, kind) VALUES (?1, ?2, 'heartbeat')",
+                    params![agent.agent_id, at],
+                )?;
+            }
+        }
+        upsert_state_on(&tx, state)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -742,6 +799,106 @@ mod tests {
             persona: Some("personas:01EXAMPLE".into()),
             parent_agent_id: None,
         }
+    }
+
+    fn blank_state(session_id: &str, at: DateTime<Utc>) -> SessionState {
+        SessionState {
+            session_id: session_id.into(),
+            attachments: vec![AttachmentState {
+                spec: NameSpec::parse("toolbox").unwrap(),
+                window: None,
+            }],
+            write_target: Some(BrainName::parse("toolbox").unwrap()),
+            subscriptions: vec![],
+            cursor_blob: None,
+            updated_at: at,
+        }
+    }
+
+    /// Fault injection: session_state writes for one session abort
+    /// until the triggers are dropped.
+    fn fail_state_for(home: &Path, session: &str, on: bool) {
+        let conn = rusqlite::Connection::open(home.join("registry.sqlite")).unwrap();
+        if on {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER rf_ins BEFORE INSERT ON session_state \
+                 WHEN NEW.session_id = '{session}' \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END; \
+                 CREATE TRIGGER rf_upd BEFORE UPDATE ON session_state \
+                 WHEN NEW.session_id = '{session}' \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;"
+            ))
+            .unwrap();
+        } else {
+            conn.execute_batch("DROP TRIGGER IF EXISTS rf_ins; DROP TRIGGER IF EXISTS rf_upd;")
+                .unwrap();
+        }
+    }
+
+    // (1) commit_session is one transaction: an aborted scope write
+    // rolls back the heartbeat and its presence event too.
+    #[test]
+    fn registry_commit_session_heartbeat_and_scope_are_atomic() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let agent = reg.register(&labels("sess-a"), t(0)).unwrap();
+        let events_before = reg.presence_events(&agent).unwrap().len();
+        fail_state_for(home.path(), "sess-a", true);
+        let err = reg.commit_session(&blank_state("sess-a", t(5)), Some(&agent));
+        assert!(err.is_err(), "aborted scope must refuse: {err:?}");
+        fail_state_for(home.path(), "sess-a", false);
+        let row = &reg.roster_rows().unwrap()[0];
+        assert_eq!(row.last_heartbeat_at, t(0), "heartbeat must roll back");
+        assert_eq!(
+            reg.presence_events(&agent).unwrap().len(),
+            events_before,
+            "presence event must roll back"
+        );
+        assert!(reg.restore("sess-a").unwrap().unwrap().state.is_none());
+        // Unfailed, both halves land together.
+        reg.commit_session(&blank_state("sess-a", t(5)), Some(&agent))
+            .unwrap();
+        assert_eq!(reg.roster_rows().unwrap()[0].last_heartbeat_at, t(5));
+        assert!(reg.restore("sess-a").unwrap().unwrap().state.is_some());
+    }
+
+    // (4, store half) commit_session refuses an ended agent's
+    // session; no scope is written. A legacy session (no agent row)
+    // still commits its scope alone.
+    #[test]
+    fn registry_commit_session_refuses_ended_legacy_commits() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let agent = reg.register(&labels("sess-dead"), t(0)).unwrap();
+        reg.end(&agent, t(1)).unwrap();
+        let err = reg.commit_session(&blank_state("sess-dead", t(2)), Some(&agent));
+        assert!(matches!(err, Err(StoreError::SessionEnded(_))), "{err:?}");
+        assert!(reg.restore("sess-dead").unwrap().unwrap().state.is_none());
+        reg.register(&labels("sess-dead"), t(3)).unwrap();
+        reg.commit_session(&blank_state("sess-dead", t(3)), Some(&agent))
+            .unwrap();
+        reg.commit_session(&blank_state("sess-legacy", t(3)), None)
+            .unwrap();
+        assert!(reg.restore("sess-legacy").unwrap().unwrap().state.is_some());
+    }
+
+    // (3, store half) upsert_states is all-or-nothing across rows.
+    #[test]
+    fn registry_upsert_states_is_all_or_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        fail_state_for(home.path(), "sess-b", true);
+        let err = reg.upsert_states(&[blank_state("sess-a", t(1)), blank_state("sess-b", t(1))]);
+        assert!(err.is_err());
+        fail_state_for(home.path(), "sess-b", false);
+        assert!(
+            reg.restore("sess-a").unwrap().is_none(),
+            "earlier row must roll back with the failed one"
+        );
+        reg.upsert_states(&[blank_state("sess-a", t(1)), blank_state("sess-b", t(1))])
+            .unwrap();
+        assert!(reg.restore("sess-a").unwrap().is_some());
+        assert!(reg.restore("sess-b").unwrap().is_some());
     }
 
     // (a) Same cwd + persona, distinct session_ids -> distinct agents,

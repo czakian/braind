@@ -4137,6 +4137,69 @@ async fn restart_keeps_delete_cleared_write_target_cleared() {
     assert!(msg.contains("no write target"), "{msg}");
 }
 
+// (5) An EMPTY prefix subscription can bind a future write target:
+// the target need not exist at attach time, binds durably, and is
+// usable (bare learn) once the partition is created later. An
+// exact-named target is still observed/revalidated: a nonexistent
+// exact brain without create refuses.
+#[tokio::test]
+async fn prefix_covered_future_write_target_binds_then_learns() {
+    let h = harness();
+    let resp = call(
+        &h,
+        "sess-a",
+        "attach",
+        json!({ "brains": ["plan/"], "write": "plan/future" }),
+    )
+    .await;
+    assert_eq!(resp["attached"], json!(["plan/"]), "{resp}");
+    assert_eq!(resp["write"], "plan/future", "{resp}");
+
+    let msg = call_err(
+        &h,
+        "sess-c",
+        "attach",
+        json!({ "brains": ["ghost"], "write": "ghost" }),
+    )
+    .await;
+    assert!(!msg.is_empty(), "exact nonexistent target must refuse");
+
+    // The partition appears later (created by another session).
+    call(
+        &h,
+        "sess-b",
+        "attach",
+        json!({ "brains": ["plan/future"], "create": true, "write": "plan/future" }),
+    )
+    .await;
+
+    let la = call(
+        &h,
+        "sess-a",
+        "learn",
+        json!({ "title": "future fact", "body": "narwhal future content", "kind": "fact" }),
+    )
+    .await;
+    assert!(
+        la["ref"].as_str().unwrap().starts_with("plan/future:"),
+        "bare learn must land in the future target once created: {la}"
+    );
+
+    // The binding is durable across a restart.
+    let h = restart(h);
+    let lb = call(
+        &h,
+        "sess-a",
+        "learn",
+        json!({ "title": "future two", "body": "more future", "kind": "fact" }),
+    )
+    .await;
+    assert!(
+        lb["ref"].as_str().unwrap().starts_with("plan/future:"),
+        "{lb}"
+    );
+}
+
 // (c) A session idle past the TTL across a restart is NOT rehydrated
 // and is distinguishable from never-seen (the loud rebuild signal).
 #[tokio::test]

@@ -70,6 +70,7 @@ The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)), revised 2026-09-07:
 | Muse client: the nine skills + aliases, serena skill, braind-agent overlay, dev hooks; `brains` + `serena` MCP auto-registered by `install.sh` ([clients/muse/](clients/muse/)) | ✅ |
 | Reviewer skills for Claude Code, Codex, agy and Muse: one canonical `agent-review` skill (JSON request/result) with `codex-review` / `claude-review` / `gemini-review` / `muse-review` aliases, multi-turn headless runner, central config, `seeds/review` procedures (`install.sh --agents`; [clients/review/](clients/review/)) | ✅ |
 | Storage (SQLite + Lance), catalog, thin daemon runtime, plan ledger, collections + read-only SQL, view descriptors | ✅ v1 |
+| Shared global instructions: repo-root `AGENTS.md` installed to `~/.agents/AGENTS.md` on every `install.sh` run and symlinked into Muse/Claude Code (`~/.claude/CLAUDE.md`), Codex (`~/.codex/AGENTS.md`) and agy (`~/.gemini/config/AGENTS.md`) ([clients/agents/](clients/agents/)) | ✅ |
 | CLI: `braind migrate` (v0 import), `braind reembed`, `braind corpus import`; `install.sh`; `seeds/braind` procedures | ✅ v1 (P6) |
 | Client cutover: the nine skills, plugin pointed at the v1 daemon | 🔜 P7 |
 
@@ -93,7 +94,17 @@ the f16 codec), `brain-store` (partitions + catalog), `brain-search`
 (the daemon and its CLI), `brain-evals` (eval harness).
 
 Install (systemd user unit; refuses to replace anything it did not
-install): `./install.sh --help`. Side by side with another daemon:
+install): `./install.sh --help`. Every install run also installs the
+repo-root `AGENTS.md` (the shared global agent instructions, under
+version control) to `~/.agents/AGENTS.md` and symlinks it into
+`~/.claude/CLAUDE.md` (Muse + Claude Code), `~/.codex/AGENTS.md`
+(Codex) and `~/.gemini/config/AGENTS.md` (agy) via
+[clients/agents/install.sh](clients/agents/install.sh): digest-safe
+(an unmanaged or hand-edited file is refused unless `--replace`, with
+a once-only `AGENTS.md.bak-braind` backup), `--dry-run` writes
+nothing, and `clients/agents/install.sh --uninstall` removes only
+the links (and a pristine stable copy) it owns. To change the global
+instructions, edit the repo `AGENTS.md` and rerun an install. Side by side with another daemon:
 `./install.sh --name braind-v1 --home ~/.braind-v1 --port 27247 --start --seed`.
 Import v0 brains: `braind migrate --from ~/.braind --dry-run` to plan, then
 without `--dry-run` with the daemon stopped.

@@ -21,6 +21,9 @@
 # the `brains` stdio bridge and the `serena` MCP server are added to its
 # user settings (idempotent; a conflicting entry is refused unless
 # --replace). The Muse skills themselves install via clients/muse/install.sh.
+# The repo-root AGENTS.md is installed on EVERY run (not behind --agents):
+# ~/.agents/AGENTS.md plus symlinks for Muse/Claude, Codex and agy —
+# clients/agents/install.sh (digest-safe; honours --dry-run/--replace).
 #     --replace       allow replacing a binary / unit / port this script did not install
 #     --dry-run       print the plan; change nothing
 #
@@ -54,7 +57,7 @@ while [ $# -gt 0 ]; do
     --agents) AGENTS=1; shift ;;
     --replace) REPLACE=1; shift ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
     *) echo "install: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -156,6 +159,14 @@ if [ "$GPU" = auto ] && command -v nvcc >/dev/null && command -v nvidia-smi >/de
 fi
 say "plan: $NAME → $BIN/$NAME, home $HOME_DIR, port $PORT, features $FEATURES"
 [ "$DRY" = 1 ] && say "dry run — nothing will change"
+
+# --- global AGENTS.md: every run, before the build so a refusal (an
+# unmanaged instruction file) fails fast with nothing half-installed. Not
+# gated on --agents (that flag is the reviewer skills only).
+agents_args=()
+[ "$DRY" = 1 ] && agents_args+=(--dry-run)
+[ "$REPLACE" = 1 ] && agents_args+=(--replace)
+"$REPO_ROOT/clients/agents/install.sh" ${agents_args[@]+"${agents_args[@]}"}
 
 # --- build + install ----------------------------------------------------
 run cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p braind --features "$FEATURES"

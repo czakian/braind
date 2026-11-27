@@ -91,6 +91,9 @@ pub enum StoreError {
     #[error("session {0} has ended; re-register to resume it")]
     SessionEnded(String),
 
+    #[error("write target {0} is not attached to this session")]
+    WriteTargetNotCovered(String),
+
     #[error("invalid query: {0}")]
     InvalidQuery(String),
 

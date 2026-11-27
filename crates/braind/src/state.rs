@@ -664,7 +664,10 @@ impl AppState {
         id: &str,
         f: impl FnOnce(&mut Session),
     ) -> Result<Session, StoreError> {
-        self.update_session_inner(id, None, f)
+        self.update_session_inner(id, None, |s| {
+            f(s);
+            Ok(())
+        })
     }
 
     /// `update_session` with an optional registration committed in
@@ -682,11 +685,21 @@ impl AppState {
     /// transaction's assigned-or-resumed `agent_id` and its
     /// EFFECTIVE committed heartbeat (prior `ended_at` included),
     /// never an activity computed from the local clock alone.
+    ///
+    /// The mutation is FALLIBLE: an `Err` from `f` aborts the whole
+    /// update — on the labelled path it propagates out of the
+    /// register+scope build closure, so the registry transaction
+    /// rolls back before registration, scope persistence, or cache
+    /// publication; on the plain path it returns before persist and
+    /// publish. A refusal decided from the FINAL proposed scope
+    /// (e.g. write-target coverage against a rebuilt seed) therefore
+    /// leaves the durable row and the in-memory map exactly as they
+    /// were — never a refusal ack over a committed mutation.
     fn update_session_inner(
         &self,
         id: &str,
         register: Option<&RegisterAgent>,
-        f: impl FnOnce(&mut Session),
+        f: impl FnOnce(&mut Session) -> Result<(), StoreError>,
     ) -> Result<Session, StoreError> {
         let mut sessions = self.sessions.lock().unwrap();
         let now = Utc::now();
@@ -704,7 +717,7 @@ impl AppState {
                             (_, Some(restored)) => rebuild_seed(restored),
                             (_, None) => Session::default(),
                         };
-                        f(&mut proposed);
+                        f(&mut proposed)?;
                         let activity = next_activity(proposed.last_heartbeat_at, now);
                         proposed.last_seen = Some(Instant::now());
                         proposed.last_heartbeat_at = Some(activity);
@@ -720,7 +733,7 @@ impl AppState {
             Some(existing) => existing,
             None => self.seed_for_rebuild(id)?,
         };
-        f(&mut proposed);
+        f(&mut proposed)?;
         let activity = next_activity(proposed.last_heartbeat_at, now);
         proposed.last_seen = Some(Instant::now());
         proposed.last_heartbeat_at = Some(activity);
@@ -752,18 +765,24 @@ impl AppState {
         require: &[BrainName],
         f: impl FnOnce(&mut Session),
     ) -> Result<Session, StoreError> {
-        self.update_session_validated_with_registration(id, require, None, f)
-            .await
+        self.update_session_validated_with_registration(id, require, None, |s| {
+            f(s);
+            Ok(())
+        })
+        .await
     }
 
     /// `update_session_validated` carrying an optional registration
-    /// into the atomic register+scope commit (labelled attach).
+    /// into the atomic register+scope commit (labelled attach). The
+    /// mutation is fallible (see `update_session_inner`): an `Err`
+    /// aborts inside the transaction, before any registration,
+    /// scope write, or cache publication.
     pub async fn update_session_validated_with_registration(
         &self,
         id: &str,
         require: &[BrainName],
         register: Option<&RegisterAgent>,
-        f: impl FnOnce(&mut Session),
+        f: impl FnOnce(&mut Session) -> Result<(), StoreError>,
     ) -> Result<Session, StoreError> {
         let open = self.open.read().await;
         for name in require {
@@ -1332,6 +1351,7 @@ mod tests {
                     window: None,
                 });
                 s.write_target = Some(BrainName::parse("toolbox").unwrap());
+                Ok(())
             })
             .unwrap();
         assert_eq!(s.agent_id.as_deref(), Some(agent.as_str()));

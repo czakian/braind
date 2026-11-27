@@ -262,8 +262,7 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
         }
     }
     let has_agent = pending.is_some();
-    let mut union_ok = true;
-    let session = state
+    let committed = state
         .update_session_validated_with_registration(
             session_id,
             &require,
@@ -297,23 +296,35 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
                 }
                 match (&write, &cwd_brain) {
                     (Some(w), _) => {
-                        // Re-checked under the session lock: a detach racing in
-                        // between the pre-check and here must not slip through.
+                        // Re-checked against the FINAL proposed scope: a
+                        // detach racing in between the pre-check and here,
+                        // or an `end` that committed mid-request and made
+                        // the seed rebuild without the old scope, must not
+                        // slip through. Returning the error aborts INSIDE
+                        // the register+scope transaction — no registration,
+                        // no scope write, no cache publication — so the
+                        // refusal below leaves the session (ended or not)
+                        // exactly as it was.
                         if s.covers(w) {
                             s.write_target = Some(w.clone());
                         } else {
-                            union_ok = false;
+                            return Err(StoreError::WriteTargetNotCovered(w.to_string()));
                         }
                     }
                     (None, Some(b)) if s.write_target.is_none() => s.write_target = Some(b.clone()),
                     _ => {}
                 }
+                Ok(())
             },
         )
-        .await?;
-    if !union_ok {
-        return Err(write_target_refusal(write.as_ref().expect("checked")));
-    }
+        .await;
+    let session = match committed {
+        Ok(session) => session,
+        Err(StoreError::WriteTargetNotCovered(_)) => {
+            return Err(write_target_refusal(write.as_ref().expect("checked")));
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     // The agent echo appears ONLY when this call carried the intake:
     // a legacy no-agent attach returns exactly {attached, write}.
@@ -595,27 +606,50 @@ struct DeleteArgs {
 }
 
 #[cfg(test)]
-type AfterOpenPause = Option<(
+type AfterOpenPause = std::collections::BTreeMap<
     String,
-    tokio::sync::oneshot::Sender<()>,
-    tokio::sync::oneshot::Receiver<()>,
-)>;
+    (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ),
+>;
 
 #[cfg(test)]
-static AFTER_OPEN_PAUSE: std::sync::Mutex<AfterOpenPause> = std::sync::Mutex::new(None);
+static AFTER_OPEN_PAUSE: std::sync::Mutex<AfterOpenPause> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Install a one-shot pause for one session's next attach; returns
+/// (fires once that attach is paused, release to resume it). Pauses
+/// are keyed BY SESSION ID: installing or consuming one session's
+/// pause never overwrites or drops another's, so parallel tests
+/// driving different sessions cannot interfere (turn-6).
+#[cfg(test)]
+fn install_after_open_pause(
+    session_id: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (expanded_tx, expanded_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let prior = AFTER_OPEN_PAUSE
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string(), (expanded_tx, resume_rx));
+    assert!(
+        prior.is_none(),
+        "an after-open pause is already installed for {session_id}"
+    );
+    (expanded_rx, resume_tx)
+}
 
 /// One-shot test seam: pause one named session's attach after its
-/// opens, so a test can complete a delete before the commit.
+/// opens, so a test can complete a delete (or an `end`) before the
+/// commit. Removes ONLY the matching session's entry.
 #[cfg(test)]
 async fn run_after_open_pause(session_id: &str) {
-    let pair = {
-        let mut slot = AFTER_OPEN_PAUSE.lock().unwrap();
-        match slot.as_ref() {
-            Some((id, _, _)) if id == session_id => slot.take(),
-            _ => None,
-        }
-    };
-    if let Some((_, expanded, resume)) = pair {
+    let pair = AFTER_OPEN_PAUSE.lock().unwrap().remove(session_id);
+    if let Some((expanded, resume)) = pair {
         let _ = expanded.send(());
         let _ = resume.await;
     }
@@ -679,10 +713,7 @@ mod tests {
         );
 
         // Round 1: agent-only labelled attach, ended mid-request.
-        let (expanded_tx, expanded_rx) = tokio::sync::oneshot::channel();
-        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
-        *AFTER_OPEN_PAUSE.lock().unwrap() =
-            Some(("sess-end-race".to_string(), expanded_tx, resume_rx));
+        let (expanded_rx, resume_tx) = install_after_open_pause("sess-end-race");
         let st2 = st.clone();
         let task = tokio::spawn(async move {
             attach(
@@ -733,10 +764,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (expanded_tx, expanded_rx) = tokio::sync::oneshot::channel();
-        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
-        *AFTER_OPEN_PAUSE.lock().unwrap() =
-            Some(("sess-end-race".to_string(), expanded_tx, resume_rx));
+        let (expanded_rx, resume_tx) = install_after_open_pause("sess-end-race");
         let st2 = st.clone();
         let task = tokio::spawn(async move {
             attach(
@@ -760,6 +788,201 @@ mod tests {
         let s = st.session("sess-end-race");
         assert_eq!(s.write_target, Some(alpha.clone()));
         assert_eq!(s.cursor_blob.as_deref(), Some(&[9u8, 8, 7][..]));
+
+        // Round 3 (turn-6): a PARTIAL re-request — a new brain beta
+        // plus the OLD write target alpha. The pre-check accepts the
+        // cached alpha attachment, but the `end` that commits
+        // mid-request means the rebuilt seed no longer covers alpha.
+        // The coverage refusal must abort INSIDE the register+scope
+        // transaction: the ended row, prior scope and labels, and
+        // the register-event count all survive untouched (no resume).
+        let beta = BrainName::parse("beta").unwrap();
+        st.create_brain(&beta, "x").await.unwrap();
+        let (expanded_rx, resume_tx) = install_after_open_pause("sess-end-race");
+        let st2 = st.clone();
+        let task = tokio::spawn(async move {
+            attach(
+                &st2,
+                "sess-end-race",
+                json!({ "brains": ["beta"], "write": "alpha",
+                        "agent": { "harness": "muse3" } }),
+            )
+            .await
+        });
+        expanded_rx.await.expect("attach paused after opens");
+        st.registry.end(&agent_id, chrono::Utc::now()).unwrap();
+        let before = st
+            .registry
+            .restore("sess-end-race")
+            .unwrap()
+            .expect("durable row");
+        let before_agent = before.agent.clone().expect("agent row");
+        assert!(before_agent.ended_at.is_some(), "snapshot is ended");
+        let before_state = before.state.clone().expect("durable state");
+        let registers_before = st
+            .registry
+            .presence_events(&agent_id)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "register")
+            .count();
+        let _ = resume_tx.send(());
+        let err = task
+            .await
+            .unwrap()
+            .expect_err("uncovered write target must refuse");
+        assert!(
+            err.to_string()
+                .contains("write target alpha is not attached"),
+            "{err}"
+        );
+        let after = st
+            .registry
+            .restore("sess-end-race")
+            .unwrap()
+            .expect("durable row");
+        let after_agent = after.agent.expect("agent row");
+        assert_eq!(
+            after_agent.ended_at, before_agent.ended_at,
+            "refusal must not resume the ended agent"
+        );
+        assert_eq!(
+            after_agent.harness, before_agent.harness,
+            "refusal must not refresh the labels"
+        );
+        assert_eq!(
+            after_agent.last_heartbeat_at, before_agent.last_heartbeat_at,
+            "refusal must not freshen the heartbeat"
+        );
+        let after_state = after.state.expect("durable state");
+        assert_eq!(
+            after_state.attachments, before_state.attachments,
+            "refusal must not persist the new scope"
+        );
+        assert_eq!(after_state.write_target, before_state.write_target);
+        assert_eq!(after_state.cursor_blob, before_state.cursor_blob);
+        assert_eq!(
+            st.registry
+                .presence_events(&agent_id)
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "register")
+                .count(),
+            registers_before,
+            "refusal must not append a register event"
+        );
+        assert_eq!(
+            st.restore_status("sess-end-race").unwrap(),
+            crate::state::RestoreStatus::Expired,
+            "refused attach leaves the session ended, not live"
+        );
+
+        // Round 4: from that same ended state, explicitly
+        // re-requesting alpha + its write target still binds.
+        let resumed = attach(
+            &st,
+            "sess-end-race",
+            json!({ "brains": ["alpha"], "write": "alpha",
+                    "agent": { "harness": "muse3" } }),
+        )
+        .await
+        .expect("explicit re-request resumes");
+        assert_eq!(resumed["agent"]["agent_id"], agent_id);
+        assert_eq!(resumed["write"], "alpha");
+        assert_eq!(
+            resumed["attached"],
+            json!(["alpha"]),
+            "beta from the refused round never bound: {resumed}"
+        );
+        let s = st.session("sess-end-race");
+        assert_eq!(s.write_target, Some(alpha.clone()));
+        assert_eq!(s.cursor_blob.as_deref(), Some(&[9u8, 8, 7][..]));
+    }
+
+    // Turn-6 (2): two sessions' after-open pauses installed at the
+    // same time must coexist — installing the second must neither
+    // drop the first's sender nor steal its slot, and consuming one
+    // (or probing an unknown id) must not disturb the other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_open_pauses_coexist_across_sessions() {
+        let (a_expanded_rx, a_resume_tx) = install_after_open_pause("sess-pause-a");
+        let (b_expanded_rx, b_resume_tx) = install_after_open_pause("sess-pause-b");
+
+        let a_task = tokio::spawn(async { run_after_open_pause("sess-pause-a").await });
+        let b_task = tokio::spawn(async { run_after_open_pause("sess-pause-b").await });
+        a_expanded_rx
+            .await
+            .expect("first installed pause still fires after the second installs");
+        b_expanded_rx.await.expect("second pause fires");
+        // An unknown id is a no-op and removes nothing.
+        run_after_open_pause("sess-pause-unknown").await;
+        // Release in reverse install order; both complete.
+        let _ = b_resume_tx.send(());
+        let _ = a_resume_tx.send(());
+        b_task.await.unwrap();
+        a_task.await.unwrap();
+    }
+
+    // Turn-6 (1, non-labelled twin): the same fallible mutation
+    // guards the plain path — a detach that lands between the
+    // pre-check and the commit makes the write target uncovered,
+    // and the refusal must persist/publish NOTHING from the attach
+    // (the detach's own commit stands).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detach_during_unlabelled_attach_refusal_persists_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        st.create_brain(&BrainName::parse("alpha").unwrap(), "x")
+            .await
+            .unwrap();
+        st.create_brain(&BrainName::parse("beta").unwrap(), "x")
+            .await
+            .unwrap();
+        attach(
+            &st,
+            "sess-detach-race",
+            json!({ "brains": ["alpha"], "write": "alpha" }),
+        )
+        .await
+        .unwrap();
+
+        let (expanded_rx, resume_tx) = install_after_open_pause("sess-detach-race");
+        let st2 = st.clone();
+        let task = tokio::spawn(async move {
+            attach(
+                &st2,
+                "sess-detach-race",
+                json!({ "brains": ["beta"], "write": "alpha" }),
+            )
+            .await
+        });
+        expanded_rx.await.expect("attach paused after opens");
+        detach(&st, "sess-detach-race", json!({ "brains": ["alpha"] }))
+            .await
+            .unwrap();
+        let _ = resume_tx.send(());
+        let err = task
+            .await
+            .unwrap()
+            .expect_err("uncovered write target must refuse");
+        assert!(
+            err.to_string()
+                .contains("write target alpha is not attached"),
+            "{err}"
+        );
+        let s = st.session("sess-detach-race");
+        assert!(
+            s.attachments.is_empty() && s.write_target.is_none(),
+            "refused attach published nothing; detach stands: {s:?}"
+        );
+        let durable = st
+            .registry
+            .restore("sess-detach-race")
+            .unwrap()
+            .expect("durable row")
+            .state
+            .expect("durable state");
+        assert!(durable.attachments.is_empty() && durable.write_target.is_none());
     }
 
     // Turn-4 (3): prefix expansion opened the write target, then a
@@ -772,10 +995,7 @@ mod tests {
         let victim = BrainName::parse("plan/foo").unwrap();
         st.create_brain(&victim, "x").await.unwrap();
 
-        let (expanded_tx, expanded_rx) = tokio::sync::oneshot::channel();
-        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
-        *AFTER_OPEN_PAUSE.lock().unwrap() =
-            Some(("sess-prefix-race".to_string(), expanded_tx, resume_rx));
+        let (expanded_rx, resume_tx) = install_after_open_pause("sess-prefix-race");
 
         let st2 = st.clone();
         let task = tokio::spawn(async move {

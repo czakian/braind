@@ -517,6 +517,11 @@ impl Collections<'_> {
         // Grandfathered `events` collections (declared pre-v4) share a
         // pointer namespace with the bus: a document may never take a
         // live-or-archived event's key (the bus refuses the mirror).
+        // A successful legacy put CLAIMS the key durably in
+        // `bus_legacy_keys` (seeded at migration from the then-present
+        // documents): the citation spelling belongs to the document
+        // side forever, even across deletion, while recreating the
+        // document under its own claimed key stays allowed.
         if collection == EVENTS {
             if let Ok(canon) = crate::bus::canonical_event_id(key) {
                 let bus_row: Option<i64> = tx
@@ -533,6 +538,10 @@ impl Collections<'_> {
                     )));
                 }
             }
+            tx.execute(
+                "INSERT OR IGNORE INTO bus_legacy_keys (key) VALUES (?1)",
+                params![key],
+            )?;
         }
         tx.execute(
             "INSERT INTO documents (collection, key, body, created_at, updated_at)
@@ -560,6 +569,9 @@ impl Collections<'_> {
             .optional()?)
     }
 
+    /// Delete one document. Deliberately does NOT touch
+    /// `bus_legacy_keys`: deleting a grandfathered `events` document
+    /// removes the row, never its pointer ownership.
     pub fn delete(&self, collection: &str, key: &str) -> Result<bool> {
         self.p.check_writable()?;
         let conn = self.p.conn();

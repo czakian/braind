@@ -121,6 +121,20 @@ CREATE TABLE bus_outbox (
   published_event_id TEXT,
   published_at       TEXT
 );
+
+-- Pointer ownership is forever: a pre-v4 `events` collection's
+-- document keys already spell citations (`space:events:<key>`), so
+-- the bus must never take one over — not even after the document is
+-- deleted (the citation outlives the row). This table durably
+-- records every key a grandfathered `events` document has owned:
+-- seeded here from the documents present at migration (a fresh
+-- database has none), extended by `Collections::put`. Deleting a
+-- document never releases its key; recreating it is always allowed.
+CREATE TABLE bus_legacy_keys (
+  key TEXT PRIMARY KEY
+);
+INSERT OR IGNORE INTO bus_legacy_keys (key)
+  SELECT key FROM documents WHERE collection = 'events';
 "#;
 
 /// Per-brain state.sqlite: the exact plane plus derived indexes.
@@ -296,6 +310,26 @@ fn user_version(conn: &Connection) -> Result<i32> {
     Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// One-shot test seam (thread-local, mirroring registry.rs):
+    /// fires in `ensure` just after the initial `user_version` read,
+    /// so a test can deterministically interleave a second opener
+    /// between this opener's version read and its migration lock.
+    static AFTER_INITIAL_VERSION_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_after_initial_version_hook() {
+    // Release the borrow before firing: the hook re-enters `ensure`
+    // on this thread, which reaches this runner again.
+    let hook = AFTER_INITIAL_VERSION_HOOK.with(|h| h.borrow_mut().take());
+    if let Some(mut f) = hook {
+        f();
+    }
+}
+
 /// Shared version-and-ownership gate. Both the `user_version` and the
 /// `application_id` reads happen BEFORE any pragma, so a foreign database
 /// — uninitialized OR colliding on version — is refused untouched
@@ -335,6 +369,45 @@ const CATALOG_SPEC: DbSpec = DbSpec {
     stamp_manifest: false,
 };
 
+/// Run `f` inside a `BEGIN IMMEDIATE` transaction this call OWNS on
+/// the caller's borrowed connection: commit on success, ROLLBACK on
+/// any error, so a failure never strands an open transaction (and
+/// its partial schema / write lock) on the caller. The write lock
+/// also serializes concurrent openers: the loser blocks here, then
+/// rereads the version inside `f` and accepts the winner's commit.
+fn in_immediate_tx<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    match f(conn) {
+        Ok(value) => match conn.execute_batch("COMMIT") {
+            Ok(()) => Ok(value),
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e.into())
+            }
+        },
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn application_id(conn: &Connection) -> Result<i32> {
+    Ok(conn.query_row("PRAGMA application_id", [], |r| r.get(0))?)
+}
+
+/// The stepwise migration texts upgrading `found` to `supported`, or
+/// `None` when some step has no migration (refused, never reinterpreted).
+fn migration_steps<'a>(
+    migrations: &'a [Option<&'a str>],
+    found: i32,
+    supported: i32,
+) -> Option<Vec<&'a str>> {
+    (found..supported)
+        .map(|v| migrations.get((v - 1) as usize).copied().flatten())
+        .collect()
+}
+
 fn ensure(conn: &Connection, path: &str, spec: &DbSpec, create_if_empty: bool) -> Result<()> {
     let DbSpec {
         ddl: ddl_parts,
@@ -345,16 +418,10 @@ fn ensure(conn: &Connection, path: &str, spec: &DbSpec, create_if_empty: bool) -
     } = *spec;
     let ddl = ddl_parts.join("\n");
     let found = user_version(conn)?;
-    if found == 0 {
-        if !create_if_empty {
-            return Err(StoreError::NotAPartition(path.to_string()));
-        }
-        apply_pragmas(conn)?;
-        conn.execute_batch(&format!(
-            "BEGIN;\n{ddl}\nPRAGMA application_id = {app_id};\nPRAGMA user_version = {supported};\nCOMMIT;"
-        ))?;
-        return Ok(());
-    }
+    #[cfg(test)]
+    run_after_initial_version_hook();
+    // Pre-pragma gate on the initial read: refusals here leave a
+    // foreign or uncovered database completely untouched.
     if found > supported {
         return Err(StoreError::SchemaTooNew {
             path: path.to_string(),
@@ -362,40 +429,82 @@ fn ensure(conn: &Connection, path: &str, spec: &DbSpec, create_if_empty: bool) -
             supported,
         });
     }
-    let actual_app: i32 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-    if actual_app != app_id {
+    if found == 0 && !create_if_empty {
         return Err(StoreError::NotAPartition(path.to_string()));
     }
-    // An owned database behind the build with no migration covering the
-    // gap is refused loudly rather than reinterpreted; derived databases
-    // (the catalog) rebuild on this error, authoritative ones never do.
-    let steps: Option<Vec<&str>> = (found..supported)
-        .map(|v| migrations.get((v - 1) as usize).copied().flatten())
-        .collect();
-    let Some(steps) = steps else {
+    if found != 0 && application_id(conn)? != app_id {
+        return Err(StoreError::NotAPartition(path.to_string()));
+    }
+    if found == supported {
+        apply_pragmas(conn)?;
+        return Ok(());
+    }
+    // An owned database behind the build with no migration covering
+    // the gap is refused loudly rather than reinterpreted; derived
+    // databases (the catalog) rebuild on this error, authoritative
+    // ones never do.
+    if found != 0 && migration_steps(migrations, found, supported).is_none() {
         return Err(StoreError::SchemaBehind {
             path: path.to_string(),
             found,
             supported,
         });
-    };
-    apply_pragmas(conn)?;
-    for (v, step) in (found..supported).zip(steps) {
-        let manifest_stamp = if stamp_manifest {
-            format!(
-                "INSERT INTO manifest (key, value) VALUES ('schema_version', '{}') \
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;\n",
-                v + 1
-            )
-        } else {
-            String::new()
-        };
-        conn.execute_batch(&format!(
-            "BEGIN;\n{step}\n{manifest_stamp}PRAGMA application_id = {app_id};\nPRAGMA user_version = {};\nCOMMIT;",
-            v + 1
-        ))?;
     }
-    Ok(())
+    apply_pragmas(conn)?;
+    in_immediate_tx(conn, |conn| {
+        // Under the write lock, reread ownership and version: another
+        // opener may have completed the upgrade between our initial
+        // read and this lock. Accept its committed result; only a
+        // database genuinely still behind runs the steps (so
+        // conflicting objects at that version still refuse, and the
+        // owned transaction above rolls the refusal back whole).
+        let now = user_version(conn)?;
+        if now != 0 && application_id(conn)? != app_id {
+            return Err(StoreError::NotAPartition(path.to_string()));
+        }
+        if now == supported {
+            return Ok(());
+        }
+        if now > supported {
+            return Err(StoreError::SchemaTooNew {
+                path: path.to_string(),
+                found: now,
+                supported,
+            });
+        }
+        if now == 0 {
+            if !create_if_empty {
+                return Err(StoreError::NotAPartition(path.to_string()));
+            }
+            conn.execute_batch(&format!(
+                "{ddl}\nPRAGMA application_id = {app_id};\nPRAGMA user_version = {supported};"
+            ))?;
+            return Ok(());
+        }
+        let Some(steps) = migration_steps(migrations, now, supported) else {
+            return Err(StoreError::SchemaBehind {
+                path: path.to_string(),
+                found: now,
+                supported,
+            });
+        };
+        for (v, step) in (now..supported).zip(steps) {
+            let manifest_stamp = if stamp_manifest {
+                format!(
+                    "INSERT INTO manifest (key, value) VALUES ('schema_version', '{}') \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value;\n",
+                    v + 1
+                )
+            } else {
+                String::new()
+            };
+            conn.execute_batch(&format!(
+                "{step}\n{manifest_stamp}PRAGMA application_id = {app_id};\nPRAGMA user_version = {};",
+                v + 1
+            ))?;
+        }
+        Ok(())
+    })
 }
 
 /// Create-path initialization: builds the full schema on a fresh database.
@@ -470,21 +579,56 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(bus, 5);
+        assert_eq!(bus, 6);
+    }
+
+    fn schema_snapshot(conn: &Connection) -> Vec<(String, String, String)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT type, name, COALESCE(sql, '') FROM sqlite_master \
+                 ORDER BY type, name",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
     }
 
     // Review fix (5): a pre-existing bus object in a v3 database is
     // foreign to that schema — refuse, stay at v3, keep the ledger.
+    // Turn-2 (1): the refusal owns its transaction on the BORROWED
+    // connection — autocommit restored, the complete schema identical
+    // to its pre-call state, and a second connection writes at once.
     #[test]
     fn incompatible_preexisting_bus_object_refuses_at_v3() {
         let dir = tempfile::tempdir().unwrap();
         let (conn, path) = genuine_v3(dir.path());
         conn.execute_batch("CREATE TABLE bus_acks (junk TEXT);")
             .unwrap();
+        let before = schema_snapshot(&conn);
+        assert!(conn.is_autocommit());
         assert!(
             check_state(&conn, &path).is_err(),
             "must not stamp an incompatible partial schema v4"
         );
+        assert!(
+            conn.is_autocommit(),
+            "a failed migration must not strand its transaction on the caller"
+        );
+        assert_eq!(
+            schema_snapshot(&conn),
+            before,
+            "rollback leaves the complete pre-call schema, no partial bus tables"
+        );
+        let second = Connection::open(&path).unwrap();
+        second
+            .execute(
+                "INSERT INTO items (id, item_type, title, created_at, updated_at) \
+                 VALUES (2, 'task', 'second writer', '2026-01-01', '2026-01-01')",
+                [],
+            )
+            .expect("a second connection writes immediately after the refusal");
         assert_eq!(user_version(&conn).unwrap(), 3, "refusal leaves v3");
         let manifest: String = conn
             .query_row(
@@ -509,6 +653,57 @@ mod tests {
             junk_cols, 1,
             "the foreign object is untouched, not absorbed"
         );
+    }
+
+    // Turn-2 (1): fresh init has the same rollback-on-error ownership
+    // as migration — a conflicting pre-existing object in a version-0
+    // file refuses with no partial schema left on the borrowed
+    // connection and no lock held against a second writer.
+    #[test]
+    fn failed_fresh_init_rolls_back_on_the_borrowed_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE bus_outbox (junk TEXT);")
+            .unwrap();
+        let before = schema_snapshot(&conn);
+        let path_s = path.to_string_lossy().into_owned();
+        assert!(init_state(&conn, &path_s).is_err());
+        assert!(conn.is_autocommit(), "init failure restores autocommit");
+        assert_eq!(user_version(&conn).unwrap(), 0);
+        assert_eq!(
+            schema_snapshot(&conn),
+            before,
+            "no partial fresh schema survives a refused init"
+        );
+        let second = Connection::open(&path).unwrap();
+        second
+            .execute("INSERT INTO bus_outbox (junk) VALUES ('writable')", [])
+            .expect("a second connection writes immediately after the refusal");
+    }
+
+    // Turn-2 (2): two openers both read v3; the first commits v4 while
+    // the second is between its version read and its migration lock.
+    // The second must accept the completed upgrade instead of running
+    // the strict DDL against a healthy v4 database.
+    #[test]
+    fn second_opener_accepts_a_migration_completed_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, path) = genuine_v3(dir.path());
+        let second = Connection::open(&path).unwrap();
+        let first_path = path.clone();
+        AFTER_INITIAL_VERSION_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                check_state(&first, &first_path).expect("first opener migrates v3 to v4");
+            }));
+        });
+        check_state(&second, &path).expect("second opener accepts the v4 the first one committed");
+        assert_eq!(user_version(&second).unwrap(), 4);
+        assert!(second.is_autocommit());
+        let title: String = second
+            .query_row("SELECT title FROM items WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "survives");
     }
 
     // Review fix (8): the outbox idempotency key is a real key.

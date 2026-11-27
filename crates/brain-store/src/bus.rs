@@ -297,6 +297,15 @@ impl Bus<'_> {
             });
         }
         let event_id = canonical_event_id(&new.event_id)?;
+        // `reply_to` IS an event_id: the same canonicalization and
+        // validation, before any write, so exact-plane joins resolve
+        // and a malformed reference is never stored. (No
+        // parent-existence policy: a reply may precede its parent.)
+        let reply_to = new
+            .reply_to
+            .as_deref()
+            .map(canonical_event_id)
+            .transpose()?;
         // Every stored timestamp must be interpretable by retention
         // (E4): parse + normalize to UTC, or refuse before any write.
         let created_at = match &new.created_at {
@@ -309,9 +318,17 @@ impl Bus<'_> {
         // Tags are brain/topic paths in the ONE namespace (the shared
         // `BrainName` grammar item 25 subscriptions match against).
         // The source partition's own name is implicit — never a row —
-        // and repeats dedupe. All validation precedes the transaction,
-        // so a refusal leaves zero event/tag rows.
-        let own_brain = self.p.manifest()?.brain;
+        // in BOTH its spellings: the authoritative local name (the
+        // directory/catalog identity, which wins over a stale
+        // manifest name after a rename) and its canonical
+        // origin-qualified form. Repeats dedupe. All validation
+        // precedes the transaction, so a refusal leaves zero rows.
+        let manifest = self.p.manifest()?;
+        let own_brain = self.p.source_name()?;
+        let own_canonical = own_brain.canonical(&manifest.origin).ok();
+        let is_own = |tag: &str| {
+            tag == own_brain.as_str() || own_canonical.as_ref().is_some_and(|c| tag == c.as_str())
+        };
         let mut tags: Vec<String> = Vec::new();
         for tag in &new.tags {
             BrainName::parse(tag).map_err(|_| StoreError::UnknownVocab {
@@ -319,7 +336,7 @@ impl Bus<'_> {
                 value: tag.clone(),
                 expected: "a brain/topic path (lowercase segments joined by /)",
             })?;
-            if tag != own_brain.as_str() && !tags.contains(tag) {
+            if !is_own(tag) && !tags.contains(tag) {
                 tags.push(tag.clone());
             }
         }
@@ -352,10 +369,14 @@ impl Bus<'_> {
         // Pointer compatibility: a pre-v4 partition may hold a declared
         // `events` collection whose documents already own
         // `space:events:<key>` pointers. A bus event must never take
-        // one over (collections refuse the mirror direction).
+        // one over (collections refuse the mirror direction) —
+        // ownership is durable in `bus_legacy_keys`, so it survives
+        // the document's deletion: an existing citation keeps its
+        // owner even while no document row exists.
         let legacy_doc: Option<i64> = tx
             .query_row(
-                "SELECT 1 FROM documents WHERE collection = 'events' AND key = ?1 COLLATE NOCASE",
+                "SELECT 1 FROM documents WHERE collection = 'events' AND key = ?1 COLLATE NOCASE \
+                 UNION ALL SELECT 1 FROM bus_legacy_keys WHERE key = ?1 COLLATE NOCASE LIMIT 1",
                 params![event_id],
                 |r| r.get(0),
             )
@@ -376,7 +397,7 @@ impl Bus<'_> {
                 new.agent_id,
                 new.recipient_agent_id,
                 new.item_id,
-                new.reply_to,
+                reply_to,
                 new.body,
                 created_at,
             ],
@@ -477,7 +498,9 @@ mod tests {
 
     fn partition() -> (tempfile::TempDir, Partition) {
         let dir = tempfile::tempdir().unwrap();
-        let p = Partition::create(&dir.path().join("b"), &manifest()).unwrap();
+        // Realistic layout: the partition lives at brains/<name>, so
+        // the directory leaf IS the (single-segment) manifest name.
+        let p = Partition::create(&dir.path().join("space"), &manifest()).unwrap();
         (dir, p)
     }
 
@@ -489,7 +512,7 @@ mod tests {
     #[test]
     fn append_read_round_trip_survives_reopen() {
         let (dir, p) = partition();
-        let path = dir.path().join("b");
+        let path = dir.path().join("space");
         let item = p
             .ledger()
             .add(
@@ -643,7 +666,7 @@ mod tests {
     #[test]
     fn v3_partition_migrates_to_v4_on_open() {
         let (dir, p) = partition();
-        let path = dir.path().join("b");
+        let path = dir.path().join("space");
         let item = p
             .ledger()
             .add(
@@ -660,8 +683,8 @@ mod tests {
         // (same technique as partition.rs's v2 migration test).
         let raw = Connection::open(path.join("state.sqlite")).unwrap();
         raw.execute_batch(
-            "DROP TABLE bus_outbox; DROP TABLE bus_acks; DROP TABLE bus_event_tags; \
-             DROP TABLE bus_events_archive; DROP TABLE bus_events; \
+            "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; \
              UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
              PRAGMA user_version = 3;",
         )
@@ -999,7 +1022,7 @@ mod tests {
         // Legacy v3 shape: an `events` collection + a document whose key
         // is a valid ULID, rewound to user_version/manifest 3.
         let (dir, p) = partition();
-        let path = dir.path().join("b");
+        let path = dir.path().join("space");
         {
             let conn = p.conn();
             conn.execute(
@@ -1019,8 +1042,8 @@ mod tests {
         drop(p);
         let raw = Connection::open(path.join("state.sqlite")).unwrap();
         raw.execute_batch(
-            "DROP TABLE bus_outbox; DROP TABLE bus_acks; DROP TABLE bus_event_tags; \
-             DROP TABLE bus_events_archive; DROP TABLE bus_events; \
+            "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; \
              UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
              PRAGMA user_version = 3;",
         )
@@ -1064,5 +1087,149 @@ mod tests {
                 serde_json::json!({"note": "steal"})
             )
             .is_err());
+    }
+
+    // Turn-2 (3): deleting a grandfathered document must NOT release
+    // its pointer spelling to the bus — an existing citation keeps
+    // its owner. The legacy document itself can always come back.
+    #[test]
+    fn deleted_legacy_document_key_stays_reserved_for_the_document() {
+        use crate::collections::{CollectionSchema, FieldKind, FieldSpec};
+        let schema = CollectionSchema {
+            fields: vec![FieldSpec {
+                name: "note".into(),
+                kind: FieldKind::Text,
+                required: false,
+                indexed: false,
+                project: true,
+            }],
+        };
+        let (dir, p) = partition();
+        let path = dir.path().join("space");
+        {
+            let conn = p.conn();
+            conn.execute(
+                "INSERT INTO collections (name, schema, description, created_at) \
+                 VALUES ('events', ?1, 'legacy', '2026-01-01T00:00:00Z')",
+                params![serde_json::to_string(&schema).unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO documents (collection, key, body, created_at, updated_at) \
+                 VALUES ('events', ?1, '{\"note\":\"legacy doc\"}', \
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![E1],
+            )
+            .unwrap();
+        }
+        drop(p);
+        let raw = Connection::open(path.join("state.sqlite")).unwrap();
+        raw.execute_batch(
+            "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; \
+             UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        drop(raw);
+
+        let p = Partition::open(&path).unwrap();
+        assert!(p.collections().delete("events", E1).unwrap());
+        assert!(
+            p.bus()
+                .append(&NewEvent::new(E1, EventClass::Chat, "bus"))
+                .is_err(),
+            "deletion must not release the citation spelling to the bus"
+        );
+        assert_eq!(p.bus().count().unwrap(), 0);
+        // The legacy document can be recreated under its own key.
+        p.collections()
+            .put("events", E1, serde_json::json!({"note": "recreated"}))
+            .unwrap();
+        assert_eq!(
+            p.collections().get("events", E1).unwrap().unwrap().body["note"],
+            "recreated"
+        );
+        // A ULID-keyed legacy document first written AFTER migration
+        // claims its spelling the same durable way.
+        p.collections()
+            .put("events", E3, serde_json::json!({"note": "post-v4 legacy"}))
+            .unwrap();
+        assert!(p.collections().delete("events", E3).unwrap());
+        assert!(p
+            .bus()
+            .append(&NewEvent::new(E3, EventClass::Chat, "bus"))
+            .is_err());
+        p.collections()
+            .put("events", E3, serde_json::json!({"note": "back again"}))
+            .unwrap();
+    }
+
+    // Turn-2 (4): the implicit source is the AUTHORITATIVE name —
+    // local and canonical spellings both omitted; after a rename-by-mv
+    // the directory (catalog) name wins over the stale manifest name,
+    // which becomes an ordinary explicit tag like any other brain.
+    #[test]
+    fn source_tags_omitted_in_local_canonical_and_renamed_spellings() {
+        let (dir, p) = partition();
+        let mut ev = NewEvent::new(E1, EventClass::Chat, "x");
+        ev.tags = vec![
+            "space".into(),                 // local source: implicit
+            "tester/testhost/space".into(), // canonical source: implicit
+            "other-brain".into(),           // a different brain: survives
+        ];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain"]);
+        drop(p);
+
+        // Rename-by-mv: the directory wins over manifest `brain`.
+        let renamed = dir.path().join("renamed");
+        std::fs::rename(dir.path().join("space"), &renamed).unwrap();
+        let p = Partition::open(&renamed).unwrap();
+        assert_eq!(p.manifest().unwrap().brain.as_str(), "space");
+        let mut ev = NewEvent::new(E2, EventClass::Chat, "y");
+        ev.tags = vec![
+            "renamed".into(),                 // current source, local
+            "tester/testhost/renamed".into(), // current source, canonical
+            "space".into(),                   // the OLD name: now explicit
+            "other-brain".into(),
+        ];
+        let stored = p.bus().append(&ev).unwrap();
+        assert_eq!(stored.tags, ["other-brain", "space"]);
+    }
+
+    // Turn-2 (5): reply_to is an event_id — canonicalized and
+    // validated on append, with no parent-existence policy.
+    #[test]
+    fn reply_to_is_canonicalized_and_validated() {
+        let (_d, p) = partition();
+        p.bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "parent"))
+            .unwrap();
+        let mut reply = NewEvent::new(E2, EventClass::Chat, "reply");
+        reply.reply_to = Some(E1.to_lowercase());
+        let stored = p.bus().append(&reply).unwrap();
+        assert_eq!(stored.reply_to.as_deref(), Some(E1));
+        // The exact-plane join from reply to parent resolves.
+        let parent: String = p
+            .conn()
+            .query_row(
+                "SELECT parent.event_id FROM bus_events reply \
+                 JOIN bus_events parent ON parent.event_id = reply.reply_to \
+                 WHERE reply.event_id = ?1",
+                params![E2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parent, E1);
+
+        let head = p.bus().head_seq().unwrap();
+        let mut bad = NewEvent::new(E3, EventClass::Chat, "bad reply");
+        bad.reply_to = Some("not-an-event-id".into());
+        let err = p.bus().append(&bad).unwrap_err();
+        assert!(matches!(err, StoreError::InvalidId(_)), "{err}");
+        assert_eq!(p.bus().count().unwrap(), 2, "log unchanged");
+        assert_eq!(p.bus().head_seq().unwrap(), head);
+        assert!(p.bus().get(E3).unwrap().is_none());
     }
 }

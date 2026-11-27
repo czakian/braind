@@ -162,6 +162,10 @@ pub struct Partition {
     /// reopened, so a duplicate `rev` can never be minted on top of an
     /// unknown state. Reads stay available.
     poisoned: std::sync::atomic::AtomicBool,
+    /// The authoritative source name when a caller that knows it (the
+    /// daemon, via the catalog's directory-derived identity) supplied
+    /// it — see [`Partition::source_name`].
+    source_name: Mutex<Option<BrainName>>,
 }
 
 /// The read-only connection: refuses every statement but SELECT at the
@@ -314,6 +318,9 @@ impl Partition {
             conn: Mutex::new(conn),
             ro: Mutex::new(open_readonly(&state_path)?),
             poisoned: std::sync::atomic::AtomicBool::new(false),
+            // At creation the manifest name IS the directory name
+            // (the daemon creates at brains/<name>).
+            source_name: Mutex::new(Some(manifest.brain.clone())),
         };
         p.write_manifest(manifest)?;
         // A freshly created partition is, definitionally, on the current
@@ -339,6 +346,7 @@ impl Partition {
             conn: Mutex::new(conn),
             ro: Mutex::new(open_readonly(&state_path)?),
             poisoned: std::sync::atomic::AtomicBool::new(false),
+            source_name: Mutex::new(None),
         };
         p.manifest()?; // validate completeness on open — refuse a hollow partition loudly
         Ok(p)
@@ -346,6 +354,44 @@ impl Partition {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Record the authoritative source name from a caller that knows
+    /// it exactly — the daemon, whose catalog identity is the
+    /// directory path under `brains/` (rename-by-mv works there;
+    /// catalog.rs). The daemon wiring that calls this is E2's; until
+    /// then [`Partition::source_name`] derives it as below.
+    pub fn set_source_name(&self, name: BrainName) {
+        *self.source_name.lock().unwrap() = Some(name);
+    }
+
+    /// The authoritative name of THIS partition as a source (what its
+    /// pointers spell): an explicitly recorded name wins; otherwise
+    /// the directory wins over the manifest — the catalog's
+    /// rename-by-mv rule — taking the directory's trailing segments
+    /// (as many as the manifest name has, so a same-depth rename is
+    /// seen); a directory tail that does not parse falls back to the
+    /// manifest name (a partition opened outside a `brains/` tree).
+    pub fn source_name(&self) -> Result<BrainName> {
+        if let Some(name) = self.source_name.lock().unwrap().clone() {
+            return Ok(name);
+        }
+        let manifest = self.manifest()?;
+        let depth = manifest.brain.as_str().split('/').count();
+        let tail: Vec<String> = self
+            .dir
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        if tail.len() >= depth {
+            if let Ok(name) = BrainName::parse(&tail[tail.len() - depth..].join("/")) {
+                return Ok(name);
+            }
+        }
+        Ok(manifest.brain)
     }
 
     pub fn lance_dir(&self) -> PathBuf {
@@ -1725,8 +1771,8 @@ mod tests {
         // than absorbing them.
         let raw = Connection::open(path.join(STATE_DB)).unwrap();
         raw.execute_batch(
-            "DROP TABLE bus_outbox; DROP TABLE bus_acks; DROP TABLE bus_event_tags;
-             DROP TABLE bus_events_archive; DROP TABLE bus_events;
+            "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks;
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events;
              DROP TABLE link_index;
              CREATE TABLE link_index (from_entity TEXT NOT NULL, rel TEXT NOT NULL,
                to_ref TEXT NOT NULL, PRIMARY KEY (from_entity, rel, to_ref));

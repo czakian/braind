@@ -7,6 +7,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 
+use crate::bus::{insert_outbox_tx, validate_emit, OutboxEmit};
 use crate::error::{Result, StoreError};
 use crate::partition::Partition;
 
@@ -85,6 +86,13 @@ pub struct ItemUpdate {
     /// status matches — for transitions that must not race.
     pub expect_status: Option<String>,
     pub actor: String,
+    /// E3 outbox emission (item 26): written as a `bus_outbox` row in
+    /// this update's ONE transaction, and ONLY when the update is a
+    /// real status transition (`status` present and different) — the
+    /// v1 closed emit list is transitions, so a same-status rewrite
+    /// or a field-only update emits nothing however this is set.
+    /// `None` (the default) is byte-identical legacy behavior.
+    pub emit: Option<OutboxEmit>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -197,6 +205,11 @@ pub struct NewItem {
     pub priority: i64,
     pub requires: Vec<i64>,
     pub data: Option<String>,
+    /// E3 outbox emission (item 26): written as a `bus_outbox` row in
+    /// this add's ONE transaction, with the payload's `item_id`
+    /// filled from the id the add assigns. `None` (the default) is
+    /// byte-identical legacy behavior.
+    pub emit: Option<OutboxEmit>,
 }
 
 /// The exact-plane ledger of one partition (§6): one of the two exact
@@ -237,7 +250,13 @@ impl Ledger<'_> {
             priority,
             requires,
             data,
+            emit,
         } = new;
+        // A malformed emit refuses before the mutation's transaction
+        // opens: no item, no outbox row.
+        if let Some(emit) = emit {
+            validate_emit(emit)?;
+        }
         if item_type.trim().is_empty() || title.trim().is_empty() {
             return Err(StoreError::UnknownVocab {
                 what: "item",
@@ -270,6 +289,11 @@ impl Ledger<'_> {
              VALUES (?1, ?2, ?3, NULL, 'open', 'created')",
             params![id, now, actor],
         )?;
+        // E3: the outbox row rides THIS transaction (no second tx),
+        // its payload carrying the id just assigned.
+        if let Some(emit) = emit {
+            insert_outbox_tx(&tx, emit, Some(id), &now)?;
+        }
         let item = get_item_tx(&tx, id)?.expect("just inserted");
         tx.commit()?;
         Ok(item)
@@ -288,6 +312,9 @@ impl Ledger<'_> {
         }
         for (t, _) in &u.add_refs {
             check_ref_type(t)?;
+        }
+        if let Some(emit) = &u.emit {
+            validate_emit(emit)?;
         }
         // Creation's non-empty invariant holds across updates too.
         if u.title.as_ref().is_some_and(|t| t.trim().is_empty()) {
@@ -337,6 +364,13 @@ impl Ledger<'_> {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![id, now, u.actor, current.status, next, u.note],
                 )?;
+                // E3: the emit rides the REAL transition, in this
+                // same transaction — a CAS failure above returned
+                // before any of this, and the dropped tx rolled the
+                // whole update (emit included) back.
+                if let Some(emit) = &u.emit {
+                    insert_outbox_tx(&tx, emit, Some(id), &now)?;
+                }
             }
         }
         for (t, r) in &u.add_refs {

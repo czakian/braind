@@ -1619,6 +1619,76 @@ mod tests {
         );
     }
 
+    // (E3-d, item 26) a tagged publish emits exactly one outbox row
+    // under ULID(version_id); a publish that crashed after its
+    // records append emits it through heal — still exactly once.
+    #[tokio::test]
+    async fn tagged_publish_emits_once_and_heal_completes_the_emit() {
+        use crate::bus::{source_event_id_for_version, EventClass};
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        // record() carries topics ["test/topic"] — its bus tags.
+        publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].source_event_id, source_event_id_for_version("v1"));
+        assert_eq!(
+            rows[0].target_brain, "b",
+            "the source brain is its own space"
+        );
+        assert_eq!(rows[0].class, EventClass::Completion);
+        let payload: serde_json::Value = serde_json::from_str(&rows[0].payload_json).unwrap();
+        assert_eq!(payload["tags"], serde_json::json!(["test/topic"]));
+        assert_eq!(payload["data"]["record_ref"], "b:e1");
+        assert_eq!(payload["data"]["version_id"], "v1");
+
+        // Crash window: intent + chunks + records row landed, step (4)
+        // never ran. Heal completes the publish AND its emit, once.
+        let mut rec = record("e1", "vB", "b");
+        rec.rev = k.max_rev("e1").await.unwrap() + 1;
+        p.begin_pending("vB", "e1").unwrap();
+        k.append_chunks(&[chunk("e1", "vB", 0)]).await.unwrap();
+        k.append_record(&rec).await.unwrap();
+        heal(&p, &k).await.unwrap();
+        heal(&p, &k).await.unwrap(); // a second heal is not a second emit
+        let rows = p.bus().drain_outbox(10).unwrap();
+        let vb: Vec<_> = rows
+            .iter()
+            .filter(|r| r.source_event_id == source_event_id_for_version("vB"))
+            .collect();
+        assert_eq!(vb.len(), 1, "healed publish emits at most once: {rows:?}");
+        assert_eq!(rows.len(), 2, "v1 and vB, one logical event each");
+    }
+
+    // (E3-d) untagged learns emit NOTHING — no topics, no bus tag,
+    // no event — over 100 writes; a tombstone never emits either.
+    #[tokio::test]
+    async fn untagged_publishes_and_tombstones_emit_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        for i in 0..100 {
+            let entity = format!("e{i}");
+            let version = format!("v{i}");
+            let mut rec = record(&entity, &version, "t");
+            rec.topics = vec![];
+            publish(&p, &k, rec, vec![chunk(&entity, &version, 0)])
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap().0,
+            0,
+            "100 untagged publishes, zero outbox rows"
+        );
+        // A tombstone carrying topics still emits nothing.
+        let mut tomb = record("e0", "vT", "t");
+        tomb.tombstone = true;
+        publish(&p, &k, tomb, vec![]).await.unwrap();
+        assert_eq!(p.bus().outbox_backlog().unwrap().0, 0);
+    }
+
     #[tokio::test]
     async fn heal_rebuilds_on_stamp_mismatch() {
         let dir = tempfile::tempdir().unwrap();

@@ -16,6 +16,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use brain_core::{BrainName, HostOrigin};
 
+use crate::bus::{insert_outbox_tx, source_event_id_for_version, EventClass, OutboxEmit};
 use crate::error::{Result, StoreError};
 use crate::schema;
 
@@ -1690,8 +1691,29 @@ impl Partition {
     /// derived indexes, clear its write intent, and stamp the Lance
     /// version — one SQLite transaction, so the intent survives exactly
     /// until the indexes reflect the publication.
+    ///
+    /// E3 (item 26): the same transaction also writes the version's
+    /// `bus_outbox` row when the version emits — a NON-tombstone
+    /// version that becomes current and whose topics name at least
+    /// one tag in the one namespace (a topic that parses as a
+    /// brain/topic path). The emit is DERIVED here, purely from
+    /// `meta`, because this is the one step both the live publish
+    /// and `heal` run: a publish that crashed after its records
+    /// append is completed by heal through this very function, and
+    /// derivation + [`source_event_id_for_version`] make the healed
+    /// attempt produce the identical row (insert-or-ignore collapses
+    /// any overlap). It deliberately does NOT live in
+    /// `apply_version_tx`: index rebuilds replay history through
+    /// that fold and must never re-emit it. The target is this
+    /// brain itself — a plain brain is its own space, and read-time
+    /// matching (E2) over source brain + topic tags is the fanout.
+    /// A failure to queue the emit is logged loudly but never fails
+    /// the publication: state writes win over bus backlog.
     pub fn finish_publish(&self, meta: &VersionMeta, lance_version: u64) -> Result<()> {
         self.check_writable()?;
+        // Resolved BEFORE the conn lock: the fallback path reads the
+        // manifest through the same connection.
+        let source_brain = self.source_name().ok();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         apply_version_tx(&tx, meta)?;
@@ -1704,8 +1726,86 @@ impl Partition {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![lance_version.to_string()],
         )?;
+        if let Err(e) = self.emit_publish_tx(&tx, meta, source_brain.as_ref()) {
+            tracing::warn!(
+                error = %e,
+                entity = %meta.entity_id,
+                version = %meta.version_id,
+                "bus outbox emit failed; publication stands, event not queued"
+            );
+        }
         tx.commit()?;
         Ok(())
+    }
+
+    /// The E3 knowledge emit, inside `finish_publish`'s transaction.
+    /// Emits nothing for tombstones, for versions that did not become
+    /// current (stale replay), and for untagged versions (no topic
+    /// parses as a tag in the one namespace) — ordinary untagged
+    /// learns produce no bus traffic at all.
+    fn emit_publish_tx(
+        &self,
+        tx: &Connection,
+        meta: &VersionMeta,
+        source_brain: Option<&BrainName>,
+    ) -> Result<()> {
+        if meta.tombstone {
+            return Ok(());
+        }
+        let tags: Vec<String> = meta
+            .topics
+            .iter()
+            .filter(|t| BrainName::parse(t).is_ok())
+            .cloned()
+            .collect();
+        if tags.is_empty() {
+            return Ok(());
+        }
+        let is_current: bool = tx
+            .query_row(
+                "SELECT current_version_id = ?2 FROM shadow WHERE entity_id = ?1",
+                params![meta.entity_id, meta.version_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !is_current {
+            return Ok(());
+        }
+        let brain: Option<BrainName> = match source_brain {
+            Some(b) => Some(b.clone()),
+            None => tx
+                .query_row("SELECT value FROM manifest WHERE key = 'brain'", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+                .and_then(|s| BrainName::parse(&s).ok()),
+        };
+        let Some(brain) = brain else {
+            tracing::warn!(
+                entity = %meta.entity_id,
+                version = %meta.version_id,
+                "bus outbox emit skipped: source brain unnamed on this handle"
+            );
+            return Ok(());
+        };
+        let record_ref = format!("{brain}:{}", meta.entity_id);
+        let mut emit = OutboxEmit::new(
+            source_event_id_for_version(&meta.version_id),
+            brain.as_str(),
+            EventClass::Completion,
+            format!("record {record_ref} rev {} published", meta.rev),
+        );
+        emit.tags = tags;
+        emit.data = serde_json::json!({
+            "transition": "record_published",
+            "record_ref": record_ref,
+            "entity_id": meta.entity_id,
+            "version_id": meta.version_id,
+            "rev": meta.rev,
+            "topics": meta.topics,
+        });
+        insert_outbox_tx(tx, &emit, None, &Utc::now().to_rfc3339())
     }
 
     /// Entities whose current version is a tombstone — heal() sweeps any

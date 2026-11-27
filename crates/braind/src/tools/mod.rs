@@ -505,10 +505,32 @@ pub async fn dispatch_at(
     match registry().into_iter().find(|t| t.name == name) {
         Some(t) => {
             state.touch_session_at(session_id, now);
-            (t.run)(state, session_id, args).await
+            let result = (t.run)(state, session_id, args).await;
+            // E3 (item 26): a successful MUTATING dispatch drains the
+            // bus outbox before replying — no background task in v1.
+            // The drain never alters the result (G1 bytes unchanged)
+            // and never fails it: state writes win over bus backlog,
+            // which the drain only reports.
+            if result.is_ok() && is_mutating(name) {
+                let report = state.publish_outbox_once().await;
+                if !report.failures.is_empty() {
+                    tracing::warn!(tool = name, ?report, "bus outbox drain after dispatch");
+                }
+            }
+            result
         }
         None => Err(refuse(format!("unknown tool {name:?}"))),
     }
+}
+
+/// The verbs that can leave a `bus_outbox` row behind (E3): every
+/// handler that writes knowledge, ledger, or session/partition
+/// state. Pure reads (`think`, `discover`, `query`) never drain.
+fn is_mutating(name: &str) -> bool {
+    matches!(
+        name,
+        "learn" | "relearn" | "forget" | "plan" | "state" | "attach" | "detach" | "delete"
+    )
 }
 
 /// Wrap an `async fn` handler as a registry entry.

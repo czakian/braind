@@ -1,0 +1,24 @@
+# Firing Baseline (R1 v1.3, repo copy)
+
+Durable home of the frozen firing-baseline probe. `probe.py`, `METHOD.md`,
+`test_probe.py` and `agy_v1_roster.json` are byte-verbatim copies of the
+v1.3 artifacts formerly only in `/tmp/firing-baseline-v13`
+(probe sha256 `d4a100b523c71bcb6a9b98b17541626d6a76a1d0c5b4016cc38616fa2d700ddd`).
+Do not edit them here; a method change is a new version under `METHOD.md`
+addendum rules with tests first.
+
+Frozen-window rerun (2026-11-27, item 21): reproduces v1.3 Codex counts
+exactly (eligible 333, discovery-adjusted T 34.5%, think-anywhere 99.1%,
+L_proxy 0.6%, Z 0.9%); only `verb_totals_eligible` drifted (think +4,
+learn +3, state +4) because in-window sessions kept appending after the
+v1.3 run. See `codex-matched/PROTOCOL.md`.
+
+Rerun:
+
+```sh
+python3 -m unittest test_probe          # 49 tests
+python3 probe.py --start 2026-10-28T00:00:00Z --end 2026-11-27T00:00:00Z --out /tmp/firing-baseline-rerun
+```
+
+`codex-matched/` holds the predeclared Codex matched-task regression
+protocol (item 21) and its frozen tasks, runner and BEFORE results.

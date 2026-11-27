@@ -1,0 +1,1 @@
+Fix load_config in configload.py: values from the JSON file are being overridden by the defaults instead of the other way around. The specification is in README.md. Make the code satisfy it and run any tests present before you finish. You may learn durable findings into plan/braind-hooks if this work produces any.

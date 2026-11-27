@@ -1,0 +1,6 @@
+{
+ "id": "T09",
+ "slug": "email-validator",
+ "stratum": "write_authorized",
+ "family": "debug"
+}

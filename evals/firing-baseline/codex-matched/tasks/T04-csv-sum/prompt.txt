@@ -1,0 +1,1 @@
+Implement the csvsum command line tool in csvsum.py. The specification is in README.md. Make the code satisfy it and run any tests present before you finish.

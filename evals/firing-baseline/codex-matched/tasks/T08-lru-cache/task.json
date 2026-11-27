@@ -1,0 +1,6 @@
+{
+ "id": "T08",
+ "slug": "lru-cache",
+ "stratum": "write_no_directive",
+ "family": "implement"
+}

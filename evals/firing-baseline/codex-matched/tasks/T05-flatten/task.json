@@ -1,0 +1,6 @@
+{
+ "id": "T05",
+ "slug": "flatten",
+ "stratum": "write_authorized",
+ "family": "debug"
+}

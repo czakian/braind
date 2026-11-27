@@ -1,6 +1,6 @@
-//! Codegen for the feature-gated gRPC spike (plan/braind-next item 3).
-//! Without the `grpc` feature this is a no-op and the default build is
-//! exactly what it was before the spike.
+//! Codegen for the feature-gated gRPC front-end (plan/braind-next item 5).
+//! Without the `grpc` feature this is a no-op and the default build has
+//! no tonic in its graph at all.
 
 fn main() {
     println!("cargo:rerun-if-changed=proto/braind.proto");

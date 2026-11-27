@@ -224,18 +224,68 @@ async fn serve(home_path: PathBuf) {
         encoder,
     )
     .unwrap_or_else(|e| die(format!("failed to open: {e}")));
-    let addr = format!("{}:{}", config.daemon.bind, config.daemon.port);
+    // V1 bind policy: BOTH listeners' resolved addresses are loopback,
+    // validated before either accepts a call.
+    let mcp_addrs = braind::config::validate_loopback(&config.daemon.bind, config.daemon.port)
+        .unwrap_or_else(|e| die(e));
+    let addr = mcp_addrs[0];
+    // Dual-serve (item 5 T1): the gRPC front-end beside /mcp in this ONE
+    // process, over the same AppState — never a second writer. Auto
+    // (an old config) is on only in a `--features grpc` build; an
+    // explicit enabled=true in a build without it dies here, loudly.
+    let grpc_on = config
+        .grpc_enabled(cfg!(feature = "grpc"))
+        .unwrap_or_else(|e| die(e));
+    if grpc_on {
+        config.grpc.validate().unwrap_or_else(|e| die(e));
+        braind::config::validate_loopback(&config.grpc.bind, config.grpc.port)
+            .unwrap_or_else(|e| die(e));
+    }
     println!(
         "braind {} listening on http://{addr}/mcp (token: {})",
         env!("CARGO_PKG_VERSION"),
         state.home.token_path().display()
     );
-    let listener = tokio::net::TcpListener::bind(&addr)
+    let listener = tokio::net::TcpListener::bind(addr)
         .await
         .unwrap_or_else(|e| die(format!("bind {addr}: {e}")));
-    axum::serve(listener, braind::mcp::router(state, token))
-        .await
-        .unwrap_or_else(|e| die(e));
+    #[cfg(feature = "grpc")]
+    let grpc_task = if grpc_on {
+        let grpc_addrs = braind::config::validate_loopback(&config.grpc.bind, config.grpc.port)
+            .unwrap_or_else(|e| die(e));
+        let grpc_listener = tokio::net::TcpListener::bind(grpc_addrs[0])
+            .await
+            .unwrap_or_else(|e| die(format!("bind {}: {e}", grpc_addrs[0])));
+        println!(
+            "braind {} listening on grpc://{} (braind.v1)",
+            env!("CARGO_PKG_VERSION"),
+            grpc_addrs[0]
+        );
+        Some(tokio::spawn(braind::grpc::serve_with(
+            state.clone(),
+            grpc_listener,
+            config.grpc.frame_budget_bytes,
+        )))
+    } else {
+        None
+    };
+    let http = axum::serve(listener, braind::mcp::router(state, token));
+    #[cfg(feature = "grpc")]
+    {
+        match grpc_task {
+            Some(mut task) => tokio::select! {
+                r = http => r.unwrap_or_else(|e| die(e)),
+                r = &mut task => match r {
+                    Ok(Ok(())) => die("grpc front-end stopped"),
+                    Ok(Err(e)) => die(format!("grpc front-end: {e}")),
+                    Err(e) => die(format!("grpc front-end task: {e}")),
+                },
+            },
+            None => http.await.unwrap_or_else(|e| die(e)),
+        }
+    }
+    #[cfg(not(feature = "grpc"))]
+    http.await.unwrap_or_else(|e| die(e));
 }
 
 async fn migrate(home: PathBuf, mut args: Args) {

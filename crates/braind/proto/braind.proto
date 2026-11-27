@@ -2,31 +2,65 @@ syntax = "proto3";
 
 package braind.v1;
 
-// T0 spike surface (plan/braind-next item 3): ONE generic unary verb call
-// carrying the same JSON the MCP front-end carries, so this proves the
-// tools::dispatch seam and nothing else. The ratified contract (proto v1
-// record) wants 11 unary verb RPCs over this same args_json/result_json
-// shape plus one session stream — splitting this RPC per verb is T1 work,
-// deliberately not done here.
-message CallRequest {
-  // One of the 11 closed wire verbs (attach, think, learn, ...).
-  string verb = 1;
+// T1 (plan/braind-next item 5): the eleven closed wire verbs as
+// SERVER-STREAMING chunk RPCs over the same args_json/result_json shape
+// the MCP front-end carries, so both transports drive one
+// tools::dispatch seam with no handler changes. There are no unary verb
+// RPCs: a typical reply is exactly one chunk; an oversized result_json
+// streams as bounded chunks that reassemble byte-identical. Nothing is
+// ever truncated and there is no default paging.
+message VerbRequest {
   // The transport session whose default scope applies, as over /mcp.
   // Provenance/routing metadata, never a credential.
-  string session_id = 2;
+  string session_id = 1;
   // The verb's arguments as JSON, decoded against the same
   // deny_unknown_fields structs MCP uses. Empty means {}.
-  string args_json = 3;
+  string args_json = 2;
+  // Caller-chosen durable receipt key, echoed on the terminal chunk.
+  // Receipt STORAGE/dedup is not in this slice (see item 7); a retry
+  // after a mid-stream failure replays the call.
+  string request_id = 3;
 }
 
-message CallResponse {
-  // The verb's result as JSON — byte-for-byte the body /mcp returns.
-  string result_json = 1;
-  // Tool refusals ride here ({"error": ...}, is_error true), mirroring the
-  // MCP isError channel; transport failures are gRPC statuses instead.
-  bool is_error = 2;
+message TerminalEnvelope {
+  // Tool refusals ride here: the reassembled result_json is
+  // {"error": ...} with is_error true, mirroring MCP isError;
+  // transport failures are gRPC statuses instead.
+  bool is_error = 1;
+  // Bus piggyback fields (plan/braind-next bus contract T2). In T1 the
+  // bus is not lit: the envelope is present on every terminal chunk
+  // with these fields empty; empty digest means absent.
+  string agent_id = 2;
+  string digest = 3;
+  // Reassembled result_json length; a mismatch is no result.
+  uint64 total_bytes = 4;
+  // Echo of VerbRequest.request_id.
+  string request_id = 5;
+}
+
+message ReplyChunk {
+  // One bounded slice of the result_json bytes. Concatenating data in
+  // seq order yields the complete result_json, byte-identical to the
+  // body /mcp returns. Bytes (not string) so a frame may split at
+  // any byte offset, JSON escapes included.
+  bytes data = 1;
+  // Zero-based, contiguous.
+  uint64 seq = 2;
+  // Present ONLY on the final chunk. Absent terminal = no result
+  // (mid-stream failure), never a partial success.
+  TerminalEnvelope terminal = 3;
 }
 
 service Braind {
-  rpc Call(CallRequest) returns (CallResponse);
+  rpc Attach(VerbRequest) returns (stream ReplyChunk);
+  rpc Detach(VerbRequest) returns (stream ReplyChunk);
+  rpc Discover(VerbRequest) returns (stream ReplyChunk);
+  rpc Delete(VerbRequest) returns (stream ReplyChunk);
+  rpc Think(VerbRequest) returns (stream ReplyChunk);
+  rpc Learn(VerbRequest) returns (stream ReplyChunk);
+  rpc Relearn(VerbRequest) returns (stream ReplyChunk);
+  rpc Forget(VerbRequest) returns (stream ReplyChunk);
+  rpc Plan(VerbRequest) returns (stream ReplyChunk);
+  rpc State(VerbRequest) returns (stream ReplyChunk);
+  rpc Query(VerbRequest) returns (stream ReplyChunk);
 }

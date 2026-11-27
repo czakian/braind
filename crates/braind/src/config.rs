@@ -2,6 +2,7 @@
 //! Unknown keys are refused loudly — a typo must never silently revert a
 //! setting to its default.
 
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -12,6 +13,7 @@ pub struct Config {
     pub daemon: DaemonConfig,
     pub model: ModelConfig,
     pub origin: OriginConfig,
+    pub grpc: GrpcConfig,
 }
 
 /// This host's origin (DESIGN-v1 §2): the first two segments of every
@@ -58,7 +60,91 @@ pub struct ModelConfig {
     pub device: Option<String>,
 }
 
+/// The `braind.v1` gRPC front-end (plan/braind-next item 5), staged so a
+/// config written before it existed still loads: binary before keys.
+/// `enabled` is tri-state because enablement interacts with the build:
+/// `None` (an old config, or `[grpc]` without the key) means AUTO — on
+/// when the binary was built with `--features grpc`, off (exactly the
+/// pre-T1 daemon) when it was not. An explicit `enabled = true` in a
+/// build without the feature refuses loudly instead of being ignored.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GrpcConfig {
+    pub enabled: Option<bool>,
+    pub bind: String,
+    pub port: u16,
+    /// Server-streaming reply frame budget: one `ReplyChunk.data` never
+    /// exceeds this many bytes. The default (256 KiB) is sized under
+    /// the worst cases a downstream JSON re-encoding can produce:
+    /// every byte of a chunk escaping to six characters gives 1.5 MiB,
+    /// under tonic's 4 MiB default message cap.
+    pub frame_budget_bytes: usize,
+}
+
+impl Default for GrpcConfig {
+    fn default() -> Self {
+        GrpcConfig {
+            enabled: None,
+            bind: "127.0.0.1".into(),
+            port: 27247,
+            frame_budget_bytes: 256 * 1024,
+        }
+    }
+}
+
+impl GrpcConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.frame_budget_bytes == 0 {
+            return Err("[grpc] frame_budget_bytes must be at least 1".into());
+        }
+        Ok(())
+    }
+}
+
+/// `bind:port` as one string, bracketing a bare IPv6 literal.
+pub fn bind_addr(bind: &str, port: u16) -> String {
+    if bind.contains(':') && !bind.starts_with('[') {
+        format!("[{bind}]:{port}")
+    } else {
+        format!("{bind}:{port}")
+    }
+}
+
+/// V1 bind policy: a listener's RESOLVED addresses must all be loopback
+/// (v4 and v6) — a config bind string alone is not a boundary, so a
+/// wildcard or a hostname resolving anywhere routable refuses.
+pub fn validate_loopback(bind: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    let text = bind_addr(bind, port);
+    let addrs: Vec<SocketAddr> = text
+        .to_socket_addrs()
+        .map_err(|e| format!("bind {text}: cannot resolve: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("bind {text}: resolves to no address"));
+    }
+    if let Some(a) = addrs.iter().find(|a| !a.ip().is_loopback()) {
+        return Err(format!(
+            "bind {text} resolves to non-loopback address {a}; v1 listeners must be loopback"
+        ));
+    }
+    Ok(addrs)
+}
+
 impl Config {
+    /// Whether `braind serve` starts the gRPC front-end beside `/mcp`,
+    /// given whether this build compiled it in. See [`GrpcConfig`].
+    pub fn grpc_enabled(&self, compiled_in: bool) -> Result<bool, String> {
+        match self.grpc.enabled {
+            Some(true) if !compiled_in => Err(
+                "[grpc] enabled = true but this braind was built without the grpc feature; \
+                 rebuild with --features grpc or set enabled = false"
+                    .into(),
+            ),
+            Some(v) => Ok(v),
+            None => Ok(compiled_in),
+        }
+    }
+
     /// Load from `<home>/config.toml`; a missing file is the defaults, a
     /// malformed or unknown-keyed file is a loud error.
     pub fn load(home: &Path) -> Result<Config, String> {

@@ -207,8 +207,8 @@ pub fn project_tag(source_brain: &str, stored_tags: &[String]) -> String {
 /// invariants of the type, checked by the only constructors:
 /// counts are COMPLETE per class (closed list, no duplicates) and
 /// never elided; `oldest_unacked_event_ids` holds at most
-/// [`DIGEST_OLDEST_MAX`] ids; `truncated` is true exactly when
-/// more unacked events exist than are listed.
+/// [`DIGEST_OLDEST_MAX`] non-empty, distinct ids; `truncated` is
+/// true exactly when more unacked events exist than are listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BusDigest {
     counts: Vec<(EventClass, u64)>,
@@ -229,7 +229,7 @@ impl BusDigest {
         oldest_unacked_event_ids: Vec<String>,
         truncated: bool,
     ) -> Result<BusDigest, BusError> {
-        validate_digest(&counts, oldest_unacked_event_ids.len(), truncated)?;
+        validate_digest(&counts, &oldest_unacked_event_ids, truncated)?;
         Ok(BusDigest {
             counts,
             oldest_unacked_event_ids,
@@ -268,11 +268,26 @@ impl BusDigest {
 
 fn validate_digest(
     counts: &[(EventClass, u64)],
-    oldest_len: usize,
+    oldest: &[String],
     truncated: bool,
 ) -> Result<(), BusError> {
-    if oldest_len > DIGEST_OLDEST_MAX {
-        return Err(BusError::DigestTooLong(oldest_len));
+    if oldest.len() > DIGEST_OLDEST_MAX {
+        return Err(BusError::DigestTooLong(oldest.len()));
+    }
+    // Empty or repeated ids refuse BEFORE any length is compared
+    // with the count total: otherwise [e1, e1] against a count of
+    // 2 would claim completeness while identifying one event.
+    for (i, id) in oldest.iter().enumerate() {
+        if id.is_empty() {
+            return Err(BusError::InvalidDigest(
+                "oldest unacked event_id is empty".into(),
+            ));
+        }
+        if oldest[..i].contains(id) {
+            return Err(BusError::InvalidDigest(format!(
+                "duplicate oldest unacked event_id: {id}"
+            )));
+        }
     }
     for (i, (class, _)) in counts.iter().enumerate() {
         if counts[..i].iter().any(|(prev, _)| prev == class) {
@@ -287,7 +302,7 @@ fn validate_digest(
         .iter()
         .try_fold(0u64, |acc, (_, n)| acc.checked_add(*n))
         .ok_or_else(|| BusError::InvalidDigest("class counts overflow u64".into()))?;
-    let listed = oldest_len as u64;
+    let listed = oldest.len() as u64;
     if total < listed {
         return Err(BusError::InvalidDigest(format!(
             "counts total {total} but {listed} oldest ids are listed"
@@ -359,6 +374,18 @@ pub trait EventSource: Send + Sync {
     /// `prefixes` (bare brain = exact, trailing slash = subtree)
     /// after `cursor`, then live events as they arrive. Subscribing
     /// NEVER advances any cursor.
+    ///
+    /// Cursor refusal: an ABSENT cursor (`None`) is the fresh case
+    /// and replays from the source's start. A PRESENT cursor that
+    /// is malformed, of an unsupported version, internally
+    /// inconsistent, or expired is a different case entirely: the
+    /// implementation must refuse the whole cursor with
+    /// [`BusError::ResyncRequired`] (whose `cursor` is the point
+    /// the caller replays from after surfacing the resync) — never
+    /// treat unusable bytes as an absent/empty cursor, never drop
+    /// individual positions and subscribe on the remainder, and
+    /// leave the session's checkpoint unchanged. A silent empty
+    /// replay is a skip.
     async fn subscribe(
         &self,
         session_id: &str,
@@ -462,20 +489,43 @@ mod tests {
         )
     }
 
-    fn decode_cursor(cursor: Option<&OpaqueCursor>) -> BTreeMap<String, usize> {
-        let mut pos = BTreeMap::new();
-        if let Some(c) = cursor {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&c.0) {
-                if let Some(map) = v.get("pos").and_then(|p| p.as_object()) {
-                    for (brain, n) in map {
-                        if let Some(n) = n.as_u64() {
-                            pos.insert(brain.clone(), n as usize);
-                        }
-                    }
-                }
-            }
+    /// Fallible: `None` (absent) is the fresh empty position, but
+    /// present bytes either decode whole as a v1 cursor or refuse
+    /// whole with the reason — no partial positions survive.
+    fn decode_cursor(cursor: Option<&OpaqueCursor>) -> Result<BTreeMap<String, usize>, String> {
+        let Some(c) = cursor else {
+            return Ok(BTreeMap::new());
+        };
+        let v: serde_json::Value = serde_json::from_slice(&c.0)
+            .map_err(|e| format!("malformed cursor (not valid JSON): {e}"))?;
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "malformed cursor (not a JSON object)".to_string())?;
+        if obj.keys().any(|k| k != "v" && k != "pos") {
+            return Err("malformed cursor (unexpected fields)".into());
         }
-        pos
+        match obj.get("v") {
+            Some(v) if v.as_u64() == Some(1) => {}
+            Some(other) => return Err(format!("unsupported cursor version: {other}")),
+            None => return Err("malformed cursor (missing version)".into()),
+        }
+        let map = obj
+            .get("pos")
+            .and_then(|p| p.as_object())
+            .ok_or_else(|| "malformed cursor (pos is not an object)".to_string())?;
+        let mut pos = BTreeMap::new();
+        for (brain, n) in map {
+            if brain.is_empty() {
+                return Err("malformed cursor (empty source name)".into());
+            }
+            let n = n.as_u64().ok_or_else(|| {
+                format!("malformed cursor (position for {brain:?} is not a non-negative integer)")
+            })?;
+            let n = usize::try_from(n)
+                .map_err(|_| format!("malformed cursor (position for {brain:?} out of range)"))?;
+            pos.insert(brain.clone(), n);
+        }
+        Ok(pos)
     }
 
     impl FakeSource {
@@ -529,13 +579,19 @@ mod tests {
         ) -> Result<BusEventReceiver, BusError> {
             // Replay = every event at/after its OWN source's
             // position. Subscribing marks nothing sent: the pump
-            // still has to write each frame and say so.
-            let pos = decode_cursor(cursor);
+            // still has to write each frame and say so. A present
+            // but unusable cursor refuses whole as a resync from
+            // the session's current checkpoint (which does not
+            // move); only `None` means fresh-from-zero.
             let events: Vec<BusEvent> = {
                 let g = self.inner.lock().unwrap();
                 let sess = g
                     .get(session_id)
                     .ok_or_else(|| BusError::Internal("unknown session".into()))?;
+                let pos = decode_cursor(cursor).map_err(|reason| BusError::ResyncRequired {
+                    reason,
+                    cursor: encode_cursor(&sess.acked),
+                })?;
                 let mut seen: BTreeMap<String, usize> = BTreeMap::new();
                 let mut out = Vec::new();
                 for e in &sess.events {
@@ -938,6 +994,87 @@ mod tests {
         assert_eq!(rx2.recv().await.unwrap().unwrap().event_id, "e1");
         src.mark_sent("s1", &["e1".into()]).await.unwrap();
         src.ack("s1", &["e1".into()]).await.unwrap();
+    }
+
+    // Turn-2 finding 3: a digest listing the same id twice (or an
+    // empty id) must not claim completeness against its counts.
+    #[test]
+    fn digest_construction_rejects_empty_or_repeated_ids() {
+        assert!(matches!(
+            BusDigest::new(
+                vec![(EventClass::Chat, 2)],
+                vec!["e1".into(), "e1".into()],
+                false
+            ),
+            Err(BusError::InvalidDigest(_))
+        ));
+        assert!(matches!(
+            BusDigest::new(vec![(EventClass::Chat, 1)], vec![String::new()], false),
+            Err(BusError::InvalidDigest(_))
+        ));
+    }
+
+    // Turn-2 finding 1: an ABSENT cursor replays from the start,
+    // but a present-but-unusable cursor (invalid JSON, unsupported
+    // version, malformed/mixed position map) must refuse with a
+    // resync — never a silent empty/partial replay — and the
+    // session checkpoint must not move.
+    #[tokio::test]
+    async fn fake_source_resyncs_on_malformed_cursor_and_holds_checkpoint() {
+        let src = FakeSource::default();
+        src.seed(
+            "s1",
+            vec![
+                ev("e1", EventClass::Chat, "bus/"),
+                ev("e2", EventClass::Chat, "bus/"),
+            ],
+        );
+        // Establish a non-trivial checkpoint: e1 acked, e2 unacked.
+        let mut rx = src.subscribe("s1", &[], None).await.unwrap();
+        while rx.recv().await.is_some() {}
+        src.mark_sent("s1", &["e1".into()]).await.unwrap();
+        let checkpoint = src.ack("s1", &["e1".into()]).await.unwrap();
+        assert_eq!(src.cursor_of("s1"), checkpoint);
+
+        // Absent is not invalid: None still subscribes (from zero).
+        let mut rx = src.subscribe("s1", &[], None).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().unwrap().event_id, "e1");
+
+        let bad_cursors: Vec<Vec<u8>> = vec![
+            b"not json".to_vec(),
+            Vec::new(),
+            br#"{"v":99,"pos":{"space":2}}"#.to_vec(),
+            br#"{"pos":{"space":1}}"#.to_vec(),
+            br#"{"v":1}"#.to_vec(),
+            br#"{"v":1,"pos":{"space":1,"other":"x"}}"#.to_vec(),
+            br#"{"v":1,"pos":{"space":-1}}"#.to_vec(),
+            br#"{"v":1,"pos":{"space":1.5}}"#.to_vec(),
+            br#"{"v":1,"pos":[]}"#.to_vec(),
+        ];
+        for bad in bad_cursors {
+            let cursor = OpaqueCursor(bad.clone());
+            match src.subscribe("s1", &[], Some(&cursor)).await {
+                Err(BusError::ResyncRequired {
+                    reason,
+                    cursor: resync,
+                }) => {
+                    assert!(!reason.is_empty(), "resync for {bad:?} names a reason");
+                    assert_eq!(resync, checkpoint, "resync from checkpoint for {bad:?}");
+                }
+                Err(other) => panic!("cursor {bad:?}: expected ResyncRequired, got {other:?}"),
+                Ok(_) => panic!("cursor {bad:?}: expected ResyncRequired, got a subscription"),
+            }
+            assert_eq!(
+                src.cursor_of("s1"),
+                checkpoint,
+                "checkpoint unchanged after bad cursor {bad:?}"
+            );
+        }
+
+        // The valid checkpoint still replays exactly the unacked tail.
+        let mut rx = src.subscribe("s1", &[], Some(&checkpoint)).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().unwrap().event_id, "e2");
+        assert!(rx.recv().await.is_none());
     }
 
     #[tokio::test]

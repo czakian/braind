@@ -78,11 +78,32 @@ pub fn restore_status_to_wire(status: RestoreStatus) -> WireRestoreStatus {
     }
 }
 
+/// The one own-row check, shared by both wire directions:
+/// `event_id` must be present and `follow_ref` must parse as THIS
+/// event's own row pointer `<brain>:events:<event_id>` (the one
+/// pointer grammar, `brain_core::Pointer`).
+fn validate_own_row_ref(event_id: &str, follow_ref: &str) -> Result<(), BusError> {
+    if event_id.is_empty() {
+        return Err(BusError::MissingEventId);
+    }
+    match brain_core::Pointer::parse(follow_ref) {
+        Ok(brain_core::Pointer::Row {
+            collection, key, ..
+        }) if collection == "events" && key == event_id => Ok(()),
+        _ => Err(BusError::InvalidFollowRef(follow_ref.to_string())),
+    }
+}
+
 /// One domain event as its `ServerFrame::Event` (preview already
 /// bounded by the `bus::EventPreview` type invariant; the payload
-/// rides `follow_ref`).
-pub fn bus_event_frame(event: &BusEvent) -> ServerFrame {
-    ServerFrame {
+/// rides `follow_ref`). Fallible: the encoder runs the same
+/// own-row check as the decoder ([`validate_own_row_ref`]), so a
+/// producer can never emit an event whose `follow_ref` the
+/// receiving side would refuse — a mismatched reference is
+/// stopped here, before delivery.
+pub fn bus_event_frame(event: &BusEvent) -> Result<ServerFrame, BusError> {
+    validate_own_row_ref(&event.event_id, &event.follow_ref)?;
+    Ok(ServerFrame {
         frame: Some(pb::server_frame::Frame::Event(EventFrame {
             event_id: event.event_id.clone(),
             class: event_class_to_wire(event.class) as i32,
@@ -92,7 +113,7 @@ pub fn bus_event_frame(event: &BusEvent) -> ServerFrame {
             follow_ref: event.follow_ref.clone(),
             at: event.at.clone(),
         })),
-    }
+    })
 }
 
 /// A wire `EventFrame` back to the domain event — the checked
@@ -109,12 +130,7 @@ pub fn bus_event_from_frame(frame: &EventFrame) -> Result<BusEvent, BusError> {
         return Err(BusError::MissingEventId);
     }
     let preview = EventPreview::from_wire(frame.preview.clone(), frame.preview_truncated)?;
-    match brain_core::Pointer::parse(&frame.follow_ref) {
-        Ok(brain_core::Pointer::Row {
-            collection, key, ..
-        }) if collection == "events" && key == frame.event_id => {}
-        _ => return Err(BusError::InvalidFollowRef(frame.follow_ref.clone())),
-    }
+    validate_own_row_ref(&frame.event_id, &frame.follow_ref)?;
     Ok(BusEvent {
         event_id: frame.event_id.clone(),
         class: event_class_from_wire(class)?,
@@ -850,7 +866,7 @@ mod tests {
             follow_ref: "space:events:e9".into(),
             at: "2026-11-27T00:00:00Z".into(),
         };
-        let frame = bus_event_frame(&event);
+        let frame = bus_event_frame(&event).unwrap();
         let pb::server_frame::Frame::Event(wire) = frame.frame.unwrap() else {
             panic!("expected Event frame");
         };
@@ -885,7 +901,8 @@ mod tests {
         assert_eq!(event.preview.text().chars().count(), 200);
         assert!(event.preview.truncated(), "valid flag preserved");
         // …and back out at exactly the cap, never over.
-        let pb::server_frame::Frame::Event(wire) = bus_event_frame(&event).frame.unwrap() else {
+        let pb::server_frame::Frame::Event(wire) = bus_event_frame(&event).unwrap().frame.unwrap()
+        else {
             panic!("expected Event frame");
         };
         assert_eq!(wire.preview.chars().count(), 200);
@@ -941,6 +958,38 @@ mod tests {
         );
     }
 
+    // Turn-2 finding 2: the OUTBOUND mapper runs the same own-row
+    // check as the decoder, so a mismatched (or missing) reference
+    // can never be emitted in the first place.
+    #[test]
+    fn outbound_event_frame_refuses_mismatched_follow_ref() {
+        let base = BusEvent {
+            event_id: "e9".into(),
+            class: EventClass::Chat,
+            tag: "bus/".into(),
+            preview: crate::bus::EventPreview::new("hi"),
+            follow_ref: "space:events:e9".into(),
+            at: "2026-11-27T00:00:00Z".into(),
+        };
+        assert!(bus_event_frame(&base).is_ok(), "own row emits");
+        for bad_ref in ["space:items:9", "space:events:e8", "space:e9", ""] {
+            let bad = BusEvent {
+                follow_ref: bad_ref.into(),
+                ..base.clone()
+            };
+            assert_eq!(
+                bus_event_frame(&bad),
+                Err(BusError::InvalidFollowRef(bad_ref.into())),
+                "follow_ref {bad_ref:?} must not be emit-able"
+            );
+        }
+        let no_id = BusEvent {
+            event_id: String::new(),
+            ..base
+        };
+        assert_eq!(bus_event_frame(&no_id), Err(BusError::MissingEventId));
+    }
+
     // Finding 6: the digest bound + closed classes hold THROUGH
     // the wire conversions at the 20/21 boundary, with complete
     // counts preserved across a domain->wire->domain round-trip.
@@ -981,6 +1030,33 @@ mod tests {
             };
             assert_eq!(digest_from_frame(&wire), Err(BusError::UnknownClass(bad)));
         }
+        // Turn-2 finding 3, through the wire boundary: repeated or
+        // empty oldest ids must not let an incomplete digest claim
+        // completeness (truncated=false) against its counts.
+        let repeated = DigestFrame {
+            counts: vec![ClassCount {
+                class: WireEventClass::Chat as i32,
+                count: 2,
+            }],
+            oldest_unacked_event_ids: vec!["e1".into(), "e1".into()],
+            truncated: false,
+        };
+        assert!(matches!(
+            digest_from_frame(&repeated),
+            Err(BusError::InvalidDigest(_))
+        ));
+        let empty = DigestFrame {
+            counts: vec![ClassCount {
+                class: WireEventClass::Chat as i32,
+                count: 1,
+            }],
+            oldest_unacked_event_ids: vec![String::new()],
+            truncated: false,
+        };
+        assert!(matches!(
+            digest_from_frame(&empty),
+            Err(BusError::InvalidDigest(_))
+        ));
     }
 
     /// T3a: restore mapping matches state::RestoreStatus semantics

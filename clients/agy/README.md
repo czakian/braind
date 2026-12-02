@@ -18,8 +18,8 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
 - **`skills/`** — the nine user-facing skills (`create-brain`,
   `create-skill`, `attach`, `detach`, `learn`, `relearn`, `forget`,
   `discover`, `scheme`), each carrying only the invariant contract and
-  fetching its current procedure from the `skills/braind` brain. The
-  installer (a later task) copies them into `~/.gemini/config/skills`,
+  fetching its current procedure from the `skills/braind` brain.
+  `install.sh` copies them into `~/.gemini/config/skills`,
   the canonical global dir (agy also reads
   `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills`, and the
   workspace `.agents/skills`, which wins on a duplicate name).
@@ -34,7 +34,7 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   muse client there is no `skills/serena`.
 - **`hooks/` — S1 pointer (item 25):** `hooks/hooks.json` is the
   named-hook snippet (`braind-session-start`, `$BRAIND_REPO`
-  placeholder the installer later resolves) wiring
+  placeholder `install.sh` resolves) wiring
   `hooks/scripts/braind-session-start.sh` to `SessionStart` only.
   On a well-formed camelCase payload the script
   emits exactly one `injectSteps` entry,
@@ -152,6 +152,55 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   transcripts under the live `~/.gemini/antigravity-cli/brain/`.
   Decisive proofs must isolate the runtime home too (scratch
   `HOME`) and verify `transcriptPath` resolves under scratch.
+
+## Install (`install.sh`, item 30)
+
+```sh
+clients/agy/install.sh [--dry-run] [--hooks]   # skills (+ hooks)
+clients/agy/install.sh [--dry-run] --uninstall-hooks
+```
+
+- **Skills:** the nine skills and thirty aliases are copied into
+  `$AGY_SKILLS_DIR` (default `$AGY_CONFIG_DIR/skills`, with
+  `AGY_CONFIG_DIR` defaulting to `~/.gemini/config` — the
+  probe-proven global dir). Only the dirs this repo ships are
+  (re)written; foreign skills already there are left alone. Rerun
+  after pulling a skill change.
+- **MCP, read-only:** the installer checks for `brains` in
+  `$AGY_CONFIG_DIR/mcp_config.json` and, when it is missing, prints
+  the `agy mcp add --env BRAIND_HOME=… brains … connect` command
+  (the same hint the root `install.sh` prints). It never edits
+  `mcp_config.json`.
+- **`--hooks`** merges the `hooks/hooks.json` named-hook snippet
+  (both `braind-session-start` and the shipped item-29
+  `braind-stop-sweep`) into `$AGY_CONFIG_DIR/hooks.json`, mirroring
+  the Muse installer's guarantees: only exact managed identities
+  are replaced or removed — a named key `braind-*` *and* a single
+  shell token that is the absolute, normalized path under
+  `clients/agy/hooks/scripts/` (wrappers, extra args, same-directory
+  foreign scripts, near-miss paths, and that exact path under a
+  foreign key are foreign and kept, cad-mcp's `eng-guard-*` groups
+  included); commands are shell-quoted once from absolute paths;
+  the write is atomic (same-directory temp, fsync, rename onto the
+  symlink-resolved target, mode preserved, advisory lock held
+  across the read-modify-write with a best-effort changed-on-disk
+  recheck); the original `hooks.json.bak-braind-hooks` backup is
+  created once and never overwritten.
+- **`--uninstall-hooks`** removes only the managed entries and does
+  no skill work; **`--dry-run`** writes nothing at all.
+- **Refusals:** the installer never writes `settings.json` (agy
+  does not load hooks there) and never writes `AGENTS.md` or
+  `GEMINI.md` anywhere.
+- Contract tests: `bash clients/agy/hooks/tests/test_install_hooks.sh`
+  — the full Muse-parity case list (foreign/same-dir/wrapper kept,
+  stale managed replaced, foreign top-level keys and cad-mcp groups
+  preserved value-equal, mode preserved, idempotent md5,
+  backup-once across an intervening edit, selective uninstall,
+  dry-run no-write, symlinked and concurrent writes, and a
+  space/`$`/quote checkout fixture whose installed commands really
+  execute) in a temp `AGY_CONFIG_DIR`. Tests never touch a live
+  `~/.gemini`; installing into the live config is the separate
+  installed-smoke item.
 
 ## Dialect notes (probe-proven, agy 1.5.18)
 

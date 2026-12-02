@@ -158,6 +158,12 @@ else
     fail "hooks/tests/test_lifecycle_hooks.sh (item-8 rare seams, scratch-installed)"
 fi
 
+if bash "$PLUGIN_ROOT/hooks/tests/test_bus_session_start.sh" >/dev/null 2>&1; then
+    ok "hooks/tests/test_bus_session_start.sh (next item-46 bus seam pointer, scratch-installed)"
+else
+    fail "hooks/tests/test_bus_session_start.sh (next item-46 bus seam pointer, scratch-installed)"
+fi
+
 # Item-7 draft stanzas (docs/*.draft.md): canonical markers, scratch only.
 if bash "$PLUGIN_ROOT/../stanzas/test_stanzas.sh" >/dev/null 2>&1; then
     ok "stanzas/test_stanzas.sh (item-7 draft markers)"

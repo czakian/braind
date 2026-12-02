@@ -866,6 +866,22 @@ pub struct Event {
     pub archived_at: Option<String>,
 }
 
+/// One `bus_pins` row (M2): the crash-pairing between an event and
+/// the ONE decision record a pin mints from it. Written BEFORE the
+/// knowledge publish with the pre-minted `decision_entity`, so a
+/// crash in between is discoverable and re-runnable with that same
+/// entity — never a second decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusPin {
+    pub event_id: String,
+    /// Local name of the (space) brain holding the decision.
+    pub decision_brain: String,
+    pub decision_entity: String,
+    /// The pinning session's agent_id when registered (provenance).
+    pub pinned_by: Option<String>,
+    pub at: String,
+}
+
 /// Everything a new event is. `event_id` is the caller-supplied stable
 /// ULID; `source_event_id` is the outbox idempotency key (E3).
 /// `created_at` defaults to now when `None`.
@@ -1533,6 +1549,21 @@ impl Bus<'_> {
                 created_at,
             ],
         )?;
+        // M2 publish-link: a NEW blocker (not a threaded reply — a
+        // reply echoes the blocker class but opens nothing) joins
+        // its item's `item_blockers` row in THIS transaction, so the
+        // D2 accept gate and the event land or refuse together: a
+        // link failure (e.g. a nonexistent item) rolls the append
+        // back rather than stranding an unlinked blocker event.
+        if new.class == EventClass::Blocker && reply_to.is_none() {
+            if let Some(item_id) = new.item_id {
+                tx.execute(
+                    "INSERT INTO item_blockers (item_id, event_id, resolved) \
+                     VALUES (?1, ?2, 0)",
+                    params![item_id, event_id],
+                )?;
+            }
+        }
         {
             let mut put =
                 tx.prepare("INSERT OR IGNORE INTO bus_event_tags (event_id, tag) VALUES (?1, ?2)")?;
@@ -1834,6 +1865,73 @@ impl Bus<'_> {
         states.iter().map(|s| AckState::parse(s)).collect()
     }
 
+    /// The pin row for `event_id`, if a pin ever landed. A row whose
+    /// decision was later forgotten by the ordinary verbs still
+    /// returns here — it dangles LOUDLY at follow time (accepted v1
+    /// limit), it never silently re-mints.
+    pub fn get_pin(&self, event_id: &str) -> Result<Option<BusPin>> {
+        let conn = self.p.conn();
+        let row = conn
+            .query_row(
+                "SELECT event_id, decision_brain, decision_entity, pinned_by, at \
+                 FROM bus_pins WHERE event_id = ?1",
+                params![lookup_id(event_id)],
+                |r| {
+                    Ok(BusPin {
+                        event_id: r.get(0)?,
+                        decision_brain: r.get(1)?,
+                        decision_entity: r.get(2)?,
+                        pinned_by: r.get(3)?,
+                        at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Claim the pin for `event_id` with the caller's PRE-MINTED
+    /// decision entity, or return the row that got there first —
+    /// put-if-absent in one immediate transaction, so two racing
+    /// pins can never mint two decisions: the loser's entity is
+    /// discarded unpublished and the winner's row is the answer.
+    /// Write path: the event id canonicalizes strictly.
+    pub fn put_pin_if_absent(
+        &self,
+        event_id: &str,
+        decision_brain: &str,
+        decision_entity: &str,
+        pinned_by: Option<&str>,
+        at: &str,
+    ) -> Result<BusPin> {
+        let canon = canonical_event_id(event_id)?;
+        self.p.check_writable()?;
+        let mut conn = self.p.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO bus_pins \
+             (event_id, decision_brain, decision_entity, pinned_by, at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![canon, decision_brain, decision_entity, pinned_by, at],
+        )?;
+        let row = tx.query_row(
+            "SELECT event_id, decision_brain, decision_entity, pinned_by, at \
+             FROM bus_pins WHERE event_id = ?1",
+            params![canon],
+            |r| {
+                Ok(BusPin {
+                    event_id: r.get(0)?,
+                    decision_brain: r.get(1)?,
+                    decision_entity: r.get(2)?,
+                    pinned_by: r.get(3)?,
+                    at: r.get(4)?,
+                })
+            },
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
     /// The publisher's read (E3): up to `limit` unpublished outbox
     /// rows, oldest first — the drain order is the source's emit
     /// order, so a target's log sees one source's transitions in the
@@ -1978,6 +2076,89 @@ mod tests {
             .unwrap();
         conn.execute_batch("CREATE TABLE IF NOT EXISTS foreign_t (x)")
             .unwrap();
+    }
+
+    // M2 publish-link: a new blocker append lands its item_blockers
+    // row in the same transaction; a threaded blocker reply opens
+    // nothing; a blocker against a missing item strands no event.
+    #[test]
+    fn blocker_append_links_item_blockers_atomically() {
+        let (_d, p) = partition();
+        let item = p
+            .ledger()
+            .add(
+                &NewItem {
+                    item_type: "task".into(),
+                    title: "t".into(),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .unwrap();
+        let mut blocker = NewEvent::new(E1, EventClass::Blocker, "stuck");
+        blocker.item_id = Some(item.id);
+        p.bus().append(&blocker).unwrap();
+        assert_eq!(
+            p.ledger().unresolved_blockers(item.id).unwrap(),
+            vec![E1.to_string()]
+        );
+        // A re-append (crash retry) returns the original and does
+        // not duplicate the link.
+        p.bus().append(&blocker).unwrap();
+        assert_eq!(p.ledger().unresolved_blockers(item.id).unwrap().len(), 1);
+        // A blocker-class reply threads but opens no new blocker.
+        let mut reply = NewEvent::new(E2, EventClass::Blocker, "resolved");
+        reply.item_id = Some(item.id);
+        reply.reply_to = Some(E1.into());
+        p.bus().append(&reply).unwrap();
+        assert_eq!(
+            p.ledger().unresolved_blockers(item.id).unwrap(),
+            vec![E1.to_string()],
+            "the reply is not itself an open blocker"
+        );
+        // Missing item: the whole append refuses, zero rows stranded.
+        let mut orphan = NewEvent::new(E3, EventClass::Blocker, "nowhere");
+        orphan.item_id = Some(999_999);
+        assert!(p.bus().append(&orphan).is_err());
+        assert!(p.bus().get(E3).unwrap().is_none(), "no stranded event");
+    }
+
+    // M2 pins: put-if-absent keeps the FIRST pre-minted entity; the
+    // row round-trips and survives reopen (the crash-pairing seam).
+    #[test]
+    fn pin_put_if_absent_keeps_first_entity_and_survives_reopen() {
+        let (dir, p) = partition();
+        let path = dir.path().join("space");
+        p.bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "decided"))
+            .unwrap();
+        assert!(p.bus().get_pin(E1).unwrap().is_none());
+        let first = p
+            .bus()
+            .put_pin_if_absent(
+                E1,
+                "space",
+                "01ENT0000000000000000000A",
+                Some("agent-a"),
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+        let second = p
+            .bus()
+            .put_pin_if_absent(
+                E1,
+                "space",
+                "01ENT0000000000000000000B",
+                Some("agent-b"),
+                "2026-01-02T00:00:00Z",
+            )
+            .unwrap();
+        assert_eq!(first, second, "the first claim wins, whole row");
+        assert_eq!(second.decision_entity, "01ENT0000000000000000000A");
+        drop(p);
+        let p = Partition::open(&path).unwrap();
+        assert_eq!(p.bus().get_pin(E1).unwrap(), Some(first));
+        assert!(p.bus().get_pin(E2).unwrap().is_none());
     }
 
     // (a) round-trip across drop+reopen; seq strictly increasing.
@@ -2156,7 +2337,7 @@ mod tests {
         let raw = Connection::open(path.join("state.sqlite")).unwrap();
         raw.execute_batch(
             "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
-             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; \
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; \
              UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
              PRAGMA user_version = 3;",
         )
@@ -2169,7 +2350,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, schema::STATE_SCHEMA_VERSION);
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         // The manifest self-description migrates in the same transaction:
         // fresh and upgraded partitions answer schema version alike.
         let manifest_version: String = p
@@ -2180,7 +2361,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(manifest_version, "6");
+        assert_eq!(manifest_version, "7");
         assert_eq!(p.ledger().get(item.id).unwrap().item.title, "survives");
         assert_eq!(p.bus().count().unwrap(), 0);
         assert_eq!(p.bus().head_seq().unwrap(), 0);
@@ -2519,7 +2700,7 @@ mod tests {
         let raw = Connection::open(path.join("state.sqlite")).unwrap();
         raw.execute_batch(
             "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
-             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; \
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; \
              UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
              PRAGMA user_version = 3;",
         )
@@ -2602,7 +2783,7 @@ mod tests {
         let raw = Connection::open(path.join("state.sqlite")).unwrap();
         raw.execute_batch(
             "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
-             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; \
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; \
              UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
              PRAGMA user_version = 3;",
         )
@@ -2803,7 +2984,7 @@ mod tests {
         let raw = Connection::open(path.join("state.sqlite")).unwrap();
         raw.execute_batch(
             "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
-             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; \
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; \
              UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
              PRAGMA user_version = 3;",
         )
@@ -3271,7 +3452,7 @@ mod tests {
             let raw = Connection::open(brains.join("space").join("state.sqlite")).unwrap();
             raw.execute_batch(
                 "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
-                 DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; \
+                 DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; \
                  UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
                  PRAGMA user_version = 3;",
             )

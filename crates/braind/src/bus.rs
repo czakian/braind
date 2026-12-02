@@ -611,6 +611,20 @@ fn agent_key(session_id: &str, session: &Session) -> String {
         .unwrap_or_else(|| format!("session:{session_id}"))
 }
 
+/// Addressed-routing match (M2): an event is addressed to this
+/// session when its recipient IS the session's agent_id, or when
+/// the recipient is the literal addressing label `owner` and this
+/// session registered with the persona label `owner`. The label is
+/// routing only (trusted-local, self-described): it confers no
+/// privilege and gates nothing but this inbox match.
+fn addressed_to(session: &Session, recipient: Option<&str>) -> bool {
+    match recipient {
+        None => false,
+        Some("owner") => session.persona.as_deref() == Some("owner"),
+        Some(other) => session.agent_id.as_deref() == Some(other),
+    }
+}
+
 fn daemon_class(c: brain_store::EventClass) -> EventClass {
     match c {
         brain_store::EventClass::Chat => EventClass::Chat,
@@ -819,8 +833,7 @@ impl AppState {
             .filter(|ev| {
                 ev.matches_any_on_host(subs, &self.origin)
                     || (addressed
-                        && session.agent_id.is_some()
-                        && ev.event.recipient_agent_id == session.agent_id
+                        && addressed_to(session, ev.event.recipient_agent_id.as_deref())
                         && attached_sources.contains(&ev.source))
             })
             .collect())
@@ -980,9 +993,7 @@ impl AppState {
                     .map(|(_, _, attached)| *attached)
                     .unwrap_or(false);
                 let eligible = ev.matches_any_on_host(&subs, &self.origin)
-                    || (session.agent_id.is_some()
-                        && ev.event.recipient_agent_id == session.agent_id
-                        && attached);
+                    || (addressed_to(session, ev.event.recipient_agent_id.as_deref()) && attached);
                 if !eligible {
                     return Err(BusError::ForeignEvent(id.clone()));
                 }

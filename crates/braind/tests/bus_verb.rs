@@ -1,5 +1,5 @@
 //! M1 (plan/braind-next item 40): the ratified 12th verb `bus` —
-//! publish (chat only) / inbox / ack / read_ack / digest over the
+//! publish / inbox / ack / read_ack / digest over the
 //! E5 daemon API, exercised through all three call paths that share
 //! `tools::dispatch`: direct dispatch, real MCP-HTTP, and the real
 //! gRPC `Bus` RPC. request_id dedupe consumes the T2b durable
@@ -357,9 +357,12 @@ async fn m1_request_id_retry_is_one_event_via_receipts() {
     assert_eq!(page["items"].as_array().unwrap().len(), 1, "still one");
 }
 
-/// (b′) M1 refusals: non-chat classes name their phase, unknown
-/// classes refuse as off-vocabulary, oversize refuses, a bundle
-/// target refuses (space-owned) while its space accepts.
+/// (b′) Publish refusals: unpublishable classes name their phase,
+/// M2 classes without their required routing refuse naming it,
+/// unknown classes refuse as off-vocabulary, oversize refuses, a
+/// bundle target refuses (space-owned) while its space accepts.
+/// (Updated at M2: blocker/owner_question publish since item 41 —
+/// their refusals here are the item_id / recipient requirements.)
 #[tokio::test]
 async fn m1_publish_refusals_class_bundle_oversize() {
     let home = tempfile::tempdir().unwrap();
@@ -370,12 +373,20 @@ async fn m1_publish_refusals_class_bundle_oversize() {
     let publish =
         |class: &str| json!({ "op": "publish", "brain": "room", "class": class, "body": "x" });
     let err = dispatch_err(&st, s, "bus", publish("blocker")).await;
-    assert!(err.contains("M2"), "blocker names M2: {err}");
+    assert!(err.contains("item_id"), "blocker requires item_id: {err}");
     let err = dispatch_err(&st, s, "bus", publish("delegation")).await;
     assert!(err.contains("M3"), "delegation names M3: {err}");
-    for class in ["owner_question", "completion", "presence_delta"] {
+    let err = dispatch_err(&st, s, "bus", publish("owner_question")).await;
+    assert!(
+        err.contains("recipient"),
+        "owner_question requires recipient: {err}"
+    );
+    for class in ["completion", "presence_delta"] {
         let err = dispatch_err(&st, s, "bus", publish(class)).await;
-        assert!(err.contains("chat"), "{class} refused as non-chat: {err}");
+        assert!(
+            err.contains("daemon-emitted"),
+            "{class} refused as daemon-emitted: {err}"
+        );
     }
     let err = dispatch_err(&st, s, "bus", publish("bogus")).await;
     assert!(err.contains("bogus"), "unknown class: {err}");

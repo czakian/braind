@@ -20,8 +20,9 @@ use std::path::{Path, PathBuf};
 
 pub use bus::{
     encode_outbox_body, matches, matches_on_host, merge_pages, merge_pages_for_delivery,
-    parse_outbox_data, AckState, Bus, Cursor, Event, EventClass, NewEvent, OutboxEmit, OutboxRow,
-    SentIds, SourcedEvent, ValidatedAck, EVENT_BODY_MAX, EVENT_CLASSES, OUTBOX_DATA_MARKER,
+    parse_outbox_data, AckState, Bus, BusPin, Cursor, Event, EventClass, NewEvent, OutboxEmit,
+    OutboxRow, SentIds, SourcedEvent, ValidatedAck, EVENT_BODY_MAX, EVENT_CLASSES,
+    OUTBOX_DATA_MARKER,
 };
 pub use catalog::{BrainEntry, Catalog, ScanReport};
 pub use collections::{

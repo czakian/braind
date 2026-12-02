@@ -1067,6 +1067,21 @@ impl AppState {
         })
     }
 
+    /// Replace one session's durable bus subscriptions (T3b, item
+    /// 30): the Subscribe/Unsubscribe/Register merge commits through
+    /// the same full-row write-through as every scope mutation, so
+    /// the new subscription set is durable before the stream acts
+    /// on it — and attachments, write target and cursor ride the
+    /// clone VERBATIM (a full-row write that rebuilt them from
+    /// defaults would clobber the scope, the known R2 hazard).
+    pub fn set_subscriptions(
+        &self,
+        id: &str,
+        subscriptions: Vec<String>,
+    ) -> Result<Session, StoreError> {
+        self.update_session(id, |s| s.subscriptions = subscriptions)
+    }
+
     /// `update_session` with an optional registration committed in
     /// the SAME registry transaction as the proposed scope
     /// (`Registry::register_and_commit_session_with`): a labelled

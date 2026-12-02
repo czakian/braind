@@ -16,9 +16,9 @@
 //! (mid-stream failure), never a partial success.
 //!
 //! T3a (item 23) adds — additively, same service — the bidi
-//! `Session` stream's frame types and their [`crate::bus`] mapping.
-//! The RPC itself returns UNIMPLEMENTED in this slice; the daemon
-//! stream service is T3b.
+//! `Session` stream's frame types and their [`crate::bus`] mapping;
+//! the daemon stream service behind the RPC is
+//! [`crate::session_stream`] (T3b, item 30).
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -754,18 +754,20 @@ impl pb::braind_server::Braind for BraindService {
         self.verb("query", request).await
     }
 
-    // T3a freezes this RPC's wire only. The register/replay/fanout
-    // service is T3b (item 30) over `crate::bus::EventSource`;
-    // until it lands the stream refuses loudly rather than
-    // accepting frames nothing consumes.
+    // T3b (item 30): the daemon stream service lives in
+    // `crate::session_stream` (Register-first handshake, replay,
+    // ack-only cursor advance, bounded fanout over the E5
+    // EventSource). The handshake runs HERE, before the response
+    // exists, so a non-Register first frame refuses the whole
+    // RPC with `invalid_argument`.
     type SessionStream = FrameStream;
     async fn session(
         &self,
-        _request: Request<tonic::Streaming<ClientFrame>>,
+        request: Request<tonic::Streaming<ClientFrame>>,
     ) -> Result<Response<Self::SessionStream>, Status> {
-        Err(Status::unimplemented(
-            "Session stream service lands in T3b (plan/braind-next item 30)",
-        ))
+        let stream =
+            crate::session_stream::serve_session(self.app.clone(), request.into_inner()).await?;
+        Ok(Response::new(Box::pin(stream) as FrameStream))
     }
 }
 

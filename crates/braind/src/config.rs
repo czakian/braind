@@ -87,7 +87,20 @@ pub struct GrpcConfig {
     /// every byte of a chunk escaping to six characters gives 1.5 MiB,
     /// under tonic's 4 MiB default message cap.
     pub frame_budget_bytes: usize,
+    /// Per-session Session-stream outbound queue capacity, in EVENT
+    /// frames (T3b, item 30): the bounded fanout every event passes
+    /// through before it is written to the stream. Control frames
+    /// (Registered/Resync/Digest/Error) are not counted. Overflow
+    /// policy lives in `crate::session_stream` — chat/presence_delta
+    /// may coalesce-drop oldest with a Digest gap note, everything
+    /// else backpressures the pump.
+    pub session_buffer_events: usize,
 }
+
+/// Default `[grpc] session_buffer_events`: deep enough that a
+/// normally-draining client never coalesces, small enough that a
+/// stalled one backpressures the pump instead of growing memory.
+pub const DEFAULT_SESSION_BUFFER_EVENTS: usize = 256;
 
 impl Default for GrpcConfig {
     fn default() -> Self {
@@ -96,6 +109,7 @@ impl Default for GrpcConfig {
             bind: "127.0.0.1".into(),
             port: 27247,
             frame_budget_bytes: 256 * 1024,
+            session_buffer_events: DEFAULT_SESSION_BUFFER_EVENTS,
         }
     }
 }
@@ -104,6 +118,9 @@ impl GrpcConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.frame_budget_bytes == 0 {
             return Err("[grpc] frame_budget_bytes must be at least 1".into());
+        }
+        if self.session_buffer_events == 0 {
+            return Err("[grpc] session_buffer_events must be at least 1".into());
         }
         // The budget bounds ReplyChunk.data, but tonic caps the whole
         // ENCODED ReplyChunk at the ceiling; a budget above it could

@@ -70,11 +70,18 @@ Ledger records: `plan/braind-next:01M8TYJDDE22P7ZEKXVF277Y6V`,
 `plan/braind-hooks:01M8TYJDZX4ZT8D61TJNSBBS9Q`.
 
 Integrated verification at pause (this session, on merged main):
-E3 merge gate green (brain-store + braind state + grpc_g1);
-workspace/integrated suites were run per stack before merge.
-Re-run before trusting: `cargo test -p brain-store -p braind`
-(shared `CARGO_TARGET_DIR`, delete it after), shell suites under
-`clients/*/scripts/smoke.sh` and `clients/agents/test_install.sh`.
+`cargo test --workspace --features grpc` green — 395 passed,
+0 failed, 1 ignored; `cargo fmt --check` clean; shell suites
+green (agy 27, claude-code 25, codex 18, muse 65,
+agents installer 276). One merge defect was found and fixed at
+pause: a truncated `assert_eq!` in the item-20 retention test
+in `crates/braind/src/state.rs` (missing `);`) — the per-stack
+gates had not recompiled that test after the E3 union merge.
+Three stranded dirty worktree diffs (superseded sibling stacks:
+E3 `8df2f47`, T3a `ff20a10`, R4 `62930b7`) were preserved as
+patches under `/tmp/stranded-*.patch` before worktree removal;
+they are NOT on main and are believed fully superseded by the
+merged stacks — diff before resurrecting anything from them.
 
 ## Next steps on resume (in order)
 

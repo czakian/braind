@@ -2563,6 +2563,7 @@ mod tests {
         assert_eq!(
             st.restore_status("sess-blocked").unwrap(),
             RestoreStatus::NeverSeen
+        );
     }
 
     // ── E3 daemon publisher (item 26) ───────────────────────────────────

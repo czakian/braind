@@ -52,11 +52,43 @@
 //! before the triggering call is served: the daemon cleared the
 //! session's attach scope past the TTL, and the shim does NOT
 //! auto-reattach the old brains or fabricate a write target.
+//!
+//! T3c (item 33): once registered, the shim ALSO holds the bidi
+//! `Session` stream on the same tonic channel — a background task
+//! Registers (labels + subscriptions + the cursor from the last
+//! `Registered`/`Resync` reply), buffers delivered events in a
+//! bounded local buffer (capacity mirrors the daemon's
+//! `[grpc] session_buffer_events`), and reconnects with backoff
+//! re-Registering the same session id. The MCP-visible digest is
+//! appended to the NEXT `tools/call` reply ONLY as `content[1]`
+//! `{type: text}`: the daemon-rendered terminal-envelope digest
+//! verbatim when it rides the reply (the one definition in
+//! [`crate::bus::render_inbox_digest`]), stream notices after it,
+//! else the same rendering over the local buffer —
+//! `content[0].text` stays byte-identical to the reassembled
+//! `result_json`, and an absent digest means no `content[1]` at
+//! all. Acks are observed on the frozen bus-verb surface (`bus`,
+//! ops `ack`/`read_ack` naming `event_ids`, item 40/M1), parsed
+//! from the call arguments BEFORE dispatch and forwarded as
+//! stream Ack/Read frames (idempotent against the daemon's own
+//! bus handler). The shim NEVER self-acks: sending, flushing,
+//! presenting and digest inclusion move no cursor, here or on the
+//! daemon.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+use tokio_stream::StreamExt as _;
 
-use crate::grpc::{collect, connect, Client, Request, VerbRequest};
+use crate::bus::{render_stream_digest, BusDigest, BusEvent, EventClass};
+use crate::grpc::pb::{client_frame, server_frame};
+use crate::grpc::{
+    bus_event_from_frame, collect, connect, digest_from_frame, AckFrame, Client, ClientFrame,
+    ReadFrame, RegisterFrame, Request, SubscribeFrame, VerbRequest, WireRestoreStatus,
+};
 use crate::tools;
 
 /// Self-described registration labels (provenance only, stored
@@ -70,6 +102,11 @@ pub struct ShimLabels {
     pub harness_session: Option<String>,
     pub cwd: Option<String>,
     pub persona: Option<String>,
+    pub parent_agent_id: Option<String>,
+    /// Bus subscription specs (bare brain = exact, trailing slash =
+    /// subtree) sent with registration and every stream Register;
+    /// the daemon MERGES them into the session's durable set.
+    pub subscriptions: Vec<String>,
 }
 
 impl ShimLabels {
@@ -92,6 +129,16 @@ impl ShimLabels {
                     .map(|p| p.to_string_lossy().into_owned())
             }),
             persona: var("BRAIND_SHIM_PERSONA"),
+            parent_agent_id: var("BRAIND_SHIM_PARENT_AGENT_ID"),
+            subscriptions: std::env::var("BRAIND_SHIM_SUBSCRIPTIONS")
+                .ok()
+                .map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -105,16 +152,27 @@ impl ShimLabels {
             ("harness_session", &self.harness_session),
             ("cwd", &self.cwd),
             ("persona", &self.persona),
+            ("parent_agent_id", &self.parent_agent_id),
         ] {
             if let Some(label) = label {
                 agent.insert(key.into(), json!(label));
             }
+        }
+        // Attach semantics: a present `subscriptions` REPLACES the
+        // session's set, so an unsubscribed shim must send nothing —
+        // never an empty list that would clear a resumed set.
+        if !self.subscriptions.is_empty() {
+            agent.insert("subscriptions".into(), json!(self.subscriptions));
         }
         json!({ "agent": Value::Object(agent) })
     }
 }
 
 /// The closed eleven, in registry order — membership decides the RPC.
+/// When the `Bus` RPC lands (item 40/M1) its name joins this list with
+/// a match arm in `call_verb_inner`; the ack-surface parsing in
+/// [`parse_bus_forwarding`] is already shaped for that surface, so
+/// nothing else here changes.
 const VERBS: [&str; 11] = [
     "attach", "detach", "discover", "delete", "think", "learn", "relearn", "forget", "plan",
     "state", "query",
@@ -125,13 +183,27 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
 }
 
 fn tool_result(id: Value, text: String, is_error: bool) -> Value {
+    tool_result_with_digest(id, text, is_error, None)
+}
+
+/// One tool result. The T3c digest rides ONLY as `content[1]`
+/// `{type: text}` when present and non-empty — absent digest means
+/// no second item at all, and `content[0].text` is always the
+/// reassembled `result_json` verbatim (real-shim G1 invariant).
+fn tool_result_with_digest(
+    id: Value,
+    text: String,
+    is_error: bool,
+    digest: Option<String>,
+) -> Value {
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    if let Some(digest) = digest.filter(|d| !d.trim().is_empty()) {
+        content.push(json!({ "type": "text", "text": digest }));
+    }
     json!({
         "jsonrpc": "2.0",
         "id": id,
-        "result": {
-            "content": [{ "type": "text", "text": text }],
-            "isError": is_error,
-        }
+        "result": { "content": content, "isError": is_error }
     })
 }
 
@@ -149,6 +221,323 @@ struct AttemptFailure {
 /// never a storm.
 const MAX_ATTEMPTS: u32 = 3;
 const RETRY_BACKOFF_MS: u64 = 100;
+
+// ── T3c Session-stream client ────────────────────────────────────────────
+
+/// What the stream task has heard and not yet settled: buffered
+/// unacked events, daemon coalesce-gap digests, resync reasons and
+/// refused-frame errors awaiting presentation, the cursor from the
+/// last `Registered`/`Resync` (presented at the next Register),
+/// and the daemon-assigned agent id. Presentation NEVER acks:
+/// events leave only when the AGENT acks them on the bus surface
+/// (forwarded as Ack frames) or the bounded buffer evicts them
+/// (counted loudly in the next fallback digest — the events still
+/// live in the daemon inbox and redeliver on reconnect).
+#[derive(Default)]
+struct StreamBuffer {
+    events: VecDeque<BusEvent>,
+    gaps: VecDeque<BusDigest>,
+    resyncs: Vec<String>,
+    errors: Vec<String>,
+    evicted: usize,
+    cursor: Vec<u8>,
+    agent_id: Option<String>,
+}
+
+/// The two classes a full presentation buffer evicts first (the
+/// daemon pump's frozen coalesce pair). Buffer eviction loses no
+/// event: the daemon log is the truth and unacked events redeliver.
+fn stream_droppable(class: EventClass) -> bool {
+    matches!(class, EventClass::Chat | EventClass::PresenceDelta)
+}
+
+impl StreamBuffer {
+    fn push_event(&mut self, event: BusEvent, cap: usize) {
+        // One stream never double-delivers (daemon dedupe), and a
+        // reconnect redelivers — the same id is one buffered event.
+        if self.events.iter().any(|e| e.event_id == event.event_id) {
+            return;
+        }
+        if self.events.len() >= cap.max(1) {
+            let idx = self
+                .events
+                .iter()
+                .position(|e| stream_droppable(e.class))
+                .unwrap_or(0);
+            self.events.remove(idx);
+            self.evicted += 1;
+        }
+        self.events.push_back(event);
+    }
+
+    fn push_gap(&mut self, gap: BusDigest) {
+        const MAX_GAPS: usize = 8;
+        if self.gaps.len() >= MAX_GAPS {
+            self.gaps.pop_front();
+        }
+        self.gaps.push_back(gap);
+    }
+}
+
+type SharedStreamBuffer = Arc<Mutex<StreamBuffer>>;
+
+fn stream_buffer_lock(buffer: &SharedStreamBuffer) -> std::sync::MutexGuard<'_, StreamBuffer> {
+    buffer.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Stream reconnect backoff: starts fast enough that a daemon
+/// bounce is invisible, caps before it could storm.
+const STREAM_BACKOFF_START_MS: u64 = 100;
+const STREAM_BACKOFF_MAX_MS: u64 = 5_000;
+
+fn register_frame(session_id: &str, labels: &ShimLabels, cursor: Vec<u8>) -> ClientFrame {
+    let nz = |v: &Option<String>| v.clone().unwrap_or_default();
+    ClientFrame {
+        frame: Some(client_frame::Frame::Register(RegisterFrame {
+            session_id: session_id.to_string(),
+            harness: nz(&labels.harness),
+            model: nz(&labels.model),
+            harness_session: nz(&labels.harness_session),
+            cwd: nz(&labels.cwd),
+            persona: nz(&labels.persona),
+            parent_agent_id: nz(&labels.parent_agent_id),
+            subscriptions: labels.subscriptions.clone(),
+            cursor,
+        })),
+    }
+}
+
+/// Fold one server frame into the buffer. Returns true on
+/// `Registered` (the connection proved itself; backoff resets).
+/// Malformed or refused frames are loud buffered errors, never
+/// silently dropped and never cursor-moving.
+fn handle_server_frame(
+    frame: crate::grpc::ServerFrame,
+    buffer: &SharedStreamBuffer,
+    cap: usize,
+) -> bool {
+    match frame.frame {
+        Some(server_frame::Frame::Registered(r)) => {
+            {
+                let mut b = stream_buffer_lock(buffer);
+                b.cursor = r.cursor;
+                if !r.agent_id.is_empty() {
+                    b.agent_id = Some(r.agent_id);
+                }
+            }
+            if r.restore_status == WireRestoreStatus::ExpiredRebuild as i32 {
+                eprintln!(
+                    "braind shim: session stream re-registered after expiry — attach \
+                     scope was cleared server-side; cursor and subscriptions were kept"
+                );
+            }
+            true
+        }
+        Some(server_frame::Frame::Event(e)) => {
+            match bus_event_from_frame(&e) {
+                Ok(event) => stream_buffer_lock(buffer).push_event(event, cap),
+                Err(err) => {
+                    eprintln!("braind shim: refused Event frame: {err}");
+                    stream_buffer_lock(buffer)
+                        .errors
+                        .push(format!("refused Event frame: {err}"));
+                }
+            }
+            false
+        }
+        Some(server_frame::Frame::Resync(r)) => {
+            eprintln!("braind shim: RESYNC REQUIRED: {}", r.reason);
+            let mut b = stream_buffer_lock(buffer);
+            b.cursor = r.cursor;
+            b.resyncs.push(r.reason);
+            false
+        }
+        Some(server_frame::Frame::Digest(d)) => {
+            match digest_from_frame(&d) {
+                Ok(gap) => stream_buffer_lock(buffer).push_gap(gap),
+                Err(err) => {
+                    eprintln!("braind shim: refused Digest frame: {err}");
+                    stream_buffer_lock(buffer)
+                        .errors
+                        .push(format!("refused Digest frame: {err}"));
+                }
+            }
+            false
+        }
+        Some(server_frame::Frame::Error(e)) => {
+            eprintln!("braind shim: stream frame refused: {}", e.message);
+            stream_buffer_lock(buffer)
+                .errors
+                .push(format!("frame refused: {}", e.message));
+            false
+        }
+        None => {
+            stream_buffer_lock(buffer)
+                .errors
+                .push("empty ServerFrame".to_string());
+            false
+        }
+    }
+}
+
+/// The held Session stream: connect, Register first (idempotent,
+/// same session id, stored cursor), forward shim commands (Ack/
+/// Read/Subscribe from the MCP edge, queued across reconnects),
+/// fold server frames into the buffer, and on any transport death
+/// back off and re-Register — unacked events redeliver from the
+/// daemon checkpoint, so a reconnect loses nothing. Ends when the
+/// shim drops its command sender.
+async fn stream_loop(
+    addr: String,
+    session_id: String,
+    labels: ShimLabels,
+    buffer: SharedStreamBuffer,
+    mut cmd_rx: mpsc::Receiver<ClientFrame>,
+    cap: usize,
+) {
+    let mut backoff_ms = STREAM_BACKOFF_START_MS;
+    let mut pending: VecDeque<ClientFrame> = VecDeque::new();
+    // Wait out a backoff while still absorbing commands; false =
+    // the shim is gone.
+    macro_rules! backoff_wait {
+        () => {{
+            let wait = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms));
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    _ = &mut wait => break true,
+                    cmd = cmd_rx.recv() => match cmd {
+                        Some(frame) => pending.push_back(frame),
+                        None => break false,
+                    },
+                }
+            }
+        }};
+    }
+    loop {
+        let mut client = match connect(&addr).await {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("braind shim: session stream connect to {addr} failed: {e}");
+                if !backoff_wait!() {
+                    return;
+                }
+                backoff_ms = (backoff_ms * 2).min(STREAM_BACKOFF_MAX_MS);
+                continue;
+            }
+        };
+        // Register must be the first frame: pre-load it before the
+        // RPC opens (the daemon refuses a non-Register first frame).
+        let (tx, rx) = mpsc::channel::<ClientFrame>(64);
+        let cursor = stream_buffer_lock(&buffer).cursor.clone();
+        if tx
+            .send(register_frame(&session_id, &labels, cursor))
+            .await
+            .is_err()
+        {
+            return; // receiver vanished with the unopened stream
+        }
+        let mut inbound = match client
+            .session(Request::new(tokio_stream::wrappers::ReceiverStream::new(
+                rx,
+            )))
+            .await
+        {
+            Ok(resp) => resp.into_inner(),
+            Err(status) => {
+                eprintln!("braind shim: session stream refused: {status}");
+                if !backoff_wait!() {
+                    return;
+                }
+                backoff_ms = (backoff_ms * 2).min(STREAM_BACKOFF_MAX_MS);
+                continue;
+            }
+        };
+        loop {
+            let has_pending = !pending.is_empty();
+            tokio::select! {
+                frame = inbound.next() => match frame {
+                    Some(Ok(frame)) => {
+                        if handle_server_frame(frame, &buffer, cap) {
+                            backoff_ms = STREAM_BACKOFF_START_MS;
+                        }
+                    }
+                    Some(Err(status)) => {
+                        eprintln!("braind shim: session stream ended: {status}");
+                        break;
+                    }
+                    None => break,
+                },
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(frame) => pending.push_back(frame),
+                    None => return,
+                },
+                permit = tx.reserve(), if has_pending => match permit {
+                    Ok(permit) => permit.send(
+                        pending.pop_front().expect("guarded by has_pending"),
+                    ),
+                    Err(_) => break,
+                },
+            }
+        }
+        if !backoff_wait!() {
+            return;
+        }
+        backoff_ms = (backoff_ms * 2).min(STREAM_BACKOFF_MAX_MS);
+    }
+}
+
+/// An ack-shaped bus-verb call the shim forwards on the stream.
+enum BusForwarding {
+    Ack(Vec<String>),
+    Read(Vec<String>),
+}
+
+/// Parse the frozen ack surface from one tool call's arguments,
+/// BEFORE dispatch: the `bus` verb (item 40/M1) names `event_ids`
+/// under op `ack` (cursor-advancing) or `read_ack` (read only).
+/// Any other shape — other tool, other op, missing/non-string
+/// ids, an empty list — is not an ack and forwards nothing. This
+/// parser is the shim's whole knowledge of the surface: it invents
+/// no verb and no local ack syntax.
+fn parse_bus_forwarding(name: &str, args: &Value) -> Option<BusForwarding> {
+    if name != "bus" {
+        return None;
+    }
+    let ids: Vec<String> = args
+        .get("event_ids")?
+        .as_array()?
+        .iter()
+        .map(|v| v.as_str().map(String::from))
+        .collect::<Option<Vec<_>>>()?;
+    if ids.is_empty() || ids.iter().any(|i| i.is_empty()) {
+        return None;
+    }
+    match args.get("op")?.as_str()? {
+        "ack" => Some(BusForwarding::Ack(ids)),
+        "read_ack" => Some(BusForwarding::Read(ids)),
+        _ => None,
+    }
+}
+
+/// Subscription specs an `attach` call carries (`agent.subscriptions`,
+/// the R3 intake): on a successful dispatch the shim mirrors the
+/// addition onto its stream as Subscribe frames. (Attach replaces
+/// the daemon's set while Subscribe merges the pump's — removals
+/// reconcile at the next reconnect; the envelope digest always
+/// reads the daemon's set.)
+fn parse_attach_subscriptions(name: &str, args: &Value) -> Option<Vec<String>> {
+    if name != "attach" {
+        return None;
+    }
+    let subs: Vec<String> = args
+        .pointer("/agent/subscriptions")?
+        .as_array()?
+        .iter()
+        .map(|v| v.as_str().map(String::from))
+        .collect::<Option<Vec<_>>>()?;
+    (!subs.is_empty()).then_some(subs)
+}
 
 /// One shim process's client: a lazy channel, one minted session id,
 /// and registration state for the agent-only Attach sent before the
@@ -168,6 +557,38 @@ pub struct ShimClient {
     /// Loud expired-rebuild lines already printed to stderr (T4b),
     /// kept so callers and tests can observe the signal.
     expired_notices: Vec<String>,
+    /// T3c stream state: the shared frame buffer, the command
+    /// channel into the stream task, the task itself, and the
+    /// local event-buffer capacity (mirrors the daemon's
+    /// `[grpc] session_buffer_events`).
+    stream_buffer: SharedStreamBuffer,
+    stream_cmd: Option<mpsc::Sender<ClientFrame>>,
+    stream_task: Option<tokio::task::JoinHandle<()>>,
+    stream_cap: usize,
+}
+
+impl Drop for ShimClient {
+    fn drop(&mut self) {
+        // Closing the command channel already ends the loop;
+        // abort is belt-and-braces for a task parked in connect.
+        self.stream_cmd = None;
+        if let Some(task) = self.stream_task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// One completed verb reply: the reassembled `result_json` bytes
+/// (`content[0]` verbatim), its tool-refusal flag, and the T3c
+/// terminal piggyback (`digest`/`agent_id`, empty = absent as
+/// frozen — e.g. a daemon build predating item 33).
+struct VerbReply {
+    bytes: Vec<u8>,
+    is_error: bool,
+    digest: String,
+    #[allow(dead_code)]
+    // kept for parity with the envelope; agent-visible digests own the MCP edge
+    agent_id: String,
 }
 
 impl ShimClient {
@@ -190,7 +611,44 @@ impl ShimClient {
             registered: false,
             _claim: None,
             expired_notices: Vec::new(),
+            stream_buffer: Arc::new(Mutex::new(StreamBuffer::default())),
+            stream_cmd: None,
+            stream_task: None,
+            stream_cap: crate::config::DEFAULT_SESSION_BUFFER_EVENTS,
         }
+    }
+
+    /// Seed the stream replay cursor (the opaque bytes a prior
+    /// `Registered`/`Resync` handed back). Registration presents
+    /// it at the next Register; the daemon validates it and
+    /// answers `Resync` rather than skipping when it can no longer
+    /// be honored.
+    pub fn with_cursor(self, cursor: Vec<u8>) -> Self {
+        stream_buffer_lock(&self.stream_buffer).cursor = cursor;
+        self
+    }
+
+    /// Override the local event-buffer capacity; `braind shim`
+    /// passes the home config's `[grpc] session_buffer_events` so
+    /// the shim mirrors the daemon it will dial.
+    pub fn with_stream_buffer_cap(mut self, cap: usize) -> Self {
+        self.stream_cap = cap.max(1);
+        self
+    }
+
+    /// The unacked events the stream currently buffers, in arrival
+    /// order (presentation state only — ack state is the daemon's).
+    pub fn buffered_events(&self) -> Vec<BusEvent> {
+        stream_buffer_lock(&self.stream_buffer)
+            .events
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// The agent id the stream's `Registered` reported, once known.
+    pub fn stream_agent_id(&self) -> Option<String> {
+        stream_buffer_lock(&self.stream_buffer).agent_id.clone()
     }
 
     /// The `braind shim` client (T2c): claim this process's item-20
@@ -298,7 +756,7 @@ impl ShimClient {
     /// found again rather than wedging behind a dead connection.
     /// A completed reply — success or tool refusal — returns at
     /// once and is never retried.
-    async fn call_verb(&mut self, verb: &str, args: Value) -> Result<(Vec<u8>, bool), String> {
+    async fn call_verb(&mut self, verb: &str, args: Value) -> Result<VerbReply, String> {
         // Serialized ONCE: every attempt sends byte-identical
         // args_json under the same request_id.
         let args_json = args.to_string();
@@ -327,7 +785,7 @@ impl ShimClient {
         verb: &str,
         args_json: &str,
         request_id: &str,
-    ) -> Result<(Vec<u8>, bool), AttemptFailure> {
+    ) -> Result<VerbReply, AttemptFailure> {
         // Connect happens BEFORE anything is sent: a refusal here
         // never reached the daemon and is never retried.
         let mut client = self.grpc_client().await.map_err(|message| AttemptFailure {
@@ -364,7 +822,12 @@ impl ShimClient {
         let (bytes, terminal) = collect(resp.into_inner())
             .await
             .map_err(|s| self.attempt_failure(verb, s))?;
-        Ok((bytes, terminal.is_error))
+        Ok(VerbReply {
+            bytes,
+            is_error: terminal.is_error,
+            digest: terminal.digest,
+            agent_id: terminal.agent_id,
+        })
     }
 
     /// Classify one failed attempt AFTER the call was sent. The
@@ -412,16 +875,16 @@ impl ShimClient {
         }
         let args = self.labels.registration_args();
         match self.call_verb("attach", args).await {
-            Ok((bytes, true)) => {
+            Ok(reply) if reply.is_error => {
                 let cause = format!(
                     "agent registration refused: {}",
-                    String::from_utf8_lossy(&bytes)
+                    String::from_utf8_lossy(&reply.bytes)
                 );
                 eprintln!("braind shim: {cause}");
                 Err(cause)
             }
-            Ok((bytes, false)) => {
-                if let Ok(ack) = serde_json::from_slice::<Value>(&bytes) {
+            Ok(reply) => {
+                if let Ok(ack) = serde_json::from_slice::<Value>(&reply.bytes) {
                     if let Some(notice) =
                         crate::client::expired_rebuild_notice(&self.session_id, &ack)
                     {
@@ -430,6 +893,11 @@ impl ShimClient {
                     }
                 }
                 self.registered = true;
+                // Registration proven: hold the Session stream from
+                // here on (its Register is the same idempotent
+                // registration; a down daemon never gets this far,
+                // so the stream task never spins against nothing).
+                self.ensure_stream();
                 Ok(())
             }
             Err(e) => {
@@ -438,6 +906,106 @@ impl ShimClient {
                 Err(cause)
             }
         }
+    }
+
+    /// Spawn the stream task once (or again after it ended — it
+    /// ends only when this client drops its sender, so in practice
+    /// once per client). Commands queued before the daemon answers
+    /// Register flush right after it.
+    fn ensure_stream(&mut self) {
+        if self.stream_task.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<ClientFrame>(64);
+        self.stream_cmd = Some(tx);
+        self.stream_task = Some(tokio::spawn(stream_loop(
+            self.addr.clone(),
+            self.session_id.clone(),
+            self.labels.clone(),
+            self.stream_buffer.clone(),
+            rx,
+            self.stream_cap,
+        )));
+    }
+
+    /// Queue one frame onto the held stream. Best-effort by design:
+    /// the daemon validates every frame (an unlawful ack refuses
+    /// in-stream), and a dead task simply means the next successful
+    /// registration reopens the stream — never a fabricated send.
+    async fn send_stream_frame(&mut self, frame: ClientFrame) {
+        if let Some(tx) = &self.stream_cmd {
+            if tx.send(frame).await.is_err() {
+                eprintln!("braind shim: session stream task is gone; frame not sent");
+                self.stream_cmd = None;
+            }
+        }
+    }
+
+    /// Forward one parsed bus-surface acknowledgement. An ack also
+    /// settles the local buffer (those previews are presented and
+    /// done); a read leaves events buffered — read is not ack and
+    /// they stay replayable. If the daemon refuses the ack, its
+    /// cursor stands, an ErrorFrame is buffered loudly, and the
+    /// next envelope digest (daemon truth) names the events again.
+    async fn forward_bus(&mut self, forwarding: BusForwarding) {
+        match forwarding {
+            BusForwarding::Ack(ids) => {
+                {
+                    let mut b = stream_buffer_lock(&self.stream_buffer);
+                    b.events.retain(|e| !ids.contains(&e.event_id));
+                    // The daemon checkpoint is about to move past
+                    // our stored cursor copy (an at-or-behind cursor
+                    // is lawful but replays as redelivery): drop the
+                    // copy so the next Register falls back to the
+                    // durable checkpoint instead of re-presenting
+                    // events the agent just acked. A refused ack is
+                    // equally safe — the checkpoint is the truth
+                    // either way.
+                    b.cursor.clear();
+                }
+                self.send_stream_frame(ClientFrame {
+                    frame: Some(client_frame::Frame::Ack(AckFrame { event_ids: ids })),
+                })
+                .await;
+            }
+            BusForwarding::Read(ids) => {
+                self.send_stream_frame(ClientFrame {
+                    frame: Some(client_frame::Frame::Read(ReadFrame { event_ids: ids })),
+                })
+                .await;
+            }
+        }
+    }
+
+    /// The digest for the reply about to be written, or `None`
+    /// (absent digest, NO `content[1]`). Source order is the one
+    /// definition: the daemon-rendered terminal digest verbatim
+    /// when it rode this reply, stream notices appended after it;
+    /// otherwise the same rendering over the locally buffered
+    /// frames. Notices (resync/error/gap) are presented once here
+    /// (they are also printed to stderr when heard; the EVENTS
+    /// they describe stay unacked until the agent acks).
+    fn compose_digest(&mut self, terminal_digest: &str) -> Option<String> {
+        let (events, gaps, resyncs, errors, evicted) = {
+            let mut b = stream_buffer_lock(&self.stream_buffer);
+            let evicted = std::mem::take(&mut b.evicted);
+            (
+                b.events.iter().cloned().collect::<Vec<_>>(),
+                b.gaps.drain(..).collect::<Vec<_>>(),
+                std::mem::take(&mut b.resyncs),
+                std::mem::take(&mut b.errors),
+                evicted,
+            )
+        };
+        if !terminal_digest.trim().is_empty() {
+            let extra = render_stream_digest(&[], &gaps, &resyncs, &errors, evicted);
+            if extra.is_empty() {
+                return Some(terminal_digest.to_string());
+            }
+            return Some(format!("{terminal_digest}\n{extra}"));
+        }
+        let rendered = render_stream_digest(&events, &gaps, &resyncs, &errors, evicted);
+        (!rendered.is_empty()).then_some(rendered)
     }
 
     async fn call_tool(&mut self, id: Value, msg: &Value) -> Result<Value, String> {
@@ -449,7 +1017,20 @@ impl ShimClient {
             .pointer("/params/arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        // The ack surface is parsed BEFORE dispatch: an agent's
+        // ack must be recognized even on a build where the `bus`
+        // RPC itself has not landed yet (the stream carries the
+        // shim's half of the contract either way).
+        let forwarding = parse_bus_forwarding(name, &args);
         if !VERBS.contains(&name) {
+            if let Some(forwarding) = forwarding {
+                // The intended surface, minus its verb RPC on this
+                // build: register (so the stream is held), forward
+                // the acknowledgement, then answer the honest
+                // unknown-tool refusal for the call itself.
+                self.ensure_registered().await?;
+                self.forward_bus(forwarding).await;
+            }
             // No RPC exists for an unknown tool: synthesize the
             // dispatch refusal verbatim (`tools::dispatch_at`), as the
             // `isError` result the daemon would have returned — and,
@@ -458,10 +1039,23 @@ impl ShimClient {
             return Ok(tool_result(id, refusal, true));
         }
         self.ensure_registered().await?;
-        let (bytes, is_error) = self.call_verb(name, args).await?;
-        let text =
-            String::from_utf8(bytes).map_err(|e| format!("{name} reply was not UTF-8: {e}"))?;
-        Ok(tool_result(id, text, is_error))
+        let attach_subs = parse_attach_subscriptions(name, &args);
+        let reply = self.call_verb(name, args).await?;
+        if !reply.is_error {
+            if let Some(prefixes) = attach_subs {
+                self.send_stream_frame(ClientFrame {
+                    frame: Some(client_frame::Frame::Subscribe(SubscribeFrame { prefixes })),
+                })
+                .await;
+            }
+        }
+        if let Some(forwarding) = forwarding {
+            self.forward_bus(forwarding).await;
+        }
+        let digest = self.compose_digest(&reply.digest);
+        let text = String::from_utf8(reply.bytes)
+            .map_err(|e| format!("{name} reply was not UTF-8: {e}"))?;
+        Ok(tool_result_with_digest(id, text, reply.is_error, digest))
     }
 
     /// Answer one JSON-RPC message: `Ok(None)` for a notification
@@ -536,4 +1130,136 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::EventPreview;
+
+    fn test_event(id: &str, class: EventClass) -> BusEvent {
+        BusEvent {
+            event_id: id.to_string(),
+            class,
+            tag: "space/a".to_string(),
+            preview: EventPreview::new("body"),
+            follow_ref: format!("space/a:events:{id}"),
+            at: "2026-11-27T00:00:00Z".into(),
+        }
+    }
+
+    /// The frozen ack surface, exactly: only `bus` + op
+    /// ack/read_ack + a non-empty string `event_ids` list forwards.
+    #[test]
+    fn bus_forwarding_parses_only_the_frozen_ack_surface() {
+        let ack = json!({ "op": "ack", "event_ids": ["e1", "e2"] });
+        assert!(matches!(
+            parse_bus_forwarding("bus", &ack),
+            Some(BusForwarding::Ack(ids)) if ids == ["e1", "e2"]
+        ));
+        let read = json!({ "op": "read_ack", "event_ids": ["e2"] });
+        assert!(matches!(
+            parse_bus_forwarding("bus", &read),
+            Some(BusForwarding::Read(ids)) if ids == ["e2"]
+        ));
+        for (name, args) in [
+            ("think", ack.clone()),
+            ("bus", json!({ "op": "inbox", "event_ids": ["e1"] })),
+            ("bus", json!({ "op": "ack" })),
+            ("bus", json!({ "op": "ack", "event_ids": [] })),
+            ("bus", json!({ "op": "ack", "event_ids": [""] })),
+            ("bus", json!({ "op": "ack", "event_ids": [7] })),
+            ("bus", json!({ "event_ids": ["e1"] })),
+        ] {
+            assert!(
+                parse_bus_forwarding(name, &args).is_none(),
+                "no forwarding for {name} {args}"
+            );
+        }
+    }
+
+    /// Bounded buffer: per-id dedupe on redelivery, droppable-first
+    /// eviction, evictions counted (loud in the fallback digest).
+    #[test]
+    fn stream_buffer_is_bounded_deduped_and_counts_evictions() {
+        let mut b = StreamBuffer::default();
+        b.push_event(test_event("b1", EventClass::Blocker), 2);
+        b.push_event(test_event("c1", EventClass::Chat), 2);
+        b.push_event(test_event("c1", EventClass::Chat), 2); // redelivery
+        assert_eq!(b.events.len(), 2);
+        assert_eq!(b.evicted, 0);
+        b.push_event(test_event("c2", EventClass::Chat), 2);
+        let ids: Vec<&str> = b.events.iter().map(|e| e.event_id.as_str()).collect();
+        assert_eq!(ids, ["b1", "c2"], "oldest droppable evicts first");
+        assert_eq!(b.evicted, 1);
+    }
+
+    /// content[1] exists only with a non-empty digest; content[0]
+    /// is always the result text alone.
+    #[test]
+    fn digest_rides_content1_only_when_present() {
+        let bare = tool_result_with_digest(json!(1), "body".into(), false, None);
+        assert_eq!(bare["result"]["content"].as_array().unwrap().len(), 1);
+        let blank = tool_result_with_digest(json!(1), "body".into(), false, Some(String::new()));
+        assert_eq!(blank["result"]["content"].as_array().unwrap().len(), 1);
+        let with = tool_result_with_digest(
+            json!(1),
+            "body".into(),
+            false,
+            Some("braind-digest: 1 unacked".into()),
+        );
+        let content = with["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["text"], "body");
+        assert_eq!(content[1]["type"], "text");
+        assert_eq!(content[1]["text"], "braind-digest: 1 unacked");
+    }
+
+    /// Compose order: terminal digest verbatim first, else the
+    /// buffered rendering; notices present once, events never
+    /// drained by presentation.
+    #[test]
+    fn compose_digest_prefers_terminal_and_presents_notices_once() {
+        let mut client = ShimClient::with_session_id(
+            "http://127.0.0.1:1".into(),
+            ShimLabels::default(),
+            "compose-sess".into(),
+        );
+        assert_eq!(client.compose_digest(""), None);
+
+        client
+            .stream_buffer
+            .lock()
+            .unwrap()
+            .push_event(test_event("e1", EventClass::Chat), 16);
+        let fallback = client.compose_digest("").expect("buffered digest");
+        assert!(fallback.starts_with("braind-digest:"), "{fallback}");
+        assert!(fallback.contains("event_id=e1"), "{fallback}");
+        // Not drained: a second reply before any ack repeats it.
+        assert_eq!(
+            client.compose_digest("").as_deref(),
+            Some(fallback.as_str())
+        );
+
+        client
+            .stream_buffer
+            .lock()
+            .unwrap()
+            .resyncs
+            .push("cursor pre-window".into());
+        let with_notice = client
+            .compose_digest("braind-digest: 1 unacked (chat=1)")
+            .expect("terminal digest wins");
+        assert!(
+            with_notice.starts_with("braind-digest: 1 unacked (chat=1)\n"),
+            "{with_notice}"
+        );
+        assert!(with_notice.contains("RESYNC REQUIRED"), "{with_notice}");
+        // The notice presented once; the event is STILL unacked.
+        let next = client
+            .compose_digest("braind-digest: 1 unacked (chat=1)")
+            .unwrap();
+        assert!(!next.contains("RESYNC REQUIRED"), "{next}");
+        assert_eq!(client.buffered_events().len(), 1);
+    }
 }

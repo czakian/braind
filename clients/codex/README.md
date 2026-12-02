@@ -58,18 +58,29 @@ clients/codex/install.sh --uninstall --stage 1   # revert stage 1 only
 clients/codex/install.sh --uninstall             # revert everything managed
 ```
 
-Target is `$CODEX_HOME` (default `~/.codex`) — point it at a scratch
-directory to rehearse. Guarantees: skill/agent copies are
-digest-tracked (`.braind-codex-manifest.json` in `$CODEX_HOME`); an
-edited or unmanaged destination is refused, never clobbered, unless
-`--force`, and uninstall keeps edited copies. Hook entries are
-replaced/removed only on an exact literal identity (the absolute
-shell-quoted path under `clients/codex/hooks/scripts/` this
-installer writes); same-directory foreign scripts, wrappers and
-near-miss lookalikes are kept. `hooks.json` writes are atomic with
-mode preserved, and the first pre-hooks backup
-(`hooks.json.bak-braind-hooks`) is created once and never
-overwritten. `--dry-run` writes nothing.
+Target is `$CODEX_HOME` (default `~/.codex`; set-but-empty is
+refused outright) — point it at a scratch directory to rehearse.
+Guarantees: skill/agent copies are digest-tracked
+(`.braind-codex-manifest.json` in `$CODEX_HOME`); an edited or
+unmanaged destination is refused, never clobbered, unless
+`--force`, and uninstall removes only a manifest entry matching
+its recorded digest exactly, so copies this installer never wrote
+(including byte-identical ones) always survive. Destinations are
+confined to `skills/`/`agents/`: manifest keys are validated and
+symlinked parents, symlink/special-file leaves, and a `hooks.json`
+symlinked out of `$CODEX_HOME` are refused, never followed. Hook
+entries are replaced/removed only on an exact literal identity (a
+supported literal spelling of the absolute path under
+`clients/codex/hooks/scripts/` this installer writes), only for
+stages this checkout actually ships, and in place — foreign groups
+keep their values and positions (Codex trust keys are positional);
+shell expressions (`$vars`, globs), wrappers and near-miss
+lookalikes are kept. `hooks.json` writes are atomic with mode
+preserved, the first pre-hooks backup
+(`hooks.json.bak-braind-hooks`) is published atomically once and
+never overwritten, and reverting an installer-created `hooks.json`
+removes it again, restoring its original absence. `--dry-run`
+writes nothing.
 
 ### Hook trust is a human step
 
@@ -82,7 +93,10 @@ invalidate it, but editing the definition (or reinstalling from a
 different checkout path) requires `/hooks` re-review. Never use
 `--dangerously-bypass-hook-trust` for live use; it is for scratch
 probes only (the installer's own closing verify command runs it
-against a scratch `CODEX_HOME`).
+against a scratch `CODEX_HOME`, and prints its sentinel only when
+the scratch rollout contains the hook's `hooks.additional_context`
+item — a model reply parroting a codeword proves nothing; the
+installer also prints the matching negative control).
 
 ## Smoke check
 

@@ -63,7 +63,7 @@
 //! appended to the NEXT `tools/call` reply ONLY as `content[1]`
 //! `{type: text}`: the daemon-rendered terminal-envelope digest
 //! verbatim when it rides the reply (the one definition in
-//! [`crate::bus::render_inbox_digest`]), stream notices after it,
+//! [`crate::bus::render_envelope_digest`]), stream notices after it,
 //! else the same rendering over the local buffer —
 //! `content[0].text` stays byte-identical to the reassembled
 //! `result_json`, and an absent digest means no `content[1]` at

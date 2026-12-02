@@ -200,7 +200,8 @@ pub async fn bus(state: &AppState, session_id: &str, args: Value) -> Result<Valu
             }))
         }
         BusOp::Digest => {
-            let digest = state.digest(session_id).await.map_err(bus_err)?;
+            // Explicit pull: [bus] bounds, never the seam clamp.
+            let digest = state.pull_digest(session_id).await.map_err(bus_err)?;
             Ok(digest_json(&digest))
         }
     }

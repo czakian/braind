@@ -5464,7 +5464,7 @@ async fn e5_digest_at_cap_keeps_addressed_blockers() {
     // subscription for the digest counts (blockers still addressed).
     st.update_session(s, |sess| sess.subscriptions = vec!["space".into()])
         .unwrap();
-    let d = st.digest(s).await.unwrap();
+    let d = st.pull_digest(s).await.unwrap();
     assert!(d.truncated(), "500+ unacked at a 20-item cap truncates");
     let count = |c: BusClass| {
         d.counts()
@@ -5492,7 +5492,7 @@ async fn e5_digest_at_cap_keeps_addressed_blockers() {
         "chat previews stay bounded: {chats_shown}"
     );
     // Empty digest = the absent contract.
-    let empty = st.digest("sess-nobody").await.unwrap();
+    let empty = st.pull_digest("sess-nobody").await.unwrap();
     assert!(empty.is_empty() && !empty.truncated() && empty.counts().is_empty());
 }
 
@@ -5746,6 +5746,224 @@ async fn e5_event_source_consumer_mapping_and_ack_law() {
         .await
         .unwrap();
     assert!(rx2.recv().await.is_none());
+}
+
+// ── P1 (item 44): ONE seam renderer + 300tok envelope clamp ─────────────
+
+use braind::bus::{
+    render_envelope_digest, ENVELOPE_TOKEN_BUDGET, SEAM_MAX_ITEMS, SEAM_POINTER_TOKENS,
+    SEAM_TOKEN_BUDGET,
+};
+
+/// (a) 500 chats + 2 blockers: the ENVELOPE digest clamps to the
+/// seam cap (<=5 items, pointer+render <=300tok, both blockers
+/// present, counts complete, truncated) while the explicit PULL
+/// digest keeps the larger [bus] config bounds for the same state.
+#[tokio::test]
+async fn p1_envelope_clamp_vs_pull_digest_500_chats() {
+    let home = tempfile::tempdir().unwrap();
+    let st = e5_state(home.path());
+    st.create_brain(&BrainName::parse("space").unwrap(), "s")
+        .await
+        .unwrap();
+    let s = "sess-p1-clamp";
+    e5_register(&st, s, &["space"], &["space"]).await;
+    let mut blockers = Vec::new();
+    for i in 0..500u128 {
+        e5_append(
+            &st,
+            "space",
+            1000 + i,
+            brain_store::EventClass::Chat,
+            &format!("filler chat {i}"),
+            None,
+        )
+        .await;
+        if i == 250 || i == 499 {
+            blockers.push(
+                e5_append(
+                    &st,
+                    "space",
+                    5000 + i,
+                    brain_store::EventClass::Blocker,
+                    &format!("blocked on you {i}"),
+                    None,
+                )
+                .await,
+            );
+        }
+    }
+
+    let env = st.envelope_digest(s).await.unwrap();
+    assert!(env.truncated(), "envelope over 502 unacked truncates");
+    assert!(
+        env.items().len() <= SEAM_MAX_ITEMS,
+        "envelope items {} over the seam cap",
+        env.items().len()
+    );
+    let count = |d: &braind::bus::InboxDigest, c: BusClass| {
+        d.counts()
+            .iter()
+            .find(|(k, _)| *k == c)
+            .map(|(_, n)| *n)
+            .unwrap_or(0)
+    };
+    assert_eq!(count(&env, BusClass::Chat), 500, "envelope counts complete");
+    assert_eq!(count(&env, BusClass::Blocker), 2);
+    for b in &blockers {
+        assert!(
+            env.items().iter().any(|i| &i.event_id == b),
+            "blocker {b} evicted from the envelope"
+        );
+    }
+    let rendered = render_envelope_digest(&env);
+    let tokens = brain_core::chunk::est_tokens(&rendered);
+    assert!(
+        tokens <= ENVELOPE_TOKEN_BUDGET && tokens + SEAM_POINTER_TOKENS <= SEAM_TOKEN_BUDGET,
+        "envelope render {tokens} tok + pointer {SEAM_POINTER_TOKENS} tok \
+         exceeds the seam total {SEAM_TOKEN_BUDGET}:\n{rendered}"
+    );
+    // Rendering the PULL digest through the envelope renderer is
+    // clamped to the same text (one renderer, defense in depth).
+    let pull = st.pull_digest(s).await.unwrap();
+    assert_eq!(render_envelope_digest(&pull), rendered);
+    // The pull itself keeps config bounds: strictly larger page.
+    assert!(
+        pull.items().len() > env.items().len(),
+        "pull {} must exceed envelope {} for the same state",
+        pull.items().len(),
+        env.items().len()
+    );
+    assert!(pull.items().len() >= st.config.bus.digest_max_items);
+    assert_eq!(count(&pull, BusClass::Chat), 500);
+    assert!(pull.truncated());
+}
+
+/// (b) Presentation-state vocabulary, walked against the durable
+/// registry/cursor across AppState restarts: received (stream)
+/// != preview (envelope render) != context-presented (transcript)
+/// != read (read_ack row) != acked (cursor + `presented` row).
+/// Only the explicit ack moves the cursor or writes `presented`.
+#[tokio::test]
+async fn p1_presentation_state_vocabulary_restart_walk() {
+    let home = tempfile::tempdir().unwrap();
+    let s = "sess-p1-states";
+    let brain = BrainName::parse("team/alpha").unwrap();
+
+    // Publish + stream-received: queued evidence only.
+    let (agent, blocker) = {
+        let st = e5_state(home.path());
+        st.create_brain(&brain, "a").await.unwrap();
+        let agent = e5_register(&st, s, &["team/alpha"], &["team/"]).await;
+        let blocker = e5_append(
+            &st,
+            "team/alpha",
+            9201,
+            brain_store::EventClass::Blocker,
+            "state vocabulary probe",
+            None,
+        )
+        .await;
+        let mut rx = EventSource::subscribe(&*st, s, &["team/".into()], None)
+            .await
+            .unwrap();
+        let got = rx.recv().await.unwrap().unwrap();
+        assert_eq!(got.event_id, blocker, "stream received the event");
+        // Received is not sent, not acked: an ack now refuses whole.
+        assert_eq!(
+            EventSource::ack(&*st, s, std::slice::from_ref(&blocker)).await,
+            Err(BusError::UnsentEvent(blocker.clone()))
+        );
+        assert!(
+            st.session(s).cursor_blob.is_none(),
+            "received moves nothing"
+        );
+        let b = st.brain(&brain).await.unwrap();
+        assert!(
+            b.partition.bus().acks(&blocker, &agent).unwrap().is_empty(),
+            "received writes no bus_acks row"
+        );
+        (agent, blocker)
+    };
+
+    // Envelope preview + simulated context-presented across a
+    // restart: renderer output in a transcript is still unacked.
+    {
+        let st = e5_state(home.path());
+        assert!(st.session(s).cursor_blob.is_none());
+        let env = st.envelope_digest(s).await.unwrap();
+        let preview = render_envelope_digest(&env);
+        assert!(
+            preview.contains(&blocker),
+            "envelope previews the unacked blocker: {preview}"
+        );
+        // Simulated context-presented: the preview reaches a
+        // transcript. Nothing about the durable state may change.
+        let transcript = [preview.clone()];
+        assert!(transcript[0].contains(&blocker));
+        assert!(
+            st.session(s).cursor_blob.is_none(),
+            "preview/context-presented never ack"
+        );
+        let b = st.brain(&brain).await.unwrap();
+        assert!(
+            b.partition.bus().acks(&blocker, &agent).unwrap().is_empty(),
+            "no 'presented' (or any) row from rendering/presentation"
+        );
+        // read_ack: a `read` row, cursor still.
+        st.read_ack(s, std::slice::from_ref(&blocker))
+            .await
+            .unwrap();
+        assert!(st.session(s).cursor_blob.is_none(), "read never acks");
+        assert_eq!(
+            b.partition.bus().acks(&blocker, &agent).unwrap(),
+            vec![brain_store::AckState::Read],
+            "read is its own row, distinct from presented"
+        );
+    }
+
+    // After restart: read survives, event still unacked and
+    // previewing; only the explicit ack settles it.
+    let cursor_after = {
+        let st = e5_state(home.path());
+        let b = st.brain(&brain).await.unwrap();
+        assert_eq!(
+            b.partition.bus().acks(&blocker, &agent).unwrap(),
+            vec![brain_store::AckState::Read],
+            "read row is durable across restart"
+        );
+        assert!(st.session(s).cursor_blob.is_none(), "restart acks nothing");
+        let page = st.inbox_page(s, 10).await.unwrap();
+        assert_eq!(page.len(), 1, "still unacked after restart");
+        assert_eq!(page[0].state, InboxState::Read);
+        let cursor = EventSource::ack(&*st, s, std::slice::from_ref(&blocker))
+            .await
+            .unwrap();
+        assert_eq!(
+            st.session(s).cursor_blob.as_deref(),
+            Some(cursor.as_bytes()),
+            "only the explicit ack advances the cursor"
+        );
+        let states = b.partition.bus().acks(&blocker, &agent).unwrap();
+        assert!(
+            states.contains(&brain_store::AckState::Presented)
+                && states.contains(&brain_store::AckState::Read),
+            "ack writes 'presented' alongside 'read': {states:?}"
+        );
+        cursor
+    };
+
+    // Final restart: settled state is durable; envelope absent.
+    let st = e5_state(home.path());
+    assert_eq!(
+        st.session(s).cursor_blob.as_deref(),
+        Some(cursor_after.as_bytes()),
+        "acked cursor survives restart"
+    );
+    let env = st.envelope_digest(s).await.unwrap();
+    assert!(env.is_empty(), "acked event leaves the envelope");
+    assert_eq!(render_envelope_digest(&env), "", "empty renders absent");
+    assert!(st.inbox_page(s, 10).await.unwrap().is_empty());
 }
 
 // ── D3 (item 39): attach kind wire + gated bundle closeout ──────────────

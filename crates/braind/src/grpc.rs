@@ -270,7 +270,7 @@ fn terminal_envelope(is_error: bool, total_bytes: u64, request_id: &str) -> Term
 /// The terminal envelope with its T3c bus fields (item 33): the
 /// session's registered `agent_id` (empty for a legacy session) and
 /// the rendered unacked digest — the SAME string the shim would
-/// compute ([`crate::bus::render_inbox_digest`]), empty meaning
+/// compute ([`crate::bus::render_envelope_digest`]), empty meaning
 /// absent. Both ride only the envelope, never the reassembled
 /// `result_json`, so `content[0]`-style invariants are untouched.
 fn terminal_envelope_bus(
@@ -686,8 +686,8 @@ impl BraindService {
         let digest = if session.subscriptions.is_empty() && session.agent_id.is_none() {
             String::new()
         } else {
-            match self.app.digest(&req.session_id).await {
-                Ok(d) => crate::bus::render_inbox_digest(&d),
+            match self.app.envelope_digest(&req.session_id).await {
+                Ok(d) => crate::bus::render_envelope_digest(&d),
                 Err(e) => {
                     tracing::warn!(
                         session = %req.session_id, verb = name, error = %e,

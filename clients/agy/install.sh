@@ -11,8 +11,9 @@
 # when it is missing. mcp_config.json is never edited.
 #
 # With --hooks, also merge the named-hook snippet from
-# hooks/hooks.json (braind-session-start on SessionStart and the
-# item-29 braind-stop-sweep on Stop) into $AGY_CONFIG_DIR/hooks.json —
+# hooks/hooks.json (braind-session-start and the next-item-48
+# braind-bus-pointer on SessionStart, the item-29 braind-stop-sweep
+# on Stop) into $AGY_CONFIG_DIR/hooks.json —
 # the file agy loads hooks from. Guarantees (muse installer 74cd
 # rules, agy-adapted): only EXACT managed identities are ever
 # replaced/removed — a named key braind-* AND a command that is one
@@ -122,7 +123,7 @@ merge_hooks() { # mode(install|uninstall)
   python3 - "$mode" "$ROOT/hooks/hooks.json" "$target" "$REPO" <<'PY'
 import fcntl, json, os, shlex, sys, tempfile, time
 mode, snippet_path, target_path, repo = sys.argv[1:5]
-MANAGED = {"braind-session-start.sh", "braind-stop-sweep.sh"}
+MANAGED = {"braind-session-start.sh", "braind-stop-sweep.sh", "braind-bus-pointer.sh"}
 MANAGED_TAIL = ["clients", "agy", "hooks", "scripts"]
 
 def is_managed(named_key, command):

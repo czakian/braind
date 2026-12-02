@@ -118,6 +118,33 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   destinations, and any IO failure (the counter append under
   `$BRAIND_HOME/hooks/counters.jsonl` must succeed first). It never
   talks to the daemon.
+- **`hooks/` — S1 bus seam pointer (plan/braind-next item 48, P5):**
+  the named `braind-bus-pointer` SessionStart entry runs
+  `hooks/scripts/braind-bus-pointer.sh`, emitting one `injectSteps`
+  `systemMessage` carrying the P1 daemon-owned seam pointer
+  (`SEAM_POINTER_TEXT`, `crates/braind/src/bus.rs`, item 44)
+  **verbatim** — events may be queued durably, pull with bus
+  digest/inbox, preview/read never ack, only bus ack settles. It is
+  a **separate named hook**, not an append to the item-25 pointer:
+  the item-29 Stop sweep gates its rendered reason on that
+  pointer's pinned 147 proxy tokens (`147+rtok<300`), so growing it
+  by this text's 114 would silently disable the sweep. This
+  pointer is accounted in P1's own seam budget (its 114 proxy
+  tokens are counted inside the 300-token pointer+envelope total);
+  measured honestly, the two SessionStart injections together put
+  261 proxy tokens into context. Daemon-free static text (never a
+  daemon query), same strict-guard fail-open as item 25, asserts
+  no counts so it cannot go stale after ack. `injectSteps` persist
+  in agy history and SessionStart does not fire on
+  `--conversation` resume, so a resumed session keeps the one
+  persisted copy with no duplicate re-injection (K2/N1 replays in
+  `hooks/tests/test_bus_pointer.sh`). **Stop is not used for bus
+  presentation** — it carries the item-29 learn-sweep; whether a
+  Stop-presentation follow-up may ever be proposed stays gated on
+  the hooks item-29 verdict and is input to P7, not this slice.
+  PreInvocation stays omitted (per-prompt family) and no compact
+  seam is invented (agy has none). Scratch-proof only; live
+  `~/.gemini` install stays owner-gated (hooks item 14 / P7).
 - **PreInvocation: omitted — resume limitation recorded.** The probe
   proved SessionStart misses a real entry point — `--conversation`
   resume fires no SessionStart (run N1: PreInvocation with
@@ -292,4 +319,9 @@ clients/agy/install.sh [--dry-run] --uninstall-hooks
   PreInvocation arm, stdout byte-count-asserted fail-open including
   duplicate discriminators — scalar, container-valued first values,
   and literal NUL bytes piped in raw — token budget). Item 29 extends it
-  with the Stop checks.
+  with the Stop checks, and plan/braind-next item 48 adds
+  `hooks/tests/test_bus_pointer.sh` (the P5 contract: pointer
+  byte-identical to `SEAM_POINTER_TEXT` extracted from `bus.rs`,
+  no-counts copy lint, 114 tokens inside P1's 300 seam budget with the
+  item-25 pointer pinned unchanged at 147, daemon-free surface check,
+  K2/N1 exactly-once replays, byte-count fail-open).

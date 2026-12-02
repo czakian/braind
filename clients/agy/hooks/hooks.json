@@ -8,6 +8,15 @@
       }
     ]
   },
+  "braind-bus-pointer": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "\"$BRAIND_REPO/clients/agy/hooks/scripts/braind-bus-pointer.sh\"",
+        "timeout": 10
+      }
+    ]
+  },
   "braind-stop-sweep": {
     "Stop": [
       {

@@ -152,7 +152,10 @@ pub struct SessionClaim {
 }
 
 impl SessionClaim {
-    fn persist(&self, session: &str) -> std::io::Result<()> {
+    /// Store `session` as this key's relaunch target (atomic rename).
+    /// `pub(crate)`: the shim (T2c) persists its self-minted id through
+    /// the same claim, so both transports share one store.
+    pub(crate) fn persist(&self, session: &str) -> std::io::Result<()> {
         let tmp = self.store.with_extension("tmp");
         std::fs::write(&tmp, format!("{session}\n"))?;
         std::fs::rename(&tmp, &self.store)

@@ -449,7 +449,10 @@ async fn shim(home: PathBuf, mut args: Args) {
     if persona.is_some() {
         labels.persona = persona;
     }
-    let mut client = braind::shim::ShimClient::new(target, labels);
+    // T2c: claim the (parent, slot) relaunch key (item 20, shared
+    // with `connect`) so a relaunched shim resumes its own session.
+    let mut client =
+        braind::shim::ShimClient::for_shim(&home, target, labels).unwrap_or_else(|e| die(e));
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     braind::shim::shim(&mut client, stdin, tokio::io::stdout())
         .await

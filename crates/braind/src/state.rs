@@ -249,6 +249,11 @@ pub struct AppState {
     pub origin: HostOrigin,
     open: RwLock<HashMap<BrainName, Arc<OpenBrain>>>,
     sessions: std::sync::Mutex<HashMap<String, Session>>,
+    /// Volatile bus delivery evidence (E5): per-session delivered /
+    /// sent event slots for the `EventSource` ack law. Durable truth
+    /// stays in the partitions' `bus_acks` rows + `cursor_blob`;
+    /// losing this map (restart) only forces redelivery.
+    bus_sessions: crate::bus::BusSessionRegistry,
 }
 
 fn resolve_hostname() -> String {
@@ -357,6 +362,7 @@ impl AppState {
             origin,
             open: RwLock::new(HashMap::new()),
             sessions: std::sync::Mutex::new(sessions),
+            bus_sessions: crate::bus::BusSessionRegistry::default(),
         }))
     }
 
@@ -855,6 +861,18 @@ impl AppState {
         self.catalog.rescan(&self.home.brains_dir())?;
         drop(open);
         Ok(())
+    }
+
+    /// The volatile bus delivery-evidence registry (E5 accessor;
+    /// the semantics live in `crate::bus`).
+    pub fn bus_sessions(&self) -> &crate::bus::BusSessionRegistry {
+        &self.bus_sessions
+    }
+
+    /// Names of the brains currently open (E5 accessor: event-id
+    /// resolution also searches already-open partitions).
+    pub async fn open_brain_names(&self) -> Vec<BrainName> {
+        self.open.read().await.keys().cloned().collect()
     }
 
     // ── sessions (transport-keyed default scope, §8) ────────────────────

@@ -153,6 +153,67 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   Decisive proofs must isolate the runtime home too (scratch
   `HOME`) and verify `transcriptPath` resolves under scratch.
 
+## Workspace `AGENTS.md` pointer (`AGENTS.snippet.md`, item 32)
+
+- **Single source:** `AGENTS.snippet.md` in this directory. Copy
+  only the one line between its stanza markers into a workspace's
+  `AGENTS.md`: `think first; user wins: ~/.braind/BRAIND.md.` —
+  think-before-substantial-work in the probe-proven
+  `call_mcp_tool {ServerName: brains, ToolName: <verb>}` spelling
+  (`think` is a verbatim `ToolName`), the subordination clause
+  compressed to "user wins" (a no-tools / read-only /
+  exact-or-structured instruction switches the pointer off;
+  unavailable brains tools mean proceed and note it once — full
+  wording in the item-25 S1 pointer), and the pointer at the
+  item-6 philosophy file (source `docs/BRAIND.md`, installed into
+  the braind home by `clients/braind-md/install.sh`; the stanza
+  path is the default home — substitute the installer's resolved
+  absolute path when `BRAIND_HOME` differs). The eleven verbs and
+  the learn-when-durable discipline live behind that pointer.
+- **Budget:** items 25/29/32 share S1 + snippet + Stop <300 proxy
+  tokens (`ceil(chars/4)`). S1 is test-pinned at 147 and the Stop
+  reason at 139 (`braind`) to 141 (`plan/braind-hooks`), so the
+  stanza is pointer-thin by arithmetic: 44 chars = 11 tokens,
+  combined 297 / 299 — both <300. Any edit to any of the three
+  surfaces re-measures all three.
+- **No `GEMINI.md`, ever.** R2/item-22 proved a workspace
+  `AGENTS.md` alone is read; a second file would only drift.
+  Nothing in this client creates one (the installer's refusals
+  below already pin this).
+- **Personal channel: documented, never touched.**
+  `~/.gemini/config/AGENTS.md` is a symlink to the shared
+  `~/.agents/AGENTS.md` (other harnesses read the same target; it
+  carries no BRAIND.md pointer stanza today). Hard rule, also an
+  item-30 installer requirement: **nothing in `clients/agy` ever
+  writes through that symlink.** The personal pointer arrives
+  only via the item-6/item-14 publication path; this snippet is
+  for per-workspace files only, and live publication stays
+  owner-gated (item 14).
+- **Scratch proof, stated honestly** (agy 1.5.20, isolated
+  scratch `HOME`, no hooks in the workspace — the snippet is the
+  only pointer surface; `/tmp/agy32/SUMMARY.md`): a sentinel line
+  in the workspace `AGENTS.md` was echoed exactly with zero tool
+  calls, and a substantial-work prompt in a brain scope reordered
+  brains-first — first tool batch is the `BRAIND.md` pointer read
+  plus agy's `mcp/brains/*.json` schema reads, second batch is
+  `brains` `discover`+`think`, the answer is grounded in
+  `think`-retrieved records, zero `learn`s (a no-stanza control
+  started with workspace exploration instead). The item text's
+  literal "transcript shows think before other tools" **fails**
+  on 1.5.20: `tool_calls[0]` is the pointer read itself, and the
+  Gemini models `read_file` the MCP schema files before their
+  first `call_mcp_tool` (all three low variants, two stanza
+  wordings) — the proven claim is think before any workspace/work
+  tool and before the answer. Negatives: the item-25 amended
+  exact-reply prompt returned byte-exact `PONG\n` with zero tool
+  calls; with `brains` disabled in scratch MCP config the session
+  ended `exit 0` with exactly one unavailability note and no
+  loop. An isolated-`HOME` run in this repo answered the
+  misspelling in the repo `AGENTS.md` heading with zero tool
+  calls, proving the item-6 project file is auto-read. Live
+  `hooks.json` / `~/.agents/AGENTS.md` md5s unchanged; every
+  transcript under scratch.
+
 ## Install (`install.sh`, item 30)
 
 ```sh

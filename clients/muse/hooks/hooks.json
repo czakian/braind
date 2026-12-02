@@ -1,5 +1,5 @@
 {
-  "description": "braind Muse hooks \u2014 merge this \"hooks\" object into Muse settings (~/.config/muse/settings.json) to wire them; clients/muse/install.sh --hooks does the merge safely (exact managed identities only, shell-quoted absolute paths, atomic write, original backup preserved; --uninstall-hooks removes only managed entries). The PostToolUse rustfmt-on-write entry is global dev tooling and is installed ONLY with --hooks --rustfmt-hook, never by --hooks alone. $BRAIND_REPO in a command names the braind checkout root; the installer replaces it with the shell-quoted absolute script path \u2014 shell-quote it yourself if merging by hand (checkout paths may contain spaces/$/quotes). Muse reads hooks from settings, not from a hooks.json file; this file is the snippet. Event and payload shapes verified against Muse 1.4.25 by fired probes (SessionStart additionalContext delivered; Stop decision:block re-enters the main model but concatenates replies, so the Stop sweep is DEFAULT-OFF \u2014 inert unless a workspace opts in with .braind/stop-sweep.enabled (or a session sets BRAIND_STOP_SWEEP=1) \u2014 and even then blocks only for braind-work sessions whose last user prompt is verifiably free of no-tools/read-only/exact-output restrictions; Pre/PostCompact observe-only).",
+  "description": "braind Muse hooks — merge this \"hooks\" object into Muse settings (~/.config/muse/settings.json) to wire them; clients/muse/install.sh --hooks does the merge safely (exact managed identities only, shell-quoted absolute paths, atomic write, original backup preserved; --uninstall-hooks removes only managed entries). The PostToolUse rustfmt-on-write entry is global dev tooling and is installed ONLY with --hooks --rustfmt-hook, never by --hooks alone. $BRAIND_REPO in a command names the braind checkout root; the installer replaces it with the shell-quoted absolute script path — shell-quote it yourself if merging by hand (checkout paths may contain spaces/$/quotes). Muse reads hooks from settings, not from a hooks.json file; this file is the snippet. Event and payload shapes verified against Muse 1.4.25 by fired probes (SessionStart additionalContext delivered; Stop decision:block re-enters the main model but concatenates replies, so the Stop sweep is DEFAULT-OFF — inert unless a workspace opts in with .braind/stop-sweep.enabled (or a session sets BRAIND_STOP_SWEEP=1) — and even then blocks only for braind-work sessions whose last user prompt is verifiably free of no-tools/read-only/exact-output restrictions; Pre/PostCompact observe-only). Item-15 dispatch seam: the PreToolUse(subagent_spawn) guard verifies brain+item/persona/brains are carried (advisory; Muse has no planning-exit event, so its text is the S5 fallback) and PostToolUse(subagent_spawn) runs the pre-exit sweep return check (contract-tested; model visibility on that matcher is not fired-proven).",
   "hooks": {
     "SessionStart": [
       {
@@ -48,6 +48,15 @@
           {
             "type": "command",
             "command": "\"$BRAIND_REPO/clients/muse/hooks/scripts/rustfmt-on-write.sh\""
+          }
+        ]
+      },
+      {
+        "matcher": "subagent_spawn",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$BRAIND_REPO/clients/muse/hooks/scripts/braind-dispatch-return.sh\""
           }
         ]
       }

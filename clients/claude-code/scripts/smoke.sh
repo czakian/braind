@@ -146,6 +146,12 @@ else
     fi
 fi
 
+if bash "$PLUGIN_ROOT/hooks/tests/test_dispatch_hooks.sh" >/dev/null 2>&1; then
+    ok "hooks/tests/test_dispatch_hooks.sh (item-15 scratch-installed)"
+else
+    fail "hooks/tests/test_dispatch_hooks.sh (item-15 scratch-installed)"
+fi
+
 # Item-7 draft stanzas (docs/*.draft.md): canonical markers, scratch only.
 if bash "$PLUGIN_ROOT/../stanzas/test_stanzas.sh" >/dev/null 2>&1; then
     ok "stanzas/test_stanzas.sh (item-7 draft markers)"

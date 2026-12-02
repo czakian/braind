@@ -574,10 +574,12 @@ check "post-commit TERM: marker is new digest" "$(cat "$PTH/.agents/.AGENTS.md.b
 
 # --- turn 4: overlapping root --agents from distinct checkouts stay coherent -
 mk_checkout() { # mk_checkout <name> <tag> -> $CKOUT minimal root-installable copy
-  CKOUT="$SCRATCH/checkout-$1"; mkdir -p "$CKOUT/clients/agents" "$CKOUT/clients/claude-code/bin" || exit 1
+  CKOUT="$SCRATCH/checkout-$1"; mkdir -p "$CKOUT/clients/agents" "$CKOUT/clients/claude-code/bin" "$CKOUT/clients/braind-md" "$CKOUT/docs" || exit 1
   cp "$ROOT_INSTALL" "$CKOUT/install.sh" || exit 1
   { cat "$SRC"; printf '<!-- checkout %s -->\n' "$2"; } >"$CKOUT/AGENTS.md" || exit 1
   cp "$INSTALL" "$CKOUT/clients/agents/install.sh" || exit 1
+  cp "$ROOT/../braind-md/install.sh" "$CKOUT/clients/braind-md/install.sh" || exit 1
+  cp "$ROOT/../../docs/BRAIND.md" "$CKOUT/docs/BRAIND.md" || exit 1
   cp -r "$ROOT/../review" "$CKOUT/clients/review" || exit 1
   cp "$ROOT/../../clients/claude-code/bin/braind-auth-headers.sh" "$CKOUT/clients/claude-code/bin/" || exit 1
   printf '[workspace]\n' >"$CKOUT/Cargo.toml" || exit 1

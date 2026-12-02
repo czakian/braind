@@ -25,6 +25,8 @@
 # The repo-root AGENTS.md is installed on EVERY run (not behind --agents):
 # ~/.agents/AGENTS.md plus symlinks for Muse/Claude, Codex and agy —
 # clients/agents/install.sh (digest-safe; honours --dry-run/--replace).
+# So is docs/BRAIND.md, into the selected --home, with the home-pointer
+# hint printed (never written for you): clients/braind-md/install.sh.
 #     --replace       allow replacing a binary / unit / port this script did not install
 #     --dry-run       print the plan; change nothing
 #
@@ -63,7 +65,7 @@ while [ $# -gt 0 ]; do
     --agents) AGENTS=1; shift ;;
     --replace) REPLACE=1; shift ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
     *) echo "install: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -328,6 +330,15 @@ if [ "$AGENTS" = 1 ]; then
   fi
 fi
 release_agents_lock
+
+# --- BRAIND.md into the selected home ---------------------------------------
+# Every run, still before the build so a refusal (an edited or
+# unmanaged BRAIND.md) fails fast. Digest-safe like the AGENTS step;
+# prints the home-pointer hint with the resolved path rendered in.
+braind_md_args=(--home "$HOME_DIR")
+[ "$DRY" = 1 ] && braind_md_args+=(--dry-run)
+[ "$REPLACE" = 1 ] && braind_md_args+=(--replace)
+"$REPO_ROOT/clients/braind-md/install.sh" "${braind_md_args[@]}"
 
 # --- build + install ----------------------------------------------------
 run cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p braind --features "$FEATURES"

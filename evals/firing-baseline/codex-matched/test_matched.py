@@ -99,7 +99,7 @@ class TestRunArmParsers(unittest.TestCase):
             os.makedirs(live)
             _home, codex_home = run_arm.prepare_home(
                 os.path.join(tmp, "scratch"), live, "/braind", "/bin/braind",
-                "gpt-6.2-sol", "xhigh", False, [])
+                "gpt-6.2-sol", "xhigh", False, [], pin_file=False)
             cfg = open(os.path.join(codex_home, "config.toml")).read()
             self.assertIn('sandbox_mode = "danger-full-access"', cfg)
             self.assertIn("[mcp_servers.brains]", cfg)
@@ -194,6 +194,98 @@ class TestPinnedInputs(unittest.TestCase):
             self.assertTrue(man["config_sha256"])
             self.assertTrue(man["agents_sha256"])
 
+    # Item-21 F1 residual (audit 01M8W2ZP): a pin that names an input
+    # refuses when that input is ABSENT, not only when it changed —
+    # an empty CODEX_HOME once verified clean and reported [].
+    def test_execute_empty_home_refused_when_pinned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = run_arm.load_pin(self._pin(
+                tmp, "A\n", {"s1/SKILL.md": "skill\n"}))
+            codex_home = os.path.join(tmp, "empty-home")
+            os.makedirs(codex_home)
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.verify_pinned_in_home(codex_home, pin)
+            self.assertIn("AGENTS", str(cm.exception))
+
+    def test_execute_missing_agents_refused_when_pinned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = run_arm.load_pin(self._pin(tmp, "A\n", {}))
+            codex_home = os.path.join(tmp, "home")
+            os.makedirs(codex_home)
+            open(os.path.join(codex_home, "config.toml"), "w").write("x\n")
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.verify_pinned_in_home(codex_home, pin)
+            self.assertIn("missing", str(cm.exception).lower())
+
+    def test_execute_missing_skills_dir_refused_when_pinned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = run_arm.load_pin(self._pin(
+                tmp, "A\n", {"s1/SKILL.md": "skill\n"}))
+            codex_home = os.path.join(tmp, "home")
+            os.makedirs(codex_home)
+            open(os.path.join(codex_home, "AGENTS.md"), "w").write("A\n")
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.verify_pinned_in_home(codex_home, pin)
+            self.assertIn("s1/SKILL.md", str(cm.exception))
+
+    def test_execute_missing_one_skill_file_refused_when_pinned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = run_arm.load_pin(self._pin(
+                tmp, "A\n", {"s1/SKILL.md": "skill\n",
+                             "s2/SKILL.md": "skill2\n"}))
+            codex_home = os.path.join(tmp, "home")
+            os.makedirs(os.path.join(codex_home, "skills", "s1"))
+            open(os.path.join(codex_home, "AGENTS.md"), "w").write("A\n")
+            open(os.path.join(codex_home, "skills", "s1", "SKILL.md"),
+                 "w").write("skill\n")
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.verify_pinned_in_home(codex_home, pin)
+            self.assertIn("s2/SKILL.md", str(cm.exception))
+
+    def test_execute_intact_base_reports_stage_additions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = run_arm.load_pin(self._pin(
+                tmp, "A\n", {"s1/SKILL.md": "skill\n"}))
+            codex_home = os.path.join(tmp, "home")
+            os.makedirs(os.path.join(codex_home, "skills", "s1"))
+            os.makedirs(os.path.join(codex_home, "skills", "stage"))
+            open(os.path.join(codex_home, "AGENTS.md"), "w").write("A\n")
+            open(os.path.join(codex_home, "skills", "s1", "SKILL.md"),
+                 "w").write("skill\n")
+            open(os.path.join(codex_home, "skills", "stage", "SKILL.md"),
+                 "w").write("stage\n")
+            self.assertEqual(run_arm.verify_pinned_in_home(codex_home, pin),
+                             ["stage/SKILL.md"])
+
+    def test_prepare_missing_agents_source_refused_when_pinned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = self._pin(tmp, "BEFORE agents\n", {})
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)  # no AGENTS.md source at all
+            scratch = os.path.join(tmp, "scratch")
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.prepare_home(
+                    scratch, live, "/braind", "/bin/braind",
+                    "gpt-6.2-sol", "xhigh", False, [], pin_file=pin)
+            self.assertIn("AGENTS", str(cm.exception))
+            self.assertFalse(os.path.exists(
+                os.path.join(scratch, "home", ".codex", "config.toml")))
+
+    def test_prepare_missing_skills_source_refused_when_pinned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = self._pin(tmp, "A\n", {"s1/SKILL.md": "skill\n"})
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            open(os.path.join(live, "AGENTS.md"), "w").write("A\n")
+            scratch = os.path.join(tmp, "scratch")
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.prepare_home(
+                    scratch, live, "/braind", "/bin/braind",
+                    "gpt-6.2-sol", "xhigh", False, [], pin_file=pin)
+            self.assertIn("skills", str(cm.exception).lower())
+            self.assertFalse(os.path.exists(
+                os.path.join(scratch, "home", ".codex", "config.toml")))
+
 
 class TestPrepareExecuteSplit(unittest.TestCase):
     def test_execute_preserves_layered_config(self):
@@ -203,7 +295,7 @@ class TestPrepareExecuteSplit(unittest.TestCase):
             scratch = os.path.join(tmp, "scratch")
             _h, codex_home = run_arm.prepare_home(
                 scratch, live, "/braind", "/bin/braind",
-                "gpt-6.2-sol", "xhigh", False, [], pin_file=None)
+                "gpt-6.2-sol", "xhigh", False, [], pin_file=False)
             cfg = os.path.join(codex_home, "config.toml")
             with open(cfg, "a") as f:
                 f.write("# STAGE LAYER MARKER\n")
@@ -230,7 +322,7 @@ class TestPrepareExecuteSplit(unittest.TestCase):
             scratch = os.path.join(tmp, "scratch")
             _h, codex_home = run_arm.prepare_home(
                 scratch, live, "/braind", "/bin/braind",
-                "gpt-6.2-sol", "xhigh", False, [], pin_file=None,
+                "gpt-6.2-sol", "xhigh", False, [], pin_file=False,
                 extra_config=[frag])
             self.assertIn("[features]",
                           open(os.path.join(codex_home, "config.toml")).read())

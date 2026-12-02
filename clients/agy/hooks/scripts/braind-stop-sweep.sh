@@ -70,8 +70,10 @@
 #      ACKNOWLEDGED, still-applicable attach write binding (the
 #      MODEL/GENERIC result record carries the daemon's
 #      attachment_json as the result body's ONE top-level JSON
-#      value — Agy metadata lines separated, only whitespace
-#      afterward, parsed whole in any member order; nested or
+#      value — only the observed Agy metadata lines ("Created
+#      At:"/"Completed At:" + ISO timestamp, complete lines) may
+#      precede it and only whitespace may follow, parsed whole in
+#      any member order; other prose before the body, nested or
 #      trailing data never confirms; an agent-registering attach
 #      adds an agent member; a failed or
 #      unacked request, a one-off learn brain:, an unparsable ack,
@@ -445,22 +447,42 @@ def call_args(call):
     return args
 
 
+META_LINE = re.compile(
+    r"^(?:Created|Completed) At: "
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
+    r"(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$")
+
+
 def result_object(content):
     """The ONE top-level JSON object of a result body, or None. Agy
     prefixes the daemon body with metadata lines (observed:
-    "Created At:"/"Completed At:" lines, then the body); everything
-    before the first "{" is that metadata. From there exactly one
-    complete JSON value must decode with only whitespace afterward —
-    the end offset governs, so ack-shaped fields nested under a
-    wrapper ({"details": {...}}), trailing non-JSON text, or a
-    second JSON value never establish a binding or a clearing.
-    Member order on that one object stays free (an agent-registering
-    attach serializes "agent" alongside attached/write)."""
+    "Created At:"/"Completed At:" lines with an ISO timestamp, then
+    the body). ONLY those observed lines may precede the body: any
+    other prose before the first "{" is not metadata, so an ack-shaped
+    object embedded in prose never confirms (item-29 F2 residual —
+    the split once trusted everything before the first "{"). The
+    prefix must be complete lines: same-line text before the "{",
+    or any non-metadata line, refuses. No prefix at all is fine (no
+    text is trusted). From the body start exactly one complete JSON
+    value must decode with only whitespace afterward — the end
+    offset governs, so ack-shaped fields nested under a wrapper
+    ({"details": {...}}), trailing non-JSON text, or a second JSON
+    value never establish a binding or a clearing. Member order on
+    that one object stays free (an agent-registering attach
+    serializes "agent" alongside attached/write)."""
     if not isinstance(content, str):
         return None
     start = content.find("{")
     if start < 0:
         return None
+    prefix = content[:start]
+    if prefix.strip():
+        nl = prefix.rfind("\n")
+        if prefix[nl + 1:].strip():
+            return None  # same-line prose before the body, not metadata
+        for line in prefix[:nl + 1].splitlines():
+            if line.strip() and not META_LINE.match(line.rstrip("\r")):
+                return None
     try:
         obj, end = json.JSONDecoder(
             parse_constant=bad_const).raw_decode(content, start)

@@ -48,7 +48,19 @@ Claude Code to it and carries the nine user-facing skills.
   permissionDecision, so the native plan-approval prompt is
   preserved) and `braind-dispatch-return.sh` (`PostToolUse`
   `Agent|Task` — flags an executor return with no braind refs and no
-  explicit nothing-durable/read-only result).
+  explicit nothing-durable/read-only result). The item-8 rare seams
+  (also advisory, brain-gated, contract- and scratch-tested in
+  `hooks/tests/test_lifecycle_hooks.sh`; live wiring gated on
+  item 14): `braind-session-start.sh` (`SessionStart` — thin pointer
+  at the `brains` server, with a post-compaction re-injection text
+  for `source=compact`), `braind-stop-sweep.sh` (`Stop` — opt-in
+  only via `.braind/stop-sweep.enabled` or `BRAIND_STOP_SWEEP=1`;
+  asks the model to learn anything durable before finishing, and
+  stays silent whenever restrictions, scope or eligibility are not
+  verifiable) and `braind-compact-observe.sh` (`PreCompact`/
+  `PostCompact` — counts boundaries only; on Muse a
+  PreCompact hook's stdout reaches just the compaction summarizer,
+  so it is never a learn channel and this hook emits nothing).
 
 Tool names depend on who registers the server: `mcp__brains__<verb>` for a
 user-scope registration, `mcp__plugin_braind_brains__<verb>` when this

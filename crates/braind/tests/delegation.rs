@@ -1,0 +1,892 @@
+//! M3 (plan/braind-next item 42): delegation UX over dockets —
+//! `bus delegate` creates a SPACE docket item + a delegation-class
+//! addressed event; `plan claim|release|propose|accept|reject` drive
+//! it through `AppState::docket_transition` (D2); the delegator
+//! waits on the exactly-one addressed completion. Exercised through
+//! `tools::dispatch` with registered sessions (the wire surface the
+//! MCP-HTTP and gRPC transports share).
+
+use std::sync::Arc;
+
+use braind::config::Config;
+use braind::state::AppState;
+use braind::tools;
+use serde_json::{json, Value};
+
+fn test_state(home: &std::path::Path) -> Arc<AppState> {
+    test_state_with(home, |_| {})
+}
+
+fn test_state_with(home: &std::path::Path, tweak: impl FnOnce(&mut Config)) -> Arc<AppState> {
+    let embedder = Arc::new(brain_embed::hash_embed::HashEmbedder::new(64));
+    let mut config = Config::default();
+    config.origin.user = Some("tester".into());
+    config.origin.host = Some("testhost".into());
+    config.bus.burst = 1_000_000;
+    config.bus.rate_per_min = 1_000_000;
+    tweak(&mut config);
+    AppState::open(
+        brain_store::BraindHome::new(home),
+        config,
+        embedder.clone(),
+        embedder,
+    )
+    .unwrap()
+}
+
+async fn dispatch(state: &AppState, session: &str, tool: &str, args: Value) -> Value {
+    tools::dispatch(state, session, tool, args)
+        .await
+        .unwrap_or_else(|e| panic!("dispatch {tool} refused: {e}"))
+}
+
+async fn dispatch_err(state: &AppState, session: &str, tool: &str, args: Value) -> String {
+    tools::dispatch(state, session, tool, args)
+        .await
+        .map(|v| panic!("dispatch {tool} should refuse, got {v}"))
+        .unwrap_err()
+        .to_string()
+}
+
+/// Registered attach: returns the daemon-assigned agent_id.
+async fn register(state: &AppState, session: &str, persona: Option<&str>, subs: &[&str]) -> String {
+    let mut agent = json!({ "harness": "muse", "subscriptions": subs });
+    if let Some(p) = persona {
+        agent["persona"] = json!(p);
+    }
+    let out = dispatch(
+        state,
+        session,
+        "attach",
+        json!({ "brains": ["room"], "create": true, "agent": agent }),
+    )
+    .await;
+    out["agent"]["agent_id"].as_str().unwrap().to_string()
+}
+
+fn items_of<'a>(page: &'a Value, class: &str) -> Vec<&'a Value> {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["class"] == class)
+        .collect()
+}
+
+async fn inbox(state: &AppState, session: &str) -> Value {
+    dispatch(state, session, "bus", json!({ "op": "inbox" })).await
+}
+
+fn delegate_args(to_agent: &str, request_id: &str) -> Value {
+    json!({
+        "op": "delegate", "brain": "room", "to_agent_id": to_agent,
+        "title": "investigate the flaky test",
+        "description": "find why it flakes and propose a fix",
+        "mode": "read", "request_id": request_id,
+    })
+}
+
+/// (a) FULL WALK: A delegates -> B inbox (read-ack distinct from
+/// cursor ack, both asserted) -> B claims epoch 1 -> C claim refuses
+/// -> B checklist+propose with evidence -> gate A accepts -> A gets
+/// exactly one ADDRESSED completion, B one via subscription; plan
+/// get shows claim/proposal/checklist; delegate request_id retry
+/// returns the same item+event (frozen data.request_id dedupe).
+#[tokio::test]
+async fn m3_full_delegate_claim_propose_accept_walk() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let (a, b, c) = ("sess-a", "sess-b", "sess-c");
+    let agent_a = register(&st, a, Some("orchestrator"), &["room"]).await;
+    let agent_b = register(&st, b, Some("implementer"), &["room"]).await;
+    register(&st, c, Some("implementer"), &["room"]).await;
+
+    // A delegates to B.
+    let first = dispatch(&st, a, "bus", delegate_args(&agent_b, "m3-walk-1")).await;
+    let item_id = first["item_id"].as_i64().unwrap();
+    let event_id = first["event_id"].as_str().unwrap().to_string();
+    assert_eq!(first["item_ref"], json!(format!("room:items:{item_id}")));
+    assert_eq!(first["ref"], json!(format!("room:events:{event_id}")));
+    assert_eq!(first["deduplicated"], false);
+    assert_eq!(first["item"]["item_type"], "delegation");
+    assert_eq!(first["item"]["status"], "open");
+
+    // Retry with the same request_id returns the original item+event.
+    let retry = dispatch(&st, a, "bus", delegate_args(&agent_b, "m3-walk-1")).await;
+    assert_eq!(retry["item_id"], first["item_id"]);
+    assert_eq!(retry["event_id"], first["event_id"]);
+    assert_eq!(retry["deduplicated"], true);
+    let listed = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "list", "item_type": "delegation" }),
+    )
+    .await;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1, "{listed}");
+
+    // The stored delegation event is addressed to B and joins the item.
+    let brain = st
+        .brain(&brain_core::BrainName::parse("room").unwrap())
+        .await
+        .unwrap();
+    let stored = brain.partition.bus().get(&event_id).unwrap().unwrap();
+    assert_eq!(stored.class, brain_store::EventClass::Delegation);
+    assert_eq!(stored.recipient_agent_id.as_deref(), Some(agent_b.as_str()));
+    assert_eq!(stored.item_id, Some(item_id));
+    assert_eq!(stored.agent_id.as_deref(), Some(agent_a.as_str()));
+    // item_refs wire the item to its delegation event.
+    let detail = brain.partition.ledger().get(item_id).unwrap();
+    assert!(
+        detail
+            .refs
+            .iter()
+            .any(|r| r.r#ref == format!("room:events:{event_id}")),
+        "refs: {:?}",
+        detail.refs
+    );
+    assert!(
+        detail.item.data.contains("\"request_id\":\"m3-walk-1\"")
+            || detail.item.data.contains("m3-walk-1"),
+        "data carries request_id: {}",
+        detail.item.data
+    );
+    assert!(
+        detail.item.data.contains(&agent_a),
+        "data carries delegator_agent_id: {}",
+        detail.item.data
+    );
+
+    // B's inbox: exactly one delegation, unread.
+    let page = inbox(&st, b).await;
+    let dels = items_of(&page, "delegation");
+    assert_eq!(dels.len(), 1, "{page}");
+    assert_eq!(dels[0]["event_id"], json!(event_id));
+    assert_eq!(dels[0]["item_ref"], json!(format!("room:items:{item_id}")));
+    assert_eq!(dels[0]["state"], "unread");
+    assert_eq!(dels[0]["from"], json!(agent_a));
+
+    // read_ack records read WITHOUT advancing the cursor.
+    dispatch(
+        &st,
+        b,
+        "bus",
+        json!({ "op": "read_ack", "event_ids": [event_id] }),
+    )
+    .await;
+    let page = inbox(&st, b).await;
+    let dels = items_of(&page, "delegation");
+    assert_eq!(dels.len(), 1, "read_ack must not advance: {page}");
+    assert_eq!(dels[0]["state"], "read");
+
+    // ack is the cursor advance: gone afterwards.
+    dispatch(
+        &st,
+        b,
+        "bus",
+        json!({ "op": "ack", "event_ids": [event_id] }),
+    )
+    .await;
+    let page = inbox(&st, b).await;
+    assert_eq!(items_of(&page, "delegation").len(), 0, "{page}");
+
+    // B claims: epoch 1, claim stamp is B's session agent_id, the
+    // delegation's mode/gate (in data) become the claim's.
+    let claimed = dispatch(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": item_id, "lease_secs": 3600 }),
+    )
+    .await;
+    assert_eq!(claimed["status"], "in_progress", "{claimed}");
+    assert_eq!(claimed["claim_agent_id"], json!(agent_b));
+    assert_eq!(claimed["claim_epoch"], 1);
+    assert_eq!(claimed["mode"], "read");
+    assert_eq!(
+        claimed["gate_agent_id"],
+        json!(agent_a),
+        "gate defaults to the delegator: {claimed}"
+    );
+
+    // C's claim refuses while B holds it.
+    let err = dispatch_err(
+        &st,
+        c,
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": item_id }),
+    )
+    .await;
+    assert!(
+        err.contains("illegal transition") || err.contains("in_progress"),
+        "second claim: {err}"
+    );
+
+    // Legacy update still cannot set awaiting_review over the wire.
+    let plain = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "add", "item_type": "task", "title": "plain" }),
+    )
+    .await;
+    let err = dispatch_err(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "update", "id": plain["id"],
+                "status": "awaiting_review" }),
+    )
+    .await;
+    assert!(err.contains("awaiting_review"), "update refusal: {err}");
+
+    // B proposes with a replace-all checklist + resolvable evidence.
+    let proposed = dispatch(
+        &st,
+        b,
+        "plan",
+        json!({
+            "brain": "room", "op": "propose", "id": item_id,
+            "evidence": [format!("room:items:{item_id}")],
+            "checklist": [{ "text": "reproduced the flake", "done": true },
+                          { "text": "root cause written up", "done": true }],
+        }),
+    )
+    .await;
+    assert_eq!(proposed["status"], "awaiting_review", "{proposed}");
+    assert_eq!(proposed["proposal_epoch"], 1);
+
+    // plan get shows claim/proposal/checklist for a docket-touched item.
+    let got = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "get", "id": item_id, "related": false }),
+    )
+    .await;
+    assert_eq!(got["claim"]["agent_id"], json!(agent_b), "{got}");
+    assert_eq!(got["claim"]["epoch"], 1);
+    assert_eq!(got["claim"]["gate_agent_id"], json!(agent_a));
+    assert_eq!(got["proposal"]["epoch"], 1, "{got}");
+    let evidence = got["proposal"]["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(), 1);
+    assert!(
+        evidence[0]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("room:items:{item_id}")),
+        "evidence: {evidence:?}"
+    );
+    let checklist = got["checklist"].as_array().unwrap();
+    assert_eq!(checklist.len(), 2, "{got}");
+    assert_eq!(checklist[0]["text"], "reproduced the flake");
+    assert_eq!(checklist[0]["done"], true);
+
+    // update cannot move OUT of awaiting_review either.
+    let err = dispatch_err(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "update", "id": item_id, "status": "done" }),
+    )
+    .await;
+    assert!(err.contains("awaiting_review"), "leave refusal: {err}");
+
+    // Gate A accepts.
+    let accepted = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "accept", "id": item_id }),
+    )
+    .await;
+    assert_eq!(accepted["status"], "done", "{accepted}");
+
+    // Exactly one completion event exists for the item, addressed
+    // to the delegator A.
+    let events = brain.partition.bus().after(0, 100).unwrap();
+    let completions: Vec<_> = events
+        .iter()
+        .filter(|e| e.class == brain_store::EventClass::Completion && e.item_id == Some(item_id))
+        .collect();
+    assert_eq!(completions.len(), 1, "events: {events:?}");
+    assert_eq!(
+        completions[0].recipient_agent_id.as_deref(),
+        Some(agent_a.as_str()),
+        "completion is addressed to the delegator"
+    );
+
+    // A pulls exactly one addressed completion; B one via subscription.
+    let page_a = inbox(&st, a).await;
+    let comps_a: Vec<_> = items_of(&page_a, "completion")
+        .into_iter()
+        .filter(|i| i["item_ref"] == json!(format!("room:items:{item_id}")))
+        .collect();
+    assert_eq!(comps_a.len(), 1, "A inbox: {page_a}");
+    let page_b = inbox(&st, b).await;
+    let comps_b: Vec<_> = items_of(&page_b, "completion")
+        .into_iter()
+        .filter(|i| i["item_ref"] == json!(format!("room:items:{item_id}")))
+        .collect();
+    assert_eq!(comps_b.len(), 1, "B inbox: {page_b}");
+    assert_eq!(comps_a[0]["event_id"], comps_b[0]["event_id"]);
+}
+
+/// (b) Stale walk: B's lease expires (lazy sweep at plan get), C
+/// claims at the advanced epoch, and B's propose under its old
+/// epoch refuses EpochStale. (The accept-side EpochStale revalidation
+/// is D2's store test: the pure transition table never leaves a
+/// mismatched proposal in awaiting_review.)
+#[tokio::test]
+async fn m3_stale_epoch_after_lease_expiry_refuses() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let (a, b, c) = ("sess-a", "sess-b", "sess-c");
+    register(&st, a, None, &["room"]).await;
+    let agent_b = register(&st, b, None, &["room"]).await;
+    let agent_c = register(&st, c, None, &["room"]).await;
+
+    let first = dispatch(&st, a, "bus", delegate_args(&agent_b, "m3-stale-1")).await;
+    let item_id = first["item_id"].as_i64().unwrap();
+
+    // B claims with an already-elapsing lease.
+    let claimed = dispatch(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": item_id, "lease_secs": 0 }),
+    )
+    .await;
+    assert_eq!(claimed["claim_epoch"], 1, "{claimed}");
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // plan get runs the lazy expiry sweep first: released to open.
+    let got = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "get", "id": item_id, "related": false }),
+    )
+    .await;
+    assert_eq!(got["status"], "open", "sweep released it: {got}");
+    assert_eq!(got["claim_agent_id"], Value::Null, "{got}");
+
+    // C claims at the advanced epoch (expire +1, claim +1 per the
+    // frozen D1 table: 1 -> 2 -> 3).
+    let reclaimed = dispatch(
+        &st,
+        c,
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": item_id, "lease_secs": 3600 }),
+    )
+    .await;
+    assert_eq!(reclaimed["claim_agent_id"], json!(agent_c), "{reclaimed}");
+    assert_eq!(reclaimed["claim_epoch"], 3, "{reclaimed}");
+
+    // B's propose bound to its stale epoch refuses EpochStale.
+    let err = dispatch_err(
+        &st,
+        b,
+        "plan",
+        json!({
+            "brain": "room", "op": "propose", "id": item_id, "expected_epoch": 1,
+            "evidence": [format!("room:items:{item_id}")],
+        }),
+    )
+    .await;
+    assert!(err.contains("stale"), "B stale propose: {err}");
+    assert!(err.contains("epoch"), "B stale propose: {err}");
+
+    // The fresh holder completes normally.
+    dispatch(
+        &st,
+        c,
+        "plan",
+        json!({
+            "brain": "room", "op": "propose", "id": item_id, "expected_epoch": 3,
+            "evidence": [format!("room:items:{item_id}")],
+        }),
+    )
+    .await;
+    let accepted = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "accept", "id": item_id }),
+    )
+    .await;
+    assert_eq!(accepted["status"], "done");
+}
+
+/// (c) Crash between item and event: an open delegation item with a
+/// data.request_id and NO event is surfaced by plan list, and the
+/// request_id retry completes the event append — same item, the
+/// derived event, exactly one delegation event afterward.
+#[tokio::test]
+async fn m3_crash_between_item_and_event_retry_completes_it() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let (a, b) = ("sess-a", "sess-b");
+    let agent_a = register(&st, a, None, &["room"]).await;
+    let agent_b = register(&st, b, None, &["room"]).await;
+
+    // Simulate the crash: the item landed (as delegate writes it),
+    // the event append never happened.
+    let brain = st
+        .brain(&brain_core::BrainName::parse("room").unwrap())
+        .await
+        .unwrap();
+    let data = json!({
+        "request_id": "m3-crash-1",
+        "delegator_agent_id": agent_a,
+        "to_agent_id": agent_b,
+        "mode": "read",
+    })
+    .to_string();
+    let orphaned = brain
+        .partition
+        .ledger()
+        .add(
+            &brain_store::NewItem {
+                item_type: "delegation".into(),
+                title: "crashed delegation".into(),
+                description: "event never landed".into(),
+                data: Some(data),
+                ..Default::default()
+            },
+            "test-crash",
+        )
+        .unwrap();
+    let events = brain.partition.bus().after(0, 100).unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|e| e.class != brain_store::EventClass::Delegation),
+        "no delegation event yet"
+    );
+    // plan list surfaces the orphan.
+    let listed = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "list", "item_type": "delegation" }),
+    )
+    .await;
+    assert!(
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == json!(orphaned.id)),
+        "{listed}"
+    );
+
+    // The retry completes the event append on the SAME item.
+    let retry = dispatch(
+        &st,
+        a,
+        "bus",
+        json!({
+            "op": "delegate", "brain": "room", "to_agent_id": agent_b,
+            "title": "crashed delegation", "description": "event never landed",
+            "mode": "read", "request_id": "m3-crash-1",
+        }),
+    )
+    .await;
+    assert_eq!(retry["item_id"], json!(orphaned.id), "{retry}");
+    assert_eq!(retry["deduplicated"], true);
+    let event_id = retry["event_id"].as_str().unwrap();
+    let stored = brain.partition.bus().get(event_id).unwrap().unwrap();
+    assert_eq!(stored.class, brain_store::EventClass::Delegation);
+    assert_eq!(stored.item_id, Some(orphaned.id));
+    let events = brain.partition.bus().after(0, 100).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.class == brain_store::EventClass::Delegation)
+            .count(),
+        1,
+        "exactly one delegation event after the heal"
+    );
+    // And B can pull it.
+    let page = inbox(&st, b).await;
+    assert_eq!(items_of(&page, "delegation").len(), 1, "{page}");
+}
+
+/// (d) Hop chain at max_hops: creation allowed, claim refuses
+/// HopLimit, the chain (hop_count + from_item) is visible in get.
+#[tokio::test]
+async fn m3_hop_chain_at_max_refuses_claim() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state_with(home.path(), |cfg| cfg.bus.max_hops = 2);
+    let (a, b) = ("sess-a", "sess-b");
+    register(&st, a, None, &["room"]).await;
+    let agent_b = register(&st, b, None, &["room"]).await;
+
+    let hop_args = |n: i64, from: Option<i64>| {
+        let mut args = json!({
+            "op": "delegate", "brain": "room", "to_agent_id": agent_b,
+            "title": format!("hop {n}"), "description": "chain", "mode": "read",
+            "request_id": format!("m3-hop-{n}"),
+        });
+        if let Some(f) = from {
+            args["from_item"] = json!(f);
+        }
+        args
+    };
+    let d0 = dispatch(&st, a, "bus", hop_args(0, None)).await;
+    assert_eq!(
+        d0["item"]["hop_count"],
+        Value::Null,
+        "hop 0 stays default: {d0}"
+    );
+    let d1 = dispatch(
+        &st,
+        a,
+        "bus",
+        hop_args(1, Some(d0["item_id"].as_i64().unwrap())),
+    )
+    .await;
+    assert_eq!(d1["hop_count"], 1, "{d1}");
+    let d2 = dispatch(
+        &st,
+        a,
+        "bus",
+        hop_args(2, Some(d1["item_id"].as_i64().unwrap())),
+    )
+    .await;
+    assert_eq!(d2["hop_count"], 2, "creation at max is allowed: {d2}");
+    let at_max = d2["item_id"].as_i64().unwrap();
+
+    let err = dispatch_err(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": at_max }),
+    )
+    .await;
+    assert!(err.contains("hop limit"), "claim at max_hops: {err}");
+
+    // Chain visible in get: hop_count + data.from_item.
+    let got = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "get", "id": at_max, "related": false }),
+    )
+    .await;
+    assert_eq!(got["hop_count"], 2, "{got}");
+    assert_eq!(
+        got["data"]["from_item"], d1["item_id"],
+        "chain link in data: {got}"
+    );
+
+    // A missing from_item refuses rather than guessing hop 0.
+    let err = dispatch_err(
+        &st,
+        a,
+        "bus",
+        json!({
+            "op": "delegate", "brain": "room", "title": "x", "mode": "read",
+            "from_item": 9999,
+        }),
+    )
+    .await;
+    assert!(!err.is_empty(), "missing from_item refuses");
+}
+
+/// Persona (unaddressed) delegation: to_persona rides as a
+/// `persona/<slug>` tag, claimable by any subscriber of that tag;
+/// bundle targets and both-addressed delegations refuse; an
+/// unregistered session cannot claim.
+#[tokio::test]
+async fn m3_persona_delegation_and_refusals() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let a = "sess-a";
+    register(&st, a, Some("orchestrator"), &["room"]).await;
+    // D subscribes ONLY to the persona tag namespace.
+    let d = "sess-d";
+    let agent_d = register(&st, d, Some("implementer"), &["persona/"]).await;
+
+    let out = dispatch(
+        &st,
+        a,
+        "bus",
+        json!({
+            "op": "delegate", "brain": "room", "to_persona": "implementer",
+            "title": "persona-routed work", "description": "any implementer",
+            "mode": "read", "request_id": "m3-persona-1",
+        }),
+    )
+    .await;
+    let item_id = out["item_id"].as_i64().unwrap();
+    let brain = st
+        .brain(&brain_core::BrainName::parse("room").unwrap())
+        .await
+        .unwrap();
+    let stored = brain
+        .partition
+        .bus()
+        .get(out["event_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.recipient_agent_id, None, "unaddressed");
+    assert!(
+        stored.tags.iter().any(|t| t == "persona/implementer"),
+        "tags: {:?}",
+        stored.tags
+    );
+
+    // D sees it through the persona subscription and can claim it.
+    let page = inbox(&st, d).await;
+    assert_eq!(items_of(&page, "delegation").len(), 1, "{page}");
+    let claimed = dispatch(
+        &st,
+        d,
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": item_id }),
+    )
+    .await;
+    assert_eq!(claimed["claim_agent_id"], json!(agent_d));
+
+    // Both addresses at once refuse.
+    let err = dispatch_err(
+        &st,
+        a,
+        "bus",
+        json!({
+            "op": "delegate", "brain": "room", "to_agent_id": agent_d,
+            "to_persona": "implementer", "title": "both", "mode": "read",
+        }),
+    )
+    .await;
+    assert!(err.contains("to_"), "both-addressed: {err}");
+
+    // Direct publish of the delegation class still refuses (the
+    // delegate op is the only creation path).
+    let err = dispatch_err(
+        &st,
+        a,
+        "bus",
+        json!({ "op": "publish", "brain": "room", "class": "delegation", "body": "x" }),
+    )
+    .await;
+    assert!(err.contains("delegate"), "publish delegation: {err}");
+
+    // Bundle target refuses delegate (space-owned).
+    st.create_brain_with_kind(
+        &brain_core::BrainName::parse("plan/space").unwrap(),
+        "space",
+        &brain_store::partition::PartitionKind::Space,
+    )
+    .await
+    .unwrap();
+    st.create_brain_with_kind(
+        &brain_core::BrainName::parse("plan/run").unwrap(),
+        "bundle",
+        &brain_store::partition::PartitionKind::Bundle {
+            space: brain_core::BrainName::parse("plan/space").unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let err = dispatch_err(
+        &st,
+        a,
+        "bus",
+        json!({
+            "op": "delegate", "brain": "plan/run", "title": "x", "mode": "read",
+        }),
+    )
+    .await;
+    assert!(err.contains("bundle"), "bundle delegate: {err}");
+
+    // Unregistered session claim refuses, naming registration.
+    let legacy = "sess-legacy";
+    dispatch(&st, legacy, "attach", json!({ "brains": ["room"] })).await;
+    let plain = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "add", "item_type": "task", "title": "claimable" }),
+    )
+    .await;
+    let err = dispatch_err(
+        &st,
+        legacy,
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": plain["id"] }),
+    )
+    .await;
+    assert!(
+        err.contains("register via attach agent first"),
+        "unregistered claim: {err}"
+    );
+}
+
+/// Release/reject + claim context on a plain item, and the G1
+/// promise: an item the docket never touched serializes with NO
+/// docket keys (legacy get bytes unchanged in shape).
+#[tokio::test]
+async fn m3_release_reject_and_legacy_get_shape() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let (a, b) = ("sess-a", "sess-b");
+    register(&st, a, None, &["room"]).await;
+    register(&st, b, None, &["room"]).await;
+
+    let task = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "add", "item_type": "task", "title": "plain docket" }),
+    )
+    .await;
+    let id = task["id"].as_i64().unwrap();
+
+    // Legacy shape BEFORE any docket touch: exactly the pre-M3 keys.
+    let got = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "get", "id": id, "related": false }),
+    )
+    .await;
+    let keys: Vec<&str> = got
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            // serde_json::Value object order (the order the wire has
+            // always emitted through to_value): exactly the pre-M3
+            // key set, no docket keys.
+            "created_at",
+            "data",
+            "description",
+            "events",
+            "id",
+            "item_type",
+            "priority",
+            "refs",
+            "requires",
+            "status",
+            "title",
+            "updated_at",
+        ],
+        "legacy get keys unchanged: {got}"
+    );
+
+    // Edit claim requires a worktree (D2 guard over the wire).
+    let err = dispatch_err(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": id, "mode": "edit" }),
+    )
+    .await;
+    assert!(err.contains("worktree"), "edit needs worktree: {err}");
+
+    let claimed = dispatch(
+        &st,
+        b,
+        "plan",
+        json!({
+            "brain": "room", "op": "claim", "id": id, "mode": "edit",
+            "worktree": "wt-one", "gate_agent_id": "gate-x",
+        }),
+    )
+    .await;
+    assert_eq!(claimed["mode"], "edit");
+    assert_eq!(claimed["worktree"], "wt-one");
+    assert_eq!(claimed["gate_agent_id"], "gate-x");
+
+    // Release -> open, claim stamp cleared, epoch kept.
+    let released = dispatch(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "release", "id": id }),
+    )
+    .await;
+    assert_eq!(released["status"], "open", "{released}");
+    assert_eq!(released["claim_agent_id"], Value::Null);
+    assert_eq!(released["claim_epoch"], 1);
+
+    // Claim again (epoch 2), propose, reject -> in_progress with the
+    // proposal cleared, then propose + accept completes.
+    dispatch(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": id, "mode": "read" }),
+    )
+    .await;
+    dispatch(
+        &st,
+        b,
+        "plan",
+        json!({
+            "brain": "room", "op": "propose", "id": id,
+            "evidence": [format!("room:items:{id}")],
+            "checklist": [{ "text": "v1", "done": true }],
+        }),
+    )
+    .await;
+    let rejected = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "reject", "id": id }),
+    )
+    .await;
+    assert_eq!(rejected["status"], "in_progress", "{rejected}");
+    assert_eq!(rejected["proposal_epoch"], Value::Null);
+
+    // Checklist is replace-all: a shorter list replaces, not merges.
+    dispatch(
+        &st,
+        b,
+        "plan",
+        json!({
+            "brain": "room", "op": "propose", "id": id,
+            "evidence": [format!("room:items:{id}")],
+            "checklist": [{ "text": "v2 only", "done": true }],
+        }),
+    )
+    .await;
+    let got = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "get", "id": id, "related": false }),
+    )
+    .await;
+    assert_eq!(got["proposal"]["epoch"], 2, "{got}");
+    let checklist = got["checklist"].as_array().unwrap();
+    assert_eq!(checklist.len(), 1, "replace-all: {got}");
+    assert_eq!(checklist[0]["text"], "v2 only");
+
+    let accepted = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "accept", "id": id }),
+    )
+    .await;
+    assert_eq!(accepted["status"], "done");
+
+    // Unknown docket op spelling refuses with the closed list.
+    let err = dispatch_err(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "frobnicate", "id": id }),
+    )
+    .await;
+    assert!(err.contains("claim"), "closed op list: {err}");
+}

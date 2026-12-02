@@ -83,6 +83,37 @@ pub enum StoreError {
     #[error("invalid timestamp {0:?}: expected RFC 3339")]
     InvalidTimestamp(String),
 
+    /// The space is at its bus ingest capacity (E4): this refuses NEW
+    /// bus traffic only — ledger/knowledge writes in the same partition
+    /// never pass through here, and an outbox row that hits it stays
+    /// unpublished in its source instead of failing the state write.
+    #[error(
+        "bus rate limited: {in_last_minute} events in the last minute (burst {burst}), \
+         {in_last_ten_minutes} in the last ten minutes (sustained {rate_per_min}/min); \
+         new bus traffic refused, state writes unaffected"
+    )]
+    BusRateLimited {
+        rate_per_min: u64,
+        burst: u64,
+        in_last_minute: i64,
+        in_last_ten_minutes: i64,
+    },
+
+    /// A replay cursor sits before the live window (E4): events after
+    /// `your_seq` have moved to the archive, so replaying would silently
+    /// skip them. The caller must resync explicitly from `floor_seq`
+    /// (the highest archived seq) toward `head_seq`.
+    #[error(
+        "resync required for source {source_brain}: cursor at seq {your_seq} precedes the live \
+         window (floor seq {floor_seq}, head seq {head_seq}); replay would skip archived events"
+    )]
+    ResyncRequired {
+        source_brain: String,
+        your_seq: i64,
+        floor_seq: i64,
+        head_seq: i64,
+    },
+
     #[error("invalid delivery cursor: {0}")]
     InvalidCursor(String),
 

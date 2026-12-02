@@ -11,8 +11,11 @@
 //! transaction as the source mutation that emits them, drained by the
 //! daemon publisher into the target space via [`Bus::append`], whose
 //! `source_event_id` dedupe makes every crash window recover to
-//! exactly one logical event. Rate caps, archive movement and resync
-//! are E4/E5.
+//! exactly one logical event. E4 (item 34) bounds the log here:
+//! [`BusCaps`] rate caps in the append transaction, the live-window
+//! [`Bus::archive_sweep`], and the explicit
+//! [`StoreError::ResyncRequired`] a pre-window cursor gets from
+//! [`Bus::page_after`].
 //!
 //! E2 (item 25): this module is the SINGLE semantics owner of the
 //! opaque delivery cursor (blob v1) and of ack advancement. The
@@ -38,6 +41,36 @@ use crate::partition::Partition;
 /// Hard cap on an event body, enforced on append. Exactly this many
 /// bytes is accepted; one more refuses.
 pub const EVENT_BODY_MAX: usize = 64 * 1024;
+
+/// The bounded-log caps (E4, item 34; frozen defaults — the daemon's
+/// `[bus]` config section carries the same values into here). One
+/// struct threads every boundary so the rate check, the body cap, and
+/// the archive window can never drift apart between call sites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BusCaps {
+    /// Per-space ingest body ceiling (bytes).
+    pub max_body_bytes: usize,
+    /// Sustained per-space ingest rate, events per minute.
+    pub rate_per_min: u64,
+    /// Burst allowance: at most this many events in any 60 seconds.
+    pub burst: u64,
+    /// Live replay window, count half: the newest this many events.
+    pub live_max_events: u64,
+    /// Live replay window, age half: events younger than this (days).
+    pub live_days: u64,
+}
+
+impl Default for BusCaps {
+    fn default() -> Self {
+        BusCaps {
+            max_body_bytes: EVENT_BODY_MAX,
+            rate_per_min: 60,
+            burst: 300,
+            live_max_events: 100_000,
+            live_days: 90,
+        }
+    }
+}
 
 /// The single grandfathered-`events` ownership check an append runs:
 /// is this pointer spelling owned by the legacy document side?
@@ -1303,11 +1336,40 @@ impl Bus<'_> {
     /// Append one event, idempotent on `event_id` AND on
     /// `source_event_id` when present: a duplicate append returns the
     /// ORIGINAL stored row and writes nothing (one logical event).
+    /// Enforces the frozen default [`BusCaps`]; the clock is the
+    /// event's own `created_at` when supplied, else now.
     pub fn append(&self, new: &NewEvent) -> Result<Event> {
-        if new.body.len() > EVENT_BODY_MAX {
+        let now = new
+            .created_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
+        self.append_with_caps(new, &BusCaps::default(), now)
+    }
+
+    /// [`Bus::append`] under explicit caps and a caller-supplied clock
+    /// (E4): `now` timestamps the event when it carries none and
+    /// anchors the rate windows, so tests inject time instead of
+    /// sleeping. The rate check runs INSIDE the append transaction,
+    /// after idempotency resolves (a duplicate re-append returns the
+    /// original even at capacity — a crash retry is not new traffic)
+    /// and counts stored `created_at`s, live and archived together:
+    /// more than `caps.burst` events in the last 60 seconds, or more
+    /// than `caps.rate_per_min` sustained over the last 10 minutes,
+    /// refuses with [`StoreError::BusRateLimited`] and writes nothing.
+    /// Ledger/knowledge writes never pass through here, so a refusal
+    /// can only ever stop new bus traffic.
+    pub fn append_with_caps(
+        &self,
+        new: &NewEvent,
+        caps: &BusCaps,
+        now: DateTime<Utc>,
+    ) -> Result<Event> {
+        if new.body.len() > caps.max_body_bytes {
             return Err(StoreError::EventBodyTooLarge {
                 bytes: new.body.len(),
-                max: EVENT_BODY_MAX,
+                max: caps.max_body_bytes,
             });
         }
         let event_id = canonical_event_id(&new.event_id)?;
@@ -1336,7 +1398,7 @@ impl Bus<'_> {
                 }
                 utc.to_rfc3339()
             }
-            None => Utc::now().to_rfc3339(),
+            None => now.to_rfc3339(),
         };
         // Tags are brain/topic paths in the ONE namespace (the shared
         // `BrainName` grammar item 25 subscriptions match against).
@@ -1426,6 +1488,35 @@ impl Bus<'_> {
                 "events document {event_id} (a legacy `events` collection holds this pointer)"
             )));
         }
+        // E4 rate check, inside this same immediate transaction (the
+        // counts cannot race a concurrent append): stored timestamps
+        // are all normalized UTC RFC 3339, so window bounds compare as
+        // text. Live and archive count together — sweeping must never
+        // hand back ingest budget. The new event would land at the
+        // `created_at` resolved above; the windows end at `now`.
+        {
+            let in_window = |since: DateTime<Utc>| -> Result<i64> {
+                Ok(tx.query_row(
+                    "SELECT (SELECT COUNT(*) FROM bus_events \
+                             WHERE created_at > ?1 AND created_at <= ?2) \
+                          + (SELECT COUNT(*) FROM bus_events_archive \
+                             WHERE created_at > ?1 AND created_at <= ?2)",
+                    params![since.to_rfc3339(), now.to_rfc3339()],
+                    |r| r.get(0),
+                )?)
+            };
+            let in_last_minute = in_window(now - chrono::Duration::seconds(60))?;
+            let in_last_ten_minutes = in_window(now - chrono::Duration::seconds(600))?;
+            let sustained_max = caps.rate_per_min.saturating_mul(10);
+            if in_last_minute >= caps.burst as i64 || in_last_ten_minutes >= sustained_max as i64 {
+                return Err(StoreError::BusRateLimited {
+                    rate_per_min: caps.rate_per_min,
+                    burst: caps.burst,
+                    in_last_minute,
+                    in_last_ten_minutes,
+                });
+            }
+        }
         tx.execute(
             "INSERT INTO bus_events (event_id, source_event_id, class, agent_id, \
              recipient_agent_id, item_id, reply_to, body, created_at) \
@@ -1495,6 +1586,63 @@ impl Bus<'_> {
         })? as usize)
     }
 
+    /// The live window's floor (E4): the highest `seq` that has moved
+    /// to the archive, 0 when nothing has. A cursor position AT the
+    /// floor is the last replayable one (its next event is live in
+    /// the ordinary prefix case); any position below it precedes an
+    /// archived event and must resync ([`Bus::page_after`]). Keyed off
+    /// the archive maximum, not the live minimum, so an aged row
+    /// archived from inside the count window (a hole in live seq)
+    /// also forces a resync — never a silent skip.
+    pub fn window_floor_seq(&self) -> Result<i64> {
+        let conn = self.p.conn();
+        Ok(conn.query_row(
+            "SELECT COALESCE((SELECT MAX(seq) FROM bus_events_archive), 0)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Move every event beyond the live window into
+    /// `bus_events_archive` (E4), in ONE transaction: rows older than
+    /// `caps.live_days` at `now`, plus the count overflow beyond the
+    /// newest `caps.live_max_events`. `seq` and every column carry
+    /// over verbatim and `archived_at` stamps the move; tags and acks
+    /// are keyed by `event_id` in their own tables and are NOT
+    /// touched, so `space:events:<ulid>` keeps resolving live-then-
+    /// archive with its full identity. Nothing is ever deleted from
+    /// the archive here — that stays an explicit owner decision.
+    /// Returns how many rows moved.
+    pub fn archive_sweep(&self, now: DateTime<Utc>, caps: &BusCaps) -> Result<usize> {
+        self.p.check_writable()?;
+        let cutoff = (now - chrono::Duration::days(caps.live_days as i64)).to_rfc3339();
+        let mut conn = self.p.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let moved = tx.execute(
+            "INSERT INTO bus_events_archive \
+             (seq, event_id, source_event_id, class, agent_id, recipient_agent_id, \
+              item_id, reply_to, body, created_at, archived_at) \
+             SELECT seq, event_id, source_event_id, class, agent_id, recipient_agent_id, \
+                    item_id, reply_to, body, created_at, ?2 \
+             FROM bus_events \
+             WHERE created_at < ?1 \
+                OR seq IN (SELECT seq FROM bus_events ORDER BY seq DESC \
+                           LIMIT -1 OFFSET ?3)",
+            params![cutoff, now.to_rfc3339(), caps.live_max_events as i64],
+        )?;
+        if moved > 0 {
+            // Every archived id leaves the live table exactly once; an
+            // id already archived by an earlier sweep is not live.
+            tx.execute(
+                "DELETE FROM bus_events \
+                 WHERE event_id IN (SELECT event_id FROM bus_events_archive)",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(moved)
+    }
+
     /// This partition's canonical source name (§2): the authoritative
     /// local name under its manifest origin — the spelling
     /// [`SourcedEvent::source`] and [`Cursor`] positions use. Fails
@@ -1519,10 +1667,28 @@ impl Bus<'_> {
     /// after its position here, in per-source total order. Paging is
     /// NOT presentation — the cursor is read, never moved, so a crash
     /// before the ack redelivers exactly this page.
+    ///
+    /// E4: a position before the live window
+    /// ([`Bus::window_floor_seq`]) refuses whole with
+    /// [`StoreError::ResyncRequired`] naming the source, the cursor's
+    /// seq, the floor, and the head — replaying from there would
+    /// silently skip the archived events in between. A position AT
+    /// the floor replays normally (its next event is the first one
+    /// the archive does not hold past it).
     pub fn page_after(&self, cursor: &Cursor, limit: usize) -> Result<Vec<SourcedEvent>> {
         let source = self.canonical_source()?;
+        let pos = cursor.position(&source);
+        let floor_seq = self.window_floor_seq()?;
+        if pos < floor_seq {
+            return Err(StoreError::ResyncRequired {
+                source_brain: source.to_string(),
+                your_seq: pos,
+                floor_seq,
+                head_seq: self.head_seq()?,
+            });
+        }
         Ok(self
-            .after(cursor.position(&source), limit)?
+            .after(pos, limit)?
             .into_iter()
             .map(|event| SourcedEvent {
                 source: source.clone(),
@@ -5348,5 +5514,281 @@ mod tests {
         assert_eq!(a, source_event_id_for_version("v1"));
         assert_ne!(a, source_event_id_for_version("v2"));
         assert!(a.parse::<ulid::Ulid>().is_ok(), "{a} is a ULID");
+    }
+
+    // ── E4 (item 34): rate caps, archive window, resync ─────────────────
+
+    fn e4_t0() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-06-01T00:00:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn e4_id(n: u128) -> String {
+        ulid::Ulid::from(n).to_string()
+    }
+
+    // (a) the 301st event inside the burst minute refuses with the named
+    // capacity error; state writes in the same partition are untouched;
+    // the window slides (an event at t+61s lands) and the sustained
+    // 60/min average over 10 minutes still caps a second burst.
+    #[test]
+    fn e4_burst_and_sustained_caps_refuse_without_touching_ledger() {
+        let caps = BusCaps::default();
+        assert_eq!(
+            (
+                caps.rate_per_min,
+                caps.burst,
+                caps.live_max_events,
+                caps.live_days,
+                caps.max_body_bytes
+            ),
+            (60, 300, 100_000, 90, EVENT_BODY_MAX),
+            "frozen E4 defaults"
+        );
+        let (_d, p) = partition();
+        let t0 = e4_t0();
+        for i in 0..300u128 {
+            p.bus()
+                .append_with_caps(
+                    &NewEvent::new(e4_id(i + 1), EventClass::Chat, "m"),
+                    &caps,
+                    t0,
+                )
+                .unwrap();
+        }
+        let err = p
+            .bus()
+            .append_with_caps(
+                &NewEvent::new(e4_id(301), EventClass::Chat, "one too many"),
+                &caps,
+                t0,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::BusRateLimited { .. }),
+            "301st in the burst minute: {err}"
+        );
+        assert_eq!(
+            p.bus().count().unwrap(),
+            300,
+            "the refused append wrote nothing"
+        );
+        // State writes win: the ledger in the same partition is unaffected.
+        let item = p
+            .ledger()
+            .add(
+                &NewItem {
+                    item_type: "task".into(),
+                    title: "still works".into(),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .unwrap();
+        assert_eq!(p.ledger().get(item.id).unwrap().item.id, item.id);
+        // The burst window slides: at t+61s a new event lands.
+        let t61 = t0 + chrono::Duration::seconds(61);
+        p.bus()
+            .append_with_caps(
+                &NewEvent::new(e4_id(302), EventClass::Chat, "m"),
+                &caps,
+                t61,
+            )
+            .unwrap();
+        // Sustained: fill the 10-minute average (60/min * 10 = 600).
+        for i in 0..299u128 {
+            p.bus()
+                .append_with_caps(
+                    &NewEvent::new(e4_id(303 + i), EventClass::Chat, "m"),
+                    &caps,
+                    t61,
+                )
+                .unwrap();
+        }
+        // At t+122s the last-60s window is empty, but 600 events sit in
+        // the last 10 minutes: the sustained cap refuses.
+        let err = p
+            .bus()
+            .append_with_caps(
+                &NewEvent::new(e4_id(10_001), EventClass::Chat, "sustained"),
+                &caps,
+                t0 + chrono::Duration::seconds(122),
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::BusRateLimited { .. }), "{err}");
+        // Once the first burst leaves the 10-minute window, ingest resumes.
+        p.bus()
+            .append_with_caps(
+                &NewEvent::new(e4_id(10_002), EventClass::Chat, "resumed"),
+                &caps,
+                t0 + chrono::Duration::seconds(601),
+            )
+            .unwrap();
+
+        // The sustained-rate shape: 60 events over a minute, the 61st at
+        // t+61s succeeds under the injected clock.
+        let (_d2, p2) = partition();
+        for i in 0..60u128 {
+            p2.bus()
+                .append_with_caps(
+                    &NewEvent::new(e4_id(i + 1), EventClass::Chat, "m"),
+                    &caps,
+                    t0 + chrono::Duration::seconds(i as i64),
+                )
+                .unwrap();
+        }
+        p2.bus()
+            .append_with_caps(&NewEvent::new(e4_id(61), EventClass::Chat, "m"), &caps, t61)
+            .unwrap();
+        // A duplicate (idempotent re-append) returns the original even
+        // though a fresh event at the same instant could be refused.
+        let again = p
+            .bus()
+            .append_with_caps(&NewEvent::new(e4_id(1), EventClass::Chat, "dup"), &caps, t0)
+            .unwrap();
+        assert_eq!(again.event_id, e4_id(1));
+    }
+
+    // (b) sweep at the frozen window: 100k+5 events plus one 91-day-old
+    // event inside the count window. Exactly the overflowed AND the aged
+    // rows move; ids/seq/tags/acks survive; nothing is deleted.
+    #[test]
+    fn e4_archive_sweep_moves_overflow_and_aged_preserving_identity() {
+        let (_d, p) = partition();
+        let now = e4_t0();
+        let now_s = now.to_rfc3339();
+        let aged_at = (now - chrono::Duration::days(91)).to_rfc3339();
+        let aged_id = e4_id(100_006);
+        {
+            let mut conn = p.conn();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            {
+                let mut ins = tx
+                    .prepare(
+                        "INSERT INTO bus_events (event_id, class, body, created_at) \
+                         VALUES (?1, 'chat', 'x', ?2)",
+                    )
+                    .unwrap();
+                for i in 1..=100_005u128 {
+                    ins.execute(params![e4_id(i), now_s]).unwrap();
+                }
+                ins.execute(params![aged_id, aged_at]).unwrap();
+                let mut tag = tx
+                    .prepare("INSERT INTO bus_event_tags (event_id, tag) VALUES (?1, ?2)")
+                    .unwrap();
+                tag.execute(params![aged_id, "topic/old"]).unwrap();
+                tag.execute(params![e4_id(1), "topic/first"]).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        p.bus().ack_read("agent-a", &aged_id).unwrap();
+        p.bus().ack_read("agent-a", &e4_id(1)).unwrap();
+
+        let moved = p.bus().archive_sweep(now, &BusCaps::default()).unwrap();
+        assert_eq!(moved, 7, "6 count-overflow (seq 1-6) + 1 aged (seq 100006)");
+        assert_eq!(p.bus().count().unwrap(), 99_999);
+        assert_eq!(
+            p.bus().head_seq().unwrap(),
+            100_006,
+            "head is monotonic across archival"
+        );
+
+        let aged = p
+            .bus()
+            .get(&aged_id)
+            .unwrap()
+            .expect("Bus::get follows archive");
+        assert_eq!(aged.seq, 100_006);
+        assert_eq!(aged.tags, ["topic/old"], "tags preserved across the move");
+        assert_eq!(aged.archived_at.as_deref(), Some(now_s.as_str()));
+        assert_eq!(
+            p.bus().acks(&aged_id, "agent-a").unwrap(),
+            [AckState::Read],
+            "acks preserved across the move"
+        );
+        let first = p.bus().get(&e4_id(1)).unwrap().unwrap();
+        assert_eq!((first.seq, first.archived_at.is_some()), (1, true));
+        assert_eq!(first.tags, ["topic/first"]);
+        let live = p.bus().get(&e4_id(7)).unwrap().unwrap();
+        assert_eq!(
+            (live.seq, live.archived_at),
+            (7, None),
+            "seq 7 is the first live row"
+        );
+        // The floor is the highest archived seq: the aged row inside the
+        // count window makes any earlier replay position resync, never gap.
+        assert_eq!(p.bus().window_floor_seq().unwrap(), 100_006);
+        // A second sweep moves nothing and deletes nothing.
+        assert_eq!(p.bus().archive_sweep(now, &BusCaps::default()).unwrap(), 0);
+        assert!(p.bus().get(&aged_id).unwrap().is_some());
+    }
+
+    // (c) a cursor before the live window is an explicit resync naming
+    // source, your seq, the floor, and the head; the floor itself is the
+    // last replayable position, floor-1 is not.
+    #[test]
+    fn e4_pre_window_cursor_is_an_explicit_resync() {
+        let (_d, p) = partition();
+        let t0 = e4_t0();
+        let caps = BusCaps::default();
+        for i in 0..10u128 {
+            p.bus()
+                .append_with_caps(
+                    &NewEvent::new(e4_id(i + 1), EventClass::Chat, "m"),
+                    &caps,
+                    t0,
+                )
+                .unwrap();
+        }
+        let source = BrainName::parse("tester/testhost/space").unwrap();
+        let at =
+            |seq: i64| Cursor::from_positions(BTreeMap::from([(source.clone(), seq)])).unwrap();
+        // Ordinary replay inside the window is unaffected.
+        let page = p.bus().page_after(&at(0), 3).unwrap();
+        assert_eq!(
+            page.iter().map(|e| e.event.seq).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+
+        let small = BusCaps {
+            live_max_events: 5,
+            ..BusCaps::default()
+        };
+        assert_eq!(p.bus().archive_sweep(t0, &small).unwrap(), 5);
+        assert_eq!(p.bus().window_floor_seq().unwrap(), 5);
+        assert_eq!(p.bus().head_seq().unwrap(), 10);
+
+        // floor: the last archived seq — the next event is live, replay works.
+        let page = p.bus().page_after(&at(5), 10).unwrap();
+        assert_eq!(
+            page.iter().map(|e| e.event.seq).collect::<Vec<_>>(),
+            [6, 7, 8, 9, 10]
+        );
+        // floor-1: event 5 would be silently skipped — explicit resync instead.
+        let err = p.bus().page_after(&at(4), 10).unwrap_err();
+        match err {
+            StoreError::ResyncRequired {
+                source_brain: s,
+                your_seq,
+                floor_seq,
+                head_seq,
+            } => {
+                assert_eq!(s, "tester/testhost/space");
+                assert_eq!((your_seq, floor_seq, head_seq), (4, 5, 10));
+            }
+            other => panic!("expected ResyncRequired, got {other}"),
+        }
+        // The head itself replays to an empty page, not a resync.
+        assert!(p.bus().page_after(&at(10), 10).unwrap().is_empty());
+    }
+
+    // valid_row_ref already accepts the frozen event spelling — pinned so
+    // the E4 "check and extend only if it rejects" stays answered.
+    #[test]
+    fn e4_valid_row_ref_accepts_events() {
+        assert!(crate::knowledge::valid_row_ref(&format!("events:{E1}")));
     }
 }

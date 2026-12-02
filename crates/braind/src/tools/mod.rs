@@ -185,6 +185,16 @@ async fn resolve_record_evidence(
                 collection, key, ..
             } => {
                 let no_row = || refuse(format!("evidence[{index}] {p}: no such row"));
+                // E4: an `events` citation first asks the bus (live or
+                // archived — Bus::get reads both). A bus miss falls into
+                // the collections arm below: a grandfathered `events`
+                // document may own the key, and a key owned by neither
+                // refuses as no such row.
+                let bus_event = if collection == brain_store::collections::EVENTS {
+                    brain.partition.bus().get(key)?
+                } else {
+                    None
+                };
                 let key = if collection == brain_store::collections::ITEMS {
                     let id = key
                         .parse::<i64>()
@@ -192,6 +202,10 @@ async fn resolve_record_evidence(
                         .filter(|id| brain.partition.ledger().get(*id).is_ok())
                         .ok_or_else(no_row)?;
                     id.to_string()
+                } else if let Some(event) = bus_event {
+                    // The stored key is the event's canonical ULID
+                    // spelling, however the citation cased it.
+                    event.event_id
                 } else {
                     brain
                         .partition

@@ -611,3 +611,66 @@ async fn m1_inbox_limit_pages_without_advancing() {
     let all = dispatch(&st, s, "bus", json!({ "op": "inbox" })).await;
     assert_eq!(all["items"].as_array().unwrap().len(), 3);
 }
+
+/// P6 (item 49) copy audit: the owner inbox is PULL-ONLY, so no
+/// model-facing bus surface may promise push delivery. Audited
+/// surfaces: the bus tool description + its input-schema strings
+/// (tools/list bytes) and the owner_question publish reply. The
+/// seam renderer/pointer have their own lint in `bus.rs` (P1);
+/// this extends the same law to the schema copy an agent reads
+/// before it ever publishes. "Queued durably" is the strongest
+/// claim allowed; a bare ref (a durable row) is the publish reply.
+#[tokio::test]
+async fn p6_bus_copy_never_promises_push_delivery() {
+    const BANNED: &[&str] = &[
+        "is sent",
+        "will be sent",
+        "will be notified",
+        "notified",
+        "has been delivered",
+        "delivered to the",
+        "reached the recipient",
+        "wakes the",
+        "notification",
+    ];
+    let schemas = tools::schemas();
+    let bus = schemas
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "bus")
+        .expect("bus verb listed")
+        .clone();
+    let text = serde_json::to_string(&bus).unwrap().to_lowercase();
+    for banned in BANNED {
+        assert!(
+            !text.contains(banned),
+            "bus schema copy promises push delivery ({banned:?}): {text}"
+        );
+    }
+    let desc = bus["description"].as_str().unwrap();
+    assert!(
+        desc.contains("queued durably"),
+        "completion clause states the pull ceiling: {desc}"
+    );
+    assert!(
+        desc.contains("pulled by owner-labeled sessions"),
+        "owner_question clause stays pull-only: {desc}"
+    );
+
+    // The publish acceptance reply is the bare durable ref — no
+    // field claims delivery, notification, or a time bound.
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-asker", &["room"], &["room"]).await;
+    let q = dispatch(
+        &st,
+        "sess-asker",
+        "bus",
+        json!({ "op": "publish", "brain": "room", "class": "owner_question",
+                "body": "queued?", "recipient_agent_id": "owner" }),
+    )
+    .await;
+    let keys: Vec<&str> = q.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["ref"], "publish reply is the bare ref: {q}");
+}

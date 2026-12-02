@@ -774,10 +774,89 @@ impl AppState {
     /// ITS OWN stores, update the catalog. An interior node's children
     /// survive — only `state.sqlite` and `knowledge.lance/` go; the
     /// directory itself is removed only once it is empty.
+    /// The on-disk space/bundle kind of `name` (D3 gate input),
+    /// read through a plain partition open like the catalog scan.
+    /// `None` = unreadable (corrupt, foreign, broken kind keys):
+    /// such a partition deletes exactly as it did before D3, when
+    /// delete never opened anything — the gate applies only to a
+    /// partition PROVEN bundle- or space-kind.
+    fn partition_kind_on_disk(&self, name: &BrainName) -> Option<PartitionKind> {
+        let dir = self.home.brain_dir(name);
+        Partition::open_in(&self.home.brains_dir(), &dir)
+            .ok()?
+            .partition_kind()
+            .ok()
+    }
+
+    /// Every bundle whose manifest `bundle_space` names `space`
+    /// (D3 space gate): a catalog rescan first (a copied-in bundle
+    /// counts), then each catalog row's manifest kind. Name
+    /// spellings compare local, localized, and canonical — the
+    /// stored `bundle_space`, this host's local name, and the
+    /// space's canonical name are one partition (§2). A partition
+    /// that will not open proves nothing and is skipped loudly,
+    /// exactly like the catalog scan that keeps its row.
+    fn bundles_naming_space(&self, space: &BrainName) -> Result<Vec<String>, StoreError> {
+        self.catalog.rescan(&self.home.brains_dir())?;
+        let canonical = self
+            .catalog
+            .get(space)?
+            .and_then(|e| space.canonical(&e.origin).ok());
+        let mut out = Vec::new();
+        for entry in self.catalog.list()? {
+            if entry.name == *space {
+                continue;
+            }
+            let p = match Partition::open_in(&self.home.brains_dir(), &entry.path) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(dir = %entry.name, error = %e, "space gate: skipping unopenable partition");
+                    continue;
+                }
+            };
+            if let Ok(PartitionKind::Bundle { space: named }) = p.partition_kind() {
+                if named == *space
+                    || named.localize(&self.origin) == *space
+                    || canonical.as_ref() == Some(&named)
+                {
+                    out.push(entry.name.to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn delete_brain(&self, name: &BrainName) -> Result<(), StoreError> {
         let dir = self.home.brain_dir(name);
         if !dir.join(STATE_DB).is_file() {
             return Err(StoreError::BrainNotFound(name.to_string()));
+        }
+        // D3 closeout gate, preparation half (BEFORE the open map's
+        // write lock, because opening handles takes it): a proven
+        // bundle opens itself AND its space through `open_brain`
+        // (never `brain()` — a fresh open there drains the very
+        // outbox the probe must count) and takes the bundle's
+        // writer lock, held across probe + space append + removal
+        // so no daemon writer can add bundle-local work between
+        // the probe and the unlink. A bundle that will not open,
+        // or whose space will not, refuses here with every session
+        // untouched — the append target must be proven before the
+        // gate can promise the closeout record lands.
+        let kind = self.partition_kind_on_disk(name);
+        let mut bundle_handles: Option<(Arc<OpenBrain>, Arc<OpenBrain>)> = None;
+        let mut _bundle_write: Option<OwnedMutexGuard<()>> = None;
+        if let Some(PartitionKind::Bundle { space }) = &kind {
+            let space_local = space.localize(&self.origin);
+            if space_local == *name {
+                return Err(StoreError::CloseoutRefused {
+                    brain: name.to_string(),
+                    detail: "bundle names itself as its own space".into(),
+                });
+            }
+            let (bundle, _) = self.open_brain(name).await?;
+            let (space_brain, _) = self.open_brain(&space_local).await?;
+            _bundle_write = Some(bundle.write_lock().await);
+            bundle_handles = Some((bundle, space_brain));
         }
         // Hold the map's write lock across removal + fs delete: a
         // concurrent open serializes behind us and fails cleanly on the
@@ -785,6 +864,63 @@ impl AppState {
         // In-flight operations on already-shared Arc handles fail benignly
         // (POSIX keeps their open fds valid until dropped).
         let mut open = self.open.write().await;
+        // D3 closeout gate, decision half — INSIDE the delete
+        // protocol and BEFORE any registry retained-row clearing,
+        // so a refusal leaves sessions byte-identical and the
+        // bundle intact. Plain (and kind-unreadable) partitions
+        // skip both arms and delete exactly as before.
+        match &kind {
+            Some(PartitionKind::Bundle { .. }) => {
+                let (bundle, space_brain) = bundle_handles
+                    .as_ref()
+                    .expect("bundle handles prepared above");
+                let ledger_probe = bundle.partition.ledger().closeout_probe()?;
+                let bus_probe = bundle.partition.bus().closeout_probe()?;
+                if ledger_probe.blocks() || bus_probe.blocks() {
+                    return Err(StoreError::CloseoutRefused {
+                        brain: name.to_string(),
+                        detail: format!(
+                            "unresolved bundle-local work: {} {}",
+                            ledger_probe.summary(),
+                            bus_probe.summary()
+                        ),
+                    });
+                }
+                // The closeout record lands on the SPACE before
+                // anything is removed: one completion naming the
+                // bundle (canonical) + the probe counts, under the
+                // deterministic id derived from (bundle canonical
+                // name + bundle head seq), so a crash-then-retry
+                // re-append returns the original and can never
+                // double-record. If this append fails, the delete
+                // refuses whole — sessions and bundle untouched.
+                let event = brain_store::NewEvent::new(
+                    brain_store::bus::closeout_event_id(&bundle.canonical, bus_probe.head_seq),
+                    brain_store::EventClass::Completion,
+                    format!(
+                        "bundle {} closed out: {} {}",
+                        bundle.canonical,
+                        ledger_probe.summary(),
+                        bus_probe.summary()
+                    ),
+                );
+                space_brain.partition.bus().append_with_caps(
+                    &event,
+                    &self.config.bus.caps(),
+                    Utc::now(),
+                )?;
+            }
+            Some(PartitionKind::Space) => {
+                let bundles = self.bundles_naming_space(name)?;
+                if !bundles.is_empty() {
+                    return Err(StoreError::SpaceInUse {
+                        space: name.to_string(),
+                        bundles,
+                    });
+                }
+            }
+            _ => {}
+        }
         // The cached handle STAYS in the map while the partition
         // survives: dropping it up front let a later open allocate a
         // SECOND writer mutex for the surviving partition while an
@@ -1901,6 +2037,271 @@ mod tests {
         assert_eq!(
             plain.partition.partition_kind().unwrap(),
             PartitionKind::Plain
+        );
+    }
+
+    // ── D3 (item 39): gated bundle closeout ──────────────────────────
+
+    fn d3_ulid(seed: &str) -> String {
+        brain_store::bus::source_event_id_for_version(seed)
+    }
+
+    async fn d3_space_and_bundle(st: &Arc<AppState>) -> (BrainName, BrainName) {
+        let space = BrainName::parse("team").unwrap();
+        let bundle = BrainName::parse("plan/run").unwrap();
+        st.create_brain_with_kind(&space, "s", &PartitionKind::Space)
+            .await
+            .unwrap();
+        st.create_brain_with_kind(
+            &bundle,
+            "b",
+            &PartitionKind::Bundle {
+                space: space.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        (space, bundle)
+    }
+
+    fn d3_add_item(st: &AppState, brain: &Arc<OpenBrain>, title: &str, status: &str) -> i64 {
+        let _ = st;
+        let item = brain
+            .partition
+            .ledger()
+            .add(
+                &brain_store::NewItem {
+                    item_type: "task".into(),
+                    title: title.into(),
+                    ..Default::default()
+                },
+                "tester",
+            )
+            .unwrap();
+        if status != "open" {
+            brain
+                .partition
+                .ledger()
+                .update(
+                    item.id,
+                    &brain_store::ItemUpdate {
+                        status: Some(status.into()),
+                        actor: "tester".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        item.id
+    }
+
+    fn d3_closeout_events(space: &Arc<OpenBrain>) -> Vec<brain_store::Event> {
+        space
+            .partition
+            .bus()
+            .after(0, 10_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                e.class == brain_store::EventClass::Completion && e.body.contains("plan/run")
+            })
+            .collect()
+    }
+
+    // (a) A bundle with an in_progress item refuses naming counts,
+    // brain + sessions intact; finishing the item lets it delete.
+    // A plain brain with the same item deletes exactly as today.
+    #[tokio::test]
+    async fn d3_bundle_with_in_progress_item_refuses_then_deletes_when_done() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let (_space, bundle) = d3_space_and_bundle(&st).await;
+        let b = st.brain(&bundle).await.unwrap();
+        let id = d3_add_item(&st, &b, "running work", "in_progress");
+        st.update_session("sess-d3", |s| {
+            s.attachments.push(Attachment {
+                spec: NameSpec::Exact(bundle.clone()),
+                window: None,
+            });
+            s.write_target = Some(bundle.clone());
+        })
+        .unwrap();
+        let err = st.delete_brain(&bundle).await.unwrap_err().to_string();
+        assert!(err.contains("in_progress=1"), "{err}");
+        assert!(
+            home.path().join("brains/plan/run/state.sqlite").is_file(),
+            "refused closeout leaves the bundle intact"
+        );
+        assert_eq!(
+            st.session("sess-d3").write_target,
+            Some(bundle.clone()),
+            "refused closeout leaves sessions byte-identical"
+        );
+        b.partition
+            .ledger()
+            .update(
+                id,
+                &brain_store::ItemUpdate {
+                    status: Some("done".into()),
+                    actor: "tester".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        st.delete_brain(&bundle).await.unwrap();
+        assert!(!home.path().join("brains/plan/run/state.sqlite").is_file());
+
+        // Plain: no gate at all.
+        let plain = BrainName::parse("notes").unwrap();
+        st.create_brain(&plain, "x").await.unwrap();
+        let p = st.brain(&plain).await.unwrap();
+        d3_add_item(&st, &p, "plain running", "in_progress");
+        st.delete_brain(&plain).await.unwrap();
+        assert!(!home.path().join("brains/notes/state.sqlite").is_file());
+    }
+
+    // (c) Unpublished bundle outbox refuses, drain passes; an
+    // unacked delegation in the bundle log refuses, an acked chat
+    // does not; an unresolved item_blocker refuses on its own.
+    #[tokio::test]
+    async fn d3_bundle_outbox_unacked_and_blocker_refuse() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let (_space, bundle) = d3_space_and_bundle(&st).await;
+        let b = st.brain(&bundle).await.unwrap();
+
+        // Unpublished outbox row (ledger add carrying an emit, never drained).
+        let emit = brain_store::OutboxEmit::new(
+            d3_ulid("d3-outbox-1"),
+            "team",
+            brain_store::EventClass::Chat,
+            "queued chat",
+        );
+        b.partition
+            .ledger()
+            .add(
+                &brain_store::NewItem {
+                    item_type: "task".into(),
+                    title: "emitter".into(),
+                    emit: Some(emit),
+                    ..Default::default()
+                },
+                "tester",
+            )
+            .unwrap();
+        let err = st.delete_brain(&bundle).await.unwrap_err().to_string();
+        assert!(err.contains("unpublished_outbox=1"), "{err}");
+        let report = st.publish_outbox_once().await;
+        assert_eq!(report.published, 1, "{report:?}");
+
+        // Unacked delegation in the bundle's OWN log refuses; a
+        // presented-acked chat in the same log does not count.
+        let chat_id = d3_ulid("d3-chat-1");
+        b.partition
+            .bus()
+            .append(&brain_store::NewEvent::new(
+                chat_id.clone(),
+                brain_store::EventClass::Chat,
+                "acked chat",
+            ))
+            .unwrap();
+        {
+            let conn = rusqlite::Connection::open(home.path().join("brains/plan/run/state.sqlite"))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO bus_acks (event_id, agent_id, state, at) VALUES (?1, 'agent-1', 'presented', '2026-01-01T00:00:00Z')",
+                rusqlite::params![chat_id],
+            )
+            .unwrap();
+        }
+        let deleg_id = d3_ulid("d3-deleg-1");
+        b.partition
+            .bus()
+            .append(&brain_store::NewEvent::new(
+                deleg_id.clone(),
+                brain_store::EventClass::Delegation,
+                "unacked delegation",
+            ))
+            .unwrap();
+        let err = st.delete_brain(&bundle).await.unwrap_err().to_string();
+        assert!(err.contains("unacked_blocking_events=1"), "{err}");
+        {
+            let conn = rusqlite::Connection::open(home.path().join("brains/plan/run/state.sqlite"))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO bus_acks (event_id, agent_id, state, at) VALUES (?1, 'agent-1', 'presented', '2026-01-01T00:00:00Z')",
+                rusqlite::params![deleg_id],
+            )
+            .unwrap();
+        }
+
+        // Unresolved blocker on a (done) bundle item refuses alone.
+        let done_id = d3_add_item(&st, &b, "finished but blocked", "done");
+        b.partition
+            .ledger()
+            .add_blocker(done_id, &d3_ulid("d3-blocker-ev"))
+            .unwrap();
+        let err = st.delete_brain(&bundle).await.unwrap_err().to_string();
+        assert!(err.contains("unresolved_blockers=1"), "{err}");
+        b.partition
+            .ledger()
+            .resolve_blocker(done_id, &d3_ulid("d3-blocker-ev"))
+            .unwrap();
+        st.delete_brain(&bundle).await.unwrap();
+    }
+
+    // (d) A space refuses while a bundle names it; after that
+    // bundle closes out, the space deletes normally.
+    #[tokio::test]
+    async fn d3_space_delete_refuses_while_bundle_names_it() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let (space, bundle) = d3_space_and_bundle(&st).await;
+        let err = st.delete_brain(&space).await.unwrap_err().to_string();
+        assert!(err.contains("plan/run"), "{err}");
+        assert!(home.path().join("brains/team/state.sqlite").is_file());
+        st.delete_brain(&bundle).await.unwrap();
+        st.delete_brain(&space).await.unwrap();
+        assert!(!home.path().join("brains/team/state.sqlite").is_file());
+    }
+
+    // (e) Exactly one space closeout completion, including after a
+    // delete that fails AFTER the space append (registry persist)
+    // and is retried; a second delete is ordinary brain-not-found.
+    #[tokio::test]
+    async fn d3_closeout_completion_is_exactly_once_across_retry() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let (space, bundle) = d3_space_and_bundle(&st).await;
+        st.update_session("sess-d3e", |s| {
+            s.attachments.push(Attachment {
+                spec: NameSpec::Exact(bundle.clone()),
+                window: None,
+            });
+            s.write_target = Some(bundle.clone());
+        })
+        .unwrap();
+        fail_state_writes(home.path(), true);
+        assert!(st.delete_brain(&bundle).await.is_err());
+        fail_state_writes(home.path(), false);
+        let sp = st.brain(&space).await.unwrap();
+        assert_eq!(
+            d3_closeout_events(&sp).len(),
+            1,
+            "the failed attempt already recorded the closeout once"
+        );
+        st.delete_brain(&bundle).await.unwrap();
+        let events = d3_closeout_events(&sp);
+        assert_eq!(events.len(), 1, "retry must not double-record: {events:?}");
+        assert!(
+            events[0].body.contains("tester/testhost/plan/run"),
+            "{}",
+            events[0].body
+        );
+        let err = st.delete_brain(&bundle).await.unwrap_err();
+        assert!(
+            matches!(err, StoreError::BrainNotFound(_)),
+            "second delete is ordinary not-found: {err:?}"
         );
     }
 

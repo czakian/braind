@@ -474,6 +474,51 @@ fn resolve_emit_data(
     emit
 }
 
+/// Read-only bundle-closeout probe over the ledger (D3, item 39):
+/// item counts by status plus the unresolved `item_blockers` rows.
+/// The closeout gate refuses while `in_progress`, `blocked`,
+/// `awaiting_review`, or `unresolved_blockers` is nonzero; `open`
+/// items are carried for the closeout record's counts and never
+/// block (frozen rule).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LedgerCloseout {
+    pub open: usize,
+    pub in_progress: usize,
+    pub blocked: usize,
+    pub awaiting_review: usize,
+    pub done: usize,
+    pub dropped: usize,
+    pub total: usize,
+    pub unresolved_blockers: usize,
+}
+
+impl LedgerCloseout {
+    /// Is any bundle-blocking ledger count nonzero?
+    pub fn blocks(&self) -> bool {
+        self.in_progress > 0
+            || self.blocked > 0
+            || self.awaiting_review > 0
+            || self.unresolved_blockers > 0
+    }
+
+    /// The `key=value` spelling the closeout refusal and the space
+    /// completion body share.
+    pub fn summary(&self) -> String {
+        format!(
+            "items_total={} open={} in_progress={} blocked={} awaiting_review={} \
+             done={} dropped={} unresolved_blockers={}",
+            self.total,
+            self.open,
+            self.in_progress,
+            self.blocked,
+            self.awaiting_review,
+            self.done,
+            self.dropped,
+            self.unresolved_blockers
+        )
+    }
+}
+
 impl Partition {
     pub fn ledger(&self) -> Ledger<'_> {
         Ledger { p: self }
@@ -484,6 +529,42 @@ impl Ledger<'_> {
     pub fn count(&self) -> Result<usize> {
         let conn = self.p.conn();
         Ok(conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    /// The read-only closeout probe (D3): one grouped count over
+    /// `items` (the closed status list, matched exhaustively — an
+    /// unknown status still lands in `total` so the record's counts
+    /// never understate the partition) plus the unresolved
+    /// `item_blockers` rows on this partition's items.
+    pub fn closeout_probe(&self) -> Result<LedgerCloseout> {
+        let conn = self.p.conn();
+        let mut out = LedgerCloseout::default();
+        {
+            let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM items GROUP BY status")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+            })?;
+            for row in rows {
+                let (status, n) = row?;
+                out.total += n;
+                match status.as_str() {
+                    "open" => out.open += n,
+                    "in_progress" => out.in_progress += n,
+                    "blocked" => out.blocked += n,
+                    "awaiting_review" => out.awaiting_review += n,
+                    "done" => out.done += n,
+                    "dropped" => out.dropped += n,
+                    _ => {}
+                }
+            }
+        }
+        out.unresolved_blockers = conn.query_row(
+            "SELECT COUNT(*) FROM item_blockers b JOIN items i ON i.id = b.item_id \
+             WHERE b.resolved = 0",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+        Ok(out)
     }
 
     /// `(row_ref, text)` for every item — the reconcile's want-list for

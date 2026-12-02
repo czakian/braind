@@ -6,7 +6,7 @@ pub(super) fn tools() -> Vec<Tool> {
     vec![
         tool!(
             "attach",
-            "Bind brain partitions (names or prefixes like plan/) to this session, composing its merged search space. create:true creates-then-attaches (description: what discover ranks it by); write names the session's learn target. agent:{...} registers this session's self-described labels (harness/model/cwd/persona — provenance only, no authority) and returns its daemon-assigned agent_id; an agent-only attach registers without binding brains. The ack's agent.restored reports the session's pre-registration state — fresh (never seen), live (scope intact), or expired (scope cleared past the TTL: re-attach, see agent.notice).",
+            "Bind brain partitions (names or prefixes like plan/) to this session, composing its merged search space. create:true creates-then-attaches (description: what discover ranks it by); with create and one exact name, kind:'space'|'bundle' (+ space:<brain> for a bundle) stamps the new brain's space/bundle kind, which gates its delete closeout; write names the session's learn target. agent:{...} registers this session's self-described labels (harness/model/cwd/persona — provenance only, no authority) and returns its daemon-assigned agent_id; an agent-only attach registers without binding brains. The ack's agent.restored reports the session's pre-registration state — fresh (never seen), live (scope intact), or expired (scope cleared past the TTL: re-attach, see agent.notice).",
             AttachArgs,
             attach
         ),
@@ -53,6 +53,12 @@ struct AttachArgs {
     #[serde(default)]
     /// With create: the new brain's description — what discover ranks it by.
     description: Option<String>,
+    #[serde(default)]
+    /// With create and exactly one exact brain name: stamp the new brain's space/bundle kind ('space' | 'bundle'). Immutable after creation; a bundle's delete is closeout-gated and recorded on its space.
+    kind: Option<String>,
+    #[serde(default)]
+    /// With kind:'bundle': the space brain this bundle belongs to (its closeout is recorded there, and the space cannot be deleted while the bundle names it).
+    space: Option<String>,
     #[serde(default)]
     /// Register (or re-register) this session as an agent: self-described provenance labels, stored verbatim, conferring no authority. The daemon assigns (or resumes) the agent_id.
     agent: Option<AgentLabels>,
@@ -121,6 +127,55 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
         .iter()
         .map(|n| parse_spec(state, n))
         .collect::<Result<_>>()?;
+    // D3 kind wire: `kind`/`space` stamp a CREATED brain's
+    // space/bundle kind, so they are valid ONLY with create:true
+    // and exactly one exact name (never a prefix, never auto, never
+    // a batch — the kind describes THE new brain). Validated before
+    // anything is opened or created, so a refusal changes nothing.
+    // Absent both, this is `None` and the legacy path below is
+    // byte-identical.
+    let requested_kind: Option<brain_store::partition::PartitionKind> = match (
+        a.kind.as_deref(),
+        a.space.as_deref(),
+    ) {
+        (None, None) => None,
+        (kind, space) => {
+            if !a.create {
+                return Err(refuse("kind/space are valid only with create:true"));
+            }
+            let target = match (a.auto, specs.as_slice()) {
+                    (false, [NameSpec::Exact(n)]) => n.clone(),
+                    _ => {
+                        return Err(refuse(
+                            "kind/space require exactly one exact brain name (never a prefix, a batch, or auto)",
+                        ))
+                    }
+                };
+            Some(match (kind, space) {
+                (Some("space"), None) => brain_store::partition::PartitionKind::Space,
+                (Some("space"), Some(_)) => {
+                    return Err(refuse("space is valid only with kind:'bundle'"))
+                }
+                (Some("bundle"), Some(s)) => {
+                    let space_name = parse_name(state, s)?;
+                    if space_name == target {
+                        return Err(refuse("a bundle cannot name itself as its space"));
+                    }
+                    brain_store::partition::PartitionKind::Bundle { space: space_name }
+                }
+                (Some("bundle"), None) => {
+                    return Err(refuse("kind:'bundle' requires space:<brain>"))
+                }
+                (None, Some(_)) => return Err(refuse("space requires kind:'bundle'")),
+                (Some(other), _) => {
+                    return Err(refuse(format!(
+                        "unknown kind {other:?}: expected 'space' | 'bundle'"
+                    )))
+                }
+                (None, None) => unreachable!("the outer match excluded it"),
+            })
+        }
+    };
     let mut cwd_brain: Option<BrainName> = None;
     if a.auto {
         if let Some(cwd) = &a.cwd {
@@ -167,13 +222,40 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
     for spec in &specs {
         match spec {
             NameSpec::Exact(name) => match state.brain(name).await {
-                Ok(_) => {}
+                Ok(brain) => {
+                    // create+kind against an EXISTING brain must not
+                    // silently pass as that kind: kinds are set once
+                    // at creation, so a mismatch refuses (an exact
+                    // match attaches idempotently).
+                    if let Some(want) = &requested_kind {
+                        let have = brain.partition.partition_kind()?;
+                        if &have != want {
+                            return Err(refuse(format!(
+                                "brain {name} already exists with kind {have:?}; \
+                                 refusing to attach it as {want:?} (kinds are set once at creation)"
+                            )));
+                        }
+                    }
+                }
                 Err(StoreError::NotAPartition(_)) | Err(StoreError::BrainNotFound(_))
                     if a.create =>
                 {
-                    state
-                        .create_brain(name, a.description.as_deref().unwrap_or_default())
-                        .await?;
+                    match &requested_kind {
+                        Some(kind) => {
+                            state
+                                .create_brain_with_kind(
+                                    name,
+                                    a.description.as_deref().unwrap_or_default(),
+                                    kind,
+                                )
+                                .await?;
+                        }
+                        None => {
+                            state
+                                .create_brain(name, a.description.as_deref().unwrap_or_default())
+                                .await?;
+                        }
+                    }
                 }
                 Err(e) => return Err(e.into()),
             },
@@ -561,6 +643,20 @@ pub async fn discover(state: &AppState, session_id: &str, args: Value) -> Result
                 .then(entries[i].name.cmp(&entries[j].name))
         });
     }
+    // D3: each row's space/bundle kind, from its manifest (the
+    // catalog carries no kind column — it stays a rebuildable
+    // summary, the manifest stays authoritative). Plain and
+    // unreadable both read as `None`, and plain rows gain NO keys:
+    // default discover output is unchanged until a kind is set.
+    let kinds: Vec<Option<brain_store::partition::PartitionKind>> = entries
+        .iter()
+        .map(|b| {
+            brain_store::Partition::open_in(&state.home.brains_dir(), &b.path)
+                .ok()
+                .and_then(|p| p.partition_kind().ok())
+                .filter(|k| *k != brain_store::partition::PartitionKind::Plain)
+        })
+        .collect();
     let brains: Vec<Value> = order
         .iter()
         .map(|&i| {
@@ -584,6 +680,16 @@ pub async fn discover(state: &AppState, session_id: &str, args: Value) -> Result
             }
             if mapped.as_ref() == Some(&b.name) {
                 v["mapped"] = json!(true);
+            }
+            match &kinds[i] {
+                Some(brain_store::partition::PartitionKind::Space) => {
+                    v["kind"] = json!("space");
+                }
+                Some(brain_store::partition::PartitionKind::Bundle { space }) => {
+                    v["kind"] = json!("bundle");
+                    v["space"] = json!(space.to_string());
+                }
+                _ => {}
             }
             v
         })

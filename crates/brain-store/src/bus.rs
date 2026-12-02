@@ -1004,6 +1004,46 @@ pub fn source_event_id_for_version(version_id: &str) -> String {
     ulid::Ulid::from(u128::from(hi) << 64 | u128::from(lo)).to_string()
 }
 
+/// Read-only bundle-closeout probe over the bus (D3, item 39).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BusCloseout {
+    /// Blocker / owner_question / delegation events in this
+    /// partition's own log (live + archive) with no `presented` ack
+    /// from any agent.
+    pub unacked_blocking_events: usize,
+    /// `bus_outbox` rows not yet stamped published.
+    pub unpublished_outbox: usize,
+    /// The log's head seq at probe time (0 when empty).
+    pub head_seq: i64,
+}
+
+impl BusCloseout {
+    /// Is any bundle-blocking bus count nonzero?
+    pub fn blocks(&self) -> bool {
+        self.unacked_blocking_events > 0 || self.unpublished_outbox > 0
+    }
+
+    /// The `key=value` spelling the closeout refusal and the space
+    /// completion body share.
+    pub fn summary(&self) -> String {
+        format!(
+            "unacked_blocking_events={} unpublished_outbox={} head_seq={}",
+            self.unacked_blocking_events, self.unpublished_outbox, self.head_seq
+        )
+    }
+}
+
+/// The deterministic space-side closeout completion identity (D3):
+/// derived from the bundle's CANONICAL name plus its bus head seq
+/// at closeout, hashed to a stable ULID exactly like
+/// [`source_event_id_for_version`]. A delete that crashes after the
+/// space append and is retried recomputes the same id, and
+/// [`Bus::append`]'s `event_id` dedupe returns the original — the
+/// closeout is recorded exactly once.
+pub fn closeout_event_id(bundle_canonical: &BrainName, head_seq: i64) -> String {
+    source_event_id_for_version(&format!("braind-closeout:{bundle_canonical}:{head_seq}"))
+}
+
 /// Refuse a malformed emit before any source state lands: a queued
 /// row the publisher could never append (bad id, unnameable target,
 /// oversized or empty body, unparseable tag) would otherwise sit
@@ -1902,6 +1942,38 @@ impl Bus<'_> {
             params![source_event_id, published_event_id, Utc::now().to_rfc3339()],
         )?;
         Ok(n == 1)
+    }
+
+    /// The read-only closeout probe (D3): the unpublished outbox
+    /// backlog, the blocking events in THIS partition's own log
+    /// (live + archive) that no agent has a `presented` ack for,
+    /// and the head seq the deterministic closeout event id binds.
+    /// Only blocker / owner_question / delegation events block —
+    /// chat, completion, and presence traffic never does.
+    pub fn closeout_probe(&self) -> Result<BusCloseout> {
+        // Each helper takes the partition connection lock: finish
+        // (and drop) one before calling the next, never nest them.
+        let head_seq = self.head_seq()?;
+        let (unpublished_outbox, _) = self.outbox_backlog()?;
+        let unacked_blocking_events: i64 = {
+            let conn = self.p.conn();
+            conn.query_row(
+                "SELECT COUNT(*) FROM (\
+                     SELECT event_id, class FROM bus_events \
+                     UNION ALL SELECT event_id, class FROM bus_events_archive\
+                 ) e \
+                 WHERE e.class IN ('blocker', 'owner_question', 'delegation') \
+                 AND NOT EXISTS (SELECT 1 FROM bus_acks a \
+                                 WHERE a.event_id = e.event_id AND a.state = 'presented')",
+                [],
+                |r| r.get(0),
+            )?
+        };
+        Ok(BusCloseout {
+            unacked_blocking_events: unacked_blocking_events as usize,
+            unpublished_outbox,
+            head_seq,
+        })
     }
 
     /// The unpublished backlog, for the publisher's loud report:

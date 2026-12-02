@@ -256,6 +256,18 @@ pub enum StoreError {
     #[error("partition kind already set to {existing:?}; refusing to change it to {requested:?}")]
     PartitionKindConflict { existing: String, requested: String },
 
+    /// Bundle closeout (D3): the bundle itself still holds
+    /// unresolved bundle-local work, so its deletion refuses naming
+    /// every nonzero count. Nothing was removed and no session was
+    /// touched; finish the work (or drain/ack it) and retry.
+    #[error("bundle closeout refused for {brain}: {detail}")]
+    CloseoutRefused { brain: String, detail: String },
+
+    /// Space closeout (D3): a space-kind brain cannot be deleted
+    /// while a bundle's manifest still names it as its space.
+    #[error("space delete refused for {space}: still named as bundle_space by {bundles:?}")]
+    SpaceInUse { space: String, bundles: Vec<String> },
+
     #[error("invalid collection schema: {0}")]
     InvalidSchema(String),
 

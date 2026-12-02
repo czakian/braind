@@ -114,10 +114,10 @@ impl ShimLabels {
     }
 }
 
-/// The closed eleven, in registry order — membership decides the RPC.
-const VERBS: [&str; 11] = [
+/// The closed twelve, in registry order — membership decides the RPC.
+const VERBS: [&str; 12] = [
     "attach", "detach", "discover", "delete", "think", "learn", "relearn", "forget", "plan",
-    "state", "query",
+    "state", "query", "bus",
 ];
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
@@ -351,6 +351,7 @@ impl ShimClient {
             "plan" => client.plan(req).await,
             "state" => client.state(req).await,
             "query" => client.query(req).await,
+            "bus" => client.bus(req).await,
             // Gated on VERBS membership by callers; refuse loudly
             // rather than guess an RPC if that ever drifts.
             other => {

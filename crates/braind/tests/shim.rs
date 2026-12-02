@@ -556,4 +556,49 @@ mod grpc_tests {
             fresh.expired_notices()
         );
     }
+
+    /// The twelfth verb (M1) reaches its RPC through the shim:
+    /// tools/list advertises `bus`, so a publish must round-trip,
+    /// not synthesize the unknown-tool refusal.
+    #[tokio::test]
+    async fn bus_verb_round_trips_through_the_shim() {
+        let home = tempfile::tempdir().unwrap();
+        let (_state, addr) = daemon(home.path()).await;
+        let mut client = client_for(addr, labels());
+        let replies = drive(
+            &mut client,
+            &[
+                call(
+                    1,
+                    "attach",
+                    json!({ "brains": ["room"], "create": true, "write": "room",
+                            "description": "shim bus test room" }),
+                ),
+                call(
+                    2,
+                    "bus",
+                    json!({ "op": "publish", "brain": "room", "class": "chat",
+                            "body": "hello via shim" }),
+                ),
+            ],
+        )
+        .await;
+        ok_body(&replies[0]); // attach
+        let published = ok_body(&replies[1]);
+        let reference = published["ref"].as_str().unwrap().to_string();
+        assert!(
+            reference.starts_with("room:events:"),
+            "bus publish ref: {reference}"
+        );
+        let replies = drive(
+            &mut client,
+            &[call(3, "think", json!({ "ref": reference }))],
+        )
+        .await;
+        assert!(
+            tool_text(&replies[0]).contains("hello via shim"),
+            "follow via shim: {}",
+            tool_text(&replies[0])
+        );
+    }
 }

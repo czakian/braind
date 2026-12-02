@@ -1426,7 +1426,7 @@ use brain_store::{Item, Pointer};
 use chrono::Utc;
 
 /// The actor stamped on item_events rows the expiry sweep appends.
-const EXPIRY_ACTOR: &str = "braind-expiry";
+pub(crate) const EXPIRY_ACTOR: &str = "braind-expiry";
 
 impl AppState {
     /// Run the docket `Expire` row over every open brain once,
@@ -1498,8 +1498,8 @@ impl AppState {
             other => other,
         };
         let emit = match &t {
-            Transition::Accept => Some(self.completion_emit(brain, id, "accept", actor)),
-            Transition::Cancel => Some(self.completion_emit(brain, id, "cancel", actor)),
+            Transition::Accept => Some(self.completion_emit(&b, brain, id, "accept", actor)),
+            Transition::Cancel => Some(self.completion_emit(&b, brain, id, "cancel", actor)),
             _ => None,
         };
         let completes = emit.is_some();
@@ -1534,8 +1534,19 @@ impl AppState {
     /// transition emits). The ledger fills `item_id`, `item_ref`
     /// (`space:items:id`), `actor`, and `title` into `data` inside
     /// the transition transaction.
+    ///
+    /// M3 (item 42): a delegation item's completion is ADDRESSED to
+    /// its delegator (`data.delegator_agent_id`, stamped by
+    /// `bus delegate` at creation) — the delegator waits on exactly
+    /// this event. Addressing is routing only: space subscribers
+    /// still see it via their subscription, and an item with no
+    /// delegator in `data` (every non-delegation docket) keeps the
+    /// unaddressed D2 shape byte-for-byte. A missing/unreadable item
+    /// here is not decided here: the transition right after refuses
+    /// it by name, and this emit is discarded with that refusal.
     fn completion_emit(
         &self,
+        brain_handle: &crate::state::OpenBrain,
         brain: &BrainName,
         id: i64,
         transition: &'static str,
@@ -1548,6 +1559,19 @@ impl AppState {
             format!("item {transition} in {brain}: {brain}:items:{id}"),
         );
         emit.data = serde_json::json!({"transition": transition, "actor": actor});
+        if let Ok(detail) = brain_handle.partition.ledger().get(id) {
+            if let Some(delegator) = serde_json::from_str::<serde_json::Value>(&detail.item.data)
+                .ok()
+                .and_then(|d| {
+                    d.get("delegator_agent_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .filter(|s| !s.trim().is_empty())
+            {
+                emit.recipient_agent_id = Some(delegator);
+            }
+        }
         emit
     }
 

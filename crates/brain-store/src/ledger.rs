@@ -259,6 +259,12 @@ pub struct NewItem {
     pub priority: i64,
     pub requires: Vec<i64>,
     pub data: Option<String>,
+    /// Delegation depth at creation (M3, item 42): a delegation made
+    /// FROM another item carries that item's `hop_count + 1`. The
+    /// column exists since D1 and claim refuses at the configured
+    /// max; creation is where the chain increments. `0` (the
+    /// default) is every non-delegation item ever written.
+    pub hop_count: i64,
     /// E3 outbox emission (item 26): written as a `bus_outbox` row in
     /// this add's ONE transaction, with the payload's `item_id`
     /// filled from the id the add assigns. `None` (the default) is
@@ -585,12 +591,20 @@ impl Ledger<'_> {
             priority,
             requires,
             data,
+            hop_count,
             emit,
         } = new;
         // A malformed emit refuses before the mutation's transaction
         // opens: no item, no outbox row.
         if let Some(emit) = emit {
             validate_emit(emit)?;
+        }
+        if *hop_count < 0 {
+            return Err(StoreError::UnknownVocab {
+                what: "hop_count",
+                value: hop_count.to_string(),
+                expected: "a non-negative delegation depth",
+            });
         }
         if item_type.trim().is_empty() || title.trim().is_empty() {
             return Err(StoreError::UnknownVocab {
@@ -611,9 +625,9 @@ impl Ledger<'_> {
             }
         }
         tx.execute(
-            "INSERT INTO items (item_type, title, description, status, priority, data, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?6, ?6)",
-            params![item_type, title, description, priority, data.as_deref().unwrap_or("{}"), now],
+            "INSERT INTO items (item_type, title, description, status, priority, data, created_at, updated_at, hop_count)
+             VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?6, ?6, ?7)",
+            params![item_type, title, description, priority, data.as_deref().unwrap_or("{}"), now, hop_count],
         )?;
         let id = tx.last_insert_rowid();
         for dep in requires {
@@ -864,6 +878,29 @@ impl Ledger<'_> {
                text = excluded.text, done = excluded.done, updated_at = excluded.updated_at",
             params![id, idx, text, done as i64, now],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replace the item's WHOLE checklist (M3 wire semantics:
+    /// `checklist[{text,done}]` is replace-all, idx assigned in
+    /// order) in one transaction. Like the single upsert this is
+    /// ordinary exact state — the digest it feeds is bound only at
+    /// propose — so replacing after a proposal makes accept refuse
+    /// with `ChecklistChanged` until a re-propose rebinds it.
+    pub fn replace_checklist(&self, id: i64, entries: &[(&str, bool)]) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.p.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        get_item_tx(&tx, id)?.ok_or(StoreError::ItemNotFound(id))?;
+        tx.execute("DELETE FROM item_checklist WHERE item_id = ?1", params![id])?;
+        for (idx, (text, done)) in entries.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO item_checklist (item_id, idx, text, done, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, idx as i64, text, *done as i64, now],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }

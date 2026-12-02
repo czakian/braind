@@ -150,6 +150,27 @@ pub enum StoreError {
     #[error("dependency cycle: item {item} cannot require {requires}")]
     DependencyCycle { item: i64, requires: i64 },
 
+    /// A docket transition the frozen table has no row for (D1):
+    /// refused naming the from/to pair, the row untouched.
+    #[error("illegal transition for item {id}: {from} -> {to} via {transition}")]
+    IllegalTransition {
+        id: i64,
+        from: String,
+        to: String,
+        transition: &'static str,
+    },
+
+    /// A legal-shaped docket step refused by revalidation (accept)
+    /// or by the caller/transition ownership split (`update` may
+    /// never enter or leave `awaiting_review`).
+    #[error("transition refused for item {id}: {reason}")]
+    TransitionRefused { id: i64, reason: String },
+
+    /// Space/bundle kind is set once at creation (D1): a later,
+    /// different kind refuses.
+    #[error("partition kind already set to {existing:?}; refusing to change it to {requested:?}")]
+    PartitionKindConflict { existing: String, requested: String },
+
     #[error("invalid collection schema: {0}")]
     InvalidSchema(String),
 
@@ -173,6 +194,12 @@ pub enum StoreError {
 
     #[error("knowledge tables at {path} predate this build ({detail}); rebuild them with `braind reembed <brain>` (daemon stopped)")]
     KnowledgeSchemaBehind { path: String, detail: String },
+
+    /// A schema migration left dangling foreign keys: refused inside
+    /// the migration transaction, so the database stays at its old
+    /// version, untouched.
+    #[error("foreign key check failed after schema migration: {0} violation(s)")]
+    ForeignKeyCheckFailed(i64),
 
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),

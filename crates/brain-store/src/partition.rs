@@ -689,6 +689,44 @@ impl FromStr for Outcome {
     }
 }
 
+/// Space/bundle kind (D1): what role a partition plays on the bus.
+/// Stored as OPTIONAL manifest keys (`space_kind`, `bundle_space`)
+/// read via `manifest_get`, never required — a partition predating
+/// D1 has neither key and is a plain brain forever. Set ONLY at
+/// creation (the set-once [`Partition::set_space_kind`] enforces
+/// it); a bundle executes BY REFERENCE into its space partition
+/// via `item_refs` record refs (`space:items:n` / `space:events:id`
+/// — no new ref_type).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PartitionKind {
+    #[default]
+    Plain,
+    Space,
+    Bundle {
+        space: BrainName,
+    },
+}
+
+impl PartitionKind {
+    /// The `space_kind` manifest spelling (`None` = key absent).
+    fn as_str(&self) -> Option<&'static str> {
+        match self {
+            PartitionKind::Plain => None,
+            PartitionKind::Space => Some("space"),
+            PartitionKind::Bundle { .. } => Some("bundle"),
+        }
+    }
+
+    /// Short label for refusal messages.
+    fn label(&self) -> String {
+        match self {
+            PartitionKind::Plain => "plain".into(),
+            PartitionKind::Space => "space".into(),
+            PartitionKind::Bundle { space } => format!("bundle({space})"),
+        }
+    }
+}
+
 /// The partition's self-description, stored as manifest key/value rows.
 /// The catalog is rebuilt by scanning these — the partition is the truth.
 #[derive(Debug, Clone, PartialEq)]
@@ -936,11 +974,32 @@ impl Partition {
     /// directory is retained, so a later cwd change cannot split
     /// `lance_dir()` from the opened SQLite side.
     pub fn create(dir: &Path, manifest: &Manifest) -> Result<Self> {
-        let cwd = cwd_snapshot_for(dir.is_relative())?;
-        Self::create_at(&anchored_with(&cwd, dir), &cwd, dir, manifest)
+        Self::create_with_kind(dir, manifest, &PartitionKind::Plain)
     }
 
-    fn create_at(io_dir: &Path, cwd: &Path, spelling: &Path, manifest: &Manifest) -> Result<Self> {
+    /// Create a partition with a space/bundle kind (D1): the kind is
+    /// written into the manifest at creation and can never change
+    /// afterward. A bundle must name a DIFFERENT brain as its space.
+    pub fn create_with_kind(dir: &Path, manifest: &Manifest, kind: &PartitionKind) -> Result<Self> {
+        if let PartitionKind::Bundle { space } = kind {
+            if *space == manifest.brain {
+                return Err(StoreError::PartitionKindConflict {
+                    existing: "plain".into(),
+                    requested: format!("bundle({space}) is the bundle's own brain"),
+                });
+            }
+        }
+        let cwd = cwd_snapshot_for(dir.is_relative())?;
+        Self::create_at(&anchored_with(&cwd, dir), &cwd, dir, manifest, kind)
+    }
+
+    fn create_at(
+        io_dir: &Path,
+        cwd: &Path,
+        spelling: &Path,
+        manifest: &Manifest,
+        kind: &PartitionKind,
+    ) -> Result<Self> {
         // The retained directory is the checked one — never relative.
         if io_dir.is_relative() {
             return Err(std::io::Error::new(
@@ -972,6 +1031,14 @@ impl Partition {
             )),
         };
         p.write_manifest(manifest)?;
+        // Kind keys are OPTIONAL and written only for space/bundle:
+        // a plain partition's manifest stays byte-identical to pre-D1.
+        if let Some(k) = kind.as_str() {
+            p.manifest_set("space_kind", k)?;
+        }
+        if let PartitionKind::Bundle { space } = kind {
+            p.manifest_set("bundle_space", &space.to_string())?;
+        }
         // A freshly created partition is, definitionally, on the current
         // chunk denorm format.
         p.set_knowledge_format(crate::knowledge::KNOWLEDGE_FORMAT)?;
@@ -986,9 +1053,26 @@ impl Partition {
     /// to that snapshot and the anchored target directory is what
     /// creation opens and retains.
     pub fn create_in(brains_dir: &Path, manifest: &Manifest) -> Result<Self> {
+        Self::create_in_with_kind(brains_dir, manifest, &PartitionKind::Plain)
+    }
+
+    /// [`Partition::create_in`] with a space/bundle kind (D1).
+    pub fn create_in_with_kind(
+        brains_dir: &Path,
+        manifest: &Manifest,
+        kind: &PartitionKind,
+    ) -> Result<Self> {
+        if let PartitionKind::Bundle { space } = kind {
+            if *space == manifest.brain {
+                return Err(StoreError::PartitionKindConflict {
+                    existing: "plain".into(),
+                    requested: format!("bundle({space}) is the bundle's own brain"),
+                });
+            }
+        }
         let cwd = cwd_snapshot_for(brains_dir.is_relative())?;
         let target = anchored_with(&cwd, brains_dir).join(manifest.brain.rel_path());
-        let p = Self::create_at(&target, &cwd, &target, manifest)?;
+        let p = Self::create_at(&target, &cwd, &target, manifest, kind)?;
         p.set_source_name(manifest.brain.clone());
         Ok(p)
     }
@@ -1358,6 +1442,10 @@ impl Partition {
     }
 
     pub fn manifest(&self) -> Result<Manifest> {
+        // Kind keys are optional, but a PRESENT kind must be whole:
+        // open validates the manifest through here, so a hollow
+        // bundle refuses on open instead of reading as plain.
+        self.partition_kind()?;
         let window = self.manifest_require("default_window_days")?;
         let brain = BrainName::parse(&self.manifest_require("brain")?)
             .map_err(|e| self.invalid(format!("brain: {e}")))?;
@@ -1416,6 +1504,63 @@ impl Partition {
 
     pub fn set_pinned(&self, pinned: bool) -> Result<()> {
         self.manifest_set("pinned", if pinned { "1" } else { "0" })
+    }
+
+    /// The partition's space/bundle kind (D1), from the OPTIONAL
+    /// manifest keys — absent means plain, so pre-D1 partitions read
+    /// plain. A present-but-broken kind (unknown value, bundle
+    /// without its space, a stray `bundle_space`) refuses loudly,
+    /// never degrades to plain.
+    pub fn partition_kind(&self) -> Result<PartitionKind> {
+        let kind = self.manifest_get("space_kind")?;
+        let space = self.manifest_get("bundle_space")?;
+        match (kind.as_deref(), space.as_deref()) {
+            (None | Some(""), None | Some("")) => Ok(PartitionKind::Plain),
+            (Some("space"), None | Some("")) => Ok(PartitionKind::Space),
+            (Some("bundle"), Some(s)) if !s.is_empty() => Ok(PartitionKind::Bundle {
+                space: BrainName::parse(s)
+                    .map_err(|e| self.invalid(format!("bundle_space: {e}")))?,
+            }),
+            (Some("bundle"), _) => Err(self.invalid("space_kind 'bundle' without a bundle_space")),
+            (Some("space"), Some(_)) => Err(self.invalid("bundle_space with space_kind 'space'")),
+            (None | Some(""), Some(_)) => {
+                Err(self.invalid("bundle_space without space_kind 'bundle'"))
+            }
+            (Some(other), _) => {
+                Err(self.invalid(format!("space_kind: expected space|bundle, got {other:?}")))
+            }
+        }
+    }
+
+    /// Set-once kind setter (D1): creation is the intended caller;
+    /// afterward an identical kind is a no-op and any DIFFERENT kind
+    /// refuses — a brain's role on the bus never changes under it.
+    pub fn set_space_kind(&self, kind: &PartitionKind) -> Result<()> {
+        let existing = self.partition_kind()?;
+        if existing == *kind {
+            return Ok(());
+        }
+        if existing != PartitionKind::Plain {
+            return Err(StoreError::PartitionKindConflict {
+                existing: existing.label(),
+                requested: kind.label(),
+            });
+        }
+        if let PartitionKind::Bundle { space } = kind {
+            if *space == self.manifest()?.brain {
+                return Err(StoreError::PartitionKindConflict {
+                    existing: existing.label(),
+                    requested: format!("bundle({space}) is the bundle's own brain"),
+                });
+            }
+        }
+        if let Some(k) = kind.as_str() {
+            self.manifest_set("space_kind", k)?;
+        }
+        if let PartitionKind::Bundle { space } = kind {
+            self.manifest_set("bundle_space", &space.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn set_default_window_days(&self, days: Option<u32>) -> Result<()> {
@@ -2321,6 +2466,97 @@ mod tests {
     }
 
     #[test]
+    fn d1_space_bundle_manifest_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        // Plain (pre-D1 shape): no kind keys, opens as Plain forever.
+        let plain_path = dir.path().join("plain");
+        let p = Partition::create(&plain_path, &manifest("plain")).unwrap();
+        assert_eq!(p.partition_kind().unwrap(), PartitionKind::Plain);
+        drop(p);
+        let p = Partition::open(&plain_path).unwrap();
+        assert_eq!(p.partition_kind().unwrap(), PartitionKind::Plain);
+
+        // Space kind set at creation round-trips reopen.
+        let space_path = dir.path().join("space");
+        let p = Partition::create_with_kind(&space_path, &manifest("space"), &PartitionKind::Space)
+            .unwrap();
+        assert_eq!(p.partition_kind().unwrap(), PartitionKind::Space);
+        drop(p);
+        let p = Partition::open(&space_path).unwrap();
+        assert_eq!(p.partition_kind().unwrap(), PartitionKind::Space);
+        // Re-kind refuses (set-once); same kind is a no-op.
+        p.set_space_kind(&PartitionKind::Space).unwrap();
+        let err = p
+            .set_space_kind(&PartitionKind::Bundle {
+                space: BrainName::parse("other").unwrap(),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::PartitionKindConflict { .. }),
+            "{err}"
+        );
+        assert_eq!(p.partition_kind().unwrap(), PartitionKind::Space);
+
+        // Bundle kind carries its space and round-trips reopen.
+        let bundle_path = dir.path().join("bundle");
+        let kind = PartitionKind::Bundle {
+            space: BrainName::parse("space").unwrap(),
+        };
+        let p = Partition::create_with_kind(&bundle_path, &manifest("bundle"), &kind).unwrap();
+        assert_eq!(p.partition_kind().unwrap(), kind);
+        drop(p);
+        let p = Partition::open(&bundle_path).unwrap();
+        assert_eq!(p.partition_kind().unwrap(), kind);
+
+        // A bundle pointing at itself refuses at creation.
+        let err = Partition::create_with_kind(
+            &dir.path().join("selfish"),
+            &manifest("selfish"),
+            &PartitionKind::Bundle {
+                space: BrainName::parse("selfish").unwrap(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::InvalidManifest { .. } | StoreError::PartitionKindConflict { .. }
+            ),
+            "{err}"
+        );
+
+        // Bundle without bundle_space (corrupt manifest) refuses loudly.
+        let corrupt_path = dir.path().join("corrupt");
+        let p = Partition::create_with_kind(
+            &corrupt_path,
+            &manifest("corrupt"),
+            &PartitionKind::Bundle {
+                space: BrainName::parse("space").unwrap(),
+            },
+        )
+        .unwrap();
+        p.conn()
+            .execute("DELETE FROM manifest WHERE key = 'bundle_space'", [])
+            .unwrap();
+        let err = p.partition_kind().unwrap_err();
+        assert!(matches!(err, StoreError::InvalidManifest { .. }), "{err}");
+        drop(p);
+        let err = Partition::open(&corrupt_path).unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidManifest { .. }),
+            "hollow bundle refuses on open: {err}"
+        );
+        // An unknown kind value refuses too, never reads as plain.
+        let weird_path = dir.path().join("weird");
+        let p = Partition::create(&weird_path, &manifest("weird")).unwrap();
+        p.manifest_set("space_kind", "galaxy").unwrap();
+        assert!(matches!(
+            p.partition_kind().unwrap_err(),
+            StoreError::InvalidManifest { .. }
+        ));
+    }
+
+    #[test]
     fn double_create_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("alpha");
@@ -2949,7 +3185,7 @@ mod tests {
         let raw = Connection::open(path.join(STATE_DB)).unwrap();
         raw.execute_batch(
             "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks;
-             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events;
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers;
              DROP TABLE link_index;
              CREATE TABLE link_index (from_entity TEXT NOT NULL, rel TEXT NOT NULL,
                to_ref TEXT NOT NULL, PRIMARY KEY (from_entity, rel, to_ref));

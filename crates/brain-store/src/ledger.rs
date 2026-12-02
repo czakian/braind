@@ -11,7 +11,19 @@ use crate::bus::{insert_outbox_tx, validate_emit, OutboxEmit};
 use crate::error::{Result, StoreError};
 use crate::partition::Partition;
 
-pub const STATUSES: &[&str] = &["open", "in_progress", "blocked", "done", "dropped"];
+/// The CLOSED status list. `awaiting_review` (D1 docket) is a real
+/// status — filters and CAS guards may name it — but only
+/// [`Ledger::transition`] may SET it (or leave it); [`Ledger::update`]
+/// refuses both directions.
+pub const STATUSES: &[&str] = &[
+    "open",
+    "in_progress",
+    "blocked",
+    "awaiting_review",
+    "done",
+    "dropped",
+];
+pub const MODES: &[&str] = &["read", "ask", "edit"];
 pub const REF_TYPES: &[&str] = &["commit", "record", "file"];
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -29,6 +41,36 @@ pub struct Item {
     pub data: String,
     pub created_at: String,
     pub updated_at: String,
+    // Docket (D1, schema v6): written ONLY by `Ledger::transition`.
+    // The epoch is concurrency integrity — a proposal binds the
+    // epoch it was made under, so a re-claim invalidates it — never
+    // an authorization check (trusted-local). Serialized ONLY once
+    // set: D1 adds no wire ops, so an item the docket never touched
+    // keeps its pre-D1 result bytes exactly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_agent_id: Option<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub claim_epoch: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub hop_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposal_epoch: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposal_evidence_json: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposal_checklist_digest: Option<String>,
+}
+
+fn is_zero(v: &i64) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -124,7 +166,7 @@ pub(crate) fn check_status(s: &str) -> Result<()> {
         Err(StoreError::UnknownVocab {
             what: "status",
             value: s.to_string(),
-            expected: "open | in_progress | blocked | done | dropped",
+            expected: "open | in_progress | blocked | awaiting_review | done | dropped",
         })
     }
 }
@@ -152,11 +194,23 @@ fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
         data: r.get(6)?,
         created_at: r.get(7)?,
         updated_at: r.get(8)?,
+        claim_agent_id: r.get(9)?,
+        claim_epoch: r.get(10)?,
+        lease_until: r.get(11)?,
+        mode: r.get(12)?,
+        gate_agent_id: r.get(13)?,
+        worktree: r.get(14)?,
+        hop_count: r.get(15)?,
+        proposal_epoch: r.get(16)?,
+        proposal_evidence_json: r.get(17)?,
+        proposal_checklist_digest: r.get(18)?,
     })
 }
 
-const ITEM_COLS: &str =
-    "id, item_type, title, description, status, priority, data, created_at, updated_at";
+const ITEM_COLS: &str = "id, item_type, title, description, status, priority, data, \
+    created_at, updated_at, claim_agent_id, claim_epoch, lease_until, mode, \
+    gate_agent_id, worktree, hop_count, proposal_epoch, proposal_evidence_json, \
+    proposal_checklist_digest";
 
 fn get_item_tx(conn: &Connection, id: i64) -> Result<Option<Item>> {
     Ok(conn
@@ -210,6 +264,141 @@ pub struct NewItem {
     /// filled from the id the add assigns. `None` (the default) is
     /// byte-identical legacy behavior.
     pub emit: Option<OutboxEmit>,
+}
+
+/// One docket checklist row (D1). The proposal digest binds exactly
+/// `(idx, done, text)` — never `updated_at`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChecklistEntry {
+    pub idx: i64,
+    pub text: String,
+    pub done: bool,
+    pub updated_at: String,
+}
+
+/// One row of the frozen docket transition table (D1). `transition`
+/// is the ONLY writer of the claim/proposal columns; every variant
+/// appends its `item_events` row in the same Immediate transaction.
+/// Epochs are concurrency integrity only — no variant checks WHO
+/// the actor is (trusted-local; claim race/gate policy is D2).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Transition {
+    /// open → in_progress: epoch + 1, lease and claim context set.
+    Claim {
+        agent_id: String,
+        lease_until: String,
+        mode: Option<String>,
+        gate_agent_id: Option<String>,
+        worktree: Option<String>,
+    },
+    /// in_progress → open: lease and claim agent cleared, epoch kept.
+    Release,
+    /// in_progress → blocked: lease KEPT but expiry-inert. An
+    /// `event_id` records an unresolved blocker for the item.
+    Block { event_id: Option<String> },
+    /// blocked → in_progress: resolves the item's blockers.
+    Unblock,
+    /// in_progress → awaiting_review: binds the CURRENT claim epoch,
+    /// the evidence, and the checklist digest.
+    Propose { evidence_json: Option<String> },
+    /// awaiting_review → done: revalidates epoch + digest + no
+    /// unresolved blockers, else refuses with the row untouched.
+    Accept,
+    /// awaiting_review → in_progress: proposal columns cleared.
+    Reject,
+    /// Sweep step: in_progress past lease → open with epoch + 1;
+    /// blocked / awaiting_review past lease are FROZEN no-ops (the
+    /// row is returned byte-identical, no event appended), as is
+    /// any row whose lease has not elapsed.
+    Expire,
+    /// Any non-terminal → dropped: the explicit repair path,
+    /// including for a lease-frozen review.
+    Cancel,
+}
+
+impl Transition {
+    fn name(&self) -> &'static str {
+        match self {
+            Transition::Claim { .. } => "claim",
+            Transition::Release => "release",
+            Transition::Block { .. } => "block",
+            Transition::Unblock => "unblock",
+            Transition::Propose { .. } => "propose",
+            Transition::Accept => "accept",
+            Transition::Reject => "reject",
+            Transition::Expire => "expire",
+            Transition::Cancel => "cancel",
+        }
+    }
+
+    /// The status this transition moves TOWARD (for refusal naming;
+    /// `Expire` releases toward open when it acts at all).
+    fn target(&self) -> &'static str {
+        match self {
+            Transition::Claim { .. } | Transition::Unblock | Transition::Reject => "in_progress",
+            Transition::Release | Transition::Expire => "open",
+            Transition::Block { .. } => "blocked",
+            Transition::Propose { .. } => "awaiting_review",
+            Transition::Accept => "done",
+            Transition::Cancel => "dropped",
+        }
+    }
+}
+
+fn parse_time(s: &str) -> Result<chrono::DateTime<Utc>> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|t| t.with_timezone(&Utc))
+        .map_err(|_| StoreError::InvalidTimestamp(s.to_string()))
+}
+
+fn check_mode(m: &str) -> Result<()> {
+    if MODES.contains(&m) {
+        Ok(())
+    } else {
+        Err(StoreError::UnknownVocab {
+            what: "mode",
+            value: m.to_string(),
+            expected: "read | ask | edit",
+        })
+    }
+}
+
+fn checklist_rows_tx(conn: &Connection, id: i64) -> Result<Vec<ChecklistEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT idx, text, done, updated_at FROM item_checklist WHERE item_id = ?1 ORDER BY idx",
+    )?;
+    let rows = stmt.query_map(params![id], |r| {
+        Ok(ChecklistEntry {
+            idx: r.get(0)?,
+            text: r.get(1)?,
+            done: r.get::<_, i64>(2)? != 0,
+            updated_at: r.get(3)?,
+        })
+    })?;
+    rows.map(|r| Ok(r?)).collect()
+}
+
+/// The frozen proposal digest: sha256 hex over `idx|done|text`
+/// lines (`done` spelled `0`/`1`), idx-ordered, `\n`-joined with no
+/// trailing newline. The empty checklist digests the empty string.
+fn checklist_digest_of(entries: &[ChecklistEntry]) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    for (i, e) in entries.iter().enumerate() {
+        if i > 0 {
+            h.update(b"\n");
+        }
+        h.update(format!("{}|{}|{}", e.idx, e.done as u8, e.text).as_bytes());
+    }
+    format!("{:x}", h.finalize())
+}
+
+fn unresolved_blockers_tx(conn: &Connection, id: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT event_id FROM item_blockers WHERE item_id = ?1 AND resolved = 0 ORDER BY event_id",
+    )?;
+    let rows = stmt.query_map(params![id], |r| r.get(0))?;
+    rows.map(|r| Ok(r?)).collect()
 }
 
 /// The exact-plane ledger of one partition (§6): one of the two exact
@@ -375,6 +564,27 @@ impl Ledger<'_> {
                 });
             }
         }
+        // Docket ownership (D1): `awaiting_review` belongs to the
+        // transition table alone. A caller may neither set it (even
+        // with a matching CAS guard) nor move a row OUT of it — that
+        // would bypass accept's epoch/digest/blocker revalidation.
+        // Claim/proposal columns have no `ItemUpdate` field at all,
+        // and look-alike keys in `data` stay inert JSON.
+        if let Some(next) = &u.status {
+            if next == "awaiting_review" && current.status != "awaiting_review" {
+                return Err(StoreError::TransitionRefused {
+                    id,
+                    reason: "status 'awaiting_review' is set only by the propose transition".into(),
+                });
+            }
+            if current.status == "awaiting_review" && next != &current.status {
+                return Err(StoreError::TransitionRefused {
+                    id,
+                    reason: "an item in 'awaiting_review' leaves only via accept/reject/cancel"
+                        .into(),
+                });
+            }
+        }
 
         tx.execute(
             "UPDATE items SET
@@ -520,6 +730,280 @@ impl Ledger<'_> {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    // ── Docket (D1): checklists, blockers, the transition table ─────
+
+    /// Insert or replace one checklist entry. NOT a claim-column
+    /// write: entries are ordinary exact state; only the proposal
+    /// digest they feed is transition-owned.
+    pub fn upsert_checklist_entry(&self, id: i64, idx: i64, text: &str, done: bool) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.p.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        get_item_tx(&tx, id)?.ok_or(StoreError::ItemNotFound(id))?;
+        tx.execute(
+            "INSERT INTO item_checklist (item_id, idx, text, done, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(item_id, idx) DO UPDATE SET
+               text = excluded.text, done = excluded.done, updated_at = excluded.updated_at",
+            params![id, idx, text, done as i64, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn checklist(&self, id: i64) -> Result<Vec<ChecklistEntry>> {
+        let conn = self.p.conn();
+        get_item_tx(&conn, id)?.ok_or(StoreError::ItemNotFound(id))?;
+        checklist_rows_tx(&conn, id)
+    }
+
+    /// The frozen digest over the item's CURRENT checklist.
+    pub fn checklist_digest(&self, id: i64) -> Result<String> {
+        Ok(checklist_digest_of(&self.checklist(id)?))
+    }
+
+    /// Record an unresolved blocker event against the item (the bus
+    /// event itself lives in the space partition; this is the exact
+    /// gate state accept revalidates).
+    pub fn add_blocker(&self, id: i64, event_id: &str) -> Result<()> {
+        let mut conn = self.p.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        get_item_tx(&tx, id)?.ok_or(StoreError::ItemNotFound(id))?;
+        tx.execute(
+            "INSERT INTO item_blockers (item_id, event_id, resolved) VALUES (?1, ?2, 0)
+             ON CONFLICT(item_id, event_id) DO UPDATE SET resolved = 0",
+            params![id, event_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Mark one blocker resolved; false when it was not recorded.
+    pub fn resolve_blocker(&self, id: i64, event_id: &str) -> Result<bool> {
+        let mut conn = self.p.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        get_item_tx(&tx, id)?.ok_or(StoreError::ItemNotFound(id))?;
+        let n = tx.execute(
+            "UPDATE item_blockers SET resolved = 1 WHERE item_id = ?1 AND event_id = ?2",
+            params![id, event_id],
+        )?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    pub fn unresolved_blockers(&self, id: i64) -> Result<Vec<String>> {
+        let conn = self.p.conn();
+        get_item_tx(&conn, id)?.ok_or(StoreError::ItemNotFound(id))?;
+        unresolved_blockers_tx(&conn, id)
+    }
+
+    /// The ONE writer of claim/proposal columns: run a single
+    /// frozen-table row against `id` in one Immediate transaction.
+    /// Illegal (from, transition) pairs refuse naming from/to with
+    /// the row untouched; a no-op `Expire` returns the row as-is
+    /// and appends no event.
+    pub fn transition(&self, id: i64, t: Transition, actor: &str, now: &str) -> Result<Item> {
+        // Validate caller-shaped inputs before opening the tx.
+        let now_ts = parse_time(now)?;
+        if let Transition::Claim {
+            agent_id,
+            lease_until,
+            mode,
+            ..
+        } = &t
+        {
+            if agent_id.trim().is_empty() {
+                return Err(StoreError::UnknownVocab {
+                    what: "claim_agent_id",
+                    value: agent_id.clone(),
+                    expected: "a non-empty agent id",
+                });
+            }
+            parse_time(lease_until)?;
+            if let Some(m) = mode {
+                check_mode(m)?;
+            }
+        }
+        let mut conn = self.p.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = get_item_tx(&tx, id)?.ok_or(StoreError::ItemNotFound(id))?;
+        let from = current.status.as_str();
+        let illegal = || StoreError::IllegalTransition {
+            id,
+            from: from.to_string(),
+            to: t.target().to_string(),
+            transition: t.name(),
+        };
+        // The mutation, as (UPDATE assignment SQL, params) plus the
+        // status it lands in. `None` = the frozen/no-op expire row.
+        let applied: Option<(&str, Vec<Box<dyn rusqlite::ToSql>>)> = match (&t, from) {
+            (
+                Transition::Claim {
+                    agent_id,
+                    lease_until,
+                    mode,
+                    gate_agent_id,
+                    worktree,
+                },
+                "open",
+            ) => Some((
+                "status = 'in_progress', claim_agent_id = ?2, claim_epoch = claim_epoch + 1, \
+                 lease_until = ?3, mode = ?4, gate_agent_id = ?5, worktree = ?6, \
+                 proposal_epoch = NULL, proposal_evidence_json = NULL, \
+                 proposal_checklist_digest = NULL",
+                vec![
+                    Box::new(agent_id.clone()) as Box<dyn rusqlite::ToSql>,
+                    Box::new(lease_until.clone()),
+                    Box::new(mode.clone()),
+                    Box::new(gate_agent_id.clone()),
+                    Box::new(worktree.clone()),
+                ],
+            )),
+            (Transition::Release, "in_progress") => Some((
+                "status = 'open', claim_agent_id = NULL, lease_until = NULL",
+                vec![],
+            )),
+            (Transition::Block { event_id }, "in_progress") => {
+                if let Some(ev) = event_id {
+                    tx.execute(
+                        "INSERT INTO item_blockers (item_id, event_id, resolved) VALUES (?1, ?2, 0)
+                         ON CONFLICT(item_id, event_id) DO UPDATE SET resolved = 0",
+                        params![id, ev],
+                    )?;
+                }
+                // lease_until deliberately untouched: paused, not cleared.
+                Some(("status = 'blocked'", vec![]))
+            }
+            (Transition::Unblock, "blocked") => {
+                tx.execute(
+                    "UPDATE item_blockers SET resolved = 1 WHERE item_id = ?1 AND resolved = 0",
+                    params![id],
+                )?;
+                Some(("status = 'in_progress'", vec![]))
+            }
+            (Transition::Propose { evidence_json }, "in_progress") => {
+                let digest = checklist_digest_of(&checklist_rows_tx(&tx, id)?);
+                Some((
+                    "status = 'awaiting_review', proposal_epoch = claim_epoch, \
+                     proposal_evidence_json = ?2, proposal_checklist_digest = ?3",
+                    vec![
+                        Box::new(evidence_json.clone()) as Box<dyn rusqlite::ToSql>,
+                        Box::new(digest),
+                    ],
+                ))
+            }
+            (Transition::Accept, "awaiting_review") => {
+                // Revalidate against CURRENT state: the proposal must
+                // still bind this claim, this checklist, and no open
+                // blocker may have landed since.
+                if current.proposal_epoch != Some(current.claim_epoch) {
+                    return Err(StoreError::TransitionRefused {
+                        id,
+                        reason: format!(
+                            "proposal epoch {:?} does not bind claim epoch {}",
+                            current.proposal_epoch, current.claim_epoch
+                        ),
+                    });
+                }
+                let digest = checklist_digest_of(&checklist_rows_tx(&tx, id)?);
+                if current.proposal_checklist_digest.as_deref() != Some(&*digest) {
+                    return Err(StoreError::TransitionRefused {
+                        id,
+                        reason: "checklist changed since proposal (digest mismatch)".into(),
+                    });
+                }
+                let open = unresolved_blockers_tx(&tx, id)?;
+                if !open.is_empty() {
+                    return Err(StoreError::TransitionRefused {
+                        id,
+                        reason: format!("unresolved blockers: {}", open.join(", ")),
+                    });
+                }
+                Some(("status = 'done', lease_until = NULL", vec![]))
+            }
+            (Transition::Reject, "awaiting_review") => Some((
+                "status = 'in_progress', proposal_epoch = NULL, \
+                 proposal_evidence_json = NULL, proposal_checklist_digest = NULL",
+                vec![],
+            )),
+            (Transition::Expire, _) => {
+                // FROZEN EXPIRY: only in_progress past its lease
+                // releases (epoch + 1, so the stale holder's later
+                // proposal can never bind). Blocked and
+                // awaiting_review are inert whatever the clock says.
+                let due = from == "in_progress"
+                    && current
+                        .lease_until
+                        .as_deref()
+                        .map(parse_time)
+                        .transpose()?
+                        .is_some_and(|lease| lease <= now_ts);
+                if due {
+                    Some((
+                        "status = 'open', claim_agent_id = NULL, \
+                         claim_epoch = claim_epoch + 1, lease_until = NULL",
+                        vec![],
+                    ))
+                } else {
+                    None
+                }
+            }
+            (Transition::Cancel, "done" | "dropped") => return Err(illegal()),
+            (Transition::Cancel, _) => Some((
+                "status = 'dropped', lease_until = NULL, proposal_epoch = NULL, \
+                 proposal_evidence_json = NULL, proposal_checklist_digest = NULL",
+                vec![],
+            )),
+            _ => return Err(illegal()),
+        };
+        let Some((assignments, extra)) = applied else {
+            // Frozen / not-due expire: byte-identical means no
+            // UPDATE, no event, not even updated_at.
+            drop(tx);
+            return Ok(current);
+        };
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(id)];
+        args.extend(extra);
+        let now_idx = args.len() + 1;
+        args.push(Box::new(now.to_string()));
+        tx.execute(
+            &format!("UPDATE items SET {assignments}, updated_at = ?{now_idx} WHERE id = ?1"),
+            rusqlite::params_from_iter(args.iter().map(|b| b.as_ref())),
+        )?;
+        tx.execute(
+            "INSERT INTO item_events (item_id, at, actor, from_status, to_status, note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, now, actor, current.status, t.target(), t.name()],
+        )?;
+        let item = get_item_tx(&tx, id)?.expect("transitioned");
+        tx.commit()?;
+        Ok(item)
+    }
+
+    /// The expiry sweep: run the `Expire` row over every item
+    /// holding a lease, returning the ids actually released (frozen
+    /// blocked/awaiting_review rows never appear). Each release is
+    /// its own transition transaction.
+    pub fn expire_leases(&self, actor: &str, now: &str) -> Result<Vec<i64>> {
+        parse_time(now)?;
+        let ids: Vec<i64> = {
+            let conn = self.p.conn();
+            let mut stmt =
+                conn.prepare("SELECT id FROM items WHERE lease_until IS NOT NULL ORDER BY id")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.map(|r| Ok(r?)).collect::<Result<Vec<i64>>>()?
+        };
+        let mut released = Vec::new();
+        for id in ids {
+            let before = self.get(id)?.item;
+            let after = self.transition(id, Transition::Expire, actor, now)?;
+            if after != before {
+                released.push(id);
+            }
+        }
+        Ok(released)
     }
 }
 
@@ -841,5 +1325,595 @@ mod tests {
         assert!(matches!(err, StoreError::UnknownVocab { .. }), "{err}");
         let err = p.ledger().get(999).unwrap_err();
         assert!(matches!(err, StoreError::ItemNotFound(999)), "{err}");
+    }
+
+    // ── D1 (item 27): docket transition table ──────────────────────────
+
+    const T0: &str = "2026-01-01T00:00:00Z";
+    const T_LEASE: &str = "2026-01-01T01:00:00Z";
+    const T_PAST: &str = "2026-01-01T02:00:00Z";
+
+    fn add_task(p: &Partition, title: &str) -> Item {
+        p.ledger()
+            .add(
+                &NewItem {
+                    item_type: "task".into(),
+                    title: title.into(),
+                    ..Default::default()
+                },
+                "orch",
+            )
+            .unwrap()
+    }
+
+    fn claim(p: &Partition, id: i64) -> Item {
+        p.ledger()
+            .transition(
+                id,
+                Transition::Claim {
+                    agent_id: "agent-1".into(),
+                    lease_until: T_LEASE.into(),
+                    mode: Some("edit".into()),
+                    gate_agent_id: Some("gate-1".into()),
+                    worktree: Some("/wt/1".into()),
+                },
+                "agent-1",
+                T0,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn d1_legal_walk_claim_block_unblock_propose_accept() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "walk");
+        assert_eq!(a.claim_epoch, 0);
+        assert_eq!(a.claim_agent_id, None);
+
+        let claimed = claim(&p, a.id);
+        assert_eq!(claimed.status, "in_progress");
+        assert_eq!(claimed.claim_epoch, 1, "claim bumps epoch");
+        assert_eq!(claimed.claim_agent_id.as_deref(), Some("agent-1"));
+        assert_eq!(claimed.lease_until.as_deref(), Some(T_LEASE));
+        assert_eq!(claimed.mode.as_deref(), Some("edit"));
+        assert_eq!(claimed.gate_agent_id.as_deref(), Some("gate-1"));
+        assert_eq!(claimed.worktree.as_deref(), Some("/wt/1"));
+
+        p.ledger()
+            .upsert_checklist_entry(a.id, 0, "write tests", true)
+            .unwrap();
+        p.ledger()
+            .upsert_checklist_entry(a.id, 1, "implement", true)
+            .unwrap();
+
+        let blocked = p
+            .ledger()
+            .transition(
+                a.id,
+                Transition::Block {
+                    event_id: Some("01M8DBLOCKER000000000001".into()),
+                },
+                "agent-1",
+                T0,
+            )
+            .unwrap();
+        assert_eq!(blocked.status, "blocked");
+        assert_eq!(
+            blocked.lease_until.as_deref(),
+            Some(T_LEASE),
+            "block keeps (pauses) the lease"
+        );
+        assert_eq!(blocked.claim_epoch, 1);
+        assert_eq!(
+            p.ledger().unresolved_blockers(a.id).unwrap(),
+            ["01M8DBLOCKER000000000001"]
+        );
+
+        let unblocked = p
+            .ledger()
+            .transition(a.id, Transition::Unblock, "orch", T0)
+            .unwrap();
+        assert_eq!(unblocked.status, "in_progress");
+        assert_eq!(unblocked.claim_epoch, 1);
+        assert!(
+            p.ledger().unresolved_blockers(a.id).unwrap().is_empty(),
+            "unblock resolves the item's blockers"
+        );
+
+        let proposed = p
+            .ledger()
+            .transition(
+                a.id,
+                Transition::Propose {
+                    evidence_json: Some(r#"{"commit":"abc"}"#.into()),
+                },
+                "agent-1",
+                T0,
+            )
+            .unwrap();
+        assert_eq!(proposed.status, "awaiting_review");
+        assert_eq!(proposed.proposal_epoch, Some(1), "binds current epoch");
+        assert_eq!(
+            proposed.proposal_evidence_json.as_deref(),
+            Some(r#"{"commit":"abc"}"#)
+        );
+        let digest = p.ledger().checklist_digest(a.id).unwrap();
+        assert_eq!(
+            proposed.proposal_checklist_digest.as_deref(),
+            Some(&*digest)
+        );
+
+        let accepted = p
+            .ledger()
+            .transition(a.id, Transition::Accept, "gate-1", T0)
+            .unwrap();
+        assert_eq!(accepted.status, "done");
+        assert_eq!(accepted.claim_epoch, 1);
+
+        // A bundle item references space state BY REFERENCE: the
+        // existing record ref_type carries `space:items:n` /
+        // `space:events:id` pointers — no new ref_type (D1 frozen).
+        p.ledger()
+            .update(
+                a.id,
+                &ItemUpdate {
+                    add_refs: vec![
+                        ("record".into(), "space:items:7".into()),
+                        (
+                            "record".into(),
+                            "space:events:01M8DEVENT00000000000009".into(),
+                        ),
+                    ],
+                    actor: "orch".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let detail = p.ledger().get(a.id).unwrap();
+        let mut refs: Vec<&str> = detail.refs.iter().map(|r| r.r#ref.as_str()).collect();
+        refs.sort_unstable();
+        assert_eq!(
+            refs,
+            ["space:events:01M8DEVENT00000000000009", "space:items:7"]
+        );
+
+        // Every transition appended an item_event in the same tx.
+        let detail = p.ledger().get(a.id).unwrap();
+        let tos: Vec<&str> = detail
+            .events
+            .iter()
+            .filter_map(|e| e.to_status.as_deref())
+            .collect();
+        assert_eq!(
+            tos,
+            [
+                "done",
+                "awaiting_review",
+                "in_progress",
+                "blocked",
+                "in_progress",
+                "open"
+            ],
+            "newest-first event trail"
+        );
+    }
+
+    #[test]
+    fn d1_illegal_transitions_refuse_and_leave_row_unchanged() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "illegal");
+        // From open: everything but claim/cancel is illegal.
+        for t in [
+            Transition::Release,
+            Transition::Block { event_id: None },
+            Transition::Unblock,
+            Transition::Propose {
+                evidence_json: None,
+            },
+            Transition::Accept,
+            Transition::Reject,
+        ] {
+            let before = p.ledger().get(a.id).unwrap().item;
+            let err = p.ledger().transition(a.id, t, "x", T0).unwrap_err();
+            assert!(
+                matches!(err, StoreError::IllegalTransition { ref from, .. } if from == "open"),
+                "{err}"
+            );
+            assert_eq!(
+                p.ledger().get(a.id).unwrap().item,
+                before,
+                "row unchanged after refusal"
+            );
+        }
+        // Double claim refuses naming from/to.
+        claim(&p, a.id);
+        let err = p
+            .ledger()
+            .transition(
+                a.id,
+                Transition::Claim {
+                    agent_id: "agent-2".into(),
+                    lease_until: T_LEASE.into(),
+                    mode: None,
+                    gate_agent_id: None,
+                    worktree: None,
+                },
+                "agent-2",
+                T0,
+            )
+            .unwrap_err();
+        match &err {
+            StoreError::IllegalTransition { from, to, .. } => {
+                assert_eq!((from.as_str(), to.as_str()), ("in_progress", "in_progress"));
+            }
+            other => panic!("expected IllegalTransition, got {other}"),
+        }
+        // Terminal rows refuse everything, including cancel.
+        p.ledger()
+            .transition(a.id, Transition::Cancel, "orch", T0)
+            .unwrap();
+        assert_eq!(p.ledger().get(a.id).unwrap().item.status, "dropped");
+        let err = p
+            .ledger()
+            .transition(a.id, Transition::Cancel, "orch", T0)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::IllegalTransition { .. }), "{err}");
+        // Bad mode / bad lease refuse before any mutation.
+        let b = add_task(&p, "bad mode");
+        let err = p
+            .ledger()
+            .transition(
+                b.id,
+                Transition::Claim {
+                    agent_id: "a".into(),
+                    lease_until: T_LEASE.into(),
+                    mode: Some("write".into()),
+                    gate_agent_id: None,
+                    worktree: None,
+                },
+                "a",
+                T0,
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::UnknownVocab { .. }), "{err}");
+        assert_eq!(p.ledger().get(b.id).unwrap().item.status, "open");
+        let err = p
+            .ledger()
+            .transition(
+                b.id,
+                Transition::Claim {
+                    agent_id: "a".into(),
+                    lease_until: "not-a-time".into(),
+                    mode: None,
+                    gate_agent_id: None,
+                    worktree: None,
+                },
+                "a",
+                T0,
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidTimestamp(_)), "{err}");
+    }
+
+    #[test]
+    fn d1_release_keeps_epoch_and_reject_clears_proposal() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "release");
+        claim(&p, a.id);
+        let released = p
+            .ledger()
+            .transition(a.id, Transition::Release, "agent-1", T0)
+            .unwrap();
+        assert_eq!(released.status, "open");
+        assert_eq!(released.claim_epoch, 1, "release leaves epoch unchanged");
+        assert_eq!(released.lease_until, None);
+        assert_eq!(released.claim_agent_id, None);
+        // Re-claim bumps again.
+        let reclaimed = claim(&p, a.id);
+        assert_eq!(reclaimed.claim_epoch, 2);
+        let proposed = p
+            .ledger()
+            .transition(
+                a.id,
+                Transition::Propose {
+                    evidence_json: Some("{}".into()),
+                },
+                "agent-1",
+                T0,
+            )
+            .unwrap();
+        assert_eq!(proposed.proposal_epoch, Some(2));
+        let rejected = p
+            .ledger()
+            .transition(a.id, Transition::Reject, "gate-1", T0)
+            .unwrap();
+        assert_eq!(rejected.status, "in_progress");
+        assert_eq!(rejected.proposal_epoch, None, "reject clears proposal");
+        assert_eq!(rejected.proposal_evidence_json, None);
+        assert_eq!(rejected.proposal_checklist_digest, None);
+        assert_eq!(rejected.claim_epoch, 2, "epoch survives reject");
+    }
+
+    #[test]
+    fn d1_frozen_expiry_releases_only_in_progress() {
+        let (_d, p) = partition();
+        let running = add_task(&p, "running");
+        let blocked = add_task(&p, "blocked");
+        let review = add_task(&p, "review");
+        claim(&p, running.id);
+        claim(&p, blocked.id);
+        claim(&p, review.id);
+        p.ledger()
+            .transition(
+                blocked.id,
+                Transition::Block { event_id: None },
+                "agent-1",
+                T0,
+            )
+            .unwrap();
+        p.ledger()
+            .transition(
+                review.id,
+                Transition::Propose {
+                    evidence_json: Some("{}".into()),
+                },
+                "agent-1",
+                T0,
+            )
+            .unwrap();
+        let blocked_before = p.ledger().get(blocked.id).unwrap();
+        let review_before = p.ledger().get(review.id).unwrap();
+
+        // Sweep at lease + 1h.
+        let released = p.ledger().expire_leases("sweeper", T_PAST).unwrap();
+        assert_eq!(released, [running.id], "only in_progress releases");
+        let after = p.ledger().get(running.id).unwrap().item;
+        assert_eq!(after.status, "open");
+        assert_eq!(after.claim_epoch, 2, "expiry bumps epoch");
+        assert_eq!(after.lease_until, None);
+        assert_eq!(after.claim_agent_id, None);
+
+        // Blocked and awaiting_review are byte-identical (rows + events).
+        assert_eq!(p.ledger().get(blocked.id).unwrap(), blocked_before);
+        assert_eq!(p.ledger().get(review.id).unwrap(), review_before);
+
+        // Direct expire on a frozen row is a no-op returning the row,
+        // and expire before the lease elapses is a no-op too.
+        let frozen = p
+            .ledger()
+            .transition(review.id, Transition::Expire, "sweeper", T_PAST)
+            .unwrap();
+        assert_eq!(frozen, review_before.item);
+        let fresh = add_task(&p, "fresh");
+        claim(&p, fresh.id);
+        let noop = p
+            .ledger()
+            .transition(fresh.id, Transition::Expire, "sweeper", T0)
+            .unwrap();
+        assert_eq!(noop.status, "in_progress");
+        assert_eq!(noop.claim_epoch, 1);
+        let released = p.ledger().expire_leases("sweeper", T_PAST).unwrap();
+        assert_eq!(released, [fresh.id]);
+        assert!(
+            p.ledger()
+                .expire_leases("sweeper", T_PAST)
+                .unwrap()
+                .is_empty(),
+            "sweep is idempotent"
+        );
+    }
+
+    #[test]
+    fn d1_update_cannot_set_awaiting_review_or_claim_columns() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "caller");
+        claim(&p, a.id);
+        // status='awaiting_review' refuses even with a matching CAS guard.
+        let err = p
+            .ledger()
+            .update(
+                a.id,
+                &ItemUpdate {
+                    status: Some("awaiting_review".into()),
+                    expect_status: Some("in_progress".into()),
+                    actor: "agent-1".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::TransitionRefused { .. }), "{err}");
+        assert_eq!(p.ledger().get(a.id).unwrap().item.status, "in_progress");
+        // Claim/proposal columns are unreachable through the data hatch:
+        // keys named like the columns ride as inert JSON only.
+        let (item, _) = p
+            .ledger()
+            .update(
+                a.id,
+                &ItemUpdate {
+                    data: Some(
+                        r#"{"claim_epoch":99,"claim_agent_id":"evil","proposal_epoch":7,"lease_until":"2999-01-01T00:00:00Z"}"#
+                            .into(),
+                    ),
+                    actor: "agent-1".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(item.claim_epoch, 1);
+        assert_eq!(item.claim_agent_id.as_deref(), Some("agent-1"));
+        assert_eq!(item.proposal_epoch, None);
+        assert_eq!(item.lease_until.as_deref(), Some(T_LEASE));
+        // Once proposed, update cannot move status at all (only the
+        // transition table may end a review).
+        p.ledger()
+            .transition(
+                a.id,
+                Transition::Propose {
+                    evidence_json: Some("{}".into()),
+                },
+                "agent-1",
+                T0,
+            )
+            .unwrap();
+        let err = p
+            .ledger()
+            .update(
+                a.id,
+                &ItemUpdate {
+                    status: Some("done".into()),
+                    expect_status: Some("awaiting_review".into()),
+                    actor: "gate-1".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::TransitionRefused { .. }), "{err}");
+        assert_eq!(p.ledger().get(a.id).unwrap().item.status, "awaiting_review");
+        // Field-only updates under review still work.
+        let (item, _) = p
+            .ledger()
+            .update(
+                a.id,
+                &ItemUpdate {
+                    priority: Some(9),
+                    expect_status: Some("awaiting_review".into()),
+                    actor: "orch".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(item.priority, 9);
+    }
+
+    #[test]
+    fn d1_checklist_digest_changes_iff_idx_text_done_changes() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "digest");
+        let empty = p.ledger().checklist_digest(a.id).unwrap();
+        assert_eq!(
+            empty, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "sha256 of the empty checklist"
+        );
+        p.ledger()
+            .upsert_checklist_entry(a.id, 0, "one", false)
+            .unwrap();
+        let d1 = p.ledger().checklist_digest(a.id).unwrap();
+        assert_ne!(d1, empty);
+        // Re-upserting the identical entry changes nothing.
+        p.ledger()
+            .upsert_checklist_entry(a.id, 0, "one", false)
+            .unwrap();
+        assert_eq!(p.ledger().checklist_digest(a.id).unwrap(), d1);
+        // done flip changes it.
+        p.ledger()
+            .upsert_checklist_entry(a.id, 0, "one", true)
+            .unwrap();
+        let d2 = p.ledger().checklist_digest(a.id).unwrap();
+        assert_ne!(d2, d1);
+        // text change changes it.
+        p.ledger()
+            .upsert_checklist_entry(a.id, 0, "uno", true)
+            .unwrap();
+        assert_ne!(p.ledger().checklist_digest(a.id).unwrap(), d2);
+        // idx change changes it (same text at a new position).
+        let d3 = p.ledger().checklist_digest(a.id).unwrap();
+        p.ledger()
+            .upsert_checklist_entry(a.id, 5, "uno", true)
+            .unwrap();
+        assert_ne!(p.ledger().checklist_digest(a.id).unwrap(), d3);
+        // Exact frozen spelling: 'idx|done|text' lines, done as 0|1.
+        let entries = p.ledger().checklist(a.id).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            (entries[0].idx, entries[0].done, entries[0].text.as_str()),
+            (0, true, "uno")
+        );
+    }
+
+    #[test]
+    fn d1_accept_revalidates_digest_and_blockers() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "stale");
+        claim(&p, a.id);
+        p.ledger()
+            .upsert_checklist_entry(a.id, 0, "done thing", true)
+            .unwrap();
+        p.ledger()
+            .transition(
+                a.id,
+                Transition::Propose {
+                    evidence_json: Some("{}".into()),
+                },
+                "agent-1",
+                T0,
+            )
+            .unwrap();
+        // Checklist mutated after proposal: digest no longer binds.
+        p.ledger()
+            .upsert_checklist_entry(a.id, 1, "sneaky", false)
+            .unwrap();
+        let err = p
+            .ledger()
+            .transition(a.id, Transition::Accept, "gate-1", T0)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::TransitionRefused { .. }), "{err}");
+        assert_eq!(p.ledger().get(a.id).unwrap().item.status, "awaiting_review");
+        // Reject, re-propose (fresh digest), then an unresolved blocker
+        // recorded mid-review also refuses accept.
+        p.ledger()
+            .transition(a.id, Transition::Reject, "gate-1", T0)
+            .unwrap();
+        p.ledger()
+            .transition(
+                a.id,
+                Transition::Propose {
+                    evidence_json: Some("{}".into()),
+                },
+                "agent-1",
+                T0,
+            )
+            .unwrap();
+        p.ledger()
+            .add_blocker(a.id, "01M8DBLOCKER000000000002")
+            .unwrap();
+        let err = p
+            .ledger()
+            .transition(a.id, Transition::Accept, "gate-1", T0)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::TransitionRefused { .. }), "{err}");
+        assert!(p
+            .ledger()
+            .resolve_blocker(a.id, "01M8DBLOCKER000000000002")
+            .unwrap());
+        let accepted = p
+            .ledger()
+            .transition(a.id, Transition::Accept, "gate-1", T0)
+            .unwrap();
+        assert_eq!(accepted.status, "done");
+    }
+
+    #[test]
+    fn d1_cancel_any_non_terminal_including_frozen_review() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "cancel me");
+        claim(&p, a.id);
+        p.ledger()
+            .transition(
+                a.id,
+                Transition::Propose {
+                    evidence_json: Some("{}".into()),
+                },
+                "agent-1",
+                T0,
+            )
+            .unwrap();
+        // Frozen past lease, but the owner can still cancel (repair path).
+        let cancelled = p
+            .ledger()
+            .transition(a.id, Transition::Cancel, "owner", T_PAST)
+            .unwrap();
+        assert_eq!(cancelled.status, "dropped");
+        assert_eq!(cancelled.lease_until, None);
+        assert_eq!(cancelled.proposal_epoch, None);
     }
 }

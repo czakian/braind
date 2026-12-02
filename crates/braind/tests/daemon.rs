@@ -6145,3 +6145,613 @@ async fn d3_headline_space_followup_survives_bundle_closeout_fresh_session() {
     assert_eq!(followed["body"], "owner must decide the corridor width");
     assert_eq!(followed["ref"], format!("team:events:{thread_id}"));
 }
+
+// ── T3d (plan/braind-next item 37): legacy /mcp digest parity + gates ────
+//
+// The legacy MCP-HTTP surface gets the SAME envelope digest the shim
+// carries (item 33) — computed after dispatch for the
+// Mcp-Session-Id session and appended ONLY as `content[1]`,
+// `content[0].text` / `isError` byte-unchanged, absent digest =
+// today's exact reply shape. initialize / tools/list / ping and
+// JSON-RPC error replies never carry digests. The envelope render is
+// P1's ONE seam-clamped renderer (item 44: envelope share of the
+// 300tok/5-item seam total, pointer counted inside); explicit pulls
+// keep [bus] bounds.
+
+const T3D_A: &str = "t3d/a";
+const T3D_B: &str = "t3d/b";
+
+/// Serve the harness router on a REAL socket (the grpc_g1 pattern):
+/// these gates are about the wire reply, not the tower shortcut.
+async fn t3d_serve(h: &Harness) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = h.router.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    addr
+}
+
+/// One JSON-RPC message over the real `/mcp` socket; returns the raw
+/// body text and the parsed reply.
+async fn t3d_socket(
+    addr: std::net::SocketAddr,
+    session: Option<&str>,
+    payload: Value,
+) -> (String, Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let payload = payload.to_string();
+    let session_header = session
+        .map(|s| format!("mcp-session-id: {s}\r\n"))
+        .unwrap_or_default();
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\n\
+         authorization: Bearer {TOKEN}\r\n{session_header}\
+         content-length: {}\r\nconnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).await.unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response must have a header block");
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    assert!(head.contains(" 200 "), "HTTP status: {head}");
+    let body = String::from_utf8_lossy(&raw[split + 4..]).into_owned();
+    let value: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("body: {e}"));
+    (body, value)
+}
+
+/// One tools/call over the real socket; the parsed JSON-RPC reply.
+async fn t3d_call(addr: std::net::SocketAddr, session: &str, tool: &str, args: Value) -> Value {
+    let (_, resp) = t3d_socket(
+        addr,
+        Some(session),
+        json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": tool, "arguments": args } }),
+    )
+    .await;
+    resp
+}
+
+fn t3d_content(reply: &Value) -> Vec<Value> {
+    reply["result"]["content"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn t3d_c0(reply: &Value) -> String {
+    t3d_content(reply)[0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn t3d_c1(reply: &Value) -> Option<String> {
+    t3d_content(reply)
+        .get(1)
+        .and_then(|c| c["text"].as_str().map(String::from))
+}
+
+/// The `event_id=` tokens of a rendered digest, in line order.
+fn t3d_digest_ids(digest: &str) -> Vec<String> {
+    digest
+        .split_whitespace()
+        .filter_map(|t| t.strip_prefix("event_id="))
+        .map(String::from)
+        .collect()
+}
+
+/// Registered attach (agent + subscriptions) over the socket.
+async fn t3d_register(addr: std::net::SocketAddr, session: &str, brains: &[&str]) {
+    let reply = t3d_call(
+        addr,
+        session,
+        "attach",
+        json!({ "brains": brains, "create": true,
+                "agent": { "harness": "muse-legacy", "subscriptions": brains } }),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "attach: {reply}");
+}
+
+/// Direct bus append with an explicit stable id (the E5 test pattern).
+async fn t3d_publish(
+    state: &AppState,
+    brain: &str,
+    n: u128,
+    class: brain_store::EventClass,
+    body: &str,
+) -> String {
+    let b = state
+        .brain(&BrainName::parse(brain).unwrap())
+        .await
+        .unwrap();
+    let mut ev =
+        brain_store::NewEvent::new(ulid::Ulid::from(n).to_string(), class, body.to_string());
+    ev.agent_id = Some("writer-agent".into());
+    b.partition
+        .bus()
+        .append_with_caps(&ev, &state.config.bus.caps(), chrono::Utc::now())
+        .unwrap()
+        .event_id
+}
+
+/// (T3d core) digest rides content[1]; content[0]/isError are
+/// byte-unchanged; initialize/tools/list/ping/JSON-RPC errors never
+/// carry a digest; an isError tool result keeps both its refusal
+/// text and the digest (the gRPC envelope does the same).
+#[tokio::test]
+async fn t3d_legacy_digest_content1_and_content0_invariant() {
+    use brain_store::EventClass as StoreClass;
+    let h = harness();
+    let addr = t3d_serve(&h).await;
+    let s = "t3d-basic";
+    t3d_register(addr, s, &[T3D_A]).await;
+
+    let baseline = t3d_call(addr, s, "plan", json!({ "brain": T3D_A, "op": "list" })).await;
+    assert_eq!(
+        t3d_content(&baseline).len(),
+        1,
+        "absent digest, no content[1]"
+    );
+    assert_eq!(baseline["result"]["isError"], false);
+
+    let chat = t3d_publish(&h.state, T3D_A, 60101, StoreClass::Chat, "standup notes").await;
+    let blocker = t3d_publish(
+        &h.state,
+        T3D_A,
+        60102,
+        StoreClass::Blocker,
+        "waiting on the fixture",
+    )
+    .await;
+
+    let reply = t3d_call(addr, s, "plan", json!({ "brain": T3D_A, "op": "list" })).await;
+    assert_eq!(
+        t3d_c0(&reply),
+        t3d_c0(&baseline),
+        "content[0] byte-identical"
+    );
+    assert_eq!(reply["result"]["isError"], false);
+    let items = t3d_content(&reply);
+    assert_eq!(
+        items.len(),
+        2,
+        "result plus exactly one digest item: {reply}"
+    );
+    assert_eq!(items[1]["type"], "text");
+    let digest = t3d_c1(&reply).unwrap();
+    assert!(digest.starts_with("braind-digest: 2 unacked"), "{digest}");
+    for needle in [
+        "blocker",
+        "chat",
+        &chat,
+        &blocker,
+        &format!("{T3D_A}:events:{chat}"),
+        &format!("{T3D_A}:events:{blocker}"),
+        "waiting on the fixture",
+    ] {
+        assert!(digest.contains(needle), "digest names {needle}: {digest}");
+    }
+    assert!(
+        h.state.session(s).cursor_blob.is_none(),
+        "presenting a digest never advances the cursor"
+    );
+
+    // A refused verb: refusal text and isError stand; the digest
+    // still rides (the agent sees the blocker even on a bad call).
+    let refused = t3d_call(
+        addr,
+        s,
+        "plan",
+        json!({ "brain": "t3d/missing", "op": "list" }),
+    )
+    .await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(t3d_c0(&refused).contains("error"), "{}", t3d_c0(&refused));
+    assert_eq!(
+        t3d_c1(&refused).unwrap(),
+        digest,
+        "same digest on a refusal"
+    );
+
+    // initialize / ping / tools/list / JSON-RPC errors: no digest
+    // machinery at all, even with unacked events pending.
+    for payload in [
+        json!({ "jsonrpc": "2.0", "id": 8, "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18" } }),
+        json!({ "jsonrpc": "2.0", "id": 9, "method": "ping" }),
+        json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" }),
+        json!({ "jsonrpc": "2.0", "id": 11, "method": "bogus/method" }),
+    ] {
+        let (raw, _) = t3d_socket(addr, Some(s), payload).await;
+        assert!(
+            !raw.contains("braind-digest"),
+            "no digest outside tools/call: {raw}"
+        );
+        assert!(!raw.contains(&blocker), "no event ids leak: {raw}");
+    }
+}
+
+/// (b) Two-space interleave over /mcp: successive digests name each
+/// logical event exactly once and lose none prior to ack; an ack
+/// (after an inbox handoff) removes exactly the acked id.
+#[tokio::test]
+async fn t3d_two_space_interleave_no_skip_no_dup() {
+    use brain_store::EventClass as StoreClass;
+    use std::collections::BTreeSet;
+    let h = harness();
+    let addr = t3d_serve(&h).await;
+    let s = "t3d-interleave";
+    t3d_register(addr, s, &[T3D_A, T3D_B]).await;
+
+    let a1 = t3d_publish(&h.state, T3D_A, 60201, StoreClass::Chat, "a first").await;
+    let reply = t3d_call(addr, s, "plan", json!({ "brain": T3D_A, "op": "list" })).await;
+    let d1 = t3d_c1(&reply).unwrap();
+    assert_eq!(t3d_digest_ids(&d1), [a1.clone()], "{d1}");
+
+    let b1 = t3d_publish(&h.state, T3D_B, 60202, StoreClass::Blocker, "b blocker").await;
+    let a2 = t3d_publish(&h.state, T3D_A, 60203, StoreClass::Chat, "a second").await;
+    let reply = t3d_call(addr, s, "plan", json!({ "brain": T3D_A, "op": "list" })).await;
+    let d2 = t3d_c1(&reply).unwrap();
+    let ids2 = t3d_digest_ids(&d2);
+    assert_eq!(ids2.len(), 3, "each event named exactly once: {d2}");
+    let set2: BTreeSet<&str> = ids2.iter().map(String::as_str).collect();
+    assert_eq!(
+        set2,
+        BTreeSet::from([a1.as_str(), b1.as_str(), a2.as_str()]),
+        "nothing skipped across the two spaces: {d2}"
+    );
+    assert!(d2.starts_with("braind-digest: 3 unacked"), "{d2}");
+
+    // Re-probing without an ack re-presents the identical digest:
+    // presentation settles nothing on either space.
+    let reply = t3d_call(addr, s, "plan", json!({ "brain": T3D_A, "op": "list" })).await;
+    assert_eq!(t3d_c1(&reply).unwrap(), d2, "stable until ack");
+
+    // Inbox handoff makes ack lawful; ack exactly a1.
+    let page = t3d_call(addr, s, "bus", json!({ "op": "inbox" })).await;
+    let page_body: Value = serde_json::from_str(&t3d_c0(&page)).unwrap();
+    assert_eq!(
+        page_body["items"].as_array().unwrap().len(),
+        3,
+        "{page_body}"
+    );
+    let acked = t3d_call(addr, s, "bus", json!({ "op": "ack", "event_ids": [a1] })).await;
+    assert_eq!(acked["result"]["isError"], false, "ack: {acked}");
+
+    let reply = t3d_call(addr, s, "plan", json!({ "brain": T3D_A, "op": "list" })).await;
+    let d3 = t3d_c1(&reply).unwrap();
+    let set3: BTreeSet<String> = t3d_digest_ids(&d3).into_iter().collect();
+    assert_eq!(
+        set3,
+        BTreeSet::from([b1, a2]),
+        "only the acked id leaves: {d3}"
+    );
+    assert_eq!(t3d_digest_ids(&d3).len(), 2, "no duplicate remains: {d3}");
+}
+
+/// (c) Expired replay: the session cursor sits past retention (its
+/// position was archived out of the live window) — the /mcp digest
+/// carries the loud resync line, never a silent empty gap, and the
+/// stored cursor is left exactly as found.
+#[tokio::test]
+async fn t3d_expired_cursor_digest_carries_resync_line() {
+    use brain_store::EventClass as StoreClass;
+    let h = harness();
+    let addr = t3d_serve(&h).await;
+    let s = "t3d-expired";
+    t3d_register(addr, s, &[T3D_A]).await;
+    let baseline = t3d_call(addr, s, "plan", json!({ "brain": T3D_A, "op": "list" })).await;
+
+    for i in 0..6u128 {
+        t3d_publish(
+            &h.state,
+            T3D_A,
+            60301 + i,
+            StoreClass::Chat,
+            "retention filler",
+        )
+        .await;
+    }
+    // Checkpoint at seq 1, then archive everything but the newest
+    // two (floor becomes seq 4): the cursor is pre-window.
+    let brain = h
+        .state
+        .brain(&BrainName::parse(T3D_A).unwrap())
+        .await
+        .unwrap();
+    let blob = brain_store::Cursor::from_positions(std::collections::BTreeMap::from([(
+        brain.canonical.clone(),
+        1,
+    )]))
+    .unwrap()
+    .encode();
+    h.state
+        .update_session(s, |sess| sess.cursor_blob = Some(blob.clone()))
+        .unwrap();
+    let mut caps = h.state.config.bus.caps();
+    caps.live_max_events = 2;
+    let moved = brain
+        .partition
+        .bus()
+        .archive_sweep(chrono::Utc::now(), &caps)
+        .unwrap();
+    assert_eq!(moved, 4, "four oldest archived");
+    assert_eq!(brain.partition.bus().window_floor_seq().unwrap(), 4);
+
+    let reply = t3d_call(addr, s, "plan", json!({ "brain": T3D_A, "op": "list" })).await;
+    assert_eq!(
+        t3d_c0(&reply),
+        t3d_c0(&baseline),
+        "content[0] byte-identical"
+    );
+    assert_eq!(reply["result"]["isError"], false);
+    let digest = t3d_c1(&reply).expect("resync rides content[1]");
+    assert!(
+        digest.contains("RESYNC REQUIRED"),
+        "loud resync line: {digest}"
+    );
+    assert_eq!(
+        h.state.session(s).cursor_blob.as_deref(),
+        Some(blob.as_slice()),
+        "presenting the resync never resets the stored cursor"
+    );
+}
+
+/// (d) An unregistered legacy session (no agent, no subscriptions)
+/// gets NO digest machinery: the wire reply is byte-identical to
+/// the pre-bus shape even with unacked events in its attached brain.
+#[tokio::test]
+async fn t3d_unregistered_session_reply_is_pre_bus_golden() {
+    use brain_store::EventClass as StoreClass;
+    let h = harness();
+    let addr = t3d_serve(&h).await;
+    let s = "t3d-legacy";
+    let reply = t3d_call(
+        addr,
+        s,
+        "attach",
+        json!({ "brains": [T3D_A], "create": true }),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "attach: {reply}");
+    let sess = h.state.session(s);
+    assert!(
+        sess.agent_id.is_none() && sess.subscriptions.is_empty(),
+        "unregistered"
+    );
+
+    t3d_publish(
+        &h.state,
+        T3D_A,
+        60401,
+        StoreClass::Blocker,
+        "nobody is subscribed",
+    )
+    .await;
+
+    let expected_body =
+        braind::tools::dispatch(&h.state, s, "plan", json!({ "brain": T3D_A, "op": "list" }))
+            .await
+            .unwrap();
+    let golden = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {
+            "content": [{ "type": "text", "text": expected_body.to_string() }],
+            "isError": false,
+        }
+    })
+    .to_string();
+    let (raw, reply) = t3d_socket(
+        addr,
+        Some(s),
+        json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "plan", "arguments": { "brain": T3D_A, "op": "list" } } }),
+    )
+    .await;
+    assert_eq!(raw.trim(), golden, "pre-bus byte shape, no content[1]");
+    assert_eq!(t3d_content(&reply).len(), 1);
+}
+
+/// (Envelope clamp, P1 seam cap) The envelope render bounds its
+/// preview lines to the envelope share of the 300tok/5-item seam
+/// total while counts stay complete and truncation is loud; an
+/// explicit `bus digest` pull keeps the [bus] config bounds
+/// (1024tok/20) and shows every event.
+#[tokio::test]
+async fn t3d_envelope_clamp_bounds_preview_not_explicit_pull() {
+    use brain_store::EventClass as StoreClass;
+    let h = harness();
+    let addr = t3d_serve(&h).await;
+    let s = "t3d-clamp";
+    t3d_register(addr, s, &[T3D_A]).await;
+    for i in 0..8u128 {
+        let body = format!("clamp event {i} {}", "payload ".repeat(6));
+        t3d_publish(&h.state, T3D_A, 60501 + i, StoreClass::Chat, &body).await;
+    }
+
+    let reply = t3d_call(addr, s, "plan", json!({ "brain": T3D_A, "op": "list" })).await;
+    let digest = t3d_c1(&reply).unwrap();
+    assert!(
+        digest.starts_with("braind-digest: 8 unacked (chat=8)"),
+        "{digest}"
+    );
+    let lines = t3d_digest_ids(&digest).len();
+    assert!(
+        (1..=5).contains(&lines),
+        "at most 5 preview lines: {digest}"
+    );
+    assert!(digest.contains("truncated"), "clamp is loud: {digest}");
+    assert!(
+        brain_core::chunk::est_tokens(&digest) <= braind::bus::ENVELOPE_TOKEN_BUDGET,
+        "envelope within the P1 envelope budget {} ({} est): {digest}",
+        braind::bus::ENVELOPE_TOKEN_BUDGET,
+        brain_core::chunk::est_tokens(&digest)
+    );
+
+    let pull = t3d_call(addr, s, "bus", json!({ "op": "digest" })).await;
+    assert_eq!(pull["result"]["isError"], false, "pull: {pull}");
+    let pull_body: Value = serde_json::from_str(&t3d_c0(&pull)).unwrap();
+    assert_eq!(pull_body["counts"]["chat"], 8, "{pull_body}");
+    assert_eq!(
+        pull_body["items"].as_array().unwrap().len(),
+        8,
+        "explicit pull is not envelope-clamped: {pull_body}"
+    );
+}
+
+/// One tools/call line through the in-process shim; the parsed reply.
+#[cfg(feature = "grpc")]
+async fn t3d_shim_call(
+    client: &mut braind::shim::ShimClient,
+    id: u64,
+    tool: &str,
+    args: Value,
+) -> Value {
+    let line = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                       "params": { "name": tool, "arguments": args } })
+    .to_string();
+    let input = line + "\n";
+    let mut out = Vec::new();
+    braind::shim::shim(client, input.as_bytes(), &mut out)
+        .await
+        .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let replies: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 1, "one reply per request: {replies:?}");
+    replies.into_iter().next().unwrap()
+}
+
+/// (a) Parity: the same scripted events against the same session
+/// state render byte-identical `content[1]` text on the shim
+/// (gRPC terminal envelope) and on legacy /mcp — the event ids are
+/// scripted literals, so no normalization is needed at all.
+#[cfg(feature = "grpc")]
+#[tokio::test]
+async fn t3d_shim_and_legacy_content1_are_byte_identical() {
+    use brain_store::EventClass as StoreClass;
+    use braind::shim::{ShimClient, ShimLabels};
+    let h = harness();
+    let http_addr = t3d_serve(&h).await;
+    let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr = grpc_listener.local_addr().unwrap();
+    let serve_state = h.state.clone();
+    tokio::spawn(async move {
+        let _ = braind::grpc::serve_with(serve_state, grpc_listener, 512).await;
+    });
+
+    h.state
+        .create_brain(&BrainName::parse(T3D_A).unwrap(), "t3d parity space")
+        .await
+        .unwrap();
+    let sid = "t3d-parity-sess";
+    let labels = ShimLabels {
+        harness: Some("muse-test".into()),
+        model: Some("test-model".into()),
+        harness_session: Some("hs-t3d-parity".into()),
+        cwd: Some("/repo/t3d-parity".into()),
+        persona: None,
+        parent_agent_id: None,
+        subscriptions: vec![T3D_A.to_string()],
+    };
+    let mut client =
+        ShimClient::with_session_id(format!("http://{grpc_addr}"), labels, sid.to_string());
+
+    // The shim registers the agent + subscriptions on the SHARED
+    // session id; the legacy socket then speaks for that same
+    // durable session (subscriptions/cursor are the Session fields,
+    // there is no legacy-only state).
+    let attach = t3d_shim_call(&mut client, 1, "attach", json!({ "brains": [T3D_A] })).await;
+    assert_eq!(attach["result"]["isError"], false, "attach: {attach}");
+    assert!(
+        h.state.session(sid).agent_id.is_some(),
+        "session registered"
+    );
+
+    let shim_base = t3d_shim_call(
+        &mut client,
+        2,
+        "plan",
+        json!({ "brain": T3D_A, "op": "list" }),
+    )
+    .await;
+    let legacy_base = t3d_call(
+        http_addr,
+        sid,
+        "plan",
+        json!({ "brain": T3D_A, "op": "list" }),
+    )
+    .await;
+    assert!(
+        t3d_c1(&shim_base).is_none() && t3d_c1(&legacy_base).is_none(),
+        "no events yet"
+    );
+    assert_eq!(
+        t3d_c0(&shim_base),
+        t3d_c0(&legacy_base),
+        "content[0] parity, bare"
+    );
+
+    t3d_publish(&h.state, T3D_A, 60601, StoreClass::Chat, "standup notes").await;
+    let blocker = t3d_publish(
+        &h.state,
+        T3D_A,
+        60602,
+        StoreClass::Blocker,
+        "waiting on the fixture",
+    )
+    .await;
+
+    // The shim's digest rides its next reply once the daemon
+    // envelope names the blocker (poll like shim_stream.rs).
+    let mut shim_reply = shim_base;
+    for i in 0..200u64 {
+        shim_reply = t3d_shim_call(
+            &mut client,
+            1000 + i,
+            "plan",
+            json!({ "brain": T3D_A, "op": "list" }),
+        )
+        .await;
+        if t3d_c1(&shim_reply).is_some_and(|d| d.contains(&blocker)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let shim_digest = t3d_c1(&shim_reply).expect("shim digest surfaced");
+    assert!(shim_digest.contains(&blocker), "{shim_digest}");
+
+    let legacy_reply = t3d_call(
+        http_addr,
+        sid,
+        "plan",
+        json!({ "brain": T3D_A, "op": "list" }),
+    )
+    .await;
+    let legacy_digest = t3d_c1(&legacy_reply).expect("legacy digest surfaced");
+    assert_eq!(
+        legacy_digest, shim_digest,
+        "content[1] byte parity across transports"
+    );
+    assert_eq!(
+        t3d_c0(&legacy_reply),
+        t3d_c0(&shim_reply),
+        "content[0] byte parity"
+    );
+    assert_eq!(
+        t3d_c0(&legacy_reply),
+        t3d_c0(&legacy_base),
+        "content[0] invariant vs bare run"
+    );
+}

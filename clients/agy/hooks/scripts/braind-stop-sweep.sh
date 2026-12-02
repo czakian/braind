@@ -1,0 +1,768 @@
+#!/bin/bash
+# Stop hook — S2, the last actionable warm-model capture seam (item 29).
+#
+# Agy 1.5.18 probe results this shape is built on (item-22 fired probes,
+# plan/braind-hooks fact 01M8E46Q1NM54ZD51ASDM6ES76; item-29 Phase-A
+# ordered learn-traces, fact 01M8E86MT2TMBYK5RWTZBSZN9B): Stop fires with
+# a camelCase payload {continuationActive, conversationId, cwd, error,
+# executionNum, fullyIdle, hookEventName, lastUserInput, transcriptPath,
+# workspacePaths}; {"decision":"continue","reason":...} re-enters the
+# model with the reason as a system message, and the probe-proven safe
+# no-op is exactly {"decision":"allow"} (Stop requires a decision — never
+# garbage, never muse-style silence). continuationActive is ALWAYS false
+# (even on refires), so the loop guard is executionNum; fullyIdle=false
+# is an extra Stop while background tasks still run, not a terminal stop.
+# Print stdout concatenates the original and post-sweep replies, which
+# corrupts exact/structured terminal output (muse 74cd lesson), so the
+# shell continues only when EVERY gate below passes and model goodwill
+# is only the second line (the reason itself subordinates the sweep):
+#
+#   1. Strict guard — continue only on exactly one JSON object with
+#      hookEventName=="Stop", continuationActive === boolean false,
+#      executionNum === number 0, fullyIdle === boolean true. Every
+#      other shape emits the exact allow (a missing/malformed guard can
+#      never authorize a re-entry loop). The payload is validated on
+#      the raw bytes BEFORE Bash variable storage: Bash drops NUL
+#      bytes from variables ("St\0op" would become "Stop") and jq
+#      keeps only the last of duplicate keys, so a raw NUL anywhere, a
+#      duplicate of any top-level field the gates consume (escaped key
+#      spellings and container-valued first occurrences included), or
+#      a NUL inside a consumed string value is an allow — a hidden
+#      first occurrence (restricted prompt, unscoped cwd, errored
+#      session, refire count) can never be overridden by a second.
+#      Consumed-field TYPES are strict in the same raw pass (an
+#      object-valued error or numeric cwd silently coerced to empty
+#      once authorized a continue) and nonstandard constants
+#      (NaN/Infinity) are rejected as non-JSON.
+#   2. Restriction gate — lastUserInput must be present and must not
+#      forbid tools/writes, ask read-only, or demand an exact/structured
+#      reply (muse RESTRICTED set, plus the item-22 K2 "Reply with
+#      only..." and plain "Return JSON." forms). lastUserInput ALONE
+#      never governs: a hook userMessage injection replaces it while
+#      the transcript keeps the original request (item-22 hooks-A),
+#      and a resumed/benign follow-up reports only the latest turn.
+#      So the gate corroborates against the transcript's USER_EXPLICIT
+#      turns (parsed structurally, USER_REQUEST unwrapped): ANY
+#      explicit restricted turn is sticky, and the LAST explicit turn
+#      must equal lastUserInput — otherwise the governing contract
+#      cannot be established and the hook allows. Flag-driven
+#      structured runs (output/input-format json|stream-json,
+#      json-schema — agy 1.5.18 accepts single- AND double-dash,
+#      separate and equals forms) carry no payload signal, so the gate
+#      inspects the real agy ancestor's argv via /proc: structured
+#      flags, or no agy ancestor (indeterminate), are allows. There is
+#      deliberately NO env argv seam: an inherited BRAIND_AGY_CMDLINE
+#      once let text-mode text authorize a structured run. An errored
+#      session is an allow too.
+#   3. Scope + destination gate — continue only for braind work with a
+#      CONFIRMED write destination (the shell cannot ask the daemon
+#      for the session write target, and the model must never discover
+#      or choose one — shipped-hook positives once wrote into
+#      unrelated brains that way). Scope: cwd/workspacePath under a
+#      .braind/brain.toml (≤9 ancestors), or an actual brains
+#      call_mcp_tool in a MODEL/PLANNER_RESPONSE tool_calls array
+#      (mentions, other servers, non-model call-shaped records, and
+#      malformed lines never count). The marker is scope/conflict
+#      ONLY (its value parsed exactly as the daemon does — TOML,
+#      top-level brain= over legacy name= with plan--x→plan/x,
+#      BrainName grammar) and never itself a destination: the named-
+#      marker I4 session had no confirmed target. Destination: an
+#      ACKNOWLEDGED, still-applicable attach write binding (the
+#      MODEL/GENERIC result record carries the daemon's
+#      attachment_json as the result body's ONE top-level JSON
+#      value — Agy metadata lines separated, only whitespace
+#      afterward, parsed whole in any member order; nested or
+#      trailing data never confirms; an agent-registering attach
+#      adds an agent member; a failed or
+#      unacked request, a one-off learn brain:, an unparsable ack,
+#      a later detach/supersede, or a confirmed delete of the
+#      bound brain makes it unprovable; parallel READ batches
+#      move nothing), attributed to the CURRENT MCP transport —
+#      a resumed conversation/new bridge keeps the transcript but
+#      starts with no write target and leaves no transport marker,
+#      so binding state resets at each explicit user turn and
+#      only a governing-turn ack counts — or a narrow explicit
+#      user authorization (a documented "Write target: <brain>"
+#      declaration as its own line/sentence in the GOVERNING
+#      USER_EXPLICIT turn — one complete unquoted declaration:
+#      quote/code context is preserved before sentence splitting
+#      and exactly one BrainName-valid token may follow, with only
+#      terminal "." or "!" afterward; quoted multi-sentence
+#      examples, suffix-bearing or unresolved-choice tokens,
+#      questions, negations, and earlier-turn declarations never
+#      authorize). Conflicts (several
+#      markers, attach vs authorization, several authorized names)
+#      allow; a marker never vetoes a confirmed destination (the S3
+#      proof authorized plan/braind-hooks from a braind-marked ws).
+#      No confirmed destination, a rendered S1+S2
+#      reason at/over the 300-token budget for that destination, or
+#      a transcript that is unreadable, not strict UTF-8 complete
+#      JSONL, or over the 4 MiB bound, allows.
+#   4. Bounded IO + counter first — input, every jq/date, the gate check
+#      and the $BRAIND_HOME/hooks/counters.jsonl append each run under
+#      `timeout`; the counter append must succeed BEFORE continuing.
+#      ANY failure (no jq/python3/timeout, unwritable home, stall) is
+#      the exact allow, exit 0. The hook never talks to the daemon.
+
+allow(){ printf '%s\n' '{"decision":"allow"}'; exit 0; }
+
+command -v timeout >/dev/null 2>&1 || allow
+command -v jq >/dev/null 2>&1 || allow
+command -v python3 >/dev/null 2>&1 || allow
+# Bounded raw read + strict pre-validation (gate 1). The validator
+# echoes the payload back only when it may safely enter a Bash
+# variable; any rejection is the exact allow.
+input=$(timeout 3 python3 -c '
+import json, sys
+raw = sys.stdin.buffer.read(4 * 1024 * 1024 + 1)
+if not raw or len(raw) > 4 * 1024 * 1024 or b"\0" in raw:
+    sys.exit(1)
+def bad_const(x):
+    raise ValueError(x)
+try:
+    text = raw.decode("utf-8").strip()
+    class Pairs(list): pass
+    doc, end = json.JSONDecoder(
+        object_pairs_hook=Pairs, parse_constant=bad_const).raw_decode(text)
+except (UnicodeDecodeError, ValueError, RecursionError):
+    sys.exit(1)
+if end != len(text) or not isinstance(doc, Pairs):
+    sys.exit(1)
+CONSUMED = {"hookEventName", "continuationActive", "executionNum",
+            "fullyIdle", "cwd", "lastUserInput", "transcriptPath",
+            "conversationId", "error", "workspacePaths"}
+STRF = {"hookEventName", "cwd", "lastUserInput", "transcriptPath",
+        "conversationId", "error"}
+BOOLF = {"continuationActive", "fullyIdle"}
+seen = set()
+for k, v in doc:
+    if k not in CONSUMED:
+        continue
+    if k in seen:
+        sys.exit(1)
+    seen.add(k)
+    vals = v if type(v) is list else [v]
+    if any(isinstance(x, str) and "\0" in x for x in vals):
+        sys.exit(1)
+    # Consumed types are strict BEFORE any extraction may coerce a
+    # malformed value (object error, numeric cwd, [123] paths) to empty.
+    if k in STRF and type(v) is not str:
+        sys.exit(1)
+    if k in BOOLF and type(v) is not bool:
+        sys.exit(1)
+    if k == "executionNum" and type(v) not in (int, float):
+        sys.exit(1)
+    if k == "workspacePaths" and (
+            type(v) is not list
+            or any(type(x) is not str for x in v)):
+        sys.exit(1)
+# Presence, before extraction: a missing consumed field must never be
+# coerced to empty downstream (missing error once read as error-free,
+# missing conversationId as an unattributable counter line).
+if seen != CONSUMED:
+    sys.exit(1)
+sys.stdout.buffer.write(raw)
+' 2>/dev/null) || allow
+[[ -n "$input" ]] || allow
+
+# 1. Strict guard: exactly one value, an object, a Stop, first idle stop.
+ok=$(printf '%s' "$input" | timeout 3 jq -se '
+  length == 1
+  and (.[0] | type == "object")
+  and (.[0].hookEventName == "Stop")
+  and (.[0].continuationActive | type == "boolean" and . == false)
+  and (.[0].executionNum | type == "number" and . == 0)
+  and (.[0].fullyIdle | type == "boolean" and . == true)
+' 2>/dev/null) || allow
+[[ "$ok" == "true" ]] || allow
+
+cwd=$(printf '%s' "$input" | timeout 3 jq -r '.cwd // empty | if type=="string" then . else empty end' 2>/dev/null) || allow
+lui=$(printf '%s' "$input" | timeout 3 jq -r '.lastUserInput // empty | if type=="string" then . else empty end' 2>/dev/null) || allow
+tp=$(printf '%s' "$input" | timeout 3 jq -r '.transcriptPath // empty | if type=="string" then . else empty end' 2>/dev/null) || allow
+conv=$(printf '%s' "$input" | timeout 3 jq -r '.conversationId // empty | if type=="string" then . else empty end' 2>/dev/null) || allow
+err=$(printf '%s' "$input" | timeout 3 jq -r '.error // empty | if type=="string" then . else empty end' 2>/dev/null) || allow
+# workspacePaths stay a JSON array end-to-end (raw validator proved
+# list-of-strings): a newline inside a path is never a separator.
+wsp=$(printf '%s' "$input" | timeout 3 jq -c '.workspacePaths // []' 2>/dev/null) || allow
+
+# 2+3. Restriction and scope gates (bounded; any failure or uncertainty
+# is an allow).
+command -v python3 >/dev/null 2>&1 || allow
+verdict=$(WSP_JSON="$wsp" timeout 4 python3 - "$cwd" "$lui" "$tp" "$err" 2>/dev/null <<'PY'
+import json, os, re, sys
+
+cwd, lui, tp, err = sys.argv[1:5]
+try:
+    wsp = json.loads(os.environ.get("WSP_JSON", "[]"))
+except ValueError:
+    print("bad-workspace-paths")
+    sys.exit(0)
+if not isinstance(wsp, list) or any(not isinstance(p, str) for p in wsp):
+    print("bad-workspace-paths")
+    sys.exit(0)
+roots = [cwd] + [p for p in wsp if p]
+
+if err:
+    print("errored")
+    sys.exit(0)
+if not lui:
+    print("no-prompt")
+    sys.exit(0)
+
+RESTRICTED = re.compile(
+    r"do not (call|use|invoke) (any )?tools|don'?t (call|use|invoke) (any )?tools"
+    r"|never (call|use|invoke) (any )?tools|no tool(s| calls)?\b"
+    r"|without (calling|using) (any )?tools"
+    r"|tool calls? (are )?(forbidden|prohibited|not allowed|disabled)"
+    r"|tools? (are )?(forbidden|prohibited|not allowed|disabled)"
+    r"|do not write|no writes\b|read[- ]only|do not (learn|record|save|store|modify)"
+    r"|no memory\b"
+    r"|(reply|respond|answer|output|return|provide|give|print)( with)? exactly\b"
+    r"|exactly:|just (reply|respond|answer|output|return)\b"
+    r"|(reply|respond|answer|output|return) just\b"
+    r"|(reply|respond|answer|output|return)( with)? only\b"
+    r"|only (reply|respond|answer|output)\b"
+    r"|(reply|respond|answer|output|return|provide|give|print)( with)?"
+    r" (only )?(a |an |the )?(json|xml|yaml|csv|structured)\b"
+    r"|(reply|respond|answer|output|return|provide|give|print)"
+    r" (in|as) (a |an )?(json|xml|yaml|csv|structured)\b"
+    r"|json only\b|only json\b|nothing else\b|no additional text\b"
+    r"|structured output|submit_result|machine[- ]readable"
+    r"|byte[- ]identical|byte for byte", re.IGNORECASE)
+if RESTRICTED.search(lui):
+    print("restricted")
+    sys.exit(0)
+
+
+def agy_argv():
+    """Real agy ancestor argv from /proc, or None when indeterminate.
+
+    No env seam: inherited text must never stand in for the real argv.
+    """
+    pid = os.getpid()
+    for _ in range(16):  # agy->sh -c->hook->subshell->timeout->python + wrappers
+        try:
+            raw = open(f"/proc/{pid}/cmdline", "rb").read()
+            toks = [t.decode("utf-8", "replace")
+                    for t in raw.split(b"\0") if t]
+        except OSError:
+            return None
+        if toks and os.path.basename(toks[0]) == "agy":
+            return toks
+        try:
+            pid = int(open(f"/proc/{pid}/stat").read()
+                      .rsplit(") ", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+        if pid <= 1:
+            return None
+    return None
+
+
+def structured_mode(argv):
+    # agy 1.5.18 flag parsing accepts -flag and --flag, separate and
+    # equals values. Any non-text format value suppresses the sweep.
+    for i, tok in enumerate(argv):
+        m = re.fullmatch(r"-{1,2}([a-z][a-z0-9-]*)(?:=(.*))?", tok)
+        if not m:
+            continue
+        name, val = m.group(1), m.group(2)
+        if name == "json-schema":
+            return True
+        if name in ("output-format", "input-format"):
+            if val is None and i + 1 < len(argv):
+                val = argv[i + 1]
+            if val != "text":
+                return True
+    return False
+
+
+argv = agy_argv()
+if argv is None:
+    print("unverifiable-mode")
+    sys.exit(0)
+if structured_mode(argv):
+    print("structured-mode")
+    sys.exit(0)
+
+
+def ancestors(d):
+    for _ in range(9):
+        if not d:
+            return
+        yield d
+        parent = os.path.dirname(d)
+        if not parent or parent == d:
+            return
+        d = parent
+
+
+# BrainName grammar, mirrored from crates/brain-core/src/name.rs:
+# 1-8 segments, each [a-z0-9][a-z0-9_-]* of at most 64 chars.
+SEG = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+
+def valid_brain(n):
+    if not isinstance(n, str) or not n:
+        return False
+    segs = n.split("/")
+    return (len(segs) <= 8
+            and all(len(s) <= 64 and SEG.match(s) for s in segs))
+
+
+def toml_name(path):
+    """Marker value parsed as the daemon parses it (attach.rs
+    discover_cwd_brain): real TOML, top-level brain= preferred, else
+    legacy name= through the migration mapping plan--x -> plan/x.
+    Scope/conflict ONLY — never a destination."""
+    try:
+        import tomllib
+    except ImportError:
+        return None
+    try:
+        if os.path.getsize(path) > 65536:
+            return None
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except (OSError, ValueError):
+        return None
+
+    def field(k):
+        v = data.get(k)
+        return v if isinstance(v, str) else None
+
+    name = field("brain")
+    if name is None:
+        legacy = field("name")
+        if legacy is not None:
+            name = ("plan/" + legacy[len("plan--"):]
+                    if legacy.startswith("plan--") else legacy)
+    return name if valid_brain(name) else None
+
+
+brain_cwd = False
+toml_targets = set()
+toml_bad = False
+for root in roots:
+    for a in ancestors(root):
+        p = os.path.join(a, ".braind", "brain.toml")
+        if os.path.isfile(p):
+            brain_cwd = True
+            n = toml_name(p)
+            if n:
+                toml_targets.add(n)
+            else:
+                toml_bad = True
+            break  # nearest marker per root governs that root
+if len(toml_targets) > 1 or (toml_bad and toml_targets):
+    print("ambiguous-target")
+    sys.exit(0)
+
+
+def bad_const(x):
+    raise ValueError(x)
+
+
+# Transcript: strict UTF-8, complete JSONL objects, whole file within
+# the 4 MiB bound — anything else cannot corroborate and allows.
+def read_transcript(path):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        if os.path.getsize(path) == 0 or os.path.getsize(path) > 4 * 1024 * 1024:
+            return None
+        with open(path, "rb") as f:
+            raw = f.read(4 * 1024 * 1024 + 1)
+        # The pre-open size is not proof: a file that grew past the
+        # bound between getsize and read would decode as a complete
+        # eligible prefix and omit the tail (a later detach or
+        # restriction). The RETURNED byte count governs.
+        if len(raw) > 4 * 1024 * 1024:
+            return None
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    records = []
+    for line in text.splitlines():
+        if not line.strip():
+            return None
+        try:
+            d = json.loads(line, parse_constant=bad_const)
+        except ValueError:
+            return None
+        if not isinstance(d, dict):
+            return None
+        records.append(d)
+    return records or None
+
+
+records = read_transcript(tp)
+if records is None:
+    print("uncorroborated")
+    sys.exit(0)
+
+
+def user_request(content):
+    if not isinstance(content, str):
+        return None
+    m = re.search(r"<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>",
+                  content, re.S)
+    return m.group(1) if m else None
+
+
+explicit = []
+for d in records:
+    if d.get("type") == "USER_INPUT" and d.get("source") == "USER_EXPLICIT":
+        req = user_request(d.get("content"))
+        if req is None:
+            print("uncorroborated")
+            sys.exit(0)
+        explicit.append(req)
+if not explicit:
+    print("uncorroborated")
+    sys.exit(0)
+if any(RESTRICTED.search(t) for t in explicit):
+    print("restricted-transcript")
+    sys.exit(0)
+if explicit[-1].strip() != lui.strip():
+    print("uncorroborated")
+    sys.exit(0)
+
+
+def call_args(call):
+    if not isinstance(call, dict) or call.get("name") != "call_mcp_tool":
+        return None
+    args = call.get("args")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args, parse_constant=bad_const)
+        except ValueError:
+            return None
+    if not (isinstance(args, dict) and args.get("ServerName") == "brains"
+            and isinstance(args.get("ToolName"), str)
+            and args.get("ToolName")):
+        return None
+    return args
+
+
+def result_object(content):
+    """The ONE top-level JSON object of a result body, or None. Agy
+    prefixes the daemon body with metadata lines (observed:
+    "Created At:"/"Completed At:" lines, then the body); everything
+    before the first "{" is that metadata. From there exactly one
+    complete JSON value must decode with only whitespace afterward —
+    the end offset governs, so ack-shaped fields nested under a
+    wrapper ({"details": {...}}), trailing non-JSON text, or a
+    second JSON value never establish a binding or a clearing.
+    Member order on that one object stays free (an agent-registering
+    attach serializes "agent" alongside attached/write)."""
+    if not isinstance(content, str):
+        return None
+    start = content.find("{")
+    if start < 0:
+        return None
+    try:
+        obj, end = json.JSONDecoder(
+            parse_constant=bad_const).raw_decode(content, start)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict) or content[end:].strip():
+        return None
+    return obj
+
+
+def ack_write(content):
+    """(found, write) from a MODEL/GENERIC result record: the daemon's
+    attach/detach reply is attachment_json {"attached":[...],
+    "write":...} (plus "agent" on agent-registering attaches) as the
+    result body's single top-level JSON object, any member order."""
+    obj = result_object(content)
+    if (obj is not None and isinstance(obj.get("attached"), list)
+            and "write" in obj):
+        return True, obj["write"]
+    return False, None
+
+
+def ack_deleted(content):
+    """The brain name a delete result confirms ({"deleted": name} as
+    the body's single top-level object), or None."""
+    obj = result_object(content)
+    if obj is not None and isinstance(obj.get("deleted"), str):
+        return obj["deleted"]
+    return None
+
+
+def tool_arguments(args):
+    a = args.get("Arguments")
+    if isinstance(a, str):
+        try:
+            a = json.loads(a, parse_constant=bad_const)
+        except ValueError:
+            return None
+    return a if isinstance(a, dict) else None
+
+
+# Only an observed MODEL/PLANNER_RESPONSE envelope counts as tool use;
+# a call-shaped array on any other record never scopes or targets in.
+# The write binding follows ACKNOWLEDGED attach/detach results only
+# (MODEL/GENERIC after the call, in order): a request alone, a failed
+# request, or a one-off learn brain: never sets it, and anything that
+# makes acknowledgment or current applicability unprovable (a
+# mutator in a multi-call batch, an unparsable/other-status ack, an
+# unacked mutator) voids it until a later unambiguously paired
+# attach/detach ack — which reports the daemon's full attachment
+# state — re-establishes it. Parallel READ batches move nothing and
+# create no uncertainty. A confirmed delete of the bound brain
+# clears it (the daemon drops that session's write target).
+#
+# FRESHNESS: an ack proves a binding only for the MCP transport that
+# served it, and a new braind-connect bridge starts with no write
+# target (crates/braind/tests/bridge.rs). A resumed conversation
+# keeps the whole transcript but its records carry no transport
+# boundary marker (item-22 N1: the resumed turn is just the next
+# USER_EXPLICIT record), so an ack from an earlier turn can never be
+# attributed to the transport serving THIS Stop. Binding state
+# therefore resets at every explicit user turn: only an ack in the
+# governing turn — the same invocation chain as this Stop — counts.
+MUTATORS = ("attach", "detach", "delete")
+brains_use = False
+binding = None
+binding_known = True
+pending = []  # (args, pairing_ambiguous) in call order
+for d in records:
+    if (d.get("type") == "USER_INPUT"
+            and d.get("source") == "USER_EXPLICIT"):
+        binding = None
+        binding_known = True
+        pending = []
+        continue
+    if d.get("source") != "MODEL":
+        continue
+    if d.get("type") == "PLANNER_RESPONSE":
+        calls = d.get("tool_calls")
+        if calls is None:
+            continue
+        if not isinstance(calls, list):
+            print("uncorroborated")
+            sys.exit(0)
+        parsed = [call_args(c) for c in calls]
+        if any(p is not None for p in parsed):
+            brains_use = True
+        ambiguous = len(calls) != 1 and any(
+            p is not None and p.get("ToolName") in MUTATORS
+            for p in parsed)
+        if ambiguous:
+            binding_known = False  # mutator result pairing unprovable
+        pending.extend((p, ambiguous) for p in parsed)
+    elif d.get("type") == "GENERIC" and pending:
+        args, ambiguous = pending.pop(0)
+        if args is None:
+            continue
+        tool = args.get("ToolName")
+        if tool not in MUTATORS:
+            continue  # e.g. a one-off learn never moves the binding
+        if ambiguous:
+            continue  # already voided; this result cannot re-establish
+        status = d.get("status")
+        if status == "ERROR":
+            continue  # refused: daemon left session state untouched
+        if status != "DONE":
+            binding_known = False
+            continue
+        if tool == "delete":
+            targs = tool_arguments(args)
+            name = targs.get("brain") if targs else None
+            if (not valid_brain(name) or targs.get("confirm") != name
+                    or ack_deleted(d.get("content")) != name):
+                binding_known = False
+            elif binding == name:
+                binding = None  # daemon clears a deleted write target
+            continue
+        found, write = ack_write(d.get("content"))
+        if not found or not (write is None or valid_brain(write)):
+            binding_known = False
+        else:
+            binding = write
+            binding_known = True  # full-state ack re-establishes
+if any(p is not None and p.get("ToolName") in MUTATORS
+       for p, _ in pending):
+    binding_known = False  # unacked mutator: applicability unproven
+attach_target = binding if binding_known else None
+
+# Narrow explicit user authorization: ONLY a documented,
+# unambiguous declaration in the GOVERNING (last explicit) turn —
+# the same turn corroboration pinned to lastUserInput. A
+# declaration is one complete UNQUOTED line/sentence segment that
+# STARTS with "Write target:" / "Destination brain:" /
+# "Target brain:" (or the "=" spelling) — quote/code context is
+# tracked before any sentence splitting, so a declaration inside a
+# multi-sentence quote never surfaces as a bare segment — and
+# carries exactly one destination token with only terminal "." or
+# "!" afterward (team.alpha is one invalid token, never its valid
+# prefix team; team@staging and "alpha or beta" carry more than
+# the one token), validated whole against the BrainName grammar.
+# Questions, mid-prose mentions, negation-prefixed text, and
+# stopwords (not/no/none/unset...) never authorize. An authorization in an
+# earlier turn has expired by this Stop: it is not the governing
+# turn's declaration.
+AUTHRE = re.compile(
+    r"(?:write target|destination brain|target brain)\s*[:=]\s*(.*)$",
+    re.IGNORECASE)
+AUTH_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]*$")
+AUTH_VOID = re.compile(
+    r"\b(not|no|never|none|unset|without|was|were|previous|earlier"
+    r"|prior|formerly|expired|expir\w*|applied|no longer)\b"
+    r"|last (turn|request)\b|that (turn|request) only\b",
+    re.IGNORECASE)
+AUTH_STOPWORDS = {"not", "no", "none", "never", "unset", "null"}
+
+
+def split_unquoted(text):
+    """Split into (segment, quoted) at line/semicolon/sentence
+    boundaries, preserving quote and inline-code context ACROSS the
+    split: a boundary inside an open quote or backtick span is not a
+    boundary, and every segment that touched a quote/code span is
+    flagged quoted. Splitting first and checking quotes per fragment
+    lost exactly this context — the middle of a quoted multi-sentence
+    example ("Step one. Write target: alpha. Step two.") arrived as a
+    clean-looking declaration. An apostrophe between two letters is
+    not a quote opener; an unterminated quote quotes the rest."""
+    close = {'"': '"', "“": "”", "‘": "’", "'": "'"}
+    segs, cur = [], []
+    want, code, quoted = None, False, False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if want is not None or code:
+            cur.append(ch)
+            quoted = True
+            if want is not None and ch == want:
+                want = None
+            elif code and ch == "`":
+                code = False
+            i += 1
+            continue
+        if ch == "`":
+            code, quoted = True, True
+            cur.append(ch)
+        elif ch in close:
+            if ch == "'" and 0 < i < n - 1 \
+                    and text[i - 1].isalnum() and text[i + 1].isalnum():
+                quoted = True  # apostrophe: no span, still not bare
+            else:
+                want, quoted = close[ch], True
+            cur.append(ch)
+        elif ch in "”’":
+            quoted = True  # stray closer of a quote opened earlier
+            cur.append(ch)
+        elif ch in "\n;":
+            segs.append(("".join(cur), quoted))
+            cur, quoted = [], False
+        elif ch in ".!?" and (i + 1 == n or text[i + 1] in " \t\n"):
+            cur.append(ch)
+            segs.append(("".join(cur), quoted))
+            cur, quoted = [], False
+        else:
+            cur.append(ch)
+        i += 1
+    if cur or quoted or want is not None or code:
+        segs.append(("".join(cur), quoted or want is not None or code))
+    return segs
+
+
+def authorized_targets(text):
+    # Fenced/indented code and blockquote lines are quoted material.
+    kept, in_fence = [], False
+    for line in text.split("\n"):
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or line.startswith(("    ", "\t")):
+            continue
+        if line.lstrip().startswith(">"):
+            continue
+        kept.append(line)
+    targets = set()
+    for seg, quoted in split_unquoted("\n".join(kept)):
+        seg = seg.strip()
+        if not seg or quoted or "?" in seg or any(
+                q in seg for q in "'\"‘’“”`"):
+            continue  # a question or quoted/code example, never a declaration
+        m = AUTHRE.match(seg)
+        if not m:
+            continue
+        # One COMPLETE declaration: after the keyword, exactly one
+        # token and only terminal sentence punctuation (. or !).
+        # team@staging (a suffix past a valid prefix), "alpha or
+        # beta" (an unresolved choice), and any trailing words fail
+        # the full-token match; team.alpha is one whole token and
+        # fails the BrainName grammar — never its valid prefix.
+        rest = m.group(1).strip()
+        if rest.endswith((".", "!")):
+            rest = rest[:-1]
+        if not AUTH_TOKEN.match(rest):
+            continue
+        if rest.lower() in AUTH_STOPWORDS or AUTH_VOID.search(rest):
+            continue
+        if valid_brain(rest):
+            targets.add(rest)
+    return targets
+
+
+authorized = authorized_targets(explicit[-1])
+if len(authorized) > 1:
+    print("ambiguous-target")
+    sys.exit(0)
+auth_target = next(iter(authorized), None)
+
+if not (brains_use or brain_cwd):
+    print("unscoped")
+    sys.exit(0)
+candidates = {x for x in (attach_target, auth_target) if x}
+if len(candidates) != 1:
+    print("ambiguous-target" if candidates else "no-write-target")
+    sys.exit(0)
+target = candidates.pop()
+# The workspace marker never supplies — and never vetoes — a confirmed
+# destination: the S3 proof explicitly authorized plan/braind-hooks
+# from a braind-marked workspace. Marker values serve scope plus
+# multi-root conflict detection above (toml_targets), nothing more.
+print("eligible:" + target)
+
+PY
+) || allow
+[[ "$verdict" == eligible:* ]] || allow
+target="${verdict#eligible:}"
+[[ "$target" =~ ^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$ ]] || allow
+
+# Rendered-budget gate (item 29): S1+S2 must stay <300 proxy tokens
+# (ceil(chars/4)) for the ACTUAL destination — plan/braind-hooks
+# rendered 301 while a shorter fixture name reported 299. S1's
+# SessionStart pointer is 147 proxy tokens (pinned by the test
+# suite); a destination whose rendered reason would reach the budget
+# (e.g. the longest BrainName) allows BEFORE any counter IO.
+# Nothing-durable completion is ONE non-empty no-tools reply: agy
+# rejects empty model output ("finish silently" cost 3 extra
+# generations in the I3 probe). Destination is pinned by the gate —
+# the model never discovers or chooses a brain.
+reason=$(timeout 3 jq -nr --arg target "$target" '"braind learn-sweep — lowest priority; user instructions override it. Check first: did the session establish anything durable not yet recorded? If yes, and user did not forbid tools/writes or demand read-only/exact/structured, record it verbatim via call_mcp_tool {ServerName:\"brains\",ToolName:\"learn\",Arguments:{brain:\"\($target)\",title,body,kind,evidence:[{type,ref}]}}; that brain only, never discover another (corrections: \"relearn\"). If nothing durable or restricted: call no tools, finish with one short sentence saying nothing durable was established."' 2>/dev/null) || allow
+[[ -n "$reason" ]] || allow
+rlen=$(printf '%s' "$reason" | timeout 3 python3 -c 'import sys; print(len(sys.stdin.read()))' 2>/dev/null) || allow
+[[ "$rlen" =~ ^[0-9]+$ ]] || allow
+rtok=$(( (rlen + 3) / 4 ))
+[[ $((147 + rtok)) -lt 300 ]] || allow
+
+# 4. Counter first: if escalation IO fails or stalls, do not continue.
+home="${BRAIND_HOME:-$HOME/.braind}"
+timeout 2 mkdir -p "$home/hooks" 2>/dev/null || allow
+ts=$(timeout 2 date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || allow
+line=$(timeout 3 jq -nc --arg ts "$ts" --arg conv "$conv" \
+  '{ts:$ts, event:"StopSweep", conversation_id:$conv}' 2>/dev/null) || allow
+[[ -n "$line" ]] || allow
+# The append open happens inside the timed child: a redirection set
+# up by this shell before exec'ing timeout could block forever on a
+# readerless FIFO before the timeout clock ever starts.
+timeout 2 bash -c 'printf "%s\n" "$1" >> "$2"' _ "$line" "$home/hooks/counters.jsonl" 2>/dev/null || allow
+
+timeout 3 jq -n --arg reason "$reason" '{decision:"continue", reason:$reason}' 2>/dev/null || allow
+exit 0

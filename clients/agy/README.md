@@ -51,6 +51,73 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   stdout. The pointer measures 147 proxy tokens (pinned
   ceil(chars/4), reported by the tests) of the S1+S2 <300 combined
   budget, leaving 153 for the item-29 Stop sweep.
+- **`hooks/` — S2 Stop learn-sweep (item 29):** the named
+  `braind-stop-sweep` Stop entry runs
+  `hooks/scripts/braind-stop-sweep.sh`. It continues the model once
+  (exact `{"decision":"allow"}` otherwise — Stop requires a decision)
+  only when every shell-side gate passes: strict payload (consumed
+  types, duplicates, NUL, `NaN`/`Infinity` all rejected pre-extraction);
+  restrictions corroborated against the transcript's `USER_EXPLICIT`
+  turns (any explicit no-tools/read-only/exact/structured turn —
+  including "Reply with only…" and "Return JSON." — is sticky, the
+  last explicit turn must equal `lastUserInput`, and the real agy
+  ancestor argv in `/proc` must not be structured in any spelling
+  agy accepts: `-`/`--` × output/input-format/json-schema, separate
+  or `=` values; there is no env argv seam); scope (a
+  `.braind/brain.toml` within 9 ancestors of cwd/a workspacePath —
+  paths stay JSON array elements, newlines included — or a brains
+  call inside an observed `source=MODEL`,
+  `type=PLANNER_RESPONSE` `tool_calls` envelope); and a **confirmed
+  write destination pinned in the reason** — an acknowledged,
+  still-applicable transcript attach `write:` binding (the
+  `MODEL/GENERIC` result ack; failed/unacked requests, one-off learn
+  `brain:` values, and detached/superseded bindings never qualify)
+  or a narrow explicit user authorization —
+  because a shell hook cannot learn the daemon session write target
+  and the model must never discover or choose a brain. Both forms
+  must belong to the **governing turn** (the last explicit user
+  turn, the one `lastUserInput` was corroborated against): a
+  resumed conversation keeps the whole transcript but a new
+  `braind connect` bridge starts with no write target and the
+  transcript carries no transport-boundary marker, so an attach
+  acknowledged in an earlier turn cannot be attributed to the
+  current transport and fails closed (re-attach in the governing
+  turn re-establishes it; a confirmed delete of the bound brain
+  clears it; the daemon ack is the result body's one top-level
+  JSON value after the Agy metadata lines — only whitespace may
+  follow it, so a nested `{"details": …}` object or trailing text
+  never confirms an attach or a delete — parsed whole in any
+  member order, `agent` member included; parallel read batches
+  create no pairing uncertainty). The documented authorization is
+  one complete unquoted declaration as its own line or sentence in
+  the governing turn — `Write target: <brain>` (also
+  `Destination brain:` / `Target brain:`, `=` spelling) — carrying
+  exactly one destination token, validated whole against the
+  BrainName grammar, with only a terminal `.` or `!` afterward;
+  quote/code context is preserved before sentence splitting, so
+  quoted multi-sentence or code-fenced examples, questions,
+  negations, invalid or suffix-bearing tokens (`team.alpha`,
+  `team@staging`), unresolved choices (`alpha or beta`), and
+  declarations from earlier turns never authorize. The
+  brain.toml marker (parsed as the daemon parses it: TOML, `brain=`
+  over legacy `name=`, `plan--x`→`plan/x`, BrainName grammar) is
+  scope/conflict only, never a destination and never a veto. The
+  rendered reason must keep S1+S2 <300 proxy tokens for that
+  destination or the hook allows before any counter IO. The
+  transcript bound is enforced on the bytes the bounded read
+  actually returns, not only the pre-open size, so a transcript
+  growing past 4 MiB mid-read is never taken as its own prefix.
+  The nothing-durable escape
+  is one short, composed, no-tools sentence; agy rejects empty model
+  output, so "finish silently" is never instructed (and a canned
+  literal escape sentence became the low-effort exit in live runs,
+  so the reason fronts an explicit check-first step). **Limits, by design:** the transcript must be a
+  readable file of at most 4 MiB holding strict-UTF-8, complete
+  JSONL objects — unreadable, damaged, or oversized transcripts
+  allow (no fallback sweep), as do a nameless brain.toml, conflicting
+  destinations, and any IO failure (the counter append under
+  `$BRAIND_HOME/hooks/counters.jsonl` must succeed first). It never
+  talks to the daemon.
 - **PreInvocation: omitted — resume limitation recorded.** The probe
   proved SessionStart misses a real entry point — `--conversation`
   resume fires no SessionStart (run N1: PreInvocation with

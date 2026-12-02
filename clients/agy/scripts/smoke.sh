@@ -179,6 +179,23 @@ if [[ -z "$missing" ]]; then ok "skills/: 30 model-hidden alias dirs"; else fail
 
 if [[ -f "$ROOT/README.md" ]]; then ok "README.md present"; else fail "missing README.md"; fi
 
+# --- item29: Stop learn-sweep hook contract tests (item25 adds S1 beside) ---
+for script in "$ROOT"/hooks/scripts/*.sh "$ROOT"/hooks/tests/*.sh; do
+  [[ -e "$script" ]] || continue
+  if bash -n "$script" 2>/dev/null; then ok "bash -n $script"; else fail "bash -n $script"; fi
+done
+if [[ -f "$ROOT/hooks/tests/test_stop_sweep.sh" ]]; then
+  if stop_test_out=$(bash "$ROOT/hooks/tests/test_stop_sweep.sh" 2>&1); then
+    ok "hooks/tests/test_stop_sweep.sh"
+  else
+    fail "hooks/tests/test_stop_sweep.sh"
+    printf '%s\n' "$stop_test_out" >&2
+  fi
+else
+  fail "missing hooks/tests/test_stop_sweep.sh"
+fi
+# --- /item29 ---
+
 echo
 echo "=== $PASS passed, $FAIL failed ==="
 [[ $FAIL -eq 0 ]]

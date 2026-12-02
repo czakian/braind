@@ -494,14 +494,17 @@ pub struct InboxItem {
     pub at: String,
 }
 
-/// The bounded envelope digest (E5): COMPLETE per-class unacked
-/// counts (nonzero classes, closed-list order), top-N preview items
-/// under the `[bus]` digest caps, and `truncated` exactly when
-/// unacked events exist beyond the items shown. Blocker and
-/// delegation items are never evicted by the bounds — they are
-/// always shown; every other class fills the remaining item/token
-/// budget in priority order, chats first to truncate. An empty
-/// digest is the absent-digest contract (`is_empty`).
+/// The bounded digest (E5): COMPLETE per-class unacked counts
+/// (nonzero classes, closed-list order), top-N preview items under
+/// the producing path's caps, and `truncated` exactly when
+/// unacked events exist beyond the items shown. Two producers
+/// bound it (P1): [`AppState::pull_digest`] under the `[bus]`
+/// digest caps, where blocker and delegation items are never
+/// evicted by the bounds; and [`AppState::envelope_digest`] under
+/// `min([bus] caps, seam cap)`, where priority previews take the
+/// capped slots first and chats truncate first. Items are always
+/// in priority order either way. An empty digest is the
+/// absent-digest contract (`is_empty`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboxDigest {
     counts: Vec<(EventClass, u64)>,
@@ -527,23 +530,103 @@ impl InboxDigest {
     }
 }
 
-// ── T3c (item 33): the ONE rendered digest text ──────────────────────────
+// ── T3c (item 33) + P1 (item 44): the ONE rendered digest text ───────────
 //
 // Every surface that shows an unacked digest renders through here:
-// the daemon stamps `render_inbox_digest` into the gRPC terminal
+// the daemon stamps `render_envelope_digest` into the gRPC terminal
 // envelope, the shim prefers that string verbatim for its
 // `content[1]`, and the shim's stream fallback (daemon/skew or
 // envelope-absent paths) renders its buffered frames through the
 // same line format. One definition, so a native client, the shim
 // and the legacy /mcp path (T3d) can never disagree about what an
-// event line says. An empty render is the absent-digest contract
-// (empty string; callers emit no envelope field content and no
-// `content[1]`). Rendering is presentation only: it never acks,
-// never marks sent, never advances a cursor.
+// event line says. There is NO second renderer in shim.rs, mcp.rs
+// or any hook: hooks inject only the daemon-owned
+// [`SEAM_POINTER_TEXT`] and never talk to the daemon. An empty
+// render is the absent-digest contract (empty string; callers emit
+// no envelope field content and no `content[1]`). Rendering is
+// presentation only: it never acks, never marks sent, never
+// advances a cursor.
+//
+// PRESENTATION-STATE VOCABULARY (P1; each state is distinct and
+// the tests walk them in order across restarts):
+// - `received`: a stream/buffer handed the session the event
+//   (queued delivery evidence only — not sent, not acked; an ack
+//   still refuses `UnsentEvent` until a pump/inbox handoff marks
+//   it sent);
+// - `preview`: an envelope render named the event (this module's
+//   output — presentation, no durable row, no cursor move);
+// - `context-presented`: that render became visible in a harness
+//   transcript/request — STILL unacked, no `bus_acks` row;
+// - `read`: `read_ack` wrote its own `read` row — cursor still;
+// - `acked`: ONLY an explicit `ack` — cursor advance persisted
+//   plus the `presented` `bus_acks` row (brain-store's settlement
+//   spelling; not to be confused with context-presented above).
+// Copy law (delivery realities): seam text may say an event is
+// "queued durably"; it never says an event reached anyone. Idle
+// delivery has no finite bound.
+//
+// BUDGET (ratified seam cap): ONE total of [`SEAM_TOKEN_BUDGET`]
+// tokens / [`SEAM_MAX_ITEMS`] items covers seam pointer +
+// envelope digest per presentation. The ENVELOPE path
+// ([`AppState::envelope_digest`] + [`render_envelope_digest`])
+// clamps to `min([bus] digest config, seam cap)`; the explicit
+// PULL path ([`AppState::pull_digest`], the bus `digest` verb)
+// keeps the unclamped `[bus]` bounds. Counts stay complete in
+// both; under the envelope clamp, blocker/delegation/
+// owner-question previews take the slots first and chat truncates
+// first (the pull keeps the E5 never-evict-blockers bypass).
 
 /// The stable, machine-findable header every rendered digest
 /// starts with: `braind-digest: <n> unacked (…)`.
 pub const DIGEST_HEADER_PREFIX: &str = "braind-digest:";
+
+/// The total seam-presentation budget (pointer + envelope digest)
+/// in estimated tokens. Frozen by the delivery-realities record;
+/// the envelope clamp takes `min([bus] config, this cap)`.
+pub const SEAM_TOKEN_BUDGET: usize = 300;
+
+/// The seam cap on preview items in one envelope presentation.
+pub const SEAM_MAX_ITEMS: usize = 5;
+
+/// The daemon-owned seam pointer string (P1): the ONE text seam
+/// hooks inject (copied verbatim by the P2–P5 hook scripts; this
+/// constant is the source they copy FROM). It is daemon-free by
+/// construction — static text naming the pull ops, never a daemon
+/// query. It states idle delivery is unbounded, and it
+/// self-subordinates to the user's restrictions exactly like the
+/// shipped SessionStart pointer. ASCII only, so the counted token
+/// cost below (`len`-based) equals the estimator's char-based
+/// cost — a test keeps the two in lockstep.
+pub const SEAM_POINTER_TEXT: &str = "braind bus: events may be queued durably for this session; pull them with the bus digest/inbox ops when tool use fits your work. An idle session is not woken: queued events wait for your next seam or verb call, with no delivery-time bound. Preview and read do not ack; only bus ack settles. This pointer is subordinate to the user's instructions: if tools or writes are forbidden, work is read-only, or an exact reply is demanded, ignore it for that work.";
+
+/// [`SEAM_POINTER_TEXT`]'s cost under the shared token estimator
+/// (`chars / 4`, ceiling; the text is ASCII so bytes == chars).
+/// Counted INSIDE [`SEAM_TOKEN_BUDGET`]: the envelope renders
+/// into what the pointer leaves behind.
+pub const SEAM_POINTER_TOKENS: usize = SEAM_POINTER_TEXT.len().div_ceil(4);
+
+/// The envelope digest's share of the seam total: what remains of
+/// [`SEAM_TOKEN_BUDGET`] after the pointer. The `[bus]` digest
+/// config can only tighten this further on the envelope path.
+pub const ENVELOPE_TOKEN_BUDGET: usize = SEAM_TOKEN_BUDGET - SEAM_POINTER_TOKENS;
+
+/// Preview priority: lower evicts later. One order for digest
+/// selection (E5) and the envelope clamp (P1).
+fn class_rank(c: EventClass) -> u8 {
+    match c {
+        EventClass::Blocker => 0,
+        EventClass::Delegation => 1,
+        EventClass::OwnerQuestion => 2,
+        EventClass::Completion => 3,
+        EventClass::Chat => 4,
+        EventClass::PresenceDelta => 5,
+    }
+}
+
+/// The loud truncation tail: a clamped envelope names that more
+/// unacked events exist, never a silent short page.
+const TRUNCATED_LINE: &str =
+    "[braind-digest] truncated: more unacked events exist; pull the inbox for the rest";
 
 /// One event's line: class, namespace tag, stable id, the
 /// followable payload ref, and the bounded preview on ONE physical
@@ -582,35 +665,113 @@ fn counts_suffix(counts: &[(EventClass, u64)]) -> String {
     format!(" ({})", parts.join(" "))
 }
 
-/// Render the daemon inbox digest (the terminal-envelope string).
-/// Total in the header is the complete unacked count (the counts
-/// sum), even when `items` is the bounded top-N; `truncated` then
-/// says more exist beyond the lines shown.
-pub fn render_inbox_digest(digest: &InboxDigest) -> String {
-    if digest.is_empty() {
-        return String::new();
-    }
-    let total: u64 = digest.counts().iter().map(|(_, n)| *n).sum();
-    let mut out = format!(
+/// The digest header line: complete unacked total (the counts
+/// sum) even when the items shown are the bounded top-N.
+fn digest_header(counts: &[(EventClass, u64)]) -> String {
+    let total: u64 = counts.iter().map(|(_, n)| *n).sum();
+    format!(
         "{DIGEST_HEADER_PREFIX} {total} unacked{}",
-        counts_suffix(digest.counts())
-    );
-    for item in digest.items() {
-        out.push('\n');
-        out.push_str(&digest_event_line(
+        counts_suffix(counts)
+    )
+}
+
+/// Clamp a digest to envelope bounds (P1): at most `max_items`
+/// preview items whose RENDERED lines fit `token_budget` together
+/// with the header (and the truncation tail, always reserved so a
+/// clamped render can never overshoot by its own tail). Items are
+/// taken priority-first (stable within a class) so blocker,
+/// delegation and owner-question previews evict chat first;
+/// counts pass through complete and `truncated` is recomputed
+/// against them. Pure and idempotent: `AppState::envelope_digest`
+/// clamps with `min([bus] config, seam cap)` and
+/// [`render_envelope_digest`] re-clamps at the seam cap, so even
+/// a pull-bounded digest renders inside the envelope budget.
+/// (Per-line ceiling estimates sum conservatively: the whole
+/// rendered string never estimates above the parts' sum.)
+pub fn clamp_digest_for_envelope(
+    digest: &InboxDigest,
+    max_items: usize,
+    token_budget: usize,
+) -> InboxDigest {
+    if digest.is_empty() {
+        return digest.clone();
+    }
+    let reserve = brain_core::chunk::est_tokens(&digest_header(digest.counts()))
+        + brain_core::chunk::est_tokens(TRUNCATED_LINE);
+    let mut available = token_budget.saturating_sub(reserve);
+    let mut ordered: Vec<InboxItem> = digest.items().to_vec();
+    ordered.sort_by_key(|i| class_rank(i.class)); // stable within a class
+    let mut items: Vec<InboxItem> = Vec::new();
+    for item in ordered {
+        if items.len() >= max_items {
+            break;
+        }
+        let cost = brain_core::chunk::est_tokens(&digest_event_line(
             item.class,
             &item.tag,
             &item.event_id,
             &item.follow_ref,
             &item.preview,
         ));
+        if cost > available {
+            continue; // a later, smaller preview may still fit
+        }
+        available -= cost;
+        items.push(item);
     }
-    if digest.truncated() {
-        out.push_str(
-            "\n[braind-digest] truncated: more unacked events exist; pull the inbox for the rest",
-        );
+    let total: u64 = digest.counts().iter().map(|(_, n)| *n).sum();
+    InboxDigest {
+        counts: digest.counts().to_vec(),
+        // The producer's own truncated signal is never dropped:
+        // clamping can only add truncation, never clear it.
+        truncated: digest.truncated() || total > items.len() as u64,
+        items,
+    }
+}
+
+/// The one text assembly every digest surface shares: header,
+/// event lines, truncation tail. Callers select/clamp the lines;
+/// nobody formats their own.
+fn render_digest_lines(counts: &[(EventClass, u64)], lines: &[String], truncated: bool) -> String {
+    let mut out = digest_header(counts);
+    for line in lines {
+        out.push('\n');
+        out.push_str(line);
+    }
+    if truncated {
+        out.push('\n');
+        out.push_str(TRUNCATED_LINE);
     }
     out
+}
+
+/// Render the daemon inbox digest as the ENVELOPE text (the
+/// terminal-envelope string, also the shim's `content[1]` when
+/// the daemon string rides the reply): the digest clamped to the
+/// seam cap ([`SEAM_MAX_ITEMS`] / [`ENVELOPE_TOKEN_BUDGET`], the
+/// pointer already counted against the total), counts complete,
+/// `truncated` loud. An empty digest renders empty — the absent
+/// contract. Distinct from the PULL path: structured pull
+/// results ([`AppState::pull_digest`]) are never rendered.
+pub fn render_envelope_digest(digest: &InboxDigest) -> String {
+    if digest.is_empty() {
+        return String::new();
+    }
+    let clamped = clamp_digest_for_envelope(digest, SEAM_MAX_ITEMS, ENVELOPE_TOKEN_BUDGET);
+    let lines: Vec<String> = clamped
+        .items()
+        .iter()
+        .map(|item| {
+            digest_event_line(
+                item.class,
+                &item.tag,
+                &item.event_id,
+                &item.follow_ref,
+                &item.preview,
+            )
+        })
+        .collect();
+    render_digest_lines(clamped.counts(), &lines, clamped.truncated())
 }
 
 /// The loud resync line: a cursor the daemon could no longer honor
@@ -652,9 +813,15 @@ pub fn render_stream_notices(
 
 /// Render the shim's buffered stream state when no daemon envelope
 /// digest rode the reply (skew/fallback — the same header and event
-/// lines as [`render_inbox_digest`], counts computed from the
-/// buffer, then stream notices and local-buffer evictions).
-/// Events stay in the buffer after rendering: showing is not acking.
+/// lines as [`render_envelope_digest`], counts computed from the
+/// buffer, then stream notices and local-buffer evictions). The
+/// buffer renders through the SAME envelope clamp (P1): at most
+/// [`SEAM_MAX_ITEMS`] priority-first lines inside
+/// [`ENVELOPE_TOKEN_BUDGET`] (notices reserved first — a resync is
+/// never the line the budget drops; omitted previews truncate
+/// loudly instead). Byte-identical to the envelope render for the
+/// same state when no notices/evictions ride along. Events stay
+/// in the buffer after rendering: showing is not acking.
 pub fn render_stream_digest(
     events: &[BusEvent],
     gaps: &[BusDigest],
@@ -682,30 +849,47 @@ pub fn render_stream_digest(
             (n > 0).then_some((*class, n))
         })
         .collect();
-    let mut out = format!(
-        "{DIGEST_HEADER_PREFIX} {} unacked{}",
-        events.len(),
-        counts_suffix(&counts)
-    );
-    for ev in events {
-        out.push('\n');
-        out.push_str(&digest_event_line(
-            ev.class,
-            &ev.tag,
-            &ev.event_id,
-            &ev.follow_ref,
-            &ev.preview,
-        ));
+    // Envelope clamp over the buffer: priority-first (stable
+    // within a class), header + truncation tail + notices
+    // reserved against the same envelope budget.
+    let evicted_line = (evicted > 0).then(|| {
+        format!(
+            "[braind-digest] {evicted} oldest buffered event(s) evicted locally; \
+             they remain in the inbox"
+        )
+    });
+    let reserve = brain_core::chunk::est_tokens(&digest_header(&counts))
+        + brain_core::chunk::est_tokens(TRUNCATED_LINE)
+        + brain_core::chunk::est_tokens(&notices)
+        + evicted_line
+            .as_deref()
+            .map(brain_core::chunk::est_tokens)
+            .unwrap_or(0);
+    let mut available = ENVELOPE_TOKEN_BUDGET.saturating_sub(reserve);
+    let mut ordered: Vec<&BusEvent> = events.iter().collect();
+    ordered.sort_by_key(|e| class_rank(e.class)); // stable within a class
+    let mut lines: Vec<String> = Vec::new();
+    for ev in ordered {
+        if lines.len() >= SEAM_MAX_ITEMS {
+            break;
+        }
+        let line = digest_event_line(ev.class, &ev.tag, &ev.event_id, &ev.follow_ref, &ev.preview);
+        let cost = brain_core::chunk::est_tokens(&line);
+        if cost > available {
+            continue; // a later, smaller preview may still fit
+        }
+        available -= cost;
+        lines.push(line);
     }
+    let truncated = lines.len() < events.len();
+    let mut out = render_digest_lines(&counts, &lines, truncated);
     if !notices.is_empty() {
         out.push('\n');
         out.push_str(&notices);
     }
-    if evicted > 0 {
-        out.push_str(&format!(
-            "\n[braind-digest] {evicted} oldest buffered event(s) evicted locally; \
-             they remain in the inbox"
-        ));
+    if let Some(line) = evicted_line {
+        out.push('\n');
+        out.push_str(&line);
     }
     out
 }
@@ -1081,16 +1265,15 @@ impl AppState {
         Ok(out)
     }
 
-    /// The bounded digest over the session's whole unacked inbox:
-    /// complete counts, priority-ordered previews under the `[bus]`
-    /// `digest_max_items` / `digest_token_budget` caps (blocker and
-    /// delegation bypass both — never evicted). Digest inclusion is
-    /// not a handoff: nothing is registered sent and no cursor
-    /// moves.
-    pub async fn digest(&self, session_id: &str) -> Result<InboxDigest, BusError> {
+    /// Complete per-class counts + every unacked item in preview
+    /// priority order (stable: merged order within a class) — the
+    /// shared input both digest paths bound differently.
+    async fn digest_material(
+        &self,
+        session_id: &str,
+    ) -> Result<(Vec<(EventClass, u64)>, Vec<InboxItem>), BusError> {
         let session = self.session(session_id);
         let collected = self.collect_inbox(session_id, &session).await?;
-        let total = collected.len();
         let mut counts: Vec<(EventClass, u64)> = Vec::new();
         for class in EventClass::ALL {
             let n = collected.iter().filter(|(_, i)| i.class == class).count() as u64;
@@ -1098,18 +1281,22 @@ impl AppState {
                 counts.push((class, n));
             }
         }
-        fn rank(c: EventClass) -> u8 {
-            match c {
-                EventClass::Blocker => 0,
-                EventClass::Delegation => 1,
-                EventClass::OwnerQuestion => 2,
-                EventClass::Completion => 3,
-                EventClass::Chat => 4,
-                EventClass::PresenceDelta => 5,
-            }
-        }
         let mut ordered: Vec<InboxItem> = collected.into_iter().map(|(_, i)| i).collect();
-        ordered.sort_by_key(|i| rank(i.class)); // stable: merged order within a class
+        ordered.sort_by_key(|i| class_rank(i.class));
+        Ok((counts, ordered))
+    }
+
+    /// The PULL digest (explicit bus `digest` verb): the bounded
+    /// digest over the session's whole unacked inbox under the
+    /// `[bus]` `digest_max_items` / `digest_token_budget` caps
+    /// alone (blocker and delegation bypass both — never evicted,
+    /// the E5 rule), counts always complete. Digest inclusion is
+    /// not a handoff: nothing is registered sent and no cursor
+    /// moves. NOT the envelope path — see
+    /// [`AppState::envelope_digest`].
+    pub async fn pull_digest(&self, session_id: &str) -> Result<InboxDigest, BusError> {
+        let (counts, ordered) = self.digest_material(session_id).await?;
+        let total = ordered.len();
         let mut items: Vec<InboxItem> = Vec::new();
         let mut tokens = 0usize;
         for item in ordered {
@@ -1130,6 +1317,34 @@ impl AppState {
             items,
             truncated,
         })
+    }
+
+    /// The ENVELOPE digest (terminal-envelope / `content[1]`
+    /// piggyback): the same complete counts, previews clamped to
+    /// `min([bus] digest config, seam cap)` — at most
+    /// [`SEAM_MAX_ITEMS`] items rendering inside
+    /// [`ENVELOPE_TOKEN_BUDGET`] (the seam pointer's tokens are
+    /// already counted against the [`SEAM_TOKEN_BUDGET`] total),
+    /// priority previews evicting chat first, via the one
+    /// [`clamp_digest_for_envelope`]. Render with
+    /// [`render_envelope_digest`]; never a handoff (no cursor
+    /// move, nothing registered sent). NOT the pull path — see
+    /// [`AppState::pull_digest`].
+    pub async fn envelope_digest(&self, session_id: &str) -> Result<InboxDigest, BusError> {
+        let (counts, ordered) = self.digest_material(session_id).await?;
+        let full = InboxDigest {
+            counts,
+            items: ordered,
+            truncated: false, // recomputed by the clamp from counts
+        };
+        Ok(clamp_digest_for_envelope(
+            &full,
+            self.config.bus.digest_max_items.min(SEAM_MAX_ITEMS),
+            self.config
+                .bus
+                .digest_token_budget
+                .min(ENVELOPE_TOKEN_BUDGET),
+        ))
     }
 
     /// Resolve event ids for ack/read/mark_sent: the session's
@@ -2286,7 +2501,7 @@ mod tests {
             items: Vec::new(),
             truncated: false,
         };
-        assert_eq!(render_inbox_digest(&empty), "");
+        assert_eq!(render_envelope_digest(&empty), "");
         assert_eq!(render_stream_digest(&[], &[], &[], &[], 0), "");
 
         let preview = EventPreview::new("two\nlines");
@@ -2305,7 +2520,7 @@ mod tests {
             }],
             truncated: false,
         };
-        let from_inbox = render_inbox_digest(&inbox);
+        let from_inbox = render_envelope_digest(&inbox);
         let from_stream = render_stream_digest(
             &[BusEvent {
                 event_id: "e9".into(),
@@ -2339,11 +2554,174 @@ mod tests {
         // Truncation and resync are loud lines, never a silent gap.
         let mut truncated = inbox.clone();
         truncated.truncated = true;
-        assert!(render_inbox_digest(&truncated).contains("truncated"));
+        assert!(render_envelope_digest(&truncated).contains("truncated"));
         let notices = render_stream_notices(&[], &["cursor pre-window".into()], &[]);
         assert!(
             notices.contains("RESYNC REQUIRED: cursor pre-window"),
             "{notices}"
+        );
+    }
+
+    // P1 (item 44): helpers for the seam-clamp tests.
+    fn p1_item(id: &str, class: EventClass, body: &str) -> InboxItem {
+        InboxItem {
+            event_id: id.into(),
+            class,
+            tag: "space".into(),
+            from: Some("writer".into()),
+            follow_ref: format!("space:events:{id}"),
+            item_ref: None,
+            preview: EventPreview::new(body),
+            state: InboxState::Unread,
+            at: "2026-11-27T00:00:00Z".into(),
+        }
+    }
+
+    fn p1_event(item: &InboxItem) -> BusEvent {
+        BusEvent {
+            event_id: item.event_id.clone(),
+            class: item.class,
+            tag: item.tag.clone(),
+            preview: item.preview.clone(),
+            follow_ref: item.follow_ref.clone(),
+            at: item.at.clone(),
+        }
+    }
+
+    /// 2 blockers + 1 owner question + 20 fat chats, counts complete
+    /// at 502 (the bulk gate's shape in miniature).
+    fn p1_digest() -> InboxDigest {
+        let fat = "x".repeat(200);
+        let mut items = vec![
+            p1_item("b1", EventClass::Blocker, "blocked one"),
+            p1_item("b2", EventClass::Blocker, "blocked two"),
+            p1_item("q1", EventClass::OwnerQuestion, "owner, decide?"),
+        ];
+        for i in 0..20 {
+            items.push(p1_item(&format!("c{i}"), EventClass::Chat, &fat));
+        }
+        InboxDigest {
+            // EventClass::ALL (closed-list) order, as digest() builds.
+            counts: vec![
+                (EventClass::Chat, 499),
+                (EventClass::Blocker, 2),
+                (EventClass::OwnerQuestion, 1),
+            ],
+            items,
+            truncated: true,
+        }
+    }
+
+    // P1 (a, unit half): the envelope render clamps to the seam cap
+    // — pointer tokens included in the SAME 300-token total —
+    // priority previews evict chat first, counts stay complete.
+    #[test]
+    fn envelope_render_clamps_to_seam_budget_priority_first() {
+        let rendered = render_envelope_digest(&p1_digest());
+        let tokens = brain_core::chunk::est_tokens(&rendered);
+        assert!(
+            tokens + SEAM_POINTER_TOKENS <= SEAM_TOKEN_BUDGET,
+            "pointer {SEAM_POINTER_TOKENS} + envelope {tokens} exceeds \
+             the {SEAM_TOKEN_BUDGET}-token seam total:\n{rendered}"
+        );
+        let event_lines = rendered.lines().filter(|l| l.starts_with("- ")).count();
+        assert!(
+            event_lines <= SEAM_MAX_ITEMS,
+            "envelope shows {event_lines} items over the seam cap:\n{rendered}"
+        );
+        for id in ["b1", "b2", "q1"] {
+            assert!(
+                rendered.contains(&format!("event_id={id}")),
+                "priority preview {id} evicted:\n{rendered}"
+            );
+        }
+        assert!(
+            rendered
+                .starts_with("braind-digest: 502 unacked (chat=499 blocker=2 owner_question=1)"),
+            "counts must stay complete under the clamp:\n{rendered}"
+        );
+        assert!(rendered.contains("truncated"), "{rendered}");
+        // The clamp is in the structured path too: the clamped
+        // digest itself carries <= cap items and truncated=true.
+        let clamped =
+            clamp_digest_for_envelope(&p1_digest(), SEAM_MAX_ITEMS, ENVELOPE_TOKEN_BUDGET);
+        assert!(clamped.items().len() <= SEAM_MAX_ITEMS);
+        assert!(clamped.truncated());
+        assert_eq!(clamped.counts(), p1_digest().counts());
+        // Clamping is idempotent (AppState clamps, renderer re-clamps).
+        assert_eq!(render_envelope_digest(&clamped), rendered);
+    }
+
+    // P1 (c): shim stream-path vs envelope-path byte identity for
+    // the same session state, INCLUDING under the clamp.
+    #[test]
+    fn envelope_and_stream_renders_byte_identical_under_clamp() {
+        let digest = p1_digest();
+        let mut counts_digest = digest.clone();
+        // The stream buffer knows only its own events: align the
+        // counts to the buffered set for the identity check.
+        counts_digest.counts = vec![
+            (EventClass::Chat, 20),
+            (EventClass::Blocker, 2),
+            (EventClass::OwnerQuestion, 1),
+        ];
+        counts_digest.truncated = false;
+        let events: Vec<BusEvent> = digest.items().iter().map(p1_event).collect();
+        let from_envelope = render_envelope_digest(&counts_digest);
+        let from_stream = render_stream_digest(&events, &[], &[], &[], 0);
+        assert_eq!(from_envelope, from_stream, "one renderer, two paths");
+        assert!(from_envelope.contains("truncated"), "{from_envelope}");
+    }
+
+    // P1 (3): the seam pointer is one daemon-owned constant,
+    // counted INSIDE the 300-token total by a test constant.
+    #[test]
+    fn seam_pointer_text_is_bounded_and_counted_in_budget() {
+        assert!(SEAM_POINTER_TEXT.is_ascii(), "len==chars accounting");
+        assert_eq!(
+            brain_core::chunk::est_tokens(SEAM_POINTER_TEXT),
+            SEAM_POINTER_TOKENS,
+            "the counted pointer cost must be the estimator's cost"
+        );
+        assert_eq!(
+            SEAM_POINTER_TOKENS + ENVELOPE_TOKEN_BUDGET,
+            SEAM_TOKEN_BUDGET,
+            "pointer + envelope share ONE seam total"
+        );
+        assert_eq!(SEAM_TOKEN_BUDGET, 300);
+        assert_eq!(SEAM_MAX_ITEMS, 5);
+        for needle in ["digest", "inbox", "no delivery-time bound", "subordinate"] {
+            assert!(
+                SEAM_POINTER_TEXT.contains(needle),
+                "pointer must say {needle:?}: {SEAM_POINTER_TEXT}"
+            );
+        }
+    }
+
+    // P1 (e): copy lint — no language promising delivery. Queued
+    // durably is the strongest claim any seam text may make.
+    #[test]
+    fn seam_copy_never_promises_delivery() {
+        let rendered = render_envelope_digest(&p1_digest());
+        let notices = render_stream_notices(&[], &["cursor pre-window".into()], &["boom".into()]);
+        let stream = render_stream_digest(&[ev("e1", EventClass::Chat, "space")], &[], &[], &[], 3);
+        for text in [SEAM_POINTER_TEXT, &rendered, &notices, &stream] {
+            let lower = text.to_lowercase();
+            for banned in [
+                "reached",
+                "delivered to recipient",
+                "will be notified",
+                "has been delivered",
+            ] {
+                assert!(
+                    !lower.contains(banned),
+                    "seam copy promises delivery ({banned:?}): {text}"
+                );
+            }
+        }
+        assert!(
+            SEAM_POINTER_TEXT.contains("queued durably"),
+            "{SEAM_POINTER_TEXT}"
         );
     }
 

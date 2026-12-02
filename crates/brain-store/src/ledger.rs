@@ -7,6 +7,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 
+use crate::bus::{insert_outbox_tx, validate_emit, OutboxEmit};
 use crate::error::{Result, StoreError};
 use crate::partition::Partition;
 
@@ -85,6 +86,13 @@ pub struct ItemUpdate {
     /// status matches — for transitions that must not race.
     pub expect_status: Option<String>,
     pub actor: String,
+    /// E3 outbox emission (item 26): written as a `bus_outbox` row in
+    /// this update's ONE transaction, and ONLY when the update is a
+    /// real status transition (`status` present and different) — the
+    /// v1 closed emit list is transitions, so a same-status rewrite
+    /// or a field-only update emits nothing however this is set.
+    /// `None` (the default) is byte-identical legacy behavior.
+    pub emit: Option<OutboxEmit>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -197,6 +205,11 @@ pub struct NewItem {
     pub priority: i64,
     pub requires: Vec<i64>,
     pub data: Option<String>,
+    /// E3 outbox emission (item 26): written as a `bus_outbox` row in
+    /// this add's ONE transaction, with the payload's `item_id`
+    /// filled from the id the add assigns. `None` (the default) is
+    /// byte-identical legacy behavior.
+    pub emit: Option<OutboxEmit>,
 }
 
 /// The exact-plane ledger of one partition (§6): one of the two exact
@@ -205,6 +218,39 @@ pub struct NewItem {
 /// bookkeeping, not the operational state.
 pub struct Ledger<'a> {
     p: &'a Partition,
+}
+
+/// Resolve an emit's `data` against what the ledger transaction
+/// itself knows (E3 review): the assigned/current item id, its
+/// cross-brain pointer under the SOURCE brain, the request-time
+/// actor stamping this very write, and the item's effective title
+/// (a status-only update carries the stored title, never an empty
+/// caller default). Callers prepare the emit BEFORE the id exists
+/// (delegation creation) and without the stored row (status-only
+/// updates); the payload the publisher reads must still name the
+/// item, its writer, and its title. Only a JSON-object `data` is
+/// patched; anything else rides verbatim.
+fn resolve_emit_data(
+    source: Option<&brain_core::BrainName>,
+    emit: &OutboxEmit,
+    item_id: i64,
+    actor: &str,
+    title: &str,
+) -> OutboxEmit {
+    let mut emit = emit.clone();
+    if let Some(obj) = emit.data.as_object_mut() {
+        obj.insert("item_id".into(), serde_json::json!(item_id));
+        if let Some(source) = source {
+            obj.insert(
+                "item_ref".into(),
+                serde_json::json!(format!("{source}:items:{item_id}")),
+            );
+        }
+        obj.insert("actor".into(), serde_json::json!(actor));
+        let preview: String = title.chars().take(200).collect();
+        obj.insert("title".into(), serde_json::json!(preview));
+    }
+    emit
 }
 
 impl Partition {
@@ -237,7 +283,13 @@ impl Ledger<'_> {
             priority,
             requires,
             data,
+            emit,
         } = new;
+        // A malformed emit refuses before the mutation's transaction
+        // opens: no item, no outbox row.
+        if let Some(emit) = emit {
+            validate_emit(emit)?;
+        }
         if item_type.trim().is_empty() || title.trim().is_empty() {
             return Err(StoreError::UnknownVocab {
                 what: "item",
@@ -245,6 +297,9 @@ impl Ledger<'_> {
                 expected: "non-empty item_type and title",
             });
         }
+        // Resolved BEFORE the conn lock: the fallback identity path
+        // reads the manifest through the same connection.
+        let source = emit.as_ref().and_then(|_| self.p.source_name().ok());
         let now = Utc::now().to_rfc3339();
         let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -270,6 +325,12 @@ impl Ledger<'_> {
              VALUES (?1, ?2, ?3, NULL, 'open', 'created')",
             params![id, now, actor],
         )?;
+        // E3: the outbox row rides THIS transaction (no second tx),
+        // its payload carrying the id just assigned.
+        if let Some(emit) = emit {
+            let emit = resolve_emit_data(source.as_ref(), emit, id, actor, title);
+            insert_outbox_tx(&tx, &emit, Some(id), &now)?;
+        }
         let item = get_item_tx(&tx, id)?.expect("just inserted");
         tx.commit()?;
         Ok(item)
@@ -289,6 +350,9 @@ impl Ledger<'_> {
         for (t, _) in &u.add_refs {
             check_ref_type(t)?;
         }
+        if let Some(emit) = &u.emit {
+            validate_emit(emit)?;
+        }
         // Creation's non-empty invariant holds across updates too.
         if u.title.as_ref().is_some_and(|t| t.trim().is_empty()) {
             return Err(StoreError::UnknownVocab {
@@ -297,6 +361,7 @@ impl Ledger<'_> {
                 expected: "a non-empty title",
             });
         }
+        let source = u.emit.as_ref().and_then(|_| self.p.source_name().ok());
         let now = Utc::now().to_rfc3339();
         let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -337,6 +402,16 @@ impl Ledger<'_> {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![id, now, u.actor, current.status, next, u.note],
                 )?;
+                // E3: the emit rides the REAL transition, in this
+                // same transaction — a CAS failure above returned
+                // before any of this, and the dropped tx rolled the
+                // whole update (emit included) back.
+                if let Some(emit) = &u.emit {
+                    let effective_title = u.title.as_deref().unwrap_or(&current.title);
+                    let emit =
+                        resolve_emit_data(source.as_ref(), emit, id, &u.actor, effective_title);
+                    insert_outbox_tx(&tx, &emit, Some(id), &now)?;
+                }
             }
         }
         for (t, r) in &u.add_refs {

@@ -16,6 +16,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use brain_core::{BrainName, HostOrigin};
 
+use crate::bus::{insert_outbox_tx, source_event_id_for_version, EventClass, OutboxEmit};
 use crate::error::{Result, StoreError};
 use crate::schema;
 
@@ -1690,15 +1691,79 @@ impl Partition {
     /// derived indexes, clear its write intent, and stamp the Lance
     /// version — one SQLite transaction, so the intent survives exactly
     /// until the indexes reflect the publication.
+    ///
+    /// E3 (item 26): the same transaction also writes the version's
+    /// `bus_outbox` row when the version emits — a NON-tombstone
+    /// version that becomes current and whose topics name at least
+    /// one tag in the one namespace (a topic that parses as a
+    /// brain/topic path). The emit is DERIVED here, purely from
+    /// `meta`, because this is the one step both the live publish
+    /// and `heal` run: a publish that crashed after its records
+    /// append is completed by heal through this very function, and
+    /// derivation + [`source_event_id_for_version`] make the healed
+    /// attempt produce the identical row (insert-or-ignore collapses
+    /// any overlap). It deliberately does NOT live in
+    /// `apply_version_tx`: index rebuilds replay history through
+    /// that fold and must never re-emit it. The target is this
+    /// brain itself — a plain brain is its own space, and read-time
+    /// matching (E2) over source brain + topic tags is the fanout.
+    /// A failure to queue the emit never fails the publication
+    /// (state writes win over bus backlog), but is NEVER swallowed
+    /// either (E3 review): a successful outbox insert is a condition
+    /// for clearing the version's pending-write intent, so a failed
+    /// insert (or an unresolvable source identity on a tagged
+    /// version) leaves the intent in place and `heal` re-runs this
+    /// very step — re-deriving the identical row — until it lands.
+    /// Target DELIVERY failures are the publisher's separate concern:
+    /// they leave an existing outbox row unpublished for retry.
     pub fn finish_publish(&self, meta: &VersionMeta, lance_version: u64) -> Result<()> {
+        self.finish_publish_inner(meta, lance_version, true)
+    }
+
+    /// `finish_publish` for a HISTORICAL import (v0 migration):
+    /// identical publication, but no bus emit is derived — imported
+    /// history must not surface as fresh completions (E3 review).
+    /// Live crash recovery is untouched: heal on a daemon-opened
+    /// handle always takes the live path.
+    pub fn finish_publish_historical(&self, meta: &VersionMeta, lance_version: u64) -> Result<()> {
+        self.finish_publish_inner(meta, lance_version, false)
+    }
+
+    fn finish_publish_inner(
+        &self,
+        meta: &VersionMeta,
+        lance_version: u64,
+        emit_bus: bool,
+    ) -> Result<()> {
         self.check_writable()?;
+        // Resolved BEFORE the conn lock; the error is PRESERVED for
+        // tagged emissions (never a manifest fallback — a stale
+        // manifest name after a rename could address another brain).
+        let source_brain = self.source_name();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         apply_version_tx(&tx, meta)?;
-        tx.execute(
-            "DELETE FROM pending_writes WHERE version_id = ?1",
-            params![meta.version_id],
-        )?;
+        let emit = if emit_bus {
+            self.emit_publish_tx(&tx, meta, source_brain)
+        } else {
+            Ok(())
+        };
+        match emit {
+            Ok(()) => {
+                tx.execute(
+                    "DELETE FROM pending_writes WHERE version_id = ?1",
+                    params![meta.version_id],
+                )?;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    entity = %meta.entity_id,
+                    version = %meta.version_id,
+                    "bus outbox emit failed; publication stands, write intent kept for heal"
+                );
+            }
+        }
         tx.execute(
             "INSERT INTO manifest (key, value) VALUES ('lance_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1706,6 +1771,64 @@ impl Partition {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// The E3 knowledge emit, inside `finish_publish`'s transaction.
+    /// Emits nothing for tombstones, for versions that did not become
+    /// current (stale replay), and for untagged versions (no topic
+    /// parses as a tag in the one namespace) — ordinary untagged
+    /// learns produce no bus traffic at all.
+    fn emit_publish_tx(
+        &self,
+        tx: &Connection,
+        meta: &VersionMeta,
+        source_brain: Result<BrainName>,
+    ) -> Result<()> {
+        if meta.tombstone {
+            return Ok(());
+        }
+        let tags: Vec<String> = meta
+            .topics
+            .iter()
+            .filter(|t| BrainName::parse(t).is_ok())
+            .cloned()
+            .collect();
+        if tags.is_empty() {
+            return Ok(());
+        }
+        let is_current: bool = tx
+            .query_row(
+                "SELECT current_version_id = ?2 FROM shadow WHERE entity_id = ?1",
+                params![meta.entity_id, meta.version_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !is_current {
+            return Ok(());
+        }
+        // Tagged and current: the source identity is REQUIRED. Its
+        // error propagates (the caller keeps the write intent), so
+        // an ambiguous handle defers the emit to a named heal rather
+        // than guessing from the manifest.
+        let brain = source_brain?;
+        let record_ref = format!("{brain}:{}", meta.entity_id);
+        let mut emit = OutboxEmit::new(
+            source_event_id_for_version(&meta.version_id),
+            brain.as_str(),
+            EventClass::Completion,
+            format!("record {record_ref} rev {} published", meta.rev),
+        );
+        emit.tags = tags;
+        emit.data = serde_json::json!({
+            "transition": "record_published",
+            "record_ref": record_ref,
+            "entity_id": meta.entity_id,
+            "version_id": meta.version_id,
+            "rev": meta.rev,
+            "topics": meta.topics,
+        });
+        insert_outbox_tx(tx, &emit, None, &Utc::now().to_rfc3339())
     }
 
     /// Entities whose current version is a tombstone — heal() sweeps any
@@ -2464,6 +2587,53 @@ mod tests {
             vec![("v9".to_string(), "e1".to_string())]
         );
         p.clear_pending("v9").unwrap();
+        assert!(p.pending_writes().unwrap().is_empty());
+    }
+
+    // (E3 review F4) a tagged finish_publish on an ambiguous
+    // handle preserves the identity ERROR: no manifest fallback
+    // (even a stale manifest naming another brain), no outbox row,
+    // and the write intent survives for a named heal — which then
+    // emits exactly once under the explicit catalog identity.
+    #[test]
+    fn tagged_emit_on_ambiguous_handle_defers_to_named_heal() {
+        let dir = tempfile::tempdir().unwrap();
+        let brains = dir.path().join("brains");
+        let p = Partition::create_in(&brains, &manifest("team/brains/space")).unwrap();
+        let path = p.dir().to_path_buf();
+        drop(p);
+        // Plain reopen: team/brains/space vs space is ambiguous.
+        let p = Partition::open(&path).unwrap();
+        assert!(p.source_name().is_err());
+        // A stale manifest pointing elsewhere must never be used.
+        {
+            let conn = p.conn();
+            conn.execute(
+                "UPDATE manifest SET value = 'other/space' WHERE key = 'brain'",
+                [],
+            )
+            .unwrap();
+        }
+        let mut m = meta("e1", "v1", 1);
+        m.topics = vec!["test/topic".to_string()];
+        p.begin_pending("v1", "e1").unwrap();
+        p.finish_publish(&m, 1).unwrap();
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap().0,
+            0,
+            "no emit to a guessed (manifest) brain"
+        );
+        assert_eq!(
+            p.pending_writes().unwrap().len(),
+            1,
+            "identity failure keeps the recovery intent"
+        );
+        // The catalog identity, supplied before heal, unsticks it.
+        p.set_source_name(BrainName::parse("team/brains/space").unwrap());
+        p.finish_publish(&m, 1).unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target_brain, "team/brains/space");
         assert!(p.pending_writes().unwrap().is_empty());
     }
 

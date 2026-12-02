@@ -12,7 +12,7 @@ use crate::error::{Result, StoreError};
 /// Bumped whenever the DDL changes. Pre-launch there is no migration:
 /// an owned partition behind this version is refused (SchemaBehind) and
 /// recreated, never silently reinterpreted.
-pub const STATE_SCHEMA_VERSION: i32 = 4;
+pub const STATE_SCHEMA_VERSION: i32 = 5;
 pub const CATALOG_SCHEMA_VERSION: i32 = 2;
 
 /// SQLite `application_id` magics: ownership markers checked read-only
@@ -46,6 +46,9 @@ const STATE_MIGRATIONS: &[Option<&str>] = &[
     ),
     // v3 → v4: the space event log (bus tables) joins the exact plane.
     Some(BUS_DDL),
+    // v4 → v5 (E3 review): the publisher's unpublished scan is an
+    // index search, never a walk over all published history.
+    Some(OUTBOX_INDEX_DDL),
 ];
 const CATALOG_MIGRATIONS: &[Option<&str>] = &[None];
 
@@ -144,6 +147,14 @@ CREATE TABLE main.bus_legacy_keys (
 INSERT OR IGNORE INTO main.bus_legacy_keys (key)
   SELECT key FROM main.documents WHERE collection = 'events';
 "#;
+
+/// The outbox publisher's scan index (state schema v5): a partial
+/// index over unpublished rows in drain order, so routine dispatch
+/// never scans published history. `IF NOT EXISTS` because this one
+/// text serves fresh init, the v4→v5 step, and a v3 database walking
+/// both steps in one open.
+const OUTBOX_INDEX_DDL: &str = "CREATE INDEX IF NOT EXISTS main.idx_bus_outbox_unpublished \
+    ON bus_outbox(created_at, source_event_id) WHERE published_event_id IS NULL;";
 
 /// Per-brain state.sqlite: the exact plane plus derived indexes.
 /// (`BUS_DDL` is appended at init — see `STATE_SPEC` — so the fresh
@@ -362,7 +373,7 @@ struct DbSpec {
 }
 
 const STATE_SPEC: DbSpec = DbSpec {
-    ddl: &[STATE_DDL, BUS_DDL],
+    ddl: &[STATE_DDL, BUS_DDL, OUTBOX_INDEX_DDL],
     migrations: STATE_MIGRATIONS,
     supported: STATE_SCHEMA_VERSION,
     app_id: STATE_APP_ID,
@@ -563,11 +574,11 @@ mod tests {
     }
 
     #[test]
-    fn genuine_v3_migrates_to_v4_and_stamps_the_manifest() {
+    fn genuine_v3_migrates_to_current_and_stamps_the_manifest() {
         let dir = tempfile::tempdir().unwrap();
         let (conn, path) = genuine_v3(dir.path());
         check_state(&conn, &path).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 4);
+        assert_eq!(user_version(&conn).unwrap(), STATE_SCHEMA_VERSION);
         let manifest: String = conn
             .query_row(
                 "SELECT value FROM manifest WHERE key = 'schema_version'",
@@ -575,7 +586,11 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(manifest, "4", "manifest migrates with user_version");
+        assert_eq!(
+            manifest,
+            STATE_SCHEMA_VERSION.to_string(),
+            "manifest migrates with user_version"
+        );
         let title: String = conn
             .query_row("SELECT title FROM items WHERE id = 1", [], |r| r.get(0))
             .unwrap();
@@ -623,7 +638,7 @@ mod tests {
 
         check_state(&conn, &path).unwrap();
 
-        assert_eq!(user_version(&conn).unwrap(), 4);
+        assert_eq!(user_version(&conn).unwrap(), STATE_SCHEMA_VERSION);
         let main_manifest: String = conn
             .query_row(
                 "SELECT value FROM main.manifest WHERE key = 'schema_version'",
@@ -631,7 +646,11 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(main_manifest, "4", "the stamp lands in main.manifest");
+        assert_eq!(
+            main_manifest,
+            STATE_SCHEMA_VERSION.to_string(),
+            "the stamp lands in main.manifest"
+        );
         let temp_manifest: String = conn
             .query_row(
                 "SELECT value FROM temp.manifest WHERE key = 'schema_version'",
@@ -778,11 +797,12 @@ mod tests {
         let first_path = path.clone();
         AFTER_INITIAL_VERSION_HOOK.with(|h| {
             *h.borrow_mut() = Some(Box::new(move || {
-                check_state(&first, &first_path).expect("first opener migrates v3 to v4");
+                check_state(&first, &first_path).expect("first opener migrates v3 to current");
             }));
         });
-        check_state(&second, &path).expect("second opener accepts the v4 the first one committed");
-        assert_eq!(user_version(&second).unwrap(), 4);
+        check_state(&second, &path)
+            .expect("second opener accepts the version the first one committed");
+        assert_eq!(user_version(&second).unwrap(), STATE_SCHEMA_VERSION);
         assert!(second.is_autocommit());
         let title: String = second
             .query_row("SELECT title FROM items WHERE id = 1", [], |r| r.get(0))

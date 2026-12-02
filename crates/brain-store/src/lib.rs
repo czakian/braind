@@ -19,8 +19,9 @@ pub mod schema;
 use std::path::{Path, PathBuf};
 
 pub use bus::{
-    matches, matches_on_host, merge_pages, merge_pages_for_delivery, AckState, Bus, Cursor, Event,
-    EventClass, NewEvent, SentIds, SourcedEvent, ValidatedAck, EVENT_BODY_MAX, EVENT_CLASSES,
+    encode_outbox_body, matches, matches_on_host, merge_pages, merge_pages_for_delivery,
+    parse_outbox_data, AckState, Bus, Cursor, Event, EventClass, NewEvent, OutboxEmit, OutboxRow,
+    SentIds, SourcedEvent, ValidatedAck, EVENT_BODY_MAX, EVENT_CLASSES, OUTBOX_DATA_MARKER,
 };
 pub use catalog::{BrainEntry, Catalog, ScanReport};
 pub use collections::{
@@ -29,8 +30,8 @@ pub use collections::{
 };
 pub use error::{Result, StoreError};
 pub use knowledge::{
-    heal, publish, ChunkHit, ChunkRow, ChunkText, Knowledge, RecordRow, SearchSpec, StateHit,
-    StateRow,
+    heal, publish, publish_historical, ChunkHit, ChunkRow, ChunkText, Knowledge, RecordRow,
+    SearchSpec, StateHit, StateRow,
 };
 pub use ledger::{Item, ItemDetail, ItemFilter, ItemUpdate, Ledger, NewItem};
 pub use partition::{

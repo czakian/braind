@@ -145,6 +145,44 @@ fn require<T>(v: Option<T>, what: &str, op: &str) -> Result<T> {
     v.ok_or_else(|| refuse(format!("plan {op} requires {what}")))
 }
 
+/// Bounded title preview for emit bodies/payloads: the event is a
+/// completion signal, not a copy of the item (the item ref is the
+/// payload path).
+fn preview(title: &str) -> String {
+    title.chars().take(200).collect()
+}
+
+/// The E3 emit for one closed-list plan transition (item 26): a
+/// completion-class daemon fact (daemon-emitted facts are completion
+/// or presence_delta), targeted EXPLICITLY at this plan brain — the
+/// space whose log carries it; subscriptions match at read time.
+/// The `source_event_id` is minted HERE, before the ledger
+/// transaction opens; the row then commits atomically with the
+/// transition or not at all.
+fn transition_emit(
+    brain: &BrainName,
+    transition: &'static str,
+    body: String,
+    actor: &str,
+    title: &str,
+    item_id: Option<i64>,
+) -> brain_store::OutboxEmit {
+    let mut emit = brain_store::OutboxEmit::new(
+        ulid::Ulid::new().to_string(),
+        brain.as_str(),
+        brain_store::EventClass::Completion,
+        body,
+    );
+    emit.data = json!({
+        "transition": transition,
+        "actor": actor,
+        "title": preview(title),
+        "item_ref": item_id.map(|id| format!("{brain}:items:{id}")),
+        "item_id": item_id,
+    });
+    emit
+}
+
 fn with_projection(item: &brain_store::Item, projection: &str) -> Result<Value> {
     let mut v = serde_json::to_value(item).map_err(|e| refuse(e.to_string()))?;
     v["projection"] = json!(projection);
@@ -175,6 +213,20 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
             // holding an older description.
             let _guard = brain.write_lock().await;
             reconcile_if_dirty(state, &brain).await;
+            // E3 closed list: only a delegation creation emits here
+            // (payload only; epic 13 owns the delegation UX). Every
+            // other item_type is byte-identical legacy behavior.
+            let actor_str = actor.as_deref().expect("add constructed an actor above");
+            let emit = (item_type == "delegation").then(|| {
+                transition_emit(
+                    &name,
+                    "delegation_created",
+                    format!("delegation item created in {name}: {}", preview(&title)),
+                    actor_str,
+                    &title,
+                    None,
+                )
+            });
             let item = brain.partition.ledger().add(
                 &brain_store::ledger::NewItem {
                     item_type,
@@ -183,8 +235,9 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
                     priority: a.priority.unwrap_or(0),
                     requires: a.requires,
                     data: a.data.map(|d| d.to_string()),
+                    emit,
                 },
-                actor.as_deref().expect("add constructed an actor above"),
+                actor_str,
             )?;
             let projection = project_deferred(
                 state,
@@ -206,6 +259,26 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
             let id = require(a.id, "id", "update")?;
             let _guard = brain.write_lock().await;
             reconcile_if_dirty(state, &brain).await;
+            // E3 closed list: status -> done and -> blocked emit. The
+            // ledger writes the row only on a REAL transition inside
+            // its transaction (a CAS failure or same-status rewrite
+            // emits nothing), so preparing it here cannot over-emit.
+            let actor_str = actor.expect("update constructed an actor above");
+            let emit = match a.status.as_deref() {
+                Some(next @ ("done" | "blocked")) => Some(transition_emit(
+                    &name,
+                    if next == "done" {
+                        "status_done"
+                    } else {
+                        "status_blocked"
+                    },
+                    format!("plan item {name}:items:{id} status -> {next}"),
+                    &actor_str,
+                    a.title.as_deref().unwrap_or_default(),
+                    Some(id),
+                )),
+                _ => None,
+            };
             let (item, reproject) = brain.partition.ledger().update(
                 id,
                 &ItemUpdate {
@@ -217,7 +290,8 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
                     add_refs: a.add_refs,
                     note: a.note,
                     expect_status: a.expect_status,
-                    actor: actor.expect("update constructed an actor above"),
+                    actor: actor_str,
+                    emit,
                 },
             )?;
             let projection = if reproject {

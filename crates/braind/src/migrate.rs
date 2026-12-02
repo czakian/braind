@@ -593,12 +593,14 @@ pub async fn migrate(state: &AppState, opts: &MigrateOptions) -> Result<Vec<Brai
                     t.reason = Some(format!("tombstoned in v0 {}:{member}", b.name));
                     tomb = Some(t);
                 }
-                brain_store::publish(partition, knowledge, row, chunks)
+                // Historical seam (E3): imported versions queue NO
+                // bus events — history is not fresh completions.
+                brain_store::publish_historical(partition, knowledge, row, chunks)
                     .await
                     .map_err(|e| format!("{}: publish {member}: {e}", b.v1))?;
                 if let Some(t) = tomb {
                     report.versions += 1;
-                    brain_store::publish(partition, knowledge, t, vec![])
+                    brain_store::publish_historical(partition, knowledge, t, vec![])
                         .await
                         .map_err(|e| format!("{}: tombstone {member}: {e}", b.v1))?;
                 }

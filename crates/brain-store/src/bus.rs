@@ -6,9 +6,13 @@
 //! is addressed as `Pointer::Row { collection: "events", key: event_id }`
 //! (`space:events:<ulid>`); that spelling needs no pointer-grammar change.
 //!
-//! Scope (E1): append/read store API only. Cursor encoding and ack
-//! semantics are E2, outbox writes/publisher are E3, rate caps,
-//! archive movement and resync are E4/E5.
+//! Scope: append/read store API (E1) plus the transactional source
+//! outbox (E3, item 26) — `bus_outbox` rows written in the SAME
+//! transaction as the source mutation that emits them, drained by the
+//! daemon publisher into the target space via [`Bus::append`], whose
+//! `source_event_id` dedupe makes every crash window recover to
+//! exactly one logical event. Rate caps, archive movement and resync
+//! are E4/E5.
 //!
 //! E2 (item 25): this module is the SINGLE semantics owner of the
 //! opaque delivery cursor (blob v1) and of ack advancement. The
@@ -863,6 +867,228 @@ impl NewEvent {
     }
 }
 
+/// One outbox emission (E3): everything the daemon publisher needs to
+/// append the logical event into `target_brain`'s log, carried in the
+/// SOURCE partition's `bus_outbox` until it is marked published.
+///
+/// `source_event_id` is the stable identity, minted BEFORE the source
+/// transaction (a fresh ULID for ledger transitions;
+/// [`source_event_id_for_version`] for knowledge publishes). It is the
+/// re-drive seam: a retried mutation that REUSES its
+/// `source_event_id` cannot duplicate — the outbox insert is
+/// insert-or-ignore on it and [`Bus::append`] dedupes on it in the
+/// target. (Durable request receipts that make callers reuse the id
+/// are item 7; E3 owns only this guarantee.)
+///
+/// `target_brain` is EXPLICIT — the space whose log receives the
+/// event. There is no fanout at write time: subscriptions match at
+/// READ time (E2) against the event's source brain and tags; the log
+/// is the fanout.
+///
+/// `item_id` names an item in the SOURCE partition's ledger. The
+/// publisher copies it onto the appended event only when target ==
+/// source (the `bus_events.item_id` foreign key is partition-local);
+/// cross-brain consumers use the `data` refs instead. The ledger
+/// overwrites it with the id it assigns inside its transaction, so an
+/// `add` caller leaves it `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutboxEmit {
+    pub source_event_id: String,
+    pub target_brain: String,
+    pub class: EventClass,
+    pub body: String,
+    pub tags: Vec<String>,
+    pub agent_id: Option<String>,
+    pub recipient_agent_id: Option<String>,
+    pub item_id: Option<i64>,
+    pub reply_to: Option<String>,
+    /// Caller context stored verbatim under the payload's `data` key
+    /// (actor, title, transition, item/record refs as pointers).
+    pub data: serde_json::Value,
+}
+
+impl OutboxEmit {
+    pub fn new(
+        source_event_id: impl Into<String>,
+        target_brain: impl Into<String>,
+        class: EventClass,
+        body: impl Into<String>,
+    ) -> Self {
+        OutboxEmit {
+            source_event_id: source_event_id.into(),
+            target_brain: target_brain.into(),
+            class,
+            body: body.into(),
+            tags: Vec::new(),
+            agent_id: None,
+            recipient_agent_id: None,
+            item_id: None,
+            reply_to: None,
+            data: serde_json::json!({}),
+        }
+    }
+}
+
+/// One stored `bus_outbox` row, as the publisher drains it.
+/// `payload_json` is the v1 object the store rendered from the
+/// [`OutboxEmit`]: `{v, body, tags, agent_id, recipient_agent_id,
+/// item_id, reply_to, data}`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutboxRow {
+    pub source_event_id: String,
+    pub target_brain: String,
+    pub class: EventClass,
+    pub payload_json: String,
+    pub created_at: String,
+    pub published_event_id: Option<String>,
+    pub published_at: Option<String>,
+}
+
+/// The knowledge side's stable source identity: `ULID(version_id)`,
+/// derived deterministically — NEVER a fresh random ULID, so a
+/// crashed publish healed at open emits under the very identity its
+/// first attempt would have used, and the dedupe keys collapse the
+/// two attempts into one logical event. A version id that already
+/// IS a ULID (the daemon mints them) is its own identity; any other
+/// spelling hashes (FNV-1a, two seeds) to one stable ULID.
+pub fn source_event_id_for_version(version_id: &str) -> String {
+    if let Ok(u) = version_id.parse::<ulid::Ulid>() {
+        if u.to_string().eq_ignore_ascii_case(version_id) {
+            return u.to_string();
+        }
+    }
+    fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
+        let mut h = seed;
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        h
+    }
+    let bytes = version_id.as_bytes();
+    let hi = fnv1a(0xcbf2_9ce4_8422_2325, bytes);
+    let lo = fnv1a(0x8422_2325_cbf2_9ce4, bytes);
+    ulid::Ulid::from(u128::from(hi) << 64 | u128::from(lo)).to_string()
+}
+
+/// Refuse a malformed emit before any source state lands: a queued
+/// row the publisher could never append (bad id, unnameable target,
+/// oversized or empty body, unparseable tag) would otherwise sit
+/// unpublished forever while looking like backlog. Returns the
+/// canonical `source_event_id` to store.
+pub(crate) fn validate_emit(emit: &OutboxEmit) -> Result<String> {
+    let source_event_id = canonical_event_id(&emit.source_event_id)?;
+    BrainName::parse(&emit.target_brain).map_err(|_| StoreError::UnknownVocab {
+        what: "outbox target brain",
+        value: emit.target_brain.clone(),
+        expected: "a brain name (lowercase segments joined by /)",
+    })?;
+    if emit.body.is_empty() {
+        return Err(StoreError::UnknownVocab {
+            what: "outbox body",
+            value: String::new(),
+            expected: "a non-empty event body",
+        });
+    }
+    // The publisher appends the ENCODED body (data footer included):
+    // refuse here, before any source state lands, what could never
+    // be appended there.
+    let encoded_len = encode_outbox_body(&emit.body, &emit.data).len();
+    if encoded_len > EVENT_BODY_MAX {
+        return Err(StoreError::EventBodyTooLarge {
+            bytes: encoded_len,
+            max: EVENT_BODY_MAX,
+        });
+    }
+    for tag in &emit.tags {
+        BrainName::parse(tag).map_err(|_| StoreError::UnknownVocab {
+            what: "event tag",
+            value: tag.clone(),
+            expected: "a brain/topic path (lowercase segments joined by /)",
+        })?;
+    }
+    if let Some(reply_to) = &emit.reply_to {
+        canonical_event_id(reply_to)?;
+    }
+    Ok(source_event_id)
+}
+
+/// The v1 `payload_json` the outbox stores and the publisher parses.
+/// `item_id` is the RESOLVED source-ledger id (the ledger fills the
+/// one it assigns; knowledge emits carry none).
+fn render_payload(emit: &OutboxEmit, item_id: Option<i64>) -> String {
+    serde_json::json!({
+        "v": 1,
+        "body": emit.body,
+        "tags": emit.tags,
+        "agent_id": emit.agent_id,
+        "recipient_agent_id": emit.recipient_agent_id,
+        "item_id": item_id,
+        "reply_to": emit.reply_to,
+        "data": emit.data,
+    })
+    .to_string()
+}
+
+/// The agreed target-event encoding for an outbox payload's `data`
+/// (E3 review): `bus_events` has no data column, so the publisher
+/// appends the data as ONE trailing footer line on the event body —
+/// `braind-outbox-data: {compact-json}` — and consumers recover it
+/// with [`parse_outbox_data`]. This is how the source reference
+/// (`data.item_ref` / `data.record_ref`) and the request-time actor
+/// (`data.actor`) survive cross-brain publication, where the
+/// partition-local `item_id` foreign key cannot. Empty/absent data
+/// encodes to the body verbatim (no footer).
+pub const OUTBOX_DATA_MARKER: &str = "braind-outbox-data: ";
+
+/// The body the publisher appends for one outbox row: the emit body
+/// plus the [`OUTBOX_DATA_MARKER`] footer when `data` is a non-empty
+/// JSON value. Deterministic in (body, data), so a re-drain after a
+/// crash re-appends the identical event and dedupes.
+pub fn encode_outbox_body(body: &str, data: &serde_json::Value) -> String {
+    let empty = data.is_null() || data.as_object().is_some_and(|o| o.is_empty());
+    if empty {
+        body.to_string()
+    } else {
+        format!("{body}\n\n{OUTBOX_DATA_MARKER}{data}")
+    }
+}
+
+/// Recover the outbox `data` a published event's body carries (the
+/// last [`OUTBOX_DATA_MARKER`] footer), or `None` when the event was
+/// not outbox-published with data.
+pub fn parse_outbox_data(body: &str) -> Option<serde_json::Value> {
+    let (_, json) = body.rsplit_once(OUTBOX_DATA_MARKER)?;
+    serde_json::from_str(json.trim()).ok()
+}
+
+/// Write one outbox row INSIDE the caller's transaction — the E3
+/// atomicity point: the row commits iff the source mutation in the
+/// same `tx` commits, so a rollback emits nothing and a commit can
+/// never lose its event. Insert-or-ignore on `source_event_id`: a
+/// re-driven mutation reusing its stable identity is one row.
+pub(crate) fn insert_outbox_tx(
+    tx: &Connection,
+    emit: &OutboxEmit,
+    item_id: Option<i64>,
+    now: &str,
+) -> Result<()> {
+    let source_event_id = validate_emit(emit)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO bus_outbox \
+         (source_event_id, target_brain, class, payload_json, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            source_event_id,
+            emit.target_brain,
+            emit.class.as_str(),
+            render_payload(emit, item_id),
+            now,
+        ],
+    )?;
+    Ok(())
+}
+
 const EVENT_COLS: &str = "seq, event_id, source_event_id, class, agent_id, \
     recipient_agent_id, item_id, reply_to, body, created_at";
 
@@ -1441,12 +1667,96 @@ impl Bus<'_> {
         let states: Vec<String> = rows.collect::<rusqlite::Result<_>>()?;
         states.iter().map(|s| AckState::parse(s)).collect()
     }
+
+    /// The publisher's read (E3): up to `limit` unpublished outbox
+    /// rows, oldest first — the drain order is the source's emit
+    /// order, so a target's log sees one source's transitions in the
+    /// order they committed.
+    pub fn drain_outbox(&self, limit: usize) -> Result<Vec<OutboxRow>> {
+        self.drain_outbox_after(limit, None)
+    }
+
+    /// One bounded page of the unpublished scan, continuing strictly
+    /// AFTER `after` — a `(created_at, source_event_id)` keyset
+    /// cursor in drain order. Bounded sweeps page with this so a
+    /// full page of unpublishable rows can never starve the healthy
+    /// rows behind it: every sweep attempts each unpublished row
+    /// once and the next sweep revisits the failures from the head.
+    pub fn drain_outbox_after(
+        &self,
+        limit: usize,
+        after: Option<(&str, &str)>,
+    ) -> Result<Vec<OutboxRow>> {
+        let conn = self.p.conn();
+        let mut stmt = conn.prepare(
+            "SELECT source_event_id, target_brain, class, payload_json, created_at, \
+             published_event_id, published_at FROM bus_outbox \
+             WHERE published_event_id IS NULL \
+             AND (CAST(?1 AS TEXT) IS NULL OR (created_at, source_event_id) > (?1, ?2)) \
+             ORDER BY created_at ASC, source_event_id ASC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![after.map(|a| a.0), after.map(|a| a.1), limit as i64],
+            |r| {
+                let class: String = r.get(2)?;
+                Ok(OutboxRow {
+                    source_event_id: r.get(0)?,
+                    target_brain: r.get(1)?,
+                    class: EventClass::parse(&class).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?,
+                    payload_json: r.get(3)?,
+                    created_at: r.get(4)?,
+                    published_event_id: r.get(5)?,
+                    published_at: r.get(6)?,
+                })
+            },
+        )?;
+        rows.map(|r| Ok(r?)).collect()
+    }
+
+    /// Stamp one outbox row published — a compare-and-swap on
+    /// `published_event_id IS NULL`, so the stamp lands exactly once
+    /// and a racing or re-driven publisher is a no-op (`false`),
+    /// never a re-mark under a second event id. A crash between the
+    /// target [`Bus::append`] and this stamp is the benign window:
+    /// the row stays unpublished, the next drain re-appends, and the
+    /// append's `source_event_id` dedupe returns the original event.
+    pub fn mark_published(&self, source_event_id: &str, published_event_id: &str) -> Result<bool> {
+        let published_event_id = canonical_event_id(published_event_id)?;
+        self.p.check_writable()?;
+        let conn = self.p.conn();
+        let n = conn.execute(
+            "UPDATE bus_outbox SET published_event_id = ?2, published_at = ?3 \
+             WHERE source_event_id = ?1 AND published_event_id IS NULL",
+            params![source_event_id, published_event_id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The unpublished backlog, for the publisher's loud report:
+    /// `(count, oldest created_at)`. Rows are never dropped for
+    /// being unpublishable — this is how they stay counted.
+    pub fn outbox_backlog(&self) -> Result<(usize, Option<String>)> {
+        let conn = self.p.conn();
+        let (count, oldest): (i64, Option<String>) = conn.query_row(
+            "SELECT COUNT(*), MIN(created_at) FROM bus_outbox \
+             WHERE published_event_id IS NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((count as usize, oldest))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::NewItem;
+    use crate::ledger::{ItemUpdate, NewItem};
     use crate::partition::Manifest;
     use crate::{schema, Pointer};
     use brain_core::{BrainName, HostOrigin};
@@ -1660,7 +1970,7 @@ mod tests {
 
     // (e) a v3 partition migrates to v4 on open, item intact, bus empty.
     #[test]
-    fn v3_partition_migrates_to_v4_on_open() {
+    fn v3_partition_migrates_to_current_on_open() {
         let (dir, p) = partition();
         let path = dir.path().join("space");
         let item = p
@@ -1693,7 +2003,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, schema::STATE_SCHEMA_VERSION);
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         // The manifest self-description migrates in the same transaction:
         // fresh and upgraded partitions answer schema version alike.
         let manifest_version: String = p
@@ -1704,7 +2014,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(manifest_version, "4");
+        assert_eq!(manifest_version, "5");
         assert_eq!(p.ledger().get(item.id).unwrap().item.title, "survives");
         assert_eq!(p.bus().count().unwrap(), 0);
         assert_eq!(p.bus().head_seq().unwrap(), 0);
@@ -4697,5 +5007,346 @@ mod tests {
             .ack_presented(&restored, &[ids[0]], &other_agent)
             .unwrap_err();
         assert!(matches!(err, StoreError::AckRefused(_)), "{err}");
+    }
+
+    // ── E3 transactional outbox (item 26) ───────────────────────────────
+
+    const S1: &str = "01M8E3000000000000000000S1";
+    const S2: &str = "01M8E3000000000000000000S2";
+
+    fn emit(src: &str, target: &str) -> OutboxEmit {
+        let mut e = OutboxEmit::new(src, target, EventClass::Completion, "plan transition");
+        e.tags = vec!["topic/build".into()];
+        e.data = serde_json::json!({"transition": "status_done", "actor": "test"});
+        e
+    }
+
+    // (E3-a, store half) a ledger add and its outbox row commit in ONE
+    // tx; drain reads it unpublished; mark_published is a one-shot CAS.
+    #[test]
+    fn ledger_add_emit_drains_and_marks_exactly_once() {
+        let (_d, p) = partition();
+        let item = p
+            .ledger()
+            .add(
+                &NewItem {
+                    item_type: "delegation".into(),
+                    title: "do the thing".into(),
+                    emit: Some(emit(S1, "space")),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.source_event_id, S1);
+        assert_eq!(row.target_brain, "space");
+        assert_eq!(row.class, EventClass::Completion);
+        assert!(row.published_event_id.is_none() && row.published_at.is_none());
+        let payload: serde_json::Value = serde_json::from_str(&row.payload_json).unwrap();
+        assert_eq!(payload["body"], "plan transition");
+        assert_eq!(payload["tags"], serde_json::json!(["topic/build"]));
+        // The store fills the item identity it assigns inside the tx.
+        assert_eq!(payload["item_id"], item.id);
+        assert_eq!(payload["data"]["transition"], "status_done");
+        assert_eq!(p.bus().outbox_backlog().unwrap().0, 1);
+
+        assert!(p.bus().mark_published(S1, E1).unwrap(), "first CAS wins");
+        assert!(
+            !p.bus().mark_published(S1, E2).unwrap(),
+            "second CAS is a no-op, never a re-mark"
+        );
+        assert!(p.bus().drain_outbox(10).unwrap().is_empty());
+        assert_eq!(p.bus().outbox_backlog().unwrap(), (0, None));
+        // No emit on an ordinary add: byte-identical legacy behavior.
+        p.ledger()
+            .add(
+                &NewItem {
+                    item_type: "task".into(),
+                    title: "plain".into(),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .unwrap();
+        assert!(p.bus().drain_outbox(10).unwrap().is_empty());
+    }
+
+    // (E3-c) a rolled-back update (CAS failure) leaves NO outbox row;
+    // an emit rides only a REAL status transition, never a same-status
+    // rewrite.
+    #[test]
+    fn ledger_update_emit_only_on_real_transition_and_never_on_rollback() {
+        let (_d, p) = partition();
+        let item = p
+            .ledger()
+            .add(
+                &NewItem {
+                    item_type: "task".into(),
+                    title: "t".into(),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .unwrap();
+
+        // CAS failure: the whole tx rolls back, emit included.
+        let err = p
+            .ledger()
+            .update(
+                item.id,
+                &ItemUpdate {
+                    status: Some("done".into()),
+                    expect_status: Some("in_progress".into()),
+                    emit: Some(emit(S1, "space")),
+                    actor: "test".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::StatusConflict { .. }), "{err}");
+        assert!(
+            p.bus().drain_outbox(10).unwrap().is_empty(),
+            "rollback emits nothing"
+        );
+        assert_eq!(p.ledger().get(item.id).unwrap().item.status, "open");
+
+        // The real transition emits exactly one row.
+        p.ledger()
+            .update(
+                item.id,
+                &ItemUpdate {
+                    status: Some("done".into()),
+                    expect_status: Some("open".into()),
+                    emit: Some(emit(S1, "space")),
+                    actor: "test".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        let payload: serde_json::Value = serde_json::from_str(&rows[0].payload_json).unwrap();
+        assert_eq!(payload["item_id"], item.id);
+
+        // done -> done is not a transition: no second row, even with a
+        // fresh source_event_id supplied.
+        p.ledger()
+            .update(
+                item.id,
+                &ItemUpdate {
+                    status: Some("done".into()),
+                    emit: Some(emit(S2, "space")),
+                    actor: "test".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(p.bus().drain_outbox(10).unwrap().len(), 1);
+    }
+
+    // A malformed emit refuses BEFORE the source mutation lands: the
+    // item is not created and no outbox row exists.
+    #[test]
+    fn malformed_emit_refuses_before_any_mutation() {
+        let (_d, p) = partition();
+        for bad in [
+            emit("not-a-ulid", "space"),
+            emit(S1, "Not A Brain"),
+            OutboxEmit::new(S1, "space", EventClass::Completion, ""),
+            OutboxEmit::new(
+                S1,
+                "space",
+                EventClass::Completion,
+                "x".repeat(EVENT_BODY_MAX + 1),
+            ),
+        ] {
+            let before = p.ledger().count().unwrap();
+            assert!(p
+                .ledger()
+                .add(
+                    &NewItem {
+                        item_type: "delegation".into(),
+                        title: "t".into(),
+                        emit: Some(bad),
+                        ..Default::default()
+                    },
+                    "test",
+                )
+                .is_err());
+            assert_eq!(p.ledger().count().unwrap(), before);
+            assert!(p.bus().drain_outbox(10).unwrap().is_empty());
+        }
+    }
+
+    // (E3 review F3) the ledger resolves the emit's data INSIDE its
+    // transaction: a delegation creation prepared before its id
+    // exists still names the assigned item (cross-brain pointer),
+    // the request-time actor, and the title; a status-only update
+    // carries the STORED title, never the caller's empty default.
+    #[test]
+    fn ledger_resolves_item_ref_actor_and_title_in_tx() {
+        let (_d, p) = partition();
+        let mut e = emit(S1, "space");
+        e.data = serde_json::json!({
+            "transition": "delegation_created", "actor": "stale",
+            "title": "", "item_ref": null, "item_id": null
+        });
+        let item = p
+            .ledger()
+            .add(
+                &NewItem {
+                    item_type: "delegation".into(),
+                    title: "hand off the thing".into(),
+                    emit: Some(e),
+                    ..Default::default()
+                },
+                "writer-actor",
+            )
+            .unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&rows[0].payload_json).unwrap();
+        assert_eq!(payload["data"]["item_id"], item.id);
+        assert_eq!(
+            payload["data"]["item_ref"],
+            format!("space:items:{}", item.id)
+        );
+        assert_eq!(payload["data"]["actor"], "writer-actor");
+        assert_eq!(payload["data"]["title"], "hand off the thing");
+
+        let mut e = emit(S2, "space");
+        e.data = serde_json::json!({
+            "transition": "status_done", "actor": "stale", "title": ""
+        });
+        p.ledger()
+            .update(
+                item.id,
+                &ItemUpdate {
+                    status: Some("done".into()),
+                    emit: Some(e),
+                    actor: "finisher".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        let done = rows
+            .iter()
+            .find(|r| r.source_event_id == S2)
+            .expect("status transition emitted");
+        let payload: serde_json::Value = serde_json::from_str(&done.payload_json).unwrap();
+        assert_eq!(payload["data"]["actor"], "finisher");
+        assert_eq!(payload["data"]["title"], "hand off the thing");
+        assert_eq!(
+            payload["data"]["item_ref"],
+            format!("space:items:{}", item.id)
+        );
+    }
+
+    // (E3 review F2) keyset continuation: pages advance strictly
+    // past attempted rows, so a healthy row behind a full page of
+    // failures is reachable in the same sweep.
+    #[test]
+    fn drain_outbox_after_pages_past_every_row() {
+        let (_d, p) = partition();
+        let ids: Vec<String> = (1..=5u128)
+            .map(|i| ulid::Ulid::from(i).to_string())
+            .collect();
+        for id in &ids {
+            p.ledger()
+                .add(
+                    &NewItem {
+                        item_type: "delegation".into(),
+                        title: "t".into(),
+                        emit: Some(emit(id, "space")),
+                        ..Default::default()
+                    },
+                    "test",
+                )
+                .unwrap();
+        }
+        let mut seen: Vec<String> = Vec::new();
+        let mut after: Option<(String, String)> = None;
+        loop {
+            let page = p
+                .bus()
+                .drain_outbox_after(2, after.as_ref().map(|a| (a.0.as_str(), a.1.as_str())))
+                .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            after = page
+                .last()
+                .map(|r| (r.created_at.clone(), r.source_event_id.clone()));
+            seen.extend(page.iter().map(|r| r.source_event_id.clone()));
+        }
+        assert_eq!(seen, ids, "every row reached once, in drain order");
+    }
+
+    // (E3 review F2/F3) the unpublished scan is indexed and the
+    // target-body encoding round-trips its data footer.
+    #[test]
+    fn outbox_scan_indexed_and_body_encoding_round_trips() {
+        let (_d, p) = partition();
+        let conn = p.conn();
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT source_event_id FROM bus_outbox \
+                 WHERE published_event_id IS NULL \
+                 ORDER BY created_at ASC, source_event_id ASC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap();
+        // EXPLAIN returns several rows; query_row reads the first —
+        // assert on the full text instead.
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT source_event_id FROM bus_outbox \
+                 WHERE published_event_id IS NULL \
+                 ORDER BY created_at ASC, source_event_id ASC LIMIT 1",
+            )
+            .unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("idx_bus_outbox_unpublished")),
+            "{plan} / {rows:?}"
+        );
+        drop(stmt);
+        drop(conn);
+
+        let data = serde_json::json!({"item_ref": "a/b:items:7", "actor": "w"});
+        let body = encode_outbox_body("plan item done", &data);
+        assert_eq!(parse_outbox_data(&body), Some(data));
+        assert_eq!(
+            encode_outbox_body("plain", &serde_json::json!({})),
+            "plain",
+            "empty data carries no footer"
+        );
+        assert_eq!(parse_outbox_data("plain"), None);
+    }
+
+    // The knowledge side's stable identity: ULID(version_id),
+    // deterministic — a ULID version id is itself; any other spelling
+    // still derives one stable ULID, never a fresh random one.
+    #[test]
+    fn version_source_event_id_is_deterministic() {
+        assert_eq!(source_event_id_for_version(S1), S1);
+        assert_eq!(
+            source_event_id_for_version(&S1.to_lowercase()),
+            S1,
+            "case variants collapse to the canonical ULID"
+        );
+        let a = source_event_id_for_version("v1");
+        assert_eq!(a, source_event_id_for_version("v1"));
+        assert_ne!(a, source_event_id_for_version("v2"));
+        assert!(a.parse::<ulid::Ulid>().is_ok(), "{a} is a ULID");
     }
 }

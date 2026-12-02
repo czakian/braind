@@ -99,6 +99,7 @@ has_cmd "/tools/keep.sh"; check "unrelated hook kept" $?
 has_cmd "/old/checkout/"; [[ $? -ne 0 ]]; check "stale exact managed entries replaced" $?
 [[ $(managed_count braind-session-start.sh) == 1 ]]; check "exactly one managed SessionStart installed" $?
 [[ $(managed_count braind-stop-sweep.sh) == 1 ]]; check "exactly one managed Stop installed (item 29 shipped)" $?
+[[ $(managed_count braind-bus-pointer.sh) == 1 ]]; check "exactly one managed bus-pointer SessionStart installed (next item 48)" $?
 [[ $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(list(d["braind-stop-sweep"]))' "$HOOKS_FILE") == "['Stop']" ]]; check "Stop entry under braind-stop-sweep/Stop" $?
 group_eq "$HOOKS_FILE" "cad-mcp" "$TMP/seed.json"; check "cad-mcp group value-equal" $?
 group_eq "$HOOKS_FILE" "eng-guard-pre-tool" "$TMP/seed.json"; check "eng-guard-pre-tool value-equal" $?
@@ -146,7 +147,7 @@ AGY_CONFIG_DIR="$FRESH" AGY_SKILLS_DIR="$FRESH/skills" bash "$INSTALL" --dry-run
 
 # Selective uninstall: managed gone, every foreign entry intact, skills kept
 bash "$INSTALL" --uninstall-hooks >"$TMP/run5.log" 2>&1; check "--uninstall-hooks exits 0" $?
-[[ $(managed_count braind-session-start.sh) == 0 && $(managed_count braind-stop-sweep.sh) == 0 ]]; check "uninstall removed every managed entry" $?
+[[ $(managed_count braind-session-start.sh) == 0 && $(managed_count braind-stop-sweep.sh) == 0 && $(managed_count braind-bus-pointer.sh) == 0 ]]; check "uninstall removed every managed entry" $?
 FOREIGN_KEPT=0; for n in user-audit.sh my-wrapper --extra /tools/keep.sh /tools/mine.sh eng-guard-pre-tool.sh eng-guard-session-hint.sh /opt/cad-mcp/guard.sh; do has_cmd "$n" && FOREIGN_KEPT=$((FOREIGN_KEPT+1)); done
 [[ "$FOREIGN_KEPT" == 8 ]]; check "uninstall keeps all 8 foreign commands ($FOREIGN_KEPT)" $?
 group_eq "$HOOKS_FILE" "cad-mcp" "$TMP/seed.json"; check "cad-mcp still value-equal after uninstall" $?
@@ -156,7 +157,7 @@ group_eq "$HOOKS_FILE" "cad-mcp" "$TMP/seed.json"; check "cad-mcp still value-eq
 # Fresh install (no hooks.json): both managed entries land
 rm -f "$HOOKS_FILE" "$BAK"
 bash "$INSTALL" --hooks >"$TMP/run6.log" 2>&1; check "fresh --hooks install exits 0" $?
-[[ $(managed_count braind-session-start.sh) == 1 && $(managed_count braind-stop-sweep.sh) == 1 ]]; check "fresh install lands SessionStart + Stop" $?
+[[ $(managed_count braind-session-start.sh) == 1 && $(managed_count braind-stop-sweep.sh) == 1 && $(managed_count braind-bus-pointer.sh) == 1 ]]; check "fresh install lands SessionStart (S1 + bus pointer) + Stop" $?
 
 # Malformed hooks.json: fail loudly, file unchanged
 printf 'not json\n' > "$HOOKS_FILE"; BAD_SUM=$(md5sum "$HOOKS_FILE" | cut -d' ' -f1)
@@ -197,7 +198,7 @@ PIDS=(); for i in 1 2 3 4; do bash "$INSTALL" --hooks >"$TMP/conc$i.log" 2>&1 & 
 CONC_OK=0; for p in "${PIDS[@]}"; do wait "$p" || CONC_OK=1; done
 check "4 concurrent installs all exit 0" $CONC_OK
 python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$HOOKS_FILE"; check "hooks.json valid after concurrent installs" $?
-[[ $(managed_count braind-session-start.sh) == 1 && $(managed_count braind-stop-sweep.sh) == 1 ]]; check "exactly one managed entry each after concurrency" $?
+[[ $(managed_count braind-session-start.sh) == 1 && $(managed_count braind-stop-sweep.sh) == 1 && $(managed_count braind-bus-pointer.sh) == 1 ]]; check "exactly one managed entry each after concurrency" $?
 [[ $(md5sum "$BAK" | cut -d' ' -f1) == "$CONC_SEED" ]]; check "concurrent first installs preserve ORIGINAL backup bytes" $?
 
 # Shell-quoting: install from a checkout path with space, $ and quote;

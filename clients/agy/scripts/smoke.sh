@@ -196,6 +196,19 @@ else
 fi
 # --- /item29 ---
 
+# --- next item 48 (P5): S1 bus seam-pointer hook contract tests ---
+if [[ -f "$ROOT/hooks/tests/test_bus_pointer.sh" ]]; then
+  if bus_test_out=$(bash "$ROOT/hooks/tests/test_bus_pointer.sh" 2>&1); then
+    ok "hooks/tests/test_bus_pointer.sh"
+  else
+    fail "hooks/tests/test_bus_pointer.sh"
+    printf '%s\n' "$bus_test_out" >&2
+  fi
+else
+  fail "missing hooks/tests/test_bus_pointer.sh"
+fi
+# --- /next item 48 ---
+
 # Item-7 draft stanzas (docs/*.draft.md): canonical markers, scratch only.
 if bash "$ROOT/../stanzas/test_stanzas.sh" >/dev/null 2>&1; then
   ok "stanzas/test_stanzas.sh (item-7 draft markers)"

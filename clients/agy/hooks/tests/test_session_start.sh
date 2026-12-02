@@ -183,7 +183,7 @@ if set(grp)!=want: bad.append("events="+",".join(sorted(grp)))
 for ev in want & set(grp):
     if not any("braind-session-start.sh" in x.get("command","") and "$BRAIND_REPO" in x.get("command","") and x.get("type")=="command" for x in grp[ev]):
         bad.append(ev)
-extra=[k for k in h if k not in {"braind-session-start","braind-stop-sweep"}]
+extra=[k for k in h if k not in {"braind-session-start","braind-stop-sweep","braind-bus-pointer"}]
 if extra: bad.append("extra="+",".join(extra))
 print("ALLWIRED" if not bad else "MISSING:"+",".join(bad))
 PY

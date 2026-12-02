@@ -37,8 +37,18 @@ Claude Code to it and carries the nine user-facing skills.
   `.claude/settings.json` (`hooks/hooks.json` wires nothing):
   `rustfmt-on-write.sh`, `codex-review-on-commit.sh`,
   `codex-plan-adversarial-review.sh` (need the codex plugin; fail open),
-  and `braind-dispatch-guard.sh` (an advisory nudge when a dispatch in a
-  brain-enabled repo carries no braind contract).
+  and the item-15 dispatch seam (advisory only, brain-enabled repos,
+  contract-tested via scratch-installed copies in
+  `hooks/tests/test_dispatch_hooks.sh`; live wiring is gated on
+  item 14): `braind-dispatch-guard.sh` (`PreToolUse` `Agent|Task` —
+  verifies brain+item, persona and explicit brains are carried and
+  names what is missing, braind-agent types included),
+  `braind-planning-exit.sh` (`PreToolUse` `ExitPlanMode` — injects the
+  braind-flow checklist when the plan lacks it; never a
+  permissionDecision, so the native plan-approval prompt is
+  preserved) and `braind-dispatch-return.sh` (`PostToolUse`
+  `Agent|Task` — flags an executor return with no braind refs and no
+  explicit nothing-durable/read-only result).
 
 Tool names depend on who registers the server: `mcp__brains__<verb>` for a
 user-scope registration, `mcp__plugin_braind_brains__<verb>` when this

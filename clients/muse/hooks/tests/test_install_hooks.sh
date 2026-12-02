@@ -77,7 +77,7 @@ bash "$INSTALL" --uninstall-hooks >"$TMP/run6.log" 2>&1; check "--uninstall-hook
 EXACT_LEFT=$(python3 - "$SETTINGS" <<'PY'
 import json,os,shlex,sys
 s=json.load(open(sys.argv[1]))
-managed={"braind-session-start.sh","braind-stop-sweep.sh","braind-compact-observe.sh","braind-dispatch-guard.sh","rustfmt-on-write.sh"}
+managed={"braind-session-start.sh","braind-stop-sweep.sh","braind-compact-observe.sh","braind-dispatch-guard.sh","braind-dispatch-return.sh","rustfmt-on-write.sh"}
 left=0
 for gs in (s.get("hooks") or {}).values():
     for g in gs:

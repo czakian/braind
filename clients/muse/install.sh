@@ -81,7 +81,7 @@ import fcntl, json, os, shlex, sys, tempfile
 mode, snippet_path, settings_path, repo, with_rustfmt = sys.argv[1:6]
 MANAGED = {"braind-session-start.sh", "braind-stop-sweep.sh",
            "braind-compact-observe.sh", "braind-dispatch-guard.sh",
-           "rustfmt-on-write.sh"}
+           "braind-dispatch-return.sh", "rustfmt-on-write.sh"}
 MANAGED_TAIL = ["clients", "muse", "hooks", "scripts"]
 
 def is_managed(command):
@@ -134,8 +134,6 @@ def merged_settings(raw):
         with open(snippet_path, encoding="utf-8") as f:
             snippet = json.load(f)["hooks"]
         for event, groups in snippet.items():
-            if event == "PostToolUse" and with_rustfmt != "1":
-                continue  # rustfmt is a separate opt-in, never rides --hooks
             built = []
             for grp in groups:
                 hooks_out = []
@@ -153,10 +151,18 @@ def merged_settings(raw):
                             or rel.split("/")[-1:] == [] \
                             or rel.split("/")[-1] not in MANAGED:
                         raise SystemExit(f"hooks.json: unresolvable command {h.get('command')!r}")
+                    # rustfmt is a separate opt-in, never rides --hooks:
+                    # skip that one hook, not its whole event (item 15
+                    # puts the dispatch return-check on PostToolUse too).
+                    if rel.split("/")[-1] == "rustfmt-on-write.sh" \
+                            and with_rustfmt != "1":
+                        continue
                     absolute = os.path.join(repo, rel)
                     hooks_out.append({**h, "command": shlex.quote(absolute)})
-                built.append({**grp, "hooks": hooks_out})
-            stripped[event] = stripped.get(event, []) + built
+                if hooks_out:
+                    built.append({**grp, "hooks": hooks_out})
+            if built:
+                stripped[event] = stripped.get(event, []) + built
     settings["hooks"] = stripped
     return settings, stripped
 

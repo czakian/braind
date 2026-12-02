@@ -136,9 +136,18 @@ Code plugin.
   `braind-compact-observe.sh` (Pre/PostCompact are observe-only on this
   build, so it only appends a counter line to
   `$BRAIND_HOME/hooks/counters.jsonl`). Dev tooling: `rustfmt-on-write.sh`
-  (`PostToolUse` carries `tool_input.path`) and
-  `braind-dispatch-guard.sh` (advisory only; `PreToolUse` fires on
-  `subagent_spawn`). Muse reads hooks from its settings;
+  (`PostToolUse` carries `tool_input.path`), `braind-dispatch-guard.sh`
+  (advisory only; `PreToolUse` on the narrow `subagent_spawn` matcher —
+  item 15: verifies brain+item, persona and explicit brains are carried
+  and names what is missing; Muse has no planning-exit event, so its
+  text is the S5 fallback and carries the pre-exit sweep /
+  refs-or-nothing-durable return line) and `braind-dispatch-return.sh`
+  (`PostToolUse` on `subagent_spawn`: flags an executor return with no
+  braind refs and no explicit nothing-durable/read-only result;
+  contract-tested via scratch-installed copies in
+  `hooks/tests/test_dispatch_hooks.sh`, model visibility on that
+  matcher not fired-proven; live `--hooks` install of the item-15 seam
+  is gated on item 14). Muse reads hooks from its settings;
   `clients/muse/install.sh --hooks` merges `hooks/hooks.json` into
   `~/.config/muse/settings.json` (exact managed identities only,
   shell-quoted paths, atomic write under Muse's own settings flock

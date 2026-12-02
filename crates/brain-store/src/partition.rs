@@ -3185,7 +3185,7 @@ mod tests {
         let raw = Connection::open(path.join(STATE_DB)).unwrap();
         raw.execute_batch(
             "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks;
-             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers;
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins;
              DROP TABLE link_index;
              CREATE TABLE link_index (from_entity TEXT NOT NULL, rel TEXT NOT NULL,
                to_ref TEXT NOT NULL, PRIMARY KEY (from_entity, rel, to_ref));

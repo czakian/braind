@@ -12,7 +12,7 @@ use crate::error::{Result, StoreError};
 /// Bumped whenever the DDL changes. Pre-launch there is no migration:
 /// an owned partition behind this version is refused (SchemaBehind) and
 /// recreated, never silently reinterpreted.
-pub const STATE_SCHEMA_VERSION: i32 = 6;
+pub const STATE_SCHEMA_VERSION: i32 = 7;
 pub const CATALOG_SCHEMA_VERSION: i32 = 2;
 
 /// SQLite `application_id` magics: ownership markers checked read-only
@@ -53,6 +53,12 @@ const STATE_MIGRATIONS: &[Option<&str>] = &[
     // the widened status CHECK ('awaiting_review') by table rebuild,
     // plus the checklist and blocker tables.
     Some(DOCKET_DDL),
+    // v6 → v7 (M2 pin-as-decision): the crash-pairing row that binds
+    // one bus event to the ONE decision record minted from it. (The
+    // M2 spec called this step "v6, sequenced after D1 v5", written
+    // before D1's docket took v6; v7 is simply "after v6" — the
+    // stepwise stack is what the migration tests assert.)
+    Some(PINS_DDL),
 ];
 const CATALOG_MIGRATIONS: &[Option<&str>] = &[None];
 
@@ -224,6 +230,26 @@ CREATE TABLE main.item_blockers (
   event_id TEXT NOT NULL,
   resolved INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (item_id, event_id)
+);
+"#;
+
+/// Pin-as-decision (state schema v7, M2): the durable pairing
+/// between a bus event and the ONE decision record a pin mints from
+/// it. The row is written BEFORE the knowledge publish, carrying the
+/// pre-minted `decision_entity`: a crash in between leaves a
+/// discoverable half-pin that a pin retry completes with that same
+/// entity — never a second decision. There is deliberately no
+/// unpin: a decision later forgotten by the ordinary verbs leaves
+/// its pin row dangling, and following it fails LOUDLY (accepted v1
+/// limit). One text serves fresh init and the v6→v7 step, like
+/// `BUS_DDL`; `main`-qualified for the same TEMP-shadow reason.
+const PINS_DDL: &str = r#"
+CREATE TABLE main.bus_pins (
+  event_id        TEXT PRIMARY KEY,
+  decision_brain  TEXT NOT NULL,
+  decision_entity TEXT NOT NULL,
+  pinned_by       TEXT,
+  at              TEXT NOT NULL
 );
 "#;
 
@@ -444,7 +470,7 @@ struct DbSpec {
 }
 
 const STATE_SPEC: DbSpec = DbSpec {
-    ddl: &[STATE_DDL, BUS_DDL, OUTBOX_INDEX_DDL, DOCKET_DDL],
+    ddl: &[STATE_DDL, BUS_DDL, OUTBOX_INDEX_DDL, DOCKET_DDL, PINS_DDL],
     migrations: STATE_MIGRATIONS,
     supported: STATE_SCHEMA_VERSION,
     app_id: STATE_APP_ID,
@@ -697,7 +723,9 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(bus, 6);
+        // bus_events, _archive, _event_tags, _acks, _outbox,
+        // _legacy_keys (v4) + bus_pins (v7, M2).
+        assert_eq!(bus, 7);
     }
 
     // Fresh-review (1): a borrowed connection carrying TEMP tables
@@ -1026,5 +1054,55 @@ mod tests {
                 []
             )
             .is_err());
+        // The same open also walks v6 → v7: pins arrive empty.
+        assert_eq!(count("SELECT COUNT(*) FROM bus_pins"), 0);
+    }
+
+    // M2 (item 41): a genuine v6 database (docket shape, no pins)
+    // migrates to current with pins empty and rows intact. (The M2
+    // spec's "(e) v5->v6 fixture" was written before D1 took v6;
+    // this is that fixture at the actual step.)
+    #[test]
+    fn genuine_v6_migrates_to_pins_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(STATE_DDL).unwrap();
+        conn.execute_batch(BUS_DDL).unwrap();
+        conn.execute_batch(OUTBOX_INDEX_DDL).unwrap();
+        conn.execute_batch(DOCKET_DDL).unwrap();
+        conn.pragma_update(None, "application_id", STATE_APP_ID)
+            .unwrap();
+        conn.pragma_update(None, "user_version", 6).unwrap();
+        conn.execute_batch(
+            "INSERT INTO manifest (key, value) VALUES ('schema_version', '6');
+             INSERT INTO items (id, item_type, title, status, created_at, updated_at)
+               VALUES (1, 'task', 'survives', 'open', '2026-01-01', '2026-01-01');
+             INSERT INTO bus_events (event_id, class, item_id, body, created_at)
+               VALUES ('01M8DEVENT00000000000001', 'blocker', 1, 'stuck', '2026-01-01');
+             INSERT INTO item_blockers (item_id, event_id, resolved)
+               VALUES (1, '01M8DEVENT00000000000001', 0);",
+        )
+        .unwrap();
+        let path_s = path.to_string_lossy().into_owned();
+        check_state(&conn, &path_s).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 7);
+        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(
+            count("SELECT COUNT(*) FROM bus_pins"),
+            0,
+            "pins arrive empty"
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM items"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM bus_events"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM item_blockers"), 1);
+        let manifest: String = conn
+            .query_row(
+                "SELECT value FROM manifest WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(manifest, "7", "manifest migrates with user_version");
     }
 }

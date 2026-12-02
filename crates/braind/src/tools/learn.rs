@@ -147,7 +147,7 @@ pub(super) async fn title_holder(brain: &OpenBrain, title: &str) -> Result<Optio
 /// The duplicate-title refusal names the record that holds the title, so
 /// the caller can relearn it without searching for it (`(ref: …)` is a
 /// stable shape: `corpus import --update` reads it).
-fn title_taken(title: &str, brain: &BrainName, entity: &str) -> ToolError {
+pub(super) fn title_taken(title: &str, brain: &BrainName, entity: &str) -> ToolError {
     refuse(format!(
         "a current record titled {title:?} already exists in {brain:?} (ref: {}) — relearn it instead",
         record_ref(brain, entity)
@@ -183,39 +183,97 @@ pub async fn learn(state: &AppState, session_id: &str, args: Value) -> Result<Va
     // passed is still live when the version publishes.
     resolve_record_evidence(state, &mut evidence, &verdict.record_pointers).await?;
 
-    let embedded = embed_chunks(state, &a.title, &a.body, kind).await?;
     let entity_id = ulid::Ulid::new().to_string();
+    let (rev, version_id) = publish_new_record(
+        state,
+        session_id,
+        &session,
+        &brain,
+        NewRecord {
+            entity_id: entity_id.clone(),
+            title: a.title.clone(),
+            body: a.body.clone(),
+            kind,
+            kind_name: a.kind.clone(),
+            tier: tier.to_string(),
+            topics: a.topics.clone(),
+            tags: a.tags.clone(),
+            confidence: a.confidence.unwrap_or(0.7).clamp(0.0, 1.0),
+            needs_evidence: verdict.needs_evidence,
+            evidence,
+            links,
+            query,
+        },
+    )
+    .await?;
+    Ok(json!({
+        "ref": record_ref(&brain_name, &entity_id),
+        "rev": rev,
+        "version_id": version_id,
+    }))
+}
+
+/// Everything a brand-new record (version 1 of a new entity) is,
+/// minus the ids and stamps the publish itself derives. The one
+/// construction shared by the `learn` verb and pin-as-decision
+/// (M2): callers own their gates (title, standards, citation
+/// resolution, and — for a pin — the pre-minted `entity_id` already
+/// paired in `bus_pins`), this fn owns chunk/embed/publish and
+/// nothing else, so the two paths can never drift.
+pub(crate) struct NewRecord {
+    pub entity_id: String,
+    pub title: String,
+    pub body: String,
+    pub kind: Kind,
+    pub kind_name: String,
+    pub tier: String,
+    pub topics: Vec<String>,
+    pub tags: Vec<String>,
+    pub confidence: f32,
+    pub needs_evidence: bool,
+    pub evidence: Vec<brain_core::record::Evidence>,
+    pub links: Vec<(String, String)>,
+    pub query: Option<String>,
+}
+
+/// Publish one [`NewRecord`] into `brain`: embed, build the row +
+/// chunk rows, `brain_store::publish`. Returns `(rev, version_id)`.
+/// The caller holds the brain's write lock and passes ONE
+/// request-time session snapshot: the origin stamp is THAT writer,
+/// never a re-read after the lock / embedding, where an expiry or
+/// refresh could have lost or swapped the writer.
+pub(crate) async fn publish_new_record(
+    state: &AppState,
+    session_id: &str,
+    session: &Session,
+    brain: &OpenBrain,
+    new: NewRecord,
+) -> Result<(i64, String)> {
+    let embedded = embed_chunks(state, &new.title, &new.body, new.kind).await?;
     let version_id = ulid::Ulid::new().to_string();
     let record = RecordRow {
-        entity_id: entity_id.clone(),
+        entity_id: new.entity_id,
         version_id: version_id.clone(),
         rev: 0,
         created_at: now_ts(),
-        kind: a.kind.clone(),
-        tier: tier.to_string(),
-        title: a.title.clone(),
-        body: a.body.clone(),
-        topics: a.topics.clone(),
-        tags: a.tags.clone(),
-        confidence: a.confidence.unwrap_or(0.7).clamp(0.0, 1.0),
-        needs_evidence: verdict.needs_evidence,
-        evidence: serde_json::to_string(&evidence).map_err(|e| refuse(e.to_string()))?,
-        links,
-        // The request-time snapshot from above — never a re-read after
-        // the write lock / embedding, where an expiry or refresh could
-        // have lost or swapped the writer this target was resolved for.
-        origin: origin_json(state, session_id, &session),
+        kind: new.kind_name,
+        tier: new.tier,
+        title: new.title,
+        body: new.body,
+        topics: new.topics,
+        tags: new.tags,
+        confidence: new.confidence,
+        needs_evidence: new.needs_evidence,
+        evidence: serde_json::to_string(&new.evidence).map_err(|e| refuse(e.to_string()))?,
+        links: new.links,
+        origin: origin_json(state, session_id, session),
         tombstone: false,
         reason: None,
-        query,
+        query: new.query,
     };
     let chunks = build_chunk_rows(&record, embedded);
     let meta = brain_store::publish(&brain.partition, &brain.knowledge, record, chunks).await?;
-    Ok(json!({
-        "ref": record_ref(&brain_name, &entity_id),
-        "rev": meta.rev,
-        "version_id": version_id,
-    }))
+    Ok((meta.rev, version_id))
 }
 
 pub(crate) fn build_chunk_rows(record: &RecordRow, embedded: Vec<EmbeddedChunk>) -> Vec<ChunkRow> {

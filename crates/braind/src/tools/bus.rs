@@ -1,14 +1,22 @@
 //! bus — the event-bus write/pull surface (plan/braind-next item
-//! 40, M1; the ratified twelfth verb). Delivery semantics are E5's
-//! daemon API (`crate::bus`): `inbox` pages never advance the
-//! cursor, `ack` is the only advance, `read_ack` records read state
-//! without advancing, `digest` is the bounded unacked summary.
-//! This module is only the wire shape over that API plus the one
-//! write: `publish` appends a chat DIRECTLY into the target brain's
-//! own log under its write lock (chat is space-born; the outbox is
-//! for source transitions, E3). Other classes refuse in M1 naming
-//! the slice that owns them — blocker is M2, delegation is M3, and
-//! completion/presence_delta are daemon-emitted, never published.
+//! 40, M1; item 41, M2; the ratified twelfth verb). Delivery
+//! semantics are E5's daemon API (`crate::bus`): `inbox` pages
+//! never advance the cursor, `ack` is the only advance, `read_ack`
+//! records read state without advancing, `digest` is the bounded
+//! unacked summary. This module is the wire shape over that API
+//! plus the writes: `publish` appends DIRECTLY into the target
+//! brain's own log under its write lock (space-born classes; the
+//! outbox is for source transitions, E3) — chat, blocker (requires
+//! item_id; the store links its `item_blockers` row in the append
+//! transaction), and owner_question (requires a recipient: an
+//! agent_id or the literal addressing label `owner`, pulled by
+//! owner-labeled sessions — pull-only, never pushed). An answer is
+//! a publish with `reply_to` set, its class echoing the parent's;
+//! `resolve` flips a blocker's gate row and threads a reply;
+//! `pin` promotes ONE event to ONE decision record in the same
+//! space brain, crash-paired through `bus_pins`. Delegation is M3,
+//! and completion/presence_delta are daemon-emitted, never
+//! published.
 //!
 //! A publish `request_id` dedupes through the T2b durable receipts
 //! (item 28) — the same store the gRPC envelope wraps dispatch
@@ -28,7 +36,7 @@ use crate::bus::{BusError, EventSource, InboxDigest, InboxItem};
 pub(super) fn tools() -> Vec<Tool> {
     vec![tool!(
         "bus",
-        "The event bus: publish a chat event into a brain's log (chat only in this slice; blocker arrives in a later slice), delegate work (creates a docket item + an addressed delegation event; claim/propose/accept it via plan, and the delegator is sent exactly one completion), pull your session's unacked inbox (a page never advances the replay cursor), ack event_ids to advance it, read_ack to mark read without advancing, and digest for the bounded unacked summary. publish takes an optional request_id: a retry with the same id and payload replays the original ref — one event. Events are space-owned rows: a bundle brain refuses, publish to its space (a plain brain is its own space). The sender is stamped from session registration (null when unregistered); recipient_agent_id is routing, not confidentiality.",
+        "The event bus: publish into a brain's log (chat; blocker — requires item_id and links the item's gate row in the same action; owner_question — requires recipient_agent_id, an agent_id or the literal 'owner' label pulled by owner-labeled sessions), delegate work (creates a docket item + an addressed delegation event; claim/propose/accept it via plan, and the delegator is sent exactly one completion), pull your session's unacked inbox (a page never advances the replay cursor), ack event_ids to advance it, read_ack to mark read without advancing, digest for the bounded unacked summary, resolve a blocker event (flips its gate row, threads a reply), and pin an event into exactly one decision record in the same space brain citing the event (a retry returns the original decision). An answer is publish with reply_to=<question event_id>; its class echoes the parent's. publish takes an optional request_id: a retry with the same id and payload replays the original ref — one event. Events are space-owned rows: a bundle brain refuses, publish/pin/delegate in its space (a plain brain is its own space). The sender is stamped from session registration (null when unregistered); recipient_agent_id is routing, not confidentiality.",
         BusArgs,
         bus
     )]
@@ -55,6 +63,10 @@ enum BusOp {
     /// Create a delegation: a docket item in the target brain plus
     /// its delegation-class event, appended last (M3, item 42).
     Delegate,
+    /// Resolve a blocker event: flip its item_blockers row + thread a reply.
+    Resolve,
+    /// Promote one event to exactly one decision record citing it.
+    Pin,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -63,14 +75,21 @@ struct BusArgs {
     /// The operation.
     op: BusOp,
     #[serde(default)]
-    /// publish: the brain whose log receives the event (its space).
+    /// publish / resolve / pin: the brain whose log holds the event (its space).
     brain: Option<String>,
     #[serde(default)]
-    /// publish: the event class — chat | blocker | owner_question | delegation | completion | presence_delta. Only chat publishes in this slice; blocker arrives in M2, delegation in M3.
+    /// publish: the event class — chat | blocker | owner_question | delegation | completion | presence_delta. Chat, blocker and owner_question publish; delegation arrives in M3.
     class: Option<String>,
     #[serde(default)]
-    /// publish: the event body (bounded by the bus body cap).
+    /// publish: the event body (bounded by the bus body cap). pin: the decision body (default: the event body). resolve: the reply body (default: 'resolved').
     body: Option<String>,
+    #[serde(default)]
+    /// resolve / pin: the one event id the op acts on.
+    event_id: Option<String>,
+    #[serde(default)]
+    /// pin: the decision title (default: the event body's first line).
+    /// delegate: the new docket item's title.
+    title: Option<String>,
     #[serde(default)]
     /// publish: brain/topic tags in the one subscription namespace.
     tags: Vec<String>,
@@ -102,9 +121,6 @@ struct BusArgs {
     #[serde(default)]
     /// delegate: the item (in this brain) this delegation hops from; the new item's hop_count is its + 1.
     from_item: Option<i64>,
-    #[serde(default)]
-    /// delegate: the new docket item's title.
-    title: Option<String>,
     #[serde(default)]
     /// delegate: the new docket item's description (the assignment text).
     description: Option<String>,
@@ -232,6 +248,8 @@ pub async fn bus(state: &AppState, session_id: &str, args: Value) -> Result<Valu
             let digest = state.digest(session_id).await.map_err(bus_err)?;
             Ok(digest_json(&digest))
         }
+        BusOp::Resolve => resolve(state, session_id, a).await,
+        BusOp::Pin => pin(state, session_id, a).await,
     }
 }
 
@@ -239,26 +257,24 @@ async fn publish(state: &AppState, session_id: &str, a: BusArgs) -> Result<Value
     let brain_name = need(a.brain.as_deref(), "brain")?;
     let class_name = need(a.class.as_deref(), "class")?;
     let body = need(a.body, "body")?;
-    // The class gate runs before any receipt or store write: an
-    // M2/M3 refusal never consumes the caller's request_id.
-    let class = StoreClass::parse(class_name).map_err(|e| refuse(format!("bus publish: {e}")))?;
-    if class != StoreClass::Chat {
-        let phase = match class {
-            StoreClass::Blocker | StoreClass::OwnerQuestion => {
-                "blocker/owner_question arrive in M2"
-            }
-            StoreClass::Delegation => {
-                "delegation is created by the bus delegate op (M3), never published directly"
-            }
-            StoreClass::Completion | StoreClass::PresenceDelta => {
-                "completion/presence_delta are daemon-emitted, never published"
-            }
-            StoreClass::Chat => unreachable!("chat handled above"),
-        };
-        return Err(refuse(format!(
-            "bus publish class {:?} is not publishable in M1 (chat only): {phase}",
-            class.as_str()
-        )));
+    // The class gate runs before any receipt or store write: a
+    // refusal never consumes the caller's request_id.
+    let caller_class =
+        StoreClass::parse(class_name).map_err(|e| refuse(format!("bus publish: {e}")))?;
+    let mut class = caller_class;
+    match class {
+        StoreClass::Chat | StoreClass::Blocker | StoreClass::OwnerQuestion => {}
+        StoreClass::Delegation => {
+            return Err(refuse(
+                "bus publish class \"delegation\" is not publishable: delegation is created by the bus delegate op (M3), never published directly",
+            ));
+        }
+        StoreClass::Completion | StoreClass::PresenceDelta => {
+            return Err(refuse(format!(
+                "bus publish class {:?} is not publishable: completion/presence_delta are daemon-emitted, never published",
+                class.as_str()
+            )));
+        }
     }
     if a.request_id.as_deref() == Some("") {
         return Err(refuse("bus publish request_id must be non-empty"));
@@ -275,15 +291,66 @@ async fn publish(state: &AppState, session_id: &str, a: BusArgs) -> Result<Value
     // (provenance, not auth): the registered agent_id or null.
     let session = state.session(session_id);
 
+    // Threading: an answer is a publish with reply_to set — its
+    // class echoes the parent's, and recipient/item default to the
+    // parent's, so `reply_to` + body is a complete answer. A reply
+    // may precede its parent (the store's rule), so a missing
+    // parent keeps the caller's own shape.
+    let parent = match &a.reply_to {
+        Some(id) => brain.partition.bus().get(id)?,
+        None => None,
+    };
+    let mut recipient = a
+        .recipient_agent_id
+        .clone()
+        .filter(|r| !r.trim().is_empty());
+    let mut item_id = a.item_id;
+    if let Some(parent) = &parent {
+        if matches!(
+            parent.class,
+            StoreClass::Chat | StoreClass::Blocker | StoreClass::OwnerQuestion
+        ) {
+            class = parent.class;
+        }
+        if recipient.is_none() {
+            recipient = parent.agent_id.clone();
+        }
+        if item_id.is_none() {
+            item_id = parent.item_id;
+        }
+    }
+    // The M2 class requirements, still before any receipt claim: a
+    // NEW blocker must name its item (a threaded blocker reply
+    // opens nothing — see the store's publish-link); an
+    // owner_question must name a recipient — an agent_id, or the
+    // literal 'owner' addressing label owner-labeled pull sessions
+    // resolve. Pull-only: nothing here notifies anyone.
+    if class == StoreClass::Blocker && a.reply_to.is_none() && item_id.is_none() {
+        return Err(refuse(
+            "bus publish class \"blocker\" requires item_id (the ledger item it blocks)",
+        ));
+    }
+    if class == StoreClass::OwnerQuestion && recipient.is_none() {
+        return Err(refuse(
+            "bus publish class \"owner_question\" requires recipient_agent_id \
+             (an agent_id, or the literal 'owner')",
+        ));
+    }
+
     // T2b receipts, claimed under a namespaced key just before the
     // append (see the module docs). The claim precedes the effect,
     // so a crash in between leaves the indeterminate signal the
     // transport layer leaves — never a repeatable request.
     let receipt_key = a.request_id.as_ref().map(|id| format!("bus:{id}"));
     if let (Some(key), Some(request_id)) = (&receipt_key, &a.request_id) {
+        // The fingerprint is over the CALLER's fields exactly as
+        // M1 hashed them — never the thread-echoed class/recipient/
+        // item derived above: a reply that preceded its parent must
+        // still replay (not mismatch) when retried after the
+        // parent lands, and pre-M2 stored receipts keep matching.
         let hash = publish_hash(
             &name,
-            class,
+            caller_class,
             &body,
             &a.tags,
             a.recipient_agent_id.as_deref(),
@@ -330,14 +397,15 @@ async fn publish(state: &AppState, session_id: &str, a: BusArgs) -> Result<Value
         }
     }
 
-    let appended = append_chat(
+    let appended = append_event(
         state,
         &brain,
         &session,
+        class,
         &body,
         &a.tags,
-        a.recipient_agent_id.as_deref(),
-        a.item_id,
+        recipient.as_deref(),
+        item_id,
         a.reply_to.as_deref(),
     )
     .await;
@@ -374,25 +442,57 @@ async fn publish(state: &AppState, session_id: &str, a: BusArgs) -> Result<Value
 
 /// The one write: a direct append into the target brain's own log
 /// under its write lock, under the daemon's `[bus]` caps (the
-/// oversize/rate refusals are the store's).
+/// oversize/rate refusals are the store's). A blocker's
+/// `item_blockers` link lands inside the store's append
+/// transaction — publish and gate refuse together, never a
+/// stranded unlinked blocker.
 #[allow(clippy::too_many_arguments)]
-async fn append_chat(
+async fn append_event(
     state: &AppState,
     brain: &OpenBrain,
     session: &Session,
+    class: StoreClass,
     body: &str,
     tags: &[String],
     recipient_agent_id: Option<&str>,
     item_id: Option<i64>,
     reply_to: Option<&str>,
 ) -> Result<String> {
-    let mut ev = NewEvent::new(ulid::Ulid::new().to_string(), StoreClass::Chat, body);
+    let _guard = brain.write_lock().await;
+    append_event_locked(
+        state,
+        brain,
+        session,
+        class,
+        body,
+        tags,
+        recipient_agent_id,
+        item_id,
+        reply_to,
+    )
+}
+
+/// [`append_event`] for a caller already holding the brain's write
+/// lock (resolve pairs its reply append with the gate flip under
+/// one lock, never two acquisitions).
+#[allow(clippy::too_many_arguments)]
+fn append_event_locked(
+    state: &AppState,
+    brain: &OpenBrain,
+    session: &Session,
+    class: StoreClass,
+    body: &str,
+    tags: &[String],
+    recipient_agent_id: Option<&str>,
+    item_id: Option<i64>,
+    reply_to: Option<&str>,
+) -> Result<String> {
+    let mut ev = NewEvent::new(ulid::Ulid::new().to_string(), class, body);
     ev.agent_id = session.agent_id.clone();
     ev.recipient_agent_id = recipient_agent_id.map(str::to_string);
     ev.item_id = item_id;
     ev.reply_to = reply_to.map(str::to_string);
     ev.tags = tags.to_vec();
-    let _guard = brain.write_lock().await;
     let stored = brain.partition.bus().append_with_caps(
         &ev,
         &state.config.bus.caps(),
@@ -695,4 +795,232 @@ fn append_delegation(
         .bus()
         .append_with_caps(&ev, &state.config.bus.caps(), chrono::Utc::now())?;
     Ok(())
+}
+
+fn event_ref(name: &BrainName, event_id: &str) -> String {
+    Pointer::row(name.clone(), brain_store::collections::EVENTS, event_id).to_string()
+}
+
+/// resolve{event_id} (M2, blocker only): append the threaded reply
+/// and flip the blocker's `item_blockers` row, both under the space
+/// write lock — reply first, so a failure leaves the blocker OPEN
+/// and visibly re-resolvable rather than silently gated-open with
+/// no word said. D2 accept reads the same row this flips.
+async fn resolve(state: &AppState, session_id: &str, a: BusArgs) -> Result<Value> {
+    let brain_name = a
+        .brain
+        .as_deref()
+        .ok_or_else(|| refuse("bus resolve requires brain"))?;
+    let event_id = a
+        .event_id
+        .as_deref()
+        .ok_or_else(|| refuse("bus resolve requires event_id"))?;
+    let name = parse_name(state, brain_name)?;
+    let brain = state.brain(&name).await?;
+    if let PartitionKind::Bundle { space } = brain.partition.partition_kind()? {
+        return Err(refuse(format!(
+            "bus resolve: {name} is a bundle of space {space} — events are \
+             space-owned; resolve in {space}"
+        )));
+    }
+    let session = state.session(session_id);
+    let _guard = brain.write_lock().await;
+    let event = brain
+        .partition
+        .bus()
+        .get(event_id)?
+        .ok_or_else(|| refuse(format!("bus resolve: no event {event_id:?} in {name}")))?;
+    if event.class != StoreClass::Blocker {
+        return Err(refuse(format!(
+            "bus resolve is for blocker events: {} is class {:?}",
+            event_ref(&name, &event.event_id),
+            event.class.as_str()
+        )));
+    }
+    let item_id = event.item_id.ok_or_else(|| {
+        refuse(format!(
+            "bus resolve: blocker {} carries no item_id — nothing is gated on it",
+            event_ref(&name, &event.event_id)
+        ))
+    })?;
+    let open = brain.partition.ledger().unresolved_blockers(item_id)?;
+    if !open.iter().any(|id| id == &event.event_id) {
+        return Err(refuse(format!(
+            "bus resolve: blocker {} is not open on item {item_id} \
+             (already resolved, or never linked)",
+            event_ref(&name, &event.event_id)
+        )));
+    }
+    let body = a
+        .body
+        .as_deref()
+        .filter(|b| !b.trim().is_empty())
+        .unwrap_or("resolved");
+    let reply_id = append_event_locked(
+        state,
+        &brain,
+        &session,
+        StoreClass::Blocker,
+        body,
+        &[],
+        event.agent_id.as_deref(),
+        Some(item_id),
+        Some(&event.event_id),
+    )?;
+    let flipped = brain
+        .partition
+        .ledger()
+        .resolve_blocker(item_id, &event.event_id)?;
+    if !flipped {
+        return Err(refuse(format!(
+            "bus resolve: blocker {} lost its gate row before the flip",
+            event_ref(&name, &event.event_id)
+        )));
+    }
+    Ok(json!({
+        "ref": event_ref(&name, &event.event_id),
+        "resolved": true,
+        "reply_ref": event_ref(&name, &reply_id),
+    }))
+}
+
+/// pin{event_id, title?, body?} (M2): the ONLY event→knowledge
+/// promotion. Creates exactly one decision record in the SAME
+/// space brain citing the event (`space:events:<id>`, resolved
+/// through the ordinary evidence path — live or archived), via
+/// the shared learn-core publish. Crash-pairing: the `bus_pins`
+/// row, carrying the pre-minted decision entity, is written
+/// BEFORE the knowledge publish; a retry finds the row and either
+/// returns the original decision (published) or completes the
+/// SAME entity (half-pin) — never a second decision. A pin whose
+/// decision was later forgotten refuses loudly: there is no
+/// unpin verb, decisions are relearned/forgotten ordinarily and
+/// the row then dangles by design (accepted v1 limit).
+async fn pin(state: &AppState, session_id: &str, a: BusArgs) -> Result<Value> {
+    let brain_name = a
+        .brain
+        .as_deref()
+        .ok_or_else(|| refuse("bus pin requires brain"))?;
+    let event_id = a
+        .event_id
+        .as_deref()
+        .ok_or_else(|| refuse("bus pin requires event_id"))?;
+    let name = parse_name(state, brain_name)?;
+    let brain = state.brain(&name).await?;
+    if let PartitionKind::Bundle { space } = brain.partition.partition_kind()? {
+        return Err(refuse(format!(
+            "bus pin: {name} is a bundle of space {space} — pins cite \
+             space-owned evidence only; pin in {space}"
+        )));
+    }
+    let session = state.session(session_id);
+    let _guard = brain.write_lock().await;
+    let event = brain
+        .partition
+        .bus()
+        .get(event_id)?
+        .ok_or_else(|| refuse(format!("bus pin: no event {event_id:?} in {name}")))?;
+    let ev_ref = event_ref(&name, &event.event_id);
+
+    // The pairing decides: an existing row whose decision is live
+    // IS the answer for every retry, from any session.
+    let paired = brain.partition.bus().get_pin(&event.event_id)?;
+    if let Some(pin) = &paired {
+        match brain.partition.resolve(&pin.decision_entity)? {
+            Some(shadow) if !shadow.tombstoned => {
+                return Ok(json!({
+                    "ref": record_ref(&name, &pin.decision_entity),
+                    "event_ref": ev_ref,
+                }));
+            }
+            Some(_) => {
+                return Err(refuse(format!(
+                    "bus pin: {ev_ref} is pinned to {} which was forgotten — \
+                     the pin row dangles loudly rather than re-minting \
+                     (there is no unpin; decisions are relearned/forgotten \
+                     by the ordinary verbs)",
+                    record_ref(&name, &pin.decision_entity)
+                )));
+            }
+            None => {} // half-pin: fall through and complete THAT entity.
+        }
+    }
+
+    let title = a
+        .title
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            event
+                .body
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+        })
+        .ok_or_else(|| {
+            refuse("bus pin: the event body has no first line for a title; pass title")
+        })?;
+    let body = a.body.clone().unwrap_or_else(|| event.body.clone());
+    // Title gate BEFORE the pin row: a refused pin leaves no row.
+    if let Some(holder) = super::learn::title_holder(&brain, &title).await? {
+        return Err(super::learn::title_taken(&title, &name, &holder));
+    }
+    let mut evidence = vec![brain_core::record::Evidence {
+        etype: brain_core::record::EvidenceType::Record,
+        reference: ev_ref.clone(),
+        note: None,
+        expect: None,
+        interactive_ok: false,
+    }];
+    let verdict = check_standards(Kind::Decision, &body, &evidence, false)?;
+    resolve_record_evidence(state, &mut evidence, &verdict.record_pointers).await?;
+
+    // Pair first, publish second: from here a crash leaves a
+    // discoverable half-pin the next pin completes, above.
+    let entity_id = match &paired {
+        Some(pin) => pin.decision_entity.clone(),
+        None => {
+            let minted = ulid::Ulid::new().to_string();
+            brain
+                .partition
+                .bus()
+                .put_pin_if_absent(
+                    &event.event_id,
+                    name.as_str(),
+                    &minted,
+                    session.agent_id.as_deref(),
+                    &now_ts(),
+                )?
+                .decision_entity
+        }
+    };
+    super::learn::publish_new_record(
+        state,
+        session_id,
+        &session,
+        &brain,
+        super::learn::NewRecord {
+            entity_id: entity_id.clone(),
+            title,
+            body,
+            kind: Kind::Decision,
+            kind_name: "decision".to_string(),
+            tier: "learned".to_string(),
+            topics: event.tags.clone(),
+            tags: vec![],
+            confidence: 0.7,
+            needs_evidence: verdict.needs_evidence,
+            evidence,
+            links: vec![],
+            query: None,
+        },
+    )
+    .await?;
+    Ok(json!({
+        "ref": record_ref(&name, &entity_id),
+        "event_ref": ev_ref,
+    }))
 }

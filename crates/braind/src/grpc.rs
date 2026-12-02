@@ -23,7 +23,9 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
+use brain_store::{ReceiptClaim, StoreError};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio_stream::Stream;
 use tonic::{Response, Status};
 
@@ -169,6 +171,65 @@ pub fn digest_from_frame(frame: &DigestFrame) -> Result<BusDigest, BusError> {
         frame.oldest_unacked_event_ids.clone(),
         frame.truncated,
     )
+}
+
+/// The canonical JSON bytes one args value hashes under (item 28):
+/// object keys sorted recursively, no insignificant whitespace, so
+/// a retry that reserializes the same arguments differently still
+/// presents the SAME payload. Scalars ride serde_json's own
+/// rendering — the same rendering dispatch receives.
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = String::from("{");
+            for (i, key) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).expect("a string always serializes"));
+                out.push(':');
+                out.push_str(&canonical_json(&map[*key]));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(item));
+            }
+            out.push(']');
+            out
+        }
+        other => other.to_string(),
+    }
+}
+
+/// The receipt payload fingerprint: sha256 of the canonical
+/// `verb||args_json` bytes (the parsed args, canonically rendered —
+/// an empty `args_json` and `{}` are the same payload). Public so
+/// tests can seed a claimed receipt the retry will match.
+pub fn receipt_payload_hash(verb: &str, args: &Value) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(verb.as_bytes());
+    hasher.update(canonical_json(args).as_bytes());
+    hasher.finalize().into()
+}
+
+/// A receipt-store failure as a transport status: an unusable key
+/// (empty session/request id) is the caller's `invalid_argument`;
+/// anything else is the daemon's `internal` — either way BEFORE
+/// dispatch or BEFORE the first chunk, never a silent duplicate.
+fn receipt_store_status(context: &str) -> impl Fn(StoreError) -> Status + '_ {
+    move |e| match e {
+        StoreError::InvalidId(_) => Status::invalid_argument(format!("receipt {context}: {e}")),
+        other => Status::internal(format!("receipt {context}: {other}")),
+    }
 }
 
 /// The generated client over a plain HTTP/2 channel.
@@ -458,11 +519,33 @@ type ReplyStream = Pin<Box<dyn Stream<Item = Result<ReplyChunk, Status>> + Send>
 type FrameStream = Pin<Box<dyn Stream<Item = Result<ServerFrame, Status>> + Send>>;
 
 impl BraindService {
+    /// Run one dispatch and render it as the wire result pair.
+    async fn run_dispatch(&self, session_id: &str, name: &str, args: Value) -> (String, bool) {
+        match tools::dispatch(&self.app, session_id, name, args).await {
+            Ok(body) => (body.to_string(), false),
+            Err(e) => (json!({ "error": e.to_string() }).to_string(), true),
+        }
+    }
+
     /// One verb, whichever RPC named it: parse `args_json` (malformed
     /// JSON is a transport refusal BEFORE dispatch), drive
     /// `tools::dispatch`, stream the chunked result. Tool refusals stay
     /// results (`is_error` on the terminal chunk), mirroring MCP
     /// `isError`; only transport failures become statuses.
+    ///
+    /// Durable receipts (T2b, item 28) wrap the dispatch when
+    /// `request_id` is non-empty, uniformly for all eleven verbs —
+    /// reads included: a stored-result replay can be stale, which is
+    /// accepted because a retry only ever follows a lost reply. The
+    /// receipt is claimed BEFORE dispatch: a completed claim under
+    /// the same payload streams the STORED result (no dispatch); any
+    /// claim under a different payload refuses `already_exists`
+    /// before dispatch; a claimed-but-uncompleted receipt (the crash
+    /// window claim→effect→complete) refuses `aborted` as
+    /// indeterminate, never a duplicate effect. A fresh claim
+    /// dispatches, then `receipt_complete` commits the result BEFORE
+    /// the first chunk streams. An EMPTY `request_id` keeps the
+    /// pre-receipt no-dedup behavior (proto back-compat).
     async fn verb(
         &self,
         name: &str,
@@ -492,11 +575,76 @@ impl BraindService {
                 Status::invalid_argument(format!("args_json is not valid JSON: {e}"))
             })?
         };
-        let (result_json, is_error) =
-            match tools::dispatch(&self.app, &req.session_id, name, args).await {
-                Ok(body) => (body.to_string(), false),
-                Err(e) => (json!({ "error": e.to_string() }).to_string(), true),
-            };
+        let (result_json, is_error) = if req.request_id.is_empty() {
+            self.run_dispatch(&req.session_id, name, args).await
+        } else {
+            let hash = receipt_payload_hash(name, &args);
+            let claim = self
+                .app
+                .registry
+                .receipt_claim(
+                    &req.session_id,
+                    &req.request_id,
+                    name,
+                    &hash,
+                    chrono::Utc::now(),
+                )
+                .map_err(receipt_store_status("claim failed"))?;
+            match claim {
+                ReceiptClaim::Fresh => {
+                    let pair = self.run_dispatch(&req.session_id, name, args).await;
+                    // The completion commits before the first chunk
+                    // streams below; if it cannot land, the result is
+                    // withheld (the claim stays the indeterminate
+                    // signal) rather than streamed unreceipted.
+                    let completed = self
+                        .app
+                        .registry
+                        .receipt_complete(
+                            &req.session_id,
+                            &req.request_id,
+                            &pair.0,
+                            pair.1,
+                            chrono::Utc::now(),
+                        )
+                        .map_err(receipt_store_status("completion failed"))?;
+                    if !completed {
+                        return Err(Status::internal(format!(
+                            "receipt for request_id {} lost its claim before completion",
+                            req.request_id
+                        )));
+                    }
+                    pair
+                }
+                ReceiptClaim::Completed(stored) => {
+                    let result_json = stored.result_json.ok_or_else(|| {
+                        Status::internal(format!(
+                            "completed receipt for request_id {} has no stored result",
+                            req.request_id
+                        ))
+                    })?;
+                    let is_error = stored.is_error.ok_or_else(|| {
+                        Status::internal(format!(
+                            "completed receipt for request_id {} has no stored is_error",
+                            req.request_id
+                        ))
+                    })?;
+                    (result_json, is_error)
+                }
+                ReceiptClaim::InFlight(_) => {
+                    return Err(Status::aborted(format!(
+                        "outcome indeterminate for request_id {}: retry later",
+                        req.request_id
+                    )));
+                }
+                ReceiptClaim::Mismatch(_) => {
+                    return Err(Status::already_exists(format!(
+                        "request_id {} was already used in this session with a different payload",
+                        req.request_id
+                    )));
+                }
+            }
+        };
         // Stream lazily from the one serialized result: chunks are
         // sliced as tonic polls, never collected up front.
         let iter = chunk_iter(

@@ -20,10 +20,16 @@
 //! `isError`, with `content[0].text` the reassembled bytes verbatim —
 //! never truncated, no paging. A stream error or missing terminal is
 //! NO result: a JSON-RPC error naming the cause for a request, stderr
-//! for a notification. Nothing is queued offline and nothing is
-//! retried (receipt retry is T2b); a down daemon answers immediately
-//! rather than hanging. Messages are handled one at a time
-//! (unacked window = 1, like the bridge).
+//! for a notification. Nothing is queued offline; the only retry is
+//! the T2b receipt retry — a bounded re-send of an INDETERMINATE
+//! outcome (a stream that broke after the call was sent, or the
+//! daemon's aborted-indeterminate refusal) under the SAME
+//! per-call ULID `request_id`, which the daemon's durable receipt
+//! makes exactly-once. A daemon never reached (connect refused
+//! before send) is never retried; a completed reply is never
+//! retried; a down daemon answers immediately rather than hanging.
+//! Messages are handled one at a time (unacked window = 1, like
+//! the bridge).
 //!
 //! Session: one shim process mints one ULID session id (parent-key
 //! resume is T2c, not here), presented as `VerbRequest.session_id`,
@@ -115,6 +121,21 @@ fn tool_result(id: Value, text: String, is_error: bool) -> Value {
     })
 }
 
+/// One failed verb attempt: the caller-facing message, and whether
+/// the outcome is INDETERMINATE (the call was sent but no complete
+/// reply came back — the only failures the receipt retry re-sends).
+struct AttemptFailure {
+    message: String,
+    indeterminate: bool,
+}
+
+/// Bounded receipt retry (T2b): attempts per logical call, counting
+/// the first send. Backoff between attempts is linear in the
+/// attempt number — enough for a daemon mid-restart to come back,
+/// never a storm.
+const MAX_ATTEMPTS: u32 = 3;
+const RETRY_BACKOFF_MS: u64 = 100;
+
 /// One shim process's client: a lazy channel, one minted session id,
 /// and registration state for the agent-only Attach sent before the
 /// first forwarded call.
@@ -124,7 +145,6 @@ pub struct ShimClient {
     labels: ShimLabels,
     client: Option<Client>,
     registered: bool,
-    next_request: u64,
 }
 
 impl ShimClient {
@@ -137,18 +157,11 @@ impl ShimClient {
             labels,
             client: None,
             registered: false,
-            next_request: 1,
         }
     }
 
     pub fn session_id(&self) -> &str {
         &self.session_id
-    }
-
-    fn request_id(&mut self) -> String {
-        let id = format!("shim-{}", self.next_request);
-        self.next_request += 1;
-        id
     }
 
     fn unreachable(&self, cause: impl std::fmt::Display) -> String {
@@ -170,16 +183,37 @@ impl ShimClient {
         Ok(c)
     }
 
-    /// One verb RPC drained through [`collect`]. A failed call drops
-    /// the cached channel: the next call reconnects from scratch, so
-    /// a daemon bounced between calls is found again rather than
-    /// wedging behind a dead connection.
+    /// One logical verb call drained through [`collect`], under ONE
+    /// freshly minted ULID `request_id` kept across every retry of
+    /// THIS call (T2b): only an indeterminate outcome re-sends,
+    /// bounded by [`MAX_ATTEMPTS`] with backoff, and the daemon's
+    /// durable receipt turns the re-send into a replay of the
+    /// original result — never a second effect. A failed attempt
+    /// drops the cached channel, so the next attempt (or call)
+    /// reconnects from scratch and a daemon bounced mid-call is
+    /// found again rather than wedging behind a dead connection.
+    /// A completed reply — success or tool refusal — returns at
+    /// once and is never retried.
     async fn call_verb(&mut self, verb: &str, args: Value) -> Result<(Vec<u8>, bool), String> {
-        match self.call_verb_inner(verb, args).await {
-            Ok(r) => Ok(r),
-            Err(e) => {
-                self.client = None;
-                Err(e)
+        // Serialized ONCE: every attempt sends byte-identical
+        // args_json under the same request_id.
+        let args_json = args.to_string();
+        let request_id = ulid::Ulid::new().to_string();
+        let mut attempt = 1;
+        loop {
+            match self.call_verb_inner(verb, &args_json, &request_id).await {
+                Ok(r) => return Ok(r),
+                Err(f) => {
+                    self.client = None;
+                    if !f.indeterminate || attempt >= MAX_ATTEMPTS {
+                        return Err(f.message);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        RETRY_BACKOFF_MS * attempt as u64,
+                    ))
+                    .await;
+                    attempt += 1;
+                }
             }
         }
     }
@@ -187,13 +221,19 @@ impl ShimClient {
     async fn call_verb_inner(
         &mut self,
         verb: &str,
-        args: Value,
-    ) -> Result<(Vec<u8>, bool), String> {
-        let mut client = self.grpc_client().await?;
+        args_json: &str,
+        request_id: &str,
+    ) -> Result<(Vec<u8>, bool), AttemptFailure> {
+        // Connect happens BEFORE anything is sent: a refusal here
+        // never reached the daemon and is never retried.
+        let mut client = self.grpc_client().await.map_err(|message| AttemptFailure {
+            message,
+            indeterminate: false,
+        })?;
         let req = Request::new(VerbRequest {
             session_id: self.session_id.clone(),
-            args_json: args.to_string(),
-            request_id: self.request_id(),
+            args_json: args_json.to_string(),
+            request_id: request_id.to_string(),
         });
         let resp = match verb {
             "attach" => client.attach(req).await,
@@ -209,13 +249,38 @@ impl ShimClient {
             "query" => client.query(req).await,
             // Gated on VERBS membership by callers; refuse loudly
             // rather than guess an RPC if that ever drifts.
-            other => return Err(format!("no verb RPC for tool {other:?}")),
+            other => {
+                return Err(AttemptFailure {
+                    message: format!("no verb RPC for tool {other:?}"),
+                    indeterminate: false,
+                })
+            }
         }
-        .map_err(|s| self.rpc_failure(verb, s))?;
+        .map_err(|s| self.attempt_failure(verb, s))?;
         let (bytes, terminal) = collect(resp.into_inner())
             .await
-            .map_err(|s| self.rpc_failure(verb, s))?;
+            .map_err(|s| self.attempt_failure(verb, s))?;
         Ok((bytes, terminal.is_error))
+    }
+
+    /// Classify one failed attempt AFTER the call was sent. The
+    /// daemon's aborted indeterminate refusal and a stream that
+    /// broke without a valid terminal (transport loss, or
+    /// `collect`'s data-loss on a gap) leave the outcome unknown —
+    /// exactly what the same-`request_id` retry resolves. A
+    /// determinate refusal (`already_exists`, `invalid_argument`,
+    /// …) is final: re-sending could only repeat it.
+    fn attempt_failure(&self, verb: &str, status: tonic::Status) -> AttemptFailure {
+        use tonic::Code;
+        let indeterminate = match status.code() {
+            Code::Aborted => status.message().contains("outcome indeterminate"),
+            Code::Unavailable | Code::DataLoss | Code::Unknown => true,
+            _ => false,
+        };
+        AttemptFailure {
+            message: self.rpc_failure(verb, status),
+            indeterminate,
+        }
     }
 
     /// A transport failure names the daemon as unreachable; any other

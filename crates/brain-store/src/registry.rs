@@ -33,7 +33,7 @@ use crate::error::{Result, StoreError};
 /// (the caller's explicit-resync signal).
 pub const TOMBSTONE_RETENTION: Duration = Duration::from_secs(90 * 24 * 3600);
 
-pub const REGISTRY_SCHEMA_VERSION: i32 = 1;
+pub const REGISTRY_SCHEMA_VERSION: i32 = 2;
 /// `application_id` ownership magic, "BNDR" big-endian ASCII — checked
 /// before any pragma touches the file, like state/catalog (schema.rs).
 pub const REGISTRY_APP_ID: i32 = 0x424E4452;
@@ -79,6 +79,30 @@ CREATE TABLE presence_events (
   kind     TEXT NOT NULL CHECK (kind IN ('register','heartbeat','end'))
 );
 CREATE INDEX idx_presence_agent ON presence_events(agent_id, id);
+"#;
+
+/// v2 (item 28): durable gRPC write receipts, keyed by
+/// (session_id, request_id). A row is claimed BEFORE dispatch and
+/// completed with the exact result bytes BEFORE any reply chunk
+/// streams, so a dropped reply retried in the same session replays
+/// the stored result instead of re-executing. `payload_hash` is the
+/// caller-computed sha256 of the canonical `verb||args_json` bytes;
+/// reusing the key under a different hash is refused by the caller
+/// from the stored row. Retention is the 90-day tombstone window.
+const RECEIPTS_DDL: &str = r#"
+CREATE TABLE receipts (
+  session_id   TEXT NOT NULL,
+  request_id   TEXT NOT NULL,
+  verb         TEXT NOT NULL,
+  payload_hash BLOB NOT NULL,
+  status       TEXT NOT NULL CHECK (status IN ('claimed','completed')),
+  result_json  TEXT,
+  is_error     INTEGER CHECK (is_error IN (0, 1)),
+  created_at   TEXT NOT NULL,
+  completed_at TEXT,
+  PRIMARY KEY (session_id, request_id)
+);
+CREATE INDEX idx_receipts_created ON receipts(created_at);
 "#;
 
 /// What a registering agent says about itself. Every label is
@@ -176,6 +200,62 @@ pub struct PruneReport {
     pub presence_events_deleted: usize,
     pub agents_deleted: usize,
     pub session_states_deleted: usize,
+    pub receipts_deleted: usize,
+}
+
+/// One receipt's lifecycle state (closed by the table CHECK).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptStatus {
+    Claimed,
+    Completed,
+}
+
+impl ReceiptStatus {
+    fn as_str(&self) -> &'static str {
+        match self {
+            ReceiptStatus::Claimed => "claimed",
+            ReceiptStatus::Completed => "completed",
+        }
+    }
+
+    fn parse(s: &str) -> Result<Self> {
+        match s {
+            "claimed" => Ok(ReceiptStatus::Claimed),
+            "completed" => Ok(ReceiptStatus::Completed),
+            other => Err(StoreError::InvalidDocument(format!(
+                "registry receipts status {other:?}"
+            ))),
+        }
+    }
+}
+
+/// One `receipts` row: the durable outcome of one
+/// (session_id, request_id) verb call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    pub session_id: String,
+    pub request_id: String,
+    pub verb: String,
+    pub payload_hash: Vec<u8>,
+    pub status: ReceiptStatus,
+    pub result_json: Option<String>,
+    pub is_error: Option<bool>,
+    pub created_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// What one `receipt_claim` found: a `Fresh` claim (the caller
+/// dispatches), a `Completed` replay (the caller streams the stored
+/// result, never re-dispatches), an `InFlight` earlier claim under
+/// the same payload (the outcome is indeterminate — never
+/// re-dispatch), or a `Mismatch` (the key was already used for a
+/// different verb or payload hash — refuse loudly).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceiptClaim {
+    Fresh,
+    Completed(Receipt),
+    InFlight(Receipt),
+    Mismatch(Receipt),
 }
 
 pub struct Registry {
@@ -281,6 +361,15 @@ fn ensure_registry(conn: &mut Connection, path: &str) -> Result<()> {
             supported: REGISTRY_SCHEMA_VERSION,
         });
     }
+    if found == 1 {
+        // The one migration path (v1 → v2, item 28): OUR v1 file
+        // gains the receipts table in place. A FOREIGN file that
+        // merely carries user_version 1 is refused untouched.
+        if app != REGISTRY_APP_ID {
+            return Err(StoreError::NotAPartition(path.to_string()));
+        }
+        return migrate_registry_v1(conn, path);
+    }
     if found != 0 {
         if app != REGISTRY_APP_ID {
             return Err(StoreError::NotAPartition(path.to_string()));
@@ -305,11 +394,41 @@ fn ensure_registry(conn: &mut Connection, path: &str) -> Result<()> {
         tx.rollback()?;
         return apply_pragmas(conn);
     }
+    if found == 1 && app == REGISTRY_APP_ID {
+        // An old-build creator committed v1 in the gap: migrate it
+        // in this same transaction instead of misreading it.
+        tx.execute_batch(&format!(
+            "{RECEIPTS_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+        ))?;
+        tx.commit()?;
+        return apply_pragmas(conn);
+    }
     if found != 0 || (app != 0 && app != REGISTRY_APP_ID) || !schema_empty {
         return Err(StoreError::NotAPartition(path.to_string()));
     }
     tx.execute_batch(&format!(
-        "{REGISTRY_DDL}\nPRAGMA application_id = {REGISTRY_APP_ID};\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+        "{REGISTRY_DDL}{RECEIPTS_DDL}\nPRAGMA application_id = {REGISTRY_APP_ID};\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+    ))?;
+    tx.commit()?;
+    apply_pragmas(conn)
+}
+
+/// v1 → v2 in place (item 28): add the receipts table and bump
+/// `user_version`, under `BEGIN IMMEDIATE` with the markers
+/// re-checked inside, so two concurrent openers cannot both run
+/// the DDL — the loser sees the winner's committed v2 registry.
+fn migrate_registry_v1(conn: &mut Connection, path: &str) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (found, app, _) = registry_markers(&tx)?;
+    if found == REGISTRY_SCHEMA_VERSION && app == REGISTRY_APP_ID {
+        tx.rollback()?;
+        return apply_pragmas(conn);
+    }
+    if found != 1 || app != REGISTRY_APP_ID {
+        return Err(StoreError::NotAPartition(path.to_string()));
+    }
+    tx.execute_batch(&format!(
+        "{RECEIPTS_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
     ))?;
     tx.commit()?;
     apply_pragmas(conn)
@@ -479,6 +598,52 @@ fn upsert_state_on(conn: &Connection, state: &SessionState) -> Result<()> {
             fmt_ts(state.updated_at),
         ],
     )?;
+    Ok(())
+}
+
+const RECEIPT_COLS: &str = "session_id, request_id, verb, payload_hash, status, result_json, \
+                            is_error, created_at, completed_at";
+
+fn row_to_receipt(r: &rusqlite::Row<'_>) -> rusqlite::Result<Receipt> {
+    let bad = |e: StoreError| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+    };
+    let status: String = r.get(4)?;
+    let is_error: Option<i64> = r.get(6)?;
+    let completed: Option<String> = r.get(8)?;
+    Ok(Receipt {
+        session_id: r.get(0)?,
+        request_id: r.get(1)?,
+        verb: r.get(2)?,
+        payload_hash: r.get(3)?,
+        status: ReceiptStatus::parse(&status).map_err(bad)?,
+        result_json: r.get(5)?,
+        is_error: is_error.map(|v| v != 0),
+        created_at: parse_ts(&r.get::<_, String>(7)?).map_err(bad)?,
+        completed_at: completed.map(|s| parse_ts(&s)).transpose().map_err(bad)?,
+    })
+}
+
+fn receipt_by_key(
+    conn: &Connection,
+    session_id: &str,
+    request_id: &str,
+) -> Result<Option<Receipt>> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {RECEIPT_COLS} FROM receipts WHERE session_id = ?1 AND request_id = ?2"
+            ),
+            params![session_id, request_id],
+            row_to_receipt,
+        )
+        .optional()?)
+}
+
+fn check_request_id(request_id: &str) -> Result<()> {
+    if request_id.is_empty() {
+        return Err(StoreError::InvalidId(request_id.to_string()));
+    }
     Ok(())
 }
 
@@ -754,6 +919,114 @@ impl Registry {
         .collect()
     }
 
+    /// Claim the receipt for `(session_id, request_id)` BEFORE
+    /// dispatch (item 28): the insert commits in its own transaction,
+    /// so a crash after the effect but before completion leaves a
+    /// claimed row — the indeterminate signal — never a silently
+    /// repeatable request. An existing row is classified without
+    /// touching it: same verb + payload hash replays (`Completed`)
+    /// or is still in flight (`InFlight`); a different verb or hash
+    /// is a `Mismatch` the caller refuses before dispatch.
+    pub fn receipt_claim(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        verb: &str,
+        payload_hash: &[u8],
+        at: DateTime<Utc>,
+    ) -> Result<ReceiptClaim> {
+        check_session_id(session_id)?;
+        check_request_id(request_id)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO receipts \
+               (session_id, request_id, verb, payload_hash, status, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                session_id,
+                request_id,
+                verb,
+                payload_hash,
+                ReceiptStatus::Claimed.as_str(),
+                fmt_ts(at),
+            ],
+        )?;
+        if inserted == 1 {
+            tx.commit()?;
+            return Ok(ReceiptClaim::Fresh);
+        }
+        let existing = receipt_by_key(&tx, session_id, request_id)?.ok_or_else(|| {
+            StoreError::InvalidDocument(format!(
+                "receipt {session_id:?}/{request_id:?} vanished inside its claim transaction"
+            ))
+        })?;
+        tx.commit()?;
+        if existing.verb != verb || existing.payload_hash != payload_hash {
+            return Ok(ReceiptClaim::Mismatch(existing));
+        }
+        Ok(match existing.status {
+            ReceiptStatus::Completed => ReceiptClaim::Completed(existing),
+            ReceiptStatus::Claimed => ReceiptClaim::InFlight(existing),
+        })
+    }
+
+    /// Complete a claimed receipt with the exact result bytes; the
+    /// commit lands BEFORE the caller streams any of them. `Ok(false)`
+    /// when no claimed row exists (unknown key, or already
+    /// completed) — a completed result is never overwritten.
+    pub fn receipt_complete(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        result_json: &str,
+        is_error: bool,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        check_session_id(session_id)?;
+        check_request_id(request_id)?;
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE receipts SET status = ?1, result_json = ?2, is_error = ?3, \
+                                 completed_at = ?4 \
+             WHERE session_id = ?5 AND request_id = ?6 AND status = ?7",
+            params![
+                ReceiptStatus::Completed.as_str(),
+                result_json,
+                is_error as i64,
+                fmt_ts(at),
+                session_id,
+                request_id,
+                ReceiptStatus::Claimed.as_str(),
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// The stored receipt for one key, or `None`.
+    pub fn receipt_get(&self, session_id: &str, request_id: &str) -> Result<Option<Receipt>> {
+        let conn = self.conn.lock().unwrap();
+        receipt_by_key(&conn, session_id, request_id)
+    }
+
+    /// Delete receipts whose last activity (completion, else claim)
+    /// is older than the 90-day tombstone retention at `now`.
+    /// Returns the count deleted. The ordinary [`Self::prune`]
+    /// applies the same cutoff to receipts in its transaction.
+    pub fn receipt_prune(&self, now: DateTime<Utc>) -> Result<usize> {
+        let Some(cutoff) = now
+            .checked_sub_signed(to_chrono(TOMBSTONE_RETENTION))
+            .map(fmt_ts)
+        else {
+            return Ok(0);
+        };
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "DELETE FROM receipts WHERE COALESCE(completed_at, created_at) < ?1",
+            params![cutoff],
+        )?)
+    }
+
     /// Presence events older than `now - presence_ttl` are deleted;
     /// agents and session_state rows only once their last activity is
     /// older than `now - max(presence_ttl, TOMBSTONE_RETENTION)`, so
@@ -795,11 +1068,20 @@ impl Registry {
             }
             None => (0, 0),
         };
+        // Receipts ride the same tombstone retention (item 28).
+        let receipts_deleted = match &tombstone_cutoff {
+            Some(cutoff) => tx.execute(
+                "DELETE FROM receipts WHERE COALESCE(completed_at, created_at) < ?1",
+                params![cutoff],
+            )?,
+            None => 0,
+        };
         tx.commit()?;
         Ok(PruneReport {
             presence_events_deleted,
             agents_deleted,
             session_states_deleted,
+            receipts_deleted,
         })
     }
 }
@@ -1250,6 +1532,240 @@ mod tests {
             reg.restore("sess-a").unwrap().is_none(),
             "beyond the window: resync signal"
         );
+    }
+
+    // ── T2b durable receipts (plan/braind-next item 28) ─────────────
+
+    fn hash(seed: u8) -> Vec<u8> {
+        vec![seed; 32]
+    }
+
+    #[test]
+    fn receipt_claim_complete_get_round_trip() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let claim = reg
+            .receipt_claim("sess-a", "req-1", "learn", &hash(1), t(0))
+            .unwrap();
+        assert_eq!(claim, ReceiptClaim::Fresh);
+        let got = reg.receipt_get("sess-a", "req-1").unwrap().unwrap();
+        assert_eq!(got.status, ReceiptStatus::Claimed);
+        assert_eq!(got.verb, "learn");
+        assert_eq!(got.payload_hash, hash(1));
+        assert_eq!(got.result_json, None);
+        assert_eq!(got.is_error, None);
+        assert_eq!(got.completed_at, None);
+
+        // The same claim again while in flight: never a second Fresh.
+        let again = reg
+            .receipt_claim("sess-a", "req-1", "learn", &hash(1), t(1))
+            .unwrap();
+        assert!(
+            matches!(again, ReceiptClaim::InFlight(_)),
+            "claimed + same hash is in-flight: {again:?}"
+        );
+
+        assert!(reg
+            .receipt_complete("sess-a", "req-1", "{\"ref\":\"notes:01X\"}", false, t(2))
+            .unwrap());
+        let got = reg.receipt_get("sess-a", "req-1").unwrap().unwrap();
+        assert_eq!(got.status, ReceiptStatus::Completed);
+        assert_eq!(got.result_json.as_deref(), Some("{\"ref\":\"notes:01X\"}"));
+        assert_eq!(got.is_error, Some(false));
+        assert_eq!(got.completed_at, Some(t(2)));
+
+        // A completed receipt replays; a second complete never overwrites.
+        let replay = reg
+            .receipt_claim("sess-a", "req-1", "learn", &hash(1), t(3))
+            .unwrap();
+        let ReceiptClaim::Completed(stored) = replay else {
+            panic!("completed + same hash must replay: {replay:?}");
+        };
+        assert_eq!(
+            stored.result_json.as_deref(),
+            Some("{\"ref\":\"notes:01X\"}")
+        );
+        assert!(!reg
+            .receipt_complete("sess-a", "req-1", "{}", true, t(4))
+            .unwrap());
+        let got = reg.receipt_get("sess-a", "req-1").unwrap().unwrap();
+        assert_eq!(got.result_json.as_deref(), Some("{\"ref\":\"notes:01X\"}"));
+        assert_eq!(got.is_error, Some(false));
+
+        // Keys are per-session: the same request_id elsewhere is fresh,
+        // and an unknown key gets nothing.
+        assert_eq!(
+            reg.receipt_claim("sess-b", "req-1", "learn", &hash(1), t(0))
+                .unwrap(),
+            ReceiptClaim::Fresh
+        );
+        assert!(reg.receipt_get("sess-a", "never").unwrap().is_none());
+        assert!(!reg
+            .receipt_complete("sess-a", "never", "{}", false, t(0))
+            .unwrap());
+    }
+
+    #[test]
+    fn receipt_claim_payload_mismatch_is_detectable() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        assert_eq!(
+            reg.receipt_claim("sess-a", "req-1", "learn", &hash(1), t(0))
+                .unwrap(),
+            ReceiptClaim::Fresh
+        );
+        // Different payload under the same key, while claimed…
+        let mismatch = reg
+            .receipt_claim("sess-a", "req-1", "learn", &hash(2), t(1))
+            .unwrap();
+        let ReceiptClaim::Mismatch(existing) = mismatch else {
+            panic!("different hash must mismatch: {mismatch:?}");
+        };
+        assert_eq!(existing.payload_hash, hash(1), "original claim untouched");
+        // …and after completion (the refusal precedes any dispatch).
+        assert!(reg
+            .receipt_complete("sess-a", "req-1", "{}", false, t(2))
+            .unwrap());
+        let mismatch = reg
+            .receipt_claim("sess-a", "req-1", "learn", &hash(9), t(3))
+            .unwrap();
+        assert!(
+            matches!(mismatch, ReceiptClaim::Mismatch(_)),
+            "completed + different hash must mismatch: {mismatch:?}"
+        );
+        // Same hash but a different verb is a different payload too.
+        let mismatch = reg
+            .receipt_claim("sess-a", "req-1", "think", &hash(1), t(3))
+            .unwrap();
+        assert!(
+            matches!(mismatch, ReceiptClaim::Mismatch(_)),
+            "{mismatch:?}"
+        );
+    }
+
+    /// The v1 schema exactly as shipped before item 28 (agents,
+    /// session_state, presence_events; no receipts).
+    const V1_DDL: &str = r#"
+CREATE TABLE agents (
+  agent_id TEXT PRIMARY KEY, session_id TEXT UNIQUE NOT NULL,
+  harness TEXT, model TEXT, harness_session TEXT, cwd TEXT, persona TEXT,
+  parent_agent_id TEXT, registered_at TEXT NOT NULL,
+  last_heartbeat_at TEXT NOT NULL, ended_at TEXT
+);
+CREATE INDEX idx_agents_heartbeat ON agents(last_heartbeat_at);
+CREATE TABLE session_state (
+  session_id TEXT PRIMARY KEY, attachments_json TEXT NOT NULL DEFAULT '[]',
+  write_target TEXT, subscriptions_json TEXT NOT NULL DEFAULT '[]',
+  cursor_blob BLOB, updated_at TEXT NOT NULL
+);
+CREATE TABLE presence_events (
+  id INTEGER PRIMARY KEY, agent_id TEXT NOT NULL, at TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('register','heartbeat','end'))
+);
+CREATE INDEX idx_presence_agent ON presence_events(agent_id, id);
+"#;
+
+    fn v1_fixture(path: &Path, app_id: i32) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(V1_DDL).unwrap();
+        conn.pragma_update(None, "application_id", app_id).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute(
+            "INSERT INTO agents (agent_id, session_id, registered_at, last_heartbeat_at) \
+             VALUES ('agent-v1', 'sess-v1', ?1, ?1)",
+            params![fmt_ts(t(0))],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn receipt_v1_registry_file_upgrades_to_v2() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("registry.sqlite");
+        v1_fixture(&path, REGISTRY_APP_ID);
+        let reg = Registry::open(&path).unwrap();
+        // Prior rows survive the migration…
+        let rows = reg.roster_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].agent_id, "agent-v1");
+        // …and receipts work on the upgraded file.
+        assert_eq!(
+            reg.receipt_claim("sess-v1", "req-1", "learn", &hash(3), t(1))
+                .unwrap(),
+            ReceiptClaim::Fresh
+        );
+        drop(reg);
+        let conn = Connection::open(&path).unwrap();
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        let receipts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='receipts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(receipts, 1);
+    }
+
+    #[test]
+    fn receipt_foreign_v1_file_refused_untouched() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("registry.sqlite");
+        v1_fixture(&path, 123);
+        match Registry::open(&path) {
+            Ok(_) => panic!("foreign v1 database must be refused"),
+            Err(e) => assert!(matches!(e, StoreError::NotAPartition(_)), "{e:?}"),
+        }
+        let conn = Connection::open(&path).unwrap();
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1, "foreign file untouched");
+        let receipts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='receipts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(receipts, 0, "no migration DDL in a foreign file");
+    }
+
+    #[test]
+    fn receipt_prune_keeps_younger_than_90_days() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let base = t(0);
+        // Completed long ago, claimed-only long ago, completed recently.
+        reg.receipt_claim("s", "old-done", "learn", &hash(1), base)
+            .unwrap();
+        reg.receipt_complete("s", "old-done", "{}", false, base)
+            .unwrap();
+        reg.receipt_claim("s", "old-claimed", "learn", &hash(1), base)
+            .unwrap();
+        let recent = base + chrono::Duration::days(89);
+        reg.receipt_claim("s", "recent", "learn", &hash(1), recent)
+            .unwrap();
+        reg.receipt_complete("s", "recent", "{}", false, recent)
+            .unwrap();
+
+        let now = base + chrono::Duration::days(91);
+        assert_eq!(reg.receipt_prune(now).unwrap(), 2);
+        assert!(reg.receipt_get("s", "old-done").unwrap().is_none());
+        assert!(reg.receipt_get("s", "old-claimed").unwrap().is_none());
+        assert!(
+            reg.receipt_get("s", "recent").unwrap().is_some(),
+            "younger than the 90d tombstone retention survives"
+        );
+
+        // The ordinary registry prune carries receipts with it.
+        let later = recent + chrono::Duration::days(91);
+        let report = reg.prune(later, Duration::from_secs(3600)).unwrap();
+        assert_eq!(report.receipts_deleted, 1);
+        assert!(reg.receipt_get("s", "recent").unwrap().is_none());
     }
 
     // Legacy seam (R2): state persists for a session that never

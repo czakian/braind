@@ -39,8 +39,8 @@ pub use partition::{
     VersionMeta,
 };
 pub use registry::{
-    AgentRow, AttachmentState, PresenceEvent, PruneReport, RegisterAgent, Registration, Registry,
-    RestoredSession, SessionState, TOMBSTONE_RETENTION,
+    AgentRow, AttachmentState, PresenceEvent, PruneReport, Receipt, ReceiptClaim, ReceiptStatus,
+    RegisterAgent, Registration, Registry, RestoredSession, SessionState, TOMBSTONE_RETENTION,
 };
 
 pub use brain_core::{BrainName, HostOrigin, NameSpec, Pointer};

@@ -22,17 +22,31 @@ use serde_json::{json, Value};
 
 const BUDGET: usize = 512;
 
+/// Every G1 call carries a UNIQUE request_id (T2b, item 28): under
+/// durable receipts, reusing one id across different payloads in a
+/// session refuses `already_exists` — the old `g1-{verb}` reuse
+/// would now (correctly) refuse most of this sequence. The one
+/// deliberate same-id replay lives in the scripted test below.
+fn unique_request_id(verb: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!(
+        "g1-{verb}-{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    )
+}
+
 async fn raw_chunks(
     client: &mut Client,
     session: &str,
     verb: &str,
     args_json: String,
-) -> Vec<ReplyChunk> {
+) -> (Vec<ReplyChunk>, String) {
+    let request_id = unique_request_id(verb);
     let req = || {
         Request::new(VerbRequest {
             session_id: session.to_string(),
             args_json: args_json.clone(),
-            request_id: format!("g1-{verb}"),
+            request_id: request_id.clone(),
         })
     };
     let resp = match verb {
@@ -56,15 +70,15 @@ async fn raw_chunks(
         chunks.push(item.unwrap_or_else(|s| panic!("{verb} stream error: {s}")));
     }
     assert!(!chunks.is_empty(), "{verb}: empty stream is never a result");
-    chunks
+    (chunks, request_id)
 }
 
 /// One verb call: reassembled result_json bytes + terminal is_error.
 async fn call(client: &mut Client, session: &str, verb: &str, args: Value) -> (Vec<u8>, bool) {
-    let chunks = raw_chunks(client, session, verb, args.to_string()).await;
+    let (chunks, request_id) = raw_chunks(client, session, verb, args.to_string()).await;
     let (bytes, terminal) = reassemble(&chunks).unwrap_or_else(|e| panic!("{verb}: {e}"));
     assert_eq!(terminal.total_bytes as usize, bytes.len(), "{verb}");
-    assert_eq!(terminal.request_id, format!("g1-{verb}"), "{verb}");
+    assert_eq!(terminal.request_id, request_id, "{verb}");
     // Bus envelope not lit yet in T1: present on terminal, fields empty.
     assert_eq!(terminal.agent_id, "", "{verb}");
     assert_eq!(terminal.digest, "", "{verb}");
@@ -134,7 +148,7 @@ async fn call_collect(
     let req = Request::new(VerbRequest {
         session_id: session.to_string(),
         args_json: args.to_string(),
-        request_id: format!("g1-{verb}"),
+        request_id: unique_request_id(verb),
     });
     let resp = match verb {
         "think" => client.think(req).await,
@@ -406,6 +420,31 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
     .await;
     assert_eq!(rev["rev"], 2);
 
+    // T2b deliberate replay: the SAME request_id + payload twice
+    // returns the stored result — the second learn succeeds with
+    // the original ref where a re-dispatch would refuse the
+    // duplicate title (see tests/receipts.rs for the full G4).
+    let replay_args = json!({
+        "title": "replay fixture", "kind": "fact", "body": "stored, not re-run"
+    });
+    let mut replay_refs = Vec::new();
+    for _ in 0..2 {
+        let resp = client
+            .learn(Request::new(VerbRequest {
+                session_id: s.into(),
+                args_json: replay_args.to_string(),
+                request_id: "g1-replay-learn".into(),
+            }))
+            .await
+            .unwrap();
+        let (bytes, terminal) = collect(resp.into_inner()).await.unwrap();
+        assert!(!terminal.is_error, "replay must succeed: {bytes:?}");
+        assert_eq!(terminal.request_id, "g1-replay-learn");
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        replay_refs.push(body["ref"].as_str().unwrap().to_string());
+    }
+    assert_eq!(replay_refs[0], replay_refs[1], "one original ref, replayed");
+
     // plan: seed a huge ledger, then a chunked list vs dispatch.
     let mut first_id = None;
     for i in 0..60 {
@@ -422,7 +461,7 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
         .await;
         first_id.get_or_insert(item["id"].as_i64().unwrap());
     }
-    let chunks = raw_chunks(
+    let (chunks, _request_id) = raw_chunks(
         &mut client,
         s,
         "plan",

@@ -89,8 +89,13 @@ async fn grpc_call(client: &mut Client, session: &str, verb: &str, args: Value) 
     let (bytes, terminal) = collect(resp.into_inner())
         .await
         .unwrap_or_else(|s| panic!("{verb} collect: {s}"));
-    // The bus envelope stays unlit in M1 (items 30/33/37 own it).
-    assert_eq!(terminal.digest, "", "{verb}: terminal digest stays empty");
+    // M1 left the envelope unlit; T3c (item 33) lit it: the digest is
+    // empty or the stable-header rendering of this session's unacked.
+    assert!(
+        terminal.digest.is_empty() || terminal.digest.starts_with("braind-digest:"),
+        "{verb}: malformed terminal digest {:?}",
+        terminal.digest
+    );
     (serde_json::from_slice(&bytes).unwrap(), terminal.is_error)
 }
 

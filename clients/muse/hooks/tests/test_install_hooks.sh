@@ -164,5 +164,165 @@ OUT=$(printf '%s' '{"hook_event_name":"Stop","stop_hook_active":false,"cwd":"/tm
 MUSE_SETTINGS="$SETTINGS2" bash "$WEIRD/clients/muse/install.sh" --uninstall-hooks >"$TMP/run11.log" 2>&1; check "weird-path uninstall exits 0" $?
 [[ $(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print("yes" if any("braind-stop-sweep.sh" in h.get("command","") for gs in (s.get("hooks") or {}).values() for g in gs for h in g.get("hooks",[])) else "no")' "$SETTINGS2") == no ]]; check "weird-path uninstall removed managed Stop (quoted identity parsed)" $?
 
+# --- Muse settings-writer coordination (74cd turn 3): Muse guards
+# settings writes with the .settings.json.lock flock beside the file.
+# The installer must hold that same lock across its read-modify-write,
+# so it waits while Muse (simulated) edits under the lock, and the
+# edit made under the lock survives next to the hook changes.
+SETTINGS5="$TMP/settings-muse-lock.json"
+printf '{"model":"locky"}\n' > "$SETTINGS5"
+python3 - "$SETTINGS5" "$TMP" <<'PY' &
+import fcntl, json, os, sys, time
+settings, tmp = sys.argv[1:3]
+lock = os.path.join(os.path.dirname(settings), "." + os.path.basename(settings) + ".lock")
+fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o644)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open(os.path.join(tmp, "muse-lock.held"), "w").close()
+time.sleep(2)
+d = json.load(open(settings)); d["muse_edit"] = "survives"
+with open(settings, "w") as f: json.dump(d, f, indent=2)
+open(os.path.join(tmp, "muse-lock.edited"), "w").close()
+fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+PY
+WRITER_PID=$!
+for _ in $(seq 1 50); do [[ -f "$TMP/muse-lock.held" ]] && break; sleep 0.1; done
+MUSE_SETTINGS="$SETTINGS5" bash "$INSTALL" --hooks >"$TMP/run12.log" 2>&1 &
+INST_PID=$!
+sleep 1
+[[ ! -f "$TMP/muse-lock.edited" ]]; PRE_EDIT=$?
+if kill -0 "$INST_PID" 2>/dev/null; then WAITED=0; else WAITED=1; fi
+wait "$INST_PID"; INST_EC=$?
+wait "$WRITER_PID" 2>/dev/null
+check "installer exits 0 after muse-lock interleave" $INST_EC
+check "installer still waiting while muse lock held (shared lock)" $WAITED
+check "simulated muse edit happened under its lock" $PRE_EDIT
+[[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("muse_edit"))' "$SETTINGS5") == survives ]]; check "edit made under muse lock survives install (shared lock)" $?
+[[ $(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print("yes" if any("braind-stop-sweep.sh" in h.get("command","") for gs in (s.get("hooks") or {}).values() for g in gs for h in g.get("hooks",[])) else "no")' "$SETTINGS5") == yes ]]; check "hooks installed alongside interleaved muse edit" $?
+
+# --- Uncooperative writer between read and rename (74cd turn 3): a
+# writer ignoring every lock rewrites settings while the installer is
+# mid-transaction (detected via the same-directory temp file; a padded
+# settings body widens the dump window). The content recheck must
+# recompute from the fresh bytes — the racing edit and the hooks both
+# survive — instead of clobbering or failing.
+SETTINGS6="$TMP/settings-race.json"
+python3 -c 'import json,sys; json.dump({"model":"racy","pad":"x"*3000000}, open(sys.argv[1],"w"))' "$SETTINGS6"
+# The racing writer's replacement content is prepared up front so its
+# commit is a single rename that lands inside the installer's dump
+# window (before the recheck), not after the installer's own rename.
+python3 -c 'import json,sys; json.dump({"model":"racy","pad":"x"*3000000,"race_edit":"survives"}, open(sys.argv[1],"w"))' "$TMP/race-content.json"
+python3 - "$SETTINGS6" "$TMP" <<'PY' &
+import glob, os, shutil, sys, time
+settings, tmp = sys.argv[1:3]
+prepared = os.path.join(tmp, "race-content.json")
+deadline = time.time() + 30
+while time.time() < deadline:
+    if glob.glob(os.path.join(tmp, ".settings.braind-*")):
+        break
+    time.sleep(0.001)
+else:
+    sys.exit(3)  # never saw the installer mid-transaction
+shutil.copyfile(prepared, settings + ".race-tmp")
+os.replace(settings + ".race-tmp", settings)  # atomic, like a real settings writer
+open(os.path.join(tmp, "race.fired"), "w").close()
+PY
+RACE_PID=$!
+MUSE_SETTINGS="$SETTINGS6" bash "$INSTALL" --hooks >"$TMP/run13.log" 2>&1
+check "installer exits 0 despite uncooperative mid-transaction writer (retry)" $?
+wait "$RACE_PID"; RACE_EC=$?
+check "racing writer provably fired mid-transaction (not vacuous)" $RACE_EC
+[[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("race_edit"))' "$SETTINGS6") == survives ]]; check "uncooperative mid-transaction edit survives (recheck+retry)" $?
+[[ $(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print("yes" if any("braind-stop-sweep.sh" in h.get("command","") for gs in (s.get("hooks") or {}).values() for g in gs for h in g.get("hooks",[])) else "no")' "$SETTINGS6") == yes ]]; check "hooks installed alongside racing edit" $?
+
+# --- Merge retry preserves permission TIGHTENING (74cd turn 4): the
+# racing writer changes a key AND tightens 0644 -> 0600; the retry
+# must refresh bytes+metadata together so the replacement keeps 0600.
+SETTINGS7="$TMP/settings-mode-race.json"
+python3 -c 'import json,os,sys; json.dump({"model":"modey","pad":"x"*3000000}, open(sys.argv[1],"w")); os.chmod(sys.argv[1],0o644)' "$SETTINGS7"
+python3 -c 'import json,sys; json.dump({"model":"modey","pad":"x"*3000000,"mode_edit":"survives"}, open(sys.argv[1],"w"))' "$TMP/mode-content.json"
+python3 - "$SETTINGS7" "$TMP" <<'PY' &
+import glob, os, shutil, sys, time
+settings, tmp = sys.argv[1:3]
+prepared = os.path.join(tmp, "mode-content.json")
+deadline = time.time() + 30
+while time.time() < deadline:
+    if glob.glob(os.path.join(tmp, ".settings.braind-*")):
+        break
+    time.sleep(0.001)
+else:
+    sys.exit(3)
+shutil.copyfile(prepared, settings + ".race-tmp")
+os.chmod(settings + ".race-tmp", 0o600)
+os.replace(settings + ".race-tmp", settings)
+open(os.path.join(tmp, "mode-race.fired"), "w").close()
+PY
+MRACE_PID=$!
+MUSE_SETTINGS="$SETTINGS7" bash "$INSTALL" --hooks >"$TMP/run14.log" 2>&1
+check "installer exits 0 despite mode-tightening race (retry)" $?
+wait "$MRACE_PID"; check "mode-racing writer provably fired mid-transaction (not vacuous)" $?
+[[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("mode_edit"))' "$SETTINGS7") == survives ]]; check "mode-race key edit survives (recheck+retry)" $?
+[[ $(stat -c %a "$SETTINGS7") == 600 ]]; check "retry preserves tightened 0600 (bytes+metadata together)" $?
+
+# --- Chmod-only race (74cd turn 5 #2): the racing writer changes
+# ONLY the mode (0644 -> 0600), no bytes. The final comparison must
+# compare the complete (bytes, mode) snapshot and retry, or the
+# replacement resurrects 0644 and undoes the tightening it observed.
+SETTINGS7B="$TMP/settings-chmod-race.json"
+python3 -c 'import json,os,sys; json.dump({"model":"chmoddy","pad":"x"*3000000}, open(sys.argv[1],"w")); os.chmod(sys.argv[1],0o644)' "$SETTINGS7B"
+python3 - "$SETTINGS7B" "$TMP" <<'PY' &
+import glob, os, sys, time
+settings, tmp = sys.argv[1:3]
+deadline = time.time() + 30
+while time.time() < deadline:
+    if glob.glob(os.path.join(tmp, ".settings.braind-*")):
+        break
+    time.sleep(0.001)
+else:
+    sys.exit(3)
+os.chmod(settings, 0o600)  # permissions only; bytes untouched
+open(os.path.join(tmp, "chmod-race.fired"), "w").close()
+PY
+CRACE_PID=$!
+MUSE_SETTINGS="$SETTINGS7B" bash "$INSTALL" --hooks >"$TMP/run14b.log" 2>&1
+check "installer exits 0 despite chmod-only race (retry)" $?
+wait "$CRACE_PID"; check "chmod-only writer provably fired mid-transaction (not vacuous)" $?
+[[ $(stat -c %a "$SETTINGS7B") == 600 ]]; check "chmod-only 0644->0600 tightening preserved ((bytes,mode) snapshot retry)" $?
+[[ $(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print("yes" if any("braind-stop-sweep.sh" in h.get("command","") for gs in (s.get("hooks") or {}).values() for g in gs for h in g.get("hooks",[])) else "no")' "$SETTINGS7B") == yes ]]; check "hooks installed alongside chmod-only race" $?
+
+# --- Symlinked settings shared lock (74cd turn 4): native Muse 1.4.25
+# resolves the settings symlink before deriving .<name>.lock (verified
+# 2026-11-27: scratch-HOME `muse mcp add` through a symlink created
+# dotfiles/.real-settings.json.lock and blocked while it was held).
+# The installer must wait on the RESOLVED-target lock, keep the
+# symlink, and preserve an edit made under that lock.
+REAL8="$TMP/real8-settings.json"; printf '{"model":"linklock"}\n' > "$REAL8"
+LINK8="$TMP/link8-settings.json"; ln -s "$REAL8" "$LINK8"
+python3 - "$REAL8" "$TMP" <<'PY' &
+import fcntl, json, os, sys, time
+real, tmp = sys.argv[1:3]
+lock = os.path.join(os.path.dirname(real), "." + os.path.basename(real) + ".lock")
+fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o644)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open(os.path.join(tmp, "linklock.held"), "w").close()
+time.sleep(2)
+d = json.load(open(real)); d["muse_edit"] = "survives"
+with open(real, "w") as f: json.dump(d, f, indent=2)
+open(os.path.join(tmp, "linklock.edited"), "w").close()
+fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+PY
+LWRITER_PID=$!
+for _ in $(seq 1 50); do [[ -f "$TMP/linklock.held" ]] && break; sleep 0.1; done
+MUSE_SETTINGS="$LINK8" bash "$INSTALL" --hooks >"$TMP/run15.log" 2>&1 &
+LINST_PID=$!
+sleep 1
+if kill -0 "$LINST_PID" 2>/dev/null; then LWAITED=0; else LWAITED=1; fi
+wait "$LINST_PID"; LINST_EC=$?
+wait "$LWRITER_PID" 2>/dev/null
+check "symlinked-settings installer exits 0 after resolved-lock interleave" $LINST_EC
+check "installer waits on RESOLVED-target lock for symlinked settings" $LWAITED
+[[ -L "$LINK8" ]]; check "symlink preserved through locked install" $?
+[[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("muse_edit"))' "$REAL8") == survives ]]; check "edit under resolved lock survives symlinked install" $?
+[[ $(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print("yes" if any("braind-stop-sweep.sh" in h.get("command","") for gs in (s.get("hooks") or {}).values() for g in gs for h in g.get("hooks",[])) else "no")' "$REAL8") == yes ]]; check "hooks landed in resolved target after interleave" $?
+
 echo "=== $PASS passed, $FAIL failed ==="
 [[ $FAIL -eq 0 ]]

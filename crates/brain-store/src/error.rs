@@ -171,11 +171,20 @@ pub enum StoreError {
     )]
     UntiedSourceName { path: String },
 
-    #[error("status conflict on item {id}: expected {expected:?}, is {actual:?}")]
+    /// A CAS guard lost: the row is not in the expected state. For a
+    /// docket claim (D2) the epochs ride along — the loser learns the
+    /// WINNER's claim epoch (`actual_epoch`) so it can re-read and
+    /// decide, never retry blind.
+    #[error(
+        "status conflict on item {id}: expected {expected:?} (epoch {expected_epoch:?}), \
+         is {actual:?} (epoch {actual_epoch:?})"
+    )]
     StatusConflict {
         id: i64,
         expected: String,
         actual: String,
+        expected_epoch: Option<i64>,
+        actual_epoch: Option<i64>,
     },
 
     #[error("dependency cycle: item {item} cannot require {requires}")]
@@ -196,6 +205,51 @@ pub enum StoreError {
     /// never enter or leave `awaiting_review`).
     #[error("transition refused for item {id}: {reason}")]
     TransitionRefused { id: i64, reason: String },
+
+    /// Accept revalidation (D2): the proposal was made under a claim
+    /// epoch that no longer holds — a stale holder's work can never
+    /// bind. The proposal stays frozen for gate/owner disposition.
+    #[error(
+        "stale proposal epoch for item {id}: proposal binds epoch {proposal_epoch:?}, \
+         current claim epoch is {claim_epoch}"
+    )]
+    EpochStale {
+        id: i64,
+        proposal_epoch: Option<i64>,
+        claim_epoch: i64,
+    },
+
+    /// Accept revalidation (D2): the checklist changed after propose
+    /// (live digest != proposal digest). Re-propose to rebind.
+    #[error("checklist changed since proposal for item {id} (digest mismatch)")]
+    ChecklistChanged { id: i64 },
+
+    /// Accept revalidation (D2): unresolved blockers remain.
+    #[error("item {id} has {count} unresolved blocker(s): {event_ids:?}")]
+    BlockersOpen {
+        id: i64,
+        count: usize,
+        event_ids: Vec<String>,
+    },
+
+    /// Claim guard (D2): an edit claim named a worktree another
+    /// in_progress item in this partition already holds.
+    #[error("worktree {worktree:?} is held by in-progress item {held_by} (claiming item {id})")]
+    WorktreeHeld {
+        id: i64,
+        worktree: String,
+        held_by: i64,
+    },
+
+    /// Claim guard (D2): delegation depth exhausted — the item's
+    /// hop_count is at the configured max. Loud, never queued.
+    #[error("hop limit for item {id}: hop_count {hop_count} >= max {max} (delegation depth)")]
+    HopLimit { id: i64, hop_count: i64, max: i64 },
+
+    /// Claim guard (D2): the agent already holds the configured max
+    /// in-progress claims in this partition. Loud, never queued.
+    #[error("slot limit for agent {agent:?}: holds {held} in-progress claim(s), max {max}")]
+    SlotLimit { agent: String, held: i64, max: i64 },
 
     /// Space/bundle kind is set once at creation (D1): a later,
     /// different kind refuses.

@@ -424,6 +424,235 @@ pub trait EventSource: Send + Sync {
         -> Result<Vec<BusEvent>, BusError>;
 }
 
+// ── D2 docket (item 36): daemon transition + lazy expiry sweep ──────
+//
+// The daemon-side half of the docket: the store's
+// `Ledger::transition_guarded` owns the claim CAS, guards, and gate
+// revalidation; this layer owns the WALL CLOCK (lease computation
+// from `[bus] docket_lease_secs`), the guard values (from `[bus]`),
+// proposal-evidence RESOLUTION (the store checks pointer shape
+// only), and the completion emit the store writes atomically on
+// accept/cancel. Epic 13 M3 calls this from the plan verb; there is
+// no other caller yet and no wire op here.
+//
+// EXPIRY CONTRACT (v1, no background timer): expiry is LAZY. The
+// sweep runs when a brain freshly opens (`AppState::brain`) and at
+// the top of every `docket_transition` for its brain, so any path
+// that reports or mutates claim state through this layer sweeps
+// first. A lease that elapsed while nothing touched the brain
+// releases at the next touch — never silently mid-read elsewhere.
+
+use brain_store::ledger::Transition;
+use brain_store::{BrainName, Item, Pointer, StoreError};
+use chrono::Utc;
+
+use crate::state::AppState;
+
+/// The actor stamped on item_events rows the expiry sweep appends.
+const EXPIRY_ACTOR: &str = "braind-expiry";
+
+impl AppState {
+    /// Run the docket `Expire` row over every open brain once,
+    /// returning the `(brain, item)` pairs actually released. One
+    /// brain's failure is logged and never blocks the others.
+    pub async fn expire_dockets_once(&self) -> Vec<(BrainName, i64)> {
+        let now = Utc::now().to_rfc3339();
+        let mut released = Vec::new();
+        for (name, brain) in self.open_brains().await {
+            match brain.partition.ledger().expire_leases(EXPIRY_ACTOR, &now) {
+                Ok(ids) => released.extend(ids.into_iter().map(|id| (name.clone(), id))),
+                Err(e) => {
+                    tracing::warn!(brain = %name, error = %e, "docket expiry sweep failed")
+                }
+            }
+        }
+        released
+    }
+
+    /// One docket transition against `brain`'s item `id`, with the
+    /// daemon's clock, guards, evidence resolution, and completion
+    /// emission applied. A claim whose `lease_until` is EMPTY gets
+    /// `now + [bus] docket_lease_secs`; a propose's evidence pointers
+    /// must RESOLVE (live record / existing row / bus event, the E4
+    /// evidence path) and are rewritten to their canonical spellings
+    /// before the store binds them; accept and cancel queue their
+    /// completion event in the transition's own transaction and
+    /// drain the outbox before returning. No actor identity is
+    /// checked anywhere here (trusted-local).
+    pub async fn docket_transition(
+        &self,
+        brain: &BrainName,
+        id: i64,
+        t: Transition,
+        actor: &str,
+    ) -> Result<Item, StoreError> {
+        let b = self.brain(brain).await?;
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let t = match t {
+            Transition::Claim {
+                agent_id,
+                lease_until,
+                mode,
+                gate_agent_id,
+                worktree,
+                expected_epoch,
+            } => Transition::Claim {
+                agent_id,
+                lease_until: if lease_until.trim().is_empty() {
+                    (now_dt
+                        + chrono::Duration::seconds(
+                            i64::try_from(self.config.bus.docket_lease_secs)
+                                .unwrap_or(i64::MAX)
+                                .max(1),
+                        ))
+                    .to_rfc3339()
+                } else {
+                    lease_until
+                },
+                mode,
+                gate_agent_id,
+                worktree,
+                expected_epoch,
+            },
+            Transition::Propose { evidence } => Transition::Propose {
+                evidence: self.resolve_proposal_evidence(id, &evidence).await?,
+            },
+            other => other,
+        };
+        let emit = match &t {
+            Transition::Accept => Some(self.completion_emit(brain, id, "accept", actor)),
+            Transition::Cancel => Some(self.completion_emit(brain, id, "cancel", actor)),
+            _ => None,
+        };
+        let completes = emit.is_some();
+        let item = {
+            let _guard = b.write_lock().await;
+            // Lazy expiry first: the transition (and the claim state
+            // it returns) never observes an unreleased stale lease
+            // in this brain.
+            b.partition.ledger().expire_leases(EXPIRY_ACTOR, &now)?;
+            b.partition.ledger().transition_guarded(
+                id,
+                t,
+                actor,
+                &now,
+                &self.config.bus.guards(),
+                emit.as_ref(),
+            )?
+        };
+        if completes {
+            // Same cadence as every mutating dispatch: the row the
+            // transition queued is drained before the caller reads
+            // the result (backlog, if any, is the report's, reported
+            // inside publish_outbox_once — never fatal here).
+            self.publish_outbox_once().await;
+        }
+        Ok(item)
+    }
+
+    /// The completion emit for accept/cancel: completion class,
+    /// targeted at the item's own brain (the space whose log carries
+    /// it — subscriptions match at read time, as in the plan verb's
+    /// transition emits). The ledger fills `item_id`, `item_ref`
+    /// (`space:items:id`), `actor`, and `title` into `data` inside
+    /// the transition transaction.
+    fn completion_emit(
+        &self,
+        brain: &BrainName,
+        id: i64,
+        transition: &'static str,
+        actor: &str,
+    ) -> brain_store::OutboxEmit {
+        let mut emit = brain_store::OutboxEmit::new(
+            ulid::Ulid::new().to_string(),
+            brain.as_str(),
+            brain_store::EventClass::Completion,
+            format!("item {transition} in {brain}: {brain}:items:{id}"),
+        );
+        emit.data = serde_json::json!({"transition": transition, "actor": actor});
+        emit
+    }
+
+    /// Proposal evidence must resolve, mirroring the learn path's
+    /// record-evidence rule (the E4-extended one: an `events` row
+    /// cites the bus): a live record, an in-bounds chunk, an
+    /// existing row. Each pointer is rewritten to the canonical
+    /// spelling of what it resolved to. Refusals name the pointer.
+    async fn resolve_proposal_evidence(
+        &self,
+        id: i64,
+        evidence: &[String],
+    ) -> Result<Vec<String>, StoreError> {
+        let refused = |p: &str, why: String| StoreError::TransitionRefused {
+            id,
+            reason: format!("proposal evidence {p:?} does not resolve: {why}"),
+        };
+        let mut out = Vec::with_capacity(evidence.len());
+        for raw in evidence {
+            let p = Pointer::parse(raw)?;
+            let local = p.brain().localize(&self.origin);
+            let b = self
+                .brain(&local)
+                .await
+                .map_err(|e| refused(raw, e.to_string()))?;
+            let resolved = match &p {
+                Pointer::Record { entity, .. } | Pointer::Chunk { entity, .. } => {
+                    let shadow = b
+                        .partition
+                        .resolve(entity)?
+                        .filter(|s| !s.tombstoned)
+                        .ok_or_else(|| refused(raw, "no live record".into()))?;
+                    match &p {
+                        Pointer::Chunk { range, .. } => {
+                            let n = b
+                                .knowledge
+                                .version_chunk_count(&shadow.current_version_id)
+                                .await? as u32;
+                            if range.end >= n {
+                                return Err(refused(
+                                    raw,
+                                    format!("chunk range out of bounds (record has {n} chunks)"),
+                                ));
+                            }
+                            Pointer::chunk(b.canonical.clone(), &shadow.entity_id, *range)
+                        }
+                        _ => Pointer::record(b.canonical.clone(), &shadow.entity_id),
+                    }
+                }
+                Pointer::Row {
+                    collection, key, ..
+                } => {
+                    let bus_event = if collection == brain_store::collections::EVENTS {
+                        b.partition.bus().get(key)?
+                    } else {
+                        None
+                    };
+                    let key = if collection == brain_store::collections::ITEMS {
+                        let item_id = key
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|i| b.partition.ledger().get(*i).is_ok())
+                            .ok_or_else(|| refused(raw, "no such row".into()))?;
+                        item_id.to_string()
+                    } else if let Some(event) = bus_event {
+                        event.event_id
+                    } else {
+                        b.partition
+                            .collections()
+                            .get(collection, key)?
+                            .ok_or_else(|| refused(raw, "no such row".into()))?;
+                        key.clone()
+                    };
+                    Pointer::row(b.canonical.clone(), collection, key)
+                }
+            };
+            out.push(resolved.to_string());
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1144,5 +1373,179 @@ mod tests {
             Err(BusError::NonContiguousAck("e2".into()))
         );
         assert_eq!(src.cursor_of("s1"), before);
+    }
+
+    // ── D2 (item 36): daemon docket transition + expiry sweep ──────
+
+    fn open_state(home: &std::path::Path) -> std::sync::Arc<crate::state::AppState> {
+        use brain_embed::hash_embed::HashEmbedder;
+        let embedder = std::sync::Arc::new(HashEmbedder::new(64));
+        let mut config = crate::config::Config::default();
+        config.origin.user = Some("tester".into());
+        config.origin.host = Some("testhost".into());
+        config.bus.docket_lease_secs = 60;
+        crate::state::AppState::open(
+            brain_store::BraindHome::new(home),
+            config,
+            embedder.clone(),
+            embedder,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn d2_daemon_claim_propose_accept_and_lazy_expiry() {
+        use brain_store::ledger::Transition;
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let plan = BrainName::parse("plan/x").unwrap();
+        st.create_brain(&plan, "x").await.unwrap();
+        let b = st.brain(&plan).await.unwrap();
+        let item = b
+            .partition
+            .ledger()
+            .add(
+                &brain_store::NewItem {
+                    item_type: "task".into(),
+                    title: "daemon docket".into(),
+                    ..Default::default()
+                },
+                "orch",
+            )
+            .unwrap();
+
+        // Claim with an empty lease: the daemon stamps now + 60s
+        // ([bus] docket_lease_secs as overridden above).
+        let before = Utc::now();
+        let claimed = st
+            .docket_transition(
+                &plan,
+                item.id,
+                Transition::Claim {
+                    agent_id: "agent-1".into(),
+                    lease_until: String::new(),
+                    mode: Some("read".into()),
+                    gate_agent_id: None,
+                    worktree: None,
+                    expected_epoch: Some(0),
+                },
+                "agent-1",
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed.claim_epoch, 1);
+        let lease = chrono::DateTime::parse_from_rfc3339(&claimed.lease_until.unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        let secs = (lease - before).num_seconds();
+        assert!((55..=65).contains(&secs), "lease ~60s out, got {secs}");
+
+        // Unresolvable evidence refuses before the store is touched.
+        let err = st
+            .docket_transition(
+                &plan,
+                item.id,
+                Transition::Propose {
+                    evidence: vec!["plan/x:items:999".into()],
+                },
+                "agent-1",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::TransitionRefused { .. }), "{err}");
+        assert_eq!(
+            b.partition.ledger().get(item.id).unwrap().item.status,
+            "in_progress"
+        );
+
+        // Resolvable evidence binds (rewritten to its canonical
+        // spelling); accept lands done and publishes ONE completion.
+        let proposed = st
+            .docket_transition(
+                &plan,
+                item.id,
+                Transition::Propose {
+                    evidence: vec![format!("plan/x:items:{}", item.id)],
+                },
+                "agent-1",
+            )
+            .await
+            .unwrap();
+        assert!(
+            proposed
+                .proposal_evidence_json
+                .as_deref()
+                .unwrap()
+                .contains(&format!("tester/testhost/plan/x:items:{}", item.id)),
+            "{:?}",
+            proposed.proposal_evidence_json
+        );
+        let accepted = st
+            .docket_transition(&plan, item.id, Transition::Accept, "gate-1")
+            .await
+            .unwrap();
+        assert_eq!(accepted.status, "done");
+        let events = b.partition.bus().after(0, 10).unwrap();
+        assert_eq!(events.len(), 1, "exactly one completion published");
+        assert_eq!(events[0].class, brain_store::EventClass::Completion);
+        assert!(
+            events[0]
+                .body
+                .contains(&format!("\"item_ref\":\"plan/x:items:{}\"", item.id)),
+            "completion payload names space:items:id: {}",
+            events[0].body
+        );
+        assert_eq!(b.partition.bus().outbox_backlog().unwrap().0, 0);
+
+        // Lazy expiry: a claim whose lease is already past releases
+        // on the next docket touch of the brain (here, a fresh claim
+        // through the daemon — the sweep runs first).
+        let stale = b
+            .partition
+            .ledger()
+            .add(
+                &brain_store::NewItem {
+                    item_type: "task".into(),
+                    title: "stale lease".into(),
+                    ..Default::default()
+                },
+                "orch",
+            )
+            .unwrap();
+        b.partition
+            .ledger()
+            .transition(
+                stale.id,
+                Transition::Claim {
+                    agent_id: "gone".into(),
+                    lease_until: "2000-01-01T00:00:00Z".into(),
+                    mode: Some("read".into()),
+                    gate_agent_id: None,
+                    worktree: None,
+                    expected_epoch: None,
+                },
+                "gone",
+                "1999-12-31T00:00:00Z",
+            )
+            .unwrap();
+        let reclaimed = st
+            .docket_transition(
+                &plan,
+                stale.id,
+                Transition::Claim {
+                    agent_id: "agent-2".into(),
+                    lease_until: String::new(),
+                    mode: Some("read".into()),
+                    gate_agent_id: None,
+                    worktree: None,
+                    expected_epoch: Some(2),
+                },
+                "agent-2",
+            )
+            .await
+            .unwrap();
+        assert_eq!(reclaimed.claim_agent_id.as_deref(), Some("agent-2"));
+        assert_eq!(reclaimed.claim_epoch, 3, "expiry bumped, claim bumped");
+        assert!(st.expire_dockets_once().await.is_empty());
     }
 }

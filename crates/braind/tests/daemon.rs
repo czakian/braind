@@ -5747,3 +5747,183 @@ async fn e5_event_source_consumer_mapping_and_ack_law() {
         .unwrap();
     assert!(rx2.recv().await.is_none());
 }
+
+// ── D3 (item 39): attach kind wire + gated bundle closeout ──────────────
+
+// (f) attach kind wire: create space+bundle over dispatch, discover
+// shows kinds only when set, kind without create refuses, and a
+// legacy attach response is byte-identical to the pre-D3 shape.
+#[tokio::test]
+async fn d3_attach_kind_wire_and_discover_kinds() {
+    let h = harness();
+    let s = "sess-d3-wire";
+    // kind without create refuses and creates nothing.
+    let msg = call_err(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["team"], "kind": "space" }),
+    )
+    .await;
+    assert!(msg.contains("create"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/run"], "create": true, "kind": "bundle" }),
+    )
+    .await;
+    assert!(msg.contains("space"), "{msg}");
+    let msg = call_err(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/"], "create": true, "kind": "bundle", "space": "team" }),
+    )
+    .await;
+    assert!(msg.contains("exact"), "{msg}");
+
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["team"], "create": true, "kind": "space", "description": "team space" }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/run"], "create": true, "kind": "bundle", "space": "team", "description": "run bundle" }),
+    )
+    .await;
+    // A legacy plain brain for contrast.
+    let legacy = call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["notes"], "create": true, "write": "notes" }),
+    )
+    .await;
+    // Legacy bytes: exactly {attached, write}, nothing kind-shaped.
+    assert_eq!(
+        legacy,
+        json!({ "attached": ["team", "plan/run", "notes"], "write": "notes" })
+    );
+
+    let disc = call(&h, s, "discover", json!({})).await;
+    let rows = disc["brains"].as_array().unwrap();
+    let row = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap().clone();
+    assert_eq!(row("team")["kind"], "space", "{}", row("team"));
+    assert!(row("team").get("space").is_none(), "{}", row("team"));
+    assert_eq!(row("plan/run")["kind"], "bundle", "{}", row("plan/run"));
+    assert_eq!(row("plan/run")["space"], "team", "{}", row("plan/run"));
+    assert!(row("notes").get("kind").is_none(), "{}", row("notes"));
+    assert!(row("notes").get("space").is_none(), "{}", row("notes"));
+}
+
+// (b) HEADLINE: the space holds an OPEN follow-up plus a blocker
+// thread referenced from the bundle by item_refs; the bundle
+// deletes (open space work never blocks); a FRESH AppState and a
+// fresh session with ONLY the space attached find the follow-up
+// (plan list) and the thread (think follow team:events:<id>).
+#[tokio::test]
+async fn d3_headline_space_followup_survives_bundle_closeout_fresh_session() {
+    let h = harness();
+    let s = "sess-d3-headline";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["team"], "create": true, "kind": "space" }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/run"], "create": true, "kind": "bundle", "space": "team" }),
+    )
+    .await;
+
+    // The OPEN space-owned follow-up (must never block closeout).
+    let follow = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "team", "op": "add", "item_type": "task",
+                "title": "space follow-up after the run" }),
+    )
+    .await;
+    let follow_id = follow["id"].as_i64().unwrap();
+    assert_eq!(follow["status"], "open");
+
+    // The space blocker thread, appended to the SPACE log.
+    let thread_id = brain_store::bus::source_event_id_for_version("d3-headline-thread");
+    let space_brain = h
+        .state
+        .brain(&BrainName::parse("team").unwrap())
+        .await
+        .unwrap();
+    space_brain
+        .partition
+        .bus()
+        .append(&brain_store::NewEvent::new(
+            thread_id.clone(),
+            brain_store::EventClass::Blocker,
+            "owner must decide the corridor width",
+        ))
+        .unwrap();
+
+    // A bundle item referencing the space thread by item_refs; it
+    // finishes, so the bundle itself holds no unresolved work.
+    let bundle_item = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/run", "op": "add", "item_type": "task",
+                "title": "bundle work citing the space thread" }),
+    )
+    .await;
+    let bundle_item_id = bundle_item["id"].as_i64().unwrap();
+    call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/run", "op": "update", "id": bundle_item_id,
+                "status": "done",
+                "add_refs": [["record", format!("team:events:{thread_id}")]] }),
+    )
+    .await;
+
+    // The bundle closes out despite the open space follow-up.
+    call(
+        &h,
+        s,
+        "delete",
+        json!({ "brain": "plan/run", "confirm": "plan/run" }),
+    )
+    .await;
+    assert!(!h.home.path().join("brains/plan/run/state.sqlite").is_file());
+
+    // FRESH AppState over the same home, fresh session, ONLY the space.
+    let embedder = Arc::new(HashEmbedder::new(64));
+    let h2 = harness_at(h.home.clone(), embedder.clone(), embedder);
+    let s2 = "sess-d3-fresh";
+    call(&h2, s2, "attach", json!({ "brains": ["team"] })).await;
+    let listed = call(&h2, s2, "plan", json!({ "brain": "team", "op": "list" })).await;
+    let items = listed["items"].as_array().unwrap();
+    let found = items.iter().find(|i| i["id"] == follow_id).unwrap();
+    assert_eq!(found["status"], "open", "{found}");
+    assert_eq!(found["title"], "space follow-up after the run");
+    let followed = call(
+        &h2,
+        s2,
+        "think",
+        json!({ "ref": format!("team:events:{thread_id}"), "view": "row" }),
+    )
+    .await;
+    assert_eq!(followed["event_id"], thread_id, "{followed}");
+    assert_eq!(followed["body"], "owner must decide the corridor width");
+    assert_eq!(followed["ref"], format!("team:events:{thread_id}"));
+}

@@ -105,6 +105,32 @@ else
   ok "no stub carries allowed-tools/disable-model-invocation"
 fi
 
+# Installer + hook tests (item 33; muse smoke precedent). The install
+# tests run entirely against scratch CODEX_HOMEs under mktemp.
+if bash -n "$ROOT/install.sh" 2>/dev/null; then
+  ok "bash -n install.sh"
+else
+  fail "bash -n install.sh"
+fi
+
+if python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$ROOT/hooks/hooks.json" 2>/dev/null; then
+  ok "hooks/hooks.json valid JSON"
+else
+  fail "hooks/hooks.json invalid JSON"
+fi
+
+if bash "$ROOT/hooks/tests/test_lifecycle_hooks.sh" >/dev/null 2>&1; then
+  ok "hooks/tests/test_lifecycle_hooks.sh"
+else
+  fail "hooks/tests/test_lifecycle_hooks.sh"
+fi
+
+if bash "$ROOT/hooks/tests/test_install_hooks.sh" >/dev/null 2>&1; then
+  ok "hooks/tests/test_install_hooks.sh"
+else
+  fail "hooks/tests/test_install_hooks.sh"
+fi
+
 echo
 echo "=== $PASS passed, $FAIL failed ==="
 [[ $FAIL -eq 0 ]]

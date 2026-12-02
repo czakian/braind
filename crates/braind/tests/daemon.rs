@@ -4980,3 +4980,159 @@ async fn read_only_plan_ops_add_only_the_dispatch_heartbeat() {
         "plan link stamps no actor and must append only the dispatch heartbeat"
     );
 }
+
+// ── E4 (item 34): archived events follow, are citable, and never enter
+// think search. Small-scale think-identity harness for the E5 gate. ──
+
+#[tokio::test]
+async fn e4_archived_event_follows_is_citable_and_think_search_is_identical() {
+    let h = harness();
+    let s = "e4";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["space"], "create": true, "write": "space" }),
+    )
+    .await;
+    // Fixed corpus.
+    for (title, body) in [
+        (
+            "replay windows",
+            "archive window replay tokens keep cursors honest",
+        ),
+        (
+            "ledger notes",
+            "archive window replay tokens beside the ledger rows",
+        ),
+        (
+            "unrelated",
+            "gardening weather and tomato watering schedules",
+        ),
+    ] {
+        call(
+            &h,
+            s,
+            "learn",
+            json!({ "title": title, "kind": "fact", "body": body }),
+        )
+        .await;
+    }
+    let snapshot = |page: &Value| -> Vec<(String, f64)> {
+        page["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["ref"].as_str().unwrap().to_string(),
+                    e["score"].as_f64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let query = json!({ "query": "archive window replay tokens" });
+    let before = snapshot(&call(&h, s, "think", query.clone()).await);
+    assert!(!before.is_empty());
+
+    // One aged event (91 days old, carrying the query tokens so a stray
+    // projection would rank it) and one live event, then sweep.
+    let brain = h
+        .state
+        .brain(&BrainName::parse("space").unwrap())
+        .await
+        .unwrap();
+    let aged_id = "01M8D0000000000000000000E4";
+    let mut aged = brain_store::NewEvent::new(
+        aged_id,
+        brain_store::EventClass::Chat,
+        "archive window replay tokens from an old chat",
+    );
+    aged.created_at = Some((chrono::Utc::now() - chrono::Duration::days(91)).to_rfc3339());
+    brain.partition.bus().append(&aged).unwrap();
+    let live_id = "01M8D0000000000000000000E5";
+    brain
+        .partition
+        .bus()
+        .append(&brain_store::NewEvent::new(
+            live_id,
+            brain_store::EventClass::Chat,
+            "archive window replay tokens from a fresh chat",
+        ))
+        .unwrap();
+    let moved = brain
+        .partition
+        .bus()
+        .archive_sweep(chrono::Utc::now(), &brain_store::bus::BusCaps::default())
+        .unwrap();
+    assert_eq!(moved, 1, "only the aged event leaves the live window");
+
+    // (e) think identity: same ordered refs, same scores, and no event
+    // ever surfaces as a search candidate.
+    let after = snapshot(&call(&h, s, "think", query).await);
+    assert_eq!(
+        after.iter().map(|(r, _)| r).collect::<Vec<_>>(),
+        before.iter().map(|(r, _)| r).collect::<Vec<_>>(),
+        "ordered refs identical before/after append+sweep"
+    );
+    for ((_, a), (_, b)) in after.iter().zip(&before) {
+        assert!((a - b).abs() < 1e-6, "scores identical: {a} vs {b}");
+    }
+    assert!(
+        after.iter().all(|(r, _)| !r.contains(":events:")),
+        "think search never returns events: {after:?}"
+    );
+
+    // (b-follow) think follow view=row returns the archived event row.
+    let followed = call(
+        &h,
+        s,
+        "think",
+        json!({ "ref": format!("space:events:{aged_id}"), "view": "row" }),
+    )
+    .await;
+    assert_eq!(followed["event_id"], aged_id, "{followed}");
+    assert_eq!(
+        followed["body"],
+        "archive window replay tokens from an old chat"
+    );
+    assert!(followed["archived_at"].is_string(), "{followed}");
+    assert_eq!(followed["ref"], format!("space:events:{aged_id}"));
+    let followed_live = call(
+        &h,
+        s,
+        "think",
+        json!({ "ref": format!("space:events:{live_id}"), "view": "row" }),
+    )
+    .await;
+    assert_eq!(followed_live["event_id"], live_id);
+    assert!(followed_live["archived_at"].is_null(), "{followed_live}");
+
+    // (d) record evidence may cite the archived event — even spelled
+    // lowercase — and is stored under the canonical spelling.
+    let cited = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "grounded in an old chat", "kind": "insight", "body": "the old chat said so",
+                "evidence": [{ "type": "record", "ref": format!("space:events:{}", aged_id.to_lowercase()) }],
+                "strict": true }),
+    )
+    .await;
+    let rec = call(&h, s, "think", json!({ "ref": cited["ref"] })).await;
+    assert_eq!(
+        rec["evidence"][0]["ref"],
+        format!("tester/testhost/space:events:{aged_id}"),
+        "{rec}"
+    );
+    // A nonexistent event refuses like any missing row.
+    let msg = call_err(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "grounded in nothing", "kind": "insight", "body": "x",
+                "evidence": [{ "type": "record", "ref": "space:events:01M8D0000000000000000000ZZ" }] }),
+    )
+    .await;
+    assert!(msg.contains("no such row"), "{msg}");
+}

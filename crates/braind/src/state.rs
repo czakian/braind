@@ -226,6 +226,9 @@ fn stored_state(id: &str, s: &Session, updated_at: DateTime<Utc>) -> brain_store
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OutboxDrainReport {
     pub published: usize,
+    /// Events the E4 archive sweep moved out of the live window
+    /// across the open brains during this pass (moved, never deleted).
+    pub archived: usize,
     pub unpublished: usize,
     pub oldest_unpublished_at: Option<String>,
     pub oldest_unpublished_age_secs: Option<i64>,
@@ -371,8 +374,8 @@ impl AppState {
             // proceeds. The drain never fails the open: backlog is
             // reported, not fatal.
             let report = self.publish_outbox_once().await;
-            if report.published > 0 {
-                tracing::info!(brain = %name, published = report.published, "drained bus outbox at open");
+            if report.published > 0 || report.archived > 0 {
+                tracing::info!(brain = %name, published = report.published, archived = report.archived, "drained bus outbox at open");
             }
         }
         Ok(brain)
@@ -575,6 +578,25 @@ impl AppState {
                 }
                 Err(e) => report.failures.push(format!("{name}: outbox backlog: {e}")),
             }
+            // E4 archive sweep on the same cadence as the drain (every
+            // mutating dispatch, and the fresh-open seam in `brain()` —
+            // `AppState::open` itself opens no brains, so this is where
+            // "sweep at open" can actually run): events past the live
+            // window move to the archive with their identity intact.
+            // A sweep failure is reported, never fatal to other brains.
+            match brain
+                .partition
+                .bus()
+                .archive_sweep(Utc::now(), &self.config.bus.caps())
+            {
+                Ok(moved) => {
+                    if moved > 0 {
+                        tracing::info!(brain = %name, moved, "archived bus events past the live window");
+                    }
+                    report.archived += moved;
+                }
+                Err(e) => report.failures.push(format!("{name}: archive sweep: {e}")),
+            }
         }
         report.oldest_unpublished_age_secs = report
             .oldest_unpublished_at
@@ -655,10 +677,20 @@ impl AppState {
         if target_name == *source_name {
             event.item_id = payload["item_id"].as_i64();
         }
+        // E4 capacity mapping: the append runs under the [bus] caps
+        // with the row's own emission time as its clock. A capacity
+        // refusal (BusRateLimited) is just another Err here — the
+        // caller counts it in the drain report and this row stays
+        // unpublished, so the plan/learn that emitted it remains a
+        // successful state write. State writes win; only new bus
+        // traffic is ever refused.
+        let now = chrono::DateTime::parse_from_rfc3339(&row.created_at)
+            .map(|t| t.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
         let stored = target
             .partition
             .bus()
-            .append(&event)
+            .append_with_caps(&event, &self.config.bus.caps(), now)
             .map_err(|e| e.to_string())?;
         let marked = source
             .partition
@@ -3110,5 +3142,82 @@ mod tests {
                 .starts_with("team/brains/space:"),
             "{data}"
         );
+    }
+
+    // (E4) at bus capacity the publisher refuses the NEW BUS traffic
+    // only: the ledger write that emitted the event stands, its outbox
+    // row stays unpublished and counted, and the same pass sweeps aged
+    // events into the archive (identity intact).
+    #[tokio::test]
+    async fn e4_capacity_refusal_leaves_state_write_and_outbox_intact() {
+        let home = tempfile::tempdir().unwrap();
+        let plan = BrainName::parse("plan/x").unwrap();
+        let st = open_state(home.path());
+        st.create_brain(&plan, "x").await.unwrap();
+        let space = st
+            .create_brain(&BrainName::parse("space").unwrap(), "s")
+            .await
+            .unwrap();
+        // Fill the target's burst window (300 at one instant, seeded
+        // under generous caps so the seeding itself is not the cap).
+        let generous = brain_store::bus::BusCaps {
+            burst: 1_000_000,
+            rate_per_min: 1_000_000,
+            ..Default::default()
+        };
+        let now = Utc::now();
+        for i in 0..300u128 {
+            space
+                .partition
+                .bus()
+                .append_with_caps(
+                    &brain_store::NewEvent::new(
+                        ulid::Ulid::from(i + 1).to_string(),
+                        brain_store::EventClass::Chat,
+                        "m",
+                    ),
+                    &generous,
+                    now,
+                )
+                .unwrap();
+        }
+        let aged_id = "01M8D0000000000000000000E4";
+        let mut aged =
+            brain_store::NewEvent::new(aged_id, brain_store::EventClass::Chat, "old chat");
+        aged.created_at = Some((now - chrono::Duration::days(91)).to_rfc3339());
+        space.partition.bus().append(&aged).unwrap();
+
+        // The state write + its emission land first and must stand.
+        seed_done_item(&st, &plan, SRC1, "space").await;
+        let report = st.publish_outbox_once().await;
+        assert_eq!(report.published, 0, "{report:?}");
+        assert_eq!(
+            report.unpublished, 1,
+            "the refused row is counted, not dropped: {report:?}"
+        );
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|f| f.contains("bus rate limited")),
+            "{report:?}"
+        );
+        assert_eq!(
+            report.archived, 1,
+            "the aged event swept in the same pass: {report:?}"
+        );
+        let src = st.brain(&plan).await.unwrap();
+        assert_eq!(
+            src.partition.ledger().get(1).unwrap().item.status,
+            "done",
+            "the plan write was never endangered by the bus refusal"
+        );
+        assert_eq!(src.partition.bus().outbox_backlog().unwrap().0, 1);
+        let archived = space.partition.bus().get(aged_id).unwrap().unwrap();
+        assert!(
+            archived.archived_at.is_some(),
+            "followable from the archive"
+        );
+        assert_eq!(space.partition.bus().count().unwrap(), 300);
     }
 }

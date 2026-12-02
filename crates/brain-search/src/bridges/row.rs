@@ -6,7 +6,7 @@
 
 use async_trait::async_trait;
 use brain_core::Pointer;
-use brain_store::collections::ITEMS;
+use brain_store::collections::{EVENTS, ITEMS};
 use brain_store::{SearchSpec, StateHit, StoreError};
 use serde_json::{json, Value};
 
@@ -131,6 +131,39 @@ fn live_row(brain: &AttachedBrain<'_>, pointer: &Pointer) -> Result<Option<LiveR
             row,
             detail: full,
         }));
+    }
+    if collection == EVENTS {
+        // E4: a bus event (`space:events:<ulid>`) — read live-then-
+        // archive through Bus::get. Events are never projected, so
+        // there is no projected text: this arm only ever answers a
+        // FOLLOW (or an exact selection), never a search candidate.
+        // A miss falls through to the collections path below, where a
+        // grandfathered pre-v4 `events` document with this key still
+        // owns its pointer (bus and legacy keys can never collide).
+        if let Some(event) = brain.partition.bus().get(key)? {
+            let mut detail = serde_json::to_value(&event).unwrap_or(Value::Null);
+            detail["ref"] = json!(pointer.to_string());
+            // The inline row carries the envelope fields; the body is
+            // the excerpt-sized part and stays out of the row payload.
+            let mut row = detail.clone();
+            if let Some(obj) = row.as_object_mut() {
+                obj.remove("body");
+                obj.remove("ref");
+            }
+            let title = event
+                .body
+                .lines()
+                .next()
+                .filter(|l| !l.is_empty())
+                .map(|l| l.chars().take(80).collect::<String>())
+                .unwrap_or_else(|| event.event_id.clone());
+            return Ok(Some(LiveRow {
+                title,
+                projected_text: None,
+                row,
+                detail,
+            }));
+        }
     }
     let collections = brain.partition.collections();
     let Some((schema, _)) = collections.schema(collection)? else {

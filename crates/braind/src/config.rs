@@ -14,6 +14,7 @@ pub struct Config {
     pub model: ModelConfig,
     pub origin: OriginConfig,
     pub grpc: GrpcConfig,
+    pub bus: BusConfig,
 }
 
 /// This host's origin (DESIGN-v1 §2): the first two segments of every
@@ -120,6 +121,88 @@ impl GrpcConfig {
     }
 }
 
+/// The bounded space event log (E4, item 34), staged like `[grpc]`:
+/// binary before keys — a config written before the bus existed loads
+/// with the frozen defaults, and a partial `[bus]` section overrides
+/// per key. These caps refuse NEW BUS traffic only; ledger/knowledge
+/// writes never pass through them (a refused publish leaves its
+/// outbox row unpublished and the state write successful).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BusConfig {
+    /// Per-event body ceiling, bytes.
+    pub max_body_bytes: usize,
+    /// Sustained per-space ingest, events per minute (enforced as an
+    /// average over a 10-minute window).
+    pub rate_per_min: u64,
+    /// Burst allowance: events in any 60 seconds.
+    pub burst: u64,
+    /// Live replay window, count half: newest events kept live.
+    pub live_max_events: u64,
+    /// Live replay window, age half: days kept live.
+    pub live_days: u64,
+    /// Digest page size (E5 inbox/digest; carried here so the section
+    /// is complete before E5 lands).
+    pub digest_max_items: usize,
+    /// Digest token budget (E5; see `digest_max_items`).
+    pub digest_token_budget: usize,
+}
+
+impl Default for BusConfig {
+    fn default() -> Self {
+        let caps = brain_store::bus::BusCaps::default();
+        BusConfig {
+            max_body_bytes: caps.max_body_bytes,
+            rate_per_min: caps.rate_per_min,
+            burst: caps.burst,
+            live_max_events: caps.live_max_events,
+            live_days: caps.live_days,
+            digest_max_items: 20,
+            digest_token_budget: 1024,
+        }
+    }
+}
+
+impl BusConfig {
+    /// The store-side caps these settings thread into append/sweep.
+    pub fn caps(&self) -> brain_store::bus::BusCaps {
+        brain_store::bus::BusCaps {
+            max_body_bytes: self.max_body_bytes,
+            rate_per_min: self.rate_per_min,
+            burst: self.burst,
+            live_max_events: self.live_max_events,
+            live_days: self.live_days,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let nonzero = [
+            ("max_body_bytes", self.max_body_bytes as u64),
+            ("rate_per_min", self.rate_per_min),
+            ("burst", self.burst),
+            ("live_max_events", self.live_max_events),
+            ("digest_max_items", self.digest_max_items as u64),
+            ("digest_token_budget", self.digest_token_budget as u64),
+        ];
+        for (key, v) in nonzero {
+            if v == 0 {
+                return Err(format!("[bus] {key} must be at least 1"));
+            }
+        }
+        // The store refuses an oversized body against its fixed
+        // ceiling at emit time too; a cap above the frozen event-body
+        // max could never be honored end to end.
+        if self.max_body_bytes > brain_store::EVENT_BODY_MAX {
+            return Err(format!(
+                "[bus] max_body_bytes {} exceeds the {}-byte event-body ceiling",
+                self.max_body_bytes,
+                brain_store::EVENT_BODY_MAX
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// `bind:port` as one string, bracketing a bare IPv6 literal.
 pub fn bind_addr(bind: &str, port: u16) -> String {
     if bind.contains(':') && !bind.starts_with('[') {
@@ -191,10 +274,58 @@ impl Config {
     /// malformed or unknown-keyed file is a loud error.
     pub fn load(home: &Path) -> Result<Config, String> {
         let path = home.join("config.toml");
-        match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        }
+        let config: Config = match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        config
+            .bus
+            .validate()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // E4: a pre-bus config loads unchanged (binary before keys).
+    #[test]
+    fn bus_defaults_are_frozen_and_pre_bus_configs_load() {
+        let d = BusConfig::default();
+        assert_eq!(
+            (
+                d.max_body_bytes,
+                d.rate_per_min,
+                d.burst,
+                d.live_max_events,
+                d.live_days,
+                d.digest_max_items,
+                d.digest_token_budget
+            ),
+            (65536, 60, 300, 100_000, 90, 20, 1024)
+        );
+        let pre_bus: Config = toml::from_str("[daemon]\nport = 1234\n").unwrap();
+        assert_eq!(pre_bus.bus.rate_per_min, 60);
+        assert_eq!(pre_bus.daemon.port, 1234);
+        // A partial section overrides per key, the rest stays frozen.
+        let partial: Config = toml::from_str("[bus]\nburst = 9\n").unwrap();
+        assert_eq!(partial.bus.burst, 9);
+        assert_eq!(partial.bus.live_days, 90);
+        assert_eq!(
+            partial.bus.caps(),
+            brain_store::bus::BusCaps {
+                burst: 9,
+                ..Default::default()
+            }
+        );
+        // Unknown keys and unusable values refuse loudly.
+        assert!(toml::from_str::<Config>("[bus]\nburstt = 9\n").is_err());
+        let zero: Config = toml::from_str("[bus]\nburst = 0\n").unwrap();
+        assert!(zero.bus.validate().unwrap_err().contains("[bus] burst"));
+        let over: Config = toml::from_str("[bus]\nmax_body_bytes = 65537\n").unwrap();
+        assert!(over.bus.validate().is_err());
     }
 }

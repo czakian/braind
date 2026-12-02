@@ -1,0 +1,784 @@
+//! T3b (plan/braind-next item 30): the daemon Session bidi stream
+//! service over the REAL E5 `EventSource` (item 35) — Register-first
+//! framing, replay, ack-only cursor advance, crash-before-ack
+//! redelivery, Resync on an unusable cursor, bounded-fanout overflow
+//! policy, ack refusals, ended-agent re-registration, and durable
+//! Subscribe/Unsubscribe/Read/Heartbeat handling.
+#![cfg(feature = "grpc")]
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use brain_core::{BrainName, NameSpec};
+use brain_embed::hash_embed::HashEmbedder;
+use brain_store::BraindHome;
+use braind::bus::{BusEvent, EventClass as BusClass, EventPreview};
+use braind::config::Config;
+use braind::grpc::pb::{client_frame, server_frame};
+use braind::grpc::{
+    connect, serve_with, AckFrame, Client, ClientFrame, Code, EventFrame, HeartbeatFrame,
+    ReadFrame, RegisterFrame, RegisteredFrame, Request, ServerFrame, SubscribeFrame,
+    UnsubscribeFrame, WireFrameErrorCode, WireRestoreStatus,
+};
+use braind::session_stream::{OutboundQueue, PushOutcome, QueuedFrame};
+use braind::state::{AppState, Attachment};
+use futures::StreamExt;
+use tokio::sync::mpsc;
+
+const A: &str = "space/a";
+const B: &str = "space/b";
+
+fn test_config(session_buffer_events: usize) -> Config {
+    let mut config = Config::default();
+    config.origin.user = Some("tester".into());
+    config.origin.host = Some("testhost".into());
+    config.grpc.session_buffer_events = session_buffer_events;
+    // The overflow integration test publishes hundreds of chats;
+    // bus ingest caps are not what this file tests.
+    config.bus.burst = 1_000_000;
+    config.bus.rate_per_min = 1_000_000;
+    config
+}
+
+fn open_state(home: &std::path::Path, session_buffer_events: usize) -> Arc<AppState> {
+    let e = Arc::new(HashEmbedder::new(64));
+    AppState::open(
+        BraindHome::new(home),
+        test_config(session_buffer_events),
+        e.clone(),
+        e,
+    )
+    .unwrap()
+}
+
+async fn serve(state: Arc<AppState>) -> (Client, std::net::SocketAddr) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_with(state, listener, 512).await;
+    });
+    let client = connect(&format!("http://{addr}")).await.unwrap();
+    (client, addr)
+}
+
+async fn create(state: &AppState, name: &str) {
+    state
+        .create_brain(
+            &BrainName::parse(name).unwrap(),
+            "session stream test space",
+        )
+        .await
+        .unwrap();
+}
+
+fn eid(n: u128) -> String {
+    ulid::Ulid::from(n).to_string()
+}
+
+/// Direct bus append with an explicit stable id (the E5 test pattern).
+async fn publish(
+    state: &AppState,
+    brain: &str,
+    n: u128,
+    class: brain_store::EventClass,
+    body: &str,
+) -> String {
+    let b = state
+        .brain(&BrainName::parse(brain).unwrap())
+        .await
+        .unwrap();
+    let mut ev = brain_store::NewEvent::new(eid(n), class, body.to_string());
+    ev.agent_id = Some("writer-agent".into());
+    b.partition
+        .bus()
+        .append_with_caps(&ev, &state.config.bus.caps(), chrono::Utc::now())
+        .unwrap()
+        .event_id
+}
+
+// ── stream client harness ────────────────────────────────────────────────
+
+struct Stream {
+    tx: mpsc::Sender<ClientFrame>,
+    rx: tonic::Streaming<ServerFrame>,
+}
+
+/// Open the RPC with `first` pre-loaded as the first client frame
+/// (the handler reads frame one before returning the stream).
+async fn open_stream_first(
+    client: &mut Client,
+    first: ClientFrame,
+) -> Result<Stream, tonic::Status> {
+    let (tx, rx) = mpsc::channel::<ClientFrame>(32);
+    tx.send(first).await.unwrap();
+    let resp = client
+        .session(Request::new(tokio_stream::wrappers::ReceiverStream::new(
+            rx,
+        )))
+        .await?;
+    Ok(Stream {
+        tx,
+        rx: resp.into_inner(),
+    })
+}
+
+fn register(session: &str, subs: &[&str], cursor: Vec<u8>) -> ClientFrame {
+    ClientFrame {
+        frame: Some(client_frame::Frame::Register(RegisterFrame {
+            session_id: session.to_string(),
+            harness: "muse".into(),
+            model: "test-model".into(),
+            harness_session: "hs-1".into(),
+            cwd: "/repo".into(),
+            persona: String::new(),
+            parent_agent_id: String::new(),
+            subscriptions: subs.iter().map(|s| s.to_string()).collect(),
+            cursor,
+        })),
+    }
+}
+
+fn ack(ids: &[&str]) -> ClientFrame {
+    ClientFrame {
+        frame: Some(client_frame::Frame::Ack(AckFrame {
+            event_ids: ids.iter().map(|s| s.to_string()).collect(),
+        })),
+    }
+}
+
+async fn send(st: &Stream, frame: ClientFrame) {
+    st.tx.send(frame).await.unwrap();
+}
+
+/// Open + Register; returns the stream and the Registered frame.
+async fn register_stream(
+    client: &mut Client,
+    session: &str,
+    subs: &[&str],
+    cursor: Vec<u8>,
+) -> (Stream, RegisteredFrame) {
+    // Pre-load the Register frame before the RPC: the handler reads
+    // the first frame before it returns the response stream.
+    let (tx, rx) = mpsc::channel::<ClientFrame>(32);
+    tx.send(register(session, subs, cursor)).await.unwrap();
+    let resp = client
+        .session(Request::new(tokio_stream::wrappers::ReceiverStream::new(
+            rx,
+        )))
+        .await
+        .expect("session RPC opens");
+    let mut st = Stream {
+        tx,
+        rx: resp.into_inner(),
+    };
+    let registered = match next_frame(&mut st).await {
+        server_frame::Frame::Registered(r) => r,
+        other => panic!("first server frame must be Registered, got {other:?}"),
+    };
+    (st, registered)
+}
+
+async fn next_frame(st: &mut Stream) -> server_frame::Frame {
+    let item = tokio::time::timeout(Duration::from_secs(15), st.rx.next())
+        .await
+        .expect("server frame within 15s")
+        .expect("stream still open")
+        .expect("frame is not a transport error");
+    item.frame.expect("server frame carries a variant")
+}
+
+async fn next_event(st: &mut Stream) -> EventFrame {
+    match next_frame(st).await {
+        server_frame::Frame::Event(e) => e,
+        other => panic!("expected Event frame, got {other:?}"),
+    }
+}
+
+/// No frame arrives within `ms` (the stream stays open and quiet).
+async fn assert_quiet(st: &mut Stream, ms: u64) {
+    match tokio::time::timeout(Duration::from_millis(ms), st.rx.next()).await {
+        Err(_) => {}
+        Ok(item) => panic!("expected quiet stream, got {item:?}"),
+    }
+}
+
+// ── first-frame law ──────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn first_frame_must_be_register() {
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    let (mut client, _) = serve(state).await;
+
+    // An Ack first refuses the whole RPC with invalid_argument.
+    let err = match open_stream_first(&mut client, ack(&[&eid(1)])).await {
+        Ok(_) => panic!("ack-first stream must refuse"),
+        Err(status) => status,
+    };
+    assert_eq!(err.code(), Code::InvalidArgument, "{err}");
+
+    // A Register with no session id refuses the same way.
+    let err = match open_stream_first(&mut client, register("", &[A], vec![])).await {
+        Ok(_) => panic!("empty session id must refuse"),
+        Err(status) => status,
+    };
+    assert_eq!(err.code(), Code::InvalidArgument, "{err}");
+}
+
+// ── (a) two-space interleave + ack + replay-only-unacked ─────────────────
+
+#[tokio::test]
+async fn two_space_interleave_ack_then_replay_only_unacked() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    create(&state, B).await;
+    let a1 = publish(&state, A, 101, StoreClass::Chat, "a one").await;
+    let b1 = publish(&state, B, 201, StoreClass::Blocker, "b blocked").await;
+    let a2 = publish(&state, A, 102, StoreClass::Chat, "a two").await;
+    let b2 = publish(&state, B, 202, StoreClass::Chat, "b two").await;
+
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, registered) = register_stream(&mut client, "sess-a", &[A, B], vec![]).await;
+    assert!(!registered.agent_id.is_empty());
+    assert_eq!(
+        registered.restore_status,
+        WireRestoreStatus::Fresh as i32,
+        "never-seen registers fresh"
+    );
+    assert!(registered.cursor.is_empty(), "no checkpoint yet");
+
+    let mut got: Vec<String> = Vec::new();
+    for _ in 0..4 {
+        got.push(next_event(&mut st).await.event_id);
+    }
+    let pos = |id: &str| got.iter().position(|g| g == id).expect("delivered");
+    assert!(pos(&a1) < pos(&a2), "per-source order for A: {got:?}");
+    assert!(pos(&b1) < pos(&b2), "per-source order for B: {got:?}");
+
+    // Live tail: an event published after Register arrives too.
+    let a3 = publish(&state, A, 103, StoreClass::Chat, "a three live").await;
+    assert_eq!(next_event(&mut st).await.event_id, a3);
+
+    // Ack the first event of each source (contiguous per source).
+    send(&st, ack(&[&a1, &b1])).await;
+    // Give the ack a moment to be honored, then drop the stream: the
+    // durable cursor is the only evidence. Poll the session until
+    // the checkpoint lands (bounded), instead of sleeping blind.
+    for _ in 0..100 {
+        if state.session("sess-a").cursor_blob.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        state.session("sess-a").cursor_blob.is_some(),
+        "ack advanced the durable cursor"
+    );
+    drop(st);
+
+    // Reconnect: ONLY the unacked remainder replays.
+    let (mut st, registered) = register_stream(&mut client, "sess-a", &[A, B], vec![]).await;
+    assert_eq!(registered.restore_status, WireRestoreStatus::Live as i32);
+    assert!(!registered.cursor.is_empty(), "checkpoint rides Registered");
+    let mut replayed: HashSet<String> = HashSet::new();
+    for _ in 0..3 {
+        replayed.insert(next_event(&mut st).await.event_id);
+    }
+    assert_eq!(
+        replayed,
+        HashSet::from([a2, b2, a3]),
+        "acked events never replay; unacked never skip"
+    );
+    assert_quiet(&mut st, 400).await;
+}
+
+// ── (b) crash before ack redelivers the same ids ─────────────────────────
+
+#[tokio::test]
+async fn crash_before_ack_redelivers_same_ids() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    let e1 = publish(&state, A, 111, StoreClass::Chat, "one").await;
+    let e2 = publish(&state, A, 112, StoreClass::Delegation, "do the thing").await;
+
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, _) = register_stream(&mut client, "sess-b", &[A], vec![]).await;
+    assert_eq!(next_event(&mut st).await.event_id, e1);
+    assert_eq!(next_event(&mut st).await.event_id, e2);
+    // "Crash": the whole stream drops with no Ack ever sent.
+    drop(st);
+    assert!(
+        state.session("sess-b").cursor_blob.is_none(),
+        "receiving alone never advances the cursor"
+    );
+
+    let (mut st, _) = register_stream(&mut client, "sess-b", &[A], vec![]).await;
+    assert_eq!(next_event(&mut st).await.event_id, e1, "same id redelivers");
+    assert_eq!(next_event(&mut st).await.event_id, e2, "same id redelivers");
+}
+
+// ── (c) unusable cursor -> exactly one Resync, then events ───────────────
+
+#[tokio::test]
+async fn unusable_cursor_resyncs_once_then_events_flow() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    let e1 = publish(&state, A, 121, StoreClass::Chat, "before").await;
+
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, _registered) =
+        register_stream(&mut client, "sess-c", &[A], b"not-a-real-cursor".to_vec()).await;
+    match next_frame(&mut st).await {
+        server_frame::Frame::Resync(r) => {
+            assert!(!r.reason.is_empty(), "resync says why");
+            assert!(!r.cursor.is_empty(), "resync carries the replay point");
+        }
+        other => panic!("expected Resync after Registered, got {other:?}"),
+    }
+    assert_eq!(
+        next_event(&mut st).await.event_id,
+        e1,
+        "replay follows resync"
+    );
+    // Live events after the resync arrive as plain events: no second
+    // Resync ever shows up.
+    let e2 = publish(&state, A, 122, StoreClass::Chat, "after").await;
+    assert_eq!(next_event(&mut st).await.event_id, e2);
+    assert_quiet(&mut st, 400).await;
+}
+
+// ── (d) overflow: queue policy (deterministic) ───────────────────────────
+
+fn bus_ev(id: &str, class: BusClass) -> BusEvent {
+    BusEvent {
+        event_id: id.to_string(),
+        class,
+        tag: A.to_string(),
+        preview: EventPreview::new("body"),
+        follow_ref: format!("{A}:events:{id}"),
+        at: "2026-11-27T00:00:00Z".into(),
+    }
+}
+
+fn queued_event_ids(q: &mut OutboundQueue) -> Vec<String> {
+    let mut ids = Vec::new();
+    while let Some(item) = q.pop_front() {
+        if let QueuedFrame::Event(ev) = item {
+            ids.push(ev.event_id);
+        }
+    }
+    ids
+}
+
+#[test]
+fn queue_never_drops_blockers_and_backpressures_at_capacity() {
+    let mut q = OutboundQueue::new(2);
+    assert_eq!(
+        q.push_event(bus_ev("b1", BusClass::Blocker)),
+        PushOutcome::Queued
+    );
+    assert_eq!(
+        q.push_event(bus_ev("b2", BusClass::Blocker)),
+        PushOutcome::Queued
+    );
+    // Full of never-droppable events: a third blocker (and a
+    // delegation / owner question) blocks the pump — it is handed
+    // back, never silently dropped.
+    assert_eq!(
+        q.push_event(bus_ev("b3", BusClass::Blocker)),
+        PushOutcome::WouldBlock(bus_ev("b3", BusClass::Blocker))
+    );
+    assert!(matches!(
+        q.push_event(bus_ev("d1", BusClass::Delegation)),
+        PushOutcome::WouldBlock(_)
+    ));
+    assert!(matches!(
+        q.push_event(bus_ev("o1", BusClass::OwnerQuestion)),
+        PushOutcome::WouldBlock(_)
+    ));
+    // Drain one, the held blocker queues; order is preserved.
+    assert!(matches!(q.pop_front(), Some(QueuedFrame::Event(e)) if e.event_id == "b1"));
+    assert_eq!(
+        q.push_event(bus_ev("b3", BusClass::Blocker)),
+        PushOutcome::Queued
+    );
+    assert_eq!(queued_event_ids(&mut q), ["b2", "b3"]);
+}
+
+#[test]
+fn queue_coalesces_chats_oldest_first_with_a_digest_gap_note() {
+    let mut q = OutboundQueue::new(2);
+    // Five chats into a two-deep queue with no draining: the three
+    // oldest are coalesce-dropped and a Digest in the queue reports
+    // the gap by id and complete count.
+    for id in ["c1", "c2", "c3", "c4", "c5"] {
+        q.push_event(bus_ev(id, BusClass::Chat));
+    }
+    let mut events = Vec::new();
+    let mut digest = None;
+    while let Some(item) = q.pop_front() {
+        match item {
+            QueuedFrame::Event(ev) => events.push(ev.event_id),
+            QueuedFrame::Frame(frame) => match frame.frame {
+                Some(server_frame::Frame::Digest(d)) => digest = Some(d),
+                other => panic!("unexpected control frame {other:?}"),
+            },
+        }
+    }
+    assert_eq!(events, ["c4", "c5"], "only the newest chats survive");
+    let digest = digest.expect("a Digest reports the coalescing gap");
+    let parsed = braind::grpc::digest_from_frame(&digest).unwrap();
+    assert_eq!(parsed.counts(), [(BusClass::Chat, 3)], "complete gap count");
+    assert_eq!(
+        parsed.oldest_unacked_event_ids(),
+        ["c1", "c2", "c3"],
+        "dropped ids named oldest-first"
+    );
+
+    // A blocker arriving at a chat-full queue evicts the OLDEST
+    // chat (with the same Digest note) instead of blocking behind
+    // droppable traffic.
+    let mut q = OutboundQueue::new(2);
+    q.push_event(bus_ev("c1", BusClass::Chat));
+    q.push_event(bus_ev("c2", BusClass::PresenceDelta));
+    assert_eq!(
+        q.push_event(bus_ev("b1", BusClass::Blocker)),
+        PushOutcome::Queued
+    );
+    assert_eq!(queued_event_ids(&mut q), ["c2", "b1"]);
+}
+
+// ── (d) overflow over the wire: blockers all arrive ──────────────────────
+
+#[tokio::test]
+async fn overflow_blockers_all_arrive_after_drain() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 2);
+    create(&state, A).await;
+    let mut want = Vec::new();
+    for i in 0..5u128 {
+        want.push(
+            publish(
+                &state,
+                A,
+                300 + i,
+                StoreClass::Blocker,
+                &format!("blocked {i}"),
+            )
+            .await,
+        );
+    }
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, _) = register_stream(&mut client, "sess-d", &[A], vec![]).await;
+    // Let the pump fill its two-deep queue and backpressure before
+    // the client drains anything.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut got = Vec::new();
+    for _ in 0..5 {
+        got.push(next_event(&mut st).await.event_id);
+    }
+    assert_eq!(got, want, "no blocker dropped; source order preserved");
+}
+
+// ── (e) ack refusals: gap / never-sent / other-session ───────────────────
+
+#[tokio::test]
+async fn refused_acks_leave_the_cursor_untouched_across_restart() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    create(&state, B).await;
+    let a1 = publish(&state, A, 401, StoreClass::Chat, "a1").await;
+    let a2 = publish(&state, A, 402, StoreClass::Chat, "a2").await;
+    let _b1 = publish(&state, B, 403, StoreClass::Chat, "b1 other session").await;
+
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut other, _) = register_stream(&mut client, "sess-other", &[B], vec![]).await;
+    let other_event = next_event(&mut other).await.event_id;
+    drop(other);
+
+    let (mut st, _) = register_stream(&mut client, "sess-e", &[A], vec![]).await;
+    assert_eq!(next_event(&mut st).await.event_id, a1);
+    assert_eq!(next_event(&mut st).await.event_id, a2);
+
+    async fn expect_ack_refused(st: &mut Stream) {
+        match next_frame(st).await {
+            server_frame::Frame::Error(e) => {
+                assert_eq!(e.code, WireFrameErrorCode::AckRefused as i32, "{e:?}");
+                assert!(!e.message.is_empty());
+            }
+            other => panic!("expected ack-refused Error frame, got {other:?}"),
+        }
+    }
+    // Gap: a2 before a1. Never-sent id. Another session's event.
+    send(&st, ack(&[&a2])).await;
+    expect_ack_refused(&mut st).await;
+    send(&st, ack(&[&eid(999_999)])).await;
+    expect_ack_refused(&mut st).await;
+    send(&st, ack(&[&other_event])).await;
+    expect_ack_refused(&mut st).await;
+    // The stream stays open and the durable cursor never moved.
+    let durable = state.registry.restore("sess-e").unwrap().expect("row");
+    assert_eq!(
+        durable.state.expect("state row").cursor_blob,
+        None,
+        "refused acks persist no cursor"
+    );
+    drop(st);
+    drop(client);
+
+    // Daemon restart over the same home: the registry still holds
+    // no checkpoint, so both events redeliver; only a lawful ack
+    // advances from here.
+    let state2 = open_state(home.path(), 16);
+    let (mut client2, _) = serve(state2.clone()).await;
+    let (mut st, _) = register_stream(&mut client2, "sess-e", &[A], vec![]).await;
+    assert_eq!(next_event(&mut st).await.event_id, a1);
+    assert_eq!(next_event(&mut st).await.event_id, a2);
+    send(&st, ack(&[&a1, &a2])).await;
+    for _ in 0..100 {
+        if state2.session("sess-e").cursor_blob.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(state2.session("sess-e").cursor_blob.is_some());
+    drop(st);
+    let (mut st, _) = register_stream(&mut client2, "sess-e", &[A], vec![]).await;
+    assert_quiet(&mut st, 400).await;
+}
+
+// ── (f) ended agent re-registers via Register ────────────────────────────
+
+#[tokio::test]
+async fn ended_agent_reregisters_with_scope_cleared_and_cursor_subs_merged() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    create(&state, B).await;
+    let a1 = publish(&state, A, 501, StoreClass::Chat, "acked before end").await;
+
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, registered) = register_stream(&mut client, "sess-f", &[A], vec![]).await;
+    let agent_id = registered.agent_id.clone();
+    assert_eq!(next_event(&mut st).await.event_id, a1);
+    send(&st, ack(&[&a1])).await;
+    for _ in 0..100 {
+        if state.session("sess-f").cursor_blob.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let cursor = state.session("sess-f").cursor_blob.expect("acked cursor");
+    // Give the session an attach scope, then END the agent.
+    state
+        .update_session("sess-f", |s| {
+            s.attachments.push(Attachment {
+                spec: NameSpec::parse(A).unwrap(),
+                window: None,
+            });
+            s.write_target = Some(BrainName::parse(A).unwrap());
+        })
+        .unwrap();
+    state.registry.end(&agent_id, chrono::Utc::now()).unwrap();
+    drop(st);
+    assert_eq!(
+        state.restore_status("sess-f").unwrap(),
+        braind::state::RestoreStatus::Expired,
+        "ended agent reports expired until it re-registers"
+    );
+
+    // Register resumes the SAME agent id (ended cleared), reports
+    // expired_rebuild, clears the attach scope, and merges subs
+    // (stored [A] plus the frame's [B]) with the cursor intact.
+    let (mut st, registered) = register_stream(&mut client, "sess-f", &[B], vec![]).await;
+    assert_eq!(registered.agent_id, agent_id);
+    assert_eq!(
+        registered.restore_status,
+        WireRestoreStatus::ExpiredRebuild as i32
+    );
+    assert_eq!(registered.cursor, cursor, "cursor survives the rebuild");
+    let durable = state.registry.restore("sess-f").unwrap().expect("row");
+    assert_eq!(
+        durable.agent.expect("agent row").ended_at,
+        None,
+        "re-registration clears ended_at"
+    );
+    let session = state.session("sess-f");
+    assert!(session.attachments.is_empty(), "attach scope cleared");
+    assert_eq!(session.write_target, None, "write target cleared");
+    assert_eq!(session.subscriptions, [A, B], "subscriptions merged");
+    assert_eq!(session.cursor_blob.as_deref(), Some(cursor.as_slice()));
+    // The acked event does not redeliver; merged subs keep A live.
+    let a2 = publish(&state, A, 502, StoreClass::Chat, "after rebuild").await;
+    assert_eq!(next_event(&mut st).await.event_id, a2);
+}
+
+// ── Subscribe/Unsubscribe + Read + Heartbeat ─────────────────────────────
+
+#[tokio::test]
+async fn subscribe_read_heartbeat_and_unsubscribe() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    create(&state, B).await;
+
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, _) = register_stream(&mut client, "sess-g", &[A], vec![]).await;
+    let b1 = publish(&state, B, 601, StoreClass::Blocker, "b blocker").await;
+    assert_quiet(&mut st, 350).await; // not subscribed to B yet
+
+    send(
+        &st,
+        ClientFrame {
+            frame: Some(client_frame::Frame::Subscribe(SubscribeFrame {
+                prefixes: vec![B.into()],
+            })),
+        },
+    )
+    .await;
+    assert_eq!(
+        next_event(&mut st).await.event_id,
+        b1,
+        "subscribe goes live"
+    );
+    assert_eq!(
+        state.session("sess-g").subscriptions,
+        [A, B],
+        "subscriptions commit durably before delivery continues"
+    );
+
+    // Read marks state without advancing the replay cursor;
+    // Heartbeat touches the registry; neither produces a frame.
+    send(
+        &st,
+        ClientFrame {
+            frame: Some(client_frame::Frame::Read(ReadFrame {
+                event_ids: vec![b1.clone()],
+            })),
+        },
+    )
+    .await;
+    send(
+        &st,
+        ClientFrame {
+            frame: Some(client_frame::Frame::Heartbeat(HeartbeatFrame {})),
+        },
+    )
+    .await;
+    assert_quiet(&mut st, 350).await;
+    drop(st);
+
+    // Read did not ack: b1 redelivers on the next Register.
+    let (mut st, _) = register_stream(&mut client, "sess-g", &[], vec![]).await;
+    assert_eq!(next_event(&mut st).await.event_id, b1);
+    send(
+        &st,
+        ClientFrame {
+            frame: Some(client_frame::Frame::Unsubscribe(UnsubscribeFrame {
+                prefixes: vec![B.into()],
+            })),
+        },
+    )
+    .await;
+    // Poll the durable row until the unsubscribe lands, then a new
+    // B event must not be delivered.
+    for _ in 0..100 {
+        if state.session("sess-g").subscriptions == [A] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state.session("sess-g").subscriptions, [A]);
+    let _b2 = publish(&state, B, 602, StoreClass::Chat, "after unsub").await;
+    assert_quiet(&mut st, 450).await;
+}
+
+// ── config + state seams ─────────────────────────────────────────────────
+
+#[test]
+fn session_buffer_events_config_staging() {
+    let home = tempfile::tempdir().unwrap();
+    // Old config without the key loads with a usable default.
+    std::fs::write(home.path().join("config.toml"), "[grpc]\nport = 50051\n").unwrap();
+    let c = Config::load(home.path()).unwrap();
+    assert!(c.grpc.session_buffer_events >= 1);
+    assert!(c.grpc.validate().is_ok());
+    // Explicit key parses; zero refuses; an unknown key refuses.
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[grpc]\nsession_buffer_events = 2\n",
+    )
+    .unwrap();
+    assert_eq!(
+        Config::load(home.path())
+            .unwrap()
+            .grpc
+            .session_buffer_events,
+        2
+    );
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[grpc]\nsession_buffer_events = 0\n",
+    )
+    .unwrap();
+    let err = Config::load(home.path())
+        .unwrap()
+        .grpc
+        .validate()
+        .unwrap_err();
+    assert!(err.contains("session_buffer_events"), "{err}");
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[grpc]\nsession_buffer_event = 2\n",
+    )
+    .unwrap();
+    assert!(Config::load(home.path()).is_err(), "unknown keys refuse");
+}
+
+#[tokio::test]
+async fn set_subscriptions_preserves_scope_and_cursor() {
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    state
+        .update_session("sess-h", |s| {
+            s.attachments.push(Attachment {
+                spec: NameSpec::parse(A).unwrap(),
+                window: Some(Some(7)),
+            });
+            s.write_target = Some(BrainName::parse(A).unwrap());
+            // A decodable cursor blob (brain-store owns the format).
+            s.cursor_blob = Some(brain_store::Cursor::new().encode());
+            s.subscriptions = vec![A.into()];
+        })
+        .unwrap();
+    let proposed = state
+        .set_subscriptions("sess-h", vec![A.into(), B.into()])
+        .unwrap();
+    assert_eq!(proposed.subscriptions, [A, B]);
+    assert_eq!(proposed.attachments.len(), 1, "attachments preserved");
+    assert_eq!(
+        proposed.write_target,
+        Some(BrainName::parse(A).unwrap()),
+        "write target preserved"
+    );
+    assert!(proposed.cursor_blob.is_some(), "cursor preserved");
+    // And the durable row (not just the returned clone) carries it.
+    let durable = state.registry.restore("sess-h").unwrap().expect("row");
+    let durable = durable.state.expect("state row");
+    assert_eq!(durable.subscriptions, [A, B]);
+    assert_eq!(durable.attachments.len(), 1);
+    assert_eq!(durable.write_target, Some(BrainName::parse(A).unwrap()));
+    assert!(durable.cursor_blob.is_some());
+}

@@ -22,6 +22,13 @@
 #  - Token budget: no native tokenizer here, so counts use the pinned
 #    proxy ceil(chars/4) (muse tests' documented rule); seam S1 caps
 #    the pointer at <300 tokens.
+#  - Bus seam (plan/braind-next item 47 / P4): the emitted context
+#    appends SEAM_POINTER_TEXT copied VERBATIM from
+#    crates/braind/src/bus.rs (P1, item 44) — extracted from bus.rs
+#    below, never restated here — and names the codex bus tool
+#    mcp__brains__bus. The script stays daemon-free (static text
+#    only), and hooks.json still wires SessionStart ONLY: Codex S2
+#    is the envelope-only floor (no Stop presentation ships).
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SCRIPTS="$HERE/../scripts"
@@ -58,6 +65,23 @@ TMPH=$(mktemp -d); trap 'rm -rf "$TMPH"' EXIT
 bash -n "$SS" 2>/dev/null; check "bash -n braind-session-start.sh" $?
 [[ -x "$SS" ]]; check "braind-session-start.sh is executable" $?
 
+# --- P1 seam pointer, extracted from its one daemon-owned source
+#     (crates/braind/src/bus.rs SEAM_POINTER_TEXT). Extraction must
+#     succeed and be non-trivial, or the verbatim checks below would
+#     pass vacuously.
+BUS_RS="$HERE/../../../../crates/braind/src/bus.rs"
+SEAM=$(python3 - "$BUS_RS" <<'PY'
+import re, sys
+try:
+    src = open(sys.argv[1]).read()
+except Exception:
+    print(""); raise SystemExit
+m = re.search(r'pub const SEAM_POINTER_TEXT: &str = "(.*?)";', src, re.S)
+print(m.group(1) if m else "", end="")
+PY
+)
+[[ ${#SEAM} -gt 200 && "$SEAM" == *'queued durably'* ]]; check "SEAM_POINTER_TEXT extracted from bus.rs (${#SEAM} chars)" $?
+
 # --- Valid payloads, each source: exactly one additionalContext, <300tok
 CTX_BY_SOURCE=""
 for SRC in startup resume compact; do
@@ -74,6 +98,10 @@ for SRC in startup resume compact; do
   # Explicit subordination: no-tools / read-only / exact-output switch it off
   [[ "$CTX" == *'subordinate'* && "$CTX" == *'forbids tools'* && "$CTX" == *'read-only'* && "$CTX" == *'structured'* && "$CTX" == *'ignore this pointer'* ]]; check "session-start($SRC) pointer subordinate to user instructions" $?
   [[ "$CTX" != *'bypass-hook-trust'* ]]; check "session-start($SRC) pointer never mentions hook-trust bypass" $?
+  # Item 47 (P4): P1 seam text verbatim in the emitted context, and
+  # the codex-spelled bus tool that makes its pull ops actionable.
+  [[ -n "$SEAM" && "$CTX" == *"$SEAM"* ]]; check "session-start($SRC) contains SEAM_POINTER_TEXT verbatim from bus.rs" $?
+  [[ "$CTX" == *'mcp__brains__bus'* ]]; check "session-start($SRC) names mcp__brains__bus" $?
   CTX_BY_SOURCE="$CTX_BY_SOURCE
 $SRC=$CTX"
 done
@@ -131,6 +159,15 @@ for BAD in '' 'not json at all' '{"hook_event_name":"SessionStart","source":"sta
   [[ "$BYTES" -eq 0 && $EC -eq 0 ]]; check "session-start malformed raw 0 bytes exit0: ${BAD:0:40} (got $BYTES)" $?
 done
 
+# --- Daemon-free (item 47): no network/daemon invocation anywhere
+#     outside comments; static pointer text only, so a down daemon
+#     cannot affect session start (fail-open by construction).
+if grep -v '^[[:space:]]*#' "$SS" | grep -Eq '(^|[^[:alnum:]_])(curl|wget|nc)([^[:alnum:]_]|$)|braind (connect|serve|shim)'; then
+  fail "session-start script invokes network/daemon tooling"
+else
+  ok "session-start script daemon-free (no curl/wget/nc, no braind subcommand)"
+fi
+
 # --- jq absent (PATH-shim: everything the script needs except jq)
 STUB="$TMPH/nojq"; mkdir -p "$STUB"
 for tool in cat timeout; do ln -s "$(command -v "$tool")" "$STUB/$tool"; done
@@ -153,6 +190,10 @@ print("WIRED" if ok else f"MISMATCH cmds={cmds} extra={extra} types={types}")
 PY
 )
 [[ "$WIRED" == "WIRED" ]]; check "hooks.json wires SessionStart only, one command hook ($WIRED)" $?
+# S2 floor (item 47): SessionStart-only wiring IS the disposition —
+# no Stop presentation for Codex; WIRED already proves no second
+# event is wired (its `extra` list must be empty), so gate this on it.
+[[ "$WIRED" == "WIRED" ]]; check "hooks.json: no Stop hook — Codex S2 envelope-only floor" $?
 
 # --- Hook-trust caveat ships in snippet + script comments, and the bypass
 #     flag is never recommended for live use

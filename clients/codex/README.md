@@ -36,10 +36,17 @@ hooks plan item 20), not inferred from docs or from other harnesses.
   having both fires every hook twice. Delivery as
   `hooks.additional_context` developer items is C1-proven, salience
   3/3 hook-only codewords in that probe — effectiveness is claimed
-  only at that measured rate. There is **no Stop learn-sweep**: the
-  C5a spike captured zero ordered learn traces, item 31 closed it as
-  the early-learning floor, and no Pre/PostCompact hooks ship
-  (Codex gives them no `additionalContext` channel).
+  only at that measured rate. The pointer also appends the P1 bus
+  seam text verbatim (`SEAM_POINTER_TEXT` in
+  `crates/braind/src/bus.rs`, plan/braind-next item 47) — static,
+  daemon-free text naming the bus digest/inbox pull. There is **no
+  Stop learn-sweep and no Stop presentation**: the C5a spike
+  captured zero ordered learn traces, item 31 closed it as the
+  early-learning floor, and item 47 records the same envelope-only
+  floor for bus presentation (Codex S2 = envelope piggyback on the
+  next verb call plus explicit bus pulls; the S1 pointer above is
+  the only seam). No Pre/PostCompact hooks ship (Codex gives them
+  no `additionalContext` channel).
 - **No `AGENTS.md`**: this installer writes none, anywhere.
   `~/.codex/AGENTS.md` symlinks the shared `~/.agents/AGENTS.md` and
   the bootstrap item owns that layer — one owner, no double-writes.

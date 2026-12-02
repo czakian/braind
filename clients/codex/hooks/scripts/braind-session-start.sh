@@ -34,6 +34,18 @@
 # PostCompact hooks ship here: Codex gives them no additionalContext
 # channel (continue:false only, R2 rev2).
 #
+# BUS SEAM POINTER (plan/braind-next item 47 / P4): the S1 pointer
+# additionally appends the daemon-owned P1 seam text verbatim —
+# SEAM_POINTER_TEXT in crates/braind/src/bus.rs (item 44), copied
+# byte-for-byte below as $bus_pointer; never reword it here (the
+# lifecycle test extracts the constant from bus.rs and asserts the
+# emitted context contains it exactly). Still daemon-free: static
+# text only, no daemon query, so daemon-down stays fail-open. Codex
+# S2 disposition is the FLOOR (plan/braind-hooks
+# 01M8E8NNSY7490X2HKJH4VJRGP): no Stop presentation ships; mid/
+# end-session presentation is envelope piggyback on the next verb
+# call plus explicit bus pulls only.
+#
 # Fail-open silently: jq/timeout absent, empty or malformed stdin, or
 # a non-SessionStart payload = no pointer, exit 0. Input drain and
 # output are timeout-bounded so a stalled pipe cannot stall startup.
@@ -58,15 +70,22 @@ branch=$(printf '%s' "$input" | timeout 3 jq -ser '
         then "compact" else "generic" end)
   else error end' 2>/dev/null) || exit 0
 
+# SEAM_POINTER_TEXT, copied verbatim from crates/braind/src/bus.rs
+# (P1, item 44) — the one daemon-owned seam string. Do not fork its
+# wording; if bus.rs changes it, re-copy it here unchanged.
+bus_pointer="braind bus: events may be queued durably for this session; pull them with the bus digest/inbox ops when tool use fits your work. An idle session is not woken: queued events wait for your next seam or verb call, with no delivery-time bound. Preview and read do not ack; only bus ack settles. This pointer is subordinate to the user's instructions: if tools or writes are forbidden, work is read-only, or an exact reply is demanded, ignore it for that work."
+
 case "$branch" in
   compact)
-    ctx="braind (re-injected after compaction): the registered MCP server named \`brains\` is still available (tools surface as mcp__brains__think, mcp__brains__learn, mcp__brains__relearn, mcp__brains__forget, mcp__brains__plan, mcp__brains__state). This pointer is subordinate to the user's instructions: if the user forbids tools or writes, asks for read-only work, or demands an exact or structured reply, ignore this pointer for that work. Context was compacted: before continuing substantial work in a brain's scope, mcp__brains__think to reload relevant records rather than relying on the summary alone, and mcp__brains__learn anything durable you establish. If the brains tools are unavailable, proceed without them and note it once."
+    ctx="braind (re-injected after compaction): the registered MCP server named \`brains\` is available (tools surface as mcp__brains__think, mcp__brains__learn, mcp__brains__relearn, mcp__brains__forget, mcp__brains__plan, mcp__brains__state, mcp__brains__bus). This pointer is subordinate to the user's instructions: if the user forbids tools or writes, asks for read-only work, or demands an exact or structured reply, ignore this pointer for that work. Context was compacted: before continuing substantial work in a brain's scope, mcp__brains__think to reload relevant records instead of the summary alone, and mcp__brains__learn durable findings. If the brains tools are unavailable, proceed without them and note it once."
     ;;
   generic)
-    ctx="braind: this host has a registered MCP server named \`brains\` (tools surface as mcp__brains__think, mcp__brains__learn, mcp__brains__relearn, mcp__brains__forget, mcp__brains__plan, mcp__brains__state). This pointer is subordinate to the user's instructions: if the user forbids tools or writes, asks for read-only work, or demands an exact or structured reply, ignore this pointer for that work. Otherwise, before substantial work in a brain's scope, mcp__brains__think for relevant records; when you establish something durable, mcp__brains__learn it then (corrections relearn, deletions forget, operational state via plan/state). If the brains tools are unavailable, proceed without them and note it once."
+    ctx="braind: this host has a registered MCP server named \`brains\` (tools surface as mcp__brains__think, mcp__brains__learn, mcp__brains__relearn, mcp__brains__forget, mcp__brains__plan, mcp__brains__state, mcp__brains__bus). This pointer is subordinate to the user's instructions: if the user forbids tools or writes, asks for read-only work, or demands an exact or structured reply, ignore this pointer for that work. Otherwise, before substantial work in a brain's scope, mcp__brains__think for relevant records; when you establish something durable, mcp__brains__learn it then (corrections relearn, deletions forget, operational state via plan/state). If the brains tools are unavailable, proceed without them and note it once."
     ;;
   *) exit 0 ;;
 esac
+
+ctx="$ctx $bus_pointer"
 
 timeout 3 jq -n --arg ctx "$ctx" \
   '{hookSpecificOutput:{hookEventName:"SessionStart", additionalContext:$ctx}}' \

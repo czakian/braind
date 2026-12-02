@@ -5,6 +5,7 @@
 //! shape the handler accepts cannot drift.
 
 mod attach;
+mod bus;
 mod descriptors;
 mod exact;
 mod learn;
@@ -473,6 +474,7 @@ pub fn registry() -> Vec<Tool> {
     tools.extend(learn::tools());
     tools.extend(plan::tools());
     tools.extend(exact::tools());
+    tools.extend(bus::tools());
     tools
 }
 
@@ -572,7 +574,7 @@ mod tests {
             names,
             [
                 "attach", "detach", "discover", "delete", "think", "learn", "relearn", "forget",
-                "plan", "state", "query"
+                "plan", "state", "query", "bus"
             ]
         );
         for t in &tools {

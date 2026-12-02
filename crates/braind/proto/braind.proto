@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package braind.v1;
 
-// T1 (plan/braind-next item 5): the eleven closed wire verbs as
+// T1 (plan/braind-next item 5): the twelve closed wire verbs as
 // SERVER-STREAMING chunk RPCs over the same args_json/result_json shape
 // the MCP front-end carries, so both transports drive one
 // tools::dispatch seam with no handler changes. There are no unary verb
@@ -216,6 +216,10 @@ service Braind {
   rpc Plan(VerbRequest) returns (stream ReplyChunk);
   rpc State(VerbRequest) returns (stream ReplyChunk);
   rpc Query(VerbRequest) returns (stream ReplyChunk);
+  // M1 (plan/braind-next item 40): the ratified twelfth verb — the
+  // bus write/pull surface (publish chat / inbox / ack / read_ack /
+  // digest) for callers without a Session stream, same chunk shape.
+  rpc Bus(VerbRequest) returns (stream ReplyChunk);
   // T3a: wire-frozen here; the daemon implementation is T3b (the
   // service returns UNIMPLEMENTED until then).
   rpc Session(stream ClientFrame) returns (stream ServerFrame);

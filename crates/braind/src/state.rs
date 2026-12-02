@@ -1037,6 +1037,18 @@ impl AppState {
         self.session_at(id, Utc::now())
     }
 
+    /// Read-only session snapshot: the same expiry-aware clone
+    /// `session()` returns, but WITHOUT the read-touch write-through
+    /// (no activity bump, no heartbeat presence event). For reads
+    /// that piggyback on a call whose dispatch already recorded the
+    /// touch — the envelope digest (item 37) must never append
+    /// presence rows for presenting an inbox.
+    pub fn session_snapshot(&self, id: &str) -> Session {
+        let mut sessions = self.sessions.lock().unwrap();
+        self.expire_locked(&mut sessions, Utc::now());
+        sessions.get(id).cloned().unwrap_or_default()
+    }
+
     /// Refresh one live session's activity at `now` without returning
     /// its scope — the dispatch-entry heartbeat (R3): every verb
     /// traverses `tools::dispatch`, including query/state/pointer-

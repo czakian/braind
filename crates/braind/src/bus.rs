@@ -746,8 +746,9 @@ fn render_digest_lines(counts: &[(EventClass, u64)], lines: &[String], truncated
 }
 
 /// Render the daemon inbox digest as the ENVELOPE text (the
-/// terminal-envelope string, also the shim's `content[1]` when
-/// the daemon string rides the reply): the digest clamped to the
+/// terminal-envelope string, also the shim's and the legacy
+/// /mcp path's `content[1]` — item 37 stamps this same render):
+/// the digest clamped to the
 /// seam cap ([`SEAM_MAX_ITEMS`] / [`ENVELOPE_TOKEN_BUDGET`], the
 /// pointer already counted against the total), counts complete,
 /// `truncated` loud. An empty digest renders empty — the absent
@@ -1272,7 +1273,10 @@ impl AppState {
         &self,
         session_id: &str,
     ) -> Result<(Vec<(EventClass, u64)>, Vec<InboxItem>), BusError> {
-        let session = self.session(session_id);
+        // Snapshot, not `session()`: a digest is a pure read and
+        // must not write through a heartbeat touch (the dispatch
+        // already recorded this call's activity; item 37).
+        let session = self.session_snapshot(session_id);
         let collected = self.collect_inbox(session_id, &session).await?;
         let mut counts: Vec<(EventClass, u64)> = Vec::new();
         for class in EventClass::ALL {

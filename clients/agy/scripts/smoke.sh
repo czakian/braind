@@ -196,6 +196,13 @@ else
 fi
 # --- /item29 ---
 
+# Item-7 draft stanzas (docs/*.draft.md): canonical markers, scratch only.
+if bash "$ROOT/../stanzas/test_stanzas.sh" >/dev/null 2>&1; then
+  ok "stanzas/test_stanzas.sh (item-7 draft markers)"
+else
+  fail "stanzas/test_stanzas.sh (item-7 draft markers)"
+fi
+
 echo
 echo "=== $PASS passed, $FAIL failed ==="
 [[ $FAIL -eq 0 ]]

@@ -127,10 +127,23 @@ def _diff_names(expected, actual, limit=10):
 
 
 def verify_pinned_sources(agents_bytes, skills_dir, pin):
-    """Prepare-time check: sources must equal the pin exactly (when present)."""
+    """Prepare-time check: sources must equal the pin exactly (when present).
+
+    A pin that names an input also REQUIRES it: an absent AGENTS or
+    skills source refuses here, not only a changed one (item-21 F1
+    residual) — skipping the check on a missing source prepared a
+    home with no pinned base that still reported pin_verified."""
     if not pin:
         return
-    if agents_bytes is not None and pin.get("agents_sha256"):
+    if pin.get("agents_sha256"):
+        if agents_bytes is None:
+            raise SystemExit(
+                "refusing: pinned BEFORE AGENTS.md input is missing "
+                f"(pin requires sha256 {pin['agents_sha256']}, no AGENTS "
+                "source found). Supply the pinned input via "
+                "--agents-file, record a new matched control "
+                "(PROTOCOL.md Amendment 2), or run --no-pin for a "
+                "non-comparable diagnostic.")
         got = sha256_bytes(agents_bytes)
         if got != pin["agents_sha256"]:
             raise SystemExit(
@@ -140,7 +153,16 @@ def verify_pinned_sources(agents_bytes, skills_dir, pin):
                 "instructions is not comparable to BEFORE; supply the "
                 "pinned input via --agents-file or record a new matched "
                 "control (PROTOCOL.md Amendment 2).")
-    if skills_dir and pin.get("skills", {}).get("files"):
+    if pin.get("skills", {}).get("files"):
+        if not skills_dir or not os.path.isdir(skills_dir):
+            missing = ", ".join(sorted(pin["skills"]["files"])[:10])
+            raise SystemExit(
+                "refusing: pinned BEFORE skills input is missing (pin "
+                f"requires {len(pin['skills']['files'])} skill files: "
+                f"{missing}; no skills source found). Supply pinned "
+                "inputs via --skills-dir (or --live-skills), record a "
+                "new matched control (PROTOCOL.md Amendment 2), or run "
+                "--no-pin for a non-comparable diagnostic.")
         fp = fingerprint_tree(skills_dir)
         if fp["aggregate_sha256"] != pin["skills"]["aggregate_sha256"]:
             diff, _extra = _diff_names(pin["skills"]["files"], fp["files"])
@@ -163,7 +185,15 @@ def verify_pinned_in_home(codex_home, pin):
     if not pin:
         return additions
     agents = os.path.join(codex_home, "AGENTS.md")
-    if pin.get("agents_sha256") and os.path.exists(agents):
+    if pin.get("agents_sha256"):
+        if not os.path.isfile(agents):
+            raise SystemExit(
+                "refusing: pinned BEFORE AGENTS.md is missing in prepared "
+                f"home ({agents}); a pin-verified execute requires the "
+                "pinned base to be present, not only unchanged when "
+                "present (item-21 F1 residual: an empty CODEX_HOME once "
+                "verified clean). Re-prepare with the pinned input or "
+                "run --no-pin for a non-comparable diagnostic.")
         got = sha256_file(agents)
         if got != pin["agents_sha256"]:
             raise SystemExit(
@@ -173,7 +203,12 @@ def verify_pinned_in_home(codex_home, pin):
                 "scratch matched comparison.")
     skills = os.path.join(codex_home, "skills")
     expected = pin.get("skills", {}).get("files") or {}
-    if expected and os.path.isdir(skills):
+    if expected:
+        if not os.path.isdir(skills):
+            raise SystemExit(
+                "refusing: pinned BEFORE skill files changed or missing "
+                "in prepared home (no skills directory): "
+                + ", ".join(sorted(expected)[:10]))
         fp = fingerprint_tree(skills)
         bad = sorted(r for r in expected
                      if fp["files"].get(r) != expected[r])

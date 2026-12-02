@@ -179,6 +179,12 @@ def result(ok, payload):
                  "status": "DONE" if ok else "ERROR",
                  "content": "Created At: 2026-11-27T00:00:00Z\n" + payload})
     step += 1
+def resultraw(ok, content):
+    global step
+    recs.append({"step_index": step, "source": "MODEL", "type": "GENERIC",
+                 "status": "DONE" if ok else "ERROR",
+                 "content": content})
+    step += 1
 def multi(calls):
     global step
     recs.append({"step_index": step, "source": "MODEL",
@@ -222,6 +228,32 @@ for ev in events:
     elif kind == "attachws":
         call("attach", {"brains": [name], "write": name})
         result(True, json.dumps({"attached": [name], "write": name}) + "\n")
+    elif kind == "attachprose":
+        # Audit 01M8W2ZP (29-F2 residual): arbitrary prose before the
+        # ack object on the same line was trusted as Agy metadata.
+        call("attach", {"brains": [name], "write": name})
+        resultraw(True, "Operator note: attach succeeded "
+                  + json.dumps({"attached": [name], "write": name}))
+    elif kind == "attachprose2":
+        # A valid metadata line, then a prose line, then the ack.
+        call("attach", {"brains": [name], "write": name})
+        result(True, "Operator note: attach succeeded\n"
+               + json.dumps({"attached": [name], "write": name}))
+    elif kind == "attachmeta":
+        # Both observed metadata lines, then the ack (positive control).
+        call("attach", {"brains": [name], "write": name})
+        resultraw(True, "Created At: 2026-11-27T00:00:00Z\n"
+                  "Completed At: 2026-11-27T00:00:01Z\n"
+                  + json.dumps({"attached": [name], "write": name}))
+    elif kind == "attachbare":
+        # No metadata at all: the body is the whole result (no prefix
+        # text is trusted, so this stays a confirmation).
+        call("attach", {"brains": [name], "write": name})
+        resultraw(True, json.dumps({"attached": [name], "write": name}))
+    elif kind == "deleteprose":
+        call("delete", {"brain": name, "confirm": name})
+        resultraw(True, "Operator note: deleted "
+                  + json.dumps({"deleted": name}))
     elif kind == "deletenested":
         call("delete", {"brain": name, "confirm": name})
         result(True, json.dumps({"details": {"deleted": name}}))
@@ -520,6 +552,36 @@ run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
 expect_continue "later whole-JSON ack re-establishes after nested pseudo-ack"
 REASON_N=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
 [[ "$REASON_N" == *'"beta"'* ]]; check "re-established binding pins beta after nested pseudo-ack" $?
+
+# --- Audit 01M8W2ZP (29-F2 residual): only the OBSERVED Agy metadata
+# lines ("Created At:"/"Completed At:" with an ISO timestamp, each a
+# complete line) may precede the ack object. Any other prose before
+# the first "{" was trusted as metadata and let an embedded ack-shaped
+# object confirm a binding (attach) or a clearing (delete).
+mktp "$TP_T3" "$BENIGN" attachprose:alpha
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_allow "prose before ack object never establishes binding"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "prose-prefixed ack appended no counter line" $?
+mktp "$TP_T3" "$BENIGN" attachprose2:alpha
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_allow "prose line after metadata before ack never establishes binding"
+mktp "$TP_T3" "$BENIGN" attachmeta:alpha
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "Created+Completed metadata lines before ack establish binding"
+REASON_M=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_M" == *'"alpha"'* ]]; check "metadata-positive ack pins alpha" $?
+mktp "$TP_T3" "$BENIGN" attachbare:alpha
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "bare ack body with no metadata prefix establishes binding"
+mktp "$TP_T3" "$BENIGN" attach:alpha:OK deleteprose:beta
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_allow "delete confirmation behind prose prefix is unprovable and voids the binding"
+mktp "$TP_T3" "$BENIGN" attachprose:alpha attach:beta:OK
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "later whole-JSON ack re-establishes after prose-prefixed pseudo-ack"
+REASON_P=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_P" == *'"beta"'* ]]; check "re-established binding pins beta after prose pseudo-ack" $?
 
 # --- Turn-3: bounded transcript read must check the RETURNED byte
 # count, not only the pre-open size — a file that grows past 4 MiB

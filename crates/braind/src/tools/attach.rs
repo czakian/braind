@@ -6,7 +6,7 @@ pub(super) fn tools() -> Vec<Tool> {
     vec![
         tool!(
             "attach",
-            "Bind brain partitions (names or prefixes like plan/) to this session, composing its merged search space. create:true creates-then-attaches (description: what discover ranks it by); write names the session's learn target. agent:{...} registers this session's self-described labels (harness/model/cwd/persona — provenance only, no authority) and returns its daemon-assigned agent_id; an agent-only attach registers without binding brains.",
+            "Bind brain partitions (names or prefixes like plan/) to this session, composing its merged search space. create:true creates-then-attaches (description: what discover ranks it by); write names the session's learn target. agent:{...} registers this session's self-described labels (harness/model/cwd/persona — provenance only, no authority) and returns its daemon-assigned agent_id; an agent-only attach registers without binding brains. The ack's agent.restored reports the session's pre-registration state — fresh (never seen), live (scope intact), or expired (scope cleared past the TTL: re-attach, see agent.notice).",
             AttachArgs,
             attach
         ),
@@ -262,6 +262,18 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
         }
     }
     let has_agent = pending.is_some();
+    // T4b: sample the restore status BEFORE the registration
+    // commit below — after it, the id is freshly registered and
+    // would always read Live, masking the expired state whose
+    // cleared scope the client must rebuild. A status read error
+    // is unknown state and refuses the attach (never reported as
+    // fresh), mirroring `restore_status`'s contract. No-agent
+    // legacy attaches do not sample: their ack is unchanged.
+    let restored = if has_agent {
+        Some(state.restore_status(session_id)?)
+    } else {
+        None
+    };
     let committed = state
         .update_session_validated_with_registration(
             session_id,
@@ -329,16 +341,22 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
     // The agent echo appears ONLY when this call carried the intake:
     // a legacy no-agent attach returns exactly {attached, write}.
     let mut out = attachment_json(&session);
-    if has_agent {
-        out["agent"] = agent_json(&session);
+    if let Some(restored) = restored {
+        out["agent"] = agent_json(&session, session_id, restored);
     }
     Ok(out)
 }
 
 /// The registered identity as committed on the session: the daemon-
-/// assigned agent_id plus the labels verbatim.
-fn agent_json(session: &Session) -> Value {
-    json!({
+/// assigned agent_id plus the labels verbatim. `restored` is the
+/// restore status sampled BEFORE this call's registration commit
+/// (T4b): `fresh` = never seen, `live` = already in memory with its
+/// scope intact, `expired` = a retained row past the session TTL (or
+/// ended) whose attach scope was cleared — the loud rebuild signal,
+/// spelled out under `notice`.
+fn agent_json(session: &Session, session_id: &str, restored: crate::state::RestoreStatus) -> Value {
+    use crate::state::RestoreStatus;
+    let mut agent = json!({
         "agent_id": session.agent_id,
         "harness": session.harness,
         "model": session.model,
@@ -347,7 +365,19 @@ fn agent_json(session: &Session) -> Value {
         "persona": session.persona,
         "parent_agent_id": session.parent_agent_id,
         "subscriptions": session.subscriptions,
-    })
+        "restored": match restored {
+            RestoreStatus::Live => "live",
+            RestoreStatus::Expired => "expired",
+            RestoreStatus::NeverSeen => "fresh",
+        },
+    });
+    if restored == RestoreStatus::Expired {
+        agent["notice"] = json!(format!(
+            "session {session_id} expired: its attach scope was cleared and must be \
+             rebuilt — re-attach brains and set a write target before learning"
+        ));
+    }
+    agent
 }
 
 /// One roster entry for discover {agents:true} (R3): labels, derived
@@ -672,7 +702,8 @@ pub async fn delete(state: &AppState, _session_id: &str, args: Value) -> Result<
 mod tests {
     use super::*;
     use brain_embed::hash_embed::HashEmbedder;
-    use brain_store::BraindHome;
+    use brain_store::{AttachmentState, BraindHome, RegisterAgent, Registry, SessionState};
+    use chrono::{Duration as ChronoDuration, Utc};
 
     fn open_state(home: &std::path::Path) -> Arc<AppState> {
         let embedder = Arc::new(HashEmbedder::new(64));
@@ -1016,5 +1047,218 @@ mod tests {
         );
         assert!(st.session("sess-prefix-race").write_target.is_none());
         assert!(st.registry.restore("sess-prefix-race").unwrap().is_none());
+    }
+
+    /// Inject a retained-but-expired registered session directly
+    /// into the registry (backdated heartbeat + state write, past
+    /// the 24h TTL) BEFORE the AppState opens, like state.rs tests.
+    fn seed_expired(home: &std::path::Path, session_id: &str) {
+        let old = Utc::now() - ChronoDuration::hours(25);
+        let reg = Registry::open(&home.join("registry.sqlite")).unwrap();
+        reg.register(
+            &RegisterAgent {
+                session_id: session_id.into(),
+                harness: Some("muse".into()),
+                ..Default::default()
+            },
+            old,
+        )
+        .unwrap();
+        reg.upsert_state(&SessionState {
+            session_id: session_id.into(),
+            attachments: vec![AttachmentState {
+                spec: NameSpec::parse("alpha").unwrap(),
+                window: None,
+            }],
+            write_target: Some(BrainName::parse("alpha").unwrap()),
+            subscriptions: vec!["bus/".into()],
+            cursor_blob: Some(vec![9, 8, 7]),
+            updated_at: old,
+        })
+        .unwrap();
+    }
+
+    // T4b (item 31) (a): the agent ack carries the restore status
+    // sampled BEFORE the registration commit — fresh for a
+    // never-seen id, live for an in-memory id (target intact),
+    // expired for a retained past-TTL id (scope cleared, write null,
+    // cursor/subscriptions still merged, loud notice). A legacy
+    // no-agent ack stays exactly {attached, write}.
+    #[tokio::test]
+    async fn agent_ack_reports_fresh_live_expired_and_legacy_unchanged() {
+        let home = tempfile::tempdir().unwrap();
+        seed_expired(home.path(), "sess-expired");
+        let st = open_state(home.path());
+        st.create_brain(&BrainName::parse("alpha").unwrap(), "x")
+            .await
+            .unwrap();
+        assert_eq!(
+            st.restore_status("sess-expired").unwrap(),
+            crate::state::RestoreStatus::Expired,
+            "precondition: the seeded id is expired, not live"
+        );
+
+        // Fresh: a never-seen id.
+        let fresh = attach(&st, "sess-fresh", json!({ "agent": { "harness": "muse" } }))
+            .await
+            .unwrap();
+        assert_eq!(fresh["agent"]["restored"], "fresh", "{fresh}");
+        assert!(
+            fresh["agent"].get("notice").is_none(),
+            "no notice on fresh: {fresh}"
+        );
+
+        // Live: the same id again — in memory, write target intact.
+        attach(
+            &st,
+            "sess-live",
+            json!({ "brains": ["alpha"], "write": "alpha",
+                    "agent": { "harness": "muse" } }),
+        )
+        .await
+        .unwrap();
+        let live = attach(&st, "sess-live", json!({ "agent": { "harness": "muse" } }))
+            .await
+            .unwrap();
+        assert_eq!(live["agent"]["restored"], "live", "{live}");
+        assert_eq!(live["write"], "alpha", "live target intact: {live}");
+        assert_eq!(live["attached"], json!(["alpha"]));
+        assert!(live["agent"].get("notice").is_none(), "{live}");
+
+        // Expired: retained row past TTL. The registration commit
+        // must not mask it as fresh — the status is sampled before.
+        let expired = attach(
+            &st,
+            "sess-expired",
+            json!({ "agent": { "harness": "muse" } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(expired["agent"]["restored"], "expired", "{expired}");
+        let notice = expired["agent"]["notice"].as_str().expect("loud notice");
+        assert!(
+            notice.contains("expired") && notice.contains("re-attach"),
+            "notice names the rebuild: {notice}"
+        );
+        assert_eq!(
+            expired["write"],
+            Value::Null,
+            "expired target NOT silently restored: {expired}"
+        );
+        assert_eq!(expired["attached"], json!([]), "{expired}");
+        assert_eq!(
+            expired["agent"]["subscriptions"],
+            json!(["bus/"]),
+            "retained subscriptions merge: {expired}"
+        );
+        assert_eq!(
+            st.session("sess-expired").cursor_blob.as_deref(),
+            Some(&[9u8, 8, 7][..]),
+            "retained cursor merges"
+        );
+
+        // Legacy: no agent intake, ack is exactly {attached, write}.
+        let legacy = attach(
+            &st,
+            "sess-legacy",
+            json!({ "brains": ["alpha"], "write": "alpha" }),
+        )
+        .await
+        .unwrap();
+        let mut keys: Vec<&str> = legacy
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["attached", "write"], "{legacy}");
+        assert_eq!(legacy, json!({ "attached": ["alpha"], "write": "alpha" }));
+    }
+
+    // T4b (b): an ended agent id refuses an ordinary (no-agent)
+    // attach with SessionEnded and stays Expired; the explicit
+    // agent re-register is the resume path and reports expired —
+    // never fresh.
+    #[tokio::test]
+    async fn ended_agent_refuses_ordinary_attach_until_agent_reregister() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        st.create_brain(&BrainName::parse("alpha").unwrap(), "x")
+            .await
+            .unwrap();
+        let first = attach(
+            &st,
+            "sess-ended",
+            json!({ "brains": ["alpha"], "write": "alpha",
+                    "agent": { "harness": "muse" } }),
+        )
+        .await
+        .unwrap();
+        let agent_id = first["agent"]["agent_id"].as_str().unwrap().to_string();
+        st.registry.end(&agent_id, Utc::now()).unwrap();
+
+        let err = attach(
+            &st,
+            "sess-ended",
+            json!({ "brains": ["alpha"], "write": "alpha" }),
+        )
+        .await
+        .expect_err("ended id must refuse an ordinary attach");
+        assert!(err.to_string().contains("has ended"), "{err}");
+        assert_eq!(
+            st.restore_status("sess-ended").unwrap(),
+            crate::state::RestoreStatus::Expired,
+            "refusal leaves the ended id expired, not fresh"
+        );
+
+        let resumed = attach(&st, "sess-ended", json!({ "agent": { "harness": "muse" } }))
+            .await
+            .expect("explicit agent re-register resumes");
+        assert_eq!(resumed["agent"]["agent_id"], agent_id);
+        assert_eq!(
+            resumed["agent"]["restored"], "expired",
+            "ended is surfaced as expired, never masked as fresh: {resumed}"
+        );
+        assert_eq!(resumed["write"], Value::Null, "{resumed}");
+        let durable = st
+            .registry
+            .restore("sess-ended")
+            .unwrap()
+            .expect("durable row");
+        assert_eq!(
+            durable.agent.unwrap().ended_at,
+            None,
+            "re-register clears ended_at"
+        );
+    }
+
+    // T4b ordering hazard: an unreadable registry row is unknown
+    // state — the agent attach refuses rather than reporting fresh.
+    #[tokio::test]
+    async fn agent_attach_refuses_on_unknown_restore_state() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        {
+            let conn = rusqlite::Connection::open(home.path().join("registry.sqlite")).unwrap();
+            conn.execute(
+                "INSERT INTO session_state (session_id, attachments_json, updated_at) \
+                 VALUES ('sess-bad', 'not json', ?1)",
+                [Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+        let err = attach(&st, "sess-bad", json!({ "agent": { "harness": "muse" } }))
+            .await
+            .expect_err("unknown restore state must refuse, never report fresh");
+        assert!(!err.to_string().is_empty(), "{err}");
+        assert!(
+            st.registry
+                .roster_rows()
+                .unwrap()
+                .iter()
+                .all(|a| a.session_id != "sess-bad"),
+            "refusal registered nothing"
+        );
     }
 }

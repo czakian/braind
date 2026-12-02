@@ -25,8 +25,9 @@ fn non_grpc_shim_dispatch_refuses_loudly() {
 mod grpc_tests {
     use std::sync::Arc;
 
+    use brain_core::{BrainName, NameSpec};
     use brain_embed::hash_embed::HashEmbedder;
-    use brain_store::BraindHome;
+    use brain_store::{AttachmentState, BraindHome, RegisterAgent, Registry, SessionState};
     use braind::config::Config;
     use braind::grpc::serve_with;
     use braind::shim::{shim, ShimClient, ShimLabels};
@@ -461,5 +462,98 @@ mod grpc_tests {
         assert_eq!(me["persona"], "personas:01SHIMTEST");
         assert_eq!(me["present"], true);
         assert!(!me["agent_id"].as_str().unwrap().is_empty(), "{me}");
+    }
+
+    /// Inject a retained-but-expired registered session (backdated
+    /// heartbeat + state write, past the 24h TTL) BEFORE the daemon
+    /// opens, like state.rs tests: its old scope names `notes` as
+    /// attachment and write target.
+    fn seed_expired(home: &std::path::Path, session_id: &str) {
+        let old = chrono::Utc::now() - chrono::Duration::hours(25);
+        let reg = Registry::open(&home.join("registry.sqlite")).unwrap();
+        reg.register(
+            &RegisterAgent {
+                session_id: session_id.into(),
+                harness: Some("muse-test".into()),
+                ..Default::default()
+            },
+            old,
+        )
+        .unwrap();
+        reg.upsert_state(&SessionState {
+            session_id: session_id.into(),
+            attachments: vec![AttachmentState {
+                spec: NameSpec::parse("notes").unwrap(),
+                window: None,
+            }],
+            write_target: Some(BrainName::parse("notes").unwrap()),
+            subscriptions: vec!["bus/".into()],
+            cursor_blob: Some(vec![9, 8, 7]),
+            updated_at: old,
+        })
+        .unwrap();
+    }
+
+    /// (f) T4b (item 31): a shim presenting an expired session id
+    /// gets the loud expired line at startup registration (printed
+    /// to stderr before the first tools/call is served, recorded in
+    /// `expired_notices`), nothing is auto-reattached, and its first
+    /// bare learn is refused `no write target` — never silently
+    /// landed in the expired session's old brain.
+    #[tokio::test]
+    async fn expired_at_start_shim_is_loud_and_bare_learn_refused() {
+        let home = tempfile::tempdir().unwrap();
+        seed_expired(home.path(), "sess-expired-shim");
+        let (state, addr) = daemon(home.path()).await;
+        assert_eq!(
+            state.restore_status("sess-expired-shim").unwrap(),
+            braind::state::RestoreStatus::Expired,
+            "precondition: seeded id is expired"
+        );
+        let mut client = ShimClient::with_session_id(
+            format!("http://{addr}"),
+            labels(),
+            "sess-expired-shim".into(),
+        );
+        let replies = drive(
+            &mut client,
+            &[
+                init(1),
+                call(
+                    2,
+                    "learn",
+                    json!({ "title": "must not land", "kind": "fact", "body": "x" }),
+                ),
+            ],
+        )
+        .await;
+        let notices = client.expired_notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("sess-expired-shim"), "{}", notices[0]);
+        assert!(notices[0].contains("expired"), "{}", notices[0]);
+        assert!(notices[0].contains("re-attach required"), "{}", notices[0]);
+        let (body, is_error) = tool_body(&replies[1]);
+        assert!(is_error, "bare learn must be refused: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("no write target"),
+            "{body}"
+        );
+        let s = state.session("sess-expired-shim");
+        assert!(
+            s.write_target.is_none() && s.attachments.is_empty(),
+            "no auto-reattach, no fabricated target: {s:?}"
+        );
+        // Retained recovery state still merged through the rebuild.
+        assert_eq!(s.cursor_blob.as_deref(), Some(&[9u8, 8, 7][..]));
+        assert_eq!(s.subscriptions, ["bus/"]);
+
+        // Control: a fresh shim's registration stays silent.
+        let mut fresh = client_for(addr, labels());
+        let _ = drive(&mut fresh, &[call(1, "discover", json!({}))]).await;
+        assert!(
+            fresh.expired_notices().is_empty(),
+            "{:?}",
+            fresh.expired_notices()
+        );
     }
 }

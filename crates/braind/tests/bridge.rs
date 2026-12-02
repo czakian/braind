@@ -6,8 +6,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use brain_core::{BrainName, NameSpec};
 use brain_embed::hash_embed::HashEmbedder;
-use brain_store::BraindHome;
+use brain_store::{AttachmentState, BraindHome, RegisterAgent, Registry, SessionState};
 use braind::bridge::bridge;
 use braind::client::McpClient;
 use braind::config::Config;
@@ -396,6 +397,91 @@ async fn a_down_daemon_is_an_error_reply_not_a_hang() {
     assert_eq!(replies[0]["id"], 7);
     let msg = replies[0]["error"]["message"].as_str().unwrap();
     assert!(msg.contains("cannot reach the daemon"), "{msg}");
+}
+
+/// Inject a retained-but-expired registered session (backdated
+/// heartbeat + state write, past the 24h TTL) BEFORE the daemon
+/// opens: its old scope names `notes` as attachment + write target.
+fn seed_expired(home: &Path, session_id: &str) {
+    let old = chrono::Utc::now() - chrono::Duration::hours(25);
+    let reg = Registry::open(&home.join("registry.sqlite")).unwrap();
+    reg.register(
+        &RegisterAgent {
+            session_id: session_id.into(),
+            harness: Some("muse-test".into()),
+            ..Default::default()
+        },
+        old,
+    )
+    .unwrap();
+    reg.upsert_state(&SessionState {
+        session_id: session_id.into(),
+        attachments: vec![AttachmentState {
+            spec: NameSpec::parse("notes").unwrap(),
+            window: None,
+        }],
+        write_target: Some(BrainName::parse("notes").unwrap()),
+        subscriptions: vec!["bus/".into()],
+        cursor_blob: Some(vec![9, 8, 7]),
+        updated_at: old,
+    })
+    .unwrap();
+}
+
+// T4b (item 31) connect parity: a bridge resuming an expired
+// session gets the same loud stderr signal as the shim when its
+// registration (agent attach) ack reports `restored: expired` —
+// via the McpClient registration call — and its first bare learn
+// is refused `no write target` instead of landing in the old brain.
+#[tokio::test]
+async fn expired_resumed_connect_is_loud_and_bare_learn_refused() {
+    let home = tempfile::tempdir().unwrap();
+    seed_expired(home.path(), "sess-expired-connect");
+    let config = daemon(home.path()).await;
+    let mut client = McpClient::for_home(home.path(), &config).unwrap();
+    client.resume_session("sess-expired-connect".into());
+    let mut lines = init_lines();
+    // The registration call: an agent-only attach.
+    lines.push(call(
+        2,
+        "attach",
+        json!({ "agent": { "harness": "muse-test" } }),
+    ));
+    lines.push(call(
+        3,
+        "learn",
+        json!({ "title": "must not land", "kind": "fact", "body": "x" }),
+    ));
+    let input = lines.join("\n") + "\n";
+    let mut out = Vec::new();
+    bridge(&mut client, input.as_bytes(), &mut out)
+        .await
+        .unwrap();
+    let replies: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let (ack, ack_err) = tool_body(&replies[1]);
+    assert!(!ack_err, "registration ack: {ack}");
+    assert_eq!(ack["agent"]["restored"], "expired", "{ack}");
+    assert_eq!(ack["write"], Value::Null, "no fabricated target: {ack}");
+    assert!(ack["agent"]["notice"].as_str().is_some(), "{ack}");
+    let notices = client.expired_notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("sess-expired-connect"),
+        "{}",
+        notices[0]
+    );
+    assert!(notices[0].contains("expired"), "{}", notices[0]);
+    assert!(notices[0].contains("re-attach required"), "{}", notices[0]);
+    let (body, is_error) = tool_body(&replies[2]);
+    assert!(is_error, "bare learn must be refused: {body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("no write target"),
+        "{body}"
+    );
 }
 
 // Item 20/R4: two REAL `braind connect` processes under ONE parent

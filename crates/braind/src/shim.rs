@@ -31,7 +31,11 @@
 //! forwarded `tools/call`. A refused registration is loud — stderr
 //! plus that call's error reply — and the call does not proceed
 //! unregistered; the next call re-attempts registration, so a daemon
-//! that comes up later still gets a registered shim.
+//! that comes up later still gets a registered shim. A registration
+//! ack reporting `restored: expired` (T4b) is equally loud on stderr
+//! before the triggering call is served: the daemon cleared the
+//! session's attach scope past the TTL, and the shim does NOT
+//! auto-reattach the old brains or fabricate a write target.
 
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -125,24 +129,42 @@ pub struct ShimClient {
     client: Option<Client>,
     registered: bool,
     next_request: u64,
+    /// Loud expired-rebuild lines already printed to stderr (T4b),
+    /// kept so callers and tests can observe the signal.
+    expired_notices: Vec<String>,
 }
 
 impl ShimClient {
     /// A shim client for `addr` (`http://127.0.0.1:<port>`) with a
     /// freshly minted session id.
     pub fn new(addr: String, labels: ShimLabels) -> Self {
+        Self::with_session_id(addr, labels, ulid::Ulid::new().to_string())
+    }
+
+    /// A shim client presenting an EXISTING session id — the resume
+    /// seam parent-key relaunch (T2c) builds on, and how an
+    /// expired-at-start registration is exercised: the daemon's
+    /// ack then reports `restored: live|expired` for that id.
+    pub fn with_session_id(addr: String, labels: ShimLabels, session_id: String) -> Self {
         ShimClient {
             addr,
-            session_id: ulid::Ulid::new().to_string(),
+            session_id,
             labels,
             client: None,
             registered: false,
             next_request: 1,
+            expired_notices: Vec::new(),
         }
     }
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// The loud expired-rebuild lines printed so far (T4b): one if
+    /// the startup registration ack reported `restored: expired`.
+    pub fn expired_notices(&self) -> &[String] {
+        &self.expired_notices
     }
 
     fn request_id(&mut self) -> String {
@@ -233,7 +255,10 @@ impl ShimClient {
     /// The agent-only Attach, sent once (on success) before the first
     /// forwarded call. A refusal — transport or `is_error` — is loud
     /// on stderr and fails the call that triggered it, so a shim is
-    /// never silently unregistered.
+    /// never silently unregistered. An ack reporting
+    /// `restored: expired` (T4b) is loud on stderr here — before the
+    /// triggering `tools/call` is served — and nothing is
+    /// auto-reattached: the daemon deliberately cleared the scope.
     async fn ensure_registered(&mut self) -> Result<(), String> {
         if self.registered {
             return Ok(());
@@ -248,7 +273,15 @@ impl ShimClient {
                 eprintln!("braind shim: {cause}");
                 Err(cause)
             }
-            Ok((_, false)) => {
+            Ok((bytes, false)) => {
+                if let Ok(ack) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Some(notice) =
+                        crate::client::expired_rebuild_notice(&self.session_id, &ack)
+                    {
+                        eprintln!("braind shim: {notice}");
+                        self.expired_notices.push(notice);
+                    }
+                }
                 self.registered = true;
                 Ok(())
             }

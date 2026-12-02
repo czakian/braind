@@ -30,6 +30,27 @@ pub struct McpClient {
     /// persisted: no work is acknowledged or accepted until the store
     /// write succeeds, and every later message retries it first.
     pending_persist: Option<String>,
+    /// Loud expired-rebuild lines already printed to stderr (T4b),
+    /// kept so callers and tests can observe the signal.
+    expired_notices: Vec<String>,
+}
+
+/// The loud expired-rebuild line for an attach ack (T4b, item 31):
+/// `Some` only when the ack's `agent.restored` is `expired` — the
+/// daemon cleared the session's attach scope past the TTL, so the
+/// client must re-attach (brains + write target) instead of
+/// silently losing its write target. Shared by `braind connect`
+/// (this client) and `braind shim` so both transports print the
+/// same signal. Never fabricates a re-attach: it only names it.
+pub fn expired_rebuild_notice(session_id: &str, ack: &Value) -> Option<String> {
+    if ack.pointer("/agent/restored").and_then(|v| v.as_str()) != Some("expired") {
+        return None;
+    }
+    Some(format!(
+        "session {session_id} expired: its attach scope was cleared on the daemon — \
+         re-attach required (brains + write target) before learning; nothing was \
+         auto-reattached"
+    ))
 }
 
 /// The frozen relaunch key (bus epic 1 / R4): (parent pid, parent
@@ -251,6 +272,7 @@ impl McpClient {
             resumed: false,
             claim: None,
             pending_persist: None,
+            expired_notices: Vec::new(),
         })
     }
 
@@ -296,6 +318,45 @@ impl McpClient {
             }
         }
         Ok(client)
+    }
+
+    /// Present `session` as this client's resumed session id on
+    /// every request (the programmatic twin of the relaunch-claim
+    /// resume in [`McpClient::for_connect`]): the daemon-minted id
+    /// at `initialize` is ignored, exactly as for a claimed resume.
+    pub fn resume_session(&mut self, session: String) {
+        self.session = Some(session);
+        self.resumed = true;
+    }
+
+    /// The loud expired-rebuild lines printed so far (T4b): one per
+    /// attach ack that reported `agent.restored == "expired"`.
+    pub fn expired_notices(&self) -> &[String] {
+        &self.expired_notices
+    }
+
+    /// T4b connect parity: an attach ack reporting
+    /// `restored: expired` is loud on stderr BEFORE the reply is
+    /// handed back (and so before any later `tools/call` is
+    /// served). The scope is NOT auto-rebuilt and no write target
+    /// is fabricated — the daemon deliberately cleared both.
+    fn note_attach_reply(&mut self, msg: &Value, reply: &Value) {
+        let is_attach = msg.get("method").and_then(|m| m.as_str()) == Some("tools/call")
+            && msg.pointer("/params/name").and_then(|n| n.as_str()) == Some("attach");
+        if !is_attach || reply["result"]["isError"].as_bool().unwrap_or(false) {
+            return;
+        }
+        let Some(text) = reply["result"]["content"][0]["text"].as_str() else {
+            return;
+        };
+        let Ok(ack) = serde_json::from_str::<Value>(text) else {
+            return;
+        };
+        let session = self.session.clone().unwrap_or_default();
+        if let Some(notice) = expired_rebuild_notice(&session, &ack) {
+            eprintln!("braind connect: {notice}");
+            self.expired_notices.push(notice);
+        }
     }
 
     /// Retry the pending relaunch-mapping write, if any. Called
@@ -426,9 +487,9 @@ impl McpClient {
         if let Some(session) = resp.session {
             self.note_assigned_session(session)?;
         }
-        serde_json::from_slice(&resp.body)
-            .map(Some)
-            .map_err(|e| e.to_string())
+        let reply: Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+        self.note_attach_reply(msg, &reply);
+        Ok(Some(reply))
     }
 
     async fn rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -472,6 +533,27 @@ impl McpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // T4b (item 31): only an `expired` agent ack yields the loud
+    // line, and it names the session, the expiry and the required
+    // re-attach; fresh/live/legacy acks stay silent.
+    #[test]
+    fn expired_rebuild_notice_only_for_expired_acks() {
+        let expired = json!({ "attached": [], "write": null,
+                              "agent": { "restored": "expired" } });
+        let line = expired_rebuild_notice("sess-9", &expired).expect("expired is loud");
+        assert!(line.contains("sess-9"), "{line}");
+        assert!(line.contains("expired"), "{line}");
+        assert!(line.contains("re-attach required"), "{line}");
+        for ack in [
+            json!({ "agent": { "restored": "fresh" } }),
+            json!({ "agent": { "restored": "live" } }),
+            json!({ "attached": ["alpha"], "write": "alpha" }),
+            json!({ "error": "nope" }),
+        ] {
+            assert_eq!(expired_rebuild_notice("sess-9", &ack), None, "{ack}");
+        }
+    }
 
     #[test]
     fn proc_stat_fields_parse_past_a_spaced_comm() {
@@ -582,6 +664,7 @@ mod tests {
             resumed: false,
             claim: Some(claim),
             pending_persist: None,
+            expired_notices: Vec::new(),
         };
         // Sabotage the atomic-write tmp path: initialize must fail
         // loudly, and no later work is accepted while unpersisted.

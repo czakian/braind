@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use brain_core::{BrainName, HostOrigin, NameSpec};
 use brain_embed::{Embedder, LateInteractionEncoder};
-use brain_store::partition::{LANCE_DIR, STATE_DB};
+use brain_store::partition::{PartitionKind, LANCE_DIR, STATE_DB};
 use brain_store::{
     heal, AttachmentState, BraindHome, Catalog, Knowledge, Manifest, Partition, RegisterAgent,
     Registry, RestoredSession, StoreError,
@@ -708,6 +708,21 @@ impl AppState {
         name: &BrainName,
         description: &str,
     ) -> Result<Arc<OpenBrain>, StoreError> {
+        self.create_brain_with_kind(name, description, &PartitionKind::Plain)
+            .await
+    }
+
+    /// Create-and-open with a space/bundle kind (D1): the kind is
+    /// stamped into the new partition's manifest at creation and is
+    /// immutable afterward. The attach wire args that will carry a
+    /// caller-chosen kind are D3 — every existing call site creates
+    /// Plain through [`AppState::create_brain`].
+    pub async fn create_brain_with_kind(
+        &self,
+        name: &BrainName,
+        description: &str,
+        kind: &PartitionKind,
+    ) -> Result<Arc<OpenBrain>, StoreError> {
         // A name too deep to carry the origin prefix could never be cited
         // canonically: refuse it before anything is created.
         name.canonical(&self.origin)?;
@@ -724,7 +739,7 @@ impl AppState {
             default_window_days: None,
             created_at: chrono::Utc::now(),
         };
-        Partition::create(&dir, &manifest)?;
+        Partition::create_with_kind(&dir, &manifest, kind)?;
         self.catalog.rescan(&self.home.brains_dir())?;
         self.brain(name).await
     }
@@ -1813,6 +1828,42 @@ mod tests {
         assert_eq!(s.attachments.len(), 1);
         assert_eq!(s.write_target, None);
         assert_eq!(s.cursor_blob.as_deref(), Some(&[1u8, 2][..]));
+    }
+
+    // D1 (item 27): the kind argument lands in the new partition's
+    // manifest at creation; the legacy entry point stays Plain.
+    #[tokio::test]
+    async fn create_brain_with_kind_stamps_the_manifest() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let space = st
+            .create_brain_with_kind(
+                &BrainName::parse("team").unwrap(),
+                "s",
+                &PartitionKind::Space,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            space.partition.partition_kind().unwrap(),
+            PartitionKind::Space
+        );
+        let bundle_kind = PartitionKind::Bundle {
+            space: BrainName::parse("team").unwrap(),
+        };
+        let bundle = st
+            .create_brain_with_kind(&BrainName::parse("plan/run").unwrap(), "b", &bundle_kind)
+            .await
+            .unwrap();
+        assert_eq!(bundle.partition.partition_kind().unwrap(), bundle_kind);
+        let plain = st
+            .create_brain(&BrainName::parse("notes").unwrap(), "x")
+            .await
+            .unwrap();
+        assert_eq!(
+            plain.partition.partition_kind().unwrap(),
+            PartitionKind::Plain
+        );
     }
 
     // H2 (delete): a persist failure aborts delete BEFORE files go;

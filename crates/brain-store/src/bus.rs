@@ -2156,7 +2156,7 @@ mod tests {
         let raw = Connection::open(path.join("state.sqlite")).unwrap();
         raw.execute_batch(
             "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
-             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; \
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; \
              UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
              PRAGMA user_version = 3;",
         )
@@ -2169,7 +2169,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, schema::STATE_SCHEMA_VERSION);
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         // The manifest self-description migrates in the same transaction:
         // fresh and upgraded partitions answer schema version alike.
         let manifest_version: String = p
@@ -2180,7 +2180,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(manifest_version, "5");
+        assert_eq!(manifest_version, "6");
         assert_eq!(p.ledger().get(item.id).unwrap().item.title, "survives");
         assert_eq!(p.bus().count().unwrap(), 0);
         assert_eq!(p.bus().head_seq().unwrap(), 0);
@@ -2519,7 +2519,7 @@ mod tests {
         let raw = Connection::open(path.join("state.sqlite")).unwrap();
         raw.execute_batch(
             "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
-             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; \
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; \
              UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
              PRAGMA user_version = 3;",
         )
@@ -2602,7 +2602,7 @@ mod tests {
         let raw = Connection::open(path.join("state.sqlite")).unwrap();
         raw.execute_batch(
             "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
-             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; \
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; \
              UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
              PRAGMA user_version = 3;",
         )
@@ -2803,7 +2803,7 @@ mod tests {
         let raw = Connection::open(path.join("state.sqlite")).unwrap();
         raw.execute_batch(
             "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
-             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; \
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; \
              UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
              PRAGMA user_version = 3;",
         )
@@ -3271,7 +3271,7 @@ mod tests {
             let raw = Connection::open(brains.join("space").join("state.sqlite")).unwrap();
             raw.execute_batch(
                 "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
-                 DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; \
+                 DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; \
                  UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
                  PRAGMA user_version = 3;",
             )

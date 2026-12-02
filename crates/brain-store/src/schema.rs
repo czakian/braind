@@ -12,7 +12,7 @@ use crate::error::{Result, StoreError};
 /// Bumped whenever the DDL changes. Pre-launch there is no migration:
 /// an owned partition behind this version is refused (SchemaBehind) and
 /// recreated, never silently reinterpreted.
-pub const STATE_SCHEMA_VERSION: i32 = 5;
+pub const STATE_SCHEMA_VERSION: i32 = 6;
 pub const CATALOG_SCHEMA_VERSION: i32 = 2;
 
 /// SQLite `application_id` magics: ownership markers checked read-only
@@ -49,6 +49,10 @@ const STATE_MIGRATIONS: &[Option<&str>] = &[
     // v4 → v5 (E3 review): the publisher's unpublished scan is an
     // index search, never a walk over all published history.
     Some(OUTBOX_INDEX_DDL),
+    // v5 → v6 (D1 docket): items gains the claim/proposal columns and
+    // the widened status CHECK ('awaiting_review') by table rebuild,
+    // plus the checklist and blocker tables.
+    Some(DOCKET_DDL),
 ];
 const CATALOG_MIGRATIONS: &[Option<&str>] = &[None];
 
@@ -155,6 +159,73 @@ INSERT OR IGNORE INTO main.bus_legacy_keys (key)
 /// both steps in one open.
 const OUTBOX_INDEX_DDL: &str = "CREATE INDEX IF NOT EXISTS main.idx_bus_outbox_unpublished \
     ON bus_outbox(created_at, source_event_id) WHERE published_event_id IS NULL;";
+
+/// The docket (state schema v6, D1): claim/lease/proposal state on
+/// the ledger row itself — the daemon transition table
+/// (`Ledger::transition`) is its ONLY writer. Epochs are concurrency
+/// integrity (a stale claim's proposal can never bind), never
+/// authorization: braind is trusted-local and these columns carry no
+/// identity check. `awaiting_review` joins the CLOSED status list;
+/// widening a CHECK means rebuilding `items`, preserving ids so
+/// deps/events/refs/bus rows keep resolving. The rebuild runs
+/// under `ensure`'s foreign-keys-OFF migration
+/// window with `foreign_key_check` before commit (SQLite's
+/// documented table-rebuild procedure; with FK on, the old table's
+/// implicit DELETE records a deferred violation the new table can
+/// never cure). `legacy_alter_table` keeps the final rename from
+/// rewriting the child tables' literal `REFERENCES items`
+/// spellings. One text serves fresh init (STATE_DDL still spells
+/// the pre-v6 `items`) and the v5→v6 step, like `BUS_DDL`. All
+/// objects are `main`-qualified for the same TEMP-shadow reason.
+const DOCKET_DDL: &str = r#"
+PRAGMA legacy_alter_table = ON;
+CREATE TABLE main.items_v6 (
+  id                         INTEGER PRIMARY KEY,
+  item_type                  TEXT NOT NULL,
+  title                      TEXT NOT NULL,
+  description                TEXT NOT NULL DEFAULT '',
+  status                     TEXT NOT NULL DEFAULT 'open'
+                             CHECK (status IN ('open','in_progress','blocked','awaiting_review','done','dropped')),
+  priority                   INTEGER NOT NULL DEFAULT 0,
+  data                       TEXT NOT NULL DEFAULT '{}',
+  created_at                 TEXT NOT NULL,
+  updated_at                 TEXT NOT NULL,
+  claim_agent_id             TEXT,
+  claim_epoch                INTEGER NOT NULL DEFAULT 0,
+  lease_until                TEXT,
+  mode                       TEXT CHECK (mode IN ('read','ask','edit')),
+  gate_agent_id              TEXT,
+  worktree                   TEXT,
+  hop_count                  INTEGER NOT NULL DEFAULT 0,
+  proposal_epoch             INTEGER,
+  proposal_evidence_json     TEXT,
+  proposal_checklist_digest  TEXT
+);
+INSERT INTO main.items_v6
+  (id, item_type, title, description, status, priority, data, created_at, updated_at)
+  SELECT id, item_type, title, description, status, priority, data, created_at, updated_at
+  FROM main.items;
+DROP TABLE main.items;
+ALTER TABLE main.items_v6 RENAME TO items;
+CREATE INDEX main.idx_items_status ON items(status);
+PRAGMA legacy_alter_table = OFF;
+
+CREATE TABLE main.item_checklist (
+  item_id    INTEGER NOT NULL REFERENCES items(id),
+  idx        INTEGER NOT NULL,
+  text       TEXT NOT NULL,
+  done       INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (item_id, idx)
+);
+
+CREATE TABLE main.item_blockers (
+  item_id  INTEGER NOT NULL REFERENCES items(id),
+  event_id TEXT NOT NULL,
+  resolved INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (item_id, event_id)
+);
+"#;
 
 /// Per-brain state.sqlite: the exact plane plus derived indexes.
 /// (`BUS_DDL` is appended at init — see `STATE_SPEC` — so the fresh
@@ -373,7 +444,7 @@ struct DbSpec {
 }
 
 const STATE_SPEC: DbSpec = DbSpec {
-    ddl: &[STATE_DDL, BUS_DDL, OUTBOX_INDEX_DDL],
+    ddl: &[STATE_DDL, BUS_DDL, OUTBOX_INDEX_DDL, DOCKET_DDL],
     migrations: STATE_MIGRATIONS,
     supported: STATE_SCHEMA_VERSION,
     app_id: STATE_APP_ID,
@@ -470,7 +541,14 @@ fn ensure(conn: &Connection, path: &str, spec: &DbSpec, create_if_empty: bool) -
         });
     }
     apply_pragmas(conn)?;
-    in_immediate_tx(conn, |conn| {
+    // Table-rebuild migrations (the v6 `items` widening) follow
+    // SQLite's documented procedure: foreign keys OFF for the
+    // duration — the pragma is a no-op inside a transaction, so it
+    // is set here, BEFORE the BEGIN — and `foreign_key_check`
+    // inside the transaction before commit proves the rebuild left
+    // every reference resolving. Restored ON afterward either way.
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+    let result = in_immediate_tx(conn, |conn| {
         // Under the write lock, reread ownership and version: another
         // opener may have completed the upgrade between our initial
         // read and this lock. Accept its committed result; only a
@@ -498,7 +576,7 @@ fn ensure(conn: &Connection, path: &str, spec: &DbSpec, create_if_empty: bool) -
             conn.execute_batch(&format!(
                 "{ddl}\nPRAGMA application_id = {app_id};\nPRAGMA user_version = {supported};"
             ))?;
-            return Ok(());
+            return foreign_key_check(conn);
         }
         let Some(steps) = migration_steps(migrations, now, supported) else {
             return Err(StoreError::SchemaBehind {
@@ -522,8 +600,25 @@ fn ensure(conn: &Connection, path: &str, spec: &DbSpec, create_if_empty: bool) -
                 v + 1
             ))?;
         }
+        foreign_key_check(conn)
+    });
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    result
+}
+
+/// Inside the migration transaction: every foreign key in the
+/// rebuilt schema must still resolve, or the whole upgrade rolls
+/// back and the database stays at its old version.
+fn foreign_key_check(conn: &Connection) -> Result<()> {
+    let violations: i64 =
+        conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })?;
+    if violations == 0 {
         Ok(())
-    })
+    } else {
+        Err(StoreError::ForeignKeyCheckFailed(violations))
+    }
 }
 
 /// Create-path initialization: builds the full schema on a fresh database.
@@ -841,5 +936,95 @@ mod tests {
             .is_err(),
             "a duplicate outbox key must refuse"
         );
+    }
+
+    // D1 (item 27): a genuine v5 database (pre-docket items shape)
+    // migrates to current: items/deps/events/refs survive the items
+    // table rebuild, claim columns default, status CHECK widens.
+    #[test]
+    fn genuine_v5_migrates_to_docket_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(STATE_DDL).unwrap();
+        conn.execute_batch(BUS_DDL).unwrap();
+        conn.execute_batch(OUTBOX_INDEX_DDL).unwrap();
+        conn.pragma_update(None, "application_id", STATE_APP_ID)
+            .unwrap();
+        conn.pragma_update(None, "user_version", 5).unwrap();
+        conn.execute_batch(
+            "INSERT INTO manifest (key, value) VALUES ('schema_version', '5');
+             INSERT INTO items (id, item_type, title, status, priority, data, created_at, updated_at)
+               VALUES (1, 'task', 'parent', 'done', 3, '{\"k\":1}', '2026-01-01', '2026-01-01');
+             INSERT INTO items (id, item_type, title, status, created_at, updated_at)
+               VALUES (2, 'task', 'child', 'open', '2026-01-01', '2026-01-01');
+             INSERT INTO item_deps (item_id, requires_id) VALUES (2, 1);
+             INSERT INTO item_events (item_id, at, actor, from_status, to_status, note)
+               VALUES (1, '2026-01-01', 't', NULL, 'open', 'created');
+             INSERT INTO item_refs (item_id, ref_type, ref, at)
+               VALUES (1, 'commit', 'abc', '2026-01-01');
+             INSERT INTO bus_events (event_id, class, item_id, body, created_at)
+               VALUES ('01M8DEVENT00000000000001', 'chat', 1, 'hi', '2026-01-01');",
+        )
+        .unwrap();
+        // Pre-migration, the widened status does not exist yet.
+        assert!(conn
+            .execute(
+                "UPDATE items SET status = 'awaiting_review' WHERE id = 2",
+                []
+            )
+            .is_err());
+        let path_s = path.to_string_lossy().into_owned();
+        check_state(&conn, &path_s).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), STATE_SCHEMA_VERSION);
+        // (STATE_SCHEMA_VERSION is 6 since the docket step landed;
+        // bus::tests pins the literal on the open path.)
+        let row: (String, String, i64, i64, Option<String>, i64) = conn
+            .query_row(
+                "SELECT title, status, priority, claim_epoch, claim_agent_id, hop_count \
+                 FROM items WHERE id = 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row, ("parent".into(), "done".into(), 3, 0, None, 0));
+        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM items"), 2);
+        assert_eq!(count("SELECT COUNT(*) FROM item_deps"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM item_events"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM item_refs"), 1);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM bus_events WHERE item_id = 1"),
+            1,
+            "bus FK to the rebuilt items table still resolves"
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM item_checklist"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM item_blockers"), 0);
+        // The widened CHECK + mode CHECK now hold.
+        conn.execute(
+            "UPDATE items SET status = 'awaiting_review', mode = 'edit' WHERE id = 2",
+            [],
+        )
+        .unwrap();
+        assert!(conn
+            .execute("UPDATE items SET mode = 'write' WHERE id = 2", [])
+            .is_err());
+        // Foreign keys still enforced after the rebuild.
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO item_deps (item_id, requires_id) VALUES (2, 999)",
+                []
+            )
+            .is_err());
     }
 }

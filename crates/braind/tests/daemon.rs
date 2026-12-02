@@ -5136,3 +5136,614 @@ async fn e4_archived_event_follows_is_citable_and_think_search_is_identical() {
     .await;
     assert!(msg.contains("no such row"), "{msg}");
 }
+
+// ── E5 (item 35): daemon inbox + bounded digest over cursor/subscriptions ──
+
+use braind::bus::{BusError, EventClass as BusClass, EventSource, InboxState};
+
+/// An AppState with bus caps wide enough for the bulk gates (the
+/// frozen defaults rate-limit at 300/min by design).
+fn e5_state(home: &std::path::Path) -> Arc<AppState> {
+    e5_state_with(home, |_| {})
+}
+
+fn e5_state_with(
+    home: &std::path::Path,
+    tune: impl FnOnce(&mut braind::config::BusConfig),
+) -> Arc<AppState> {
+    let embedder = Arc::new(HashEmbedder::new(64));
+    let mut config = Config::default();
+    config.origin.user = Some("tester".into());
+    config.origin.host = Some("testhost".into());
+    config.bus.burst = 1_000_000;
+    config.bus.rate_per_min = 1_000_000;
+    tune(&mut config.bus);
+    AppState::open(BraindHome::new(home), config, embedder.clone(), embedder).unwrap()
+}
+
+fn e5_id(n: u128) -> String {
+    ulid::Ulid::from(n).to_string()
+}
+
+async fn e5_dispatch(state: &AppState, session: &str, tool: &str, args: Value) -> Value {
+    braind::tools::dispatch(state, session, tool, args)
+        .await
+        .unwrap()
+}
+
+/// Direct bus append (the append half of the gate mixes), explicit
+/// identity so tests name events exactly.
+async fn e5_append(
+    state: &Arc<AppState>,
+    brain: &str,
+    n: u128,
+    class: brain_store::EventClass,
+    body: &str,
+    recipient: Option<&str>,
+) -> String {
+    let b = state
+        .brain(&BrainName::parse(brain).unwrap())
+        .await
+        .unwrap();
+    let mut ev = brain_store::NewEvent::new(e5_id(n), class, body.to_string());
+    ev.agent_id = Some("writer-agent".into());
+    ev.recipient_agent_id = recipient.map(str::to_string);
+    b.partition
+        .bus()
+        .append_with_caps(&ev, &state.config.bus.caps(), chrono::Utc::now())
+        .unwrap()
+        .event_id
+}
+
+/// Registered attach; returns the daemon-assigned agent_id.
+async fn e5_register(
+    state: &Arc<AppState>,
+    session: &str,
+    brains: &[&str],
+    subs: &[&str],
+) -> String {
+    let out = e5_dispatch(
+        state,
+        session,
+        "attach",
+        json!({
+            "brains": brains,
+            "agent": { "harness": "muse", "subscriptions": subs }
+        }),
+    )
+    .await;
+    out["agent"]["agent_id"].as_str().unwrap().to_string()
+}
+
+/// (a) THINK-IDENTITY GATE: ordered refs+scores via tools::dispatch
+/// are byte-identical before vs after 1,000 topically-similar chats
+/// (500 direct appends + 500 outbox-published), and no `events:` ref
+/// ever surfaces in ordinary think.
+#[tokio::test]
+async fn e5_think_identity_gate_1000_chats() {
+    let home = tempfile::tempdir().unwrap();
+    let st = e5_state(home.path());
+    let s = "sess-gate";
+    e5_dispatch(
+        &st,
+        s,
+        "attach",
+        json!({ "brains": ["kb"], "create": true, "write": "kb" }),
+    )
+    .await;
+    for i in 0..8 {
+        e5_dispatch(
+            &st,
+            s,
+            "learn",
+            json!({
+                "title": format!("tokio async channels note {i}"),
+                "body": format!(
+                    "tokio mpsc async channels fan-in patterns, note {i}: bounded queues and backpressure"
+                ),
+                "kind": "insight",
+                "topics": ["rust/async"],
+                "evidence": [{ "type": "command", "ref": "true" }]
+            }),
+        )
+        .await;
+    }
+    async fn snapshot(st: &Arc<AppState>, s: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for q in [
+            "tokio mpsc async channels",
+            "bounded queues backpressure",
+            "async fan-in patterns",
+        ] {
+            let resp = e5_dispatch(st, s, "think", json!({ "query": q })).await;
+            let text = resp.to_string();
+            assert!(
+                !text.contains("events:"),
+                "an event ref leaked into think: {text}"
+            );
+            for e in resp["results"].as_array().unwrap() {
+                out.push(format!("{}|{}", e["ref"], e["score"]));
+            }
+        }
+        out
+    }
+    let before = snapshot(&st, s).await;
+    assert!(!before.is_empty(), "the fixed corpus must answer");
+    // The tagged learns already emitted their own completion events;
+    // the gate adds exactly 1,000 chats on top of whatever is logged.
+    let logged_before = st
+        .brain(&BrainName::parse("kb").unwrap())
+        .await
+        .unwrap()
+        .partition
+        .bus()
+        .count()
+        .unwrap();
+
+    // 500 direct appends into kb's own log.
+    for i in 0..500u128 {
+        e5_append(
+            &st,
+            "kb",
+            10_000 + i,
+            brain_store::EventClass::Chat,
+            &format!("tokio mpsc async channels bounded queues backpressure chat {i}"),
+            None,
+        )
+        .await;
+    }
+    // 500 outbox-published chats: emitted from a feeder brain's
+    // ledger (atomic with its rows), published into kb by the drain.
+    st.create_brain(&BrainName::parse("srcfeed").unwrap(), "feeder")
+        .await
+        .unwrap();
+    let feeder = st
+        .brain(&BrainName::parse("srcfeed").unwrap())
+        .await
+        .unwrap();
+    for i in 0..500u128 {
+        let mut emit = brain_store::OutboxEmit::new(
+            e5_id(20_000 + i),
+            "kb",
+            brain_store::EventClass::Chat,
+            format!("tokio mpsc async channels bounded queues backpressure outbox chat {i}"),
+        );
+        emit.data = json!({ "transition": "status_done" });
+        feeder
+            .partition
+            .ledger()
+            .add(
+                &brain_store::NewItem {
+                    item_type: "task".into(),
+                    title: format!("feeder row {i}"),
+                    emit: Some(emit),
+                    ..Default::default()
+                },
+                "tester",
+            )
+            .unwrap();
+    }
+    let report = st.publish_outbox_once().await;
+    assert_eq!(report.published, 500, "{report:?}");
+    let kb = st.brain(&BrainName::parse("kb").unwrap()).await.unwrap();
+    assert_eq!(
+        kb.partition.bus().count().unwrap(),
+        logged_before + 1000,
+        "all 1,000 chats are in the log"
+    );
+
+    let after = snapshot(&st, s).await;
+    assert_eq!(
+        before, after,
+        "think refs+scores identical around the chats"
+    );
+}
+
+/// (b) Two spaces, overlapping subscriptions: once-only merged
+/// delivery; a page never advances the cursor; ack leaves exactly
+/// the remainder.
+#[tokio::test]
+async fn e5_two_space_overlap_once_only_page_never_acks() {
+    let home = tempfile::tempdir().unwrap();
+    let st = e5_state(home.path());
+    st.create_brain(&BrainName::parse("team/alpha").unwrap(), "a")
+        .await
+        .unwrap();
+    st.create_brain(&BrainName::parse("team/beta").unwrap(), "b")
+        .await
+        .unwrap();
+    let s = "sess-two";
+    e5_register(
+        &st,
+        s,
+        &["team/alpha", "team/beta"],
+        &["team/", "team/alpha"],
+    )
+    .await;
+    let mut alpha = Vec::new();
+    for i in 0..3u128 {
+        alpha.push(
+            e5_append(
+                &st,
+                "team/alpha",
+                100 + i,
+                brain_store::EventClass::Chat,
+                &format!("alpha {i}"),
+                None,
+            )
+            .await,
+        );
+    }
+    let mut beta = Vec::new();
+    for i in 0..2u128 {
+        beta.push(
+            e5_append(
+                &st,
+                "team/beta",
+                200 + i,
+                brain_store::EventClass::Chat,
+                &format!("beta {i}"),
+                None,
+            )
+            .await,
+        );
+    }
+    let cursor_before = st.session(s).cursor_blob.clone();
+    let page = st.inbox_page(s, 10).await.unwrap();
+    let ids: Vec<&str> = page.iter().map(|i| i.event_id.as_str()).collect();
+    assert_eq!(ids.len(), 5, "overlap delivers once only: {ids:?}");
+    let mut unique = ids.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), 5);
+    for want in alpha.iter().chain(&beta) {
+        assert!(ids.contains(&want.as_str()), "missing {want}");
+    }
+    assert_eq!(
+        st.session(s).cursor_blob,
+        cursor_before,
+        "a page NEVER advances the cursor"
+    );
+    // Ack alpha's first two + beta's first (the page was the handoff).
+    let acked = vec![alpha[0].clone(), alpha[1].clone(), beta[0].clone()];
+    let cursor = EventSource::ack(&*st, s, &acked).await.unwrap();
+    assert!(!cursor.as_bytes().is_empty());
+    assert_eq!(
+        st.session(s).cursor_blob.as_deref(),
+        Some(cursor.as_bytes()),
+        "ack persisted via ack_cursor before returning"
+    );
+    let rest = st.inbox_page(s, 10).await.unwrap();
+    let rest_ids: Vec<&str> = rest.iter().map(|i| i.event_id.as_str()).collect();
+    assert_eq!(
+        rest_ids,
+        [alpha[2].as_str(), beta[1].as_str()],
+        "ack -> remainder only"
+    );
+}
+
+/// (c) Digest at cap: 2 addressed blockers among 500 chats are
+/// counted AND present; chats truncate first; counts complete.
+#[tokio::test]
+async fn e5_digest_at_cap_keeps_addressed_blockers() {
+    let home = tempfile::tempdir().unwrap();
+    let st = e5_state(home.path());
+    st.create_brain(&BrainName::parse("space").unwrap(), "s")
+        .await
+        .unwrap();
+    let s = "sess-digest";
+    // Subscribed to an unrelated prefix: the blockers can only
+    // arrive via the addressed route (attached brain).
+    let agent = e5_register(&st, s, &["space"], &["elsewhere/"]).await;
+    let mut blockers = Vec::new();
+    for i in 0..500u128 {
+        e5_append(
+            &st,
+            "space",
+            1000 + i,
+            brain_store::EventClass::Chat,
+            &format!("filler chat {i}"),
+            None,
+        )
+        .await;
+        if i == 250 || i == 499 {
+            blockers.push(
+                e5_append(
+                    &st,
+                    "space",
+                    5000 + i,
+                    brain_store::EventClass::Blocker,
+                    &format!("blocked on you {i}"),
+                    Some(&agent),
+                )
+                .await,
+            );
+        }
+    }
+    // The chats are not subscribed: give the session the space
+    // subscription for the digest counts (blockers still addressed).
+    st.update_session(s, |sess| sess.subscriptions = vec!["space".into()])
+        .unwrap();
+    let d = st.digest(s).await.unwrap();
+    assert!(d.truncated(), "500+ unacked at a 20-item cap truncates");
+    let count = |c: BusClass| {
+        d.counts()
+            .iter()
+            .find(|(k, _)| *k == c)
+            .map(|(_, n)| *n)
+            .unwrap_or(0)
+    };
+    assert_eq!(count(BusClass::Chat), 500, "counts are always complete");
+    assert_eq!(count(BusClass::Blocker), 2);
+    let shown: Vec<&str> = d.items().iter().map(|i| i.event_id.as_str()).collect();
+    for b in &blockers {
+        assert!(
+            shown.contains(&b.as_str()),
+            "blocker {b} evicted: {shown:?}"
+        );
+    }
+    let chats_shown = d
+        .items()
+        .iter()
+        .filter(|i| i.class == BusClass::Chat)
+        .count();
+    assert!(
+        chats_shown <= st.config.bus.digest_max_items,
+        "chat previews stay bounded: {chats_shown}"
+    );
+    // Empty digest = the absent contract.
+    let empty = st.digest("sess-nobody").await.unwrap();
+    assert!(empty.is_empty() && !empty.truncated() && empty.counts().is_empty());
+}
+
+/// (d) Legacy no-agent session: subscription inbox works with the
+/// frozen item shape; the addressed route does not exist.
+#[tokio::test]
+async fn e5_legacy_no_agent_inbox_shape() {
+    let home = tempfile::tempdir().unwrap();
+    let st = e5_state(home.path());
+    st.create_brain(&BrainName::parse("team/alpha").unwrap(), "a")
+        .await
+        .unwrap();
+    st.create_brain(&BrainName::parse("other").unwrap(), "o")
+        .await
+        .unwrap();
+    let s = "sess-legacy";
+    e5_dispatch(
+        &st,
+        s,
+        "attach",
+        json!({ "brains": ["team/alpha", "other"] }),
+    )
+    .await;
+    // A legacy session's subscriptions (daemon-internal seed; the
+    // wire sets them only via the agent intake).
+    st.update_session(s, |sess| sess.subscriptions = vec!["team/".into()])
+        .unwrap();
+    assert!(st.session(s).agent_id.is_none());
+    let chat = e5_append(
+        &st,
+        "team/alpha",
+        777,
+        brain_store::EventClass::Chat,
+        &"x".repeat(250),
+        None,
+    )
+    .await;
+    // Addressed to a registered agent, in an attached but
+    // unsubscribed brain: invisible to the legacy inbox.
+    let addressed = e5_append(
+        &st,
+        "other",
+        778,
+        brain_store::EventClass::Blocker,
+        "for a registered agent only",
+        Some("some-registered-agent"),
+    )
+    .await;
+    let page = st.inbox_page(s, 10).await.unwrap();
+    assert_eq!(page.len(), 1, "legacy: subscription inbox only");
+    let item = &page[0];
+    assert_eq!(item.event_id, chat);
+    assert_ne!(item.event_id, addressed);
+    assert_eq!(item.class, BusClass::Chat);
+    assert_eq!(item.from.as_deref(), Some("writer-agent"));
+    assert_eq!(item.follow_ref, format!("team/alpha:events:{chat}"));
+    assert_eq!(item.item_ref, None);
+    assert_eq!(item.preview.text().chars().count(), 200);
+    assert!(item.preview.truncated());
+    assert_eq!(item.state, InboxState::Unread);
+}
+
+/// (e) Retained (expired) session re-registering recovers its
+/// addressed backlog: same agent_id, cursor/subscriptions from the
+/// retained row, attachments re-requested.
+#[tokio::test]
+async fn e5_retained_reregister_recovers_addressed_backlog() {
+    let home = tempfile::tempdir().unwrap();
+    let s = "sess-retained";
+    let (agent, blocker) = {
+        let st = e5_state(home.path());
+        st.create_brain(&BrainName::parse("team/alpha").unwrap(), "a")
+            .await
+            .unwrap();
+        let agent = e5_register(&st, s, &["team/alpha"], &["elsewhere/"]).await;
+        let blocker = e5_append(
+            &st,
+            "team/alpha",
+            4242,
+            brain_store::EventClass::Blocker,
+            "waiting while you were gone",
+            Some(&agent),
+        )
+        .await;
+        (agent, blocker)
+    };
+    // Age the durable rows past the session TTL (retained, not live).
+    {
+        let conn = rusqlite::Connection::open(home.path().join("registry.sqlite")).unwrap();
+        let old = (chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
+        conn.execute("UPDATE agents SET last_heartbeat_at = ?1", [&old])
+            .unwrap();
+        conn.execute("UPDATE session_state SET updated_at = ?1", [&old])
+            .unwrap();
+    }
+    let st = e5_state(home.path());
+    assert_eq!(
+        st.restore_status(s).unwrap(),
+        braind::state::RestoreStatus::Expired
+    );
+    let resumed = e5_register(&st, s, &["team/alpha"], &["elsewhere/"]).await;
+    assert_eq!(resumed, agent, "re-register resumes the same agent");
+    let page = st.inbox_page(s, 10).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].event_id, blocker, "addressed backlog recovered");
+    assert_eq!(page[0].class, BusClass::Blocker);
+}
+
+/// (e) A cursor before the live window surfaces ResyncRequired,
+/// never an empty inbox.
+#[tokio::test]
+async fn e5_pre_window_cursor_resyncs_not_empty() {
+    let home = tempfile::tempdir().unwrap();
+    let st = e5_state(home.path());
+    st.create_brain(&BrainName::parse("space").unwrap(), "s")
+        .await
+        .unwrap();
+    let s = "sess-stale";
+    e5_register(&st, s, &["space"], &["space"]).await;
+    for i in 0..10u128 {
+        e5_append(
+            &st,
+            "space",
+            3000 + i,
+            brain_store::EventClass::Chat,
+            &format!("old chat {i}"),
+            None,
+        )
+        .await;
+    }
+    let b = st.brain(&BrainName::parse("space").unwrap()).await.unwrap();
+    let canonical = b.partition.bus().canonical_source().unwrap();
+    let mut pos = std::collections::BTreeMap::new();
+    pos.insert(canonical, 4i64);
+    let cursor = brain_store::Cursor::from_positions(pos).unwrap();
+    st.ack_cursor(s, None, cursor.encode()).unwrap();
+    // Move seqs 1..=5 to the archive: the stored position (4) now
+    // precedes the window floor (5).
+    let caps = brain_store::bus::BusCaps {
+        live_max_events: 5,
+        ..Default::default()
+    };
+    assert_eq!(
+        b.partition
+            .bus()
+            .archive_sweep(chrono::Utc::now(), &caps)
+            .unwrap(),
+        5
+    );
+    match st.inbox_page(s, 10).await {
+        Err(BusError::ResyncRequired { reason, .. }) => {
+            assert!(reason.contains("resync"), "{reason}")
+        }
+        other => panic!("expected ResyncRequired, got {other:?}"),
+    }
+}
+
+/// (f) EventSource-shaped consumer over the real AppState: the
+/// item-23 BusEvent mapping (bounded preview, followable ref,
+/// projected tag), ack law (unsent refuses; read never advances),
+/// and unknown wire classes never defaulting.
+#[tokio::test]
+async fn e5_event_source_consumer_mapping_and_ack_law() {
+    let home = tempfile::tempdir().unwrap();
+    let st = e5_state(home.path());
+    st.create_brain(&BrainName::parse("team/alpha").unwrap(), "a")
+        .await
+        .unwrap();
+    let s = "sess-stream";
+    let agent = e5_register(&st, s, &["team/alpha"], &["team/"]).await;
+    let _ = agent;
+    let long = e5_append(
+        &st,
+        "team/alpha",
+        9101,
+        brain_store::EventClass::Chat,
+        &"y".repeat(300),
+        None,
+    )
+    .await;
+    let blocker = e5_append(
+        &st,
+        "team/alpha",
+        9102,
+        brain_store::EventClass::Blocker,
+        "help needed",
+        None,
+    )
+    .await;
+
+    let mut rx = EventSource::subscribe(&*st, s, &["team/".into()], None)
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        got.push(ev.unwrap());
+    }
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].event_id, long);
+    assert_eq!(got[0].class, BusClass::Chat);
+    assert_eq!(got[0].preview.text().chars().count(), 200);
+    assert!(got[0].preview.truncated());
+    assert_eq!(got[0].follow_ref, format!("team/alpha:events:{long}"));
+    assert_eq!(got[1].class, BusClass::Blocker);
+    assert_eq!(
+        BusClass::from_wire_value(got[1].class.to_wire_value()).unwrap(),
+        BusClass::Blocker
+    );
+    // Unknown classes refuse, never default to chat.
+    assert_eq!(BusClass::from_wire_value(0), Err(BusError::UnknownClass(0)));
+    assert_eq!(
+        BusClass::from_wire_value(999),
+        Err(BusError::UnknownClass(999))
+    );
+
+    // Queued is not sent: ack before mark_sent refuses whole.
+    assert_eq!(
+        EventSource::ack(&*st, s, std::slice::from_ref(&long)).await,
+        Err(BusError::UnsentEvent(long.clone()))
+    );
+    assert!(
+        st.session(s).cursor_blob.is_none(),
+        "refused ack moves nothing"
+    );
+
+    // Read marks without advancing; the inbox then shows it Read.
+    let read = st
+        .read_ack(s, std::slice::from_ref(&blocker))
+        .await
+        .unwrap();
+    assert_eq!(read[0].event_id, blocker);
+    assert!(st.session(s).cursor_blob.is_none(), "read never acks");
+    let page = st.inbox_page(s, 10).await.unwrap();
+    let bitem = page.iter().find(|i| i.event_id == blocker).unwrap();
+    assert_eq!(bitem.state, InboxState::Read);
+
+    // The pump reports the writes; only now the ack lands.
+    EventSource::mark_sent(&*st, s, &[long.clone(), blocker.clone()])
+        .await
+        .unwrap();
+    let cursor = EventSource::ack(&*st, s, &[long.clone(), blocker.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        st.session(s).cursor_blob.as_deref(),
+        Some(cursor.as_bytes())
+    );
+    assert!(st.inbox_page(s, 10).await.unwrap().is_empty());
+    // A second consumer replaying from the acked cursor sees nothing.
+    let mut rx2 = EventSource::subscribe(&*st, s, &["team/".into()], Some(&cursor))
+        .await
+        .unwrap();
+    assert!(rx2.recv().await.is_none());
+}

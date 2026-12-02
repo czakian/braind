@@ -424,6 +424,796 @@ pub trait EventSource: Send + Sync {
         -> Result<Vec<BusEvent>, BusError>;
 }
 
+// ── E5 (item 35): AppState as EventSource + inbox/digest ────────────────
+//
+// Daemon-internal API over the E2 merge/cursor and the session's
+// subscriptions/attachments. No transports here (items 30/33), no
+// second ack rule: every advance goes through brain-store
+// `Cursor::validate_ack` + `Bus::record_presented` and persists via
+// `AppState::ack_cursor_validated` before the ack returns.
+//
+// Scanned sources are the brains the session's attachments and
+// subscriptions expand to (catalog expansion at read time, like
+// think's read set). Within them an event is in the inbox iff a
+// subscription matches its source or a tag (E2 single namespace,
+// host-local spelling) OR it is addressed to the session's agent in
+// an ATTACHED brain. Unregistered sessions have the subscription
+// route only. Ack contiguity is brain-store's per-source seq rule
+// over ALL events of a source: an addressed event behind unmatched
+// seqs of its source still refuses to ack across the gap — that is
+// the one cursor rule, not a second daemon rule.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use brain_core::{BrainName, NameSpec};
+use brain_store::{Cursor, SentIds, SourcedEvent, StoreError};
+
+use crate::state::{AppState, OpenBrain, Session};
+
+/// Read state of one inbox item for this session's agent: `Read`
+/// once `read_ack` recorded it (a separate `bus_acks` row that
+/// never moves the replay cursor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboxState {
+    Unread,
+    Read,
+}
+
+impl InboxState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            InboxState::Unread => "unread",
+            InboxState::Read => "read",
+        }
+    }
+}
+
+/// One unacked inbox row (frozen E5 shape): the followable event
+/// ref, its class, its writer, the ledger item it names when the
+/// event carries one, a bounded preview, and its read state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxItem {
+    pub event_id: String,
+    pub class: EventClass,
+    /// The event's writer agent_id, when it carries one.
+    pub from: Option<String>,
+    /// `<local brain>:events:<event_id>` — the payload path.
+    pub follow_ref: String,
+    /// `<local brain>:items:<item_id>` when the event joins a
+    /// ledger row of its own partition.
+    pub item_ref: Option<String>,
+    pub preview: EventPreview,
+    pub state: InboxState,
+    /// RFC 3339 event time.
+    pub at: String,
+}
+
+/// The bounded envelope digest (E5): COMPLETE per-class unacked
+/// counts (nonzero classes, closed-list order), top-N preview items
+/// under the `[bus]` digest caps, and `truncated` exactly when
+/// unacked events exist beyond the items shown. Blocker and
+/// delegation items are never evicted by the bounds — they are
+/// always shown; every other class fills the remaining item/token
+/// budget in priority order, chats first to truncate. An empty
+/// digest is the absent-digest contract (`is_empty`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxDigest {
+    counts: Vec<(EventClass, u64)>,
+    items: Vec<InboxItem>,
+    truncated: bool,
+}
+
+impl InboxDigest {
+    pub fn counts(&self) -> &[(EventClass, u64)] {
+        &self.counts
+    }
+
+    pub fn items(&self) -> &[InboxItem] {
+        &self.items
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.counts.is_empty() && self.items.is_empty()
+    }
+}
+
+/// Per-session volatile delivery evidence: what `subscribe` /
+/// `inbox_page` handed this session (`delivered`, by id) and what
+/// the outbound pump reported actually written (`sent`, the T3a
+/// `mark_sent` slots brain-store validates acks against). Held in
+/// `AppState`; defined here so the ack law has one home.
+#[derive(Default)]
+pub struct BusSessionRegistry {
+    inner: Mutex<HashMap<String, BusSessionDelivery>>,
+}
+
+struct BusSessionDelivery {
+    agent_key: String,
+    sent: SentIds,
+    delivered: HashMap<String, SourcedEvent>,
+}
+
+impl BusSessionRegistry {
+    /// Run `f` against the session's delivery state, creating it
+    /// bound to `agent_key`. A changed binding (the session
+    /// re-registered as another agent) resets the sent evidence —
+    /// one agent's evidence can never settle another's ack — while
+    /// delivered identity survives for classification.
+    fn with<R>(
+        &self,
+        session_id: &str,
+        agent_key: &str,
+        f: impl FnOnce(&mut BusSessionDelivery) -> R,
+    ) -> R {
+        let mut map = self.inner.lock().unwrap();
+        let entry = map
+            .entry(session_id.to_string())
+            .or_insert_with(|| BusSessionDelivery {
+                agent_key: agent_key.to_string(),
+                sent: SentIds::new(session_id, agent_key),
+                delivered: HashMap::new(),
+            });
+        if entry.agent_key != agent_key {
+            entry.agent_key = agent_key.to_string();
+            entry.sent = SentIds::new(session_id, agent_key);
+        }
+        f(entry)
+    }
+
+    fn delivered(&self, session_id: &str, agent_key: &str) -> HashMap<String, SourcedEvent> {
+        self.with(session_id, agent_key, |d| d.delivered.clone())
+    }
+
+    fn register_delivered(
+        &self,
+        session_id: &str,
+        agent_key: &str,
+        events: &[SourcedEvent],
+    ) -> Result<(), BusError> {
+        self.with(session_id, agent_key, |d| {
+            // Identity check via a scratch slot map: the same id at
+            // a second (source, seq) refuses before anything lands.
+            let mut probe = d.sent.clone();
+            probe
+                .mark_sent_events(events)
+                .map_err(|e| BusError::Internal(e.to_string()))?;
+            let mut fresh: HashMap<String, SourcedEvent> = HashMap::new();
+            for e in events {
+                if let Some(prev) = d.delivered.get(&e.event.event_id) {
+                    if prev.source != e.source || prev.event.seq != e.event.seq {
+                        return Err(BusError::Internal(format!(
+                            "conflicting event position: {} at {} seq {} and {} seq {}",
+                            e.event.event_id, prev.source, prev.event.seq, e.source, e.event.seq
+                        )));
+                    }
+                }
+                fresh.insert(e.event.event_id.clone(), e.clone());
+            }
+            d.delivered.extend(fresh);
+            Ok(())
+        })
+    }
+}
+
+/// The `bus_acks` agent key a session settles under: its registered
+/// agent_id, or — for a legacy unregistered session, whose cursor
+/// still advances per session — a namespaced session key that can
+/// never collide with a daemon-assigned agent_id.
+fn agent_key(session_id: &str, session: &Session) -> String {
+    session
+        .agent_id
+        .clone()
+        .unwrap_or_else(|| format!("session:{session_id}"))
+}
+
+fn daemon_class(c: brain_store::EventClass) -> EventClass {
+    match c {
+        brain_store::EventClass::Chat => EventClass::Chat,
+        brain_store::EventClass::Blocker => EventClass::Blocker,
+        brain_store::EventClass::OwnerQuestion => EventClass::OwnerQuestion,
+        brain_store::EventClass::Delegation => EventClass::Delegation,
+        brain_store::EventClass::Completion => EventClass::Completion,
+        brain_store::EventClass::PresenceDelta => EventClass::PresenceDelta,
+    }
+}
+
+/// Map a brain-store failure onto the bus contract. `stored` is the
+/// session checkpoint a resync replays from — a pre-window or
+/// unusable cursor is ALWAYS a loud resync, never an empty page.
+fn map_store_err(e: StoreError, stored: &Cursor) -> BusError {
+    match e {
+        StoreError::ResyncRequired { .. } | StoreError::InvalidCursor(_) => {
+            BusError::ResyncRequired {
+                reason: e.to_string(),
+                cursor: OpaqueCursor(stored.encode()),
+            }
+        }
+        StoreError::UnsentEvent(id) => BusError::UnsentEvent(id),
+        StoreError::AckGap { event_id, .. } => BusError::NonContiguousAck(event_id),
+        StoreError::EventNotFound(id) => BusError::UnknownEvent(id),
+        other => BusError::Internal(other.to_string()),
+    }
+}
+
+fn parse_specs(raw: &[String]) -> Result<Vec<NameSpec>, BusError> {
+    raw.iter()
+        .map(|s| {
+            NameSpec::parse(s)
+                .map_err(|e| BusError::Internal(format!("invalid subscription {s:?}: {e}")))
+        })
+        .collect()
+}
+
+/// The session's stored checkpoint, decoded by brain-store only.
+/// An undecodable stored blob is a resync from the empty cursor —
+/// loud, never a silent reset that looks like one.
+fn stored_cursor(session: &Session) -> Result<Cursor, BusError> {
+    Cursor::decode_opt(session.cursor_blob.as_deref()).map_err(|e| BusError::ResyncRequired {
+        reason: format!("stored session cursor unusable: {e}"),
+        cursor: OpaqueCursor(Cursor::new().encode()),
+    })
+}
+
+/// One scanned source brain, with whether the session ATTACHES it
+/// (the addressed route exists only there).
+struct ScannedBrain {
+    local: BrainName,
+    brain: Arc<OpenBrain>,
+    attached: bool,
+}
+
+/// Every event after `cursor` in one source, chunking `page_after`
+/// (which owns the pre-window ResyncRequired refusal).
+fn all_after(brain: &OpenBrain, cursor: &Cursor) -> Result<Vec<SourcedEvent>, StoreError> {
+    const CHUNK: usize = 512;
+    let mut out = Vec::new();
+    let mut cur = cursor.clone();
+    loop {
+        let page = brain.partition.bus().page_after(&cur, CHUNK)?;
+        match page.last() {
+            None => break,
+            Some(last) => {
+                let (source, seq, full) =
+                    (last.source.clone(), last.event.seq, page.len() == CHUNK);
+                out.extend(page);
+                if !full {
+                    break;
+                }
+                let mut pos = cur.positions().clone();
+                pos.insert(source, seq);
+                cur = Cursor::from_positions(pos)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn bus_event(local: &BrainName, ev: &SourcedEvent) -> BusEvent {
+    BusEvent {
+        event_id: ev.event.event_id.clone(),
+        class: daemon_class(ev.event.class),
+        tag: project_tag(local.as_str(), &ev.event.tags),
+        preview: EventPreview::new(&ev.event.body),
+        follow_ref: format!("{local}:events:{}", ev.event.event_id),
+        at: ev.event.created_at.clone(),
+    }
+}
+
+fn inbox_item(
+    local: &BrainName,
+    brain: &OpenBrain,
+    agent_key: &str,
+    ev: &SourcedEvent,
+) -> Result<InboxItem, BusError> {
+    let read = brain
+        .partition
+        .bus()
+        .acks(&ev.event.event_id, agent_key)
+        .map_err(|e| BusError::Internal(e.to_string()))?
+        .contains(&brain_store::AckState::Read);
+    Ok(InboxItem {
+        event_id: ev.event.event_id.clone(),
+        class: daemon_class(ev.event.class),
+        from: ev.event.agent_id.clone(),
+        follow_ref: format!("{local}:events:{}", ev.event.event_id),
+        item_ref: ev.event.item_id.map(|id| format!("{local}:items:{id}")),
+        preview: EventPreview::new(&ev.event.body),
+        state: if read {
+            InboxState::Read
+        } else {
+            InboxState::Unread
+        },
+        at: ev.event.created_at.clone(),
+    })
+}
+
+impl AppState {
+    /// Expand `specs` into open source brains: exact names that
+    /// exist, prefixes through the catalog at read time (a brain
+    /// created after the subscription joins the next page, like
+    /// think's read set). A spec naming no partition yet (a topic
+    /// subscription) expands to nothing — its tag matches are still
+    /// found in any other scanned brain.
+    async fn scanned_brains(
+        &self,
+        session: &Session,
+        specs: &[NameSpec],
+    ) -> Result<Vec<ScannedBrain>, BusError> {
+        let mut names: Vec<BrainName> = Vec::new();
+        for spec in specs {
+            let expanded = match spec {
+                NameSpec::Exact(n) => {
+                    if self.partition_exists(n).await {
+                        vec![n.clone()]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                NameSpec::Prefix(p) => self
+                    .catalog
+                    .expand_prefix(p)
+                    .map_err(|e| BusError::Internal(e.to_string()))?,
+            };
+            for n in expanded {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(names.len());
+        for local in names {
+            let attached = session.covers(&local);
+            let brain = self
+                .brain(&local)
+                .await
+                .map_err(|e| BusError::Internal(e.to_string()))?;
+            out.push(ScannedBrain {
+                local,
+                brain,
+                attached,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The session's inbox specs: attachments + stored subscriptions.
+    fn inbox_specs(session: &Session) -> Result<(Vec<NameSpec>, Vec<NameSpec>), BusError> {
+        let subs = parse_specs(&session.subscriptions)?;
+        let mut expand: Vec<NameSpec> =
+            session.attachments.iter().map(|a| a.spec.clone()).collect();
+        expand.extend(subs.iter().cloned());
+        Ok((expand, subs))
+    }
+
+    /// Merged unacked eligible events from `scanned` after `base`:
+    /// subscription-matched (source or tag), plus — when
+    /// `addressed` — events addressed to the session's agent in
+    /// attached brains. Read-only: no cursor ever moves here. The
+    /// merged order is brain-store's `(source, seq)`.
+    fn collect_unacked(
+        &self,
+        session: &Session,
+        scanned: &[ScannedBrain],
+        base: &Cursor,
+        stored: &Cursor,
+        subs: &[NameSpec],
+        addressed: bool,
+    ) -> Result<Vec<SourcedEvent>, BusError> {
+        let mut pages = Vec::with_capacity(scanned.len());
+        for sb in scanned {
+            pages.push(all_after(&sb.brain, base).map_err(|e| map_store_err(e, stored))?);
+        }
+        let merged = brain_store::merge_pages(pages).map_err(|e| map_store_err(e, stored))?;
+        let attached_sources: HashSet<&BrainName> = scanned
+            .iter()
+            .filter(|sb| sb.attached)
+            .map(|sb| &sb.brain.canonical)
+            .collect();
+        Ok(merged
+            .into_iter()
+            .filter(|ev| {
+                ev.matches_any_on_host(subs, &self.origin)
+                    || (addressed
+                        && session.agent_id.is_some()
+                        && ev.event.recipient_agent_id == session.agent_id
+                        && attached_sources.contains(&ev.source))
+            })
+            .collect())
+    }
+
+    /// One merged page of the session's unacked inbox (see the E5
+    /// region notes for the routing rule), at most `limit` items in
+    /// merged `(source, seq)` order. A page NEVER advances the
+    /// cursor. Returning the page IS the handoff to the agent, so
+    /// the returned events are registered delivered+sent (marking
+    /// sent never advances anything either) — that is what makes a
+    /// later `ack` of exactly these ids lawful. Events beyond the
+    /// page are not registered.
+    pub async fn inbox_page(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<InboxItem>, BusError> {
+        let session = self.session(session_id);
+        let key = agent_key(session_id, &session);
+        let collected = self.collect_inbox(session_id, &session).await?;
+        let page: Vec<(SourcedEvent, InboxItem)> = collected.into_iter().take(limit).collect();
+        let sourced: Vec<SourcedEvent> = page.iter().map(|(ev, _)| ev.clone()).collect();
+        let registry = self.bus_sessions();
+        registry.register_delivered(session_id, &key, &sourced)?;
+        registry.with(session_id, &key, |d| {
+            d.sent
+                .mark_sent_events(&sourced)
+                .map_err(|e| BusError::Internal(e.to_string()))
+        })?;
+        Ok(page.into_iter().map(|(_, item)| item).collect())
+    }
+
+    /// All unacked inbox items for the session, read states
+    /// resolved under its exact agent key.
+    async fn collect_inbox(
+        &self,
+        session_id: &str,
+        session: &Session,
+    ) -> Result<Vec<(SourcedEvent, InboxItem)>, BusError> {
+        let (expand, subs) = Self::inbox_specs(session)?;
+        let scanned = self.scanned_brains(session, &expand).await?;
+        let stored = stored_cursor(session)?;
+        let events = self.collect_unacked(session, &scanned, &stored, &stored, &subs, true)?;
+        let key = agent_key(session_id, session);
+        let by_source: HashMap<&BrainName, &ScannedBrain> =
+            scanned.iter().map(|sb| (&sb.brain.canonical, sb)).collect();
+        let mut out = Vec::with_capacity(events.len());
+        for ev in events {
+            let sb = by_source.get(&ev.source).ok_or_else(|| {
+                BusError::Internal(format!("event from unscanned source {}", ev.source))
+            })?;
+            let item = inbox_item(&sb.local, &sb.brain, &key, &ev)?;
+            out.push((ev, item));
+        }
+        Ok(out)
+    }
+
+    /// The bounded digest over the session's whole unacked inbox:
+    /// complete counts, priority-ordered previews under the `[bus]`
+    /// `digest_max_items` / `digest_token_budget` caps (blocker and
+    /// delegation bypass both — never evicted). Digest inclusion is
+    /// not a handoff: nothing is registered sent and no cursor
+    /// moves.
+    pub async fn digest(&self, session_id: &str) -> Result<InboxDigest, BusError> {
+        let session = self.session(session_id);
+        let collected = self.collect_inbox(session_id, &session).await?;
+        let total = collected.len();
+        let mut counts: Vec<(EventClass, u64)> = Vec::new();
+        for class in EventClass::ALL {
+            let n = collected.iter().filter(|(_, i)| i.class == class).count() as u64;
+            if n > 0 {
+                counts.push((class, n));
+            }
+        }
+        fn rank(c: EventClass) -> u8 {
+            match c {
+                EventClass::Blocker => 0,
+                EventClass::Delegation => 1,
+                EventClass::OwnerQuestion => 2,
+                EventClass::Completion => 3,
+                EventClass::Chat => 4,
+                EventClass::PresenceDelta => 5,
+            }
+        }
+        let mut ordered: Vec<InboxItem> = collected.into_iter().map(|(_, i)| i).collect();
+        ordered.sort_by_key(|i| rank(i.class)); // stable: merged order within a class
+        let mut items: Vec<InboxItem> = Vec::new();
+        let mut tokens = 0usize;
+        for item in ordered {
+            let cost = brain_core::chunk::est_tokens(item.preview.text()) + 8;
+            let priority = matches!(item.class, EventClass::Blocker | EventClass::Delegation);
+            if !priority
+                && (items.len() >= self.config.bus.digest_max_items
+                    || tokens + cost > self.config.bus.digest_token_budget)
+            {
+                continue;
+            }
+            tokens += cost;
+            items.push(item);
+        }
+        let truncated = items.len() < total;
+        Ok(InboxDigest {
+            counts,
+            items,
+            truncated,
+        })
+    }
+
+    /// Resolve event ids for ack/read/mark_sent: the session's
+    /// delivered set first, then every scanned (attached +
+    /// subscription-expanded + already-open) brain. An id found
+    /// nowhere is `UnknownEvent`; one found but neither delivered,
+    /// subscription-matched, nor addressed-to-this-agent is
+    /// `ForeignEvent`. Returns sourced events + their local brains
+    /// in input order, plus the scanned set for settlement.
+    async fn resolve_for_session(
+        &self,
+        session_id: &str,
+        session: &Session,
+        event_ids: &[String],
+        require_delivered: bool,
+    ) -> Result<Vec<(SourcedEvent, Arc<OpenBrain>, BrainName)>, BusError> {
+        let key = agent_key(session_id, session);
+        let delivered = self.bus_sessions().delivered(session_id, &key);
+        let (mut expand, subs) = Self::inbox_specs(session)?;
+        for name in self.open_brain_names().await {
+            expand.push(NameSpec::Exact(name));
+        }
+        let scanned = self.scanned_brains(session, &expand).await?;
+        let by_source: HashMap<BrainName, (Arc<OpenBrain>, BrainName, bool)> = scanned
+            .iter()
+            .map(|sb| {
+                (
+                    sb.brain.canonical.clone(),
+                    (sb.brain.clone(), sb.local.clone(), sb.attached),
+                )
+            })
+            .collect();
+        let mut out = Vec::with_capacity(event_ids.len());
+        for id in event_ids {
+            let found: Option<SourcedEvent> = delivered.get(id.as_str()).cloned().or_else(|| {
+                scanned
+                    .iter()
+                    .find_map(|sb| sb.brain.partition.bus().sourced(id).ok().flatten())
+            });
+            let Some(ev) = found else {
+                return Err(BusError::UnknownEvent(id.clone()));
+            };
+            let was_delivered = delivered.contains_key(id.as_str());
+            if require_delivered && !was_delivered {
+                return Err(BusError::ForeignEvent(id.clone()));
+            }
+            if !was_delivered {
+                let attached = by_source
+                    .get(&ev.source)
+                    .map(|(_, _, attached)| *attached)
+                    .unwrap_or(false);
+                let eligible = ev.matches_any_on_host(&subs, &self.origin)
+                    || (session.agent_id.is_some()
+                        && ev.event.recipient_agent_id == session.agent_id
+                        && attached);
+                if !eligible {
+                    return Err(BusError::ForeignEvent(id.clone()));
+                }
+            }
+            let (brain, local, _) = by_source.get(&ev.source).cloned().ok_or_else(|| {
+                BusError::Internal(format!("event source {} not scanned", ev.source))
+            })?;
+            out.push((ev, brain, local));
+        }
+        Ok(out)
+    }
+
+    /// The read-ack (inherent form of [`EventSource::read`]): record
+    /// `event_ids` read for this session's agent and return them as
+    /// bus events. Never advances the replay cursor.
+    pub async fn read_ack(
+        &self,
+        session_id: &str,
+        event_ids: &[String],
+    ) -> Result<Vec<BusEvent>, BusError> {
+        let session = self.session(session_id);
+        let key = agent_key(session_id, &session);
+        let resolved = self
+            .resolve_for_session(session_id, &session, event_ids, false)
+            .await?;
+        let stored = stored_cursor(&session)?;
+        for (ev, brain, _) in &resolved {
+            brain
+                .partition
+                .bus()
+                .ack_read(&key, &ev.event.event_id)
+                .map_err(|e| map_store_err(e, &stored))?;
+        }
+        let sourced: Vec<SourcedEvent> = resolved.iter().map(|(ev, _, _)| ev.clone()).collect();
+        self.bus_sessions()
+            .register_delivered(session_id, &key, &sourced)?;
+        Ok(resolved
+            .iter()
+            .map(|(ev, _, local)| bus_event(local, ev))
+            .collect())
+    }
+}
+
+#[allow(clippy::double_must_use)] // async_trait boxes futures (cf. grpc.rs pb)
+#[async_trait::async_trait]
+impl EventSource for AppState {
+    /// Finite replay from `cursor` over `prefixes` (source- or
+    /// tag-matched, E2 merge order), then the channel closes: live
+    /// tail/wake is the T3b pump's concern (item 30), out of E5.
+    /// Delivered events are registered (queued evidence only —
+    /// never sent) so a later `mark_sent`/`ack` classifies exactly.
+    async fn subscribe(
+        &self,
+        session_id: &str,
+        prefixes: &[String],
+        cursor: Option<&OpaqueCursor>,
+    ) -> Result<BusEventReceiver, BusError> {
+        let session = self.session(session_id);
+        let key = agent_key(session_id, &session);
+        let stored = stored_cursor(&session)?;
+        let base = match cursor {
+            None => Cursor::new(),
+            Some(c) => {
+                let decoded =
+                    Cursor::decode(c.as_bytes()).map_err(|e| map_store_err(e, &stored))?;
+                if let Some((src, n)) = decoded
+                    .positions()
+                    .iter()
+                    .find(|(src, n)| **n > stored.position(src))
+                {
+                    return Err(BusError::ResyncRequired {
+                        reason: format!(
+                            "cursor position {n} for {src} is ahead of session checkpoint {}",
+                            stored.position(src)
+                        ),
+                        cursor: OpaqueCursor(stored.encode()),
+                    });
+                }
+                decoded
+            }
+        };
+        let specs = parse_specs(prefixes)?;
+        let scanned = self.scanned_brains(&session, &specs).await?;
+        // Cross-restart identity: seed sent evidence from durable
+        // presented rows at/below the checkpoint before delivery.
+        self.bus_sessions().with(session_id, &key, |d| {
+            for sb in &scanned {
+                sb.brain
+                    .partition
+                    .bus()
+                    .seed_sent_presented(&stored, &mut d.sent)
+                    .map_err(|e| map_store_err(e, &stored))?;
+            }
+            Ok::<(), BusError>(())
+        })?;
+        let events = self.collect_unacked(&session, &scanned, &base, &stored, &specs, false)?;
+        self.bus_sessions()
+            .register_delivered(session_id, &key, &events)?;
+        let by_source: HashMap<&BrainName, &BrainName> = scanned
+            .iter()
+            .map(|sb| (&sb.brain.canonical, &sb.local))
+            .collect();
+        let frames: Vec<BusEvent> = events
+            .iter()
+            .map(|ev| bus_event(by_source[&ev.source], ev))
+            .collect();
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            for frame in frames {
+                if tx.send(Ok(frame)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(rx)
+    }
+
+    async fn mark_sent(&self, session_id: &str, event_ids: &[String]) -> Result<(), BusError> {
+        let session = self.session(session_id);
+        let key = agent_key(session_id, &session);
+        // Only what this session was actually delivered (subscribe /
+        // inbox handoff) can be reported sent.
+        let resolved = self
+            .resolve_for_session(session_id, &session, event_ids, true)
+            .await?;
+        let sourced: Vec<SourcedEvent> = resolved.into_iter().map(|(ev, _, _)| ev).collect();
+        self.bus_sessions().with(session_id, &key, |d| {
+            d.sent
+                .mark_sent_events(&sourced)
+                .map_err(|e| BusError::Internal(e.to_string()))
+        })
+    }
+
+    async fn ack(&self, session_id: &str, event_ids: &[String]) -> Result<OpaqueCursor, BusError> {
+        // CAS retry: a disjoint concurrent ack that lands first
+        // changes the checkpoint, never the semantics — recompute
+        // the advance from the fresh blob through brain-store.
+        let mut last_stale: Option<BusError> = None;
+        for _ in 0..3 {
+            match self.ack_once(session_id, event_ids).await {
+                Err(BusError::Internal(msg)) if msg.starts_with("stale cursor") => {
+                    last_stale = Some(BusError::Internal(msg));
+                }
+                other => return other,
+            }
+        }
+        Err(last_stale.expect("the loop recorded a stale failure"))
+    }
+
+    async fn read(
+        &self,
+        session_id: &str,
+        event_ids: &[String],
+    ) -> Result<Vec<BusEvent>, BusError> {
+        self.read_ack(session_id, event_ids).await
+    }
+}
+
+impl AppState {
+    /// One ack attempt: resolve, validate the WHOLE batch at the
+    /// brain-store ack boundary, verify every source, settle every
+    /// source, and only then persist the new cursor — a refusal
+    /// surfaces before any of those writes move a position, and a
+    /// crash between settle and persist is the idempotent re-ack
+    /// brain-store is built for.
+    async fn ack_once(
+        &self,
+        session_id: &str,
+        event_ids: &[String],
+    ) -> Result<OpaqueCursor, BusError> {
+        let session = self.session(session_id);
+        let key = agent_key(session_id, &session);
+        let expected = session.cursor_blob.clone();
+        let stored = stored_cursor(&session)?;
+        let resolved = self
+            .resolve_for_session(session_id, &session, event_ids, false)
+            .await?;
+        let sourced: Vec<SourcedEvent> = resolved.iter().map(|(ev, _, _)| ev.clone()).collect();
+        // Sent evidence for the boundary, refreshed from durable
+        // presented rows (post-restart identity) under this key.
+        let sent = self.bus_sessions().with(session_id, &key, |d| {
+            let mut brains: Vec<&Arc<OpenBrain>> = Vec::new();
+            for (_, brain, _) in &resolved {
+                if !brains.iter().any(|b| Arc::ptr_eq(b, brain)) {
+                    brains.push(brain);
+                }
+            }
+            for brain in brains {
+                brain
+                    .partition
+                    .bus()
+                    .seed_sent_presented(&stored, &mut d.sent)
+                    .map_err(|e| map_store_err(e, &stored))?;
+            }
+            Ok::<SentIds, BusError>(d.sent.clone())
+        })?;
+        let validated = stored
+            .validate_ack(&sourced, &sent)
+            .map_err(|e| map_store_err(e, &stored))?;
+        let by_source: HashMap<BrainName, Arc<OpenBrain>> = resolved
+            .iter()
+            .map(|(ev, brain, _)| (ev.source.clone(), brain.clone()))
+            .collect();
+        for source in validated.sources() {
+            let brain = by_source.get(source).ok_or_else(|| {
+                BusError::Internal(format!("validated source {source} unresolved"))
+            })?;
+            brain
+                .partition
+                .bus()
+                .verify_presented(&validated)
+                .map_err(|e| map_store_err(e, &stored))?;
+        }
+        for source in validated.sources() {
+            by_source[source]
+                .partition
+                .bus()
+                .record_presented(&validated)
+                .map_err(|e| map_store_err(e, &stored))?;
+        }
+        self.ack_cursor_validated(session_id, expected.as_deref(), &validated)
+            .map_err(|e| match e {
+                StoreError::StaleCursor(_) => {
+                    BusError::Internal(format!("stale cursor for session {session_id}"))
+                }
+                other => map_store_err(other, &stored),
+            })?;
+        Ok(OpaqueCursor(validated.next_cursor().encode()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

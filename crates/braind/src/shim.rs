@@ -31,10 +31,20 @@
 //! Messages are handled one at a time (unacked window = 1, like
 //! the bridge).
 //!
-//! Session: one shim process mints one ULID session id (parent-key
-//! resume is T2c, not here), presented as `VerbRequest.session_id`,
-//! and registers once via an agent-only Attach before the first
-//! forwarded `tools/call`. A refused registration is loud — stderr
+//! Session: at startup the shim claims item 20's relaunch key
+//! ((parent pid, parent start, `BRAIND_CONNECT_SLOT` default `main`)
+//! through the SAME [`crate::client::claim_session`] store
+//! `braind connect` uses, so both transports resolve one key to one
+//! session id — no shim-only key, no shim-local session file. A
+//! fresh claim mints one ULID and persists it before any message is
+//! answered; a resumed claim presents the stored id on every
+//! `VerbRequest` and re-sends only the agent-only Attach
+//! registration (never the old attach brains — the daemon's durable
+//! R2 scope is restored, not reset); a second LIVE claim on the key
+//! mints a fresh id and prints the collision to stderr before
+//! `initialize` is answered. Registration happens once via an
+//! agent-only Attach before the first forwarded `tools/call`.
+//! A refused registration is loud — stderr
 //! plus that call's error reply — and the call does not proceed
 //! unregistered; the next call re-attempts registration, so a daemon
 //! that comes up later still gets a registered shim. A registration
@@ -149,6 +159,12 @@ pub struct ShimClient {
     labels: ShimLabels,
     client: Option<Client>,
     registered: bool,
+    /// The held relaunch claim (T2c): its flock is the one-live-bridge
+    /// exclusion shared with `braind connect`. `None` for a claimless
+    /// client ([`ShimClient::new`] / [`ShimClient::with_session_id`],
+    /// used in-process) and for a collision-fresh shim, which must
+    /// never overwrite the live owner's stored session.
+    _claim: Option<crate::client::SessionClaim>,
     /// Loud expired-rebuild lines already printed to stderr (T4b),
     /// kept so callers and tests can observe the signal.
     expired_notices: Vec<String>,
@@ -172,7 +188,73 @@ impl ShimClient {
             labels,
             client: None,
             registered: false,
+            _claim: None,
             expired_notices: Vec::new(),
+        }
+    }
+
+    /// The `braind shim` client (T2c): claim this process's item-20
+    /// relaunch key under `home` and resume the session a previous
+    /// bridge (shim OR connect) under the same (parent, slot) stored,
+    /// so a killed shim's relaunch restores its own daemon-side
+    /// attach state. A fresh claim mints a ULID and persists it
+    /// BEFORE returning — before `initialize` can be answered — so
+    /// no acknowledged work can land in an unpersisted session; a
+    /// store failure refuses startup loudly instead. A second LIVE
+    /// claim on the key starts fresh loudly and holds no claim, so
+    /// it can never overwrite the owner's stored session. Stdout is
+    /// the MCP protocol channel, so every notice goes to stderr. On
+    /// resume the agent-only registration is re-sent before the
+    /// first call (item-19 idempotent re-register); the old attach
+    /// brains are NOT re-sent and the scope is NOT reset. An
+    /// expired restore surfaces via the existing T4b notice at that
+    /// registration ([`crate::client::expired_rebuild_notice`]).
+    pub fn for_shim(
+        home: &std::path::Path,
+        addr: String,
+        labels: ShimLabels,
+    ) -> Result<Self, String> {
+        use crate::client::{claim_session, ClaimOutcome, RelaunchKey};
+        // No parent identity, no claim: a synthetic key would be
+        // shared by unrelated parents and cross-restore a stranger's
+        // session, so start fresh and say so (as `for_connect`).
+        let Some(key) = RelaunchKey::current() else {
+            eprintln!(
+                "braind shim: parent identity unavailable (no readable parent pid/start \
+                 time in /proc) — starting a fresh session without relaunch continuity; \
+                 attach state will NOT be restored on relaunch"
+            );
+            return Ok(Self::new(addr, labels));
+        };
+        let slot = String::from_utf8_lossy(&key.slot).into_owned();
+        match claim_session(home, &key)? {
+            ClaimOutcome::Fresh(claim) => {
+                let session_id = ulid::Ulid::new().to_string();
+                claim
+                    .persist(&session_id)
+                    .map_err(|e| format!("cannot store session for relaunch: {e}"))?;
+                let mut client = Self::with_session_id(addr, labels, session_id);
+                client._claim = Some(claim);
+                Ok(client)
+            }
+            ClaimOutcome::Resumed { session, claim } => {
+                eprintln!(
+                    "braind shim: resuming session {session} for slot {slot:?} (parent {})",
+                    key.parent_pid
+                );
+                let mut client = Self::with_session_id(addr, labels, session);
+                client._claim = Some(claim);
+                Ok(client)
+            }
+            ClaimOutcome::Collision => {
+                eprintln!(
+                    "braind shim: slot {slot:?} under parent {} is already claimed by a live \
+                     bridge — starting a fresh session; the live bridge's attach state will \
+                     NOT be restored here (one live bridge per slot)",
+                    key.parent_pid
+                );
+                Ok(Self::new(addr, labels))
+            }
         }
     }
 

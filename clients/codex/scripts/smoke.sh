@@ -131,6 +131,95 @@ else
   fail "hooks/tests/test_install_hooks.sh"
 fi
 
+# Agent (item 26, C3). C1 verdict (item 20, fact 01M8E3WFMP36GXK3XGW9PQEBAC):
+# codex HAS a custom-agent format — standalone .toml per agent at
+# $CODEX_HOME/agents/ (+ repo .codex/agents/), required name, description,
+# developer_instructions (name = identity, selected via spawn_agent
+# agent_type). So braind-agent ships as agents/braind-agent.toml, NOT as a
+# dispatch-prompt template, and there is no overlay/JSON emission need
+# (unlike muse), so no scripts/braind-agent-json.sh. The
+# developer_instructions carry the item-7 canonical body VERBATIM from
+# docs/braind-agent-canonical.draft.md (extracted below), wrapped only in a
+# codex preamble naming the mcp__brains__<verb> tool spellings and the
+# codex-correct absence wording (MCP unregistered / daemon down).
+agent_check() {
+  python3 - "$@" <<'PY'
+import sys
+try:
+    import tomllib
+except ImportError:
+    print("tomllib (Python 3.11+) is needed to parse the agent TOML"); sys.exit()
+try:
+    import yaml
+except ImportError:
+    print("PyYAML is needed to read the canonical frontmatter"); sys.exit()
+agent_path, canon_path = sys.argv[1], sys.argv[2]
+out = []
+try:
+    agent = tomllib.load(open(agent_path, "rb"))
+except Exception as e:
+    print("not valid TOML: " + str(e).replace("\n", " ")); sys.exit()
+if agent.get("name") != "braind-agent":
+    out.append("name != braind-agent")
+body = agent.get("developer_instructions")
+if not isinstance(body, str) or not body.strip():
+    out.append("developer_instructions missing/empty"); body = ""
+if not isinstance(agent.get("description"), str) or not agent["description"].strip():
+    out.append("description missing (codex requires it)")
+extra = sorted(set(agent) - {"name", "description", "developer_instructions"})
+if extra:
+    out.append("unexpected TOML keys: " + ",".join(extra))
+# Canonical body verbatim: extract the fenced text, strip its frontmatter,
+# and require that exact body (not a rewording, not a fork) in the TOML.
+try:
+    canon = open(canon_path).read().split("```markdown\n", 1)[1].split("\n```", 1)[0]
+    head, canon_body = canon[4:].split("\n---\n", 1)
+    meta = yaml.safe_load(head)
+    if agent.get("description") != meta.get("description"):
+        out.append("description != canonical item-7 description")
+    if canon_body.strip() not in body:
+        out.append("canonical item-7 body not verbatim in developer_instructions")
+except Exception as e:
+    out.append("cannot extract canonical text: " + str(e).replace("\n", " "))
+flat = " ".join(body.split())
+for marker in ("First act", "plan get", "never attach", "brains: [...]",
+               'brains: ["personas"]', 'kind: "persona"', "Pre-exit sweep",
+               "nothing-durable", "expect_status"):
+    if marker not in flat:
+        out.append("missing stanza marker: " + marker)
+for ident in ("mcp__brains__plan", "mcp__brains__think",
+              "tools.mcp__brains__"):
+    if ident not in body:
+        out.append("missing codex tool identifier: " + ident)
+if "codex mcp add brains" not in body or "braind connect" not in body:
+    out.append("missing codex-correct absence wording (codex mcp add brains ... braind connect)")
+if "daemon" not in body:
+    out.append("missing daemon-down absence wording")
+for foreign in ("mcp__brains.", "ToolSearch", "mcp__serena."):
+    if foreign in body:
+        out.append("contains foreign tool spelling: " + foreign)
+print(", ".join(out))
+PY
+}
+if [[ -f "$ROOT/agents/braind-agent.toml" ]]; then
+  missing=$(agent_check "$ROOT/agents/braind-agent.toml" "$ROOT/../../docs/braind-agent-canonical.draft.md")
+  if [[ -z "$missing" ]]; then ok "agents/braind-agent.toml (C1 format, item-7 stanza verbatim)"; else fail "agents/braind-agent.toml: $missing"; fi
+else
+  fail "missing agents/braind-agent.toml (C1-proven codex agent format)"
+fi
+
+if [[ ! -e "$ROOT/agents/braind-agent.md" ]]; then
+  ok "agents/braind-agent.md absent (real .toml format proven, no template fallback)"
+else
+  fail "agents/braind-agent.md present but C1 proved a real .toml agent format"
+fi
+
+if [[ ! -e "$ROOT/scripts/braind-agent-json.sh" ]]; then
+  ok "scripts/braind-agent-json.sh absent (codex .toml needs no JSON overlay)"
+else
+  fail "scripts/braind-agent-json.sh present but codex needs no overlay per C1"
+fi
+
 # Item-7 draft stanzas (docs/*.draft.md): canonical markers, scratch only.
 if bash "$ROOT/../stanzas/test_stanzas.sh" >/dev/null 2>&1; then
   ok "stanzas/test_stanzas.sh (item-7 draft markers)"

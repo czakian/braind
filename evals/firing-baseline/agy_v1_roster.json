@@ -1,0 +1,1181 @@
+{
+ "source": "/tmp/firing-baseline/sessions.csv (probe v1.0, method 1.0)",
+ "window": [
+  "2026-10-28T00:00:00Z",
+  "2026-11-27T00:00:00Z"
+ ],
+ "rule": "agy eligible root, start in window",
+ "n": 234,
+ "ids": [
+  {
+   "session_id": "008b8055-22c1-46f7-b5b6-f540d2a3a049",
+   "v1_start": "2026-11-21T07:33:55+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/008b8055-22c1-46f7-b5b6-f540d2a3a049.db"
+  },
+  {
+   "session_id": "00bab7a8-73db-41a0-8f3e-0ac3ef6607e8",
+   "v1_start": "2026-11-16T11:59:32+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/00bab7a8-73db-41a0-8f3e-0ac3ef6607e8.db"
+  },
+  {
+   "session_id": "040315df-a37d-4bea-ad00-5636f4320054",
+   "v1_start": "2026-11-21T00:08:38+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/040315df-a37d-4bea-ad00-5636f4320054.db"
+  },
+  {
+   "session_id": "055f9c00-7d58-4ab8-9610-53fc375a0ea1",
+   "v1_start": "2026-11-24T05:31:48+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/055f9c00-7d58-4ab8-9610-53fc375a0ea1.db"
+  },
+  {
+   "session_id": "0608f6d4-8c60-441b-a5e1-453418966992",
+   "v1_start": "2026-11-09T23:52:46.092000+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/0608f6d4-8c60-441b-a5e1-453418966992.db"
+  },
+  {
+   "session_id": "062b43c9-fb44-4c41-af35-b1644a313c52",
+   "v1_start": "2026-11-04T05:41:40.670000+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/062b43c9-fb44-4c41-af35-b1644a313c52.db"
+  },
+  {
+   "session_id": "0875b955-1812-4426-9a04-e0e5a0520fbc",
+   "v1_start": "2026-11-23T07:22:41+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/0875b955-1812-4426-9a04-e0e5a0520fbc.db"
+  },
+  {
+   "session_id": "08c0b5de-191d-4179-84c9-a9b8996872ae",
+   "v1_start": "2026-11-21T09:07:40+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/08c0b5de-191d-4179-84c9-a9b8996872ae.db"
+  },
+  {
+   "session_id": "0a75e24d-192b-4c7f-82a1-c943cd230def",
+   "v1_start": "2026-11-20T16:48:56+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/0a75e24d-192b-4c7f-82a1-c943cd230def.db"
+  },
+  {
+   "session_id": "0a78fdf3-9e02-4d3c-96a6-b4d874996219",
+   "v1_start": "2026-11-24T06:48:02+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/0a78fdf3-9e02-4d3c-96a6-b4d874996219.db"
+  },
+  {
+   "session_id": "0b71ca77-c20b-42e8-9a76-e1c631cc75b7",
+   "v1_start": "2026-11-16T13:27:11+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/0b71ca77-c20b-42e8-9a76-e1c631cc75b7.db"
+  },
+  {
+   "session_id": "0b763794-cb3a-4d22-bee3-e4a534231f85",
+   "v1_start": "2026-11-22T05:12:55.628000+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/0b763794-cb3a-4d22-bee3-e4a534231f85.db"
+  },
+  {
+   "session_id": "0b775381-0e51-404c-8129-8caea5652145",
+   "v1_start": "2026-11-01T06:52:04+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/0b775381-0e51-404c-8129-8caea5652145.db"
+  },
+  {
+   "session_id": "0b777c73-4455-4d9e-a3ac-eb63bb6a0b7f",
+   "v1_start": "2026-10-30T09:05:56+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/0b777c73-4455-4d9e-a3ac-eb63bb6a0b7f.db"
+  },
+  {
+   "session_id": "0c446a63-4f06-4403-a6f2-248f74413477",
+   "v1_start": "2026-11-16T16:37:46+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/0c446a63-4f06-4403-a6f2-248f74413477.db"
+  },
+  {
+   "session_id": "0c8c421f-8dc9-426c-9887-a069e8e3a517",
+   "v1_start": "2026-11-21T16:06:34+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/0c8c421f-8dc9-426c-9887-a069e8e3a517.db"
+  },
+  {
+   "session_id": "0ce9f513-ce00-421a-98ff-2ae32367cccb",
+   "v1_start": "2026-11-20T23:39:41+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/0ce9f513-ce00-421a-98ff-2ae32367cccb.db"
+  },
+  {
+   "session_id": "0d1e8353-fb47-4d2e-ae9e-be1821a9dc0b",
+   "v1_start": "2026-11-17T22:39:24+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/0d1e8353-fb47-4d2e-ae9e-be1821a9dc0b.db"
+  },
+  {
+   "session_id": "0da02347-bb51-4a5d-8feb-1f59daa16408",
+   "v1_start": "2026-11-26T22:13:10+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/0da02347-bb51-4a5d-8feb-1f59daa16408.db"
+  },
+  {
+   "session_id": "0e871024-3f35-4f9a-a998-45a9ca871441",
+   "v1_start": "2026-11-26T22:55:15+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/0e871024-3f35-4f9a-a998-45a9ca871441.db"
+  },
+  {
+   "session_id": "0ef7870c-eaa1-4a89-8bb5-59309e0bdfe1",
+   "v1_start": "2026-11-01T09:52:17+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/0ef7870c-eaa1-4a89-8bb5-59309e0bdfe1.db"
+  },
+  {
+   "session_id": "0f1fda96-2c38-437e-86c9-4136bb465d30",
+   "v1_start": "2026-10-31T20:15:13+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/0f1fda96-2c38-437e-86c9-4136bb465d30.db"
+  },
+  {
+   "session_id": "107b4562-4ce6-4281-9034-f9facecdd5a7",
+   "v1_start": "2026-11-26T19:34:25+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/107b4562-4ce6-4281-9034-f9facecdd5a7.db"
+  },
+  {
+   "session_id": "13ad15d9-8697-4d20-b1a6-c00a2c4a9440",
+   "v1_start": "2026-11-16T10:34:08+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/13ad15d9-8697-4d20-b1a6-c00a2c4a9440.db"
+  },
+  {
+   "session_id": "18582332-1f06-4a7d-b96d-92ac94e657b5",
+   "v1_start": "2026-11-21T02:38:09+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/18582332-1f06-4a7d-b96d-92ac94e657b5.db"
+  },
+  {
+   "session_id": "19c3e046-8ab6-4a7f-90ef-ac52f1b131d0",
+   "v1_start": "2026-11-22T08:38:06+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/19c3e046-8ab6-4a7f-90ef-ac52f1b131d0.db"
+  },
+  {
+   "session_id": "1a9e142c-fe57-44ea-a26e-f6314844ea30",
+   "v1_start": "2026-11-01T12:21:37+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/1a9e142c-fe57-44ea-a26e-f6314844ea30.db"
+  },
+  {
+   "session_id": "1b21d05b-e029-4136-ab91-dac74638caec",
+   "v1_start": "2026-11-21T01:24:16+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/1b21d05b-e029-4136-ab91-dac74638caec.db"
+  },
+  {
+   "session_id": "1b6de670-5a41-426d-9310-a3dbf56b30db",
+   "v1_start": "2026-11-20T16:26:00+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/1b6de670-5a41-426d-9310-a3dbf56b30db.db"
+  },
+  {
+   "session_id": "1c060fbc-9461-4ed7-aa2b-5baf21474304",
+   "v1_start": "2026-11-20T22:11:56+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/1c060fbc-9461-4ed7-aa2b-5baf21474304.db"
+  },
+  {
+   "session_id": "1e6ea1a8-f9a2-4eaa-aab5-7f9929da8553",
+   "v1_start": "2026-11-20T16:49:01+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/1e6ea1a8-f9a2-4eaa-aab5-7f9929da8553.db"
+  },
+  {
+   "session_id": "20cd56de-673a-4489-8af2-39601804353c",
+   "v1_start": "2026-10-31T18:55:39+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/20cd56de-673a-4489-8af2-39601804353c.db"
+  },
+  {
+   "session_id": "20d84192-dd38-46e3-8b3e-cb9ec1747b5c",
+   "v1_start": "2026-11-05T23:56:20+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/20d84192-dd38-46e3-8b3e-cb9ec1747b5c.db"
+  },
+  {
+   "session_id": "21e45c27-2cf2-4427-99f0-46e1d849f748",
+   "v1_start": "2026-11-22T05:53:36+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/21e45c27-2cf2-4427-99f0-46e1d849f748.db"
+  },
+  {
+   "session_id": "22880d6f-88de-4998-acfb-80f7564129ca",
+   "v1_start": "2026-11-18T11:20:28+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/22880d6f-88de-4998-acfb-80f7564129ca.db"
+  },
+  {
+   "session_id": "23e7d208-6afb-4658-8eaa-be4621826e06",
+   "v1_start": "2026-11-21T00:10:39+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/23e7d208-6afb-4658-8eaa-be4621826e06.db"
+  },
+  {
+   "session_id": "23ed290b-92fc-46a2-93fb-26ec7bd53c06",
+   "v1_start": "2026-11-24T09:08:13+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/23ed290b-92fc-46a2-93fb-26ec7bd53c06.db"
+  },
+  {
+   "session_id": "23ef13cc-c884-46c3-b88a-c22a7395a419",
+   "v1_start": "2026-11-01T06:07:58+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/23ef13cc-c884-46c3-b88a-c22a7395a419.db"
+  },
+  {
+   "session_id": "24380aa7-a3ab-4ec8-90cc-df5ec1c49e71",
+   "v1_start": "2026-11-21T20:38:00+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/24380aa7-a3ab-4ec8-90cc-df5ec1c49e71.db"
+  },
+  {
+   "session_id": "24ced619-c249-4099-b5d0-955ead38fb97",
+   "v1_start": "2026-11-21T12:12:16+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/24ced619-c249-4099-b5d0-955ead38fb97.db"
+  },
+  {
+   "session_id": "2838fa7b-2bcb-4a8d-8355-745b29358995",
+   "v1_start": "2026-11-21T13:57:04+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/2838fa7b-2bcb-4a8d-8355-745b29358995.db"
+  },
+  {
+   "session_id": "2866c471-2a52-4169-9a00-87ca125ba868",
+   "v1_start": "2026-11-22T05:23:51+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/2866c471-2a52-4169-9a00-87ca125ba868.db"
+  },
+  {
+   "session_id": "29349c2a-d88b-43f6-b1ec-23293c92fb55",
+   "v1_start": "2026-10-30T20:26:05+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/29349c2a-d88b-43f6-b1ec-23293c92fb55.db"
+  },
+  {
+   "session_id": "295c32df-85ea-4f29-85f2-27dedab4b544",
+   "v1_start": "2026-11-02T23:57:03+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/295c32df-85ea-4f29-85f2-27dedab4b544.db"
+  },
+  {
+   "session_id": "2a07227a-8514-421f-bd19-1e501358aea8",
+   "v1_start": "2026-10-29T04:50:06+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/2a07227a-8514-421f-bd19-1e501358aea8.db"
+  },
+  {
+   "session_id": "2ba25fd0-04e7-4790-8cdb-52d254c78339",
+   "v1_start": "2026-11-22T19:53:32+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/2ba25fd0-04e7-4790-8cdb-52d254c78339.db"
+  },
+  {
+   "session_id": "2befe417-26ef-4215-b76e-896c9f134469",
+   "v1_start": "2026-11-18T09:50:55+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/2befe417-26ef-4215-b76e-896c9f134469.db"
+  },
+  {
+   "session_id": "2d107b3f-042f-450d-a91e-0b0f3f0da354",
+   "v1_start": "2026-11-04T08:00:40+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/2d107b3f-042f-450d-a91e-0b0f3f0da354.db"
+  },
+  {
+   "session_id": "2d35a661-b548-419d-ae11-ea0572b5b7af",
+   "v1_start": "2026-11-04T05:42:52+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/2d35a661-b548-419d-ae11-ea0572b5b7af.db"
+  },
+  {
+   "session_id": "2d4d6d5b-b8fe-45e5-bc99-c4ef0e4874f0",
+   "v1_start": "2026-11-26T22:41:50+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/2d4d6d5b-b8fe-45e5-bc99-c4ef0e4874f0.db"
+  },
+  {
+   "session_id": "2e35c2e9-ed53-4486-9a13-9e7636ffe119",
+   "v1_start": "2026-11-21T10:15:44+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/2e35c2e9-ed53-4486-9a13-9e7636ffe119.db"
+  },
+  {
+   "session_id": "30ffded9-301f-4230-aac2-cd2062336ab4",
+   "v1_start": "2026-11-21T00:02:32+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/30ffded9-301f-4230-aac2-cd2062336ab4.db"
+  },
+  {
+   "session_id": "327a75f9-0fa5-4510-b7e7-1a59d1615ab2",
+   "v1_start": "2026-11-21T09:54:32+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/327a75f9-0fa5-4510-b7e7-1a59d1615ab2.db"
+  },
+  {
+   "session_id": "332656a3-c25d-468d-ad0a-0a4b708ca732",
+   "v1_start": "2026-11-23T03:16:59+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/332656a3-c25d-468d-ad0a-0a4b708ca732.db"
+  },
+  {
+   "session_id": "34f7d7e1-3f80-4a8a-9288-5ad1b3fc933a",
+   "v1_start": "2026-11-20T16:52:17+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/34f7d7e1-3f80-4a8a-9288-5ad1b3fc933a.db"
+  },
+  {
+   "session_id": "35a38ed7-6188-4192-9ef4-f90c5a44f005",
+   "v1_start": "2026-11-22T06:51:16+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/35a38ed7-6188-4192-9ef4-f90c5a44f005.db"
+  },
+  {
+   "session_id": "36225ce7-66b7-4f9f-81c2-257a793dd37e",
+   "v1_start": "2026-11-21T00:02:58+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/36225ce7-66b7-4f9f-81c2-257a793dd37e.db"
+  },
+  {
+   "session_id": "36e80977-e506-450c-b7fe-8a7cf6b7ade6",
+   "v1_start": "2026-11-20T16:26:03+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/36e80977-e506-450c-b7fe-8a7cf6b7ade6.db"
+  },
+  {
+   "session_id": "376d2886-8ba3-429a-9f06-f9d8de107384",
+   "v1_start": "2026-11-01T14:42:33+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/376d2886-8ba3-429a-9f06-f9d8de107384.db"
+  },
+  {
+   "session_id": "37b8fae8-7988-4b3d-9c26-6ac55ed816b4",
+   "v1_start": "2026-10-31T12:06:28+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/37b8fae8-7988-4b3d-9c26-6ac55ed816b4.db"
+  },
+  {
+   "session_id": "3a80e350-c9e4-4dfe-bc74-fd61fa0ac12b",
+   "v1_start": "2026-11-23T03:17:02+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/3a80e350-c9e4-4dfe-bc74-fd61fa0ac12b.db"
+  },
+  {
+   "session_id": "40d1ba83-292f-4a7a-8d06-eeabd78bda9a",
+   "v1_start": "2026-11-02T02:24:49+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/40d1ba83-292f-4a7a-8d06-eeabd78bda9a.db"
+  },
+  {
+   "session_id": "41a429fc-db51-40f6-94bf-9c5af4d670e7",
+   "v1_start": "2026-11-08T02:53:39+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/41a429fc-db51-40f6-94bf-9c5af4d670e7.db"
+  },
+  {
+   "session_id": "42866292-6be9-4d35-88ef-13dea99a6655",
+   "v1_start": "2026-11-07T16:34:08+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/42866292-6be9-4d35-88ef-13dea99a6655.db"
+  },
+  {
+   "session_id": "44e6baff-d0c7-48c9-b734-15e9126d397e",
+   "v1_start": "2026-11-21T08:44:37+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/44e6baff-d0c7-48c9-b734-15e9126d397e.db"
+  },
+  {
+   "session_id": "46c7f163-43d4-46cc-a4d2-f5301923e6d6",
+   "v1_start": "2026-10-31T20:02:18+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/46c7f163-43d4-46cc-a4d2-f5301923e6d6.db"
+  },
+  {
+   "session_id": "477bda41-ea3c-431d-8d02-5373ed1fab66",
+   "v1_start": "2026-11-26T22:47:21+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/477bda41-ea3c-431d-8d02-5373ed1fab66.db"
+  },
+  {
+   "session_id": "47b42723-361a-4ea3-bf38-0831a52bb640",
+   "v1_start": "2026-11-23T03:17:00+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/47b42723-361a-4ea3-bf38-0831a52bb640.db"
+  },
+  {
+   "session_id": "48cf024b-ae18-4be7-9be0-97dd07406f9b",
+   "v1_start": "2026-11-04T06:14:50.945000+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/48cf024b-ae18-4be7-9be0-97dd07406f9b.db"
+  },
+  {
+   "session_id": "49af876c-774e-430e-aa26-ef6f0c488ce3",
+   "v1_start": "2026-11-16T08:40:25+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/49af876c-774e-430e-aa26-ef6f0c488ce3.db"
+  },
+  {
+   "session_id": "4ee19140-0960-4936-ae2b-1e48327a3b8b",
+   "v1_start": "2026-11-03T00:04:46+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/4ee19140-0960-4936-ae2b-1e48327a3b8b.db"
+  },
+  {
+   "session_id": "4f2df3c9-fe71-4b55-8df2-ff9896ed68c6",
+   "v1_start": "2026-11-20T22:11:51+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/4f2df3c9-fe71-4b55-8df2-ff9896ed68c6.db"
+  },
+  {
+   "session_id": "509e1db9-3789-479a-b58e-f70f9789d939",
+   "v1_start": "2026-11-20T16:25:56+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/509e1db9-3789-479a-b58e-f70f9789d939.db"
+  },
+  {
+   "session_id": "51370e3c-a307-42c9-90c7-42ae4edf40e0",
+   "v1_start": "2026-11-22T23:53:06+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/51370e3c-a307-42c9-90c7-42ae4edf40e0.db"
+  },
+  {
+   "session_id": "525b70a7-1c7d-4224-8273-729bce4aa7d0",
+   "v1_start": "2026-11-02T23:56:55+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/525b70a7-1c7d-4224-8273-729bce4aa7d0.db"
+  },
+  {
+   "session_id": "52d1315a-afc4-4597-ad69-101ec0d8980c",
+   "v1_start": "2026-11-21T06:28:45+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/52d1315a-afc4-4597-ad69-101ec0d8980c.db"
+  },
+  {
+   "session_id": "5505e484-358f-46eb-b845-ec8a2021a230",
+   "v1_start": "2026-11-24T06:02:44+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/5505e484-358f-46eb-b845-ec8a2021a230.db"
+  },
+  {
+   "session_id": "58e6f4e6-3acd-4987-b827-703bc94ee862",
+   "v1_start": "2026-11-02T23:57:00+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/58e6f4e6-3acd-4987-b827-703bc94ee862.db"
+  },
+  {
+   "session_id": "592ed4c8-f73f-46c7-a337-292e9ff0bfc6",
+   "v1_start": "2026-11-16T01:26:00+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/592ed4c8-f73f-46c7-a337-292e9ff0bfc6.db"
+  },
+  {
+   "session_id": "59e8431e-4ad6-45e6-804c-b03e48829d6f",
+   "v1_start": "2026-11-22T07:13:15+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/59e8431e-4ad6-45e6-804c-b03e48829d6f.db"
+  },
+  {
+   "session_id": "5b6f8578-9a67-41c5-97cd-4fcb7b5da2aa",
+   "v1_start": "2026-11-02T23:56:57+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/5b6f8578-9a67-41c5-97cd-4fcb7b5da2aa.db"
+  },
+  {
+   "session_id": "5c4818d1-cf02-41b1-b54e-d9432fea68e6",
+   "v1_start": "2026-11-21T10:32:23+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/5c4818d1-cf02-41b1-b54e-d9432fea68e6.db"
+  },
+  {
+   "session_id": "5e26ec17-4c31-4e64-bb2f-00e23e3ddbbe",
+   "v1_start": "2026-11-04T05:42:48+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/5e26ec17-4c31-4e64-bb2f-00e23e3ddbbe.db"
+  },
+  {
+   "session_id": "5f86df1b-5b4e-43a2-aed1-deadd68fdf28",
+   "v1_start": "2026-11-16T09:15:10+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/5f86df1b-5b4e-43a2-aed1-deadd68fdf28.db"
+  },
+  {
+   "session_id": "5ff770eb-4214-4433-858f-a94a7c2a6e9a",
+   "v1_start": "2026-11-01T00:54:08+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/5ff770eb-4214-4433-858f-a94a7c2a6e9a.db"
+  },
+  {
+   "session_id": "606aafae-e6d7-4faf-9cf3-e6cf7b62c270",
+   "v1_start": "2026-11-08T05:35:00+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/606aafae-e6d7-4faf-9cf3-e6cf7b62c270.db"
+  },
+  {
+   "session_id": "615ce7dc-d514-4ad8-a0cc-55a8f1d8d63b",
+   "v1_start": "2026-10-30T13:38:27+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/615ce7dc-d514-4ad8-a0cc-55a8f1d8d63b.db"
+  },
+  {
+   "session_id": "6237e31c-b567-4328-8dee-eeb77f969f70",
+   "v1_start": "2026-11-08T23:58:20+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/6237e31c-b567-4328-8dee-eeb77f969f70.db"
+  },
+  {
+   "session_id": "62a99d46-932e-4ba2-9d3a-55b4fb917b33",
+   "v1_start": "2026-11-25T03:38:50+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/62a99d46-932e-4ba2-9d3a-55b4fb917b33.db"
+  },
+  {
+   "session_id": "63b00f38-8373-430f-ac43-eb7ba637b1ab",
+   "v1_start": "2026-11-08T00:37:33+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/63b00f38-8373-430f-ac43-eb7ba637b1ab.db"
+  },
+  {
+   "session_id": "63fc6321-3404-4c99-9ff5-d3f516bed04e",
+   "v1_start": "2026-11-15T00:32:32+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/63fc6321-3404-4c99-9ff5-d3f516bed04e.db"
+  },
+  {
+   "session_id": "65e8e8f5-7ad4-4a88-a8d8-20af48258511",
+   "v1_start": "2026-11-06T00:40:02+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/65e8e8f5-7ad4-4a88-a8d8-20af48258511.db"
+  },
+  {
+   "session_id": "665b97b1-cb6d-4293-bb26-b3e34f4bd25a",
+   "v1_start": "2026-11-07T07:01:53+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/665b97b1-cb6d-4293-bb26-b3e34f4bd25a.db"
+  },
+  {
+   "session_id": "6947efcd-0658-47eb-8264-b800fdb35773",
+   "v1_start": "2026-11-07T09:40:08+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/6947efcd-0658-47eb-8264-b800fdb35773.db"
+  },
+  {
+   "session_id": "69e745bd-c3fd-4226-834f-7f84cfe44e95",
+   "v1_start": "2026-11-24T17:15:16+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/69e745bd-c3fd-4226-834f-7f84cfe44e95.db"
+  },
+  {
+   "session_id": "6a1fb604-ae07-40f1-815a-d9fb969d9590",
+   "v1_start": "2026-11-23T16:42:00+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/6a1fb604-ae07-40f1-815a-d9fb969d9590.db"
+  },
+  {
+   "session_id": "6ae117d1-7b28-4f8a-9b9f-ceb27a13af10",
+   "v1_start": "2026-11-22T05:23:49+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/6ae117d1-7b28-4f8a-9b9f-ceb27a13af10.db"
+  },
+  {
+   "session_id": "6bb8f737-1d14-457e-8043-344358789033",
+   "v1_start": "2026-11-16T16:20:52+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/6bb8f737-1d14-457e-8043-344358789033.db"
+  },
+  {
+   "session_id": "6f03cdfa-151e-4695-9644-0303df86d733",
+   "v1_start": "2026-11-02T23:57:15+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/6f03cdfa-151e-4695-9644-0303df86d733.db"
+  },
+  {
+   "session_id": "70896fdc-1fa1-43df-afbf-cdd6c7611a6f",
+   "v1_start": "2026-11-07T00:05:24+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/70896fdc-1fa1-43df-afbf-cdd6c7611a6f.db"
+  },
+  {
+   "session_id": "717e3ac6-5b43-4102-88ba-206e85cb2f07",
+   "v1_start": "2026-11-11T00:09:04+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/717e3ac6-5b43-4102-88ba-206e85cb2f07.db"
+  },
+  {
+   "session_id": "71acb608-0d6d-45ef-8d47-5367f296f0a1",
+   "v1_start": "2026-11-20T16:25:57+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/71acb608-0d6d-45ef-8d47-5367f296f0a1.db"
+  },
+  {
+   "session_id": "727ab15d-f0e2-4b49-ab82-70413cc3262b",
+   "v1_start": "2026-11-25T02:57:00+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/727ab15d-f0e2-4b49-ab82-70413cc3262b.db"
+  },
+  {
+   "session_id": "7382f4a6-861c-4172-b3fb-5fe138235785",
+   "v1_start": "2026-11-21T08:25:51+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/7382f4a6-861c-4172-b3fb-5fe138235785.db"
+  },
+  {
+   "session_id": "73b80850-c09d-413d-81fe-391ae4563b46",
+   "v1_start": "2026-11-16T14:44:55+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/73b80850-c09d-413d-81fe-391ae4563b46.db"
+  },
+  {
+   "session_id": "7693a5bb-8ac3-4bfb-b14e-ccc8f37d7cb8",
+   "v1_start": "2026-10-31T20:42:37+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/7693a5bb-8ac3-4bfb-b14e-ccc8f37d7cb8.db"
+  },
+  {
+   "session_id": "77301c76-2433-4625-b750-ba6f2c78cdc4",
+   "v1_start": "2026-11-16T00:27:40+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/77301c76-2433-4625-b750-ba6f2c78cdc4.db"
+  },
+  {
+   "session_id": "7773f4bf-9bfb-4b66-ac8c-b86cdf5b85d0",
+   "v1_start": "2026-11-02T23:56:58+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/7773f4bf-9bfb-4b66-ac8c-b86cdf5b85d0.db"
+  },
+  {
+   "session_id": "77964e49-1145-4297-a8b4-9cc055f9a04a",
+   "v1_start": "2026-11-23T10:06:32+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/77964e49-1145-4297-a8b4-9cc055f9a04a.db"
+  },
+  {
+   "session_id": "77b10b14-38f6-4c95-8eb7-f28dc533e7a7",
+   "v1_start": "2026-11-25T20:18:10+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/77b10b14-38f6-4c95-8eb7-f28dc533e7a7.db"
+  },
+  {
+   "session_id": "783ac5f2-b69c-4303-8bcb-29fc9a46dcde",
+   "v1_start": "2026-11-20T16:48:57+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/783ac5f2-b69c-4303-8bcb-29fc9a46dcde.db"
+  },
+  {
+   "session_id": "7bafc16e-30b9-486a-ab30-2c63b3450af5",
+   "v1_start": "2026-11-20T22:11:54+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/7bafc16e-30b9-486a-ab30-2c63b3450af5.db"
+  },
+  {
+   "session_id": "7bdffaa8-3a30-4fa8-9672-1e65f34facfb",
+   "v1_start": "2026-11-20T16:26:01+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/7bdffaa8-3a30-4fa8-9672-1e65f34facfb.db"
+  },
+  {
+   "session_id": "7c19dd62-4713-4c18-8c17-12ab37528008",
+   "v1_start": "2026-11-23T03:16:57+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/7c19dd62-4713-4c18-8c17-12ab37528008.db"
+  },
+  {
+   "session_id": "7d328094-9983-441f-b4d5-5627aab73c00",
+   "v1_start": "2026-11-20T17:18:18+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/7d328094-9983-441f-b4d5-5627aab73c00.db"
+  },
+  {
+   "session_id": "7d8df933-55d7-45a7-aadb-8290b331d6e0",
+   "v1_start": "2026-11-07T23:55:02+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/7d8df933-55d7-45a7-aadb-8290b331d6e0.db"
+  },
+  {
+   "session_id": "7ec6972e-0e0b-4795-bc1f-532cea255b44",
+   "v1_start": "2026-11-21T20:25:08+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/7ec6972e-0e0b-4795-bc1f-532cea255b44.db"
+  },
+  {
+   "session_id": "7ffd6436-7211-4704-82e7-6eb32ef445c2",
+   "v1_start": "2026-11-22T23:18:46+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/7ffd6436-7211-4704-82e7-6eb32ef445c2.db"
+  },
+  {
+   "session_id": "8207efaf-a0de-444a-8643-1891e63ea7fc",
+   "v1_start": "2026-11-22T05:53:41+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/8207efaf-a0de-444a-8643-1891e63ea7fc.db"
+  },
+  {
+   "session_id": "8302377c-47f0-4e99-9132-a2959f949530",
+   "v1_start": "2026-11-20T16:52:15+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/8302377c-47f0-4e99-9132-a2959f949530.db"
+  },
+  {
+   "session_id": "831af5db-5658-416f-8cad-e18d808a7798",
+   "v1_start": "2026-11-16T13:40:24+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/831af5db-5658-416f-8cad-e18d808a7798.db"
+  },
+  {
+   "session_id": "83925594-7b60-4bbd-98db-3437361f4c0f",
+   "v1_start": "2026-10-31T21:42:42+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/83925594-7b60-4bbd-98db-3437361f4c0f.db"
+  },
+  {
+   "session_id": "83fc802a-cbe7-4439-9344-876c03718435",
+   "v1_start": "2026-11-16T16:28:38+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/83fc802a-cbe7-4439-9344-876c03718435.db"
+  },
+  {
+   "session_id": "85db93f3-c8fc-4688-8f74-9533a48e3638",
+   "v1_start": "2026-10-31T01:34:17+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/85db93f3-c8fc-4688-8f74-9533a48e3638.db"
+  },
+  {
+   "session_id": "85ff020c-86fb-4b02-a399-7ea969ee3053",
+   "v1_start": "2026-11-12T07:58:03+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/85ff020c-86fb-4b02-a399-7ea969ee3053.db"
+  },
+  {
+   "session_id": "88283241-5f98-450b-b559-b4b6d961386a",
+   "v1_start": "2026-11-04T05:42:49+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/88283241-5f98-450b-b559-b4b6d961386a.db"
+  },
+  {
+   "session_id": "88f1a7a3-748c-43e3-8809-2de1f08c0605",
+   "v1_start": "2026-11-20T16:52:14+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/88f1a7a3-748c-43e3-8809-2de1f08c0605.db"
+  },
+  {
+   "session_id": "89c4c352-e4a8-4486-89c2-d6ea88dbb4da",
+   "v1_start": "2026-11-20T23:34:31+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/89c4c352-e4a8-4486-89c2-d6ea88dbb4da.db"
+  },
+  {
+   "session_id": "8a08ed79-a18a-4dda-9214-4d49508b0b7e",
+   "v1_start": "2026-10-31T23:56:12+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/8a08ed79-a18a-4dda-9214-4d49508b0b7e.db"
+  },
+  {
+   "session_id": "8b30d696-2972-418c-8162-a86abc700c5f",
+   "v1_start": "2026-11-22T05:53:42+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/8b30d696-2972-418c-8162-a86abc700c5f.db"
+  },
+  {
+   "session_id": "8c4189c7-09be-4aed-adaf-0e20a0c6171f",
+   "v1_start": "2026-11-03T01:00:05+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/8c4189c7-09be-4aed-adaf-0e20a0c6171f.db"
+  },
+  {
+   "session_id": "8ccc918c-2071-43ba-8542-58f54d54f8ea",
+   "v1_start": "2026-11-16T07:51:15+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/8ccc918c-2071-43ba-8542-58f54d54f8ea.db"
+  },
+  {
+   "session_id": "8db43795-c6fb-443a-b47f-512b8074a2fc",
+   "v1_start": "2026-11-02T23:57:01+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/8db43795-c6fb-443a-b47f-512b8074a2fc.db"
+  },
+  {
+   "session_id": "8f34b539-d35b-4f67-8378-4ec0faae80c1",
+   "v1_start": "2026-11-21T00:12:36+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/8f34b539-d35b-4f67-8378-4ec0faae80c1.db"
+  },
+  {
+   "session_id": "8ffe7b64-0f35-4755-97b1-07333c498dea",
+   "v1_start": "2026-10-31T09:33:28+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/8ffe7b64-0f35-4755-97b1-07333c498dea.db"
+  },
+  {
+   "session_id": "91073148-365a-43de-ae38-705eb4da5a3b",
+   "v1_start": "2026-10-31T11:14:00+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/91073148-365a-43de-ae38-705eb4da5a3b.db"
+  },
+  {
+   "session_id": "92a22e33-9340-415f-82fb-e763af5ecf0f",
+   "v1_start": "2026-11-22T23:58:02+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/92a22e33-9340-415f-82fb-e763af5ecf0f.db"
+  },
+  {
+   "session_id": "92c692f2-96ad-4c66-b921-d7e970b081b7",
+   "v1_start": "2026-11-20T16:49:02+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/92c692f2-96ad-4c66-b921-d7e970b081b7.db"
+  },
+  {
+   "session_id": "930b2e56-2285-498a-8ead-a8257a6bec98",
+   "v1_start": "2026-11-02T08:20:54+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/930b2e56-2285-498a-8ead-a8257a6bec98.db"
+  },
+  {
+   "session_id": "93219ede-b6d8-418c-813f-a09814300db1",
+   "v1_start": "2026-10-31T00:57:41+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/93219ede-b6d8-418c-813f-a09814300db1.db"
+  },
+  {
+   "session_id": "94019301-2b29-44a8-8421-b3e3bc4c7da5",
+   "v1_start": "2026-10-28T18:25:04+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/94019301-2b29-44a8-8421-b3e3bc4c7da5.db"
+  },
+  {
+   "session_id": "9453c5fb-b8f0-4adf-90ad-2e9b93f22ca6",
+   "v1_start": "2026-10-28T19:27:29+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/9453c5fb-b8f0-4adf-90ad-2e9b93f22ca6.db"
+  },
+  {
+   "session_id": "94c07c56-de18-4dfc-b55f-0a805a676b18",
+   "v1_start": "2026-11-20T22:12:18+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/94c07c56-de18-4dfc-b55f-0a805a676b18.db"
+  },
+  {
+   "session_id": "95451f4c-7746-43d0-87b1-df3b4a69986b",
+   "v1_start": "2026-11-22T08:54:38+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/95451f4c-7746-43d0-87b1-df3b4a69986b.db"
+  },
+  {
+   "session_id": "9586d25e-0ead-4e16-bd1f-6a19dd560f27",
+   "v1_start": "2026-11-20T23:56:49+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/9586d25e-0ead-4e16-bd1f-6a19dd560f27.db"
+  },
+  {
+   "session_id": "9614905f-84cf-4185-8fc6-66f67a8dba01",
+   "v1_start": "2026-11-22T22:07:35+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/9614905f-84cf-4185-8fc6-66f67a8dba01.db"
+  },
+  {
+   "session_id": "96b55ad1-4116-473b-a7fb-04069f9d11a0",
+   "v1_start": "2026-11-22T05:53:43+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/96b55ad1-4116-473b-a7fb-04069f9d11a0.db"
+  },
+  {
+   "session_id": "972a8ceb-13aa-495c-934c-f5a5d53abd23",
+   "v1_start": "2026-11-02T04:51:45+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/972a8ceb-13aa-495c-934c-f5a5d53abd23.db"
+  },
+  {
+   "session_id": "98823e33-9a82-4e2b-a269-350b457fba05",
+   "v1_start": "2026-11-22T05:54:57+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/98823e33-9a82-4e2b-a269-350b457fba05.db"
+  },
+  {
+   "session_id": "9aeac366-3fb6-4561-9330-3e3f9e76400d",
+   "v1_start": "2026-11-21T00:02:47+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/9aeac366-3fb6-4561-9330-3e3f9e76400d.db"
+  },
+  {
+   "session_id": "a2fa999c-d7bf-4e94-b1b1-773f0f9ada8a",
+   "v1_start": "2026-11-26T22:36:12+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/a2fa999c-d7bf-4e94-b1b1-773f0f9ada8a.db"
+  },
+  {
+   "session_id": "a34fcda3-fb44-4748-9333-08b563acb461",
+   "v1_start": "2026-11-20T16:48:59+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/a34fcda3-fb44-4748-9333-08b563acb461.db"
+  },
+  {
+   "session_id": "a3ad912e-7845-4d3b-9546-8d473a01ef95",
+   "v1_start": "2026-11-21T00:17:54+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/a3ad912e-7845-4d3b-9546-8d473a01ef95.db"
+  },
+  {
+   "session_id": "a512a872-06ab-4cd1-a66a-fefded3d6c26",
+   "v1_start": "2026-11-21T05:51:57+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/a512a872-06ab-4cd1-a66a-fefded3d6c26.db"
+  },
+  {
+   "session_id": "a538279f-30f5-47a6-852d-6c06978dd246",
+   "v1_start": "2026-11-06T05:25:25+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/a538279f-30f5-47a6-852d-6c06978dd246.db"
+  },
+  {
+   "session_id": "a729cb08-ae27-4069-ba88-0dfdce25693d",
+   "v1_start": "2026-11-01T00:08:37+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/a729cb08-ae27-4069-ba88-0dfdce25693d.db"
+  },
+  {
+   "session_id": "a8734e60-50b3-4cee-8b0e-0dd3e14baaa4",
+   "v1_start": "2026-11-21T20:20:00+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/a8734e60-50b3-4cee-8b0e-0dd3e14baaa4.db"
+  },
+  {
+   "session_id": "a8a0441b-ce48-45a7-a6ec-47240ac16414",
+   "v1_start": "2026-11-26T19:06:19+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/a8a0441b-ce48-45a7-a6ec-47240ac16414.db"
+  },
+  {
+   "session_id": "ab152268-0204-4e31-93fd-304e9aa0b21a",
+   "v1_start": "2026-11-03T00:59:59+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/ab152268-0204-4e31-93fd-304e9aa0b21a.db"
+  },
+  {
+   "session_id": "abaccdff-9bdf-48a4-90cb-776c76c37934",
+   "v1_start": "2026-11-21T02:06:53+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/abaccdff-9bdf-48a4-90cb-776c76c37934.db"
+  },
+  {
+   "session_id": "adf751f8-12f0-4cd5-8379-74fa07c0914a",
+   "v1_start": "2026-11-03T00:03:05+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/adf751f8-12f0-4cd5-8379-74fa07c0914a.db"
+  },
+  {
+   "session_id": "af88a82b-8bbe-496f-ab99-403f2645fe18",
+   "v1_start": "2026-10-31T07:04:33+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/af88a82b-8bbe-496f-ab99-403f2645fe18.db"
+  },
+  {
+   "session_id": "afe8afa1-baca-4094-a722-0ceb0e9e7bdc",
+   "v1_start": "2026-11-26T23:11:29+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/afe8afa1-baca-4094-a722-0ceb0e9e7bdc.db"
+  },
+  {
+   "session_id": "b14ee7cb-38a0-4cdd-9649-6a7001aca600",
+   "v1_start": "2026-11-23T02:41:23+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/b14ee7cb-38a0-4cdd-9649-6a7001aca600.db"
+  },
+  {
+   "session_id": "b2a04580-5939-48f5-aa60-6ae5a7a9d21b",
+   "v1_start": "2026-11-21T07:55:01+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/b2a04580-5939-48f5-aa60-6ae5a7a9d21b.db"
+  },
+  {
+   "session_id": "b2d12d3e-4aca-485b-bdc3-78f9b5325ba1",
+   "v1_start": "2026-11-03T01:00:00+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/b2d12d3e-4aca-485b-bdc3-78f9b5325ba1.db"
+  },
+  {
+   "session_id": "b3fad2cb-78bc-4db5-a0ef-da3f7f7d2b46",
+   "v1_start": "2026-11-22T23:38:57+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/b3fad2cb-78bc-4db5-a0ef-da3f7f7d2b46.db"
+  },
+  {
+   "session_id": "b43c155a-1c21-4501-8d09-de614cd7eb50",
+   "v1_start": "2026-11-22T09:03:00+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/b43c155a-1c21-4501-8d09-de614cd7eb50.db"
+  },
+  {
+   "session_id": "b4632c39-30c5-4725-b593-01fb5b7feb96",
+   "v1_start": "2026-11-10T22:59:54.760000+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/b4632c39-30c5-4725-b593-01fb5b7feb96.db"
+  },
+  {
+   "session_id": "b6b471e7-8c50-4ae2-a721-65952a98e38f",
+   "v1_start": "2026-11-22T21:26:05+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/b6b471e7-8c50-4ae2-a721-65952a98e38f.db"
+  },
+  {
+   "session_id": "b73f8fac-9379-43f6-a468-98fbe2de96fd",
+   "v1_start": "2026-11-20T23:55:28+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/b73f8fac-9379-43f6-a468-98fbe2de96fd.db"
+  },
+  {
+   "session_id": "b7a0e5f8-bd19-46b5-be91-26cc8cf5bc30",
+   "v1_start": "2026-11-16T15:02:52+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/b7a0e5f8-bd19-46b5-be91-26cc8cf5bc30.db"
+  },
+  {
+   "session_id": "b9307ca0-7f20-45bc-859d-fbfb531eeb92",
+   "v1_start": "2026-11-16T10:34:06+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/b9307ca0-7f20-45bc-859d-fbfb531eeb92.db"
+  },
+  {
+   "session_id": "b96ea1f5-e82d-4da1-a58a-fe4691b05844",
+   "v1_start": "2026-11-25T19:10:08+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/b96ea1f5-e82d-4da1-a58a-fe4691b05844.db"
+  },
+  {
+   "session_id": "bc7afef6-968d-4c12-b5eb-3b74dc14f9be",
+   "v1_start": "2026-10-31T10:59:17+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/bc7afef6-968d-4c12-b5eb-3b74dc14f9be.db"
+  },
+  {
+   "session_id": "bcd70f30-dbeb-4e9e-bd9c-645ac5186432",
+   "v1_start": "2026-11-25T21:16:20+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/bcd70f30-dbeb-4e9e-bd9c-645ac5186432.db"
+  },
+  {
+   "session_id": "bce97730-d6b6-424b-8f34-47d3a054c479",
+   "v1_start": "2026-10-31T12:37:40+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/bce97730-d6b6-424b-8f34-47d3a054c479.db"
+  },
+  {
+   "session_id": "be3cf104-1c81-4a85-95d8-eb341e724cd6",
+   "v1_start": "2026-11-16T12:53:53+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/be3cf104-1c81-4a85-95d8-eb341e724cd6.db"
+  },
+  {
+   "session_id": "be4bfddb-9457-4f00-b2f5-c73aa7f7cffd",
+   "v1_start": "2026-11-20T22:22:21+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/be4bfddb-9457-4f00-b2f5-c73aa7f7cffd.db"
+  },
+  {
+   "session_id": "bf28f3f7-de1f-449c-bd6f-719b0285b962",
+   "v1_start": "2026-11-17T22:39:25+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/bf28f3f7-de1f-449c-bd6f-719b0285b962.db"
+  },
+  {
+   "session_id": "c011be7e-530d-4820-815e-058664350888",
+   "v1_start": "2026-11-20T16:34:38+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/c011be7e-530d-4820-815e-058664350888.db"
+  },
+  {
+   "session_id": "c0db4fe4-13ca-41f7-830a-978389b172eb",
+   "v1_start": "2026-10-31T15:59:02+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/c0db4fe4-13ca-41f7-830a-978389b172eb.db"
+  },
+  {
+   "session_id": "c174fc88-53e1-4b0e-8a00-665c8bfefa91",
+   "v1_start": "2026-11-01T18:02:07+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/c174fc88-53e1-4b0e-8a00-665c8bfefa91.db"
+  },
+  {
+   "session_id": "c2571060-6a33-44cb-b185-7ec79c504e6a",
+   "v1_start": "2026-11-26T19:44:48+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/c2571060-6a33-44cb-b185-7ec79c504e6a.db"
+  },
+  {
+   "session_id": "c47d7699-8e20-40f9-9130-19390a31f41b",
+   "v1_start": "2026-11-16T09:15:04+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/c47d7699-8e20-40f9-9130-19390a31f41b.db"
+  },
+  {
+   "session_id": "c5219ad5-6901-45ad-b761-9a84fb413051",
+   "v1_start": "2026-11-26T19:34:47+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/c5219ad5-6901-45ad-b761-9a84fb413051.db"
+  },
+  {
+   "session_id": "c5da0d9c-e88f-4f29-99d8-01524a7fe81f",
+   "v1_start": "2026-11-21T01:04:16+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/c5da0d9c-e88f-4f29-99d8-01524a7fe81f.db"
+  },
+  {
+   "session_id": "c6ab524a-8230-4ea1-8ddb-380dc1b7e160",
+   "v1_start": "2026-11-01T04:03:53+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/c6ab524a-8230-4ea1-8ddb-380dc1b7e160.db"
+  },
+  {
+   "session_id": "c7693497-137c-461f-9f2b-5af74be30de7",
+   "v1_start": "2026-11-20T16:25:58+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/c7693497-137c-461f-9f2b-5af74be30de7.db"
+  },
+  {
+   "session_id": "c7e01be6-686a-45b0-aafe-d4ce2a9515e6",
+   "v1_start": "2026-11-14T19:35:04+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/c7e01be6-686a-45b0-aafe-d4ce2a9515e6.db"
+  },
+  {
+   "session_id": "c961f4d2-cf66-4d7a-9f5f-8aea7caf8674",
+   "v1_start": "2026-11-03T00:59:57+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/c961f4d2-cf66-4d7a-9f5f-8aea7caf8674.db"
+  },
+  {
+   "session_id": "c9800c56-43e3-415d-8214-ea8a417cb06a",
+   "v1_start": "2026-11-21T05:26:19+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/c9800c56-43e3-415d-8214-ea8a417cb06a.db"
+  },
+  {
+   "session_id": "ca73cee6-0982-4dc6-9b48-8483326eefff",
+   "v1_start": "2026-11-08T21:43:18+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/ca73cee6-0982-4dc6-9b48-8483326eefff.db"
+  },
+  {
+   "session_id": "ccc42241-f751-4a5f-8f5f-619e50659496",
+   "v1_start": "2026-11-05T08:04:48+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/ccc42241-f751-4a5f-8f5f-619e50659496.db"
+  },
+  {
+   "session_id": "cd63b99b-6387-4238-a01e-d8a92dac76ab",
+   "v1_start": "2026-11-03T01:00:02+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/cd63b99b-6387-4238-a01e-d8a92dac76ab.db"
+  },
+  {
+   "session_id": "cf13c52b-1a5b-4026-9974-749a844e92ca",
+   "v1_start": "2026-11-21T13:33:15+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/cf13c52b-1a5b-4026-9974-749a844e92ca.db"
+  },
+  {
+   "session_id": "cf2e463a-7693-47c4-a393-6c2260796b4f",
+   "v1_start": "2026-11-21T20:11:32.262000+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/cf2e463a-7693-47c4-a393-6c2260796b4f.db"
+  },
+  {
+   "session_id": "d0fc6260-d591-4365-9936-30afced1d596",
+   "v1_start": "2026-10-31T01:57:30+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/d0fc6260-d591-4365-9936-30afced1d596.db"
+  },
+  {
+   "session_id": "d37c98c1-1ec2-44c6-9fc9-e41b9c5bde7d",
+   "v1_start": "2026-11-08T14:01:13+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/d37c98c1-1ec2-44c6-9fc9-e41b9c5bde7d.db"
+  },
+  {
+   "session_id": "d417c67e-49ed-419f-bd23-b7fba3e858f5",
+   "v1_start": "2026-11-04T05:42:50+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/d417c67e-49ed-419f-bd23-b7fba3e858f5.db"
+  },
+  {
+   "session_id": "d8075572-cd56-46df-a150-852a841c96ad",
+   "v1_start": "2026-10-29T03:05:47+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/d8075572-cd56-46df-a150-852a841c96ad.db"
+  },
+  {
+   "session_id": "d84cecf4-8697-4e81-9907-3e6d9bed7cf5",
+   "v1_start": "2026-11-21T06:53:42+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/d84cecf4-8697-4e81-9907-3e6d9bed7cf5.db"
+  },
+  {
+   "session_id": "d8798c02-72be-4401-8ae1-d65ebe8f32d5",
+   "v1_start": "2026-11-03T01:00:03+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/d8798c02-72be-4401-8ae1-d65ebe8f32d5.db"
+  },
+  {
+   "session_id": "db670dbb-3511-4f80-9eeb-ca116fcc6032",
+   "v1_start": "2026-11-05T22:15:26+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/db670dbb-3511-4f80-9eeb-ca116fcc6032.db"
+  },
+  {
+   "session_id": "df37b759-31c1-4d4f-ac2e-35be9828b096",
+   "v1_start": "2026-11-21T04:36:14+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/df37b759-31c1-4d4f-ac2e-35be9828b096.db"
+  },
+  {
+   "session_id": "df62c0bc-05df-4269-b4ba-cf78ca3d3ea3",
+   "v1_start": "2026-11-06T09:51:30+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/df62c0bc-05df-4269-b4ba-cf78ca3d3ea3.db"
+  },
+  {
+   "session_id": "e0a2f1c4-e1a7-42c5-bd96-6d591c8a11aa",
+   "v1_start": "2026-11-20T18:06:24+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/e0a2f1c4-e1a7-42c5-bd96-6d591c8a11aa.db"
+  },
+  {
+   "session_id": "e381bc4c-6a47-4a32-8753-3bf3ecb6a666",
+   "v1_start": "2026-11-16T16:50:03+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/e381bc4c-6a47-4a32-8753-3bf3ecb6a666.db"
+  },
+  {
+   "session_id": "e3a6f5a6-492c-4bf2-92b5-89f73230eaf7",
+   "v1_start": "2026-11-21T09:30:40+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/e3a6f5a6-492c-4bf2-92b5-89f73230eaf7.db"
+  },
+  {
+   "session_id": "e6c1b9b9-47fc-4c0e-a100-074c07aeb186",
+   "v1_start": "2026-11-03T23:35:44+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/e6c1b9b9-47fc-4c0e-a100-074c07aeb186.db"
+  },
+  {
+   "session_id": "e85791fd-4de0-4665-9a1f-ec769a671fd8",
+   "v1_start": "2026-11-25T03:28:17+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/e85791fd-4de0-4665-9a1f-ec769a671fd8.db"
+  },
+  {
+   "session_id": "e85edd80-3c6c-4afc-b409-2ef208af6888",
+   "v1_start": "2026-11-21T05:56:34+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/e85edd80-3c6c-4afc-b409-2ef208af6888.db"
+  },
+  {
+   "session_id": "e9e3bd28-010e-4d57-9d5f-46a4e28e1a74",
+   "v1_start": "2026-11-22T05:53:38+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/e9e3bd28-010e-4d57-9d5f-46a4e28e1a74.db"
+  },
+  {
+   "session_id": "e9f72665-e661-4b74-b0a7-110ca13e2ab7",
+   "v1_start": "2026-11-08T12:03:10.676439+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/e9f72665-e661-4b74-b0a7-110ca13e2ab7.db"
+  },
+  {
+   "session_id": "eaf2d86f-9f69-4609-8c97-ab22b69d582e",
+   "v1_start": "2026-11-22T06:29:24+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/eaf2d86f-9f69-4609-8c97-ab22b69d582e.db"
+  },
+  {
+   "session_id": "ec571cb1-78fc-475b-9aaf-81006c4238fd",
+   "v1_start": "2026-11-21T03:36:57+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/ec571cb1-78fc-475b-9aaf-81006c4238fd.db"
+  },
+  {
+   "session_id": "ed7ca307-02ee-4c73-819c-6a1af38af0fd",
+   "v1_start": "2026-11-20T22:11:49+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/ed7ca307-02ee-4c73-819c-6a1af38af0fd.db"
+  },
+  {
+   "session_id": "f0918d1e-42a0-48c2-8067-2d7875f651de",
+   "v1_start": "2026-10-31T09:55:56+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/f0918d1e-42a0-48c2-8067-2d7875f651de.db"
+  },
+  {
+   "session_id": "f0d951b3-89f9-49b9-b955-698adb8c5178",
+   "v1_start": "2026-11-21T00:03:33+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/f0d951b3-89f9-49b9-b955-698adb8c5178.db"
+  },
+  {
+   "session_id": "f0ee4d0c-0ca6-496f-ba7d-96fe44b35196",
+   "v1_start": "2026-11-22T05:34:07.779000+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/f0ee4d0c-0ca6-496f-ba7d-96fe44b35196.db"
+  },
+  {
+   "session_id": "f153ce69-a21f-43e1-9d27-7f5f05e8d1fc",
+   "v1_start": "2026-11-03T00:03:06+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/f153ce69-a21f-43e1-9d27-7f5f05e8d1fc.db"
+  },
+  {
+   "session_id": "f3323a09-ccfe-43c8-9cbc-e82b67000a12",
+   "v1_start": "2026-11-21T19:37:38+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/f3323a09-ccfe-43c8-9cbc-e82b67000a12.db"
+  },
+  {
+   "session_id": "f42c2a1b-d0f2-434f-b66f-bf47fe02d164",
+   "v1_start": "2026-11-04T08:00:41+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/f42c2a1b-d0f2-434f-b66f-bf47fe02d164.db"
+  },
+  {
+   "session_id": "f4a6da4d-dbab-4246-b47d-59b550a77787",
+   "v1_start": "2026-11-21T00:02:13+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/f4a6da4d-dbab-4246-b47d-59b550a77787.db"
+  },
+  {
+   "session_id": "f56cdf6e-3d38-45fb-8367-0cdf879da51d",
+   "v1_start": "2026-11-03T00:03:07+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/f56cdf6e-3d38-45fb-8367-0cdf879da51d.db"
+  },
+  {
+   "session_id": "f5d6ce0a-b867-4076-b33c-08c3a005ba9c",
+   "v1_start": "2026-11-21T12:37:42+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/f5d6ce0a-b867-4076-b33c-08c3a005ba9c.db"
+  },
+  {
+   "session_id": "f6a470fd-8475-4f10-84fe-1a0669361f98",
+   "v1_start": "2026-11-20T19:35:40+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/f6a470fd-8475-4f10-84fe-1a0669361f98.db"
+  },
+  {
+   "session_id": "f77fe605-9b39-42a9-a30a-ff94903d8685",
+   "v1_start": "2026-11-20T16:49:04+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/f77fe605-9b39-42a9-a30a-ff94903d8685.db"
+  },
+  {
+   "session_id": "f97f7f1f-f48b-41b8-8566-4820559a5d91",
+   "v1_start": "2026-11-21T07:08:25+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/f97f7f1f-f48b-41b8-8566-4820559a5d91.db"
+  },
+  {
+   "session_id": "fa2f95cb-607f-406a-9e9c-bd5d65f72af6",
+   "v1_start": "2026-11-01T16:08:22+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/fa2f95cb-607f-406a-9e9c-bd5d65f72af6.db"
+  },
+  {
+   "session_id": "faa64d01-9912-4549-a9e2-94dc9a01bd25",
+   "v1_start": "2026-11-20T16:48:55+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/faa64d01-9912-4549-a9e2-94dc9a01bd25.db"
+  },
+  {
+   "session_id": "fbbf4158-a7c4-44e8-a622-3b50b1635bec",
+   "v1_start": "2026-11-23T06:36:23+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/fbbf4158-a7c4-44e8-a622-3b50b1635bec.db"
+  },
+  {
+   "session_id": "fc345945-1fc5-47f4-98e7-931f0baab623",
+   "v1_start": "2026-11-26T21:27:06+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/fc345945-1fc5-47f4-98e7-931f0baab623.db"
+  },
+  {
+   "session_id": "fd37bf37-eee3-498b-9176-03dc3d75d231",
+   "v1_start": "2026-10-30T10:11:27+00:00",
+   "v1_path": "/home/czakian/.gemini/antigravity-cli/conversations/fd37bf37-eee3-498b-9176-03dc3d75d231.db"
+  }
+ ]
+}

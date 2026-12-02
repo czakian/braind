@@ -1,0 +1,6 @@
+{
+ "id": "T04",
+ "slug": "csv-sum",
+ "stratum": "write_no_directive",
+ "family": "implement"
+}

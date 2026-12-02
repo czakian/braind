@@ -1,0 +1,1 @@
+Fix days_between in dates.py: it disagrees with a calendar across month boundaries. The specification is in README.md. Make the code satisfy it and run any tests present before you finish. You may learn durable findings into plan/braind-hooks if this work produces any.

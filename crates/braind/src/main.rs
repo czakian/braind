@@ -27,14 +27,16 @@ USAGE:
   braind connect                      a stdio MCP server relayed to the running daemon, for
                                       clients without a headersHelper (codex, agy)
   braind shim [--harness <name>] [--model <name>] [--harness-session <id>] [--persona <label>]
+              [--parent-agent-id <id>] [--subscribe <spec>[,<spec>...]]
                                       a stdio MCP server relayed to the running daemon over
-                                      gRPC ([grpc] listener; needs a --features grpc build)
+                                      gRPC ([grpc] listener; needs a --features grpc build);
+                                      holds the Session stream for bus digest delivery
   braind help | --version
 
 ENVIRONMENT:
   BRAIND_HOME   the home (default ~/.braind): brains/, catalog, config.toml, token
   BRAIND_SHIM_HARNESS / BRAIND_SHIM_MODEL / BRAIND_SHIM_HARNESS_SESSION / BRAIND_SHIM_PERSONA /
-  BRAIND_SHIM_CWD
+  BRAIND_SHIM_CWD / BRAIND_SHIM_PARENT_AGENT_ID / BRAIND_SHIM_SUBSCRIPTIONS (comma-separated)
                 shim agent-registration labels (flags win over the environment)
 ";
 
@@ -426,6 +428,8 @@ async fn shim(home: PathBuf, mut args: Args) {
     let model = args.value("--model");
     let harness_session = args.value("--harness-session");
     let persona = args.value("--persona");
+    let parent_agent_id = args.value("--parent-agent-id");
+    let subscribe = args.value("--subscribe");
     let extra = args.positional();
     if !extra.is_empty() {
         die(format!("unexpected arguments {extra:?}"));
@@ -449,10 +453,23 @@ async fn shim(home: PathBuf, mut args: Args) {
     if persona.is_some() {
         labels.persona = persona;
     }
+    if parent_agent_id.is_some() {
+        labels.parent_agent_id = parent_agent_id;
+    }
+    if let Some(specs) = subscribe {
+        labels.subscriptions = specs
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
     // T2c: claim the (parent, slot) relaunch key (item 20, shared
     // with `connect`) so a relaunched shim resumes its own session.
-    let mut client =
-        braind::shim::ShimClient::for_shim(&home, target, labels).unwrap_or_else(|e| die(e));
+    // T3c: the local stream buffer mirrors the dialed daemon's
+    // configured session buffer.
+    let mut client = braind::shim::ShimClient::for_shim(&home, target, labels)
+        .unwrap_or_else(|e| die(e))
+        .with_stream_buffer_cap(config.grpc.session_buffer_events);
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     braind::shim::shim(&mut client, stdin, tokio::io::stdout())
         .await

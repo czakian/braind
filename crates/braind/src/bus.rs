@@ -476,6 +476,11 @@ impl InboxState {
 pub struct InboxItem {
     pub event_id: String,
     pub class: EventClass,
+    /// The subscription-namespace tag, projected exactly as the
+    /// stream's [`BusEvent::tag`] ([`project_tag`]) so the daemon
+    /// envelope digest and the shim's stream digest render the same
+    /// line for the same event (item 33).
+    pub tag: String,
     /// The event's writer agent_id, when it carries one.
     pub from: Option<String>,
     /// `<local brain>:events:<event_id>` — the payload path.
@@ -520,6 +525,189 @@ impl InboxDigest {
     pub fn is_empty(&self) -> bool {
         self.counts.is_empty() && self.items.is_empty()
     }
+}
+
+// ── T3c (item 33): the ONE rendered digest text ──────────────────────────
+//
+// Every surface that shows an unacked digest renders through here:
+// the daemon stamps `render_inbox_digest` into the gRPC terminal
+// envelope, the shim prefers that string verbatim for its
+// `content[1]`, and the shim's stream fallback (daemon/skew or
+// envelope-absent paths) renders its buffered frames through the
+// same line format. One definition, so a native client, the shim
+// and the legacy /mcp path (T3d) can never disagree about what an
+// event line says. An empty render is the absent-digest contract
+// (empty string; callers emit no envelope field content and no
+// `content[1]`). Rendering is presentation only: it never acks,
+// never marks sent, never advances a cursor.
+
+/// The stable, machine-findable header every rendered digest
+/// starts with: `braind-digest: <n> unacked (…)`.
+pub const DIGEST_HEADER_PREFIX: &str = "braind-digest:";
+
+/// One event's line: class, namespace tag, stable id, the
+/// followable payload ref, and the bounded preview on ONE physical
+/// line (preview newlines collapse — the full body rides the ref,
+/// never the digest).
+fn digest_event_line(
+    class: EventClass,
+    tag: &str,
+    event_id: &str,
+    follow_ref: &str,
+    preview: &EventPreview,
+) -> String {
+    let flat = preview.text().replace(['\r', '\n'], " ");
+    let elision = if preview.truncated() {
+        " [preview truncated; follow the ref]"
+    } else {
+        ""
+    };
+    format!(
+        "- {} tag={} event_id={} ref={} preview={flat:?}{elision}",
+        class.as_str(),
+        tag,
+        event_id,
+        follow_ref,
+    )
+}
+
+fn counts_suffix(counts: &[(EventClass, u64)]) -> String {
+    if counts.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = counts
+        .iter()
+        .map(|(c, n)| format!("{}={n}", c.as_str()))
+        .collect();
+    format!(" ({})", parts.join(" "))
+}
+
+/// Render the daemon inbox digest (the terminal-envelope string).
+/// Total in the header is the complete unacked count (the counts
+/// sum), even when `items` is the bounded top-N; `truncated` then
+/// says more exist beyond the lines shown.
+pub fn render_inbox_digest(digest: &InboxDigest) -> String {
+    if digest.is_empty() {
+        return String::new();
+    }
+    let total: u64 = digest.counts().iter().map(|(_, n)| *n).sum();
+    let mut out = format!(
+        "{DIGEST_HEADER_PREFIX} {total} unacked{}",
+        counts_suffix(digest.counts())
+    );
+    for item in digest.items() {
+        out.push('\n');
+        out.push_str(&digest_event_line(
+            item.class,
+            &item.tag,
+            &item.event_id,
+            &item.follow_ref,
+            &item.preview,
+        ));
+    }
+    if digest.truncated() {
+        out.push_str(
+            "\n[braind-digest] truncated: more unacked events exist; pull the inbox for the rest",
+        );
+    }
+    out
+}
+
+/// The loud resync line: a cursor the daemon could no longer honor
+/// is never a silent gap on any surface.
+fn resync_line(reason: &str) -> String {
+    format!(
+        "[braind-digest] RESYNC REQUIRED: {reason} — replay restarted from the daemon \
+         checkpoint; pull the inbox, do not assume an empty gap"
+    )
+}
+
+/// The stream-only notices (resync reasons, refused-ack errors,
+/// daemon coalesce-gap digests) as loud lines appended after an
+/// envelope digest, or heading a stream-rendered one. Empty when
+/// there is nothing to say.
+pub fn render_stream_notices(
+    gaps: &[BusDigest],
+    resync_reasons: &[String],
+    errors: &[String],
+) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for reason in resync_reasons {
+        lines.push(resync_line(reason));
+    }
+    for err in errors {
+        lines.push(format!("[braind-digest] stream error: {err}"));
+    }
+    for gap in gaps {
+        let dropped: u64 = gap.counts().iter().map(|(_, n)| *n).sum();
+        lines.push(format!(
+            "[braind-digest] the daemon coalesced {dropped} oldest event(s) off this \
+             stream{} (ids: {}); they remain in the inbox and redeliver on reconnect",
+            counts_suffix(gap.counts()),
+            gap.oldest_unacked_event_ids().join(" ")
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Render the shim's buffered stream state when no daemon envelope
+/// digest rode the reply (skew/fallback — the same header and event
+/// lines as [`render_inbox_digest`], counts computed from the
+/// buffer, then stream notices and local-buffer evictions).
+/// Events stay in the buffer after rendering: showing is not acking.
+pub fn render_stream_digest(
+    events: &[BusEvent],
+    gaps: &[BusDigest],
+    resync_reasons: &[String],
+    errors: &[String],
+    evicted: usize,
+) -> String {
+    let notices = render_stream_notices(gaps, resync_reasons, errors);
+    if events.is_empty() {
+        if notices.is_empty() && evicted == 0 {
+            return String::new();
+        }
+        if notices.is_empty() {
+            return format!(
+                "{DIGEST_HEADER_PREFIX} 0 shown; {evicted} buffered event(s) evicted \
+                 locally — pull the inbox"
+            );
+        }
+        return format!("{DIGEST_HEADER_PREFIX} stream notices\n{notices}");
+    }
+    let counts: Vec<(EventClass, u64)> = EventClass::ALL
+        .iter()
+        .filter_map(|class| {
+            let n = events.iter().filter(|e| e.class == *class).count() as u64;
+            (n > 0).then_some((*class, n))
+        })
+        .collect();
+    let mut out = format!(
+        "{DIGEST_HEADER_PREFIX} {} unacked{}",
+        events.len(),
+        counts_suffix(&counts)
+    );
+    for ev in events {
+        out.push('\n');
+        out.push_str(&digest_event_line(
+            ev.class,
+            &ev.tag,
+            &ev.event_id,
+            &ev.follow_ref,
+            &ev.preview,
+        ));
+    }
+    if !notices.is_empty() {
+        out.push('\n');
+        out.push_str(&notices);
+    }
+    if evicted > 0 {
+        out.push_str(&format!(
+            "\n[braind-digest] {evicted} oldest buffered event(s) evicted locally; \
+             they remain in the inbox"
+        ));
+    }
+    out
 }
 
 /// Per-session volatile delivery evidence: what `subscribe` /
@@ -719,6 +907,7 @@ fn inbox_item(
     Ok(InboxItem {
         event_id: ev.event.event_id.clone(),
         class: daemon_class(ev.event.class),
+        tag: project_tag(local.as_str(), &ev.event.tags),
         from: ev.event.agent_id.clone(),
         follow_ref: format!("{local}:events:{}", ev.event.event_id),
         item_ref: ev.event.item_id.map(|id| format!("{local}:items:{id}")),
@@ -2049,6 +2238,78 @@ mod tests {
             BusDigest::new(vec![(EventClass::Chat, 1)], vec![String::new()], false),
             Err(BusError::InvalidDigest(_))
         ));
+    }
+
+    // T3c: the rendered digest text — one definition for envelope,
+    // shim content[1] and the stream fallback. Empty renders empty
+    // (absent contract); one event renders header + one line
+    // naming class/tag/event_id/ref through BOTH entry points.
+    #[test]
+    fn rendered_digest_empty_is_absent_and_lines_match_across_surfaces() {
+        let empty = InboxDigest {
+            counts: Vec::new(),
+            items: Vec::new(),
+            truncated: false,
+        };
+        assert_eq!(render_inbox_digest(&empty), "");
+        assert_eq!(render_stream_digest(&[], &[], &[], &[], 0), "");
+
+        let preview = EventPreview::new("two\nlines");
+        let inbox = InboxDigest {
+            counts: vec![(EventClass::Blocker, 1)],
+            items: vec![InboxItem {
+                event_id: "e9".into(),
+                class: EventClass::Blocker,
+                tag: "space/topic".into(),
+                from: Some("writer".into()),
+                follow_ref: "space:events:e9".into(),
+                item_ref: None,
+                preview: preview.clone(),
+                state: InboxState::Unread,
+                at: "2026-11-27T00:00:00Z".into(),
+            }],
+            truncated: false,
+        };
+        let from_inbox = render_inbox_digest(&inbox);
+        let from_stream = render_stream_digest(
+            &[BusEvent {
+                event_id: "e9".into(),
+                class: EventClass::Blocker,
+                tag: "space/topic".into(),
+                preview,
+                follow_ref: "space:events:e9".into(),
+                at: "2026-11-27T00:00:00Z".into(),
+            }],
+            &[],
+            &[],
+            &[],
+            0,
+        );
+        assert_eq!(from_inbox, from_stream, "one digest definition");
+        assert!(
+            from_inbox.starts_with("braind-digest: 1 unacked (blocker=1)"),
+            "{from_inbox}"
+        );
+        let line = from_inbox.lines().nth(1).unwrap();
+        for needle in [
+            "blocker",
+            "tag=space/topic",
+            "event_id=e9",
+            "ref=space:events:e9",
+        ] {
+            assert!(line.contains(needle), "line names {needle}: {line}");
+        }
+        assert_eq!(from_inbox.lines().count(), 2, "preview stays one line");
+
+        // Truncation and resync are loud lines, never a silent gap.
+        let mut truncated = inbox.clone();
+        truncated.truncated = true;
+        assert!(render_inbox_digest(&truncated).contains("truncated"));
+        let notices = render_stream_notices(&[], &["cursor pre-window".into()], &[]);
+        assert!(
+            notices.contains("RESYNC REQUIRED: cursor pre-window"),
+            "{notices}"
+        );
     }
 
     // Turn-2 finding 1: an ABSENT cursor replays from the start,

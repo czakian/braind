@@ -27,9 +27,10 @@ message TerminalEnvelope {
   // {"error": ...} with is_error true, mirroring MCP isError;
   // transport failures are gRPC statuses instead.
   bool is_error = 1;
-  // Bus piggyback fields (plan/braind-next bus contract T2). In T1 the
-  // bus is not lit: the envelope is present on every terminal chunk
-  // with these fields empty; empty digest means absent.
+  // Bus piggyback fields (plan/braind-next bus contract T2). Lit by
+  // T3c (item 33): the session's registered agent_id and the rendered
+  // unacked digest (one definition, bus::render_inbox_digest); empty
+  // means absent. They ride only here, never in result_json.
   string agent_id = 2;
   string digest = 3;
   // Reassembled result_json length; a mismatch is no result.

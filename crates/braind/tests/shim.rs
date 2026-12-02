@@ -44,6 +44,8 @@ mod grpc_tests {
             harness_session: Some("hs-shim-1".into()),
             cwd: Some("/repo/shim-test".into()),
             persona: Some("personas:01SHIMTEST".into()),
+            parent_agent_id: None,
+            subscriptions: Vec::new(),
         }
     }
 

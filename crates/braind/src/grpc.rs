@@ -254,13 +254,36 @@ pub async fn connect(addr: &str) -> Result<Client, tonic::transport::Error> {
         .max_encoding_message_size(MAX_MESSAGE_BYTES))
 }
 
-/// The terminal envelope for one reply (bus fields empty in T1 — the
-/// bus is not lit).
+/// The terminal envelope for one reply with no bus piggyback
+/// (agent/digest frozen-empty: no agent on the session and no
+/// unacked digest — or the pure chunking tests).
 fn terminal_envelope(is_error: bool, total_bytes: u64, request_id: &str) -> TerminalEnvelope {
+    terminal_envelope_bus(
+        is_error,
+        total_bytes,
+        request_id,
+        String::new(),
+        String::new(),
+    )
+}
+
+/// The terminal envelope with its T3c bus fields (item 33): the
+/// session's registered `agent_id` (empty for a legacy session) and
+/// the rendered unacked digest — the SAME string the shim would
+/// compute ([`crate::bus::render_inbox_digest`]), empty meaning
+/// absent. Both ride only the envelope, never the reassembled
+/// `result_json`, so `content[0]`-style invariants are untouched.
+fn terminal_envelope_bus(
+    is_error: bool,
+    total_bytes: u64,
+    request_id: &str,
+    agent_id: String,
+    digest: String,
+) -> TerminalEnvelope {
     TerminalEnvelope {
         is_error,
-        agent_id: String::new(),
-        digest: String::new(),
+        agent_id,
+        digest,
         total_bytes,
         request_id: request_id.to_string(),
     }
@@ -311,10 +334,12 @@ fn chunk_iter<D: AsRef<[u8]>>(
     data: D,
     frame_budget: usize,
     ceiling: usize,
-    is_error: bool,
-    request_id: &str,
+    terminal: TerminalEnvelope,
 ) -> ChunkIter<D> {
-    let terminal = terminal_envelope(is_error, data.as_ref().len() as u64, request_id);
+    // The caller-built terminal prices the framing headroom at its
+    // EXACT encoded length — request_id, agent_id and the rendered
+    // digest included — so the terminal chunk provably fits.
+    debug_assert_eq!(terminal.total_bytes, data.as_ref().len() as u64);
     let data_budget = effective_data_budget(frame_budget.max(1), ceiling, &terminal).max(1);
     ChunkIter {
         data,
@@ -364,8 +389,9 @@ impl<D: AsRef<[u8]>> Iterator for ChunkIter<D> {
 }
 
 /// Split one complete `result_json` into bounded chunks; only the last
-/// carries the terminal envelope (present with its bus fields empty in
-/// T1 — the bus is not lit). Pure: the chunking contract is unit-
+/// carries the terminal envelope (here with frozen-empty bus fields —
+/// the daemon's `BraindService::verb` stamps the session's agent and
+/// digest itself, item 33). Pure: the chunking contract is unit-
 /// testable without a socket. The server streams the same iterator
 /// lazily instead of collecting it (see `BraindService::verb`).
 pub fn chunk_result(
@@ -378,8 +404,7 @@ pub fn chunk_result(
         result_json,
         frame_budget,
         MAX_MESSAGE_BYTES,
-        is_error,
-        request_id,
+        terminal_envelope(is_error, result_json.len() as u64, request_id),
     )
     .collect()
 }
@@ -645,14 +670,53 @@ impl BraindService {
                 }
             }
         };
+        // T3c (item 33): stamp the terminal bus fields — the
+        // session's agent and its rendered unacked digest, computed
+        // AFTER the dispatch settles so both a fresh result and a
+        // receipt replay carry TODAY's inbox (the stored receipt
+        // holds `result_json` only; the digest is envelope, never
+        // result bytes). A session that can have no inbox — no
+        // subscriptions and no registered agent — skips the scan and
+        // keeps the frozen empties. A digest FAILURE (today: an
+        // unusable stored cursor, i.e. a resync the Session stream
+        // surfaces loudly) never fails the verb: it logs, and the
+        // digest stays absent rather than wrong.
+        let session = self.app.session(&req.session_id);
+        let agent_id = session.agent_id.clone().unwrap_or_default();
+        let digest = if session.subscriptions.is_empty() && session.agent_id.is_none() {
+            String::new()
+        } else {
+            match self.app.digest(&req.session_id).await {
+                Ok(d) => crate::bus::render_inbox_digest(&d),
+                Err(e) => {
+                    tracing::warn!(
+                        session = %req.session_id, verb = name, error = %e,
+                        "terminal digest unavailable; envelope ships without it"
+                    );
+                    String::new()
+                }
+            }
+        };
+        let terminal = terminal_envelope_bus(
+            is_error,
+            result_json.len() as u64,
+            &req.request_id,
+            agent_id,
+            digest,
+        );
+        if effective_data_budget(self.frame_budget, MAX_MESSAGE_BYTES, &terminal) == 0 {
+            return Err(Status::internal(
+                "terminal envelope (digest included) exceeds the message ceiling; \
+                 result withheld rather than streamed unencodably",
+            ));
+        }
         // Stream lazily from the one serialized result: chunks are
         // sliced as tonic polls, never collected up front.
         let iter = chunk_iter(
             result_json.into_bytes(),
             self.frame_budget,
             MAX_MESSAGE_BYTES,
-            is_error,
-            &req.request_id,
+            terminal,
         );
         Ok(Response::new(
             Box::pin(tokio_stream::iter(iter.map(Ok))) as ReplyStream
@@ -831,7 +895,12 @@ mod tests {
         let ceiling = 2048;
         let request_id = "r".repeat(200);
         let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
-        let iter = chunk_iter(&data, 100_000, ceiling, true, &request_id);
+        let iter = chunk_iter(
+            &data,
+            100_000,
+            ceiling,
+            terminal_envelope(true, data.len() as u64, &request_id),
+        );
         let effective = iter.data_budget;
         let chunks: Vec<ReplyChunk> = iter.collect();
         assert!(chunks.len() > 2);
@@ -882,7 +951,12 @@ mod tests {
     #[test]
     fn chunk_iter_is_lazy() {
         let data = vec![b'x'; 10_000];
-        let mut iter = chunk_iter(data, 1, MAX_MESSAGE_BYTES, false, "lazy");
+        let mut iter = chunk_iter(
+            data,
+            1,
+            MAX_MESSAGE_BYTES,
+            terminal_envelope(false, 10_000, "lazy"),
+        );
         for seq in 0..3u64 {
             let chunk = iter.next().unwrap();
             assert_eq!(chunk.seq, seq);

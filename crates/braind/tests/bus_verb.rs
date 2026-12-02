@@ -1,0 +1,597 @@
+//! M1 (plan/braind-next item 40): the ratified 12th verb `bus` —
+//! publish (chat only) / inbox / ack / read_ack / digest over the
+//! E5 daemon API, exercised through all three call paths that share
+//! `tools::dispatch`: direct dispatch, real MCP-HTTP, and the real
+//! gRPC `Bus` RPC. request_id dedupe consumes the T2b durable
+//! receipts (one event per logical publish, any transport).
+#![cfg(feature = "grpc")]
+
+use std::sync::Arc;
+
+use brain_core::BrainName;
+use brain_embed::hash_embed::HashEmbedder;
+use brain_store::partition::PartitionKind;
+use brain_store::BraindHome;
+use braind::config::Config;
+use braind::grpc::{collect, connect, serve_with, Client, Request, VerbRequest};
+use braind::state::AppState;
+use braind::tools;
+use serde_json::{json, Value};
+
+const BUDGET: usize = 512;
+const HTTP_TOKEN: &str = "bus-verb-token";
+
+fn test_state(home: &std::path::Path) -> Arc<AppState> {
+    let embedder = Arc::new(HashEmbedder::new(64));
+    let mut config = Config::default();
+    config.origin.user = Some("tester".into());
+    config.origin.host = Some("testhost".into());
+    config.bus.burst = 1_000_000;
+    config.bus.rate_per_min = 1_000_000;
+    AppState::open(BraindHome::new(home), config, embedder.clone(), embedder).unwrap()
+}
+
+struct Servers {
+    client: Client,
+    http_addr: std::net::SocketAddr,
+}
+
+async fn serve(state: Arc<AppState>) -> Servers {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serve_state = state.clone();
+    tokio::spawn(async move { serve_with(serve_state, listener, BUDGET).await.unwrap() });
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_router = braind::mcp::router(state, HTTP_TOKEN.to_string());
+    tokio::spawn(async move {
+        axum::serve(http_listener, http_router).await.unwrap();
+    });
+    let client = connect(&format!("http://{addr}")).await.unwrap();
+    Servers { client, http_addr }
+}
+
+async fn dispatch(state: &AppState, session: &str, tool: &str, args: Value) -> Value {
+    tools::dispatch(state, session, tool, args)
+        .await
+        .unwrap_or_else(|e| panic!("dispatch {tool} refused: {e}"))
+}
+
+async fn dispatch_err(state: &AppState, session: &str, tool: &str, args: Value) -> String {
+    tools::dispatch(state, session, tool, args)
+        .await
+        .map(|v| panic!("dispatch {tool} should refuse, got {v}"))
+        .unwrap_err()
+        .to_string()
+}
+
+fn unique_request_id(verb: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!(
+        "m1-{verb}-{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    )
+}
+
+/// One verb over real gRPC; returns (body, is_error).
+async fn grpc_call(client: &mut Client, session: &str, verb: &str, args: Value) -> (Value, bool) {
+    let req = Request::new(VerbRequest {
+        session_id: session.to_string(),
+        args_json: args.to_string(),
+        request_id: unique_request_id(verb),
+    });
+    let resp = match verb {
+        "attach" => client.attach(req).await,
+        "bus" => client.bus(req).await,
+        other => panic!("test bug: no grpc helper for {other}"),
+    }
+    .unwrap_or_else(|s| panic!("{verb} transport error: {s}"));
+    let (bytes, terminal) = collect(resp.into_inner())
+        .await
+        .unwrap_or_else(|s| panic!("{verb} collect: {s}"));
+    // The bus envelope stays unlit in M1 (items 30/33/37 own it).
+    assert_eq!(terminal.digest, "", "{verb}: terminal digest stays empty");
+    (serde_json::from_slice(&bytes).unwrap(), terminal.is_error)
+}
+
+async fn grpc_ok(client: &mut Client, session: &str, verb: &str, args: Value) -> Value {
+    let (body, is_error) = grpc_call(client, session, verb, args).await;
+    assert!(!is_error, "{verb} refused over gRPC: {body}");
+    body
+}
+
+/// One verb over the real `/mcp` HTTP socket; returns (body, isError).
+async fn mcp_call(
+    http_addr: std::net::SocketAddr,
+    session: &str,
+    tool: &str,
+    args: Value,
+) -> (Value, bool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let payload = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": { "name": tool, "arguments": args } })
+    .to_string();
+    let mut sock = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nhost: {http_addr}\r\ncontent-type: application/json\r\n\
+         authorization: Bearer {HTTP_TOKEN}\r\nmcp-session-id: {session}\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).await.unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response must have a header block");
+    let resp: Value = serde_json::from_slice(&raw[split + 4..]).unwrap();
+    let text = resp
+        .pointer("/result/content/0/text")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("{tool} MCP result shape: {resp}"));
+    let is_error = resp
+        .pointer("/result/isError")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    (serde_json::from_str(text).unwrap(), is_error)
+}
+
+async fn mcp_ok(http_addr: std::net::SocketAddr, session: &str, tool: &str, args: Value) -> Value {
+    let (body, is_error) = mcp_call(http_addr, session, tool, args).await;
+    assert!(!is_error, "{tool} refused over MCP-HTTP: {body}");
+    body
+}
+
+/// Registered attach (R3): returns the daemon-assigned agent_id.
+async fn register(state: &AppState, session: &str, brains: &[&str], subs: &[&str]) -> String {
+    let out = dispatch(
+        state,
+        session,
+        "attach",
+        json!({
+            "brains": brains,
+            "create": true,
+            "agent": { "harness": "muse", "subscriptions": subs }
+        }),
+    )
+    .await;
+    out["agent"]["agent_id"].as_str().unwrap().to_string()
+}
+
+fn publish_args(body: &str) -> Value {
+    json!({ "op": "publish", "brain": "room", "class": "chat", "body": body })
+}
+
+fn event_id_of(reference: &str) -> &str {
+    reference
+        .strip_prefix("room:events:")
+        .unwrap_or_else(|| panic!("ref shape: {reference}"))
+}
+
+/// (a) Chat round-trips dispatch + gRPC + MCP-HTTP between two
+/// sessions (B subscribed via R3 attach): publish -> inbox ->
+/// read_ack (cursor still) -> ack (cursor moves) -> digest empty.
+#[tokio::test]
+async fn m1_chat_round_trip_both_transports_two_sessions() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let mut srv = serve(st.clone()).await;
+    let (a, b) = ("sess-a", "sess-b");
+    let agent_a = register(&st, a, &["room"], &["room"]).await;
+    register(&st, b, &["room"], &["room"]).await;
+
+    // Publish via direct dispatch.
+    let published = dispatch(&st, a, "bus", publish_args("hello from A")).await;
+    let reference = published["ref"].as_str().unwrap().to_string();
+    let event_id = event_id_of(&reference).to_string();
+    assert!(
+        event_id.parse::<ulid::Ulid>().is_ok(),
+        "event ref carries a ULID: {reference}"
+    );
+
+    // The full body is followable through the ordinary think path.
+    let followed = dispatch(&st, b, "think", json!({ "ref": reference })).await;
+    assert!(
+        followed.to_string().contains("hello from A"),
+        "follow yields the body: {followed}"
+    );
+
+    // Ack before any inbox handoff refuses (nothing was sent yet).
+    let err = dispatch_err(
+        &st,
+        b,
+        "bus",
+        json!({ "op": "ack", "event_ids": [event_id] }),
+    )
+    .await;
+    assert!(err.contains("not yet sent"), "ack-before-inbox: {err}");
+
+    // B's inbox via dispatch: one unread chat from A.
+    let page = dispatch(&st, b, "bus", json!({ "op": "inbox" })).await;
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{page}");
+    assert_eq!(items[0]["ref"], json!(reference));
+    assert_eq!(items[0]["event_id"], json!(event_id));
+    assert_eq!(items[0]["class"], "chat");
+    assert_eq!(items[0]["from"], json!(agent_a));
+    assert_eq!(items[0]["preview"], "hello from A");
+    assert_eq!(items[0]["preview_truncated"], false);
+    assert_eq!(items[0]["state"], "unread");
+    assert_eq!(items[0]["item_ref"], Value::Null);
+
+    // read_ack over real MCP-HTTP; the cursor must NOT move.
+    let read = mcp_ok(
+        srv.http_addr,
+        b,
+        "bus",
+        json!({ "op": "read_ack", "event_ids": [event_id] }),
+    )
+    .await;
+    assert_eq!(read["events"][0]["event_id"], json!(event_id));
+    assert_eq!(read["events"][0]["ref"], json!(reference));
+    let page = dispatch(&st, b, "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1, "still unacked");
+    assert_eq!(page["items"][0]["state"], "read");
+
+    // Digest counts it while unacked.
+    let digest = dispatch(&st, b, "bus", json!({ "op": "digest" })).await;
+    assert_eq!(digest["counts"]["chat"], 1, "{digest}");
+    assert_eq!(digest["truncated"], false);
+    assert_eq!(digest["items"][0]["event_id"], json!(event_id));
+
+    // Ack over the real gRPC Bus RPC; inbox over gRPC is then empty.
+    let acked = grpc_ok(
+        &mut srv.client,
+        b,
+        "bus",
+        json!({ "op": "ack", "event_ids": [event_id] }),
+    )
+    .await;
+    assert_eq!(acked["acked"], json!([event_id]));
+    let page = grpc_ok(&mut srv.client, b, "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 0, "{page}");
+    let digest = grpc_ok(&mut srv.client, b, "bus", json!({ "op": "digest" })).await;
+    assert_eq!(digest["counts"], json!({}), "empty digest: {digest}");
+    assert_eq!(digest["items"].as_array().unwrap().len(), 0);
+
+    // Publish over gRPC and over MCP-HTTP; B pulls both, acks both.
+    let p2 = grpc_ok(&mut srv.client, a, "bus", publish_args("second over grpc")).await;
+    let p3 = mcp_ok(srv.http_addr, a, "bus", publish_args("third over mcp")).await;
+    let page = mcp_ok(srv.http_addr, b, "bus", json!({ "op": "inbox" })).await;
+    let refs: Vec<&str> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["ref"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        refs,
+        [p2["ref"].as_str().unwrap(), p3["ref"].as_str().unwrap()],
+        "{page}"
+    );
+    let ids: Vec<Value> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["event_id"].clone())
+        .collect();
+    dispatch(&st, b, "bus", json!({ "op": "ack", "event_ids": ids })).await;
+    let page = dispatch(&st, b, "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 0);
+}
+
+/// (a′) Tag routing through the verb: a session attached to the
+/// source brain but subscribed only to a topic sees tagged events.
+#[tokio::test]
+async fn m1_tag_subscription_routes_through_verb() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a", &["room"], &["room"]).await;
+    register(&st, "sess-c", &["room"], &["topic/"]).await;
+
+    dispatch(
+        &st,
+        "sess-a",
+        "bus",
+        json!({ "op": "publish", "brain": "room", "class": "chat",
+                "body": "untagged" }),
+    )
+    .await;
+    let tagged = dispatch(
+        &st,
+        "sess-a",
+        "bus",
+        json!({ "op": "publish", "brain": "room", "class": "chat",
+                "body": "tagged one", "tags": ["topic/x"] }),
+    )
+    .await;
+    let page = dispatch(&st, "sess-c", "bus", json!({ "op": "inbox" })).await;
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "topic subscription only: {page}");
+    assert_eq!(items[0]["ref"], tagged["ref"]);
+}
+
+/// (b) request_id retry = ONE event, via the T2b receipts: same id
+/// + same payload replays the original ref on every transport;
+/// same id + different payload refuses.
+#[tokio::test]
+async fn m1_request_id_retry_is_one_event_via_receipts() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let mut srv = serve(st.clone()).await;
+    let s = "sess-retry";
+    register(&st, s, &["room"], &["room"]).await;
+
+    let args = json!({ "op": "publish", "brain": "room", "class": "chat",
+                       "body": "retry me", "request_id": "m1-retry-1" });
+    let first = dispatch(&st, s, "bus", args.clone()).await;
+    let second = dispatch(&st, s, "bus", args.clone()).await;
+    assert_eq!(first, second, "retry replays the original result");
+    // The same logical publish over gRPC (fresh envelope request_id,
+    // same arg request_id, same session) still replays — receipts.
+    let third = grpc_ok(&mut srv.client, s, "bus", args.clone()).await;
+    assert_eq!(third["ref"], first["ref"]);
+    // And over MCP-HTTP.
+    let (fourth, is_error) = mcp_call(srv.http_addr, s, "bus", args).await;
+    assert!(!is_error, "{fourth}");
+    assert_eq!(fourth["ref"], first["ref"]);
+
+    let page = dispatch(&st, s, "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(
+        page["items"].as_array().unwrap().len(),
+        1,
+        "exactly one event: {page}"
+    );
+
+    let err = dispatch_err(
+        &st,
+        s,
+        "bus",
+        json!({ "op": "publish", "brain": "room", "class": "chat",
+                "body": "different body", "request_id": "m1-retry-1" }),
+    )
+    .await;
+    assert!(err.contains("different payload"), "{err}");
+    let page = dispatch(&st, s, "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1, "still one");
+}
+
+/// (b′) M1 refusals: non-chat classes name their phase, unknown
+/// classes refuse as off-vocabulary, oversize refuses, a bundle
+/// target refuses (space-owned) while its space accepts.
+#[tokio::test]
+async fn m1_publish_refusals_class_bundle_oversize() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let s = "sess-refusals";
+    register(&st, s, &["room"], &["room"]).await;
+
+    let publish =
+        |class: &str| json!({ "op": "publish", "brain": "room", "class": class, "body": "x" });
+    let err = dispatch_err(&st, s, "bus", publish("blocker")).await;
+    assert!(err.contains("M2"), "blocker names M2: {err}");
+    let err = dispatch_err(&st, s, "bus", publish("delegation")).await;
+    assert!(err.contains("M3"), "delegation names M3: {err}");
+    for class in ["owner_question", "completion", "presence_delta"] {
+        let err = dispatch_err(&st, s, "bus", publish(class)).await;
+        assert!(err.contains("chat"), "{class} refused as non-chat: {err}");
+    }
+    let err = dispatch_err(&st, s, "bus", publish("bogus")).await;
+    assert!(err.contains("bogus"), "unknown class: {err}");
+
+    let big = "x".repeat(brain_store::bus::EVENT_BODY_MAX + 1);
+    let err = dispatch_err(
+        &st,
+        s,
+        "bus",
+        json!({ "op": "publish", "brain": "room", "class": "chat", "body": big }),
+    )
+    .await;
+    assert!(!err.is_empty(), "oversize refuses loudly");
+
+    // Missing-required refusals.
+    assert!(dispatch_err(
+        &st,
+        s,
+        "bus",
+        json!({ "op": "publish", "class": "chat", "body": "x" })
+    )
+    .await
+    .contains("brain"));
+    assert!(dispatch_err(
+        &st,
+        s,
+        "bus",
+        json!({ "op": "publish", "brain": "room", "body": "x" })
+    )
+    .await
+    .contains("class"));
+    assert!(
+        dispatch_err(&st, s, "bus", json!({ "op": "ack", "event_ids": [] }))
+            .await
+            .contains("event_ids")
+    );
+    assert!(dispatch_err(&st, s, "bus", json!({ "op": "nope" }))
+        .await
+        .contains("invalid arguments"));
+
+    // Bundle target refuses; its space (and plain brains) accept.
+    st.create_brain_with_kind(
+        &BrainName::parse("plan/space").unwrap(),
+        "space",
+        &PartitionKind::Space,
+    )
+    .await
+    .unwrap();
+    st.create_brain_with_kind(
+        &BrainName::parse("plan/run").unwrap(),
+        "bundle",
+        &PartitionKind::Bundle {
+            space: BrainName::parse("plan/space").unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let err = dispatch_err(
+        &st,
+        s,
+        "bus",
+        json!({ "op": "publish", "brain": "plan/run", "class": "chat", "body": "x" }),
+    )
+    .await;
+    assert!(err.contains("bundle"), "bundle refusal: {err}");
+    assert!(err.contains("plan/space"), "names its space: {err}");
+    let ok = dispatch(
+        &st,
+        s,
+        "bus",
+        json!({ "op": "publish", "brain": "plan/space", "class": "chat", "body": "in space" }),
+    )
+    .await;
+    assert!(
+        ok["ref"]
+            .as_str()
+            .unwrap()
+            .starts_with("plan/space:events:"),
+        "{ok}"
+    );
+}
+
+/// (e) Unregistered legacy session: publishes (sender stamped
+/// null), pulls its subscription inbox, acks — no addressed route.
+#[tokio::test]
+async fn m1_unregistered_legacy_publish_and_subscription_inbox() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let legacy = "sess-legacy";
+    dispatch(
+        &st,
+        legacy,
+        "attach",
+        json!({ "brains": ["room"], "create": true }),
+    )
+    .await;
+    // Same daemon-internal subscription seed the E5 legacy test uses
+    // (the wire sets subscriptions only via the agent intake).
+    st.update_session(legacy, |sess| sess.subscriptions = vec!["room".into()])
+        .unwrap();
+    assert!(st.session(legacy).agent_id.is_none());
+
+    let published = dispatch(&st, legacy, "bus", publish_args("legacy hello")).await;
+    let event_id = event_id_of(published["ref"].as_str().unwrap()).to_string();
+
+    let page = dispatch(&st, legacy, "bus", json!({ "op": "inbox" })).await;
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{page}");
+    assert_eq!(items[0]["from"], Value::Null, "unregistered sender is null");
+    assert_eq!(items[0]["preview"], "legacy hello");
+
+    dispatch(
+        &st,
+        legacy,
+        "bus",
+        json!({ "op": "ack", "event_ids": [event_id] }),
+    )
+    .await;
+    let page = dispatch(&st, legacy, "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 0);
+}
+
+/// Addressed routing through the verb: a chat addressed to B's
+/// agent reaches B's inbox in an attached brain even without a
+/// matching subscription; an unaddressed peer does not see it.
+#[tokio::test]
+async fn m1_addressed_chat_reaches_recipient_inbox() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a", &["room"], &["room"]).await;
+    let agent_b = register(&st, "sess-b", &["room"], &["elsewhere/"]).await;
+    register(&st, "sess-c", &["room"], &["elsewhere/"]).await;
+
+    dispatch(
+        &st,
+        "sess-a",
+        "bus",
+        json!({ "op": "publish", "brain": "room", "class": "chat",
+                "body": "for B", "recipient_agent_id": agent_b }),
+    )
+    .await;
+    let page_b = dispatch(&st, "sess-b", "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(page_b["items"].as_array().unwrap().len(), 1, "{page_b}");
+    assert_eq!(page_b["items"][0]["preview"], "for B");
+    let page_c = dispatch(&st, "sess-c", "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(page_c["items"].as_array().unwrap().len(), 0, "{page_c}");
+}
+
+/// (c) The E5 think battery through the VERB: chats published via
+/// `bus` never enter search — ordered think refs are identical
+/// before/after, and no `events:` ref surfaces.
+#[tokio::test]
+async fn m1_think_unchanged_by_verb_chats() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let s = "sess-think";
+    register(&st, s, &["room"], &["room"]).await;
+    dispatch(
+        &st,
+        s,
+        "learn",
+        json!({ "brain": "room", "title": "vector store choice", "kind": "fact",
+                "body": "columnar storage with versioned appends for vectors" }),
+    )
+    .await;
+    async fn think_refs(st: &AppState, s: &str) -> Vec<String> {
+        let out = dispatch(
+            st,
+            s,
+            "think",
+            json!({ "query": "columnar storage versioned appends vectors", "brains": ["room"] }),
+        )
+        .await;
+        out["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| format!("{}:{}", r["ref"], r["score"]))
+            .collect::<Vec<_>>()
+    }
+    let before = think_refs(&st, s).await;
+    assert!(!before.is_empty(), "corpus is searchable");
+    for i in 0..50 {
+        dispatch(
+            &st,
+            s,
+            "bus",
+            publish_args(&format!(
+                "columnar storage versioned appends vectors chat {i}"
+            )),
+        )
+        .await;
+    }
+    let after = think_refs(&st, s).await;
+    assert_eq!(before, after, "think refs+scores identical");
+    assert!(
+        after.iter().all(|r| !r.contains("events:")),
+        "no events refs in think: {after:?}"
+    );
+}
+
+/// Inbox paging through the verb: limit bounds the page, and a page
+/// never advances the cursor (the same page returns until ack).
+#[tokio::test]
+async fn m1_inbox_limit_pages_without_advancing() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let s = "sess-page";
+    register(&st, s, &["room"], &["room"]).await;
+    for i in 0..3 {
+        dispatch(&st, s, "bus", publish_args(&format!("m{i}"))).await;
+    }
+    let page = dispatch(&st, s, "bus", json!({ "op": "inbox", "limit": 2 })).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    let again = dispatch(&st, s, "bus", json!({ "op": "inbox", "limit": 2 })).await;
+    assert_eq!(page, again, "paging never advances the cursor");
+    let all = dispatch(&st, s, "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(all["items"].as_array().unwrap().len(), 3);
+}

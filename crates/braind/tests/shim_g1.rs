@@ -408,7 +408,7 @@ async fn run_main_script(p: &mut EdgeProc, replies: &mut Vec<String>) {
         .await;
     assert_eq!(
         r["result"]["tools"].as_array().unwrap().len(),
-        11,
+        12,
         "{kind} tools/list"
     );
 
@@ -920,6 +920,7 @@ mod flaky {
             let req = || Request::new(inner.clone());
             let resp = match verb {
                 "attach" => client.attach(req()).await,
+                "bus" => client.bus(req()).await,
                 "detach" => client.detach(req()).await,
                 "discover" => client.discover(req()).await,
                 "delete" => client.delete(req()).await,
@@ -955,6 +956,14 @@ mod flaky {
             request: Request<VerbRequest>,
         ) -> Result<Response<Self::AttachStream>, Status> {
             self.forward("attach", request).await
+        }
+
+        type BusStream = ReplyStream;
+        async fn bus(
+            &self,
+            request: Request<VerbRequest>,
+        ) -> Result<Response<Self::BusStream>, Status> {
+            self.forward("bus", request).await
         }
 
         type DetachStream = ReplyStream;

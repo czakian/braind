@@ -674,6 +674,14 @@ impl pb::braind_server::Braind for BraindService {
         self.verb("attach", request).await
     }
 
+    type BusStream = ReplyStream;
+    async fn bus(
+        &self,
+        request: Request<VerbRequest>,
+    ) -> Result<Response<Self::BusStream>, Status> {
+        self.verb("bus", request).await
+    }
+
     type DetachStream = ReplyStream;
     async fn detach(
         &self,

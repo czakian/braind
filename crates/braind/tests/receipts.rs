@@ -292,6 +292,7 @@ mod flaky {
             let req = || Request::new(inner.clone());
             let resp = match verb {
                 "attach" => client.attach(req()).await,
+                "bus" => client.bus(req()).await,
                 "detach" => client.detach(req()).await,
                 "discover" => client.discover(req()).await,
                 "delete" => client.delete(req()).await,
@@ -330,6 +331,14 @@ mod flaky {
             request: Request<VerbRequest>,
         ) -> Result<Response<Self::AttachStream>, Status> {
             self.forward("attach", request).await
+        }
+
+        type BusStream = ReplyStream;
+        async fn bus(
+            &self,
+            request: Request<VerbRequest>,
+        ) -> Result<Response<Self::BusStream>, Status> {
+            self.forward("bus", request).await
         }
 
         type DetachStream = ReplyStream;

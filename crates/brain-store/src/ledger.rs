@@ -284,12 +284,18 @@ pub struct ChecklistEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Transition {
     /// open → in_progress: epoch + 1, lease and claim context set.
+    /// `expected_epoch` is the CAS guard (D2): when `Some`, the claim
+    /// lands only if the row is still open at that epoch — the loser
+    /// of a race gets `StatusConflict` carrying the winner's epoch.
+    /// `None` claims at whatever the current epoch is (still via the
+    /// same CAS UPDATE inside the transaction).
     Claim {
         agent_id: String,
         lease_until: String,
         mode: Option<String>,
         gate_agent_id: Option<String>,
         worktree: Option<String>,
+        expected_epoch: Option<i64>,
     },
     /// in_progress → open: lease and claim agent cleared, epoch kept.
     Release,
@@ -298,9 +304,13 @@ pub enum Transition {
     Block { event_id: Option<String> },
     /// blocked → in_progress: resolves the item's blockers.
     Unblock,
-    /// in_progress → awaiting_review: binds the CURRENT claim epoch,
-    /// the evidence, and the checklist digest.
-    Propose { evidence_json: Option<String> },
+    /// in_progress → awaiting_review: binds the CURRENT claim epoch
+    /// (callers cannot supply it), the evidence, and the checklist
+    /// digest. `evidence` is record pointers, shape-checked with
+    /// `Pointer::parse` at this layer and RESOLVED by the daemon
+    /// before it calls here (D2); stored as a JSON array in
+    /// `proposal_evidence_json`.
+    Propose { evidence: Vec<String> },
     /// awaiting_review → done: revalidates epoch + digest + no
     /// unresolved blockers, else refuses with the row untouched.
     Accept,
@@ -314,6 +324,28 @@ pub enum Transition {
     /// Any non-terminal → dropped: the explicit repair path,
     /// including for a lease-frozen review.
     Cancel,
+}
+
+/// The claim guards (D2, item 36), threaded from the daemon's `[bus]`
+/// config. Both refuse LOUDLY inside the claim transaction — a claim
+/// is never queued. Defaults are the frozen config defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocketGuards {
+    /// An item whose `hop_count` reaches this refuses new claims
+    /// (delegation depth; epic 13 increments on delegate).
+    pub max_hops: i64,
+    /// An agent holding this many in_progress claims in the
+    /// partition refuses another.
+    pub max_claims_per_agent: i64,
+}
+
+impl Default for DocketGuards {
+    fn default() -> Self {
+        DocketGuards {
+            max_hops: 5,
+            max_claims_per_agent: 4,
+        }
+    }
 }
 
 impl Transition {
@@ -561,6 +593,8 @@ impl Ledger<'_> {
                     id,
                     expected: expected.clone(),
                     actual: current.status.clone(),
+                    expected_epoch: None,
+                    actual_epoch: Some(current.claim_epoch),
                 });
             }
         }
@@ -800,11 +834,33 @@ impl Ledger<'_> {
     }
 
     /// The ONE writer of claim/proposal columns: run a single
-    /// frozen-table row against `id` in one Immediate transaction.
+    /// frozen-table row against `id` in one Immediate transaction,
+    /// under the default [`DocketGuards`] and with no bus emission.
     /// Illegal (from, transition) pairs refuse naming from/to with
     /// the row untouched; a no-op `Expire` returns the row as-is
     /// and appends no event.
     pub fn transition(&self, id: i64, t: Transition, actor: &str, now: &str) -> Result<Item> {
+        self.transition_guarded(id, t, actor, now, &DocketGuards::default(), None)
+    }
+
+    /// [`Ledger::transition`] with explicit claim guards and an
+    /// optional E3 outbox emission (D2). The emit is consumed ONLY
+    /// by `Accept` and `Cancel` (the completion seam): its row is
+    /// written in this same transaction, so the completion event
+    /// commits iff the transition does — crash-exactly-once is the
+    /// outbox's (E3), asserted once here. Every check — claim CAS,
+    /// worktree/hop/slot guards, accept revalidation — reads and
+    /// writes inside the ONE Immediate transaction; there is no
+    /// check-then-act outside it.
+    pub fn transition_guarded(
+        &self,
+        id: i64,
+        t: Transition,
+        actor: &str,
+        now: &str,
+        guards: &DocketGuards,
+        emit: Option<&OutboxEmit>,
+    ) -> Result<Item> {
         // Validate caller-shaped inputs before opening the tx.
         let now_ts = parse_time(now)?;
         if let Transition::Claim {
@@ -826,6 +882,23 @@ impl Ledger<'_> {
                 check_mode(m)?;
             }
         }
+        if let Transition::Propose { evidence } = &t {
+            // Shape only: each citation must parse as a pointer.
+            // Resolution (the target is live) is the daemon layer's.
+            for ev in evidence {
+                brain_core::Pointer::parse(ev)?;
+            }
+        }
+        let emit = match (&t, emit) {
+            (Transition::Accept | Transition::Cancel, Some(e)) => {
+                validate_emit(e)?;
+                Some(e)
+            }
+            _ => None,
+        };
+        // Resolved BEFORE the conn lock, like add/update: the
+        // fallback identity path reads the manifest through it.
+        let source = emit.and_then(|_| self.p.source_name().ok());
         let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = get_item_tx(&tx, id)?.ok_or(StoreError::ItemNotFound(id))?;
@@ -836,6 +909,30 @@ impl Ledger<'_> {
             to: t.target().to_string(),
             transition: t.name(),
         };
+        // The claim CAS loser (D2): a claim that named its expected
+        // epoch and finds the row claimed (or re-epoched) loses to
+        // whoever committed first — named as a status conflict
+        // carrying the WINNER's epoch, never a bare illegal pair.
+        // Read inside this Immediate tx, so the winner's commit is
+        // fully visible; the CAS UPDATE below is the belt on top.
+        if let Transition::Claim {
+            expected_epoch: Some(expected),
+            ..
+        } = &t
+        {
+            if from != "open" || current.claim_epoch != *expected {
+                return Err(StoreError::StatusConflict {
+                    id,
+                    expected: "open".to_string(),
+                    actual: from.to_string(),
+                    expected_epoch: Some(*expected),
+                    actual_epoch: Some(current.claim_epoch),
+                });
+            }
+        }
+        // The epoch the claim UPDATE's WHERE clause binds (the CAS);
+        // `None` for every non-claim row.
+        let mut claim_cas_epoch: Option<i64> = None;
         // The mutation, as (UPDATE assignment SQL, params) plus the
         // status it lands in. `None` = the frozen/no-op expire row.
         let applied: Option<(&str, Vec<Box<dyn rusqlite::ToSql>>)> = match (&t, from) {
@@ -846,21 +943,73 @@ impl Ledger<'_> {
                     mode,
                     gate_agent_id,
                     worktree,
+                    expected_epoch,
                 },
                 "open",
-            ) => Some((
-                "status = 'in_progress', claim_agent_id = ?2, claim_epoch = claim_epoch + 1, \
-                 lease_until = ?3, mode = ?4, gate_agent_id = ?5, worktree = ?6, \
-                 proposal_epoch = NULL, proposal_evidence_json = NULL, \
-                 proposal_checklist_digest = NULL",
-                vec![
-                    Box::new(agent_id.clone()) as Box<dyn rusqlite::ToSql>,
-                    Box::new(lease_until.clone()),
-                    Box::new(mode.clone()),
-                    Box::new(gate_agent_id.clone()),
-                    Box::new(worktree.clone()),
-                ],
-            )),
+            ) => {
+                // The D2 guards, all inside this tx, all loud.
+                if current.hop_count >= guards.max_hops {
+                    return Err(StoreError::HopLimit {
+                        id,
+                        hop_count: current.hop_count,
+                        max: guards.max_hops,
+                    });
+                }
+                let held: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM items
+                     WHERE status = 'in_progress' AND claim_agent_id = ?1",
+                    params![agent_id],
+                    |r| r.get(0),
+                )?;
+                if held >= guards.max_claims_per_agent {
+                    return Err(StoreError::SlotLimit {
+                        agent: agent_id.clone(),
+                        held,
+                        max: guards.max_claims_per_agent,
+                    });
+                }
+                if mode.as_deref() == Some("edit") {
+                    let Some(wt) = worktree.as_deref().filter(|w| !w.trim().is_empty()) else {
+                        return Err(StoreError::TransitionRefused {
+                            id,
+                            reason: "an edit claim requires a worktree".into(),
+                        });
+                    };
+                    let holder: Option<i64> = tx
+                        .query_row(
+                            "SELECT id FROM items
+                             WHERE status = 'in_progress' AND worktree = ?1 AND id <> ?2
+                             ORDER BY id LIMIT 1",
+                            params![wt, id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(held_by) = holder {
+                        return Err(StoreError::WorktreeHeld {
+                            id,
+                            worktree: wt.to_string(),
+                            held_by,
+                        });
+                    }
+                }
+                // read/ask claims ignore worktree entirely. The CAS
+                // binds the epoch this tx read (== expected when the
+                // caller named one, checked above).
+                claim_cas_epoch = Some(expected_epoch.unwrap_or(current.claim_epoch));
+                Some((
+                    "status = 'in_progress', claim_agent_id = ?2, claim_epoch = claim_epoch + 1, \
+                     lease_until = ?3, mode = ?4, gate_agent_id = ?5, worktree = ?6, \
+                     proposal_epoch = NULL, proposal_evidence_json = NULL, \
+                     proposal_checklist_digest = NULL",
+                    vec![
+                        Box::new(agent_id.clone()) as Box<dyn rusqlite::ToSql>,
+                        Box::new(lease_until.clone()),
+                        Box::new(mode.clone()),
+                        Box::new(gate_agent_id.clone()),
+                        Box::new(worktree.clone()),
+                    ],
+                ))
+            }
             (Transition::Release, "in_progress") => Some((
                 "status = 'open', claim_agent_id = NULL, lease_until = NULL",
                 vec![],
@@ -883,42 +1032,47 @@ impl Ledger<'_> {
                 )?;
                 Some(("status = 'in_progress'", vec![]))
             }
-            (Transition::Propose { evidence_json }, "in_progress") => {
+            (Transition::Propose { evidence }, "in_progress") => {
+                // proposal_epoch = claim_epoch in the UPDATE itself:
+                // the binding is the CURRENT epoch by construction,
+                // whatever the caller believed it was.
                 let digest = checklist_digest_of(&checklist_rows_tx(&tx, id)?);
+                let evidence_json =
+                    serde_json::to_string(evidence).expect("a Vec<String> always serializes");
                 Some((
                     "status = 'awaiting_review', proposal_epoch = claim_epoch, \
                      proposal_evidence_json = ?2, proposal_checklist_digest = ?3",
                     vec![
-                        Box::new(evidence_json.clone()) as Box<dyn rusqlite::ToSql>,
+                        Box::new(Some(evidence_json)) as Box<dyn rusqlite::ToSql>,
                         Box::new(digest),
                     ],
                 ))
             }
             (Transition::Accept, "awaiting_review") => {
-                // Revalidate against CURRENT state: the proposal must
-                // still bind this claim, this checklist, and no open
-                // blocker may have landed since.
+                // Revalidate against CURRENT state, in this one tx:
+                // the proposal must still bind this claim, this
+                // checklist, and no open blocker may have landed
+                // since. Each refusal NAMES its check (D2) and
+                // leaves the proposal frozen in awaiting_review.
+                // Mode never gates accept; no actor identity is
+                // consulted (trusted-local).
                 if current.proposal_epoch != Some(current.claim_epoch) {
-                    return Err(StoreError::TransitionRefused {
+                    return Err(StoreError::EpochStale {
                         id,
-                        reason: format!(
-                            "proposal epoch {:?} does not bind claim epoch {}",
-                            current.proposal_epoch, current.claim_epoch
-                        ),
+                        proposal_epoch: current.proposal_epoch,
+                        claim_epoch: current.claim_epoch,
                     });
                 }
                 let digest = checklist_digest_of(&checklist_rows_tx(&tx, id)?);
                 if current.proposal_checklist_digest.as_deref() != Some(&*digest) {
-                    return Err(StoreError::TransitionRefused {
-                        id,
-                        reason: "checklist changed since proposal (digest mismatch)".into(),
-                    });
+                    return Err(StoreError::ChecklistChanged { id });
                 }
                 let open = unresolved_blockers_tx(&tx, id)?;
                 if !open.is_empty() {
-                    return Err(StoreError::TransitionRefused {
+                    return Err(StoreError::BlockersOpen {
                         id,
-                        reason: format!("unresolved blockers: {}", open.join(", ")),
+                        count: open.len(),
+                        event_ids: open,
                     });
                 }
                 Some(("status = 'done', lease_until = NULL", vec![]))
@@ -968,15 +1122,53 @@ impl Ledger<'_> {
         args.extend(extra);
         let now_idx = args.len() + 1;
         args.push(Box::new(now.to_string()));
-        tx.execute(
-            &format!("UPDATE items SET {assignments}, updated_at = ?{now_idx} WHERE id = ?1"),
-            rusqlite::params_from_iter(args.iter().map(|b| b.as_ref())),
-        )?;
+        // The claim UPDATE is the CAS itself (D2): it lands only on
+        // the still-open row at the bound epoch. Inside the
+        // Immediate tx the guarded reads above already decided the
+        // race; a 0-row CAS here can only mean the row moved under
+        // us some other way — refuse as the same conflict, freshly
+        // read, never write over the winner.
+        let changed = match claim_cas_epoch {
+            Some(epoch) => {
+                let epoch_idx = args.len() + 1;
+                args.push(Box::new(epoch));
+                tx.execute(
+                    &format!(
+                        "UPDATE items SET {assignments}, updated_at = ?{now_idx} \
+                         WHERE id = ?1 AND status = 'open' AND claim_epoch = ?{epoch_idx}"
+                    ),
+                    rusqlite::params_from_iter(args.iter().map(|b| b.as_ref())),
+                )?
+            }
+            None => tx.execute(
+                &format!("UPDATE items SET {assignments}, updated_at = ?{now_idx} WHERE id = ?1"),
+                rusqlite::params_from_iter(args.iter().map(|b| b.as_ref())),
+            )?,
+        };
+        if let Some(epoch) = claim_cas_epoch {
+            if changed == 0 {
+                let now_row = get_item_tx(&tx, id)?.ok_or(StoreError::ItemNotFound(id))?;
+                return Err(StoreError::StatusConflict {
+                    id,
+                    expected: "open".to_string(),
+                    actual: now_row.status,
+                    expected_epoch: Some(epoch),
+                    actual_epoch: Some(now_row.claim_epoch),
+                });
+            }
+        }
         tx.execute(
             "INSERT INTO item_events (item_id, at, actor, from_status, to_status, note)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![id, now, actor, current.status, t.target(), t.name()],
         )?;
+        // Completion seam (D2 on E3): accept/cancel write their
+        // outbox row in THIS transaction — a refusal above rolled
+        // the whole thing back, emit included.
+        if let Some(emit) = emit {
+            let emit = resolve_emit_data(source.as_ref(), emit, id, actor, &current.title);
+            insert_outbox_tx(&tx, &emit, Some(id), now)?;
+        }
         let item = get_item_tx(&tx, id)?.expect("transitioned");
         tx.commit()?;
         Ok(item)
@@ -1355,7 +1547,10 @@ mod tests {
                     lease_until: T_LEASE.into(),
                     mode: Some("edit".into()),
                     gate_agent_id: Some("gate-1".into()),
-                    worktree: Some("/wt/1".into()),
+                    // Per-item worktree: D2's edit-claim exclusivity
+                    // would refuse a second simultaneous "/wt/1".
+                    worktree: Some(format!("/wt/{id}")),
+                    expected_epoch: None,
                 },
                 "agent-1",
                 T0,
@@ -1425,7 +1620,7 @@ mod tests {
             .transition(
                 a.id,
                 Transition::Propose {
-                    evidence_json: Some(r#"{"commit":"abc"}"#.into()),
+                    evidence: vec!["plan/b:items:1".into()],
                 },
                 "agent-1",
                 T0,
@@ -1435,7 +1630,7 @@ mod tests {
         assert_eq!(proposed.proposal_epoch, Some(1), "binds current epoch");
         assert_eq!(
             proposed.proposal_evidence_json.as_deref(),
-            Some(r#"{"commit":"abc"}"#)
+            Some(r#"["plan/b:items:1"]"#)
         );
         let digest = p.ledger().checklist_digest(a.id).unwrap();
         assert_eq!(
@@ -1507,9 +1702,7 @@ mod tests {
             Transition::Release,
             Transition::Block { event_id: None },
             Transition::Unblock,
-            Transition::Propose {
-                evidence_json: None,
-            },
+            Transition::Propose { evidence: vec![] },
             Transition::Accept,
             Transition::Reject,
         ] {
@@ -1537,6 +1730,7 @@ mod tests {
                     mode: None,
                     gate_agent_id: None,
                     worktree: None,
+                    expected_epoch: None,
                 },
                 "agent-2",
                 T0,
@@ -1570,6 +1764,7 @@ mod tests {
                     mode: Some("write".into()),
                     gate_agent_id: None,
                     worktree: None,
+                    expected_epoch: None,
                 },
                 "a",
                 T0,
@@ -1587,6 +1782,7 @@ mod tests {
                     mode: None,
                     gate_agent_id: None,
                     worktree: None,
+                    expected_epoch: None,
                 },
                 "a",
                 T0,
@@ -1615,9 +1811,7 @@ mod tests {
             .ledger()
             .transition(
                 a.id,
-                Transition::Propose {
-                    evidence_json: Some("{}".into()),
-                },
+                Transition::Propose { evidence: vec![] },
                 "agent-1",
                 T0,
             )
@@ -1654,9 +1848,7 @@ mod tests {
         p.ledger()
             .transition(
                 review.id,
-                Transition::Propose {
-                    evidence_json: Some("{}".into()),
-                },
+                Transition::Propose { evidence: vec![] },
                 "agent-1",
                 T0,
             )
@@ -1748,9 +1940,7 @@ mod tests {
         p.ledger()
             .transition(
                 a.id,
-                Transition::Propose {
-                    evidence_json: Some("{}".into()),
-                },
+                Transition::Propose { evidence: vec![] },
                 "agent-1",
                 T0,
             )
@@ -1841,9 +2031,7 @@ mod tests {
         p.ledger()
             .transition(
                 a.id,
-                Transition::Propose {
-                    evidence_json: Some("{}".into()),
-                },
+                Transition::Propose { evidence: vec![] },
                 "agent-1",
                 T0,
             )
@@ -1856,7 +2044,8 @@ mod tests {
             .ledger()
             .transition(a.id, Transition::Accept, "gate-1", T0)
             .unwrap_err();
-        assert!(matches!(err, StoreError::TransitionRefused { .. }), "{err}");
+        // D2: the refusal NAMES the failed check.
+        assert!(matches!(err, StoreError::ChecklistChanged { .. }), "{err}");
         assert_eq!(p.ledger().get(a.id).unwrap().item.status, "awaiting_review");
         // Reject, re-propose (fresh digest), then an unresolved blocker
         // recorded mid-review also refuses accept.
@@ -1866,9 +2055,7 @@ mod tests {
         p.ledger()
             .transition(
                 a.id,
-                Transition::Propose {
-                    evidence_json: Some("{}".into()),
-                },
+                Transition::Propose { evidence: vec![] },
                 "agent-1",
                 T0,
             )
@@ -1880,7 +2067,10 @@ mod tests {
             .ledger()
             .transition(a.id, Transition::Accept, "gate-1", T0)
             .unwrap_err();
-        assert!(matches!(err, StoreError::TransitionRefused { .. }), "{err}");
+        assert!(
+            matches!(err, StoreError::BlockersOpen { count: 1, .. }),
+            "{err}"
+        );
         assert!(p
             .ledger()
             .resolve_blocker(a.id, "01M8DBLOCKER000000000002")
@@ -1900,9 +2090,7 @@ mod tests {
         p.ledger()
             .transition(
                 a.id,
-                Transition::Propose {
-                    evidence_json: Some("{}".into()),
-                },
+                Transition::Propose { evidence: vec![] },
                 "agent-1",
                 T0,
             )
@@ -1915,5 +2103,558 @@ mod tests {
         assert_eq!(cancelled.status, "dropped");
         assert_eq!(cancelled.lease_until, None);
         assert_eq!(cancelled.proposal_epoch, None);
+    }
+
+    // ── D2 (item 36): claim race, guards, typed gate refusals ─────────
+
+    fn claim_as(
+        p: &Partition,
+        id: i64,
+        agent: &str,
+        mode: Option<&str>,
+        worktree: Option<String>,
+        expected_epoch: Option<i64>,
+    ) -> Result<Item> {
+        p.ledger().transition(
+            id,
+            Transition::Claim {
+                agent_id: agent.into(),
+                lease_until: T_LEASE.into(),
+                mode: mode.map(str::to_string),
+                gate_agent_id: Some("gate-1".into()),
+                worktree,
+                expected_epoch,
+            },
+            agent,
+            T0,
+        )
+    }
+
+    fn propose(p: &Partition, id: i64, agent: &str) -> Result<Item> {
+        p.ledger().transition(
+            id,
+            Transition::Propose {
+                evidence: vec!["plan/b:items:1".into()],
+            },
+            agent,
+            T0,
+        )
+    }
+
+    // (a) Two SEPARATE Partition connections race one item from two
+    // threads released on one barrier: exactly one holder, the loser
+    // sees the winner's epoch, and one claim event row exists.
+    #[test]
+    fn d2_double_claim_two_connections_exactly_one_holder() {
+        use std::sync::{Arc, Barrier};
+        let dir = tempfile::tempdir().unwrap();
+        let m = Manifest {
+            brain: BrainName::parse("plan/b").unwrap(),
+            description: String::new(),
+            origin: HostOrigin::new("tester", "testhost").unwrap(),
+            model: "m".into(),
+            model_revision: "r".into(),
+            model_dim: 8,
+            pinned: false,
+            default_window_days: None,
+            created_at: Utc::now(),
+        };
+        let path = dir.path().join("b");
+        let p1 = Arc::new(Partition::create(&path, &m).unwrap());
+        let a = add_task(&p1, "race me");
+        // A second, independent connection to the same state.sqlite.
+        let p2 = Arc::new(Partition::open(&path).unwrap());
+
+        let barrier = Arc::new(Barrier::new(2));
+        let race = |p: Arc<Partition>, agent: &'static str| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                claim_as(&p, a.id, agent, Some("read"), None, Some(0))
+                    .map(|i| (agent, i.claim_epoch))
+            })
+        };
+        let h1 = race(p1.clone(), "agent-1");
+        let h2 = race(p2.clone(), "agent-2");
+        let results = [h1.join().unwrap(), h2.join().unwrap()];
+
+        let winners: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+        let losers: Vec<_> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+        assert_eq!(winners.len(), 1, "exactly one holder: {results:?}");
+        assert_eq!(losers.len(), 1, "exactly one loser: {results:?}");
+        assert_eq!(winners[0].1, 1, "winner holds epoch 1");
+        match losers[0] {
+            StoreError::StatusConflict {
+                actual_epoch: Some(1),
+                ..
+            } => {}
+            other => panic!("loser must see the winner's epoch, got {other}"),
+        }
+        let detail = p1.ledger().get(a.id).unwrap();
+        assert_eq!(
+            detail.item.claim_agent_id.as_deref(),
+            Some(winners[0].0),
+            "the stored holder is the CAS winner"
+        );
+        let claims = detail
+            .events
+            .iter()
+            .filter(|e| e.note.as_deref() == Some("claim"))
+            .count();
+        assert_eq!(claims, 1, "exactly one claim event row");
+        // Classification data (OUT clause): ready_at / first_claim are
+        // the created (->open) and first claim item_events — no table.
+        assert!(
+            detail
+                .events
+                .iter()
+                .any(|e| e.from_status.is_none() && e.to_status.as_deref() == Some("open")),
+            "creation event stamps the item's ready origin"
+        );
+    }
+
+    // (b) Stale epoch: a proposal bound to epoch 1 cannot be accepted
+    // once the claim has been reassigned (epoch 2); the new holder
+    // rejects the stale proposal, re-proposes at epoch 2, accepts.
+    // Plus the real expire+reclaim walk on a second item.
+    #[test]
+    fn d2_stale_epoch_proposal_refused_then_new_holder_accepts() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "stale epoch");
+        claim_as(&p, a.id, "agent-1", Some("read"), None, Some(0)).unwrap();
+        propose(&p, a.id, "agent-1").unwrap();
+        // Simulate a reassign that bumped the epoch under the frozen
+        // proposal (the hazard epoch binding exists for; the pure
+        // transition table never produces it, a repair path could).
+        {
+            let conn = p.conn();
+            conn.execute(
+                "UPDATE items SET claim_epoch = 2, claim_agent_id = 'agent-2' WHERE id = ?1",
+                params![a.id],
+            )
+            .unwrap();
+        }
+        let err = p
+            .ledger()
+            .transition(a.id, Transition::Accept, "gate-1", T0)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::EpochStale {
+                    proposal_epoch: Some(1),
+                    claim_epoch: 2,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert_eq!(
+            p.ledger().get(a.id).unwrap().item.status,
+            "awaiting_review",
+            "proposal stays frozen for disposition"
+        );
+        // Gate rejects the stale proposal; epoch-2 holder re-proposes
+        // at the SAME (current) epoch and accepts cleanly.
+        p.ledger()
+            .transition(a.id, Transition::Reject, "gate-1", T0)
+            .unwrap();
+        let reproposed = propose(&p, a.id, "agent-2").unwrap();
+        assert_eq!(reproposed.proposal_epoch, Some(2));
+        let accepted = p
+            .ledger()
+            .transition(a.id, Transition::Accept, "gate-1", T0)
+            .unwrap();
+        assert_eq!(accepted.status, "done");
+
+        // Real expire+reclaim: epoch advances, new holder binds fresh.
+        let b = add_task(&p, "expire reclaim");
+        claim_as(&p, b.id, "agent-1", Some("read"), None, Some(0)).unwrap();
+        let released = p.ledger().expire_leases("sweeper", T_PAST).unwrap();
+        assert_eq!(released, [b.id]);
+        let reclaimed = claim_as(&p, b.id, "agent-2", Some("read"), None, Some(2)).unwrap();
+        assert_eq!(reclaimed.claim_epoch, 3);
+        propose(&p, b.id, "agent-2").unwrap();
+        assert_eq!(
+            p.ledger()
+                .transition(b.id, Transition::Accept, "gate-1", T0)
+                .unwrap()
+                .status,
+            "done"
+        );
+    }
+
+    // (c) Checklist flip and blocker landing after propose refuse
+    // accept with the NAMED check; re-propose / resolve unblocks.
+    #[test]
+    fn d2_accept_names_checklist_and_blocker_refusals() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "gate checks");
+        claim_as(&p, a.id, "agent-1", Some("read"), None, None).unwrap();
+        p.ledger()
+            .upsert_checklist_entry(a.id, 0, "thing", true)
+            .unwrap();
+        propose(&p, a.id, "agent-1").unwrap();
+        p.ledger()
+            .upsert_checklist_entry(a.id, 0, "thing", false)
+            .unwrap();
+        let err = p
+            .ledger()
+            .transition(a.id, Transition::Accept, "gate-1", T0)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::ChecklistChanged { .. }), "{err}");
+        p.ledger()
+            .transition(a.id, Transition::Reject, "gate-1", T0)
+            .unwrap();
+        propose(&p, a.id, "agent-1").unwrap();
+        p.ledger()
+            .add_blocker(a.id, "01M8DBLOCKER000000000099")
+            .unwrap();
+        let err = p
+            .ledger()
+            .transition(a.id, Transition::Accept, "gate-1", T0)
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::BlockersOpen { count: 1, .. }),
+            "{err}"
+        );
+        p.ledger()
+            .resolve_blocker(a.id, "01M8DBLOCKER000000000099")
+            .unwrap();
+        assert_eq!(
+            p.ledger()
+                .transition(a.id, Transition::Accept, "gate-1", T0)
+                .unwrap()
+                .status,
+            "done"
+        );
+    }
+
+    // (d) Read-intent holders propose/accept; edit claims need and
+    // exclusively hold a worktree; read claims ignore it.
+    #[test]
+    fn d2_worktree_guards_and_read_mode_walk() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "editor");
+        let b = add_task(&p, "second editor");
+        let c = add_task(&p, "reader");
+        // Edit without a worktree refuses.
+        let err = claim_as(&p, a.id, "agent-1", Some("edit"), None, None).unwrap_err();
+        assert!(matches!(err, StoreError::TransitionRefused { .. }), "{err}");
+        assert_eq!(p.ledger().get(a.id).unwrap().item.status, "open");
+        claim_as(
+            &p,
+            a.id,
+            "agent-1",
+            Some("edit"),
+            Some("/wt/shared".into()),
+            None,
+        )
+        .unwrap();
+        // Same worktree, second edit claim: held.
+        let err = claim_as(
+            &p,
+            b.id,
+            "agent-2",
+            Some("edit"),
+            Some("/wt/shared".into()),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, StoreError::WorktreeHeld { held_by, .. } if held_by == a.id),
+            "{err}"
+        );
+        // A read claim naming the same worktree passes, then walks
+        // propose -> accept (mode never gates propose/accept).
+        claim_as(
+            &p,
+            c.id,
+            "agent-3",
+            Some("read"),
+            Some("/wt/shared".into()),
+            None,
+        )
+        .unwrap();
+        propose(&p, c.id, "agent-3").unwrap();
+        assert_eq!(
+            p.ledger()
+                .transition(c.id, Transition::Accept, "gate-1", T0)
+                .unwrap()
+                .status,
+            "done"
+        );
+    }
+
+    // (e) Hop and slot caps refuse loudly (never queue), per-agent.
+    #[test]
+    fn d2_hop_and_slot_limits_refuse() {
+        let (_d, p) = partition();
+        let guards = DocketGuards {
+            max_hops: 5,
+            max_claims_per_agent: 2,
+        };
+        let deep = add_task(&p, "deep delegation");
+        {
+            let conn = p.conn();
+            conn.execute(
+                "UPDATE items SET hop_count = 5 WHERE id = ?1",
+                params![deep.id],
+            )
+            .unwrap();
+        }
+        let err = p
+            .ledger()
+            .transition_guarded(
+                deep.id,
+                Transition::Claim {
+                    agent_id: "agent-1".into(),
+                    lease_until: T_LEASE.into(),
+                    mode: Some("read".into()),
+                    gate_agent_id: None,
+                    worktree: None,
+                    expected_epoch: None,
+                },
+                "agent-1",
+                T0,
+                &guards,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::HopLimit {
+                    hop_count: 5,
+                    max: 5,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        // Slot cap: two held claims, the third refuses for THIS agent.
+        let i1 = add_task(&p, "slot1");
+        let i2 = add_task(&p, "slot2");
+        let i3 = add_task(&p, "slot3");
+        for id in [i1.id, i2.id] {
+            p.ledger()
+                .transition_guarded(
+                    id,
+                    Transition::Claim {
+                        agent_id: "agent-1".into(),
+                        lease_until: T_LEASE.into(),
+                        mode: Some("read".into()),
+                        gate_agent_id: None,
+                        worktree: None,
+                        expected_epoch: None,
+                    },
+                    "agent-1",
+                    T0,
+                    &guards,
+                    None,
+                )
+                .unwrap();
+        }
+        let err = p
+            .ledger()
+            .transition_guarded(
+                i3.id,
+                Transition::Claim {
+                    agent_id: "agent-1".into(),
+                    lease_until: T_LEASE.into(),
+                    mode: Some("read".into()),
+                    gate_agent_id: None,
+                    worktree: None,
+                    expected_epoch: None,
+                },
+                "agent-1",
+                T0,
+                &guards,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::SlotLimit {
+                    held: 2,
+                    max: 2,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        // Another agent is unaffected.
+        p.ledger()
+            .transition_guarded(
+                i3.id,
+                Transition::Claim {
+                    agent_id: "agent-2".into(),
+                    lease_until: T_LEASE.into(),
+                    mode: Some("read".into()),
+                    gate_agent_id: None,
+                    worktree: None,
+                    expected_epoch: None,
+                },
+                "agent-2",
+                T0,
+                &guards,
+                None,
+            )
+            .unwrap();
+    }
+
+    // Evidence pointers are shape-checked at the store layer
+    // (Pointer::parse only — resolution is the daemon's job).
+    #[test]
+    fn d2_propose_refuses_malformed_evidence_pointers() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "evidence");
+        claim_as(&p, a.id, "agent-1", Some("read"), None, None).unwrap();
+        let err = p
+            .ledger()
+            .transition(
+                a.id,
+                Transition::Propose {
+                    evidence: vec!["not a pointer".into()],
+                },
+                "agent-1",
+                T0,
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Core(_)), "{err}");
+        assert_eq!(p.ledger().get(a.id).unwrap().item.status, "in_progress");
+        let ok = propose(&p, a.id, "agent-1").unwrap();
+        assert_eq!(
+            ok.proposal_evidence_json.as_deref(),
+            Some(r#"["plan/b:items:1"]"#)
+        );
+    }
+
+    // (f) Accept emits exactly one completion outbox row in the same
+    // tx; a crash before drain (partition dropped + reopened) keeps
+    // exactly that row; publishing it twice dedupes to one event.
+    #[test]
+    fn d2_accept_and_cancel_emit_exactly_one_completion() {
+        use crate::bus::{EventClass, NewEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let m = Manifest {
+            brain: BrainName::parse("plan/b").unwrap(),
+            description: String::new(),
+            origin: HostOrigin::new("tester", "testhost").unwrap(),
+            model: "m".into(),
+            model_revision: "r".into(),
+            model_dim: 8,
+            pinned: false,
+            default_window_days: None,
+            created_at: Utc::now(),
+        };
+        let path = dir.path().join("b");
+        let id;
+        {
+            let p = Partition::create(&path, &m).unwrap();
+            p.set_source_name(BrainName::parse("plan/b").unwrap());
+            let a = add_task(&p, "emit on accept");
+            id = a.id;
+            claim_as(&p, a.id, "agent-1", Some("read"), None, None).unwrap();
+            propose(&p, a.id, "agent-1").unwrap();
+            let mut emit = OutboxEmit::new(
+                "01M8D2000000000000000000A1",
+                "plan/b",
+                EventClass::Completion,
+                "item done",
+            );
+            emit.data = serde_json::json!({"transition": "accept"});
+            p.ledger()
+                .transition_guarded(
+                    a.id,
+                    Transition::Accept,
+                    "gate-1",
+                    T0,
+                    &DocketGuards::default(),
+                    Some(&emit),
+                )
+                .unwrap();
+            let rows = p.bus().drain_outbox(10).unwrap();
+            assert_eq!(rows.len(), 1, "one outbox row rides the accept tx");
+            assert_eq!(rows[0].class, EventClass::Completion);
+            let payload: serde_json::Value = serde_json::from_str(&rows[0].payload_json).unwrap();
+            assert_eq!(
+                payload["data"]["item_ref"],
+                serde_json::json!(format!("plan/b:items:{id}")),
+                "payload names space:items:id"
+            );
+            // CRASH before drain: partition drops here, unpublished.
+        }
+        let p = Partition::open(&path).unwrap();
+        p.set_source_name(BrainName::parse("plan/b").unwrap());
+        assert_eq!(p.ledger().get(id).unwrap().item.status, "done");
+        let rows = p.bus().drain_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1, "still exactly one row after crash");
+        // Publish it (the publisher's append, twice — a re-drain after
+        // a crash between append and stamp): one logical event.
+        let row = rows[0].clone();
+        let publish = |p: &Partition| {
+            let payload: serde_json::Value = serde_json::from_str(&row.payload_json).unwrap();
+            let body =
+                crate::bus::encode_outbox_body(payload["body"].as_str().unwrap(), &payload["data"]);
+            let mut ev = NewEvent::new(row.source_event_id.clone(), row.class, body);
+            ev.source_event_id = Some(row.source_event_id.clone());
+            ev.item_id = payload["item_id"].as_i64();
+            ev.created_at = Some(row.created_at.clone());
+            p.bus().append(&ev).unwrap()
+        };
+        let first = publish(&p);
+        let second = publish(&p);
+        assert_eq!(first.event_id, second.event_id, "dedupe: one event");
+        assert!(p
+            .bus()
+            .mark_published(&row.source_event_id, &first.event_id)
+            .unwrap());
+        assert!(p.bus().drain_outbox(10).unwrap().is_empty());
+        // A second accept is illegal and emits nothing more.
+        let mut emit2 = OutboxEmit::new(
+            "01M8D2000000000000000000A2",
+            "plan/b",
+            EventClass::Completion,
+            "item done again",
+        );
+        emit2.data = serde_json::json!({"transition": "accept"});
+        assert!(p
+            .ledger()
+            .transition_guarded(
+                id,
+                Transition::Accept,
+                "gate-1",
+                T0,
+                &DocketGuards::default(),
+                Some(&emit2),
+            )
+            .is_err());
+        assert!(p.bus().drain_outbox(10).unwrap().is_empty());
+
+        // Cancel emits through the same seam.
+        let b = add_task(&p, "emit on cancel");
+        claim_as(&p, b.id, "agent-1", Some("read"), None, None).unwrap();
+        let mut emit3 = OutboxEmit::new(
+            "01M8D2000000000000000000A3",
+            "plan/b",
+            EventClass::Completion,
+            "item cancelled",
+        );
+        emit3.data = serde_json::json!({"transition": "cancel"});
+        p.ledger()
+            .transition_guarded(
+                b.id,
+                Transition::Cancel,
+                "owner",
+                T0,
+                &DocketGuards::default(),
+                Some(&emit3),
+            )
+            .unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source_event_id, "01M8D2000000000000000000A3");
     }
 }

@@ -383,8 +383,28 @@ impl AppState {
             if report.published > 0 || report.archived > 0 {
                 tracing::info!(brain = %name, published = report.published, archived = report.archived, "drained bus outbox at open");
             }
+            // D2 (item 36): the same fresh-open seam runs the lazy
+            // docket expiry sweep — v1 has no background timer, so
+            // opening (and every docket transition) is when expired
+            // leases release.
+            let released = self.expire_dockets_once().await;
+            if !released.is_empty() {
+                tracing::info!(brain = %name, released = released.len(), "expired docket leases at open");
+            }
         }
         Ok(brain)
+    }
+
+    /// Snapshot of the currently open brains (name + handle) — the
+    /// sweeps that walk open state (D2 docket expiry) read the map
+    /// through here instead of reaching into it.
+    pub(crate) async fn open_brains(&self) -> Vec<(BrainName, Arc<OpenBrain>)> {
+        self.open
+            .read()
+            .await
+            .iter()
+            .map(|(n, b)| (n.clone(), b.clone()))
+            .collect()
     }
 
     /// Open (and heal) a brain WITHOUT draining: the publisher opens

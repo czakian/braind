@@ -146,6 +146,15 @@ pub struct BusConfig {
     pub digest_max_items: usize,
     /// Digest token budget (E5; see `digest_max_items`).
     pub digest_token_budget: usize,
+    /// Docket claim lease (D2, item 36): seconds a claim may sit
+    /// in_progress before the lazy expiry sweep releases it.
+    pub docket_lease_secs: u64,
+    /// Docket hop cap (D2): an item whose hop_count reaches this
+    /// refuses new claims (delegation depth).
+    pub max_hops: i64,
+    /// Docket slot cap (D2): in-progress claims one agent may hold
+    /// per partition before another claim refuses.
+    pub max_claims_per_agent: i64,
 }
 
 impl Default for BusConfig {
@@ -159,11 +168,24 @@ impl Default for BusConfig {
             live_days: caps.live_days,
             digest_max_items: 20,
             digest_token_budget: 1024,
+            docket_lease_secs: 3600,
+            // Frozen beside brain_store::ledger::DocketGuards::default.
+            max_hops: 5,
+            max_claims_per_agent: 4,
         }
     }
 }
 
 impl BusConfig {
+    /// The store-side docket guards (D2) these settings thread into
+    /// claim transitions.
+    pub fn guards(&self) -> brain_store::ledger::DocketGuards {
+        brain_store::ledger::DocketGuards {
+            max_hops: self.max_hops,
+            max_claims_per_agent: self.max_claims_per_agent,
+        }
+    }
+
     /// The store-side caps these settings thread into append/sweep.
     pub fn caps(&self) -> brain_store::bus::BusCaps {
         brain_store::bus::BusCaps {
@@ -183,7 +205,16 @@ impl BusConfig {
             ("live_max_events", self.live_max_events),
             ("digest_max_items", self.digest_max_items as u64),
             ("digest_token_budget", self.digest_token_budget as u64),
+            ("docket_lease_secs", self.docket_lease_secs),
         ];
+        for (key, v) in [
+            ("max_hops", self.max_hops),
+            ("max_claims_per_agent", self.max_claims_per_agent),
+        ] {
+            if v < 1 {
+                return Err(format!("[bus] {key} must be at least 1"));
+            }
+        }
         for (key, v) in nonzero {
             if v == 0 {
                 return Err(format!("[bus] {key} must be at least 1"));
@@ -321,6 +352,31 @@ mod tests {
                 ..Default::default()
             }
         );
+        // D2 (item 36): the same ONE [bus] section carries the docket
+        // lease/guards at their frozen defaults, overridable per key.
+        assert_eq!(
+            (d.docket_lease_secs, d.max_hops, d.max_claims_per_agent),
+            (3600, 5, 4)
+        );
+        assert_eq!(pre_bus.bus.docket_lease_secs, 3600);
+        assert_eq!(
+            d.guards(),
+            brain_store::ledger::DocketGuards::default(),
+            "config defaults and store defaults are one frozen pair"
+        );
+        let tuned: Config =
+            toml::from_str("[bus]\ndocket_lease_secs = 60\nmax_hops = 2\n").unwrap();
+        assert_eq!(tuned.bus.docket_lease_secs, 60);
+        assert_eq!(tuned.bus.guards().max_hops, 2);
+        assert_eq!(tuned.bus.guards().max_claims_per_agent, 4);
+        let zero: Config = toml::from_str("[bus]\ndocket_lease_secs = 0\n").unwrap();
+        assert!(zero
+            .bus
+            .validate()
+            .unwrap_err()
+            .contains("[bus] docket_lease_secs"));
+        let zero: Config = toml::from_str("[bus]\nmax_hops = 0\n").unwrap();
+        assert!(zero.bus.validate().unwrap_err().contains("[bus] max_hops"));
         // Unknown keys and unusable values refuse loudly.
         assert!(toml::from_str::<Config>("[bus]\nburstt = 9\n").is_err());
         let zero: Config = toml::from_str("[bus]\nburst = 0\n").unwrap();

@@ -5,8 +5,8 @@
 #
 #   stage 1 (default)   the nine skills -> $CODEX_HOME/skills/ (copies;
 #                       C1 proved codex-cli 0.171.0 reads that root),
-#                       plus agents/*.toml -> $CODEX_HOME/agents/ when
-#                       item 26 ships them (none ship yet)
+#                       plus the shipped braind-agent agent
+#                       (agents/braind-agent.toml -> $CODEX_HOME/agents/)
 #   stage 2 (--hooks)   + the SessionStart hook merged into
 #                       $CODEX_HOME/hooks.json (the ONE canonical form;
 #                       an inline [hooks] TOML table beside it would
@@ -24,8 +24,12 @@
 # installer-owned identities are replaced/removed — skill/agent copies
 # are digest-tracked in $CODEX_HOME/.braind-codex-manifest.json (an
 # edited or unmanaged destination is REFUSED, never clobbered, unless
-# --force; uninstall removes ONLY a manifest entry whose bytes match
-# its recorded digest exactly, so unowned copies always survive),
+# --force; a pre-existing byte-identical unowned copy is left in place
+# and UNOWNED, so install+revert preserves it; ownership intent is
+# recorded in the manifest's pending map BEFORE each payload becomes
+# visible, so a crash before the manifest settles is recoverable by
+# retry or revert; uninstall removes ONLY a manifest entry whose
+# bytes match its recorded digest exactly, so unowned copies survive),
 # destinations are confined to skills//agents/ (manifest keys are
 # validated; symlinked parents, dangling/symlink leaves and special
 # files are refused by type, never followed or read), hook entries
@@ -35,12 +39,24 @@
 # and near-miss lookalikes are foreign and kept; only identities of
 # the selected stage that THIS checkout ships are ever stripped).
 # hooks.json writes are atomic (same-directory temp + rename, mode
-# preserved, advisory lock + content recheck; a hooks.json symlinked
-# outside $CODEX_HOME is refused, never followed), the first
-# pre-hooks backup (hooks.json.bak-braind-hooks) is published
-# atomically (complete temp + no-overwrite link) once and never
-# overwritten, and a hooks.json THIS installer created is removed
-# again on revert, restoring its original absence. --dry-run: none.
+# preserved, stable never-unlinked advisory lock with all rollback
+# state read only after it is held, + content recheck; ANY hooks.json
+# symlink is refused before stage 1 publishes, never followed, so it
+# can never alias AGENTS.md or the installer's own records), hook
+# ownership comes from the install-time record in
+# .braind-codex-hooks-state.json (original presence, published digest,
+# recorded commands; intent is written BEFORE hooks.json is published)
+# — never from the current checkout's snippet — so cross-version
+# revert works, a user replacement is kept, and reverting a stage that
+# owns nothing is a true no-op. The first pre-hooks backup
+# (hooks.json.bak-braind-hooks) is published atomically (complete temp
+# + no-overwrite link) once and never overwritten, only when first
+# modifying a pre-existing user configuration — never for an
+# installer-created file — and a hooks.json THIS installer created is
+# removed again on revert, restoring its original absence. Removing
+# a registration retains its empty group slot so foreign groups keep
+# their trust indices; an unavoidable in-group index shift names the
+# affected foreign hook and the /hooks re-review step. --dry-run: none.
 #
 # This installer writes no AGENTS.md anywhere: ~/.codex/AGENTS.md
 # symlinks the shared ~/.agents/AGENTS.md and the bootstrap item owns
@@ -71,7 +87,7 @@ while [ $# -gt 0 ]; do
     --stop-hook) STOP_HOOK=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --stage) STAGE="${2:?--stage needs a number}"; shift 2 ;;
-    -h|--help) sed -n '2,55p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,71p' "$0"; exit 0 ;;
     *) echo "codex install: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -97,6 +113,24 @@ WANT_STAGE=1
 [ -n "$STAGE" ] && [ "$UNINSTALL" = 0 ] && WANT_STAGE="$STAGE"
 
 say() { printf '\033[1m[codex install]\033[0m %s\n' "$*"; }
+
+# Combined-install preflight (b55f t2-1): a hooks.json symlink is refused
+# BEFORE stage 1 publishes anything, whatever it points at — an in-home
+# target could otherwise create/alias AGENTS.md or installer records.
+hooks_target_preflight() {
+  [ "$DRY" = 1 ] && return 0
+  python3 - "$CODEX_HOME/hooks.json" <<'PY'
+import os, stat, sys
+p = sys.argv[1]
+if os.path.islink(p):
+    print(f"codex install: {p} is a symlink; refusing to follow any "
+          "hooks.json symlink (replace it with a regular file)", file=sys.stderr)
+    raise SystemExit(1)
+if os.path.lexists(p) and not stat.S_ISREG(os.lstat(p).st_mode):
+    print(f"codex install: {p} is not a regular file; refusing", file=sys.stderr)
+    raise SystemExit(1)
+PY
+}
 
 # ---- stage 1: digest-safe skill/agent copies -------------------------
 stage1() { # mode(install|uninstall)
@@ -214,6 +248,7 @@ if home_st is not None and not stat.S_ISDIR(home_st.st_mode) \
     refuse(f"{home} exists and is not a directory")
 
 manifest = {}
+pending = {}
 manifest_present = False
 if os.path.lexists(manifest_path):
     mst = lstat_or_none(manifest_path)
@@ -234,10 +269,38 @@ if os.path.lexists(manifest_path):
         refuse("manifest keys outside the managed skills//agents/ trees "
                f"or with bad digests: {sorted(bad)} — refusing before "
                "touching anything (fix or remove the manifest)")
+    pending = mdoc.get("pending", {})
+    def _pend_ok(v):
+        return isinstance(v, dict) \
+            and isinstance(v.get("sha256"), str) and HEX64.match(v["sha256"]) \
+            and isinstance(v.get("prior_exists"), bool) \
+            and (v.get("prior_sha256") is None
+                 or (isinstance(v.get("prior_sha256"), str)
+                     and HEX64.match(v["prior_sha256"])))
+    if not isinstance(pending, dict) or any(
+            not valid_rel(r) or not _pend_ok(v) for r, v in pending.items()):
+        refuse("manifest 'pending' records are malformed — refusing before "
+               "touching anything (fix or remove the manifest)")
 
-def publish_manifest(files):
-    payload = json.dumps({"files": dict(sorted(files.items()))}, indent=2) + "\n"
-    atomic_write(manifest_path, payload.encode("utf-8"))
+# Ownership intent is recorded BEFORE each payload becomes visible
+# (b55f t2-4): pending[rel] carries the expected digest and the prior
+# state, so a crash between publishing the payload and settling the
+# manifest is recoverable on the next run, whichever way it goes.
+def publish_manifest(files, pending=None):
+    doc = {"files": dict(sorted(files.items()))}
+    if pending:
+        doc["pending"] = {r: pending[r] for r in sorted(pending)}
+    atomic_write(manifest_path, (json.dumps(doc, indent=2) + "\n").encode())
+
+# Resolve any interrupted publish before anything else reads ownership.
+for rel, pend in list(pending.items()):
+    dst = os.path.join(home, rel)
+    st = lstat_or_none(dst)
+    cur = sha(dst) if st is not None and stat.S_ISREG(st.st_mode) else None
+    if cur is not None and cur == pend["sha256"]:
+        manifest[rel] = pend["sha256"]   # payload landed: it is ours
+    # else the payload never landed (prior/absent) or was since replaced
+    # (kept/not-ours via the recorded digest rules below) — drop intent.
 
 if mode == "install":
     # Preflight EVERY destination before writing anything (b55f F2/F6):
@@ -270,13 +333,31 @@ if mode == "install":
         dst = os.path.join(home, rel)
         with open(src, "rb") as f:
             data = f.read()
+        want = hashlib.sha256(data).hexdigest()
         st = lstat_or_none(dst)
+        prior = sha(dst) if st is not None else None
+        # A pre-existing byte-identical copy that is not digest-owned
+        # is NOT ours (b55f t2-2): leave it in place and unowned so a
+        # later revert preserves it. (--force explicitly claims it.)
+        if prior == want and manifest.get(rel) != want and not force:
+            new_manifest.pop(rel, None)
+            print(f"kept pre-existing identical, unowned: {rel}")
+            continue
+        if prior == want and manifest.get(rel) == want:
+            new_manifest[rel] = want
+            continue
         bits = st.st_mode & 0o7777 if st is not None else 0o644
+        # Record recoverable intent BEFORE the payload becomes visible
+        # (b55f t2-4), then settle it after every single file (b55f F6).
+        pend = {"sha256": want, "prior_exists": st is not None,
+                "prior_sha256": prior}
+        publish_manifest(new_manifest, {rel: pend})
         atomic_write(dst, data, bits)
         new_manifest[rel] = sha(dst)
-        # Republish after EVERY file: a failure mid-loop can never
-        # leave a completed copy outside the manifest (b55f F6), so a
-        # retry or a staged revert always sees the written prefix.
+        publish_manifest(new_manifest)
+    # Settle outs (unowned identicals popped above) even when no file
+    # in this run needed a publish.
+    if new_manifest != manifest or pending:
         publish_manifest(new_manifest)
     n_skills = len({r.split("/")[1] for r in sources if r.startswith("skills/")})
     n_agents = sum(1 for r in sources if r.startswith("agents/"))
@@ -408,48 +489,25 @@ def managed_name(command):
         return parts[-1]
     return None
 
-# --- target confinement (b55f F2/F3): never silently follow a
-# hooks.json symlink out of the explicitly selected CODEX_HOME, never
-# read a special file, and an uninstall with no hooks.json is a no-op
-# that creates nothing (no placeholder, lock, or backup).
+# --- target confinement (b55f F2/t2-1): ANY hooks.json symlink is
+# refused, never followed — an in-home target could otherwise create
+# AGENTS.md or alias the installer's own records. Only lstat-level
+# checks happen before the lock; ALL rollback state is read after it
+# is held (b55f t2-8). An uninstall whose home does not exist is a
+# no-op that creates nothing (no placeholder, lock, or backup).
 target_path = os.path.abspath(target_arg)
 home_dir = os.path.dirname(target_path)
-resolved_home = os.path.realpath(home_dir)
+target_dir = home_dir
 if os.path.islink(target_path):
-    resolved = os.path.realpath(target_path)
-    try:
-        inside = os.path.commonpath([resolved, resolved_home]) == resolved_home
-    except ValueError:
-        inside = False
-    if not inside:
-        raise SystemExit(
-            f"codex install: {target_arg} is a symlink to {resolved}, outside "
-            f"{home_dir}; refusing to follow it (point CODEX_HOME at that home "
-            "explicitly, or replace the symlink with a regular file)")
-    target_path = resolved
-target_dir = os.path.dirname(target_path)
-state_path = os.path.join(home_dir, ".braind-codex-hooks-state.json")
-state_created = False
-try:
-    _sst = os.lstat(state_path)
-except OSError:
-    _sst = None
-if _sst is not None and stat.S_ISREG(_sst.st_mode):
-    try:
-        with open(state_path, encoding="utf-8") as f:
-            state_created = bool(json.load(f).get("created_hooks_json"))
-    except (OSError, ValueError, AttributeError):
-        state_created = False
-if mode == "uninstall" and not os.path.lexists(target_path):
+    raise SystemExit(
+        f"codex install: {target_arg} is a symlink; refusing to follow any "
+        "hooks.json symlink (replace it with a regular file)")
+if mode == "install":
+    os.makedirs(home_dir, exist_ok=True)
+elif not os.path.isdir(home_dir):
     print("uninstall hooks: no hooks.json present; nothing to do")
     sys.exit(0)
-if os.path.lexists(target_path) \
-        and not stat.S_ISREG(os.lstat(target_path).st_mode):
-    raise SystemExit(f"codex install: {target_path} is not a regular file; "
-                     "refusing to read or replace it")
-if mode == "install":
-    os.makedirs(target_dir, exist_ok=True)
-    os.makedirs(home_dir, exist_ok=True)
+state_path = os.path.join(home_dir, ".braind-codex-hooks-state.json")
 
 def fsync_dir(d):
     fd = os.open(d, os.O_RDONLY)
@@ -458,11 +516,34 @@ def fsync_dir(d):
     finally:
         os.close(fd)
 
-def write_state():
+import hashlib
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+# Install-time ownership record (b55f t2-3/t2-4), version 2: original
+# presence, the digest of the bytes this installer last published,
+# and the exact recorded (script, stage, event, command) entries.
+# Rollback compares against THIS, never against the current
+# checkout's snippet. Intent is written unsettled (with the prior
+# settled state and prior target identity) BEFORE hooks.json is
+# published, then settled after, so an interruption between the two
+# publications is recoverable on the next run under the lock.
+STATE_KEYS = ("version", "created_hooks_json", "installed_sha256",
+              "intended_exists", "installed", "settled", "prior_state",
+              "prior_target_exists", "prior_target_sha256")
+
+def _snapshot(st):
+    if st is None:
+        return None
+    snap = {k: st.get(k) for k in STATE_KEYS}
+    snap.update({"version": 2, "settled": True, "prior_state": None})
+    return snap
+
+def write_state_obj(st):
     fd, tmp = tempfile.mkstemp(dir=home_dir, prefix=".braind-hooks-state-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"created_hooks_json": True}, f)
+            json.dump(st, f, indent=2)
             f.write("\n"); f.flush(); os.fsync(f.fileno())
         os.replace(tmp, state_path)
         fsync_dir(home_dir)
@@ -471,16 +552,99 @@ def write_state():
         except OSError: pass
         raise
 
+def delete_state():
+    try: os.unlink(state_path)
+    except OSError: pass
+    else:
+        try: fsync_dir(home_dir)
+        except OSError: pass
+
+def load_state():
+    """(state|None, legacy). A v1 record (created flag only) has no
+    published identity to compare against, so it is flagged legacy
+    and confined to the conservative fallbacks below."""
+    try:
+        sst = os.lstat(state_path)
+    except OSError:
+        return None, False
+    if not stat.S_ISREG(sst.st_mode):
+        raise SystemExit(f"codex install: {state_path} is not a regular file; refusing")
+    try:
+        with open(state_path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"codex install: {state_path} is unreadable/invalid ({e}); "
+                         "refusing to infer hook ownership without it")
+    if not isinstance(doc, dict):
+        raise SystemExit(f"codex install: {state_path} is not an object; refusing")
+    if doc.get("version") == 2:
+        inst = doc.get("installed", [])
+        ok = isinstance(inst, list) and all(
+            isinstance(e, dict) and isinstance(e.get("command"), str)
+            and isinstance(e.get("event"), str) for e in inst)
+        if not ok:
+            raise SystemExit(f"codex install: {state_path} has malformed "
+                             "installed records; refusing")
+        doc.setdefault("settled", True)
+        return doc, False
+    return {"version": 2, "created_hooks_json": bool(doc.get("created_hooks_json")),
+            "installed_sha256": None, "intended_exists": True, "installed": [],
+            "settled": True, "prior_state": None,
+            "prior_target_exists": True, "prior_target_sha256": None}, True
+
+def recover_state(st):
+    """Settle or roll back an intent record whose payload publish may
+    or may not have landed. Runs under the lock."""
+    cur_exists = os.path.lexists(target_path)
+    cur_sha = None
+    if cur_exists and stat.S_ISREG(os.lstat(target_path).st_mode):
+        with open(target_path, "rb") as f:
+            cur_sha = _sha(f.read())
+    intended_exists = bool(st.get("intended_exists", True))
+    if (intended_exists and cur_sha is not None
+            and cur_sha == st.get("installed_sha256")) \
+            or (not intended_exists and not cur_exists):
+        settled = _snapshot(st)  # payload landed
+        if not settled.get("installed"):
+            delete_state()
+            return None
+        write_state_obj(settled)
+        return settled
+    prior_exists = st.get("prior_target_exists")
+    if (prior_exists and cur_sha is not None
+            and cur_sha == st.get("prior_target_sha256")) \
+            or (prior_exists is False and not cur_exists):
+        prior = st.get("prior_state")  # payload never landed
+        if not prior:
+            delete_state()
+            return None
+        write_state_obj(prior)
+        return prior
+    # Intervening change: keep recorded commands, forget the digest so
+    # absence-restoration can never fire against unknown bytes.
+    settled = _snapshot(st)
+    settled["installed_sha256"] = None
+    if not settled.get("installed"):
+        delete_state()
+        return None
+    write_state_obj(settled)
+    return settled
+
 stripped = {}
 removed_created = False
+note = None
+# Stable lock for this home (b55f t2-8): same pathname/inode forever,
+# NEVER unlinked, so waiters can never end up holding different locks.
 lock_path = target_path + ".braind-lock"
 lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
 try:
     fcntl.flock(lock_fd, fcntl.LOCK_EX)
-    for name in os.listdir(target_dir):
-        if name.startswith(".hooks.bak-braind-") and name.endswith(".tmp"):
-            try: os.unlink(os.path.join(target_dir, name))
-            except OSError: pass
+    state, legacy = load_state()
+    if state is not None and not state.get("settled", True):
+        state = recover_state(state)
+        legacy = False
+    if state is not None:
+        state = _snapshot(state)
     existed = os.path.lexists(target_path)
     if mode == "uninstall" and not existed:
         print("uninstall hooks: no hooks.json present; nothing to do")
@@ -495,40 +659,58 @@ try:
         before_mode = os.lstat(target_path).st_mode & 0o7777
         with open(target_path, "rb") as f:
             raw_before = f.read()
-        # First pre-hooks backup, published atomically (b55f F4): the
-        # final name appears only via a no-overwrite link of a
-        # complete, fsynced temp, so an interrupted copy can never
-        # consume the name with a partial file. No backup is minted
-        # for an originally-absent target (b55f F3).
-        if not os.path.lexists(backup_path):
-            fd, btmp = tempfile.mkstemp(dir=target_dir,
-                                         prefix=".hooks.bak-braind-",
-                                         suffix=".tmp")
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(raw_before); f.flush(); os.fsync(f.fileno())
-                os.chmod(btmp, before_mode)
-                try:
-                    os.link(btmp, backup_path)
-                    fsync_dir(target_dir)
-                except FileExistsError:
-                    pass
-            finally:
-                try: os.unlink(btmp)
-                except OSError: pass
-    created_now = mode == "install" and not existed
+    cur_sha = _sha(raw_before) if raw_before is not None else None
+    # Original presence comes from the install-time record when one
+    # exists; only a first-ever merge may derive it from the disk.
+    created_flag = bool(state["created_hooks_json"]) if state else not existed
     doc = json.loads(raw_before.decode("utf-8")) if existed else {"hooks": {}}
     if not isinstance(doc, dict):
         raise SystemExit("hooks.json: top-level value is not an object; refusing")
     hooks = doc.get("hooks") or {}
     if not isinstance(hooks, dict):
         raise SystemExit("hooks.json: 'hooks' is not an object; refusing")
-    # Merge in place (b55f F7): Codex trust keys carry positional
-    # indices, so a managed entry is updated at its existing
-    # group/hook position, groups with no managed entry (including
-    # pre-existing empty groups) keep their exact position and value,
-    # and only a group emptied by removing OUR entry is dropped.
+    # Ownership for stripping (b55f t2-3): with a v2 record, ONLY the
+    # exact recorded (event, command) entries of the selected stage
+    # are ours — the current checkout's snippet proves nothing, and
+    # a stage that owns no recorded entries is a true no-op. Without
+    # a v2 record (never installed here, or a v1 record), fall back to
+    # the literal path-shape identity confined to shipped stages.
+    recorded = list(state.get("installed") or []) if state else []
+    use_recorded = state is not None and not legacy
+    strip_recorded = {}   # (event, command) -> recorded entry
+    strip_scripts = set(strip)
+    stage_of = {}
+    for _s, _names in STAGE_SCRIPTS.items():
+        for _n in _names:
+            stage_of[_n] = _s
+    if mode == "uninstall":
+        if use_recorded:
+            cand = [e for e in recorded
+                    if stage == "all-hooks" or e.get("stage") == stage]
+            if not cand:
+                print(f"uninstall hooks: stage {stage} owns no recorded "
+                      "entries; nothing to do")
+                sys.exit(0)
+            strip_recorded = {(e["event"], e["command"]): e for e in cand}
+            strip_scripts = set()
+        elif not strip_scripts:
+            print(f"uninstall hooks: stage {stage} ships nothing in this "
+                  "checkout; nothing to do")
+            sys.exit(0)
+    else:
+        strip_recorded = {(e["event"], e["command"]): e for e in recorded
+                          if e.get("script") in add}
+    # Merge in place (b55f F7/t2-6): Codex trust keys carry positional
+    # indices, so a managed entry is updated at its existing position
+    # and a group emptied by removing OUR entry RETAINS its empty
+    # slot, keeping every following foreign group at its index. An
+    # in-group removal before a foreign hook cannot retain a hook
+    # slot, so those foreign commands are collected for a re-review
+    # warning naming the affected hook.
     placed = set()
+    removed_count = 0
+    found_recorded = set()
+    displaced = []
     stripped = {}
     for event, groups in hooks.items():
         if not isinstance(groups, list):
@@ -539,24 +721,30 @@ try:
             if not isinstance(grp, dict) or not isinstance(grp.get("hooks"), list):
                 kept_groups.append(grp)
                 continue
-            kept, removed_any = [], False
+            kept, seen_removed = [], False
             for h in grp["hooks"]:
-                name = managed_name(h.get("command", "")) if isinstance(h, dict) else None
-                if name is not None and name in strip:
-                    if mode == "install" and name in add and name not in placed \
-                            and desired[name][0] == event:
-                        kept.append({**h, **desired[name][2]})
-                        placed.add(name)
+                cmd = h.get("command", "") if isinstance(h, dict) else ""
+                rec = strip_recorded.get((event, cmd))
+                name = managed_name(cmd) if isinstance(h, dict) else None
+                owned = rec is not None or (name is not None and name in strip_scripts)
+                if owned:
+                    eff = (rec or {}).get("script") or name
+                    if rec is not None:
+                        found_recorded.add((event, cmd))
+                    if mode == "install" and eff in add and eff not in placed \
+                            and desired[eff][0] == event:
+                        kept.append({**h, **desired[eff][2]})
+                        placed.add(eff)
                     else:
-                        removed_any = True
+                        removed_count += 1
+                        seen_removed = True
                     continue
+                if seen_removed and isinstance(cmd, str) and cmd \
+                        and cmd not in displaced:
+                    displaced.append(cmd)
                 kept.append(h)
-            if kept:
-                kept_groups.append({**grp, "hooks": kept})
-            elif not removed_any:
-                kept_groups.append(grp)
-        if kept_groups or not groups:
-            stripped[event] = kept_groups
+            kept_groups.append({**grp, "hooks": kept})
+        stripped[event] = kept_groups
     if mode == "install":
         if not doc.get("description"):
             doc["description"] = snippet_description
@@ -566,54 +754,181 @@ try:
                 stripped.setdefault(event, []).append({**base, "hooks": [hook]})
                 placed.add(name)
     doc["hooks"] = stripped
-    # b55f F3: reverting an installer-created hooks.json with no
-    # intervening user change removes the file, restoring absence.
-    pristine = stripped == {} and set(doc) <= {"description", "hooks"} \
-        and doc.get("description", snippet_description) == snippet_description
-    def check_unchanged():
-        if existed:
-            with open(target_path, "rb") as f:
-                if f.read() != raw_before:
-                    raise SystemExit("hooks.json changed on disk during merge; rerun to avoid clobbering it")
-        elif os.path.lexists(target_path):
-            raise SystemExit("hooks.json appeared on disk during merge; rerun to avoid clobbering it")
-    if mode == "uninstall" and state_created and pristine:
-        check_unchanged()
-        os.unlink(target_path)
-        fsync_dir(target_dir)
-        removed_created = True
-        try: os.unlink(state_path)
-        except OSError: pass
+    # Entries this installer will own in the published file: prior
+    # recorded entries still present (never a scan that would claim
+    # another checkout's Stop, b55f F8), plus what install placed.
+    def present(entry):
+        return any(isinstance(g, dict) and isinstance(g.get("hooks"), list)
+                   and any(isinstance(h, dict)
+                           and h.get("command") == entry["command"]
+                           for h in g["hooks"])
+                   for g in stripped.get(entry["event"], [])
+                   if isinstance(stripped.get(entry["event"]), list))
+    final_entries = []
+    if mode == "uninstall" and use_recorded:
+        final_entries = [e for e in recorded
+                         if (e["event"], e["command"]) not in strip_recorded
+                         and present(e)]
+    elif mode == "uninstall":
+        for ev, gs in stripped.items():
+            if not isinstance(gs, list):
+                continue
+            for g in gs:
+                if not isinstance(g, dict) or not isinstance(g.get("hooks"), list):
+                    continue
+                for h in g["hooks"]:
+                    nm = managed_name(h.get("command", "")) if isinstance(h, dict) else None
+                    if nm in shipped:
+                        final_entries.append({"script": nm, "stage": stage_of[nm],
+                                              "event": ev, "command": h["command"]})
     else:
-        fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=".hooks.braind-", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(doc, f, indent=2)
-                f.write("\n"); f.flush(); os.fsync(f.fileno())
-            os.chmod(tmp_path, before_mode)
+        final_entries = [e for e in recorded
+                         if e.get("script") not in add and present(e)]
+        for nm in sorted(placed):
+            ev, _tpl, hook = desired[nm]
+            final_entries.append({"script": nm, "stage": stage_of[nm],
+                                  "event": ev, "command": hook["command"]})
+    # Uninstall that removed nothing touches nothing — not the file
+    # (not even a reformat), not the backup. Recorded entries already
+    # gone from the file are dropped from the record only: the file
+    # as it stands (e.g. a user {} replacement) is the user's.
+    if mode == "uninstall" and removed_count == 0:
+        if use_recorded:
+            if final_entries:
+                keep = _snapshot(state)
+                keep.update({"installed": final_entries,
+                             "installed_sha256": cur_sha,
+                             "intended_exists": existed})
+                write_state_obj(keep)
+            else:
+                delete_state()
+            note = ("uninstall hooks: recorded entries already gone; "
+                    "hooks.json kept as-is")
+        else:
+            note = "uninstall hooks: no managed entries present; nothing to do"
+        stripped = hooks
+    else:
+        new_bytes = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+        # Absence restoration (b55f F3/t2-3): only against the recorded
+        # published digest, when this revert removes every recorded
+        # entry of an installer-created file. A v1 record has no
+        # digest, so it stays on the conservative remainder check and
+        # still requires an actual removal in this run.
+        delete_file = False
+        if mode == "uninstall" and created_flag and not final_entries:
+            # The remainder after stripping must be installer scaffolding
+            # ALONE (no foreign hooks, no extra user keys) — a reinstall
+            # may have absorbed user content into the published bytes,
+            # and that content keeps the file. The description VALUE is
+            # never compared to this checkout (that was the t2-3 bug).
+            only_empty = all(
+                isinstance(gs, list) and all(
+                    isinstance(g, dict) and not g.get("hooks") for g in gs)
+                for gs in stripped.values()) \
+                and set(doc) <= {"description", "hooks"}
+            if use_recorded:
+                delete_file = only_empty \
+                    and state.get("installed_sha256") is not None \
+                    and cur_sha == state.get("installed_sha256") \
+                    and found_recorded == set(strip_recorded)
+            elif state is not None and removed_count > 0:
+                delete_file = only_empty \
+                    and doc.get("description", snippet_description) == snippet_description
+        modified = delete_file or not existed or new_bytes != raw_before
+        if not modified:
+            # Byte-identical outcome: publish nothing, mint no backup;
+            # only settle the ownership record onto the existing bytes.
+            if final_entries and (state is None or legacy
+                                  or state.get("installed") != final_entries
+                                  or state.get("installed_sha256") != cur_sha):
+                write_state_obj({"version": 2, "created_hooks_json": created_flag,
+                                 "installed_sha256": cur_sha,
+                                 "intended_exists": True,
+                                 "installed": final_entries, "settled": True,
+                                 "prior_state": None,
+                                 "prior_target_exists": existed,
+                                 "prior_target_sha256": cur_sha})
+            elif not final_entries and state is not None and not legacy:
+                delete_state()
+        else:
+            # First pre-hooks backup (b55f F4/t2-5), only when first
+            # modifying a pre-existing USER configuration: never for
+            # an installer-created file, never from bytes we published,
+            # never on a no-op. Published atomically by no-overwrite
+            # link of a complete temp; only THIS operation's own temp
+            # is ever unlinked (b55f t2-9).
+            ours = use_recorded and state.get("installed_sha256") is not None \
+                and cur_sha == state.get("installed_sha256")
+            if existed and not created_flag and not ours \
+                    and not os.path.lexists(backup_path):
+                fd, btmp = tempfile.mkstemp(dir=target_dir,
+                                             prefix=".hooks.bak-braind-",
+                                             suffix=".tmp")
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(raw_before); f.flush(); os.fsync(f.fileno())
+                    os.chmod(btmp, before_mode)
+                    try:
+                        os.link(btmp, backup_path)
+                        fsync_dir(target_dir)
+                    except FileExistsError:
+                        pass
+                finally:
+                    try: os.unlink(btmp)
+                    except OSError: pass
+            def check_unchanged():
+                if existed:
+                    with open(target_path, "rb") as f:
+                        if f.read() != raw_before:
+                            raise SystemExit("hooks.json changed on disk during merge; rerun to avoid clobbering it")
+                elif os.path.lexists(target_path):
+                    raise SystemExit("hooks.json appeared on disk during merge; rerun to avoid clobbering it")
+            # Intent BEFORE the payload becomes visible (b55f t2-4).
+            intent = {"version": 2, "created_hooks_json": created_flag,
+                      "installed_sha256": None if delete_file else _sha(new_bytes),
+                      "intended_exists": not delete_file,
+                      "installed": final_entries, "settled": False,
+                      "prior_state": _snapshot(state),
+                      "prior_target_exists": existed,
+                      "prior_target_sha256": cur_sha}
+            write_state_obj(intent)
             check_unchanged()
-            os.replace(tmp_path, target_path)
-            fsync_dir(target_dir)
-        except BaseException:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
-        if created_now:
-            write_state()
-        elif mode == "uninstall" and state_created:
-            # User changed the installer-created file: it is theirs
-            # now; drop our creation record and keep the file.
-            try: os.unlink(state_path)
-            except OSError: pass
+            if delete_file:
+                os.unlink(target_path)
+                fsync_dir(target_dir)
+                removed_created = True
+            else:
+                fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=".hooks.braind-", suffix=".tmp")
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(new_bytes); f.flush(); os.fsync(f.fileno())
+                    os.chmod(tmp_path, before_mode)
+                    check_unchanged()
+                    os.replace(tmp_path, target_path)
+                    fsync_dir(target_dir)
+                except BaseException:
+                    try: os.unlink(tmp_path)
+                    except OSError: pass
+                    raise
+            if final_entries:
+                settled = dict(intent)
+                settled.update({"settled": True, "prior_state": None,
+                                "prior_target_exists": not delete_file,
+                                "prior_target_sha256": intent["installed_sha256"]})
+                write_state_obj(settled)
+            else:
+                delete_state()
+            for cmd in displaced:
+                print(f"warning: removing a managed hook shifted foreign "
+                      f"hook {cmd} within its group, changing its "
+                      "positional trust key — re-review that hook via "
+                      "/hooks in an interactive Codex session")
 finally:
-    os.close(lock_fd)
-    if removed_created:
-        try: os.unlink(lock_path)
-        except OSError: pass
+    os.close(lock_fd)  # the lock file itself is never unlinked (t2-8)
 if removed_created:
     print("uninstall hooks: removed installer-created hooks.json (original absence restored)")
+elif note:
+    print(note)
 else:
     print(f"{mode} hooks: events now {', '.join(sorted(stripped)) or '(none)'}")
 PY
@@ -663,15 +978,20 @@ $(say "hooks merged but INACTIVE until trusted — they will NOT fire yet")
   re-review before it fires again. Never use
   --dangerously-bypass-hook-trust for live use (scratch probes only).
   Verify in scratch instead of trusting this output. The sentinel
-  below prints HOOK-SENTINEL-OK only if the SCRATCH ROLLOUT under
-  sessions/ contains the hook's hooks.additional_context item —
-  i.e. SessionStart actually fired; the model's reply proves nothing:
+  below parses THIS RUN's rollout JSONL under sessions/ (files newer
+  than the pre-run marker only) and prints HOOK-SENTINEL-OK only if
+  a payload.internal_chat_message_metadata_passthrough
+  content_item_kinds carries hooks.additional_context AND the same
+  item carries the expected braind pointer payload (a probe
+  codeword, an assistant message merely mentioning the kind, an
+  older rollout, or the model's reply prove nothing):
     bash $q_lifecycle
-    tmp=\$(mktemp -d) && [ -n "\$tmp" ] && CODEX_HOME="\$tmp" bash $q_install --hooks >/dev/null && CODEX_HOME="\$tmp" codex exec --dangerously-bypass-hook-trust 'reply with exactly: ok' >/dev/null && grep -rq 'hooks.additional_context' "\$tmp/sessions" && echo HOOK-SENTINEL-OK # scratch CODEX_HOME only, never live
-  Negative control: rerun that scratch sequence WITHOUT --hooks in
-  the scratch home (or after deleting its hooks.json): the grep
-  must find nothing and HOOK-SENTINEL-OK must NOT print. If it
-  prints there too, the check is being fooled, not the hook firing.
+    tmp=\$(mktemp -d) && [ -n "\$tmp" ] && CODEX_HOME="\$tmp" bash $q_install --hooks >/dev/null && touch "\$tmp/.braind-sentinel-marker" && sleep 1 && CODEX_HOME="\$tmp" codex exec --dangerously-bypass-hook-trust 'reply with exactly: ok' >/dev/null && python3 -c 'import glob,json,os,sys; root=os.path.join(sys.argv[1],"sessions"); mark=os.path.getmtime(os.path.join(sys.argv[1],".braind-sentinel-marker")); files=[p for p in glob.glob(root+"/**/*.jsonl",recursive=True) if os.path.getmtime(p)>=mark]; typed=lambda o: isinstance(o,dict) and ("hooks.additional_context" in (o.get("content_item_kinds") or []) or any(typed(v) for v in o.values())) or (isinstance(o,list) and any(typed(v) for v in o)); found=any(typed(e) and "mcp__brains__think" in json.dumps(e) and "registered MCP server named" in json.dumps(e) for p in files for line in open(p) for e in [json.loads(line)] if line.strip()); sys.exit(0 if found else 1)' "\$tmp" && echo HOOK-SENTINEL-OK # scratch CODEX_HOME only, never live
+  Negative control: run it in a SEPARATE fresh scratch home
+  (a new mktemp -d, a fresh rollout) WITHOUT --hooks:
+  HOOK-SENTINEL-OK must NOT print there. Never reuse the positive
+  run's scratch home for the control — an earlier rollout in it
+  would fool a whole-tree search, not prove firing.
 EOF
 }
 
@@ -685,6 +1005,7 @@ if [ "$UNINSTALL" = 1 ]; then
   exit 0
 fi
 
+[ "$WANT_STAGE" -ge 2 ] && hooks_target_preflight
 stage1 install
 if [ "$WANT_STAGE" -ge 2 ]; then
   merge_hooks install "$WANT_STAGE"

@@ -25,9 +25,10 @@ hooks plan item 20), not inferred from docs or from other harnesses.
   no-ship (item 24 disposition).
 - **Agent** — Codex reads standalone per-agent `.toml` files from
   `$CODEX_HOME/agents/` (required `name`, `description`,
-  `developer_instructions`; C1-proven). The braind-agent definition
-  is item 26 and does not ship yet; when `clients/codex/agents/*.toml`
-  exists, stage 1 installs it alongside the skills.
+  `developer_instructions`; C1-proven). The shipped braind-agent
+  definition (`clients/codex/agents/braind-agent.toml`, item 26)
+  installs at stage 1 alongside the nine skills; `smoke.sh` requires
+  it, and the installer tests assert its installed and reverted state.
 - **`hooks/scripts/braind-session-start.sh`** — the S1 SessionStart
   pointer (fail-open, <300 tokens, self-subordinating, never talks
   to the daemon), shipped as the canonical `hooks/hooks.json`
@@ -57,7 +58,7 @@ Stages match the item-21 regression protocol exactly; never bundle
 stages, and a regression revert is one command per stage.
 
 ```sh
-clients/codex/install.sh                    # stage 1: skills (+agent when shipped)
+clients/codex/install.sh                    # stage 1: nine skills + braind-agent agent
 clients/codex/install.sh --hooks            # stage 2: + SessionStart in $CODEX_HOME/hooks.json
 clients/codex/install.sh --hooks --stop-hook  # stage 3: REFUSED today (item 31 floor; no Stop ships)
 clients/codex/install.sh --uninstall --stage 2   # revert stage 2 only
@@ -70,24 +71,39 @@ refused outright) — point it at a scratch directory to rehearse.
 Guarantees: skill/agent copies are digest-tracked
 (`.braind-codex-manifest.json` in `$CODEX_HOME`); an edited or
 unmanaged destination is refused, never clobbered, unless
-`--force`, and uninstall removes only a manifest entry matching
-its recorded digest exactly, so copies this installer never wrote
-(including byte-identical ones) always survive. Destinations are
-confined to `skills/`/`agents/`: manifest keys are validated and
-symlinked parents, symlink/special-file leaves, and a `hooks.json`
-symlinked out of `$CODEX_HOME` are refused, never followed. Hook
-entries are replaced/removed only on an exact literal identity (a
-supported literal spelling of the absolute path under
-`clients/codex/hooks/scripts/` this installer writes), only for
-stages this checkout actually ships, and in place — foreign groups
-keep their values and positions (Codex trust keys are positional);
-shell expressions (`$vars`, globs), wrappers and near-miss
-lookalikes are kept. `hooks.json` writes are atomic with mode
-preserved, the first pre-hooks backup
+`--force`. Ownership intent is recorded *before* each payload
+becomes visible (a `pending` manifest entry / an unsettled hooks
+state), so an interruption between publishing a file and settling
+its record is recoverable by the next run's retry or revert. A
+pre-existing byte-identical unowned copy is left in place and
+unowned, so a full install+revert preserves it, and uninstall
+removes only a manifest entry matching its recorded digest exactly.
+Destinations are confined to `skills/`/`agents/`: manifest keys are
+validated and symlinked parents and symlink/special-file leaves are
+refused, never followed — including *any* `hooks.json` symlink,
+refused before stage 1 publishes, so it can never create or alias
+`AGENTS.md` or the installer's own records. Hook rollback reads the
+install-time record in `.braind-codex-hooks-state.json` (original
+presence, published digest, recorded commands), never the current
+checkout's snippet: cross-version revert restores the original
+absence, a user-replaced `hooks.json` is kept byte-for-byte, and
+reverting a stage that owns no recorded entries touches nothing.
+Hook entries are replaced/removed only on that recorded identity
+(first-ever merges fall back to the exact literal path identity
+under `clients/codex/hooks/scripts/`), and in place — removing a
+registration retains its empty group slot so foreign groups keep
+their trust indices, and an unavoidable in-group index shift names
+the affected foreign hook plus the `/hooks` re-review step; shell
+expressions (`$vars`, globs), wrappers and near-miss lookalikes are
+kept. `hooks.json` writes are atomic with mode preserved under a
+stable never-unlinked advisory lock (rollback state is read only
+after the lock is held; nothing is ever deleted by filename
+pattern), the first pre-hooks backup
 (`hooks.json.bak-braind-hooks`) is published atomically once and
-never overwritten, and reverting an installer-created `hooks.json`
-removes it again, restoring its original absence. `--dry-run`
-writes nothing.
+never overwritten — only when first modifying a pre-existing user
+configuration, never for an installer-created file — and reverting
+an installer-created `hooks.json` removes it again, restoring its
+original absence. `--dry-run` writes nothing.
 
 ### Hook trust is a human step
 
@@ -100,10 +116,13 @@ invalidate it, but editing the definition (or reinstalling from a
 different checkout path) requires `/hooks` re-review. Never use
 `--dangerously-bypass-hook-trust` for live use; it is for scratch
 probes only (the installer's own closing verify command runs it
-against a scratch `CODEX_HOME`, and prints its sentinel only when
-the scratch rollout contains the hook's `hooks.additional_context`
-item — a model reply parroting a codeword proves nothing; the
-installer also prints the matching negative control).
+against a scratch `CODEX_HOME`, parses that run's rollout JSONL,
+and prints its sentinel only when a typed developer item
+(`content_item_kinds` carrying `hooks.additional_context`) carries
+the expected braind pointer payload — a probe codeword, a message
+merely mentioning the kind, an older rollout, or a model reply
+proves nothing; the matching negative control runs in a separate
+fresh scratch home with a fresh rollout).
 
 ## Smoke check
 

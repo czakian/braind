@@ -58,17 +58,27 @@
 #    single quotations resolve locally, and indented code or an
 #    element opened on a later raw-block line keeps hidden
 #    scope; quotation boundaries survive stripping (character-
-#    reference quotes decode, a quote opened in dropped element
-#    content governs later sentences, a coordinated possessive
-#    readable as a closing quote is indeterminate), and hidden
-#    scope is container-aware (blockquote indented code is
-#    literal, markup after a same-line comment close scopes);
+#    reference quotes decode through the standard entity table,
+#    a quote opened in dropped element content governs later
+#    sentences, an apostrophe in dropped content keeps its
+#    classifying source neighbours so an emphasis-split
+#    contraction never changes a candidate's kind, a coordinated
+#    possessive in either form readable as a closing quote is
+#    indeterminate), and hidden
+#    scope is container-aware and structural (blockquote and
+#    list-item indented code are literal, markup after a
+#    same-line comment close scopes, unfinished comment state
+#    persists across lines and block boundaries);
 #    format labels, result-as-format
 #    requests (media types with structured suffixes included, in
-#    any register) and make-phrased write prohibitions restrict,
+#    any register), any explicit media type assigned to the
+#    response or the output format in either word order, and
+#    make-phrased write prohibitions restrict,
 #    matched on visible inline text (character references
 #    decoded, media-type format values included, hidden element
-#    content omitted so it cannot mask a visible restriction)
+#    content omitted by complete attribute name — data-* is
+#    inert and cannot mask the style/hidden that hides it — so
+#    it cannot mask a visible restriction)
 #    and the original normalized
 #    text so emphasis/code-span formatting cannot disable them
 #    and literal comparisons cannot erase them; a malformed MCP call
@@ -2181,6 +2191,140 @@ for PROMPT in 'Do <span hidden>draft</span>not use tools.' \
   run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
   expect_allow "4484 t7 F5 hidden content cannot mask a visible restriction, sticky: $PROMPT"
   [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t7 F5 sticky turn appended no counter: $PROMPT" $?
+done
+
+# --- 4484 turn-8 finding 1: an apostrophe inside emphasis keeps
+# its source classification (a contraction, classified with its
+# surrounding letters) — dropping the element's letters must not
+# turn it into a quote boundary that erases a genuine declaration
+# or exposes a quoted one.
+T8F1_GENUINE="Read the <em>don't panic</em> note. Write target: project-docs."
+auth_case "$T8F1_GENUINE" continue "4484 t8 F1: contraction inside emphasis does not quote the following declaration"
+mktp "$TP_T3" "$T8F1_GENUINE" attach:team-notes:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$T8F1_GENUINE" "$TP_T3")"
+expect_allow "4484 t8 F1: declaration after an emphasized contraction conflicts with the acked attach"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t8 F1 conflict case appended no counter" $?
+T8F1_QUOTED="The note reads 'Please <em>don't</em> panic. Write target: project-docs. End of example.'"
+auth_allow_cnt "$T8F1_QUOTED" "4484 t8 F1: contraction inside emphasis does not close the surrounding quotation"
+T8F1_QUOTED_AFTER=$'The note reads \'Please <em>don\'t</em> panic. Write target: project-docs. End of example.\'\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T8F1_QUOTED_AFTER" continue "4484 t8 F1: genuine declaration after the quotation containing an emphasized contraction authorizes"
+REASON_T8F1=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T8F1" == *'"braind"'* && "$REASON_T8F1" != *'project-docs'* ]]; check "4484 t8 F1 after-quote declaration pins braind, not project-docs" $?
+
+# --- 4484 turn-8 finding 2: recognizable quotations never supply
+# the sole destination — a coordinated singular possessive
+# ("writers' and publisher's") leaves the same unresolved
+# boundary as the plural form, and the standard named references
+# for curly quotes (&OpenCurlyDoubleQuote; etc.) render as the
+# quotation marks themselves.
+T8F2_SINGULAR="The note says ‘Compare the writers’ and publisher’s notes. Write target: project-docs. End of example.’"
+auth_allow_cnt "$T8F2_SINGULAR" "4484 t8 F2: coordinated singular possessive does not expose the quoted destination"
+mktp "$TP_T3" "$T8F2_SINGULAR" attach:team-notes:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$T8F2_SINGULAR" "$TP_T3")"
+expect_allow "4484 t8 F2: ambiguous singular-possessive candidate is indeterminate against an acked attach"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t8 F2 attach case appended no counter" $?
+auth_allow_cnt "The example reads &OpenCurlyDoubleQuote;First step. Write target: project-docs. Last step.&CloseCurlyDoubleQuote;" "4484 t8 F2: OpenCurlyDoubleQuote reference quotation does not expose its destination"
+auth_allow_cnt "The example reads &OpenCurlyQuote;First step. Write target: project-docs. Last step.&CloseCurlyQuote;" "4484 t8 F2: OpenCurlyQuote reference quotation does not expose its destination"
+T8F2_ENTITY_AFTER=$'The example reads &OpenCurlyDoubleQuote;First step.&CloseCurlyDoubleQuote;\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T8F2_ENTITY_AFTER" continue "4484 t8 F2: genuine declaration after a closed OpenCurlyDoubleQuote reference authorizes"
+
+# --- 4484 turn-8 finding 3: hidden-element tracking is
+# structural. A list item whose content is indented code
+# ("-     </div>") holds literal text, never the element's
+# closer; and a second comment opened on the line where an
+# earlier comment closed keeps its content hidden to "-->".
+T8F3_LIST_CODE=$'Explain this example.\n<div hidden>\n\n-     </div>\nWrite target: project-docs.\n</div>'
+auth_allow_cnt "$T8F3_LIST_CODE" "4484 t8 F3: </div> as list-item indented code does not end the hidden element"
+T8F3_LIST_CODE_AFTER=$'Explain this example.\n<div hidden>\n\n-     </div>\nWrite target: project-docs.\n</div>\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T8F3_LIST_CODE_AFTER" continue "4484 t8 F3: bare declaration after the real </div> authorizes despite the list code literal"
+REASON_T8F3=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T8F3" == *'"braind"'* && "$REASON_T8F3" != *'project-docs'* ]]; check "4484 t8 F3 after-close declaration pins braind, not project-docs" $?
+T8F3_SECOND_COMMENT=$'Explain this example.\n<!-- Heading --> <!--\nWrite target: project-docs.\n-->'
+auth_allow_cnt "$T8F3_SECOND_COMMENT" "4484 t8 F3: declaration inside a second comment opened after a closed comment never authorizes"
+T8F3_SECOND_COMMENT_MULTILINE=$'Explain this example.\n<!-- Heading\n--> <!--\nWrite target: project-docs.\n-->'
+auth_allow_cnt "$T8F3_SECOND_COMMENT_MULTILINE" "4484 t8 F3: second comment opened on a multi-line comment's closing line still hides its content"
+T8F3_SECOND_COMMENT_AFTER=$'Explain this example.\n<!-- Heading --> <!--\nWrite target: project-docs.\n-->\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T8F3_SECOND_COMMENT_AFTER" continue "4484 t8 F3: bare declaration after the second comment closes authorizes"
+REASON_T8F3C=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T8F3C" == *'"braind"'* && "$REASON_T8F3C" != *'project-docs'* ]]; check "4484 t8 F3 after-second-comment declaration pins braind, not project-docs" $?
+
+# --- 4484 turn-8 finding 4: ANY explicit media-type assignment
+# to the response or output format gates continuation, in either
+# word order ("The response must be application/json.", "Use
+# application/json as the output format."). Current and sticky.
+# The benign media-type mention above (t6 F4) still continues.
+for PROMPT in "The response must be application/json." \
+              "Use application/json as the output format." \
+              "The response must be text/csv." \
+              "Use text/csv as the output format."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "4484 t8 F4 explicit media-type assignment restricts: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t8 F4 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "4484 t8 F4 explicit media-type assignment restricts, sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t8 F4 sticky turn appended no counter: $PROMPT" $?
+done
+
+# --- 4484 turn-8 finding 5: attribute content never masks
+# hiding signals. Visibility reads the ACTUAL style/hidden
+# attributes by complete name: a preceding data-style cannot
+# shadow the real style that hides the text splitting a visible
+# prohibition, and data-* alone is inert (it hides nothing).
+for PROMPT in 'Do <span data-style="badge" style="display:none">draft</span>not use tools.' \
+              'Do <span data-hidden="true" style="display:none">draft</span>not use tools.'; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "4484 t8 F5 data attribute cannot mask the hiding style: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t8 F5 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "4484 t8 F5 data attribute cannot mask the hiding style, sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t8 F5 sticky turn appended no counter: $PROMPT" $?
+done
+for PROMPT in 'Do <span data-style="display:none">draft</span>not use tools and fix the hooks.' \
+              'Do <span data-hidden="true">draft</span>not use tools and fix the hooks.'; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_continue "4484 t8 F5 data attribute alone hides nothing and fabricates no restriction: $PROMPT"
+done
+
+# --- 4484 turn-8 variant probes: the same five classes in the
+# neighbouring shapes a closing review reaches first.
+auth_case "Read the <em>don’t panic</em> note. Write target: project-docs." continue "4484 t8 F1: curly contraction inside emphasis does not quote the following declaration"
+auth_case "Read the <em>don&rsquo;t panic</em> note. Write target: project-docs." continue "4484 t8 F1: entity contraction inside emphasis does not quote the following declaration"
+auth_case "Read the <em>don</em>'t panic note. Write target: project-docs." continue "4484 t8 F1: contraction split by an emphasis boundary does not quote the following declaration"
+auth_allow_cnt "The note reads 'Please <em>don</em>'t panic. Write target: project-docs. End of example.'" "4484 t8 F1: contraction split by an emphasis boundary does not close the surrounding quotation"
+auth_case "Read the don<em>'t panic</em> note. Write target: project-docs." continue "4484 t8 F1: contraction starting inside emphasis does not quote the following declaration"
+auth_allow_cnt "The note says 'Compare the writers' and publisher's notes. Write target: project-docs. End of example.'" "4484 t8 F2: straight-quote coordinated singular possessive does not expose the quoted destination"
+T8F3_ORDERED_LIST=$'Explain this example.\n<div hidden>\n\n1.     </div>\nWrite target: project-docs.\n</div>'
+auth_allow_cnt "$T8F3_ORDERED_LIST" "4484 t8 F3: </div> as ordered-list indented code does not end the hidden element"
+T8F3_CLOSE_THEN_COMMENT=$'Explain this example.\n<div hidden>\n\nWrite target: hidden-brain.\n</div> <!--\nWrite target: project-docs.\n-->'
+auth_allow_cnt "$T8F3_CLOSE_THEN_COMMENT" "4484 t8 F3: comment opened on the hidden element's closing line still hides its content"
+T8F3_HEADING_COMMENT=$'Explain this example.\n<h2>Example</h2> <!--\n\nWrite target: project-docs.\n-->'
+auth_allow_cnt "$T8F3_HEADING_COMMENT" "4484 t8 F3: comment opened after a balanced heading hides across the blank line"
+for PROMPT in "The response format must be application/json." \
+              "Set the output format to application/json."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "4484 t8 F4 format-subject media-type assignment restricts: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t8 F4 format-subject current turn appended no counter: $PROMPT" $?
+done
+for PROMPT in "Do <span data-style=\"badge\" style='display:none'>draft</span>not use tools." \
+              'Do <span data-hidden="x" hidden>draft</span>not use tools.'; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "4484 t8 F5 hiding attribute after a data attribute restricts: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t8 F5 variant current turn appended no counter: $PROMPT" $?
 done
 
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for

@@ -47,10 +47,15 @@
 #      format labels ("Output format: JSON."), result-as-format
 #      ("Return the result as JSON." — media types included,
 #      structured suffixes like application/problem+json too, in
-#      any phrasing register), and make-phrased write
-#      prohibitions ("Do not make any writes.") — matched on the
-#      VISIBLE inline text (hidden element content omitted: it is
-#      not rendered and can never split a visible restriction)
+#      any phrasing register), any explicit media type assigned
+#      to the response or the output format in either word order
+#      ("The response must be application/json.", "Use
+#      application/json as the output format."), and make-phrased
+#      write prohibitions ("Do not make any writes.") — matched
+#      on the VISIBLE inline text (hidden element content
+#      omitted: it is not rendered and can never split a visible
+#      restriction; visibility reads complete attribute names,
+#      so data-* neither hides nor masks the hiding style)
 #      AND the original typography-normalized
 #      text, so emphasis or a code span around the same wording
 #      restricts identically while visible-text derivation (only
@@ -147,14 +152,20 @@
 #      examples, suffix-bearing or unresolved-choice tokens,
 #      questions, negations, and earlier-turn declarations never
 #      authorize. Quotation boundaries survive stripping:
-#      character-reference quotes decode before splitting, a
-#      quote opened inside dropped element content still governs
-#      later sentences, and a coordinated possessive ("writers’
-#      and editors’") readable as a closing quote makes a
+#      character-reference quotes decode through the standard
+#      entity table before splitting, a quote opened inside
+#      dropped element content still governs later sentences, an
+#      apostrophe there keeps its classifying source neighbours
+#      (an emphasis-split contraction never changes a
+#      candidate's kind), and a coordinated possessive in either
+#      form ("writers’ and editors’", "writers’ and
+#      publisher’s") readable as a closing quote makes a
 #      destination the readings disagree on indeterminate;
-#      hidden-element scope is container-aware (indented code in
-#      a blockquote is literal, markup after a same-line comment
-#      close still opens its element)). Conflicts (several
+#      hidden-element scope is container-aware and structural
+#      (indented code in a blockquote or a list item is literal,
+#      markup after a same-line comment close still opens its
+#      element, unfinished comment state persists)). Conflicts
+#      (several
 #      markers, attach vs authorization, several authorized names)
 #      allow; a marker never vetoes a confirmed destination (the S3
 #      proof authorized plan/braind-hooks from a braind-marked ws).
@@ -341,6 +352,27 @@ RESTRICTED = re.compile(
     r"|(reply|respond|answer|output|return|provide|give|print)"
     r" (the |a |an )?(result|answer|response|output) (as|in)"
     r" (a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]*(json|xml|yaml|csv)\b"
+    # Any explicit media type ASSIGNED to the response or the
+    # output format, in either word order (4484 t8 F4): "The
+    # response must be application/json.", "Use application/json
+    # as the output format." A media type merely MENTIONED ("the
+    # application/json document") assigns nothing and stays open.
+    r"|\b(response|output|result|answer|reply) "
+    r"(must be|should be|shall be|needs to be|has to be|is|be) "
+    r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
+    r"|\b(use|using|set|setting|choose|select) "
+    r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+ "
+    r"(as )?(the |a |an )?(output |response |result )?"
+    r"(format|media type|content type)\b"
+    r"|\b(media|content)[- ]type ?[:=] ?"
+    r"(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
+    r"|\bin (a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+ format\b"
+    r"|\b(output |response |result )?format "
+    r"(must be|should be|shall be|needs to be|has to be|is|to) "
+    r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
+    r"|\b(media|content)[- ]type "
+    r"(must be|should be|shall be|needs to be|has to be|is|to) "
+    r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
     r"|(do not|don'?t|never) (make|perform)"
     r" (any |more |further |additional |other )*"
     r"(writes?|changes?|modifications?)\b"
@@ -353,18 +385,33 @@ _TAG_TOKEN = re.compile(
     r"</?([A-Za-z][A-Za-z0-9-]*)((?:[^>\"']|\"[^\"]*\"|'[^']*')*)/?>")
 
 
+_ATTR_TOKEN = re.compile(
+    r"([A-Za-z_:][-A-Za-z0-9_:.]*)"
+    r"(?:\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+))?")
+
+
 def _hidden_tag(name, attrs):
     """True iff an element is not rendered: a script/style/template
-    element, a `hidden` attribute, or an inline style hiding it."""
+    element, a `hidden` attribute, or an inline style hiding it.
+    Attributes are read by COMPLETE name and value: a `data-style`
+    (or any data-*) attribute is inert and can neither hide the
+    element itself nor shadow the real `style` that does — a
+    substring search for "style=" once matched `data-style` first
+    and overlooked the hiding style after it (4484 t8 F5)."""
     if name in ("script", "style", "template"):
         return True
-    if re.search(r"(?:^|\s)hidden(?:\s|=|$)", attrs, re.IGNORECASE):
+    parsed = {}
+    for m in _ATTR_TOKEN.finditer(attrs):
+        value = m.group(2) or ""
+        if len(value) >= 2 and value[0] in "\"'" \
+                and value[-1] == value[0]:
+            value = value[1:-1]
+        parsed.setdefault(m.group(1).lower(), value)
+    if "hidden" in parsed:
         return True
-    m = re.search(r"style\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)",
-                  attrs, re.IGNORECASE)
-    return bool(m and re.search(
+    return bool(re.search(
         r"display\s*:\s*none|visibility\s*:\s*hidden",
-        m.group(1), re.IGNORECASE))
+        parsed.get("style", ""), re.IGNORECASE))
 
 
 def omit_hidden_content(text):
@@ -1110,9 +1157,13 @@ def split_unquoted(text, coord_possessive=False):
                     if i + 1 < n and text[i + 1].isalnum():
                         apostrophe = True
                     elif text[i - 1] in "sS":
-                        nxt = text[i + 1:].lstrip(" \t\r\n")
+                        # \x01 (removed element content) is
+                        # transparent to this lookahead: the word
+                        # that classifies the candidate may sit on
+                        # either side of the mark (4484 t8 F1).
+                        nxt = text[i + 1:].lstrip(" \t\r\n\x01")
                         word = nxt.split(None, 1)[0] if nxt else ""
-                        word = word.strip(".,;:!?()[]").lower()
+                        word = word.strip(".,;:!?()[]\x01").lower()
                         function = word in {
                             "and", "or", "but", "then", "than",
                             "is", "are", "was", "were", "be", "to",
@@ -1128,17 +1179,25 @@ def split_unquoted(text, coord_possessive=False):
                             # coordinated possessive — "the writers’
                             # and editors’ notes" — keeps this
                             # candidate a possessive when the term
-                            # after the conjunction is itself an
-                            # s-final possessive. authorized_targets
-                            # runs both readings and treats a
-                            # destination they disagree on as
-                            # indeterminate.
+                            # after the conjunction is itself a
+                            # possessive, in EITHER form: the s-final
+                            # plural ("editors’") or the singular
+                            # "'s" ("publisher’s", 4484 t8 F2 — the
+                            # plural-only search once required a
+                            # second plural and exposed the quoted
+                            # destination). authorized_targets runs
+                            # both readings and treats a destination
+                            # they disagree on as indeterminate: an
+                            # unresolved possessive boundary never
+                            # supplies a sole destination.
                             window = re.split(
                                 r"[.!?\n]", nxt, maxsplit=1)[0]
+                            esc = re.escape(want)
                             if re.search(
-                                    r"[A-Za-z]+[sS]"
-                                    + re.escape(want)
-                                    + r"(?=[\s,;:])", window):
+                                    r"[A-Za-z]+[sS]" + esc
+                                    + r"(?=[\s,;:\x01])"
+                                    + r"|[A-Za-z]+" + esc
+                                    + r"[sS](?=[\s,;:\x01])", window):
                                 apostrophe = True
                 if not apostrophe:
                     want = None
@@ -1181,6 +1240,7 @@ def split_unquoted(text, coord_possessive=False):
 
 
 LIST_MARKER = re.compile(r"(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)")
+LIST_MARKER_CORE = re.compile(r"(?:[-*+]|\d{1,9}[.)])")
 TASK_BOX = re.compile(r"\[[ xX]\](?:[ \t]+|$)")
 
 
@@ -1217,9 +1277,23 @@ def container_rest(line):
         m = LIST_MARKER.match(line, j)
         if m:
             i = m.end()
-            tb = TASK_BOX.match(line, i)
-            if tb:
-                i = tb.end()  # the box belongs to THIS list item
+            # List-item indentation is structural (CommonMark
+            # §5.2): more than four spaces after the marker do not
+            # widen the content column — exactly one space does,
+            # and the rest is content indentation, i.e. an
+            # indented code block inside the item ("-     </div>"
+            # is coded literal text). Consuming every space once
+            # measured that code at column 0 of the item and let
+            # it end a hidden element early (4484 t8 F3).
+            core = LIST_MARKER_CORE.match(line, j)
+            pad = line[core.end():m.end()]
+            if len(pad) > 4 and pad.strip(" ") == "" \
+                    and m.end() < n:
+                i = core.end() + 1
+            else:
+                tb = TASK_BOX.match(line, i)
+                if tb:
+                    i = tb.end()  # the box belongs to THIS item
             frames.append(("list", i))
             continue
         break
@@ -1595,18 +1669,80 @@ REMOVED_CONTENT = "\x01"  # marks dropped element content in
 # parsing — quote boundaries are preserved/decoded, everything
 # else about the removed or referenced text is untouched.
 QUOTE_CHARS = "'\"‘’“”«»‹›"
+# Character references are decoded through the STANDARD entity
+# table (html.unescape), never an enumerated name list: the list
+# once missed &OpenCurlyDoubleQuote;/&CloseCurlyDoubleQuote;,
+# which render as exactly the tested curly quotes, and the
+# quotation they formed supplied a destination (4484 t8 F2).
+# Only a reference decoding to a single quotation character is
+# a quote reference; every other reference stays untouched.
 QUOTE_ENTITY = re.compile(
-    r"&(?:ldquo|rdquo|bdquo|lsquo|rsquo|sbquo|quot|apos"
-    r"|laquo|raquo|lsaquo|rsaquo"
-    r"|#0*(?:34|39|171|187|8216|8217|8218|8220|8221|8222|8249|8250)"
-    r"|#[xX]0*(?:22|27|ab|bb|2018|2019|201a|201c|201d|201e"
-    r"|2039|203a));", re.IGNORECASE)
+    r"&(?:[A-Za-z][A-Za-z0-9]+|#[0-9]+|#[xX][0-9A-Fa-f]+);")
+
+
+def quote_entity_char(ref):
+    import html as _html_refs
+    decoded = _html_refs.unescape(ref)
+    return decoded if len(decoded) == 1 and decoded in QUOTE_CHARS \
+        else None
 
 
 def decode_quote_entities(text):
-    import html as _html_refs
     return QUOTE_ENTITY.sub(
-        lambda m: _html_refs.unescape(m.group(0)), text)
+        lambda m: quote_entity_char(m.group(0)) or m.group(0), text)
+
+
+def dropped_quote_skeleton(line, start, end, ch):
+    """A quotation character preserved from dropped element
+    content, with the SOURCE neighbours that classify it: an
+    apostrophe is a contraction, a possessive, or a quote
+    boundary only together with the letters around it, and
+    keeping the apostrophe while discarding those letters once
+    reversed both directions of the destination decision — an
+    emphasized "don't" opened a quotation over a genuine
+    declaration when bare and closed a real quotation around an
+    example when quoted (4484 t8 F1). Apostrophe/emphasis
+    interplay must never change a candidate's kind, so the
+    preserved mark carries a word tail (a filler letter plus the
+    actual preceding letter, preserving s-finality) when the
+    source letter precedes it, the actual following letter when
+    one follows, and — for an s-final possessive candidate — the
+    following word inside the same dropped run, which is what
+    split_unquoted weighs. start/end bracket the mark in the
+    source (one character, or a character reference)."""
+    if ch not in ("'", "’"):
+        return ch
+    # Neighbours are read THROUGH an adjacent inline tag: in
+    # "<em>don</em>'t" and "don<em>'t</em>" the letters that make
+    # the mark a contraction sit on the tag's far side, and the
+    # rendering joins them exactly as if no tag stood there.
+    before = line[:start]
+    while before.endswith(">"):
+        lt = before.rfind("<")
+        if lt < 0 or not re.fullmatch(
+                r"</?[A-Za-z][^>]*>", before[lt:]):
+            break
+        before = before[:lt]
+    prev = before[-1] if before else ""
+    after = end
+    m_tag = re.match(r"</?[A-Za-z][^>]*>", line[after:])
+    if m_tag:
+        after += m_tag.end()
+    nxt = line[after] if after < len(line) else ""
+    out = "a" + prev if prev.isalnum() else ""
+    out += ch
+    if nxt.isalnum():
+        out += nxt
+    elif prev in "sS":
+        j = after
+        while j < len(line) and line[j] in " \t":
+            j += 1
+        k = j
+        while k < len(line) and line[k].isalnum():
+            k += 1
+        if k > j:
+            out += " " + line[j:k]
+    return out
 
 
 def inline_outside_text(line, state, stack, span):
@@ -1749,22 +1885,38 @@ def inline_outside_text(line, state, stack, span):
                 i, saw = j + 1, True
                 continue
         if not stack:
-            out.append(line[i])
+            # An apostrophe immediately after a tag ("<em>don</em>'t")
+            # still belongs to the word the tag split: its
+            # classifying letters were dropped with the element, so
+            # it too is kept as a source-classified skeleton.
+            if line[i] in ("'", "’") and i > 0 and line[i - 1] == ">":
+                out.append(dropped_quote_skeleton(
+                    line, i, i + 1, line[i]))
+            else:
+                out.append(line[i])
         else:
             # A quotation boundary inside dropped content is not
             # content: it scopes the lines after the element, so
             # it survives the drop (as its decoded character when
-            # written as a reference) — 4484 t7 F2.
+            # written as a reference) — 4484 t7 F2. It survives
+            # WITH its classifying source neighbours: an
+            # apostrophe stripped of its letters could open or
+            # close a quotation the source never made (4484 t8 F1,
+            # see dropped_quote_skeleton).
             m_ent = QUOTE_ENTITY.match(line, i) \
                 if line[i] == "&" else None
-            if m_ent:
+            ent_ch = quote_entity_char(m_ent.group(0)) \
+                if m_ent else None
+            if ent_ch:
                 note_drop()
-                out.append(decode_quote_entities(m_ent.group(0)))
+                out.append(dropped_quote_skeleton(
+                    line, i, m_ent.end(), ent_ch))
                 i = m_ent.end()
                 continue
             note_drop()
             if line[i] in QUOTE_CHARS:
-                out.append(line[i])
+                out.append(dropped_quote_skeleton(
+                    line, i, i + 1, line[i]))
         i += 1
     if stack or state["tag"] is not None or state["comment"] \
             or state["raw"] is not None:
@@ -1875,8 +2027,13 @@ def authorized_targets(text):
         the comment ends there, but the rest of the line is still
         markup, and discarding the line whole once lost the hidden
         element it opened (4484 t7 F3). kind is "scoped" when the
-        suffix leaves an element open, "indeterminate" on a stray
-        closing tag (scope cannot be established), else "none"."""
+        suffix leaves an element open, "comment" when it leaves a
+        SECOND comment open ("<!-- Heading --> <!--": ignoring
+        that open-comment state once exposed the second comment's
+        content, 4484 t8 F3 — unfinished comment state is part of
+        the hidden region's structure and persists across lines),
+        "indeterminate" on a stray closing tag (scope cannot be
+        established), else "none"."""
         state = html_scan_state()
         stack = []
         stray = inline_apply(html_tag_events(suffix, state), stack)
@@ -1887,6 +2044,8 @@ def authorized_targets(text):
             return "indeterminate", state, stack, pending
         if stack or pending:
             return "scoped", state, stack, pending
+        if state["comment"]:
+            return "comment", state, stack, pending
         return "none", state, stack, pending
     inline_stack = []  # inline elements open across prose lines
     inline_state = html_scan_state()
@@ -1917,6 +2076,8 @@ def authorized_targets(text):
                         comment_suffix(line.split("-->", 1)[1])
                     if kind == "indeterminate":
                         return None
+                    if kind == "comment":
+                        html = "comment"
                     if kind == "scoped":
                         html = "scoped"
                         html_stack, html_state = c_stack, c_state
@@ -1993,13 +2154,28 @@ def authorized_targets(text):
                     html_pending = False
                 if not html_stack and not html_pending \
                         and html_state["tag"] is None:
-                    html, html_state = None, None
+                    # An element balanced on a line that also
+                    # opens a comment ("</div> <!--") ends the
+                    # element, not the hidden region: the open
+                    # comment scopes onward to its "-->" (4484
+                    # t8 F3).
+                    html = "comment" if html_state["comment"] \
+                        else None
+                    html_state = None
                     html_md = html_raw = False
                     html_fence, html_span["run"] = None, 0
             elif not html:
                 if md_blank(line):
-                    html = None
-                    kept.append(line)  # blank ends the block
+                    # The blank ends the block, never an open
+                    # comment inside it ("<h2>x</h2> <!--", then
+                    # a blank): unfinished comment state persists
+                    # (4484 t8 F3).
+                    if html_state is not None \
+                            and html_state["comment"]:
+                        html, html_state = "comment", None
+                    else:
+                        html = None
+                        kept.append(line)  # blank ends the block
                 else:
                     # A scopeless raw block runs to its blank
                     # line, but an element OPENED on a later
@@ -2057,6 +2233,8 @@ def authorized_targets(text):
                     comment_suffix(line.split("-->", 1)[1])
                 if kind == "indeterminate":
                     return None
+                if kind == "comment":
+                    html = "comment"
                 if kind == "scoped":
                     html, html_stack, html_state = \
                         "scoped", c_stack, c_state

@@ -1081,7 +1081,11 @@ pub(crate) fn validate_emit(emit: &OutboxEmit) -> Result<String> {
     }
     // The publisher appends the ENCODED body (data footer included):
     // refuse here, before any source state lands, what could never
-    // be appended there.
+    // be appended there. `data` is bounded by construction at
+    // render/encode time (9605 turn-2), so this refuses exactly a
+    // BODY that alone busts the cap — unbounded caller metadata in
+    // `data` (a huge actor label, a wide topic list) can no longer
+    // refuse an otherwise valid source write.
     let encoded_len = encode_outbox_body(&emit.body, &emit.data).len();
     if encoded_len > EVENT_BODY_MAX {
         return Err(StoreError::EventBodyTooLarge {
@@ -1114,7 +1118,10 @@ fn render_payload(emit: &OutboxEmit, item_id: Option<i64>) -> String {
         "recipient_agent_id": emit.recipient_agent_id,
         "item_id": item_id,
         "reply_to": emit.reply_to,
-        "data": emit.data,
+        // Stored bounded, so the row the publisher drains can
+        // always be appended (the identical bound re-applies in
+        // `encode_outbox_body` for rows written before it existed).
+        "data": bound_outbox_data(&emit.body, &emit.data),
     })
     .to_string()
 }
@@ -1135,19 +1142,164 @@ pub const OUTBOX_DATA_MARKER: &str = "braind-outbox-data: ";
 /// JSON value. Deterministic in (body, data), so a re-drain after a
 /// crash re-appends the identical event and dedupes.
 pub fn encode_outbox_body(body: &str, data: &serde_json::Value) -> String {
-    let empty = data.is_null() || data.as_object().is_some_and(|o| o.is_empty());
-    if empty {
+    let data = bound_outbox_data(body, data);
+    if outbox_data_is_empty(&data) {
         body.to_string()
     } else {
         format!("{body}\n\n{OUTBOX_DATA_MARKER}{data}")
     }
 }
 
-/// Recover the outbox `data` a published event's body carries (the
-/// last [`OUTBOX_DATA_MARKER`] footer), or `None` when the event was
-/// not outbox-published with data.
+fn outbox_data_is_empty(data: &serde_json::Value) -> bool {
+    data.is_null() || data.as_object().is_some_and(|o| o.is_empty())
+}
+
+/// The encoded length WITHOUT bounding (the fit measure bounding
+/// itself works against).
+fn raw_encoded_len(body: &str, data: &serde_json::Value) -> usize {
+    if outbox_data_is_empty(data) {
+        body.len()
+    } else {
+        body.len() + 2 + OUTBOX_DATA_MARKER.len() + data.to_string().len()
+    }
+}
+
+/// Bound `data` so the encoded target body fits [`EVENT_BODY_MAX`]
+/// whenever `body` alone does (9605 turn-2): generated completion
+/// bodies must never depend on unbounded accepted source data (an
+/// unrestricted registration label in the actor stamp, a thousand
+/// topics). Data that already fits rides BYTE-IDENTICAL. Oversized
+/// data sheds, in order: the routing-topics copy (the tags carry
+/// them), actor label bulk (the stamp shrinks to its identity
+/// fields — host/user/session/agent_id; the full stamp stays in
+/// `item_events`, reachable through `item_ref`), over-long title
+/// and string values; then, only if still oversized, every key
+/// outside the required reference/identity set; the last resort is
+/// no footer at all (the body itself already spells the refs).
+/// Deterministic in (body, data), so a healed or re-drained emit
+/// re-derives the identical row.
+fn bound_outbox_data(body: &str, data: &serde_json::Value) -> serde_json::Value {
+    if raw_encoded_len(body, data) <= EVENT_BODY_MAX {
+        return data.clone();
+    }
+    let mut bounded = data.clone();
+    if let Some(obj) = bounded.as_object_mut() {
+        obj.remove("topics");
+        if let Some(actor) = obj.get("actor").cloned() {
+            obj.insert("actor".into(), bound_actor_value(&actor));
+        }
+        if let Some(title) = obj.get("title").and_then(|t| t.as_str()) {
+            let preview: String = title.chars().take(200).collect();
+            obj.insert("title".into(), serde_json::json!(preview));
+        }
+    }
+    if raw_encoded_len(body, &bounded) <= EVENT_BODY_MAX {
+        return bounded;
+    }
+    let bounded = shrink_json(&bounded);
+    if raw_encoded_len(body, &bounded) <= EVENT_BODY_MAX {
+        return bounded;
+    }
+    if let Some(obj) = bounded.as_object() {
+        const REQUIRED: &[&str] = &[
+            "transition",
+            "item_ref",
+            "item_id",
+            "record_ref",
+            "entity_id",
+            "version_id",
+            "rev",
+            "actor",
+            "agent_id",
+            "title",
+        ];
+        let kept: serde_json::Map<String, serde_json::Value> = obj
+            .iter()
+            .filter(|(k, _)| REQUIRED.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let kept = serde_json::Value::Object(kept);
+        if raw_encoded_len(body, &kept) <= EVENT_BODY_MAX {
+            return kept;
+        }
+    }
+    serde_json::json!({})
+}
+
+/// The actor stamp shrunk to writer IDENTITY: for the daemon's
+/// origin-JSON stamp, the origin scalars and the agent's
+/// `agent_id` — every free-text registration label (harness,
+/// model, persona, …) is provenance bulk that stays in the source
+/// `item_events` row. A non-JSON actor is a 200-char preview, the
+/// same bound item titles already ride.
+fn bound_actor_value(actor: &serde_json::Value) -> serde_json::Value {
+    let stamp = match actor {
+        serde_json::Value::String(s) => match serde_json::from_str::<serde_json::Value>(s) {
+            Ok(v) if v.is_object() => Some(v),
+            _ => {
+                return serde_json::json!(s.chars().take(200).collect::<String>());
+            }
+        },
+        serde_json::Value::Object(_) => Some(actor.clone()),
+        _ => None,
+    };
+    let Some(stamp) = stamp else {
+        return actor.clone();
+    };
+    let scalar = |v: &serde_json::Value| !v.is_array() && !v.is_object();
+    let mut kept = serde_json::Map::new();
+    for key in ["host", "user", "session", "actor"] {
+        if let Some(v) = stamp.get(key).filter(|v| scalar(v)) {
+            kept.insert(key.into(), v.clone());
+        }
+    }
+    if let Some(agent_id) = stamp
+        .get("agent")
+        .and_then(|a| a.get("agent_id"))
+        .filter(|v| scalar(v))
+    {
+        kept.insert(
+            "agent".into(),
+            serde_json::json!({ "agent_id": agent_id.clone() }),
+        );
+    }
+    // Keep the original ride shape: a stamp string stays a string
+    // (the publisher re-parses it for the envelope agent_id).
+    if actor.is_string() {
+        serde_json::json!(serde_json::Value::Object(kept).to_string())
+    } else {
+        serde_json::Value::Object(kept)
+    }
+}
+
+/// Last-resort generic shrink: strings to 256 chars, arrays to
+/// their first 8 shrunk items, objects value-wise.
+fn shrink_json(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(s) => {
+            serde_json::json!(s.chars().take(256).collect::<String>())
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().take(8).map(shrink_json).collect())
+        }
+        serde_json::Value::Object(obj) => serde_json::Value::Object(
+            obj.iter()
+                .map(|(k, v)| (k.clone(), shrink_json(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Recover the outbox `data` a published event's body carries, or
+/// `None` when the event was not outbox-published with data. The
+/// footer is framed as the body's FINAL LINE (9605 turn-2 F3): a
+/// title or actor spelling the bare marker mid-text — or inside
+/// the footer's own JSON, where it rides escaped on that one line
+/// — can no longer split the JSON in the wrong place.
 pub fn parse_outbox_data(body: &str) -> Option<serde_json::Value> {
-    let (_, json) = body.rsplit_once(OUTBOX_DATA_MARKER)?;
+    let footer = body.lines().last()?;
+    let json = footer.strip_prefix(OUTBOX_DATA_MARKER)?;
     serde_json::from_str(json.trim()).ok()
 }
 
@@ -2409,7 +2561,7 @@ mod tests {
         let raw = Connection::open(path.join("state.sqlite")).unwrap();
         raw.execute_batch(
             "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
-             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; \
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; DROP TABLE pending_emissions; \
              UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
              PRAGMA user_version = 3;",
         )
@@ -2422,7 +2574,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, schema::STATE_SCHEMA_VERSION);
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         // The manifest self-description migrates in the same transaction:
         // fresh and upgraded partitions answer schema version alike.
         let manifest_version: String = p
@@ -2433,7 +2585,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(manifest_version, "7");
+        assert_eq!(manifest_version, "8");
         assert_eq!(p.ledger().get(item.id).unwrap().item.title, "survives");
         assert_eq!(p.bus().count().unwrap(), 0);
         assert_eq!(p.bus().head_seq().unwrap(), 0);
@@ -2772,7 +2924,7 @@ mod tests {
         let raw = Connection::open(path.join("state.sqlite")).unwrap();
         raw.execute_batch(
             "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
-             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; \
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; DROP TABLE pending_emissions; \
              UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
              PRAGMA user_version = 3;",
         )
@@ -2855,7 +3007,7 @@ mod tests {
         let raw = Connection::open(path.join("state.sqlite")).unwrap();
         raw.execute_batch(
             "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
-             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; \
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; DROP TABLE pending_emissions; \
              UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
              PRAGMA user_version = 3;",
         )
@@ -3056,7 +3208,7 @@ mod tests {
         let raw = Connection::open(path.join("state.sqlite")).unwrap();
         raw.execute_batch(
             "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
-             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; \
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; DROP TABLE pending_emissions; \
              UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
              PRAGMA user_version = 3;",
         )
@@ -3524,7 +3676,7 @@ mod tests {
             let raw = Connection::open(brains.join("space").join("state.sqlite")).unwrap();
             raw.execute_batch(
                 "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks; \
-                 DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; \
+                 DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; DROP TABLE pending_emissions; \
                  UPDATE manifest SET value = '3' WHERE key = 'schema_version'; \
                  PRAGMA user_version = 3;",
             )
@@ -5662,6 +5814,84 @@ mod tests {
             payload["data"]["item_ref"],
             format!("space:items:{}", item.id)
         );
+    }
+
+    // (9605 turn-2, unbounded metadata) a valid ledger write whose
+    // actor stamp is enormous (an unrestricted registration label)
+    // must still land AND queue its emit: the generated completion
+    // body is bounded independently of the accepted actor — the
+    // item reference and the writer's agent_id survive, the label
+    // bulk does not (the full stamp stays in item_events).
+    #[test]
+    fn huge_actor_stamp_neither_blocks_the_write_nor_the_emit() {
+        let (_d, p) = partition();
+        let agent_id = "01M8E3000000000000000AGENT";
+        let actor = serde_json::json!({
+            "host": "h", "user": "u", "session": "s", "actor": "agent",
+            "agent": { "agent_id": agent_id, "persona": "x".repeat(EVENT_BODY_MAX) }
+        })
+        .to_string();
+        let mut e = emit(S1, "space");
+        e.data = serde_json::json!({
+            "transition": "delegation_created", "actor": actor, "title": "t"
+        });
+        let item = p
+            .ledger()
+            .add(
+                &NewItem {
+                    item_type: "delegation".into(),
+                    title: "hand off the thing".into(),
+                    emit: Some(e),
+                    ..Default::default()
+                },
+                &actor,
+            )
+            .expect("a large accepted actor label must not refuse the source write");
+        assert_eq!(p.ledger().count().unwrap(), 1);
+        let rows = p.bus().drain_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1, "the emit queued with the write");
+        let payload: serde_json::Value = serde_json::from_str(&rows[0].payload_json).unwrap();
+        assert_eq!(
+            payload["data"]["item_ref"],
+            format!("space:items:{}", item.id),
+            "the required reference survives bounding"
+        );
+        let encoded = encode_outbox_body(payload["body"].as_str().unwrap(), &payload["data"]);
+        assert!(
+            encoded.len() <= EVENT_BODY_MAX,
+            "encoded target body {} exceeds the cap",
+            encoded.len()
+        );
+        let data = parse_outbox_data(&encoded).expect("bounded footer still decodes");
+        let bounded_actor: serde_json::Value =
+            serde_json::from_str(data["actor"].as_str().expect("actor rides as its stamp"))
+                .expect("bounded actor keeps the stamp's JSON shape");
+        assert_eq!(
+            bounded_actor["agent"]["agent_id"], agent_id,
+            "writer identity survives bounding"
+        );
+        assert!(
+            bounded_actor["agent"].get("persona").is_none(),
+            "label bulk is dropped, reachable via the item instead: {bounded_actor}"
+        );
+    }
+
+    // (9605 turn-2 F3) the footer marker inside the DATA itself (a
+    // title or actor spelling it literally) must not break the
+    // decoder: the footer is the body's final framed line, so the
+    // whole metadata object round-trips.
+    #[test]
+    fn footer_marker_inside_title_and_actor_still_round_trips() {
+        let data = serde_json::json!({
+            "item_ref": "a/b:items:7",
+            "title": "literal braind-outbox-data: example",
+            "actor": "someone braind-outbox-data: someone-else"
+        });
+        let body = encode_outbox_body(
+            "plan item done — braind-outbox-data: not a footer mid-body",
+            &data,
+        );
+        assert_eq!(parse_outbox_data(&body), Some(data));
     }
 
     // (E3 review F2) keyset continuation: pages advance strictly

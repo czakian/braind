@@ -702,13 +702,22 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
     );
 }
 
-/// (E3 review F8) G1 for EMITTING writes whose delivery is failing:
-/// a tagged learn and a plan ->done transition, each through HTTP
-/// and gRPC, must return the pre-E3 response bytes and error flags
-/// even while the publisher cannot append (a trigger aborts every
-/// bus_events insert, so the rows stay visibly unpublished).
-/// Generated ids and timestamps are scrubbed from the fixtures —
-/// everything else must match byte for byte across transports.
+/// (9605 turn-2 F8) G1 for EMITTING writes whose delivery is
+/// failing: a tagged learn and a plan ->done transition, each
+/// through HTTP and gRPC, must return the pre-E3 response bytes
+/// and error flags even while the publisher cannot append (a
+/// trigger aborts every bus_events insert, so the rows stay
+/// visibly unpublished). Each transport is compared BYTE FOR
+/// BYTE against a golden fixture derived from f6f7428 (the last
+/// pre-E3 commit): at that revision `learn` replies
+/// `{"ref","rev","version_id"}` (tools/learn.rs) and a plan
+/// update replies the serialized `Item` plus `"projection"`
+/// (tools/plan.rs `with_projection` over ledger.rs `Item`), with
+/// serde_json's sorted object keys. Only the volatile GENERATED
+/// spans (entity/version ULIDs, item timestamps) are normalized
+/// — by span-capture against the fixture literals, never by
+/// parse-and-reserialize — and each captured span is validated
+/// (a ULID really is a ULID, a timestamp really is RFC 3339).
 #[tokio::test]
 async fn emitting_writes_keep_g1_bytes_while_delivery_fails() {
     let home = tempfile::tempdir().unwrap();
@@ -754,39 +763,59 @@ async fn emitting_writes_keep_g1_bytes_while_delivery_fails() {
         }
     }
 
-    // Scrub the volatile (generated ids, timestamps, the per-
-    // transport brain spelling) out of a response, leaving the
-    // complete remaining byte contract to compare.
-    fn scrub(bytes: &[u8]) -> Vec<u8> {
-        fn walk(v: &mut Value) {
-            match v {
-                Value::Object(m) => {
-                    for (k, val) in m.iter_mut() {
-                        if matches!(
-                            k.as_str(),
-                            "ref" | "version_id" | "created_at" | "updated_at"
-                        ) {
-                            *val = json!("<volatile>");
-                        } else {
-                            walk(val);
-                        }
-                    }
-                }
-                Value::Array(a) => a.iter_mut().for_each(walk),
-                Value::String(t) => {
-                    *t = t
-                        .replace("kb-http", "kb")
-                        .replace("kb-grpc", "kb")
-                        .replace("plan/http", "plan/x")
-                        .replace("plan/grpc", "plan/x");
-                }
-                _ => {}
+    // Match `bytes` against a golden template whose only slack
+    // is the `<ULID>` / `<TS>` generated spans: every other byte
+    // — key order, punctuation, literal values — must be the
+    // fixture's own, and each captured span must be what it
+    // claims (Crockford ULID / RFC 3339 timestamp).
+    fn assert_golden(what: &str, bytes: &[u8], template: &str) {
+        let actual = std::str::from_utf8(bytes)
+            .unwrap_or_else(|_| panic!("{what}: response is not UTF-8: {bytes:?}"));
+        let mut rest = actual;
+        let mut tmpl = template;
+        while let Some(open) = tmpl.find('<') {
+            let (literal, after_open) = tmpl.split_at(open);
+            assert!(
+                rest.starts_with(literal),
+                "{what}: bytes diverge from the f6f7428 fixture\n  actual:  {actual}\n  fixture: {template}"
+            );
+            rest = &rest[literal.len()..];
+            let close = after_open.find('>').expect("fixture placeholder closes");
+            let span_kind = &after_open[1..close];
+            tmpl = &after_open[close + 1..];
+            let next_literal_end = tmpl.find('<').unwrap_or(tmpl.len());
+            let next_literal = &tmpl[..next_literal_end];
+            let span_end = if next_literal.is_empty() {
+                rest.len()
+            } else {
+                rest.find(next_literal).unwrap_or_else(|| {
+                    panic!("{what}: fixture literal {next_literal:?} missing after <{span_kind}> span in {actual}")
+                })
+            };
+            let span = &rest[..span_end];
+            match span_kind {
+                "ULID" => assert!(
+                    span.len() == 26 && span.parse::<ulid::Ulid>().is_ok(),
+                    "{what}: generated id span is not a ULID: {span:?} in {actual}"
+                ),
+                "TS" => assert!(
+                    chrono::DateTime::parse_from_rfc3339(span).is_ok(),
+                    "{what}: generated timestamp span is not RFC 3339: {span:?} in {actual}"
+                ),
+                other => panic!("test bug: unknown fixture span <{other}>"),
             }
+            rest = &rest[span_end..];
         }
-        let mut v: Value = serde_json::from_slice(bytes).unwrap();
-        walk(&mut v);
-        v.to_string().into_bytes()
+        assert_eq!(
+            rest, tmpl,
+            "{what}: trailing bytes diverge from the f6f7428 fixture\n  actual:  {actual}\n  fixture: {template}"
+        );
     }
+    // The f6f7428 fixtures (see the test doc): learn's reply for
+    // either transport's brain, and the plan ->done reply.
+    let learn_golden =
+        |kb: &str| format!(r#"{{"ref":"{kb}:<ULID>","rev":1,"version_id":"<ULID>"}}"#);
+    const DONE_GOLDEN: &str = r#"{"created_at":"<TS>","data":{},"description":"","id":1,"item_type":"task","priority":0,"projection":"unchanged","status":"done","title":"g1 task","updated_at":"<TS>"}"#;
 
     // Tagged learn (an emitting knowledge write) on both transports.
     let learn_args = json!({
@@ -800,11 +829,8 @@ async fn emitting_writes_keep_g1_bytes_while_delivery_fails() {
         !http_err && !grpc_err,
         "tagged learn must succeed while delivery fails"
     );
-    assert_eq!(
-        scrub(&http_bytes),
-        scrub(&grpc_bytes),
-        "tagged learn: HTTP bytes == gRPC bytes under delivery failure"
-    );
+    assert_golden("tagged learn (HTTP)", &http_bytes, &learn_golden("kb-http"));
+    assert_golden("tagged learn (gRPC)", &grpc_bytes, &learn_golden("kb-grpc"));
 
     // Emitting plan transition (-> done) on both transports.
     let (http_add, e1) = mcp_call(
@@ -842,11 +868,8 @@ async fn emitting_writes_keep_g1_bytes_while_delivery_fails() {
         !e1 && !e2,
         "emitting transition must succeed while delivery fails"
     );
-    assert_eq!(
-        scrub(&http_done),
-        scrub(&grpc_done),
-        "plan ->done: HTTP bytes == gRPC bytes under delivery failure"
-    );
+    assert_golden("plan ->done (HTTP)", &http_done, DONE_GOLDEN);
+    assert_golden("plan ->done (gRPC)", &grpc_done, DONE_GOLDEN);
 
     // The deliveries really are pending: each brain holds exactly
     // one unpublished outbox row (counted, never dropped).

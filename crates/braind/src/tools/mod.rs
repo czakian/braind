@@ -521,13 +521,14 @@ pub async fn dispatch_at(
     match registry().into_iter().find(|t| t.name == name) {
         Some(t) => {
             state.touch_session_at(session_id, now);
+            let drain_after = is_mutating(name, &args);
             let result = (t.run)(state, session_id, args).await;
             // E3 (item 26): a successful MUTATING dispatch drains the
             // bus outbox before replying — no background task in v1.
             // The drain never alters the result (G1 bytes unchanged)
             // and never fails it: state writes win over bus backlog,
             // which the drain only reports.
-            if result.is_ok() && is_mutating(name) {
+            if result.is_ok() && drain_after {
                 let report = state.publish_outbox_once().await;
                 if !report.failures.is_empty() {
                     tracing::warn!(tool = name, ?report, "bus outbox drain after dispatch");
@@ -542,11 +543,22 @@ pub async fn dispatch_at(
 /// The verbs that can leave a `bus_outbox` row behind (E3): every
 /// handler that writes knowledge, ledger, or session/partition
 /// state. Pure reads (`think`, `discover`, `query`) never drain.
-fn is_mutating(name: &str) -> bool {
-    matches!(
-        name,
-        "learn" | "relearn" | "forget" | "plan" | "state" | "attach" | "detach" | "delete"
-    )
+/// `bus` is op-shaped (9605 turn-2): its mutating ops drain — a
+/// tagged `pin` publishes a decision through the knowledge
+/// pipeline and queues exactly the kind of row this drain exists
+/// for, in a brain that is typically already open — while its
+/// pure-read ops (`inbox`, `digest`) never do.
+fn is_mutating(name: &str, args: &Value) -> bool {
+    match name {
+        "bus" => matches!(
+            args.get("op").and_then(Value::as_str),
+            Some("publish" | "delegate" | "resolve" | "pin" | "ack" | "read_ack")
+        ),
+        _ => matches!(
+            name,
+            "learn" | "relearn" | "forget" | "plan" | "state" | "attach" | "detach" | "delete"
+        ),
+    }
 }
 
 /// Wrap an `async fn` handler as a registry entry.

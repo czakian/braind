@@ -12,7 +12,7 @@ use crate::error::{Result, StoreError};
 /// Bumped whenever the DDL changes. Pre-launch there is no migration:
 /// an owned partition behind this version is refused (SchemaBehind) and
 /// recreated, never silently reinterpreted.
-pub const STATE_SCHEMA_VERSION: i32 = 7;
+pub const STATE_SCHEMA_VERSION: i32 = 8;
 pub const CATALOG_SCHEMA_VERSION: i32 = 2;
 
 /// SQLite `application_id` magics: ownership markers checked read-only
@@ -59,6 +59,9 @@ const STATE_MIGRATIONS: &[Option<&str>] = &[
     // before D1's docket took v6; v7 is simply "after v6" — the
     // stepwise stack is what the migration tests assert.)
     Some(PINS_DDL),
+    // v7 → v8 (9605 turn-2 F1): the durable record that a live
+    // version qualified for a bus emission while current.
+    Some(PENDING_EMISSIONS_DDL),
 ];
 const CATALOG_MIGRATIONS: &[Option<&str>] = &[None];
 
@@ -250,6 +253,27 @@ CREATE TABLE main.bus_pins (
   decision_entity TEXT NOT NULL,
   pinned_by       TEXT,
   at              TEXT NOT NULL
+);
+"#;
+
+/// Pending bus emissions (state schema v8, 9605 turn-2 F1): one
+/// row per knowledge version that QUALIFIED for an E3 outbox emit
+/// (tagged, non-tombstone, became current) whose outbox insert
+/// has not landed yet. Written in `finish_publish`'s transaction
+/// BEFORE the emit is attempted and deleted in the transaction
+/// that lands it, so a failure that keeps the version's
+/// `pending_writes` intent also keeps the proof that it was
+/// current when its learn succeeded — a later revision or
+/// tombstone can then never erase the completion it is still
+/// owed, and heal replays the obligation by version id rather
+/// than re-deriving it from whoever is current now. One text
+/// serves fresh init and the v7→v8 step, like `BUS_DDL`;
+/// `main`-qualified for the same TEMP-shadow reason.
+const PENDING_EMISSIONS_DDL: &str = r#"
+CREATE TABLE main.pending_emissions (
+  version_id TEXT PRIMARY KEY,
+  entity_id  TEXT NOT NULL,
+  at         TEXT NOT NULL
 );
 "#;
 
@@ -470,7 +494,14 @@ struct DbSpec {
 }
 
 const STATE_SPEC: DbSpec = DbSpec {
-    ddl: &[STATE_DDL, BUS_DDL, OUTBOX_INDEX_DDL, DOCKET_DDL, PINS_DDL],
+    ddl: &[
+        STATE_DDL,
+        BUS_DDL,
+        OUTBOX_INDEX_DDL,
+        DOCKET_DDL,
+        PINS_DDL,
+        PENDING_EMISSIONS_DDL,
+    ],
     migrations: STATE_MIGRATIONS,
     supported: STATE_SCHEMA_VERSION,
     app_id: STATE_APP_ID,
@@ -1086,12 +1117,18 @@ mod tests {
         .unwrap();
         let path_s = path.to_string_lossy().into_owned();
         check_state(&conn, &path_s).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 7);
+        assert_eq!(user_version(&conn).unwrap(), STATE_SCHEMA_VERSION);
         let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(
             count("SELECT COUNT(*) FROM bus_pins"),
             0,
             "pins arrive empty"
+        );
+        // The same open also walks v7 → v8 (9605 turn-2 F1).
+        assert_eq!(
+            count("SELECT COUNT(*) FROM pending_emissions"),
+            0,
+            "emission obligations arrive empty"
         );
         assert_eq!(count("SELECT COUNT(*) FROM items"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM bus_events"), 1);
@@ -1103,6 +1140,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(manifest, "7", "manifest migrates with user_version");
+        assert_eq!(
+            manifest,
+            STATE_SCHEMA_VERSION.to_string(),
+            "manifest migrates with user_version"
+        );
     }
 }

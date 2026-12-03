@@ -414,7 +414,31 @@ def publish_manifest(files, pending=None):
         doc["pending"] = {r: pending[r] for r in sorted(pending)}
     atomic_write(manifest_path, (json.dumps(doc, indent=2) + "\n").encode())
 
+def create_parent_dirs(rel):
+    """Create rel's parents one mkdir at a time and return ONLY the
+    directories whose creation actually succeeded here (1de6t3-6):
+    ownership derives from the creation act, never from having
+    observed the path absent beforehand or present afterwards."""
+    made = []
+    parts = rel.split("/")[:-1]
+    cur = home
+    for _i, part in enumerate(parts, 1):
+        cur = os.path.join(cur, part)
+        try:
+            os.mkdir(cur)
+            made.append("/".join(parts[:_i]))
+            continue
+        except FileExistsError:
+            pass
+        _st = lstat_or_none(cur)
+        if _st is None or stat.S_ISLNK(_st.st_mode) \
+                or not stat.S_ISDIR(_st.st_mode):
+            refuse(f"{cur} is not a usable directory; refusing to "
+                   "publish through it")
+    return made
+
 # Resolve any interrupted publish before anything else reads ownership.
+_not_landed = []
 for rel, pend in list(pending.items()):
     dst = os.path.join(home, rel)
     st = lstat_or_none(dst)
@@ -422,16 +446,25 @@ for rel, pend in list(pending.items()):
     if cur is not None and cur == pend["sha256"]:
         manifest[rel] = pend["sha256"]   # payload landed: it is ours
     else:
-        # The payload never landed: any created_dirs claim along its
-        # path is UNCONFIRMED (1de6t2-8) — the interrupted run may
-        # have recorded the intent before creating anything, and an
-        # empty directory now there may be the user's own later
-        # creation. Drop the pruning authority rather than guess.
-        _pp = rel.split("/")[:-1]
-        for _i in range(1, len(_pp) + 1):
-            created_dirs.discard("/".join(_pp[:_i]))
+        _not_landed.append(rel)
     # (a since-replaced payload is kept/not-ours via the recorded
     # digest rules below either way)
+for rel in _not_landed:
+    # The payload never landed: any created_dirs claim along its
+    # path is UNCONFIRMED for THAT child (1de6t2-8) — the interrupted
+    # run may have recorded the intent before creating anything, and
+    # an empty directory now there may be the user's own later
+    # creation. Drop the pruning authority rather than guess — but
+    # only where no SETTLED owned file confirms the directory
+    # (1de6t3-6): a parent a previous payload already proved (e.g.
+    # skills/ for a settled skill) stays confirmed, separate from
+    # this later child's pending state, so rollback still prunes it.
+    _pp = rel.split("/")[:-1]
+    for _i in range(1, len(_pp) + 1):
+        _drel = "/".join(_pp[:_i])
+        if any(_m.startswith(_drel + "/") for _m in manifest):
+            continue
+        created_dirs.discard(_drel)
 
 if mode == "install":
     # Preflight EVERY destination before writing anything (b55f F2/F6):
@@ -482,22 +515,33 @@ if mode == "install":
         # (b55f t2-4), then settle it after every single file (b55f F6).
         pend = {"sha256": want, "prior_exists": st is not None,
                 "prior_sha256": prior}
-        # Parent directories this write will create are recorded
-        # only AFTER the payload lands (1de6t2-8): created_dirs is
-        # CONFIRMED creation, and an intent published before the
-        # write must never carry pruning authority over a directory
-        # that may never be created by this installer.
-        _parts = rel.split("/")[:-1]
-        _new_dirs = ["/".join(_parts[:_i])
-                     for _i in range(1, len(_parts) + 1)
-                     if lstat_or_none(os.path.join(
-                         home, "/".join(_parts[:_i]))) is None]
+        # Parent directories are recorded only from mkdirs THIS run
+        # actually performed (1de6t3-6): created_dirs is CONFIRMED
+        # creation, never a before-absent/after-present observation,
+        # and an intent published before the write must never carry
+        # pruning authority over a directory another process (the
+        # user) created in the window.
         publish_manifest(new_manifest, {rel: pend})
+        _made_dirs = create_parent_dirs(rel)
         atomic_write(dst, data, bits)
-        for _drel in _new_dirs:
-            if os.path.isdir(os.path.join(home, _drel)):
-                created_dirs.add(_drel)
-        new_manifest[rel] = sha(dst)
+        created_dirs.update(_made_dirs)
+        # Settle with the INTENDED payload digest (1de6t3-5): the
+        # installer knows what it published, and hashing the
+        # destination here would let an intervening user edit land
+        # in the manifest as installer-owned bytes. A read-back
+        # that differs is reported and the edited destination is
+        # preserved as the user's (its digest mismatch keeps it
+        # on every later revert).
+        _dst_st = lstat_or_none(dst)
+        _landed = sha(dst) if _dst_st is not None \
+            and stat.S_ISREG(_dst_st.st_mode) else None
+        if _landed != want:
+            print(f"codex install: intervening edit at {dst}: the "
+                  "destination no longer holds the bytes just "
+                  "published; preserving the edited file as yours "
+                  "and recording only the shipped digest",
+                  file=sys.stderr)
+        new_manifest[rel] = want
         publish_manifest(new_manifest)
     # Settle outs (unowned identicals popped above) even when no file
     # in this run needed a publish.
@@ -939,6 +983,45 @@ def load_state():
             "prior_target_exists": True, "prior_target_sha256": None,
             "legacy_v1": True, "backup_owed": False, "protected": []}, True
 
+def _reserve_protected(occs, protected_list, own_base, own_hook=None):
+    """Indices in occs ([(group_base, hook), ...]) that the record
+    names as NOT owned, reserved BEFORE any owned occurrence is
+    selected — the ONE selection routine recovery and ordinary
+    rollback share (1de6t3-1/2). Identity is per-registration:
+    exact definitions (recorded group base AND hook definition
+    together) are reserved in a first pass over every protected
+    entry; only a protected entry no exact occurrence satisfies
+    may fall back to its group alone (a hook-definition edit the
+    group still distinguishes from the owned entry, 1de6t2-2),
+    and only when that fallback names a UNIQUE remaining
+    occurrence — ambiguity raises ValueError so the caller can
+    refuse with its record retained instead of guessing."""
+    reserved = set()
+    unmatched = []
+    for _p in protected_list:
+        _exact = [_i for _i, (_b, _h) in enumerate(occs)
+                  if _i not in reserved
+                  and ("group_base" not in _p
+                       or _b == _p.get("group_base", {}))
+                  and ("hook" not in _p or _h == _p["hook"])]
+        if _exact:
+            reserved.add(_exact[-1])
+        else:
+            unmatched.append(_p)
+    for _p in unmatched:
+        _fb = [_i for _i, (_b, _h) in enumerate(occs)
+               if _i not in reserved
+               and "group_base" in _p
+               and _b == _p.get("group_base", {})
+               and _p.get("group_base", {}) != own_base]
+        if len(_fb) > 1:
+            raise ValueError(
+                "protected registration matches several occurrences "
+                "by group alone")
+        if _fb:
+            reserved.add(_fb[0])
+    return reserved
+
 def recover_state(st):
     """Settle or roll back an intent record whose payload publish may
     or may not have landed. Runs under the lock."""
@@ -1022,14 +1105,12 @@ def recover_state(st):
                    for e in (prior.get("installed") or [])}
     _prior_only = [e for e in (prior.get("installed") or [])
                    if (e["event"], e["command"]) not in _intent_keys]
-    # Entries the interrupted operation was ADDING get the mirror
-    # reconciliation (1de6-4): intent alone never proves publication,
-    # so a newly intended entry is owned after recovery only when the
-    # surviving file holds exactly one occurrence and it matches the
-    # intended definition (recorded hook, or the plain shipped
-    # {type,command} hook) under its recorded group base. A
-    # mismatching surviving occurrence proves NEITHER side of the
-    # publication boundary (1de6t2-3), so recovery refuses then.
+    # Entries the interrupted operation was ADDING (1de6-4): intent
+    # alone never proves publication. This branch is reached only
+    # when the file matches NEITHER recorded whole-file digest, so
+    # ANY surviving occurrence — an exact definition match included
+    # (1de6t3-3) — proves NEITHER side of the publication boundary
+    # and recovery refuses; no surviving occurrence settles no claim.
     _new_only = [e for e in _intent
                  if (e["event"], e["command"]) not in _prior_keys]
     _resurrected = []
@@ -1096,14 +1177,30 @@ def recover_state(st):
                     "anything (the intent record is retained); remove "
                     "the surviving registration(s) you do not want "
                     "kept, then rerun")
-            for _p in settled["protected"]:
-                if _p["event"] == _e["event"] \
-                        and _p["command"] == _e["command"]:
-                    _pb = _p.get("group_base", {})
-                    for _i in range(len(_bases) - 1, -1, -1):
-                        if _bases[_i][0] == _pb:
-                            del _bases[_i]
-                            break
+            # The SAME occurrence selection as ordinary rollback
+            # (1de6t3-2): exact protected definitions are reserved
+            # first, so a protected timeout-17 copy that is already
+            # gone cannot subtract the surviving owned default hook
+            # by group metadata alone and clear its ownership.
+            _rel_prot = [_p for _p in settled["protected"]
+                         if _p["event"] == _e["event"]
+                         and _p["command"] == _e["command"]]
+            try:
+                _reserved = _reserve_protected(
+                    _bases, _rel_prot, _own_b, _own_h)
+            except ValueError:
+                raise SystemExit(
+                    f"codex install: an interrupted operation was "
+                    f"removing {_e['command']} from {_e['event']}, "
+                    "and a registration recorded as not owned "
+                    "matches several surviving occurrences by group "
+                    "alone — recovery cannot tell which occurrence "
+                    "is whose, refusing before touching anything "
+                    "(the intent record is retained); remove the "
+                    "duplicate registration(s) you do not want "
+                    "kept, then rerun")
+            _bases = [_o for _i, _o in enumerate(_bases)
+                      if _i not in _reserved]
             if not _bases:
                 continue
             if len(_bases) == 1 or ("group_base" in _e and sum(
@@ -1135,35 +1232,32 @@ def recover_state(st):
                         if isinstance(_h, dict) \
                                 and _h.get("command") == _e["command"]:
                             _occs.append((_b, _h))
-            _want_hook = _e.get("hook") or {"type": "command",
-                                            "command": _e["command"]}
-            _exact = [o for o in _occs if o[1] == _want_hook
-                      and ("group_base" not in _e
-                           or o[0] == _e.get("group_base", {}))]
-            if len(_occs) == 1 and len(_exact) == 1:
-                _kept.append(_e)  # publication proven by the file
-                continue
             if not _occs:
                 continue  # nothing survived: no claim to settle
-            # A surviving occurrence that does not EXACTLY match the
-            # intended registration cannot prove publication never
-            # landed (1de6t2-3): the same bytes arise from "never
-            # published, the user authored their own" and from
-            # "published, the user then edited it (e.g. added a
-            # matcher)". Settling either way by assumption would
-            # falsely report success or claim user bytes, so refuse
+            # Recovery reaches here only when the surviving file
+            # matches NEITHER recorded digest (the exact-digest
+            # landings settled above). Any surviving occurrence —
+            # even one EXACTLY matching the intended definition —
+            # then arises from two byte-identical histories (1de6t3-3):
+            # "never published, the user authored that very
+            # registration and edited the file" and "published, the
+            # user then edited only elsewhere (e.g. the description)".
+            # A registration this installer may not have published
+            # is never claimable on byte equality alone, so refuse
             # with the pending intent retained.
             raise SystemExit(
                 f"codex install: an interrupted operation was adding "
                 f"{_e['command']} to {_e['event']}, and the surviving "
-                "hooks.json holds a registration of that command "
-                "that does not exactly match the intended one — "
-                "recovery cannot tell whether publication landed "
-                "and was later edited, or never landed beside a "
-                "user-authored registration — refusing before "
-                "touching anything (the intent record is retained); "
-                "remove that registration (or restore hooks.json to "
-                "the intended bytes), then rerun")
+                "hooks.json (matching neither the prior nor the "
+                "intended recorded digest) holds a registration of "
+                "that command — recovery cannot tell whether "
+                "publication landed and was later edited, or never "
+                "landed beside a user-authored registration, even "
+                "when the surviving hook exactly matches the "
+                "intended one — refusing before touching anything "
+                "(the intent record is retained); remove that "
+                "registration (or restore hooks.json to the "
+                "intended bytes), then rerun")
         settled["installed"] = _kept + _resurrected
     if not settled.get("installed"):
         if not cur_exists:
@@ -1416,31 +1510,34 @@ try:
                 "record; remove the surviving registration(s) you do "
                 "not want kept, then rerun")
         # Occurrences the record names as NOT owned (b55f t8-2) are
-        # never candidates: each protected entry reserves one
-        # occurrence under its recorded group base (from the end,
-        # extras being appended after the owned one), even when the
-        # command also has an owned occurrence. A lone surviving
-        # occurrence that is protected is the user's, not ours.
-        for _p in protected_entries:
-            if _p.get("event") != _ev or _p.get("command") != _cmd:
-                continue
-            for _i in range(len(_occ) - 1, -1, -1):
-                # Protection survives a hook-definition edit while
-                # the GROUP still distinguishes the protected
-                # occurrence from the owned one (1de6t2-2): an exact
-                # group-base match that differs from the owned
-                # entry's recorded base reserves it even when the
-                # user edited e.g. its timeout.
-                _distinguishes = "group_base" in _p \
-                    and _occ[_i][2] == _p.get("group_base", {}) \
-                    and _p.get("group_base", {}) != _own_base
-                if _distinguishes or (
-                        ("group_base" not in _p
-                         or _occ[_i][2] == _p.get("group_base", {}))
-                        and ("hook" not in _p
-                             or _occ[_i][4] == _p["hook"])):
-                    del _occ[_i]
-                    break
+        # never candidates, reserved by the shared selection routine
+        # (1de6t3-1): exact protected definitions (group base AND
+        # hook together) are reserved BEFORE any matcher-only
+        # fallback, so when two groups acquire the same matcher the
+        # fallback cannot consume the installer's occurrence and
+        # expose the protected timeout-17 hook as the owned one.
+        # The fallback (a hook edit the group still distinguishes,
+        # 1de6t2-2) applies only to a unique candidate; ambiguity
+        # refuses here with the record retained.
+        _rel_prot = [_p for _p in protected_entries
+                     if _p.get("event") == _ev
+                     and _p.get("command") == _cmd]
+        try:
+            _reserved = _reserve_protected(
+                [(_o[2], _o[4]) for _o in _occ],
+                _rel_prot, _own_base, _own_hook)
+        except ValueError:
+            raise SystemExit(
+                f"codex install: {_ev} holds a registration of "
+                f"{_cmd} recorded as not owned that matches several "
+                "surviving occurrences by group alone, and the "
+                "install-time ownership record cannot identify "
+                "which occurrence it owns — refusing before "
+                "touching anything and retaining the ownership "
+                "record; remove the duplicate registration(s) you "
+                "do not want kept, then rerun")
+        _occ = [_o for _i, _o in enumerate(_occ)
+                if _i not in _reserved]
         if not _occ:
             continue
         if len(_occ) == 1:
@@ -1577,6 +1674,7 @@ try:
                   {"type": "command", "command": ""}))
         _tpl_base = {k: v for k, v in _tpl.items() if k != "hooks"}
         _occs2 = []
+        _per_group_claims = []
         _gs = hooks.get(_ev)
         if isinstance(_gs, list):
             for _gi, _g in enumerate(_gs):
@@ -1584,6 +1682,7 @@ try:
                         or not isinstance(_g.get("hooks"), list):
                     continue
                 _base = {k: v for k, v in _g.items() if k != "hooks"}
+                _gclaims = 0
                 for _hi, _h in enumerate(_g["hooks"]):
                     if not isinstance(_h, dict) \
                             or managed_name(_h.get("command")) != _nm:
@@ -1594,7 +1693,32 @@ try:
                             if k != "command")
                     _occs2.append(_claim)
                     if _claim:
+                        _gclaims += 1
                         shape_claimable.add((_ev, _gi, _hi))
+                _per_group_claims.append(_gclaims)
+        if mode == "install" and _nm in add \
+                and any(_c > 1 for _c in _per_group_claims):
+            # Historical adoption is a SINGLE occurrence per group
+            # (1de6t3-4): one historical installation placed one hook
+            # in a group, so several plain candidates in ONE group
+            # (e.g. two checkouts' commands in one unfiltered group
+            # beside a user audit hook) cannot all be its
+            # registration, and no record says which slot it placed.
+            # Preserve the file and refuse before any is claimed,
+            # deleted or recorded as owned. Sole-hook duplicate
+            # GROUPS remain the b55f t2-6 dedup case: each group is
+            # its own registration unit, emptied slots retain the
+            # following foreign groups' trust indices.
+            raise SystemExit(
+                f"codex install: {_ev} already registers "
+                f"{max(_per_group_claims)} plain occurrences of "
+                f"{_nm} in a single group in the shipped form (e.g. "
+                "from different checkouts), and no ownership record "
+                "says which single occurrence a historical "
+                "installation placed there — refusing before "
+                "changing hooks.json, minting a backup or recording "
+                "ownership; remove the registration(s) you do not "
+                "want kept, then rerun")
         if mode == "install" and _nm in add and _occs2 \
                 and not all(_occs2):
             raise SystemExit(

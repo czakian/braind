@@ -5470,6 +5470,18 @@ class TestClosing0126Turn4Findings(unittest.TestCase):
             with open(os.path.join(
                     scratch, "execute-snapshot.json"), "w") as f:
                 json.dump(snap, f)
+            # The measured attempt that snapshot belongs to
+            # (0126 t5-4): migration requires the link.
+            _core = run_arm.attempt_config_fingerprint(
+                False, snap, "before", "gpt-6.2-sol", "xhigh")
+            os.makedirs(os.path.join(scratch, "attempts"))
+            with open(os.path.join(
+                    scratch, "attempts", "attempt-001.json"),
+                    "w") as f:
+                json.dump(
+                    {"attempt": 1, "task_ids": [],
+                     "pin_verified": False,
+                     "config_fingerprint": _core, "tasks": []}, f)
             marker = os.path.join(codex_home, "plugins-frozen.json")
             self.assertFalse(os.path.exists(marker))
             # Direct verification without the retained snapshot
@@ -5514,9 +5526,24 @@ class TestClosing0126Turn4Findings(unittest.TestCase):
                 scratch4, live4, "/braind", "/bin/braind",
                 "gpt-6.2-sol", "xhigh", True, [], pin_file=pin)
             os.unlink(os.path.join(ch4, "plugins-frozen.json"))
+            snap4 = run_arm.snapshot_codex_home(ch4)
             with open(os.path.join(
                     scratch4, "execute-snapshot.json"), "w") as f:
-                json.dump(run_arm.snapshot_codex_home(ch4), f)
+                json.dump(snap4, f)
+            # The published measured attempt naming that
+            # snapshot (0126 t5-4): an unlinked snapshot can
+            # no longer establish the marker.
+            core4 = run_arm.attempt_config_fingerprint(
+                False, snap4, "before", "gpt-6.2-sol", "xhigh")
+            with open(os.path.join(
+                    scratch4, "results.json"), "w") as f:
+                json.dump(
+                    {"attempt": 1, "tasks": [],
+                     "pin_verified": False,
+                     "config_fingerprint": core4,
+                     "active_layer":
+                         run_arm._active_layer_from_fingerprint(
+                             core4)}, f)
             os.makedirs(os.path.join(scratch4, "attempts"))
             open(os.path.join(scratch4, "attempts", ".keep"),
                  "w").write("")
@@ -5579,6 +5606,384 @@ class TestClosing0126Turn4Findings(unittest.TestCase):
                     "sandbox_policies", []),
                 "the unpinned diagnostic preserves its own "
                 "recorded settings")
+
+
+class TestClosing0126Turn5Findings(unittest.TestCase):
+    # Review 0126 turn-5 (item 21). Each test below was
+    # written to FAIL on the reviewed runner. F1 comparator
+    # stays owner-blocked and untouched.
+
+    def _t2(self):
+        return TestClosing0126Turn2Findings()
+
+    def _published2(self, tmp, scratch, helper):
+        u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+        u2 = "bbbbbbbb-0000-0000-0000-000000000002"
+        src1 = helper._rollout(os.path.join(tmp, "s1"), u1, "T01")
+        src2 = helper._rollout(os.path.join(tmp, "s2"), u2, "T02")
+        probe = [helper._row("T01", u1, src1, check=False),
+                 helper._row("T02", u2, src2, check=True)]
+        digest = run_arm._published_selection_digest(
+            {"tasks": probe}, {"T01": src1, "T02": src2})
+        self.assertIsNotNone(digest)
+        pubs = {}
+        for tid, src in (("T01", src1), ("T02", src2)):
+            pub = os.path.join(scratch, "probe-homes", digest,
+                               ".codex", "sessions",
+                               os.path.basename(src))
+            os.makedirs(os.path.dirname(pub), exist_ok=True)
+            shutil.copyfile(src, pub)
+            pubs[tid] = pub
+        home = os.path.join(scratch, "probe-homes", digest)
+        return (u1, src1), (u2, src2), pubs, home
+
+    # 0126t5-1: a NONEMPTY but partial published-copy map is
+    # judged against the manifest's declared view, digest,
+    # task ids and count exactly as an empty one. A null or
+    # missing entry reconstructs from the declared view; an
+    # entry naming a DIFFERENT (older) view refuses. Partial
+    # evidence never makes a published failure replaceable.
+    def test_partial_published_map_never_upgrades_failure(self):
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            # The reviewer's exact replay: one published
+            # failure, its source deleted, map {"T01": null}.
+            scratch1 = os.path.join(tmp, "scratch1")
+            os.makedirs(os.path.join(scratch1, "attempts"))
+            u, src, pub = self._t2()._published(
+                tmp, scratch1, helper)
+            home1 = os.path.dirname(os.path.dirname(
+                os.path.dirname(pub)))
+            row1 = helper._row("T01", u, src, check=False)
+            prior1 = {"attempt": 1, "tasks": [row1],
+                      "probe_home": home1,
+                      "rollout_selection": {
+                          "probe_home_rollout_files":
+                              {"T01": None},
+                          "probe_home_rollout_count": 1,
+                          "valid_rollout_tasks": ["T01"],
+                          "probe_eligible_tasks": ["T01"]}}
+            os.unlink(src)
+            run_arm.rebind_published_rollout_copies(
+                prior1, scratch=scratch1)
+            self.assertEqual(row1["rollout"], pub)
+            replaceable1 = run_arm.retry_replaceable_ids(
+                [row1], ["T01"])
+            self.assertNotIn("T01", replaceable1)
+            u9 = "dddddddd-0000-0000-0000-000000000009"
+            p9 = helper._rollout(
+                os.path.join(tmp, "retry"), u9, "T01")
+            merged1 = run_arm.merge_attempt_rows(
+                [row1], [helper._row("T01", u9, p9, attempt=2,
+                                     check=True)],
+                ["T01"], replaceable_ids=replaceable1)
+            self.assertEqual(
+                [(r["attempt"], r["check_pass"])
+                 for r in merged1["selected"]], [(1, False)])
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(os.path.join(scratch, "attempts"))
+            (u1, src1), (u2, src2), pubs, home = \
+                self._published2(tmp, scratch, helper)
+
+            def make_prior(mapping):
+                rows = [helper._row("T01", u1, src1, check=False),
+                        helper._row("T02", u2, src2, check=True)]
+                return rows, {
+                    "attempt": 1, "tasks": rows,
+                    "probe_home": home,
+                    "rollout_selection": {
+                        "probe_home_rollout_files": mapping,
+                        "probe_home_rollout_count": 2,
+                        "valid_rollout_tasks": ["T01", "T02"],
+                        "probe_eligible_tasks": ["T01", "T02"]}}
+
+            # The immutable copy is present, its source is
+            # gone, and the map names T01 as null.
+            os.unlink(src1)
+            for mapping in ({"T01": None, "T02": pubs["T02"]},
+                            {"T02": pubs["T02"]}):
+                rows, prior = make_prior(dict(mapping))
+                run_arm.rebind_published_rollout_copies(
+                    prior, scratch=scratch)
+                self.assertEqual(
+                    rows[0]["rollout"], pubs["T01"],
+                    "a partial map must reconstruct the missing "
+                    "entry from the declared view")
+                replaceable = run_arm.retry_replaceable_ids(
+                    rows, ["T01", "T02"])
+                self.assertNotIn("T01", replaceable)
+                u3 = "cccccccc-0000-0000-0000-000000000001"
+                p3 = helper._rollout(tmp, u3, "T01")
+                merged = run_arm.merge_attempt_rows(
+                    rows, [helper._row("T01", u3, p3, attempt=2,
+                                       check=True)],
+                    ["T01", "T02"], replaceable_ids=replaceable)
+                self.assertEqual(
+                    [(r["id"], r["attempt"], r["check_pass"])
+                     for r in merged["selected"]],
+                    [("T01", 1, False), ("T02", 1, True)])
+            # A valid OLDER same-arm map (T02 alone, its own
+            # digest view) does not verify against the newer
+            # two-task view the manifest declares: refuse,
+            # leaving rows untouched.
+            old_digest = run_arm._published_selection_digest(
+                {"tasks": [helper._row("T02", u2, src2,
+                                       check=True)]},
+                {"T02": src2})
+            self.assertIsNotNone(old_digest)
+            old_pub = os.path.join(
+                scratch, "probe-homes", old_digest, ".codex",
+                "sessions", os.path.basename(src2))
+            os.makedirs(os.path.dirname(old_pub))
+            shutil.copyfile(src2, old_pub)
+            rows, prior = make_prior({"T02": old_pub})
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.rebind_published_rollout_copies(
+                    prior, scratch=scratch)
+            self.assertIn("published", str(cm.exception).lower())
+            self.assertEqual(rows[0]["rollout"], src1)
+            self.assertEqual(rows[1]["rollout"], src2)
+
+    # 0126t5-2: pruning a staged copy never erases its
+    # sandbox contradiction. Source and persisted launch
+    # settings are valid, but the staged copy records
+    # workspace-write: its known checker still counts toward
+    # task_success, so pinned publication must refuse.
+    def test_staged_sandbox_contradiction_survives_pruning(self):
+        from unittest import mock
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            _pin, core, _snap, _sha = self._t2()._pin_core(tmp)
+            fp = core["fingerprint_sha256"]
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            src = helper._rollout(tmp, u1, "T01", work=True)
+            row = helper._row(
+                "T01", u1, src, check=True, pin_verified=True,
+                config_fingerprint=fp,
+                launch_settings=_good_launch_settings())
+            run_arm.annotate_probe_eligibility([row])
+            self.assertTrue(row["eligible"])
+            manifest = {"pin_verified": True,
+                        "config_fingerprint": core,
+                        "arm": "before", "model": "gpt-6.2-sol",
+                        "effort": "xhigh"}
+            real_copy = shutil.copyfile
+
+            def contradict_on_stage(s, d):
+                if ".staging-" in str(d):
+                    with open(d, "w") as f:
+                        f.write(open(s).read().replace(
+                            "danger-full-access",
+                            "workspace-write"))
+                else:
+                    real_copy(s, d)
+
+            with mock.patch.object(shutil, "copyfile",
+                                   contradict_on_stage):
+                with self.assertRaises(SystemExit) as cm:
+                    run_arm.build_probe_home_and_selection(
+                        scratch, [row], live, order=["T01"],
+                        manifest=dict(manifest))
+            self.assertIn("sandbox", str(cm.exception).lower())
+
+    def _plugin_scratch(self, tmp, name, plugin_files=None,
+                        link_attempt=True, snap_mutate=None):
+        # A markerless plugin tree plus the retained execute
+        # snapshot a pre-marker runner left behind.
+        scratch = os.path.join(tmp, name)
+        codex_home = os.path.join(scratch, "home", ".codex")
+        os.makedirs(os.path.join(codex_home, "plugins"),
+                    exist_ok=True)
+        for rel, text in (plugin_files or {}).items():
+            p = os.path.join(codex_home, "plugins", rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write(text)
+        with open(os.path.join(codex_home, "config.toml"),
+                  "w") as f:
+            f.write('sandbox_mode = "danger-full-access"\n')
+        snap = run_arm.snapshot_codex_home(codex_home)
+        doc = snap_mutate(dict(snap)) if snap_mutate else snap
+        with open(os.path.join(
+                scratch, "execute-snapshot.json"), "w") as f:
+            json.dump(doc, f)
+        if link_attempt:
+            core = run_arm.attempt_config_fingerprint(
+                False, snap, "before", "gpt-6.2-sol", "xhigh")
+            attempts = os.path.join(scratch, "attempts")
+            os.makedirs(attempts, exist_ok=True)
+            with open(os.path.join(
+                    attempts, "attempt-001.json"), "w") as f:
+                json.dump(
+                    {"attempt": 1, "task_ids": ["T01"],
+                     "pin_verified": False,
+                     "config_fingerprint": core,
+                     "tasks": [{"id": "T01"}]}, f)
+        live = os.path.join(tmp, name + "-live")
+        os.makedirs(live, exist_ok=True)
+        return scratch, codex_home, snap, live
+
+    # 0126t5-3: marker migration writes only inside the
+    # locked scratch. A plugin tree linked to another arm
+    # refuses before any fingerprint, chmod or marker write
+    # can touch that arm's directory.
+    def test_plugin_migration_refuses_tree_outside_scratch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch, codex_home, _snap, live = \
+                self._plugin_scratch(tmp, "scratch")
+            plugins = os.path.join(codex_home, "plugins")
+            os.rmdir(plugins)
+            other = os.path.join(tmp, "other-arm", "plugins")
+            os.makedirs(other)
+            os.chmod(other, 0o755)
+            os.symlink(other, plugins)
+            marker = os.path.join(codex_home,
+                                   "plugins-frozen.json")
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.verify_plugin_cache_frozen(
+                    codex_home, scratch=scratch, live_codex=live)
+            self.assertIn("outside", str(cm.exception).lower())
+            self.assertEqual(
+                os.stat(other).st_mode & 0o777, 0o755,
+                "migration must not chmod another arm's tree")
+            self.assertFalse(os.path.exists(marker))
+
+    # 0126t5-4: a retained snapshot establishes the marker
+    # only when it is verifiable (its file map recomputes to
+    # a recorded aggregate) AND tied to a measured attempt
+    # (an attempt record whose fingerprint core names that
+    # snapshot). Absent either, the scratch stays untouched.
+    def test_plugin_migration_requires_attempt_linked_snapshot(self):
+        files = {"cache/mkt/plug/1.0/skills/pskill/SKILL.md":
+                 "plugin skill\n"}
+        with tempfile.TemporaryDirectory() as tmp:
+            # Control: complete, attempt-linked snapshot.
+            scratch, codex_home, _s, live = self._plugin_scratch(
+                tmp, "linked", plugin_files=files)
+            run_arm.verify_plugin_cache_frozen(
+                codex_home, scratch=scratch, live_codex=live)
+            self.assertTrue(os.path.isfile(os.path.join(
+                codex_home, "plugins-frozen.json")))
+            # A document with only the current plugin file
+            # map: no aggregate, no attempt reference.
+            def files_only(snap):
+                return {"files": snap["files"]}
+            scratch, codex_home, _s, live = self._plugin_scratch(
+                tmp, "filesonly", plugin_files=files,
+                link_attempt=False, snap_mutate=files_only)
+            with self.assertRaises(SystemExit):
+                run_arm.verify_plugin_cache_frozen(
+                    codex_home, scratch=scratch, live_codex=live)
+            self.assertFalse(os.path.exists(os.path.join(
+                codex_home, "plugins-frozen.json")),
+                "an unlinked snapshot must not establish a "
+                "marker")
+            # A self-consistent snapshot no measured attempt
+            # names is still not historical evidence.
+            scratch, codex_home, _s, live = self._plugin_scratch(
+                tmp, "unlinked", plugin_files=files,
+                link_attempt=False)
+            with self.assertRaises(SystemExit):
+                run_arm.verify_plugin_cache_frozen(
+                    codex_home, scratch=scratch, live_codex=live)
+            self.assertFalse(os.path.exists(os.path.join(
+                codex_home, "plugins-frozen.json")))
+
+    # 0126t5-5: the migration comparison uses the historical
+    # snapshot writer's file-selection rules. Python
+    # bytecode under __pycache__ — excluded by that writer —
+    # does not change the historical tree's identity; the
+    # current-format marker is established after the
+    # writer-rules comparison succeeds.
+    def test_plugin_migration_ignores_historical_bytecode(self):
+        files = {"cache/mkt/plug/1.0/skills/pskill/SKILL.md":
+                 "plugin skill\n",
+                 "cache/mkt/plug/1.0/tests/test_plug.py":
+                 "def test_plug():\n    pass\n"}
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch, codex_home, snap, live = \
+                self._plugin_scratch(tmp, "scratch",
+                                     plugin_files=files)
+            pyc = os.path.join(
+                codex_home, "plugins", "cache", "mkt", "plug",
+                "1.0", "tests", "__pycache__",
+                "test_plug.cpython-312.pyc")
+            os.makedirs(os.path.dirname(pyc))
+            with open(pyc, "wb") as f:
+                f.write(b"\x6f\x0d\x0d\x0aderived-bytecode")
+            run_arm.verify_plugin_cache_frozen(
+                codex_home, scratch=scratch, live_codex=live)
+            marker = json.load(open(os.path.join(
+                codex_home, "plugins-frozen.json")))
+            measured = [r for r in snap["files"]
+                        if r.startswith("plugins/")]
+            self.assertEqual(marker["file_count"],
+                             len(measured) + 1)
+
+    # 0126t5-6: an empty frozen cache is proven structurally
+    # at freeze time: a read-only plugin root containing a
+    # WRITABLE cache child can still be populated during
+    # T01, so verification refuses it; migration freezes
+    # every descendant directory, not only the root.
+    def test_empty_plugin_cache_descendants_frozen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            codex_home = os.path.join(tmp, "codex")
+            cache = os.path.join(codex_home, "plugins", "cache")
+            os.makedirs(cache)
+            plugins = os.path.dirname(cache)
+            run_arm._write_plugins_frozen_marker(
+                codex_home, live, "test fixture")
+            os.chmod(cache, 0o755)
+            os.chmod(plugins, 0o555)
+            try:
+                with self.assertRaises(SystemExit) as cm:
+                    run_arm.verify_plugin_cache_frozen(codex_home)
+                self.assertIn("plugin",
+                              str(cm.exception).lower())
+            finally:
+                os.chmod(plugins, 0o755)
+            # Migration freezes the whole empty tree.
+            scratch, codex2, _s, live2 = self._plugin_scratch(
+                tmp, "scratch2")
+            cache2 = os.path.join(codex2, "plugins", "cache")
+            os.makedirs(cache2)
+            os.chmod(cache2, 0o755)
+            plugins2 = os.path.dirname(cache2)
+            try:
+                run_arm.verify_plugin_cache_frozen(
+                    codex2, scratch=scratch, live_codex=live2)
+                self.assertEqual(
+                    os.stat(cache2).st_mode & 0o222, 0,
+                    "migration must freeze writable cache "
+                    "descendants, not only the plugin root")
+                self.assertEqual(
+                    os.stat(plugins2).st_mode & 0o222, 0)
+            finally:
+                os.chmod(plugins2, 0o755)
+                os.chmod(cache2, 0o755)
+            # First-launch freeze: copying a live EMPTY tree
+            # with an existing cache child freezes that child
+            # at freeze time, before any measured task.
+            live3 = os.path.join(tmp, "live3")
+            os.makedirs(os.path.join(live3, "plugins", "cache"))
+            codex3 = os.path.join(tmp, "codex3")
+            os.makedirs(codex3)
+            self.assertTrue(run_arm.freeze_plugin_skill_roots(
+                codex3, live3))
+            cache3 = os.path.join(codex3, "plugins", "cache")
+            plugins3 = os.path.dirname(cache3)
+            try:
+                run_arm.verify_plugin_cache_frozen(codex3)
+                self.assertEqual(
+                    os.stat(cache3).st_mode & 0o222, 0)
+            finally:
+                os.chmod(plugins3, 0o755)
+                os.chmod(cache3, 0o755)
 
 
 if __name__ == "__main__":

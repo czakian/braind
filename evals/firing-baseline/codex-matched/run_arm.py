@@ -138,6 +138,11 @@ def assert_outside_live(path, live_codex):
 def assert_scratch_outside_live(scratch, live_codex):
     subs = (os.path.join(scratch, "home"),
             os.path.join(scratch, "home", ".codex"),
+            # The plugin tree joins the guarded set (0126
+            # t5-3): checking CODEX_HOME alone left its plugins
+            # child free to resolve into another arm, where
+            # marker migration later changed permissions.
+            os.path.join(scratch, "home", ".codex", "plugins"),
             os.path.join(scratch, "repos"),
             os.path.join(scratch, "runs"),
             os.path.join(scratch, "attempts"),
@@ -415,7 +420,8 @@ def _reconstruct_published_mapping(prior, selection, declared_ids,
     outcome terminal, so no retry may proceed over it."""
     def _refuse(why):
         raise SystemExit(
-            "refusing: published rollout copy map is empty "
+            "refusing: published rollout copy map is absent "
+            "or incomplete "
             f"but the manifest declares a published probe "
             f"view ({why}); its known published checker "
             "outcomes are terminal and must never become "
@@ -494,34 +500,66 @@ def rebind_published_rollout_copies(prior, scratch=None):
     if not isinstance(selection, dict):
         selection = {}
     mapping = (selection.get("probe_home_rollout_files") or {})
-    if not mapping:
-        # An EMPTY map is absence of evidence, never evidence
-        # of absence (0126 t4-1): when the manifest still
-        # declares a published view (its digest home, declared
-        # valid/eligible tasks, a published-copy count) and a
-        # row carries a known checker outcome, losing only the
-        # map field once made that terminal observation
-        # replaceable from its mutable (or deleted) source.
-        # The mapping is reconstructed from the declared view
-        # and verified against its selection digest, or the
-        # retry refuses — the known outcome stays terminal.
-        declared_count = selection.get("probe_home_rollout_count")
-        declared_ids = (selection.get("valid_rollout_tasks")
-                        or selection.get("probe_eligible_tasks")
-                        or [])
-        declares_view = bool(prior.get("probe_home")) and (
-            (isinstance(declared_count, int)
-             and declared_count > 0) or bool(declared_ids))
-        known = [r for r in (prior.get("tasks") or [])
-                 if isinstance(r, dict)
-                 and isinstance(r.get("check_pass"), bool)]
-        if not declares_view or not known:
-            return prior
-        mapping = _reconstruct_published_mapping(
+    if not isinstance(mapping, dict):
+        mapping = {}
+    # EVERY map is validated against the declared view, not
+    # only an empty one (0126 t5-1). An empty map is absence
+    # of evidence, never evidence of absence (0126 t4-1) —
+    # and a NONEMPTY partial map proved no safer: {"T01":
+    # null}, or a valid older same-arm map naming only T02,
+    # skipped reconstruction and again made a published
+    # failure replaceable from its mutable (or deleted)
+    # source. When the manifest declares a published view
+    # (its digest home, declared valid/eligible tasks, a
+    # published-copy count) and a row carries a known
+    # checker outcome, the complete mapping is reconstructed
+    # from that view and verified against its digest, task
+    # ids and count; missing or null entries are filled from
+    # it, an entry naming a different view refuses, and the
+    # known outcome stays terminal either way.
+    declared_count = selection.get("probe_home_rollout_count")
+    declared_ids = (selection.get("valid_rollout_tasks")
+                    or selection.get("probe_eligible_tasks")
+                    or [])
+    declares_view = bool(prior.get("probe_home")) and (
+        (isinstance(declared_count, int)
+         and declared_count > 0) or bool(declared_ids))
+    known = [r for r in (prior.get("tasks") or [])
+             if isinstance(r, dict)
+             and isinstance(r.get("check_pass"), bool)]
+    if declares_view and known:
+        reconstructed = _reconstruct_published_mapping(
             prior, selection, declared_ids, declared_count,
             scratch)
+        conflicts = []
+        for tid in sorted(mapping, key=str):
+            copy = mapping.get(tid)
+            if not copy:
+                continue
+            if tid not in reconstructed:
+                conflicts.append(
+                    f"{tid} is not a task of the declared view")
+            elif os.path.realpath(str(copy)) != \
+                    os.path.realpath(reconstructed[tid]):
+                conflicts.append(
+                    f"{tid} names {copy}, not the declared "
+                    f"view's copy {reconstructed[tid]}")
+        if conflicts:
+            raise SystemExit(
+                "refusing: published rollout copy map does "
+                "not verify against the manifest's declared "
+                f"published probe view {prior.get('probe_home')} "
+                f"({'; '.join(conflicts)}); a map drawn from a "
+                "different view cannot certify — or silently "
+                "drop — this view's known published checker "
+                "outcomes, which are terminal. Restore the "
+                "published probe view (or its rollout "
+                "selection map) or use a fresh scratch.")
+        mapping = reconstructed
         selection["probe_home_rollout_files"] = mapping
         prior["rollout_selection"] = selection
+    elif not mapping:
+        return prior
     _rows = [r for r in (prior.get("tasks") or [])
              if isinstance(r, dict) and mapping.get(r.get("id"))]
     # An invalid published mapping refuses BEFORE any mutable
@@ -2774,6 +2812,20 @@ def _row_launch_settings_problem(row, require_evidence=False,
     settings, evidences nothing about the settings the
     checker ran under, and absence of evidence is never
     affirmative evidence of either mandatory setting."""
+    if isinstance(row, dict) and \
+            row.get("staged_rollout_sandbox_mismatch"):
+        # Contradiction evidence preserved through staging
+        # pruning (0126 t5-2): the staged published copy
+        # recorded non-protocol settings before it was
+        # pruned from the view. Valid source bytes or
+        # persisted settings cannot erase that evidence for
+        # a checker that still counts.
+        return ("its staged published rollout copy recorded "
+                "sandbox/approval policies contradicting the "
+                "protocol sandbox_mode=danger-full-access "
+                "with approval_policy=never (evidence carried "
+                "through the staging prune that removed the "
+                "copy from the firing view)")
     sandboxes, approvals = _row_launch_settings_evidence(
         row, sessions_tree=sessions_tree)
     bad_sandbox = [s for s in sandboxes
@@ -2924,10 +2976,24 @@ def validate_rollout_mapping(selected_rows, order, sessions_tree=None):
         if row is None or i not in refs:
             continue
         src = row.get("rollout")
+        reasons = []
+        # A contradiction observed on the staged copy before
+        # pruning travels with the row (0126 t5-2): the file
+        # itself is gone from the staged view by the time the
+        # final selection is computed, so the row is the only
+        # place that evidence can survive.
+        if row.get("staged_rollout_sandbox_mismatch"):
+            reasons.append("rollout_sandbox_mismatch")
+            sandbox_mismatches.append(i)
         if not src or not os.path.isfile(src):
+            if reasons:
+                ownership_mismatches.append(i)
+                invalid.add(i)
+                for reason in reasons:
+                    issues.append({"id": i, "reason": reason,
+                                   "rollout": src})
             continue
         info = _rollout_ownership(src)
-        reasons = []
         thread = row.get("thread_id")
         if info["session_id"] and thread and \
                 info["session_id"] != thread:
@@ -2944,8 +3010,9 @@ def validate_rollout_mapping(selected_rows, order, sessions_tree=None):
                for s in info.get("sandbox_policies") or ()) or \
                 any(a != "never"
                     for a in info.get("approval_policies") or ()):
-            reasons.append("rollout_sandbox_mismatch")
-            sandbox_mismatches.append(i)
+            if "rollout_sandbox_mismatch" not in reasons:
+                reasons.append("rollout_sandbox_mismatch")
+                sandbox_mismatches.append(i)
         if info["cwd"]:
             base = os.path.basename(str(info["cwd"]).rstrip("/"))
             for oid, o in refs.items():
@@ -3244,8 +3311,9 @@ def build_probe_home(scratch, selected_rows, live_codex, order=None,
                 staged["rollout"] = os.path.join(
                     sessions, os.path.basename(row["rollout"]))
             staged_rows.append(staged)
-        staged_valid = validate_rollout_mapping(
-            staged_rows, order, sessions_tree=sessions)["valid"]
+        staged_validation = validate_rollout_mapping(
+            staged_rows, order, sessions_tree=sessions)
+        staged_valid = staged_validation["valid"]
         kept = []
         for i, src, dst in copied:
             if i in staged_valid:
@@ -3253,6 +3321,28 @@ def build_probe_home(scratch, selected_rows, live_codex, order=None,
             else:
                 os.unlink(dst)
         copied = kept
+        # Pruning removes the staged FILE, never its sandbox
+        # evidence (0126 t5-2): a copy that recorded
+        # non-protocol sandbox/approval settings leaves the
+        # firing denominator here, but its checker can still
+        # count toward pinned task success — and the final
+        # verifier, which reads only staged paths, would
+        # find a missing file and valid persisted settings.
+        # The contradiction is carried on the selected row
+        # itself, where final selection and pin verification
+        # both refuse it. A copy that staged validly clears
+        # any stale mark from an earlier staging.
+        staged_sandbox = set(
+            staged_validation.get("rollout_sandbox_mismatches")
+            or ())
+        for row in (selected_rows or []):
+            if not isinstance(row, dict):
+                continue
+            if row.get("id") in staged_sandbox and \
+                    row.get("id") not in staged_valid:
+                row["staged_rollout_sandbox_mismatch"] = True
+            elif row.get("id") in staged_valid:
+                row.pop("staged_rollout_sandbox_mismatch", None)
         digest_rows = []
         for i, src, dst in copied:
             # Every staged content hash must SUCCEED before a
@@ -4216,6 +4306,112 @@ def _write_plugins_frozen_marker(codex_home, live_codex, source):
     return fp
 
 
+def _snapshot_attempt_link_problem(scratch, snap):
+    """A retained snapshot no measured attempt names (t5-4).
+
+    The snapshot file alone is not historical evidence: a
+    partial or substituted document containing only the
+    current plugin file map once established the marker.
+    The snapshot must be THE snapshot a recorded measured
+    attempt measured — an attempt record's (or the
+    published manifest's) fingerprint core / active layer
+    naming its aggregate (and file count, when recorded).
+    Returns a problem string, or None when linked."""
+    agg = snap.get("aggregate_sha256") if isinstance(snap, dict) \
+        else None
+    count = snap.get("file_count") if isinstance(snap, dict) \
+        else None
+
+    def _ref(doc):
+        if not isinstance(doc, dict):
+            return None, None
+        inputs = doc.get("effective_inputs")
+        inputs = inputs if isinstance(inputs, dict) else {}
+        ref_agg = doc.get("snapshot_aggregate_sha256") or \
+            inputs.get("snapshot_aggregate_sha256")
+        ref_count = doc.get("snapshot_file_count")
+        if ref_count is None:
+            ref_count = inputs.get("snapshot_file_count")
+        return ref_agg, ref_count
+
+    candidates = []
+    for rec in discover_attempt_records(scratch):
+        candidates.append(rec.get("config_fingerprint"))
+    results_path = os.path.join(scratch, "results.json")
+    _require_within_locked_scratch(
+        results_path, scratch, "published manifest")
+    if os.path.isfile(results_path) and \
+            not os.path.islink(results_path):
+        try:
+            with open(results_path) as f:
+                published = json.load(f)
+        except Exception:
+            published = None
+        if isinstance(published, dict):
+            candidates.append(published.get("config_fingerprint"))
+            candidates.append(published.get("active_layer"))
+            for a in (published.get("attempts") or []):
+                if isinstance(a, dict):
+                    candidates.append(a.get("config_fingerprint"))
+                    candidates.append(a.get("active_layer"))
+    for cand in candidates:
+        ref_agg, ref_count = _ref(cand)
+        if ref_agg is not None and ref_agg == agg and \
+                (ref_count is None or count is None
+                 or ref_count == count):
+            return None
+    return ("no measured attempt record or published "
+            "manifest in this scratch names the retained "
+            f"execute snapshot (aggregate {agg!r}), so the "
+            "snapshot is not tied to any measured attempt "
+            "and cannot certify the historical plugin tree")
+
+
+def _empty_tree_unfrozen_dirs(root):
+    """Directories of an empty tree population could use.
+
+    An empty cache is frozen only when NO directory in it
+    can gain a file (0126 t5-6): a read-only plugin root
+    with a writable `cache` child still populates during
+    the first launch. Linked directories cannot be proven
+    frozen from here and count as unfrozen."""
+    out = []
+    for dirpath, dirnames, _filenames in os.walk(root):
+        for d in dirnames:
+            if os.path.islink(os.path.join(dirpath, d)):
+                out.append(os.path.join(dirpath, d))
+        try:
+            mode = os.stat(dirpath).st_mode
+        except OSError:
+            out.append(dirpath)
+            continue
+        if mode & 0o222:
+            out.append(dirpath)
+    return out
+
+
+def _freeze_empty_plugin_tree(root):
+    """Freeze every directory of an empty plugin tree.
+
+    Population must be impossible at freeze time (0126
+    t5-6), so descendants freeze with the root, deepest
+    first. A linked directory is never chmodded through:
+    it makes the tree unfreezable here and is reported.
+    Returns a problem string, or None when frozen."""
+    dirs = []
+    for dirpath, dirnames, _filenames in os.walk(root):
+        for d in dirnames:
+            p = os.path.join(dirpath, d)
+            if os.path.islink(p):
+                return ("the empty plugin tree contains a "
+                        f"linked directory ({p}) whose target "
+                        "cannot be frozen from this arm")
+        dirs.append(dirpath)
+    for d in reversed(dirs):
+        os.chmod(d, 0o555)
+    return None
+
+
 def _establish_plugin_marker_from_snapshot(codex_home, scratch,
                                            live_codex):
     """Establish the marker for a previous runner's tree (t4-6).
@@ -4231,6 +4427,18 @@ def _establish_plugin_marker_from_snapshot(codex_home, scratch,
     problem string when the historical evidence is
     insufficient or contradicted."""
     dst = os.path.join(codex_home, "plugins")
+    # Canonical containment BEFORE anything is read,
+    # fingerprinted, chmodded or marked (0126 t5-3): in a
+    # restored scratch whose plugins child links to another
+    # arm, migration once set that arm's empty directory to
+    # 0555 while holding only this arm's lock. Migration
+    # writes only inside the locked scratch.
+    _require_within_locked_scratch(codex_home, scratch,
+                                   "CODEX_HOME")
+    _require_within_locked_scratch(dst, scratch, "plugin tree")
+    _require_within_locked_scratch(
+        _plugins_frozen_marker(codex_home), scratch,
+        "plugin-cache completeness marker")
     snap_path = os.path.join(scratch, "execute-snapshot.json")
     _require_within_locked_scratch(
         snap_path, scratch, "retained execute snapshot")
@@ -4244,20 +4452,43 @@ def _establish_plugin_marker_from_snapshot(codex_home, scratch,
     if not isinstance(files, dict):
         return ("the retained execute snapshot carries no "
                 "file map to verify the plugin tree against")
+    # The snapshot must be verifiable on its own terms AND
+    # tied to a measured attempt (0126 t5-4): the aggregate
+    # check is unconditional (a document with only the
+    # current plugin file map once reached the marker
+    # writer), and a recorded attempt in this scratch must
+    # name this snapshot. Absent either, nothing is written.
     rows = [f"{rel}\0{files[rel]}" for rel in sorted(files)]
-    if snap.get("aggregate_sha256") is not None and \
+    if not _is_sha256(snap.get("aggregate_sha256")) or \
             sha256_bytes("\n".join(rows).encode()) != \
             snap["aggregate_sha256"]:
         return ("the retained execute snapshot's file map "
-                "does not recompute to its recorded aggregate, "
+                "does not recompute to a recorded aggregate, "
                 "so it cannot certify the measured plugin tree")
+    if snap.get("file_count") is not None and \
+            snap["file_count"] != len(files):
+        return ("the retained execute snapshot's recorded "
+                "file count does not match its file map, so "
+                "it cannot certify the measured plugin tree")
+    _link_problem = _snapshot_attempt_link_problem(scratch, snap)
+    if _link_problem:
+        return _link_problem
     expected = {str(rel).replace(os.sep, "/")[len("plugins/"):]: h
                 for rel, h in files.items()
                 if str(rel).replace(os.sep, "/")
                 .startswith("plugins/")}
     fp = fingerprint_tree(dst)
+    # The live tree is compared under the historical
+    # snapshot WRITER's file-selection rules (0126 t5-5):
+    # `snapshot_codex_home` excludes `__pycache__` at any
+    # depth, so derived Python bytecode in an otherwise
+    # unchanged historical tree does not change its
+    # identity. The current-format marker (written below
+    # over the full fingerprint) governs from here on.
     current = {str(rel).replace(os.sep, "/"): h
-               for rel, h in fp["files"].items()}
+               for rel, h in fp["files"].items()
+               if "__pycache__" not in
+               str(rel).replace(os.sep, "/").split("/")}
     if current != expected:
         return (f"the current plugin tree ({len(current)} "
                 f"file(s)) does not match the plugin files "
@@ -4265,8 +4496,13 @@ def _establish_plugin_marker_from_snapshot(codex_home, scratch,
                 f"({len(expected)} file(s))")
     if fp["file_count"] == 0:
         # A frozen empty tree stays empty from establishment
-        # onward (0126 t4-5), exactly as at creation.
-        os.chmod(dst, 0o555)
+        # onward (0126 t4-5), exactly as at creation — every
+        # descendant directory freezes with the root, so no
+        # writable cache child can populate during T01
+        # (0126 t5-6).
+        _freeze_problem = _freeze_empty_plugin_tree(dst)
+        if _freeze_problem:
+            return _freeze_problem
     return _write_plugins_frozen_marker(
         codex_home, live_codex,
         "established from retained execute snapshot "
@@ -4343,17 +4579,24 @@ def verify_plugin_cache_frozen(codex_home, scratch=None,
     # tree is frozen read-only at creation; a writable empty
     # tree is not a frozen configuration, whatever its
     # marker records, and refuses before T01 is spent.
-    if fp["file_count"] == 0 and \
-            os.stat(dst).st_mode & 0o222:
-        raise SystemExit(
-            "refusing: frozen plugin tree at "
-            f"{dst} is empty but WRITABLE, so the first "
-            "measured launch could populate it and later "
-            "tasks would see a different skill set than T01; "
-            "an empty marker freezes an empty tree only when "
-            "population is impossible. Re-prepare the "
-            "scratch so the empty plugin tree is frozen "
-            "read-only before T01.")
+    if fp["file_count"] == 0:
+        # Structural proof covers EVERY directory (0126
+        # t5-6): checking only the root's mode accepted a
+        # read-only root containing a writable `cache`
+        # child the first launch could still populate.
+        unfrozen = _empty_tree_unfrozen_dirs(dst)
+        if unfrozen:
+            raise SystemExit(
+                "refusing: frozen plugin tree at "
+                f"{dst} is empty but WRITABLE (unfrozen "
+                f"directories: {', '.join(unfrozen[:4])}), so "
+                "the first measured launch could populate "
+                "it and later tasks would see a different "
+                "skill set than T01; an empty marker freezes "
+                "an empty tree only when population is "
+                "impossible in every descendant directory. "
+                "Re-prepare the scratch so the empty plugin "
+                "tree is frozen read-only before T01.")
     return fp
 
 
@@ -4398,7 +4641,7 @@ def freeze_plugin_skill_roots(codex_home, live_codex):
         # retained BEFORE arm. Read-only from creation makes
         # "no plugin skill roots" the configuration every
         # task — T01 included — actually sees.
-        os.chmod(dst, 0o555)
+        _freeze_empty_plugin_tree(dst)
         _write_plugins_frozen_marker(
             codex_home, live_codex, "stable-empty (no live "
             "plugins directory)")
@@ -4424,6 +4667,20 @@ def freeze_plugin_skill_roots(codex_home, live_codex):
             "cache must never become the prepared tree. Fix "
             "the live plugin tree and re-prepare.")
     os.rename(tmp_dst, dst)
+    if tmp_fp["file_count"] == 0:
+        # A copied EMPTY tree freezes structurally at
+        # freeze time (0126 t5-6): its directories — an
+        # existing empty `cache` child included — are
+        # read-only before the marker records the tree, so
+        # the first launch cannot populate any of them.
+        _freeze_problem = _freeze_empty_plugin_tree(dst)
+        if _freeze_problem:
+            raise SystemExit(
+                f"refusing: {_freeze_problem}; an empty "
+                "plugin cache that cannot be frozen "
+                "structurally must never become the prepared "
+                "tree. Fix the live plugin tree and "
+                "re-prepare.")
     _write_plugins_frozen_marker(
         codex_home, live_codex, os.path.abspath(src))
     verify_plugin_cache_frozen(codex_home)

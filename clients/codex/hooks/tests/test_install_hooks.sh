@@ -325,15 +325,20 @@ python3 -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)); s["hooks"].set
 CODEX_HOME="$CHF3D" bash "$INSTALL" --uninstall --stage 2 >"$TMP/f3e.log" 2>&1; check "F3 revert with user-added hook exits 0" $?
 [[ -f "$CHF3D/hooks.json" && $(has_cmd "$CHF3D/hooks.json" "/tools/mine.sh") == yes && $(managed_count "$CHF3D/hooks.json" braind-session-start.sh) == 0 ]]; check "F3 user-changed hooks.json kept (managed entry removed, file stays)" $?
 
-# ---------- b55f F4: interrupted backup copy must not consume the backup name ----------
-# Setup drives the backup mint through a recorded INSTALL (1de6-1: a
-# record-less uninstall no longer has any deletion/backup authority);
-# the F4 assertion — a failed first mint leaves the name free for a
-# complete retry backup — is unchanged.
+# ---------- b55f F4/1de6t2-7: interrupted backup must not consume the backup name ----------
+# Stage 1 is installed FIRST, unrestricted (1de6t2-7: otherwise the
+# 1,024-byte limit kills the stage-1 agents/*.toml write and the
+# backup code never runs). On the size-limited --hooks rerun, stage 1
+# is byte-identical and publishes nothing, so the FIRST oversized
+# write is the first-backup temp; the assertions below prove the
+# failure happened there (no intent state, final backup name free).
 CHF4="$TMP/chf4"; mkdir -p "$CHF4"
 python3 -c 'import json,sys; json.dump({"description":"x"*3000,"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"\"/old/checkout/clients/codex/hooks/scripts/braind-session-start.sh\""},{"type":"command","command":"/tools/keep.sh"}]}]}},open(sys.argv[1],"w"),indent=2)' "$CHF4/hooks.json"
 SEED4=$(sha256sum "$CHF4/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHF4" bash "$INSTALL" >"$TMP/f4s1.log" 2>&1; check "F4 stage1 pre-installed unrestricted (so the limit can only hit the backup)" $?
+[[ $(sha256sum "$CHF4/hooks.json" | cut -d' ' -f1) == "$SEED4" && ! -e "$CHF4/hooks.json.bak-braind-hooks" ]]; check "F4 stage1 pre-install touched neither hooks.json nor the backup name" $?
 (ulimit -f 1; CODEX_HOME="$CHF4" bash "$INSTALL" --hooks) >"$TMP/f4a.log" 2>&1; [[ $? -ne 0 ]]; check "F4 size-limited first merge attempt fails" $?
+[[ ! -e "$CHF4/hooks.json.bak-braind-hooks" && ! -e "$CHF4/.braind-codex-hooks-state.json" ]]; check "F4 failure occurred AT the backup write (final backup name still free, no intent/state published yet)" $?
 [[ $(sha256sum "$CHF4/hooks.json" | cut -d' ' -f1) == "$SEED4" ]]; check "F4 failed attempt left hooks.json untouched" $?
 CODEX_HOME="$CHF4" bash "$INSTALL" --hooks >"$TMP/f4b.log" 2>&1; check "F4 retry exits 0" $?
 [[ -f "$CHF4/hooks.json.bak-braind-hooks" && $(sha256sum "$CHF4/hooks.json.bak-braind-hooks" | cut -d' ' -f1) == "$SEED4" ]]; check "F4 retry minted a COMPLETE backup == original bytes" $?
@@ -1262,7 +1267,11 @@ SUMQ3=$(sha256sum "$CHQ3/hooks.json" | cut -d' ' -f1); SUMQ3S=$(sha256sum "$CHQ3
 CODEX_HOME="$CHQ3" bash "$INSTALL" --uninstall --stage 2 >"$TMP/q3b.log" 2>&1; [[ $? -ne 0 ]]; check "1de6-3 rollback REFUSED when owned+protected identical occurrences shrink to one" $?
 [[ $(sha256sum "$CHQ3/hooks.json" | cut -d' ' -f1) == "$SUMQ3" && $(sha256sum "$CHQ3/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMQ3S" && $(managed_count "$CHQ3/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6-3 refusal kept the surviving hook and retained ownership (no false already-gone success)" $?
 
-# ---------- 1de6-4: interrupted first install cannot claim an unpublished hook ----------
+# ---------- 1de6-4/1de6t2-3: interrupted first install, ambiguous publication ----------
+# Superseded by 1de6 turn 2 finding 3: this surviving state is
+# byte-identical to "published, then the user added the matcher", so
+# recovery must REFUSE with the intent retained, never settle it as
+# "never published" (the explicit two-history case is 1de6t2-3 below).
 CHQ4="$TMP/chq4"; mkdir -p "$CHQ4"
 python3 - "$CHQ4" "$CODEX_DIR" <<'PY'
 import hashlib,json,os,shlex,sys
@@ -1278,11 +1287,11 @@ s=json.loads(orig); s["hooks"]["SessionStart"].append({"matcher":"resume","hooks
 with open(hj,"w") as f: json.dump(s,f,indent=2); f.write("\n")
 PY
 SUMQ4=$(sha256sum "$CHQ4/hooks.json" | cut -d' ' -f1)
-CODEX_HOME="$CHQ4" bash "$INSTALL" --uninstall --stage 2 >"$TMP/q4.log" 2>&1
-[[ $(sha256sum "$CHQ4/hooks.json" | cut -d' ' -f1) == "$SUMQ4" && $(managed_count "$CHQ4/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6-4 recovery+uninstall PRESERVED the user's resume hook (intended registration never published)" $?
-python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert s.get("installed")==[], s' "$CHQ4/.braind-codex-hooks-state.json" 2>/dev/null; check "1de6-4 recovered record claims no owned entry for the unpublished hook" $?
-CODEX_HOME="$CHQ4" bash "$INSTALL" --uninstall --stage 2 >"$TMP/q4b.log" 2>&1
-[[ $(managed_count "$CHQ4/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6-4 second uninstall still preserves the user hook" $?
+CODEX_HOME="$CHQ4" bash "$INSTALL" --uninstall --stage 2 >"$TMP/q4.log" 2>&1; [[ $? -ne 0 ]]; check "1de6-4 recovery REFUSED: surviving matcher registration cannot prove publication never landed" $?
+[[ $(sha256sum "$CHQ4/hooks.json" | cut -d' ' -f1) == "$SUMQ4" && $(managed_count "$CHQ4/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6-4 refusal PRESERVED the surviving resume hook" $?
+python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert s.get("settled") is False and len(s.get("installed") or [])==1, s' "$CHQ4/.braind-codex-hooks-state.json" 2>/dev/null; check "1de6-4 pending intent retained as evidence (not settled over ambiguous bytes)" $?
+CODEX_HOME="$CHQ4" bash "$INSTALL" --uninstall --stage 2 >"$TMP/q4b.log" 2>&1; [[ $? -ne 0 ]]; check "1de6-4 second uninstall still refuses (no false owns-nothing success)" $?
+[[ $(managed_count "$CHQ4/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6-4 second refusal still preserves the hook" $?
 
 # ---------- 1de6-5: one field removed from a modern record grants no legacy authority ----------
 CHQ5="$TMP/chq5"; mkdir -p "$CHQ5"
@@ -1324,6 +1333,160 @@ CODEX_HOME="$CHQ8" bash "$INSTALL" >"$TMP/q8a.log" 2>&1; check "1de6-8 stage1 in
 CODEX_HOME="$CHQ8" bash "$INSTALL" --uninstall --stage 1 >"$TMP/q8b.log" 2>&1; check "1de6-8 stage1 rollback exits 0" $?
 [[ -d "$CHQ8/skills/learn" && -d "$CHQ8/skills" && -d "$CHQ8/agents" ]]; check "1de6-8 pre-existing empty skills/learn, skills and agents directories SURVIVED rollback" $?
 [[ ! -e "$CHQ8/skills/learn/SKILL.md" ]]; check "1de6-8 managed skill files still removed" $?
+
+# ---------- 1de6t2-1: first stage-2 install must not claim matcher-specific user hooks ----------
+CHR1="$TMP/chr1"; mkdir -p "$CHR1"
+python3 - "$CHR1/hooks.json" "$CODEX_DIR" <<'PY'
+import json,os,shlex,sys
+p,root=sys.argv[1:3]
+cmd=shlex.quote(os.path.join(root,"hooks","scripts","braind-session-start.sh"))
+doc={"hooks":{"SessionStart":[
+ {"matcher":"resume","hooks":[{"type":"command","command":cmd,"timeout":11}]},
+ {"matcher":"compact","hooks":[{"type":"command","command":cmd,"timeout":22}]}]}}
+with open(p,"w") as f: json.dump(doc,f,indent=2); f.write("\n")
+PY
+SUMR1=$(sha256sum "$CHR1/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHR1" bash "$INSTALL" --hooks >"$TMP/r1a.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t2-1 first --hooks REFUSED over matcher-specific user registrations" $?
+[[ $(sha256sum "$CHR1/hooks.json" | cut -d' ' -f1) == "$SUMR1" && $(managed_count "$CHR1/hooks.json" braind-session-start.sh) == 2 ]]; check "1de6t2-1 refusal left BOTH user registrations byte-identical (none claimed or emptied)" $?
+[[ ! -e "$CHR1/.braind-codex-hooks-state.json" && ! -e "$CHR1/hooks.json.bak-braind-hooks" ]]; check "1de6t2-1 refusal recorded no hook ownership and minted no backup" $?
+
+# ---------- 1de6t2-2: editing a protected hook keeps its protection ----------
+CHR2="$TMP/chr2"
+CODEX_HOME="$CHR2" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHR2/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p)); cmd=s["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+s["hooks"]["SessionStart"].append({"matcher":"resume","hooks":[{"type":"command","command":cmd}]})
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+CODEX_HOME="$CHR2" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert any(e.get("group_base")=={"matcher":"resume"} for e in s.get("protected",[])), s' "$CHR2/.braind-codex-hooks-state.json" 2>/dev/null; check "1de6t2-2 setup: resume occurrence recorded protected" $?
+python3 - "$CHR2/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p))
+s["hooks"]["SessionStart"]=[g for g in s["hooks"]["SessionStart"] if g.get("matcher")=="resume"]
+s["hooks"]["SessionStart"][0]["hooks"][0]["timeout"]=17
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+CODEX_HOME="$CHR2" bash "$INSTALL" --uninstall --stage 2 >"$TMP/r2.log" 2>&1
+python3 - "$CHR2/hooks.json" <<'PY'
+import json,sys
+g=json.load(open(sys.argv[1]))["hooks"]["SessionStart"]
+assert len(g)==1 and g[0].get("matcher")=="resume" and len(g[0].get("hooks",[]))==1 and g[0]["hooks"][0].get("timeout")==17, g
+PY
+check "1de6t2-2 rollback PRESERVED the timeout-edited protected resume hook (matcher still distinguishes it)" $?
+
+# ---------- 1de6t2-3: ambiguous interrupted first-install publication refuses, both histories ----------
+# History A: interrupted before publication, user adds a resume hook.
+# History B: interrupted after publication, user adds matcher resume
+# to the installed group. Both converge on byte-identical hooks.json
+# and intent records, so both must get the same refusal.
+for HIST in a b; do
+  CHR3="$TMP/chr3$HIST"; mkdir -p "$CHR3"
+  python3 - "$CHR3" "$CODEX_DIR" <<'PY'
+import hashlib,json,os,shlex,sys
+home,root=sys.argv[1:3]; hj=os.path.join(home,"hooks.json")
+cmd=shlex.quote(os.path.join(root,"hooks","scripts","braind-session-start.sh"))
+orig=(json.dumps({"hooks":{"SessionStart":[]}},indent=2)+"\n").encode()
+intended=(json.dumps({"description":"d","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":cmd}]}]}},indent=2)+"\n").encode()
+final=(json.dumps({"description":"d","hooks":{"SessionStart":[{"matcher":"resume","hooks":[{"type":"command","command":cmd}]}]}},indent=2)+"\n").encode()
+open(hj,"wb").write(final)
+entry={"script":"braind-session-start.sh","stage":"2","event":"SessionStart","command":cmd,"group_created":True,"group_base":{},"hook":{"type":"command","command":cmd},"event_created":False,"hooks_key_created":False,"description_added_sha256":hashlib.sha256(b"d").hexdigest()}
+intent={"version":2,"created_hooks_json":False,"installed_sha256":hashlib.sha256(intended).hexdigest(),"intended_exists":True,"installed":[entry],"settled":False,"prior_state":None,"prior_target_exists":True,"prior_target_sha256":hashlib.sha256(orig).hexdigest(),"legacy_v1":False,"backup_owed":False,"protected":[]}
+with open(os.path.join(home,".braind-codex-hooks-state.json"),"w") as f: json.dump(intent,f,indent=2); f.write("\n")
+PY
+  SUMR3=$(sha256sum "$CHR3/hooks.json" | cut -d' ' -f1); SUMR3S=$(sha256sum "$CHR3/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+  CODEX_HOME="$CHR3" bash "$INSTALL" --uninstall --stage 2 >"$TMP/r3$HIST.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t2-3 history $HIST rollback REFUSED (publication ambiguous, no owns-nothing success)" $?
+  [[ $(sha256sum "$CHR3/hooks.json" | cut -d' ' -f1) == "$SUMR3" && $(sha256sum "$CHR3/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMR3S" && $(managed_count "$CHR3/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6t2-3 history $HIST hook preserved and pending intent retained byte-identical" $?
+done
+cmp -s "$TMP/chr3a/hooks.json" "$TMP/chr3b/hooks.json"; check "1de6t2-3 the two histories really are byte-identical on disk" $?
+
+# ---------- 1de6t2-4: interrupted rollback keeps the duplicate-count check ----------
+CHR4="$TMP/chr4"
+CODEX_HOME="$CHR4" bash "$INSTALL" --hooks >/dev/null 2>&1
+cp "$CHR4/hooks.json" "$TMP/r4-saved.json"
+python3 - "$CHR4/hooks.json" <<'PY'
+import copy,json,sys
+p=sys.argv[1]; s=json.load(open(p))
+s["hooks"]["SessionStart"].append(copy.deepcopy(s["hooks"]["SessionStart"][0]))
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+CODEX_HOME="$CHR4" bash "$INSTALL" --hooks >"$TMP/r4a.log" 2>&1; check "1de6t2-4 setup reinstall beside identical duplicate exits 0" $?
+python3 - "$CHR4" <<'PY'
+import hashlib,json,os,sys
+home=sys.argv[1]; hj=os.path.join(home,"hooks.json"); sp=os.path.join(home,".braind-codex-hooks-state.json")
+prior=json.load(open(sp)); cur=hashlib.sha256(open(hj,"rb").read()).hexdigest()
+intent={"version":2,"created_hooks_json":prior["created_hooks_json"],"installed_sha256":hashlib.sha256(b"unpublished post-rollback bytes").hexdigest(),"intended_exists":True,"installed":[],"settled":False,"prior_state":prior,"prior_target_exists":True,"prior_target_sha256":cur,"legacy_v1":False,"backup_owed":False,"protected":prior.get("protected",[])}
+with open(sp,"w") as f: json.dump(intent,f,indent=2); f.write("\n")
+PY
+cp "$TMP/r4-saved.json" "$CHR4/hooks.json"
+SUMR4=$(sha256sum "$CHR4/hooks.json" | cut -d' ' -f1); SUMR4S=$(sha256sum "$CHR4/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+CODEX_HOME="$CHR4" bash "$INSTALL" --uninstall --stage 2 >"$TMP/r4b.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t2-4 retry REFUSED when the duplicate was undone under a pending rollback intent" $?
+[[ $(sha256sum "$CHR4/hooks.json" | cut -d' ' -f1) == "$SUMR4" && $(sha256sum "$CHR4/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMR4S" && $(managed_count "$CHR4/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6t2-4 refusal kept the surviving hook and retained the pending intent" $?
+
+# ---------- 1de6t2-5: modern record missing only `protected` grants no deletion ----------
+CHR5="$TMP/chr5"
+CODEX_HOME="$CHR5" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHR5/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p)); cmd=s["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+s["hooks"]["SessionStart"].append({"matcher":"resume","hooks":[{"type":"command","command":cmd}]})
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+CODEX_HOME="$CHR5" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHR5" <<'PY'
+import json,os,sys
+home=sys.argv[1]; hj=os.path.join(home,"hooks.json"); s=json.load(open(hj))
+s["hooks"]["SessionStart"]=[g for g in s["hooks"]["SessionStart"] if g.get("matcher")=="resume"]
+json.dump(s,open(hj,"w"),indent=2); open(hj,"a").write("\n")
+sp=os.path.join(home,".braind-codex-hooks-state.json"); st=json.load(open(sp))
+assert st.get("protected"), st
+del st["protected"]
+json.dump(st,open(sp,"w"),indent=2); open(sp,"a").write("\n")
+PY
+SUMR5=$(sha256sum "$CHR5/hooks.json" | cut -d' ' -f1); SUMR5S=$(sha256sum "$CHR5/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+CODEX_HOME="$CHR5" bash "$INSTALL" --uninstall --stage 2 >"$TMP/r5.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t2-5 rollback REFUSED on a modern record (hook/metadata entries) missing only protected" $?
+[[ $(sha256sum "$CHR5/hooks.json" | cut -d' ' -f1) == "$SUMR5" && $(sha256sum "$CHR5/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMR5S" && $(managed_count "$CHR5/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6t2-5 refusal left the resume hook and the partial record byte-identical" $?
+
+# ---------- 1de6t2-6: reinstall computes metadata ownership from the current doc ----------
+CHR6="$TMP/chr6"; mkdir -p "$CHR6"; printf '{}\n' > "$CHR6/hooks.json"
+CODEX_HOME="$CHR6" bash "$INSTALL" --hooks >/dev/null 2>&1
+printf '%s\n' '{"hooks":{"SessionStart":[]}}' > "$CHR6/hooks.json"
+CODEX_HOME="$CHR6" bash "$INSTALL" --hooks >"$TMP/r6a.log" 2>&1; check "1de6t2-6 reinstall over the user replacement exits 0" $?
+CODEX_HOME="$CHR6" bash "$INSTALL" --uninstall --stage 2 >"$TMP/r6b.log" 2>&1; check "1de6t2-6 rollback after replacement exits 0" $?
+python3 - "$CHR6/hooks.json" <<'PY'
+import json,sys
+doc=json.load(open(sys.argv[1]))
+assert doc=={"hooks":{"SessionStart":[]}}, doc
+PY
+check "1de6t2-6 rollback restored the USER REPLACEMENT exactly (historical hooks/event flags not inherited)" $?
+CHR6B="$TMP/chr6b"; mkdir -p "$CHR6B"; printf '%s\n' '{"description":"mine","hooks":{"SessionStart":[]}}' > "$CHR6B/hooks.json"
+CODEX_HOME="$CHR6B" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)); del s["description"]; json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")' "$CHR6B/hooks.json"
+CODEX_HOME="$CHR6B" bash "$INSTALL" --hooks >"$TMP/r6c.log" 2>&1; check "1de6t2-6 reinstall after the user removed their description exits 0" $?
+CODEX_HOME="$CHR6B" bash "$INSTALL" --uninstall --stage 2 >"$TMP/r6d.log" 2>&1; check "1de6t2-6 converse rollback exits 0" $?
+python3 - "$CHR6B/hooks.json" <<'PY'
+import json,sys
+doc=json.load(open(sys.argv[1]))
+assert doc=={"hooks":{"SessionStart":[]}}, doc
+PY
+check "1de6t2-6 converse: installer-added description removed on rollback (not left behind)" $?
+
+# ---------- 1de6t2-8: interrupted stage-1 install cannot claim a never-created dir ----------
+CHR8="$TMP/chr8"; mkdir -p "$CHR8/agents"
+python3 - "$CHR8" "$CODEX_DIR" <<'PY'
+import hashlib,json,os,sys
+home,root=sys.argv[1:3]
+src=open(os.path.join(root,"agents","braind-agent.toml"),"rb").read()
+doc={"files":{},"created_dirs":["agents"],"pending":{"agents/braind-agent.toml":{"sha256":hashlib.sha256(src).hexdigest(),"prior_exists":False,"prior_sha256":None}}}
+with open(os.path.join(home,".braind-codex-manifest.json"),"w") as f: json.dump(doc,f,indent=2); f.write("\n")
+PY
+CODEX_HOME="$CHR8" bash "$INSTALL" --uninstall --stage 1 >"$TMP/r8.log" 2>&1; check "1de6t2-8 stage1 rollback over an interrupted-install manifest exits 0" $?
+[[ -d "$CHR8/agents" ]]; check "1de6t2-8 user-created empty agents/ SURVIVED (pending creation is not confirmed creation)" $?
+CHR8B="$TMP/chr8b"
+CODEX_HOME="$CHR8B" bash "$INSTALL" >/dev/null 2>&1
+CODEX_HOME="$CHR8B" bash "$INSTALL" --uninstall --stage 1 >"$TMP/r8b.log" 2>&1; check "1de6t2-8 confirmed-create rollback exits 0" $?
+[[ ! -d "$CHR8B/agents" ]]; check "1de6t2-8 a directory the installer DID create (confirmed after its payload landed) is still pruned" $?
 
 # ---------- installer text invariants ----------
 grep -q "CODEX_HOME" "$INSTALL"; check "installer target is CODEX_HOME-overridable" $?

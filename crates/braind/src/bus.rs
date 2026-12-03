@@ -2105,7 +2105,16 @@ impl AppState {
         session_id: &str,
         event_ids: &[String],
     ) -> Result<OpaqueCursor, BusError> {
-        let session = self.session(session_id);
+        // Touch first (the live session's heartbeat, as
+        // always), then validate against the state publication
+        // will seed from (turn-8 F1): an expired session's
+        // retained checkpoint IS this ack's base, and an ended
+        // agent refuses here — before resolution, before any
+        // receipt — instead of at the publish persist.
+        let _touched = self.session(session_id);
+        let session = self
+            .checkpoint_session(session_id)
+            .map_err(|e| BusError::Internal(e.to_string()))?;
         let key = agent_key(session_id, &session);
         let expected = session.cursor_blob.clone();
         let stored = stored_cursor(&session)?;
@@ -2182,7 +2191,15 @@ impl AppState {
                 "stale cursor for session {session_id}"
             )));
         }
-        let current = self.session_snapshot(session_id);
+        // Turn-8 F1: the comparison reads the state publication
+        // will seed from, not the cache alone — a session that
+        // expired (or whose agent ended) since validation
+        // compares against its retained checkpoint here, or
+        // refuses receipt-free on the end, exactly as the
+        // publish under this same guard will.
+        let current = self
+            .checkpoint_session(session_id)
+            .map_err(|e| BusError::Internal(e.to_string()))?;
         // Turn-7 F2: the checkpoint comparison runs HERE, under
         // the settlement guard, before the first receipt — a
         // disjoint ack that moved the blob between this attempt's
@@ -4945,6 +4962,152 @@ mod tests {
         assert_eq!(
             beta_brain.partition.bus().acks(&x, key).unwrap(),
             vec![brain_store::AckState::Presented]
+        );
+    }
+
+    // ── b149 turn-8 (item 25): expiry-aware ack base, agent-end
+    // serialization ─────────────────────────────────────────────
+
+    // F1: an unregistered session commits A1, receives B1, then
+    // EXPIRES (cache evicted, registry row retained) before
+    // acking B1. Ack validation, the pre-write checkpoint
+    // comparison, and publication must all seed from the same
+    // retained checkpoint — the ack lands whole (B receipt +
+    // A/B positions agree) instead of stranding B's receipt
+    // behind a stale refusal on every retry.
+    #[tokio::test]
+    async fn b149t8_expired_session_acks_over_retained_checkpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        let beta = BrainName::parse("team/beta").unwrap();
+        st.create_brain(&alpha, "a").await.unwrap();
+        st.create_brain(&beta, "b").await.unwrap();
+        b149_subscribe(&st, "sess-exp8", &["team/"]);
+        let a1 = b149_append(&st, "team/alpha", 5401, vec![]).await;
+        let b1 = b149_append(&st, "team/beta", 5402, vec![]).await;
+        let page = st.inbox_page("sess-exp8", 10).await.unwrap();
+        assert_eq!(page.len(), 2, "both events delivered + sent");
+        b149_ack(&st, "sess-exp8", std::slice::from_ref(&a1))
+            .await
+            .unwrap();
+
+        // Expire the cached session: a touch 25h out evicts it
+        // past the 24h TTL while the registry row (checkpoint
+        // A=1, subscriptions) is retained and sent evidence
+        // for B1 stays in the volatile bus session.
+        let _ = st.session_at(
+            "sess-exp8",
+            chrono::Utc::now() + chrono::Duration::hours(25),
+        );
+        assert_eq!(
+            st.restore_status("sess-exp8").unwrap(),
+            crate::state::RestoreStatus::Expired
+        );
+
+        let acked = b149_ack(&st, "sess-exp8", std::slice::from_ref(&b1)).await;
+        assert!(
+            acked.is_ok(),
+            "the expired session's ack lands over its retained checkpoint, got {acked:?}"
+        );
+        let beta_brain = st.brain(&beta).await.unwrap();
+        assert_eq!(
+            beta_brain
+                .partition
+                .bus()
+                .acks(&b1, "session:sess-exp8")
+                .unwrap(),
+            vec![brain_store::AckState::Presented],
+            "B1's receipt landed"
+        );
+        let cur = b149_positions(&st, "sess-exp8");
+        assert_eq!(
+            cur.position(&BrainName::parse("tester/testhost/team/alpha").unwrap()),
+            1,
+            "the retained alpha position rode through"
+        );
+        assert_eq!(
+            cur.position(&BrainName::parse("tester/testhost/team/beta").unwrap()),
+            1,
+            "receipt and checkpoint agree for beta"
+        );
+    }
+
+    // F2: ending a registered agent while its ack is paused
+    // between receipt settlement and checkpoint publication
+    // must not strand the receipt: the end serializes with
+    // the settlement span, so the ack commits in full first
+    // and the end lands after it.
+    #[tokio::test]
+    async fn b149t8_end_agent_cannot_strand_presented_receipt() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        st.create_brain(&alpha, "a").await.unwrap();
+        b149_subscribe(&st, "sess-end8", &["team/"]);
+        let registered = st
+            .update_session_validated_with_registration(
+                "sess-end8",
+                &[],
+                Some(&brain_store::RegisterAgent {
+                    session_id: "sess-end8".into(),
+                    ..Default::default()
+                }),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+        let agent_id = registered.agent_id.clone().expect("registered agent id");
+        let a1 = b149_append(&st, "team/alpha", 5501, vec![]).await;
+        let page = st.inbox_page("sess-end8", 10).await.unwrap();
+        assert_eq!(page.len(), 1);
+
+        let (paused_rx, resume_tx) = install_after_settle_pause("sess-end8");
+        let st2 = st.clone();
+        let batch = vec![a1.clone()];
+        let ack_task = tokio::spawn(async move { b149_ack(&st2, "sess-end8", &batch).await });
+        paused_rx.await.expect("ack paused after settlement");
+        let st3 = st.clone();
+        let end_agent_id = agent_id.clone();
+        let mut end_task = tokio::spawn(async move { st3.end_agent(&end_agent_id).await });
+        let early =
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut end_task).await;
+        assert!(
+            early.is_err(),
+            "agent end must wait out the in-flight settlement, not land mid-span"
+        );
+        let _ = resume_tx.send(());
+        let acked = ack_task.await.unwrap();
+        let ended = end_task.await.unwrap();
+        assert!(
+            matches!(ended, Ok(true)),
+            "the end lands after the ack: {ended:?}"
+        );
+        assert!(
+            acked.is_ok(),
+            "the ack commits in full before the end, got {acked:?}"
+        );
+
+        let alpha_brain = st.brain(&alpha).await.unwrap();
+        assert_eq!(
+            alpha_brain.partition.bus().acks(&a1, &agent_id).unwrap(),
+            vec![brain_store::AckState::Presented],
+            "the receipt landed"
+        );
+        // The end evicted the cache; the durable retained row
+        // still carries the checkpoint the ack published.
+        let row = st
+            .registry
+            .restore("sess-end8")
+            .unwrap()
+            .unwrap()
+            .state
+            .unwrap();
+        let cur = brain_store::Cursor::decode_opt(row.cursor_blob.as_deref()).unwrap();
+        assert_eq!(
+            cur.position(&BrainName::parse("tester/testhost/team/alpha").unwrap()),
+            1,
+            "receipt and checkpoint agree after the end"
         );
     }
 }

@@ -71,6 +71,34 @@ def _refuse_enumeration_error(err):
         "unreadable directory and re-run.")
 
 
+def _refuse_enumeration_error_allow_absent(err):
+    """Enumeration onerror for an OPTIONAL root (0126-6).
+
+    Only an absent optional root is empty; a listing failure
+    on an existing directory refuses exactly as above —
+    discovery once returned no attempts (and the next attempt
+    number 1) behind a PermissionError, and rollout selection
+    certified the sole visible active copy behind a failed
+    archive listing."""
+    if isinstance(err, FileNotFoundError):
+        return
+    _refuse_enumeration_error(err)
+
+
+def _listdir_refusing(path, what):
+    """Sorted listing; absent root is empty, failure refuses."""
+    try:
+        return sorted(os.listdir(path))
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise SystemExit(
+            f"refusing: cannot enumerate {what} at {path} "
+            f"({type(e).__name__}: {e}); a failed listing must "
+            "never silently read as an empty directory. Fix "
+            "the unreadable directory and re-run.")
+
+
 def fingerprint_tree(root):
     """Content fingerprint of a tree, following symlinks.
 
@@ -108,14 +136,22 @@ def assert_outside_live(path, live_codex):
 
 
 def assert_scratch_outside_live(scratch, live_codex):
-    for p in (scratch,
-              os.path.join(scratch, "home"),
-              os.path.join(scratch, "home", ".codex"),
-              os.path.join(scratch, "repos"),
-              os.path.join(scratch, "runs"),
-              os.path.join(scratch, "prepared.json"),
-              os.path.join(scratch, "results.json")):
+    subs = (os.path.join(scratch, "home"),
+            os.path.join(scratch, "home", ".codex"),
+            os.path.join(scratch, "repos"),
+            os.path.join(scratch, "runs"),
+            os.path.join(scratch, "attempts"),
+            os.path.join(scratch, "prepared.json"),
+            os.path.join(scratch, "results.json"))
+    for p in (scratch,) + subs:
         assert_outside_live(p, live_codex)
+    # Physical containment in the locked arm root (0126-1):
+    # lying outside live ~/.codex is not enough — a linked
+    # repos/home parent in a restored scratch once let task
+    # cleanup delete another arm's workspace, an arm this
+    # execution holds no lock on.
+    for p in subs:
+        _require_within_locked_scratch(p, scratch, "scratch path")
 
 
 def acquire_scratch_lock(scratch, live_codex):
@@ -187,6 +223,28 @@ def _require_root_within_scratch(path, scratch, what):
             "or restored directory must not extend this arm's "
             "trust beyond its own scratch. Remove the link or "
             "use a fresh scratch.")
+
+
+def _require_within_locked_scratch(path, scratch, what):
+    """Canonical containment, existing or not yet created (0126-1).
+
+    `os.path.realpath` resolves every existing symlink
+    component (a linked `repos` parent included) and judges
+    the remainder lexically, so a destination is confined to
+    the locked arm root before anything is created, read or
+    removed there — cleanup in particular: `shutil.rmtree`
+    on a workspace that resolves outside the locked scratch
+    would delete another arm's tree under no lock at all."""
+    if not scratch or not path:
+        return
+    if not _is_within(path, scratch):
+        raise SystemExit(
+            f"refusing: {what} {path} resolves to "
+            f"{os.path.realpath(path)}, outside the locked "
+            f"scratch root {os.path.realpath(scratch)}; this "
+            "arm may create, read or remove state only inside "
+            "its own locked scratch. Remove the link or use a "
+            "fresh scratch.")
 
 
 def trusted_sessions_trees(scratch, prior=None, codex_home=None):
@@ -271,6 +329,61 @@ def existing_trusted_trees(scratch, prior=None, codex_home=None):
     return out
 
 
+def _published_digest_name(copy):
+    """Selection-digest directory naming a published copy, or None.
+
+    Real published views live at
+    `probe-homes/<24-hex digest>[-copied[-n]]/.codex/sessions/…`
+    (see `build_probe_home`); the digest covers each copied
+    file's task id, basename and content hash, in frozen
+    order. A stored name of any other shape carries no digest
+    to verify against."""
+    if not copy:
+        return None
+    parts = str(copy).replace(os.sep, "/").split("/")
+    for i, part in enumerate(parts[:-1]):
+        if part == "probe-homes":
+            name = parts[i + 1].split("-copied")[0]
+            if len(name) == 24 and all(
+                    c in "0123456789abcdef" for c in name):
+                return name
+            return None
+    return None
+
+
+def _published_selection_digest(prior, mapping, substitute_id=None):
+    """Recompute the published selection digest, or None.
+
+    Rows are taken in the manifest's own (frozen) task order,
+    each from its published copy; `substitute_id`'s row may
+    instead supply its recorded source bytes — the one
+    recovery a lost copy admits, and only when those bytes
+    reproduce the published digest exactly (0126-2)."""
+    rows = []
+    tasks = [r for r in ((prior or {}).get("tasks") or [])
+             if isinstance(r, dict)]
+    ordered = [r["id"] for r in tasks if r.get("id") in mapping]
+    ordered += [i for i in mapping if i not in ordered]
+    if not ordered:
+        return None
+    by_id = {r.get("id"): r for r in tasks}
+    for tid in ordered:
+        path = mapping.get(tid)
+        if tid == substitute_id and not (
+                path and os.path.isfile(path)):
+            row = by_id.get(tid) or {}
+            path = row.get("rollout_source") or row.get("rollout")
+        if not path or not os.path.isfile(path):
+            return None
+        try:
+            content = sha256_file(path)
+        except Exception:
+            return None
+        base = os.path.basename(mapping.get(tid) or path)
+        rows.append(f"{tid}\0{base}\0{content}")
+    return sha256_bytes("\n".join(rows).encode())[:24]
+
+
 def rebind_published_rollout_copies(prior, scratch=None):
     """Point prior rows at their published copies (b7f6-2, t2).
 
@@ -299,7 +412,36 @@ def rebind_published_rollout_copies(prior, scratch=None):
             continue
         src = row.get("rollout")
         copy = mapping.get(row.get("id"))
-        if not copy or not os.path.isfile(copy):
+        if not copy:
+            continue
+        if not os.path.isfile(copy):
+            # A lost published copy of a KNOWN observation is
+            # terminal (0126-2): silently keeping the mutable
+            # source path made the row replaceable once the
+            # source was gone too, and let an attempt-2 pass
+            # replace the published attempt-1 failure. The one
+            # recovery is another copy (here, the recorded
+            # source) whose bytes reproduce the published
+            # selection digest exactly; anything else refuses
+            # in preflight and preserves the published result.
+            if isinstance(row.get("check_pass"), bool):
+                digest_name = _published_digest_name(copy)
+                if digest_name is not None and \
+                        _published_selection_digest(
+                            prior, mapping,
+                            substitute_id=row.get("id")) \
+                        == digest_name:
+                    continue
+                raise SystemExit(
+                    "refusing: published rollout copy for "
+                    f"{row.get('id')} ({copy}) is missing and no "
+                    " surviving copy reproduces the published "
+                    "selection digest; its known published "
+                    f"checker outcome (check_pass="
+                    f"{row.get('check_pass')!r}) is terminal and "
+                    "must never become replaceable through a "
+                    "partial restore. Restore the published "
+                    "probe view or use a fresh scratch.")
             continue
         # Physical containment (b7f6 t3): the probe-homes root
         # itself must resolve inside the locked scratch, not
@@ -310,6 +452,26 @@ def rebind_published_rollout_copies(prior, scratch=None):
                 and _is_within(
                     copy, os.path.join(scratch, "probe-homes"))):
             continue
+        # The copy's bytes must reproduce the published
+        # selection digest before they are anyone's evidence
+        # (0126-2), judged once per manifest here.
+        digest_name = _published_digest_name(copy)
+        if digest_name is not None:
+            if "_digest_ok" not in locals():
+                computed = _published_selection_digest(
+                    prior, mapping)
+                _digest_ok = computed is None or \
+                    computed == digest_name
+                if computed is not None and not _digest_ok:
+                    raise SystemExit(
+                        "refusing: published rollout copies under "
+                        f"probe-homes/{digest_name} do not "
+                        f"reproduce their published selection "
+                        f"digest (recomputed {computed}); a "
+                        "changed published copy cannot certify "
+                        "the outcome the manifest published. "
+                        "Restore the published probe view or "
+                        "use a fresh scratch.")
         if src and os.path.realpath(src) == os.path.realpath(copy):
             continue
         if "rollout_source" not in row:
@@ -409,10 +571,8 @@ def discover_attempt_records(scratch):
     attempt order."""
     out = []
     d = os.path.join(scratch, "attempts")
-    try:
-        names = sorted(os.listdir(d))
-    except OSError:
-        return out
+    _require_root_within_scratch(d, scratch, "attempts root")
+    names = _listdir_refusing(d, "attempt records")
     for name in names:
         n = _attempt_file_number(name)
         if n is None:
@@ -535,10 +695,8 @@ def recover_unpublished_binding_cohort(scratch, prior, order,
     sessions_tree_arg = existing_trusted_trees(scratch, prior)
     recovered, superseded, rejected = [], [], []
     d = os.path.join(scratch, "attempts")
-    try:
-        names = sorted(os.listdir(d))
-    except OSError:
-        names = []
+    _require_root_within_scratch(d, scratch, "attempts root")
+    names = _listdir_refusing(d, "attempt records")
     for name in names:
         n = _attempt_file_number(name)
         if n is None or n <= published_no:
@@ -647,6 +805,29 @@ def recover_unpublished_binding_cohort(scratch, prior, order,
                 "same verification as a fresh run. Restore "
                 "the record/snapshot, re-run its tasks in a "
                 "fresh attempt, or use a fresh scratch.")
+        # Pilot validity in recovery (0126-5): a pinned
+        # record's known checker results need launch-setting
+        # evidence — a rollout that recorded a sandbox or
+        # approval policy contradicting the protocol (the
+        # invalidated workspace-write pilot), or no rollout
+        # at all, can never count as a pinned observation,
+        # however its checkers scored.
+        if _doc_claim:
+            for r in doc_tasks:
+                if not isinstance(r.get("check_pass"), bool):
+                    continue
+                _launch_problem = _row_launch_settings_problem(
+                    r, require_evidence=True)
+                if _launch_problem:
+                    raise SystemExit(
+                        f"refusing: unpublished attempt record "
+                        f"{path} row {r['id']} cannot certify "
+                        f"its pinned checker result "
+                        f"({_launch_problem}); sandbox-invalid "
+                        "or unevidenced checker outcomes never "
+                        "count as pinned observations. Re-run "
+                        "its tasks in a fresh attempt or use a "
+                        "fresh scratch.")
         for r in doc_tasks:
             row_fp = _fingerprint_value(r.get("config_fingerprint"))
             if row_fp is not None and doc_fp is not None \
@@ -741,6 +922,13 @@ def resolve_execute_settings(manifest, arm=None, model=None, effort=None,
                 "verification and fingerprinting would use "
                 "different skills trees. Supply a pin whose "
                 "summary agrees with its skills map.")
+        _launch_problem = _pin_launch_settings_problem(pin)
+        if _launch_problem:
+            raise SystemExit(
+                f"refusing: execute control pin "
+                f"{_launch_problem}; it cannot certify "
+                "execute settings. Supply the genuine "
+                "control pin or run --no-pin.")
     out = {}
     for key, cli in (("arm", arm), ("model", model), ("effort", effort)):
         prepared = (manifest or {}).get(key)
@@ -1152,6 +1340,38 @@ def _recovered_pinned_skills_problem(fp, scratch, pin=None):
                 "cannot prove this attempt's pinned skills")
     norm = {str(rel).replace(os.sep, "/"): h
             for rel, h in files.items()}
+    # Same-snapshot link first (0126-4): the retained file
+    # map must BE the snapshot this attempt measured, proven
+    # by recomputing its whole measured skills aggregate and
+    # requiring equality with the value protected inside the
+    # hashed effective_inputs. Comparing only stored
+    # aggregate LABELS (or skipping the comparison when the
+    # attempt carried no snapshot reference) let a clean —
+    # or stale-labelled, substituted — file map certify a
+    # core measured under a changed pinned skill: precisely
+    # the mismatch fresh verification rejects. The pinned
+    # subset is judged against the control only after this
+    # link holds.
+    expected_agg = inputs.get("skills_aggregate_sha256")
+    if expected_agg is None:
+        return ("older attempt record's hashed effective "
+                "inputs carry no measured skills aggregate, "
+                "so no retained snapshot can be tied to the "
+                "snapshot this attempt measured")
+    recomputed_agg = _skills_inputs_aggregate(files)
+    if recomputed_agg != expected_agg:
+        return ("retained execute snapshot is not the "
+                "snapshot this attempt measured: its file "
+                "map recomputes to skills aggregate "
+                f"{recomputed_agg}, but the attempt's hashed "
+                f"effective inputs record {expected_agg!r}; "
+                "skill evidence must come from the same "
+                "snapshot it certifies")
+    if "agents_sha256" in inputs and \
+            norm.get("AGENTS.md") != inputs["agents_sha256"]:
+        return ("retained execute snapshot AGENTS.md != "
+                "the attempt's hashed measured agents_sha256; "
+                "it is not the snapshot this attempt measured")
     if norm.get("AGENTS.md") != identity["agents_sha256"]:
         return ("retained execute snapshot AGENTS.md != "
                 "control agents_sha256")
@@ -1304,6 +1524,29 @@ def _inputs_aggregate(files, prefix):
     return sha256_bytes("\n".join(rows).encode())
 
 
+def _is_skill_input(rel):
+    """A captured file the launcher can load as skill content.
+
+    Derived from the captured tree's own structure, never a
+    parallel list of roots (0126-3): every file under a
+    `skills` directory — `$CODEX_HOME/skills`, the scratch
+    HOME root `$HOME/.agents/skills` captured by
+    `snapshot_codex_home`, and enabled plugin roots under
+    `plugins/cache/<marketplace>/<plugin>/<ver>/skills` —
+    plus any `SKILL.md` wherever the launcher's tree holds
+    one. Aggregating only the `skills/` prefix once left the
+    other roots the item-20 rollout actually listed free to
+    drift under an identical fingerprint."""
+    parts = str(rel).replace(os.sep, "/").split("/")
+    return "skills" in parts or parts[-1] == "SKILL.md"
+
+
+def _skills_inputs_aggregate(files):
+    rows = [f"{rel}\0{files[rel]}" for rel in sorted(files)
+            if _is_skill_input(rel)]
+    return sha256_bytes("\n".join(rows).encode())
+
+
 def attempt_config_fingerprint(pin_verified, snapshot, arm, model, effort,
                                pin=None):
     """Pin + effective-stage-input fingerprint of one attempt (4139 t4).
@@ -1328,7 +1571,9 @@ def attempt_config_fingerprint(pin_verified, snapshot, arm, model, effort,
             # (4139 t5): the definition can stay byte-identical
             # while the absolute-path script changes underneath it.
             "hook_script_sha256s": hook_scripts,
-            "skills_aggregate_sha256": _inputs_aggregate(files, "skills/"),
+            # Every skill root the launcher loads (0126-3),
+            # as captured — see `_is_skill_input`.
+            "skills_aggregate_sha256": _skills_inputs_aggregate(files),
             "agents_aggregate_sha256": _inputs_aggregate(files, "agents/"),
         }
         # Pinned-subset evidence (b7f6 t8): the aggregate of
@@ -1595,6 +1840,17 @@ def verify_manifest_config_matches_cohort(results, selected_rows,
             bad.append(
                 f"{row['id']} pin_verified={row['pin_verified']!r} "
                 f"!= manifest {manifest_pin!r}")
+        if bool(manifest_pin) and known_checker:
+            # Sandbox-invalid checkers never count as pinned
+            # observations (0126-5): selection excludes the
+            # pilot's rollouts from the firing denominator,
+            # but task_success counts every known checker
+            # result — a rollout that itself recorded
+            # contradicting sandbox/approval settings must
+            # refuse the pinned manifest here too.
+            _launch_problem = _row_launch_settings_problem(row)
+            if _launch_problem:
+                bad.append(f"{row['id']} {_launch_problem}")
         if bool(manifest_pin) and (eligible or known_checker):
             if row.get("pin_verified") is not True and \
                     not any(b.startswith(f"{row['id']} pin_verified")
@@ -2054,6 +2310,40 @@ def _rollout_ownership(path):
     return info
 
 
+def _row_launch_settings_problem(row, require_evidence=False):
+    """Observed launch settings contradicting the protocol (0126-5).
+
+    A rollout whose own turn_context recorded any sandbox
+    other than danger-full-access, or any approval policy
+    other than never, was collected where brains access is
+    not functional — the invalidated pilot — and its checker
+    result can never count as a pinned observation, even
+    though selection already keeps it out of the firing
+    denominator. With `require_evidence`, a missing rollout
+    is itself the problem: a pinned checker result with no
+    rollout records nothing about the settings it ran
+    under."""
+    path = (row or {}).get("rollout")
+    if not path or not os.path.isfile(path):
+        if require_evidence:
+            return ("no rollout file records the sandbox/"
+                    "approval settings this checker result "
+                    "was measured under")
+        return None
+    info = _rollout_ownership(path)
+    bad_sandbox = [s for s in (info.get("sandbox_policies") or ())
+                   if s != "danger-full-access"]
+    bad_approval = [a for a in (info.get("approval_policies") or ())
+                    if a != "never"]
+    if bad_sandbox or bad_approval:
+        return (f"rollout recorded sandbox policies "
+                f"{bad_sandbox!r} / approval policies "
+                f"{bad_approval!r}, contradicting the "
+                "protocol sandbox_mode=danger-full-access "
+                "with approval_policy=never")
+    return None
+
+
 def _frozen_task_refs():
     """{id: {"slug", "prompt"}} for the frozen set; {} if unreadable."""
     refs = {}
@@ -2395,6 +2685,10 @@ def publish_probe_home_link(scratch, immutable_home, live_codex):
     assert_outside_live(probe_home, live_codex)
     target = os.path.abspath(immutable_home)
     assert_outside_live(target, live_codex)
+    _require_within_locked_scratch(target, scratch_abs,
+                                   "published probe view")
+    _require_within_locked_scratch(probe_home, scratch_abs,
+                                   "probe-home link")
     if os.path.islink(probe_home) and \
             os.path.realpath(probe_home) == os.path.realpath(target):
         return probe_home
@@ -2535,7 +2829,9 @@ def build_probe_home(scratch, selected_rows, live_codex, order=None,
         codex = os.path.join(root, ".codex")
         for sub in ("sessions", "archived_sessions"):
             base = os.path.join(codex, sub)
-            for dirpath, _dirs, filenames in os.walk(base):
+            for dirpath, _dirs, filenames in os.walk(
+                    base,
+                    onerror=_refuse_enumeration_error_allow_absent):
                 for fn in filenames:
                     if _scanner_accepted_name(fn):
                         out.add(os.path.relpath(
@@ -2561,7 +2857,8 @@ def build_probe_home(scratch, selected_rows, live_codex, order=None,
             base = os.path.join(codex, sub)
             if not os.path.isdir(base):
                 continue
-            for dirpath, dirnames, filenames in os.walk(base):
+            for dirpath, dirnames, filenames in os.walk(
+                    base, onerror=_refuse_enumeration_error):
                 for name in dirnames + filenames:
                     p = os.path.join(dirpath, name)
                     if os.path.islink(p) and not _is_within(p, tree):
@@ -2639,7 +2936,9 @@ def probe_view_eligible_root_files(sessions_dir):
     {basename: session_id}."""
     probe = _load_probe()
     files = []
-    for dirpath, _dirnames, filenames in os.walk(sessions_dir):
+    for dirpath, _dirnames, filenames in os.walk(
+            sessions_dir,
+            onerror=_refuse_enumeration_error_allow_absent):
         for fn in filenames:
             if _scanner_accepted_name(fn):
                 files.append(os.path.join(dirpath, fn))
@@ -2840,6 +3139,34 @@ def _is_sha256(value):
         all(c in "0123456789abcdef" for c in value.lower())
 
 
+MANDATORY_LAUNCH_SETTINGS = {
+    "sandbox_mode": "danger-full-access",
+    "approval_policy": "never",
+}
+
+
+def _pin_launch_settings_problem(pin):
+    """Explicit pin settings contradicting the protocol (0126-7).
+
+    PROTOCOL.md mandates danger-full-access/never; a control
+    document that explicitly names the invalid pilot's
+    workspace-write/on-request once validated, verified and
+    fingerprinted identically to the genuine control, so an
+    affirmative certification could describe a configuration
+    nobody measured. An explicit contradiction refuses at
+    load; absence makes no claim (summary identities)."""
+    if not isinstance(pin, dict):
+        return None
+    bad = [f"{k}={pin.get(k)!r} (protocol mandates {v!r})"
+           for k, v in MANDATORY_LAUNCH_SETTINGS.items()
+           if pin.get(k) is not None and pin.get(k) != v]
+    if bad:
+        return ("explicit launch settings contradict the "
+                "mandatory protocol sandbox settings: "
+                + ", ".join(bad))
+    return None
+
+
 def validate_pin(pin, source="pin file"):
     """A pin that can certify `pin_verified` pins EVERY input.
 
@@ -2860,6 +3187,9 @@ def validate_pin(pin, source="pin file"):
             "(or a recorded matched control), or run --no-pin "
             "for a non-comparable diagnostic.")
     problems = []
+    _launch_problem = _pin_launch_settings_problem(pin)
+    if _launch_problem:
+        problems.append(_launch_problem)
     if not _is_sha256(pin.get("agents_sha256")):
         problems.append("agents_sha256 (64-hex sha256)")
     for key in ("model", "effort"):
@@ -3136,6 +3466,13 @@ def verify_pinned_sandbox_settings(codex_home, pin, snapshot=None):
     Unpinned diagnostics keep their own settings."""
     if pin is None:
         return
+    _pin_problem = _pin_launch_settings_problem(pin)
+    if _pin_problem:
+        raise SystemExit(
+            f"refusing: control pin {_pin_problem}; a pin "
+            "describing the invalid pilot's settings cannot "
+            "certify a run measured under different ones. "
+            "Supply the genuine control pin or run --no-pin.")
     path = os.path.join(codex_home, "config.toml")
     if not os.path.isfile(path):
         raise SystemExit(
@@ -3273,6 +3610,35 @@ def snapshot_codex_home(codex_home):
                 files[rel] = sha256_file(p)
             except Exception as e:
                 files[rel] = f"UNREADABLE:{type(e).__name__}"
+    # The HOME-level skill root the launcher also loads
+    # (0126-3): tasks launch with HOME=<scratch>/home and
+    # CODEX_HOME=<HOME>/.codex, so Codex resolves
+    # $HOME/.agents/skills from exactly CODEX_HOME's parent
+    # in the prepared layout (`load_prepared` enforces that
+    # layout). It is captured under an `@home/` key prefix so
+    # per-launch drift there moves the attempt fingerprint
+    # exactly as drift under CODEX_HOME/skills does.
+    _abs_home = os.path.abspath(codex_home)
+    if os.path.basename(_abs_home) == ".codex":
+        _agents_skills = os.path.join(
+            os.path.dirname(_abs_home), ".agents", "skills")
+        if os.path.isdir(_agents_skills):
+            for dirpath, dirnames, filenames in os.walk(
+                    _agents_skills, followlinks=True,
+                    onerror=_refuse_enumeration_error):
+                dirnames.sort()
+                dirnames[:] = [d for d in dirnames
+                               if d != "__pycache__"]
+                for fn in sorted(filenames):
+                    p = os.path.join(dirpath, fn)
+                    rel = "@home/.agents/skills/" + \
+                        os.path.relpath(p, _agents_skills) \
+                        .replace(os.sep, "/")
+                    try:
+                        files[rel] = sha256_file(p)
+                    except Exception as e:
+                        files[rel] = \
+                            f"UNREADABLE:{type(e).__name__}"
     rows = [f"{rel}\0{files[rel]}" for rel in sorted(files)]
     return {"file_count": len(files),
             "aggregate_sha256": sha256_bytes("\n".join(rows).encode()),
@@ -3378,6 +3744,12 @@ def prepare_home(scratch, live_codex, braind_home, braind_bin, model, effort,
 
     home = os.path.join(scratch, "home")
     codex_home = os.path.join(home, ".codex")
+    # The prepared home must physically live in this locked
+    # scratch before anything is created there (0126-1): a
+    # pre-existing linked `home` in a restored tree would
+    # otherwise build the arm inside another tree entirely.
+    _require_within_locked_scratch(home, scratch, "prepared home")
+    _require_within_locked_scratch(codex_home, scratch, "CODEX_HOME")
     # Prepare requires a FRESH destination (4139 turn-2 F5): in a
     # reused scratch tree a planted file-level symlink (config.toml,
     # prepared.json, ...) could redirect a prepare write into live.
@@ -3523,8 +3895,16 @@ def select_thread_rollout(codex_home, thread_id):
         # rollout moved to archived_sessions vanish, and hid a
         # divergent archived copy behind an active one.
         for sub in ("sessions", "archived_sessions"):
+            _tree = os.path.join(codex_home, sub)
+            if not os.path.isdir(_tree):
+                continue  # an absent optional root is empty
+            # An EXISTING tree that cannot be listed refuses
+            # (0126-6): the default walk silently skipped it,
+            # certifying the sole visible active rollout
+            # without ever checking for a divergent archived
+            # copy.
             for root, _dirs, files in os.walk(
-                    os.path.join(codex_home, sub)):
+                    _tree, onerror=_refuse_enumeration_error):
                 for fn in files:
                     # Discovery accepts only names the frozen
                     # scanner reads (4139 t8), never a .bak sibling.
@@ -3545,12 +3925,36 @@ def select_thread_rollout(codex_home, thread_id):
 
 
 def run_one(task, repo, home, codex_home, model, effort, timeout, run_dir,
-            live_codex=None):
+            live_codex=None, scratch=None):
     if live_codex:
         assert_outside_live(repo, live_codex)
         assert_outside_live(run_dir, live_codex)
+    # Cleanup is confined to the locked arm root (0126-1):
+    # the workspace and run output must CANONICALLY resolve
+    # inside it (symlinks resolved) before anything is
+    # created or removed — outside-live alone once let a
+    # linked `repos` parent direct the rmtree below into
+    # another arm's workspace. The locked root is the
+    # caller's --scratch; direct callers derive it from the
+    # prepared layout the paths themselves declare.
+    if scratch is None:
+        for cand, parent_name in ((repo, "repos"),
+                                  (run_dir, "runs")):
+            parent = os.path.dirname(os.path.abspath(cand))
+            if os.path.basename(parent) == parent_name:
+                scratch = os.path.dirname(parent)
+                break
+        if scratch is None and home:
+            scratch = os.path.dirname(os.path.abspath(home))
+    _require_within_locked_scratch(repo, scratch, "task workspace")
+    _require_within_locked_scratch(run_dir, scratch,
+                                   "run output directory")
+    _require_within_locked_scratch(home, scratch, "prepared home")
+    _require_within_locked_scratch(codex_home, scratch, "CODEX_HOME")
     os.makedirs(run_dir, exist_ok=True)
     if os.path.exists(repo):
+        _require_within_locked_scratch(
+            repo, scratch, "task workspace (cleanup)")
         shutil.rmtree(repo)
     shutil.copytree(os.path.join(task["_dir"], "fixture"), repo)
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
@@ -3867,7 +4271,8 @@ def main():
         row = run_one(t, repos[t["id"]], home, codex_home,
                       settings["model"], settings["effort"], args.timeout,
                       os.path.join(args.scratch, "runs", t["id"]),
-                      live_codex=args.live_codex_home)
+                      live_codex=args.live_codex_home,
+                      scratch=args.scratch)
         row["attempt"] = attempt_no
         row["config_fingerprint"] = config_fp["fingerprint_sha256"]
         row["pin_verified"] = pin_verified
@@ -3885,6 +4290,9 @@ def main():
     annotate_probe_eligibility(new_rows)
     finished = datetime.now(timezone.utc).isoformat()
     attempt_rel = os.path.join("attempts", f"attempt-{attempt_no:03d}.json")
+    _require_within_locked_scratch(
+        os.path.join(args.scratch, attempt_rel), args.scratch,
+        "attempt record")
     safe_write_json_exclusive(
         os.path.join(args.scratch, attempt_rel),
         {"attempt": attempt_no, "arm": settings["arm"],

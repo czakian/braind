@@ -3916,5 +3916,393 @@ class TestB7f6Turn8Findings(unittest.TestCase):
                                           "scandir", "walk")))
 
 
+class TestClosing0126Findings(unittest.TestCase):
+    # Fresh closing-thread review 0126 turn-1 (item 21). Each
+    # test below was written to FAIL on the reviewed code.
+    # F1 comparator stays owner-blocked and untouched.
+
+    def _ctx(self, sandbox, approval="never"):
+        return [{"timestamp": "2026-11-27T09:00:03Z",
+                 "type": "turn_context",
+                 "payload": {"approval_policy": approval,
+                             "sandbox_policy": {"type": sandbox}}}]
+
+    # 0126-1: cleanup is confined to the locked arm root. A
+    # linked repos parent in a restored scratch must never
+    # direct run_one's rmtree into another arm's workspace.
+    def test_cleanup_cannot_delete_workspace_outside_locked_arm(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(os.path.join(scratch, "home", ".codex"))
+            outside = os.path.join(tmp, "other-arm-repos")
+            task = run_arm.list_tasks({"T01"})[0]
+            ws_name = "T01-" + task["slug"]
+            outside_ws = os.path.join(outside, ws_name)
+            os.makedirs(outside_ws)
+            sentinel = os.path.join(outside_ws, "sentinel.txt")
+            open(sentinel, "w").write("other arm work\n")
+            os.symlink(outside, os.path.join(scratch, "repos"))
+            repo = os.path.join(scratch, "repos", ws_name)
+            home = os.path.join(scratch, "home")
+            codex_home = os.path.join(home, ".codex")
+            run_dir = os.path.join(scratch, "runs", "T01")
+
+            class _Done:
+                returncode = 0
+                stdout = ""
+                stderr = ""
+
+            with mock.patch.object(run_arm.subprocess, "run",
+                                   return_value=_Done()), \
+                    mock.patch.object(run_arm, "run_check",
+                                      return_value=_Done()):
+                with self.assertRaises(SystemExit):
+                    run_arm.run_one(
+                        task, repo, home, codex_home, "gpt-6.2-sol",
+                        "xhigh", 60, run_dir, live_codex=live)
+            self.assertTrue(os.path.isfile(sentinel))
+            self.assertEqual(open(sentinel).read(), "other arm work\n")
+
+    # 0126-2: losing the published copy of a known failure is
+    # terminal: a loud preflight refusal, never a retry opening
+    # that lets an attempt-2 pass replace the published failure.
+    def test_lost_published_copy_keeps_known_failure_terminal(self):
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(os.path.join(scratch, "attempts"))
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            src = os.path.join(tmp, "src",
+                               f"rollout-2026-11-27T09-00-00-{u1}.jsonl")
+            pub_home = os.path.join(scratch, "probe-homes", "digest1")
+            pub = os.path.join(pub_home, ".codex", "sessions",
+                               os.path.basename(src))
+            # Partial restore: both the published copy and the
+            # mutable source are gone; the manifest still names
+            # the copy as T01's evidence.
+            row = helper._row("T01", u1, src, check=False)
+            prior = {"attempt": 1, "tasks": [row],
+                     "probe_home": pub_home,
+                     "rollout_selection": {
+                         "probe_home_rollout_files": {"T01": pub}}}
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.recover_unpublished_binding_cohort(
+                    scratch, prior, ["T01"])
+            self.assertIn("published", str(cm.exception).lower())
+
+    # 0126-3: per-launch fingerprints cover every skill root
+    # Codex actually loads: the scratch HOME root
+    # ($HOME/.agents/skills) and enabled plugin skill roots
+    # (CODEX_HOME/plugins/cache/.../skills), not only
+    # CODEX_HOME/skills.
+    def test_fingerprint_covers_home_and_plugin_skill_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            codex_home = os.path.join(home, ".codex")
+            plugin_skill = os.path.join(
+                codex_home, "plugins", "cache", "mkt", "plug",
+                "1.0", "skills", "pskill")
+            home_skill = os.path.join(home, ".agents", "skills",
+                                      "hskill")
+            os.makedirs(os.path.join(codex_home, "skills", "s1"))
+            os.makedirs(plugin_skill)
+            os.makedirs(home_skill)
+            open(os.path.join(codex_home, "config.toml"), "w").write(
+                'sandbox_mode = "danger-full-access"\n'
+                '[plugins."plug@mkt"]\nenabled = true\n')
+            open(os.path.join(codex_home, "AGENTS.md"), "w").write("A\n")
+            open(os.path.join(codex_home, "skills", "s1", "SKILL.md"),
+                 "w").write("base skill\n")
+            p_path = os.path.join(plugin_skill, "SKILL.md")
+            h_path = os.path.join(home_skill, "SKILL.md")
+            open(p_path, "w").write("plugin skill one\n")
+            open(h_path, "w").write("home skill one\n")
+
+            def fp():
+                snap = run_arm.snapshot_codex_home(codex_home)
+                return run_arm.attempt_config_fingerprint(
+                    False, snap, "before", "gpt-6.2-sol",
+                    "xhigh")["fingerprint_sha256"]
+
+            base = fp()
+            open(p_path, "w").write("plugin skill two\n")
+            self.assertNotEqual(base, fp(),
+                                "plugin skill drift must move the "
+                                "per-launch fingerprint")
+            open(p_path, "w").write("plugin skill one\n")
+            self.assertEqual(base, fp())
+            open(h_path, "w").write("home skill two\n")
+            self.assertNotEqual(base, fp(),
+                                "HOME skill-root drift must move "
+                                "the per-launch fingerprint")
+
+    # 0126-4: legacy recovery evidence must come from the same
+    # snapshot the attempt fingerprint measured: the retained
+    # file map's whole skills aggregate, recomputed, must
+    # equal the value in the hashed effective_inputs — a
+    # clean (or stale-labelled) substitute snapshot certifies
+    # nothing about a core measured under changed skills.
+    def test_recovery_requires_same_snapshot_skill_evidence(self):
+        import hashlib
+        helper_pin = TestPinnedInputs()
+        helper = TestB7f6Findings()
+
+        def sha(text):
+            return hashlib.sha256(text.encode()).hexdigest()
+
+        def rehash(core):
+            hashed = {"pin_verified": bool(core["pin_verified"]),
+                      "effective_inputs": core["effective_inputs"],
+                      "control_pin_sha256":
+                          core["control_pin_sha256"],
+                      "arm": core["arm"], "model": core["model"],
+                      "effort": core["effort"]}
+            return dict(core, fingerprint_sha256=hashlib.sha256(
+                json.dumps(hashed, sort_keys=True).encode()
+            ).hexdigest())
+
+        def strip_subset(core):
+            return rehash(dict(
+                core, effective_inputs={
+                    k: v for k, v in core["effective_inputs"].items()
+                    if k != "pinned_skills_aggregate_sha256"}))
+
+        def recovery(tmp, core, snapshot):
+            scratch = os.path.join(tmp, "scratch")
+            attempts = os.path.join(scratch, "attempts")
+            os.makedirs(attempts)
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            rows = [helper._row(
+                "T01", u1, helper._rollout(tmp, u1, "T01"),
+                attempt=1, pin_verified=True,
+                config_fingerprint=core["fingerprint_sha256"])]
+            doc = {"attempt": 1, "task_ids": ["T01"],
+                   "pin_verified": True,
+                   "config_fingerprint": core, "tasks": rows}
+            with open(os.path.join(attempts, "attempt-001.json"),
+                      "w") as f:
+                json.dump(doc, f)
+            with open(os.path.join(
+                    scratch, "execute-snapshot.json"), "w") as f:
+                json.dump(snapshot, f)
+            return scratch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.join(tmp, "pin")
+            os.makedirs(d)
+            pin = run_arm.load_pin(helper_pin._pin(
+                d, "A\n", {"router/SKILL.md": "skill\n"}))
+            files_clean = {"config.toml": sha("cfg\n"),
+                           "AGENTS.md": pin["agents_sha256"],
+                           "skills/router/SKILL.md": sha("skill\n")}
+            snap_clean = {"aggregate_sha256": "agg-same",
+                          "file_count": 3, "files": files_clean}
+            # Core measured with a CHANGED pinned skill, in the
+            # older shape (no pinned-subset field, no snapshot
+            # reference): only its hashed whole-skills aggregate
+            # can tie it to a snapshot.
+            snap_changed = {
+                "aggregate_sha256": "agg-same", "file_count": 3,
+                "files": dict(files_clean, **{
+                    "skills/router/SKILL.md": sha("changed\n")})}
+            core_changed = strip_subset(
+                run_arm.attempt_config_fingerprint(
+                    True, snap_changed, "before", "gpt-6.2-sol",
+                    "xhigh", pin=pin))
+            core_changed.pop("snapshot_aggregate_sha256", None)
+            with tempfile.TemporaryDirectory() as t2:
+                with self.assertRaises(SystemExit) as cm:
+                    run_arm.recover_unpublished_binding_cohort(
+                        recovery(t2, core_changed, snap_clean),
+                        None, ["T01"], pin=pin)
+            self.assertIn("skill", str(cm.exception).lower())
+            # Stale aggregate label over substituted files: the
+            # retained map keeps the pinned subset but is a
+            # different measured tree than the core's.
+            core_clean_old = strip_subset(
+                run_arm.attempt_config_fingerprint(
+                    True, snap_clean, "before", "gpt-6.2-sol",
+                    "xhigh", pin=pin))
+            snap_substituted = {
+                "aggregate_sha256": "agg-same", "file_count": 4,
+                "files": dict(files_clean, **{
+                    "skills/stage/SKILL.md": sha("stage\n")})}
+            with tempfile.TemporaryDirectory() as t2:
+                with self.assertRaises(SystemExit):
+                    run_arm.recover_unpublished_binding_cohort(
+                        recovery(t2, core_clean_old,
+                                 snap_substituted),
+                        None, ["T01"], pin=pin)
+            # Positive control: the very snapshot the core
+            # measured recovers.
+            with tempfile.TemporaryDirectory() as t2:
+                got = run_arm.recover_unpublished_binding_cohort(
+                    recovery(t2, core_clean_old, snap_clean),
+                    None, ["T01"], pin=pin)
+            self.assertIs(got["pin_verified"], True)
+
+    # 0126-5: sandbox-invalid pilot checkers never count as
+    # pinned observations: pinned recovery and final manifest
+    # verification refuse a known checker result whose rollout
+    # recorded workspace-write (or whose rollout is missing,
+    # in recovery). The genuine danger-full-access arm is the
+    # positive control.
+    def test_sandbox_invalid_pilot_checkers_never_pinned(self):
+        import hashlib
+        helper_pin = TestPinnedInputs()
+        helper = TestB7f6Findings()
+
+        def sha(text):
+            return hashlib.sha256(text.encode()).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.join(tmp, "pin")
+            os.makedirs(d)
+            pin = run_arm.load_pin(helper_pin._pin(
+                d, "A\n", {"router/SKILL.md": "skill\n"}))
+            snap_good = {
+                "aggregate_sha256": "agg-good", "file_count": 3,
+                "files": {"config.toml": sha("cfg\n"),
+                          "AGENTS.md": pin["agents_sha256"],
+                          "skills/router/SKILL.md": sha("skill\n")}}
+            core = run_arm.attempt_config_fingerprint(
+                True, snap_good, "before", "gpt-6.2-sol", "xhigh",
+                pin=pin)
+            u_bad = "aaaaaaaa-0000-0000-0000-000000000001"
+            u_ok = "bbbbbbbb-0000-0000-0000-000000000002"
+            bad_row = helper._row(
+                "T01", u_bad,
+                helper._rollout(
+                    tmp, u_bad, "T01",
+                    extra_lines=self._ctx("workspace-write")),
+                attempt=1, check=True, pin_verified=True,
+                config_fingerprint=core["fingerprint_sha256"])
+            ok_row = helper._row(
+                "T01", u_ok,
+                helper._rollout(
+                    tmp, u_ok, "T01",
+                    extra_lines=self._ctx("danger-full-access")),
+                attempt=1, check=True, pin_verified=True,
+                config_fingerprint=core["fingerprint_sha256"])
+            manifest = {"pin_verified": True,
+                        "config_fingerprint": core, "arm": "before",
+                        "model": "gpt-6.2-sol", "effort": "xhigh",
+                        "rollout_selection":
+                            {"probe_eligible_tasks": []}}
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.verify_manifest_config_matches_cohort(
+                    manifest, [dict(bad_row)])
+            self.assertIn("sandbox", str(cm.exception).lower())
+            run_arm.verify_manifest_config_matches_cohort(
+                manifest, [dict(ok_row)])
+
+            def recovery(tmp2, row):
+                scratch = os.path.join(tmp2, "scratch")
+                attempts = os.path.join(scratch, "attempts")
+                os.makedirs(attempts)
+                doc = {"attempt": 1, "task_ids": ["T01"],
+                       "pin_verified": True,
+                       "config_fingerprint": core, "tasks": [row]}
+                with open(os.path.join(
+                        attempts, "attempt-001.json"), "w") as f:
+                    json.dump(doc, f)
+                return scratch
+
+            with tempfile.TemporaryDirectory() as t2:
+                with self.assertRaises(SystemExit):
+                    run_arm.recover_unpublished_binding_cohort(
+                        recovery(t2, dict(bad_row)), None, ["T01"],
+                        pin=pin)
+            missing_row = dict(ok_row, rollout=os.path.join(
+                tmp, "gone", os.path.basename(ok_row["rollout"])))
+            with tempfile.TemporaryDirectory() as t2:
+                with self.assertRaises(SystemExit):
+                    run_arm.recover_unpublished_binding_cohort(
+                        recovery(t2, missing_row), None, ["T01"],
+                        pin=pin)
+            with tempfile.TemporaryDirectory() as t2:
+                got = run_arm.recover_unpublished_binding_cohort(
+                    recovery(t2, dict(ok_row)), None, ["T01"],
+                    pin=pin)
+            self.assertIs(got["pin_verified"], True)
+
+    # 0126-6: attempt/rollout discovery never suppresses an
+    # enumeration failure: only an absent optional root is
+    # empty; a listing failure on an existing root refuses
+    # loudly in discovery, numbering, recovery and selection.
+    def test_discovery_enumeration_failures_refuse_loudly(self):
+        from unittest import mock
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            attempts = os.path.join(scratch, "attempts")
+            os.makedirs(attempts)
+            with open(os.path.join(attempts, "attempt-001.json"),
+                      "w") as f:
+                json.dump({"attempt": 1, "task_ids": []}, f)
+            real_listdir = os.listdir
+
+            def flaky_listdir(path="."):
+                if str(path).rstrip(os.sep).endswith("attempts"):
+                    raise PermissionError("listing denied")
+                return real_listdir(path)
+
+            with mock.patch.object(os, "listdir", flaky_listdir):
+                with self.assertRaises((SystemExit, PermissionError)):
+                    run_arm.discover_attempt_records(scratch)
+                with self.assertRaises((SystemExit, PermissionError)):
+                    run_arm.next_attempt_number(scratch)
+                with self.assertRaises((SystemExit, PermissionError)):
+                    run_arm.recover_unpublished_binding_cohort(
+                        scratch, None, ["T01"])
+            # Rollout discovery: an archive listing failure must
+            # not silently select the sole visible active copy.
+            codex_home = os.path.join(tmp, "codex")
+            sess = os.path.join(codex_home, "sessions")
+            arch = os.path.join(codex_home, "archived_sessions")
+            os.makedirs(arch)
+            u = "aaaaaaaa-0000-0000-0000-000000000001"
+            active = helper._rollout(sess, u, "T01")
+            sel, _c = run_arm.select_thread_rollout(codex_home, u)
+            self.assertEqual(sel, active)
+            real_scandir = os.scandir
+
+            def flaky_scandir(path="."):
+                if "archived_sessions" in str(path):
+                    raise PermissionError("listing denied")
+                return real_scandir(path)
+
+            with mock.patch.object(os, "scandir", flaky_scandir):
+                with self.assertRaises((SystemExit, PermissionError)):
+                    run_arm.select_thread_rollout(codex_home, u)
+
+    # 0126-7: a control pin explicitly naming the invalid
+    # pilot's launch settings refuses at load, before any
+    # scratch state; it can never certify against the genuine
+    # danger-full-access home.
+    def test_control_pin_contradicting_mandatory_settings_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = run_arm.load_pin(None)
+            self.assertEqual(pin["sandbox_mode"],
+                             "danger-full-access")
+            bad = dict(pin, sandbox_mode="workspace-write",
+                       approval_policy="on-request")
+            bad_path = os.path.join(tmp, "bad-pin.json")
+            with open(bad_path, "w") as f:
+                json.dump(bad, f)
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.load_pin(bad_path)
+            self.assertIn("sandbox", str(cm.exception).lower())
+            with self.assertRaises(SystemExit):
+                run_arm.validate_pin(bad)
+            for key, value in (("sandbox_mode", "workspace-write"),
+                               ("approval_policy", "on-request")):
+                with self.assertRaises(SystemExit):
+                    run_arm.validate_pin(dict(pin, **{key: value}))
+
+
 if __name__ == "__main__":
     unittest.main()

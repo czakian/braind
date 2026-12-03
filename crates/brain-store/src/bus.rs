@@ -280,20 +280,23 @@ pub fn merge_pages(pages: Vec<Vec<SourcedEvent>>) -> Result<Vec<SourcedEvent>> {
     Ok(all)
 }
 
-/// Merge pages AND record them as this session's sent evidence in
-/// one brain-store-owned delivery step: the per-call conflict check
-/// in [`merge_pages`] plus the slot map in [`SentIds`] together
-/// establish a single `(source, seq)` for an event_id across page
-/// boundaries — a later page carrying the same id at a different
-/// slot refuses here, before delivery, even when the earlier copy
-/// was acked and this `SentIds` was rebuilt after a restart and
-/// re-seeded from durable rows ([`Bus::seed_sent_presented`]).
+/// Prepare pages for delivery: merge them ([`merge_pages`]) and
+/// check every id against this session's EXISTING sent evidence, so
+/// a page carrying an id at a different `(source, seq)` than an
+/// earlier delivery — or than the durable identity re-seeded after
+/// a restart ([`Bus::seed_sent_presented`]) — refuses here, before
+/// delivery. Preparing establishes NO evidence: marking sent is the
+/// receipt that a handoff actually happened, so only the slots a
+/// caller truly handed off may be recorded, via
+/// [`SentIds::mark_sent_events`] AFTER the handoff. A prepared page
+/// that is discarded (failed write, dropped stream) therefore
+/// still refuses to ack with [`StoreError::UnsentEvent`].
 pub fn merge_pages_for_delivery(
     pages: Vec<Vec<SourcedEvent>>,
-    sent: &mut SentIds,
+    sent: &SentIds,
 ) -> Result<Vec<SourcedEvent>> {
     let merged = merge_pages(pages)?;
-    sent.mark_sent_events(&merged)?;
+    sent.check_events(&merged)?;
     Ok(merged)
 }
 
@@ -507,6 +510,19 @@ impl Cursor {
         &self.pos
     }
 
+    /// This cursor with `source`'s position dropped: the retirement
+    /// transform for a source whose log lifetime has ended (the
+    /// daemon's delete). Keeping the old position under the same
+    /// canonical key would silently skip a recreated source's first
+    /// events — its fresh sequence starts at 1 — with no resync
+    /// signal (the new floor is 0). Every other source rides
+    /// verbatim, so a dropped position redelivers, never skips.
+    pub fn without_source(&self, source: &BrainName) -> Cursor {
+        let mut next = self.clone();
+        next.pos.remove(source);
+        next
+    }
+
     /// THE ack rule (single semantics owner): the cursor advances
     /// only across `acked`, CONTIGUOUSLY per source. Per source the
     /// acked seqs beyond its position must form exactly
@@ -648,6 +664,7 @@ impl Cursor {
             base: self.clone(),
             session_id: sent.session_id.clone(),
             agent_id: sent.agent_id.clone(),
+            committed_agents: sent.committed_agent_ids(),
             per_source,
             committed,
         })
@@ -675,16 +692,40 @@ impl Cursor {
 pub struct SentIds {
     session_id: String,
     agent_id: String,
+    // This session's pre-registration receipt key (`session:<id>`,
+    // the daemon's legacy agent key) when it now settles under a
+    // registered agent_id: `presented` rows written before the
+    // session registered keep proving THIS session's committed
+    // acks and identity seed. Derived here from the bound session
+    // id only — never caller-supplied — so it can name no other
+    // session's rows; new advancement still requires fresh sent
+    // evidence and settles under `agent_id` alone.
+    legacy_agent_id: Option<String>,
     slots: HashMap<String, (BrainName, i64)>,
 }
 
 impl SentIds {
     pub fn new(session_id: impl Into<String>, agent_id: impl Into<String>) -> Self {
+        let session_id = session_id.into();
+        let agent_id = agent_id.into();
+        let legacy = format!("session:{session_id}");
         SentIds {
-            session_id: session_id.into(),
-            agent_id: agent_id.into(),
+            legacy_agent_id: (legacy != agent_id).then_some(legacy),
+            session_id,
+            agent_id,
             slots: HashMap::new(),
         }
+    }
+
+    /// The agent keys whose durable `presented` rows count as this
+    /// session's own receipts: the bound agent, plus its legacy
+    /// pre-registration session key when it has one.
+    fn committed_agent_ids(&self) -> Vec<String> {
+        let mut out = vec![self.agent_id.clone()];
+        if let Some(legacy) = &self.legacy_agent_id {
+            out.push(legacy.clone());
+        }
+        out
     }
 
     pub fn session_id(&self) -> &str {
@@ -712,6 +753,23 @@ impl SentIds {
             ));
         }
         self.insert_slots(&slots)
+    }
+
+    /// The pre-delivery half of [`SentIds::mark_sent_events`]: would
+    /// marking these events conflict with the identity already
+    /// evidenced (or within the batch)? Records nothing — a caller
+    /// checks a prepared page with this, then marks only the slots
+    /// its handoff actually delivered.
+    pub fn check_events(&self, events: &[SourcedEvent]) -> Result<()> {
+        self.clone().mark_sent_events(events)
+    }
+
+    /// Drop every evidenced slot of `source` (its log lifetime
+    /// ended — the companion to [`Cursor::without_source`]): a
+    /// recreated source's fresh seqs must not conflict with the
+    /// retired incarnation's identity evidence.
+    pub fn forget_source(&mut self, source: &BrainName) {
+        self.slots.retain(|_, (src, _)| src != source);
     }
 
     // (source, seq, id) triples in, all-or-nothing.
@@ -780,6 +838,11 @@ pub struct ValidatedAck {
     base: Cursor,
     session_id: String,
     agent_id: String,
+    // Receipt keys a durable `presented` row may sit under for the
+    // committed slots: the bound agent plus the session's legacy
+    // pre-registration key (see `SentIds::legacy_agent_id`).
+    // Settlement still WRITES under `agent_id` alone.
+    committed_agents: Vec<String>,
     per_source: BTreeMap<BrainName, Vec<(i64, String)>>,
     // Slots already at/below `base` when validated: settlement must
     // find a durable `presented` row for the bound agent.
@@ -1215,6 +1278,39 @@ fn with_tags(conn: &Connection, mut ev: Event) -> Result<Event> {
     Ok(ev)
 }
 
+/// [`Bus::after`] against a caller-held connection/transaction.
+fn after_in(conn: &Connection, after_seq: i64, limit: usize) -> Result<Vec<Event>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {EVENT_COLS} FROM bus_events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2"
+    ))?;
+    let rows = stmt.query_map(params![after_seq, limit as i64], |r| row_to_event(r, None))?;
+    let events: Vec<Event> = rows.collect::<rusqlite::Result<_>>()?;
+    events.into_iter().map(|ev| with_tags(conn, ev)).collect()
+}
+
+/// [`Bus::head_seq`] against a caller-held connection/transaction.
+fn head_in(conn: &Connection) -> Result<i64> {
+    // Indexed per-table maxima (each `MAX(seq)` walks its INTEGER
+    // PRIMARY KEY index one step), combined as scalars — a
+    // UNION ALL scan would grow with the permanent archive.
+    Ok(conn.query_row(
+        "SELECT MAX(COALESCE((SELECT MAX(seq) FROM bus_events), 0), \
+                    COALESCE((SELECT MAX(seq) FROM bus_events_archive), 0))",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// [`Bus::window_floor_seq`] against a caller-held
+/// connection/transaction.
+fn floor_in(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COALESCE((SELECT MAX(seq) FROM bus_events_archive), 0)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
 /// The canonical (uppercase Crockford) spelling of a 128-bit ULID, or
 /// `InvalidId`. Deliberately NOT `brain_core::pointer::valid_entity_id`:
 /// that is a legacy compatibility check accepting short fixture ids,
@@ -1341,15 +1437,26 @@ fn verify_token_in(
         ids.push(id.clone());
     }
     for (_, id) in validated.committed_slots_for(source) {
-        let presented: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM bus_acks WHERE event_id = ?1 AND agent_id = ?2 \
-                 AND state = 'presented' LIMIT 1",
-                params![id, validated.agent_id()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if presented.is_none() {
+        // The receipt may sit under the bound agent or under the
+        // same session's legacy pre-registration key; either proves
+        // THIS session's durable commit. Any other key proves
+        // nothing.
+        let mut presented = false;
+        for agent in &validated.committed_agents {
+            let row: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM bus_acks WHERE event_id = ?1 AND agent_id = ?2 \
+                     AND state = 'presented' LIMIT 1",
+                    params![id, agent],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if row.is_some() {
+                presented = true;
+                break;
+            }
+        }
+        if !presented {
             return Err(StoreError::AckRefused(format!(
                 "event {id} is at/below the checkpoint for {source} but has no \
                  presented row for agent {} (no durable commit to retry)",
@@ -1627,27 +1734,14 @@ impl Bus<'_> {
     /// at most `limit` of them — the paging primitive E2 cursors wrap.
     pub fn after(&self, after_seq: i64, limit: usize) -> Result<Vec<Event>> {
         let conn = self.p.conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {EVENT_COLS} FROM bus_events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2"
-        ))?;
-        let rows = stmt.query_map(params![after_seq, limit as i64], |r| row_to_event(r, None))?;
-        let events: Vec<Event> = rows.collect::<rusqlite::Result<_>>()?;
-        events.into_iter().map(|ev| with_tags(&conn, ev)).collect()
+        after_in(&conn, after_seq, limit)
     }
 
     /// The highest `seq` ever assigned in this source (live or
     /// archived), 0 when the log is empty. Monotonic across archival.
     pub fn head_seq(&self) -> Result<i64> {
         let conn = self.p.conn();
-        // Indexed per-table maxima (each `MAX(seq)` walks its INTEGER
-        // PRIMARY KEY index one step), combined as scalars — a
-        // UNION ALL scan would grow with the permanent archive.
-        Ok(conn.query_row(
-            "SELECT MAX(COALESCE((SELECT MAX(seq) FROM bus_events), 0), \
-                        COALESCE((SELECT MAX(seq) FROM bus_events_archive), 0))",
-            [],
-            |r| r.get(0),
-        )?)
+        head_in(&conn)
     }
 
     pub fn count(&self) -> Result<usize> {
@@ -1667,11 +1761,7 @@ impl Bus<'_> {
     /// also forces a resync — never a silent skip.
     pub fn window_floor_seq(&self) -> Result<i64> {
         let conn = self.p.conn();
-        Ok(conn.query_row(
-            "SELECT COALESCE((SELECT MAX(seq) FROM bus_events_archive), 0)",
-            [],
-            |r| r.get(0),
-        )?)
+        floor_in(&conn)
     }
 
     /// Move every event beyond the live window into
@@ -1749,17 +1839,22 @@ impl Bus<'_> {
     pub fn page_after(&self, cursor: &Cursor, limit: usize) -> Result<Vec<SourcedEvent>> {
         let source = self.canonical_source()?;
         let pos = cursor.position(&source);
-        let floor_seq = self.window_floor_seq()?;
+        // Floor, head, and page from ONE SQLite snapshot: an
+        // archive sweep committing between the floor check and the
+        // page read would otherwise hand back a page past an
+        // archived predecessor instead of the promised resync.
+        let mut conn = self.p.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let floor_seq = floor_in(&tx)?;
         if pos < floor_seq {
             return Err(StoreError::ResyncRequired {
                 source_brain: source.to_string(),
                 your_seq: pos,
                 floor_seq,
-                head_seq: self.head_seq()?,
+                head_seq: head_in(&tx)?,
             });
         }
-        Ok(self
-            .after(pos, limit)?
+        Ok(after_in(&tx, pos, limit)?
             .into_iter()
             .map(|event| SourcedEvent {
                 source: source.clone(),
@@ -1854,19 +1949,24 @@ impl Bus<'_> {
         let pos = cursor.position(&source);
         let conn = self.p.conn();
         let mut slots: Vec<(BrainName, i64, String)> = Vec::new();
-        for table in ["bus_events", "bus_events_archive"] {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT e.seq, e.event_id FROM {table} e \
-                 JOIN bus_acks a ON a.event_id = e.event_id \
-                 WHERE a.agent_id = ?1 AND a.state = 'presented' AND e.seq <= ?2 \
-                 ORDER BY e.seq ASC"
-            ))?;
-            let rows = stmt.query_map(params![sent.agent_id(), pos], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (seq, id) = row?;
-                slots.push((source.clone(), seq, id));
+        // The session's own receipt keys (bound agent + its legacy
+        // pre-registration key): identity earned before the session
+        // registered still seeds.
+        for agent in sent.committed_agent_ids() {
+            for table in ["bus_events", "bus_events_archive"] {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT e.seq, e.event_id FROM {table} e \
+                     JOIN bus_acks a ON a.event_id = e.event_id \
+                     WHERE a.agent_id = ?1 AND a.state = 'presented' AND e.seq <= ?2 \
+                     ORDER BY e.seq ASC"
+                ))?;
+                let rows = stmt.query_map(params![agent, pos], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (seq, id) = row?;
+                    slots.push((source.clone(), seq, id));
+                }
             }
         }
         sent.insert_slots(&slots)
@@ -5313,10 +5413,12 @@ mod tests {
                 alpha.bus().page_after(&cursor, 1).unwrap(),
                 beta.bus().page_after(&cursor, 1).unwrap(),
             ],
-            &mut sent,
+            &sent,
         )
         .unwrap();
         assert_eq!(page1.len(), 2);
+        // The page is handed off: only now do its slots become sent.
+        sent.mark_sent_events(&page1).unwrap();
         let ids: Vec<&str> = page1.iter().map(|e| e.event.event_id.as_str()).collect();
         let validated = cursor.validate_ack(&page1, &sent).unwrap();
         alpha.bus().verify_presented(&validated).unwrap();
@@ -5344,7 +5446,7 @@ mod tests {
                 alpha.bus().page_after(&restored, 1).unwrap(),
                 beta.bus().page_after(&restored, 1).unwrap(),
             ],
-            &mut sent2,
+            &sent2,
         )
         .unwrap_err();
         assert!(
@@ -6043,5 +6145,129 @@ mod tests {
     #[test]
     fn e4_valid_row_ref_accepts_events() {
         assert!(crate::knowledge::valid_row_ref(&format!("events:{E1}")));
+    }
+
+    // b149 turn-3 F5: preparing a page checks identity conflicts
+    // before delivery but establishes NO sent evidence — a caller
+    // that discards the page after a failed handoff cannot ack its
+    // events. Only slots actually handed off (marked explicitly)
+    // validate.
+    #[test]
+    fn b149t3_discarded_prepared_page_establishes_no_sent_evidence() {
+        let (_d, p) = partition();
+        let events = append_n(&p, 7000, 1);
+        let id = events[0].event_id.clone();
+        let mut sent = SentIds::new("sess-a", "agent-a");
+        let page =
+            merge_pages_for_delivery(vec![p.bus().page_after(&Cursor::new(), 10).unwrap()], &sent)
+                .unwrap();
+        assert_eq!(page.len(), 1);
+        drop(page); // the handoff failed; nothing was delivered
+        let ev = p.bus().sourced(&id).unwrap().unwrap();
+        let err = Cursor::new()
+            .validate_ack(std::slice::from_ref(&ev), &sent)
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::UnsentEvent(ref e) if e == &id),
+            "{err}"
+        );
+        // Marking the slot actually handed off is what validates it.
+        sent.mark_sent_events(&[ev]).unwrap();
+        assert!(Cursor::new()
+            .validate_ack(&[p.bus().sourced(&id).unwrap().unwrap()], &sent)
+            .is_ok());
+    }
+
+    // b149 turn-3 F4 (store half): a session that acked while
+    // legacy-unregistered (presented rows under `session:<id>`) and
+    // then registered (rows settle under its agent_id) keeps its
+    // committed-ack retry and its cross-restart identity seed —
+    // while a NEW advance still needs fresh sent evidence and
+    // another session still cannot borrow the row.
+    #[test]
+    fn b149t3_legacy_session_receipt_survives_registration() {
+        let (_d, p) = partition();
+        let events = append_n(&p, 7100, 2);
+        let ids: Vec<&str> = events.iter().map(|e| e.event_id.as_str()).collect();
+        let mut legacy = SentIds::new("sess-a", "session:sess-a");
+        mark(&mut legacy, &p, &ids);
+        let committed = p
+            .bus()
+            .ack_presented(&Cursor::new(), &[ids[0]], &legacy)
+            .unwrap();
+
+        // Registered, restarted, volatile evidence gone.
+        let registered = SentIds::new("sess-a", "agent-a");
+        let again = p
+            .bus()
+            .ack_presented(&committed, &[ids[0]], &registered)
+            .unwrap();
+        assert_eq!(again, committed, "the legacy commit retries as the agent");
+
+        // The identity seed also follows the association.
+        let mut seeded = SentIds::new("sess-a", "agent-a");
+        p.bus()
+            .seed_sent_presented(&committed, &mut seeded)
+            .unwrap();
+        assert!(
+            seeded.slot_for(ids[0]).is_some(),
+            "the legacy presented slot seeds the registered identity"
+        );
+
+        // New advancement still requires this session's sent evidence.
+        let err = p
+            .bus()
+            .ack_presented(&committed, &[ids[1]], &registered)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::UnsentEvent(_)), "{err}");
+
+        // Another session/agent cannot borrow the legacy row.
+        let other = SentIds::new("sess-b", "agent-b");
+        let err = p
+            .bus()
+            .ack_presented(&committed, &[ids[0]], &other)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::AckRefused(_)), "{err}");
+    }
+
+    // b149 turn-3 F6: `page_after` reads the archive floor and the
+    // live page from ONE snapshot. Racing an archive sweep against
+    // it may yield the pre-sweep page or the post-sweep resync —
+    // never a gapped page that silently skips the archived seq 1.
+    #[test]
+    fn b149t3_page_after_raced_with_sweep_never_returns_gapped_page() {
+        use std::sync::{Arc, Barrier};
+        for _ in 0..40 {
+            let (_d, p) = partition();
+            append_n(&p, 7200, 2);
+            let p = Arc::new(p);
+            let barrier = Arc::new(Barrier::new(2));
+            let caps = BusCaps {
+                live_max_events: 1,
+                ..BusCaps::default()
+            };
+            let sweeper = {
+                let p = p.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    p.bus().archive_sweep(Utc::now(), &caps).unwrap()
+                })
+            };
+            barrier.wait();
+            let outcome = p.bus().page_after(&Cursor::new(), 10);
+            sweeper.join().unwrap();
+            match outcome {
+                Ok(page) => assert_eq!(
+                    page.iter().map(|e| e.event.seq).collect::<Vec<_>>(),
+                    [1, 2],
+                    "a page is the whole pre-sweep page, never gapped"
+                ),
+                Err(e) => assert!(
+                    matches!(e, StoreError::ResyncRequired { .. }),
+                    "post-sweep is a resync, got {e}"
+                ),
+            }
+        }
     }
 }

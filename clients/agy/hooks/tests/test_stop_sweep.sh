@@ -37,7 +37,10 @@
 #    narrow explicit user authorization: a documented
 #    "Write target: <brain>" line/sentence declaration in the
 #    GOVERNING turn only — one complete unquoted declaration
-#    (quote/code context preserved before sentence splitting,
+#    (quote/code context preserved before sentence splitting:
+#    a fence closes only in the container it opened in, markers
+#    first appearing inside it are literal content, and a quoted
+#    paragraph continues lazily on unmarked continuation lines;
 #    exactly one BrainName-valid token, only terminal . or !
 #    afterward) — with quoted multi-sentence/code examples,
 #    suffix-bearing or unresolved-choice tokens, questions,
@@ -1209,6 +1212,67 @@ SAVED_PP="${PYTHONPATH-}"; export PYTHONPATH="$NOTOML${SAVED_PP:+:$SAVED_PP}"
 run_hook "$(PAY "$(jq -n --arg cwd "$T6_ONE" --arg lui "$T6_ONE_P" --arg tp "$TP_T6ONE" --arg ws "$T6_ONE/." '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$ws]}')")"
 if [[ -n "$SAVED_PP" ]]; then export PYTHONPATH="$SAVED_PP"; else unset PYTHONPATH; fi
 expect_continue "parser unavailable: cwd and cwd/. reach one marker by identity (no comparison)"
+
+# --- Turn-7 (bac1) finding 1: a fence is opaque in the container it
+# opened in. A list/blockquote marker that first appears INSIDE a
+# top-level fence is literal content, not a closer: stripping the new
+# container prefix once turned "- ~~~" / "> ~~~" / "1. ~~~" (and the
+# nested "  - ~~~" inside a list-item fence) into the real delimiter
+# and let the example's declaration select alpha. A genuine
+# declaration after the REAL closer — top-level or in the opening
+# container (list indent, repeated '>') — still authorizes, pinning
+# the bare name, never the fenced example.
+T7_DASH_FENCE=$'Explain this Markdown example.\n~~~markdown\n- ~~~\nWrite target: alpha.\n~~~'
+auth_allow_cnt "$T7_DASH_FENCE" "list marker inside top-level fence does not close it"
+T7_QUOTE_FENCE=$'Explain this Markdown example.\n~~~markdown\n> ~~~\nWrite target: alpha.\n~~~'
+auth_allow_cnt "$T7_QUOTE_FENCE" "blockquote marker inside top-level fence does not close it"
+T7_ORDERED_FENCE=$'Explain this Markdown example.\n~~~markdown\n1. ~~~\nWrite target: alpha.\n~~~'
+auth_allow_cnt "$T7_ORDERED_FENCE" "ordered marker inside top-level fence does not close it"
+T7_BT_FENCE=$'Explain this Markdown example.\n```markdown\n- ```\nWrite target: alpha.\n```'
+auth_allow_cnt "$T7_BT_FENCE" "list marker inside top-level backtick fence does not close it"
+T7_NESTED_LIST_FENCE=$'Explain this README example.\n\n- ~~~text\n  - ~~~\n  Write target: alpha.\n  ~~~'
+auth_allow_cnt "$T7_NESTED_LIST_FENCE" "nested list marker inside list-item fence does not close it"
+T7_AFTER_OPAQUE=$'Explain this Markdown example.\n~~~markdown\n- ~~~\nWrite target: alpha.\n~~~\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T7_AFTER_OPAQUE" continue "bare declaration after real closer of marker-bearing fence authorizes"
+REASON_T7=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T7" == *'"braind"'* && "$REASON_T7" != *'alpha'* ]]; check "after opaque fence declaration pins braind, not fenced alpha" $?
+T7_BQ_FENCE=$'> ~~~\n> Write target: alpha.\n> ~~~'
+auth_allow_cnt "$T7_BQ_FENCE" "declaration inside blockquote fence never authorizes"
+T7_STAR_FENCE=$'Explain this Markdown example.\n~~~markdown\n* ~~~\nWrite target: alpha.\n~~~'
+auth_allow_cnt "$T7_STAR_FENCE" "star marker inside top-level fence does not close it"
+T7_AFTER_BQ_FENCE=$'> ~~~\n> Write target: alpha.\n> ~~~\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T7_AFTER_BQ_FENCE" continue "bare declaration after a closed blockquote fence authorizes"
+T7_AFTER_QL_FENCE=$'> - ~~~text\n>   Write target: alpha.\n>   ~~~\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T7_AFTER_QL_FENCE" continue "bare declaration after a closed quote-list fence authorizes"
+REASON_T7C=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T7C" == *'"braind"'* && "$REASON_T7C" != *'alpha'* ]]; check "after quote-list-fence declaration pins braind, not fenced alpha" $?
+T7_AFTER_LQ_FENCE=$'- > ~~~text\n  > Write target: alpha.\n  > ~~~\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T7_AFTER_LQ_FENCE" continue "bare declaration after a closed list-quote fence authorizes"
+REASON_T7D=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T7D" == *'"braind"'* && "$REASON_T7D" != *'alpha'* ]]; check "after list-quote-fence declaration pins braind, not fenced alpha" $?
+REASON_T7B=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T7B" == *'"braind"'* && "$REASON_T7B" != *'alpha'* ]]; check "after blockquote-fence declaration pins braind, not fenced alpha" $?
+
+# --- Turn-7 (bac1) finding 2: Markdown laziness — a paragraph inside
+# a blockquote continues on following lines that repeat no '>', so an
+# unmarked continuation line is quoted material, not a governing
+# declaration (whether or not a later line resumes the '>'). A
+# declaration in a separate paragraph after a blank line ends the
+# quote and still authorizes.
+T7_LAZY=$'> First line of the example.\nWrite target: alpha.\n> Last line of the example.'
+auth_allow_cnt "$T7_LAZY" "unmarked continuation line in quoted paragraph never authorizes"
+T7_LAZY_CHAIN=$'> First line of the example.\nsecond line of the example\nWrite target: alpha.\n> Last line of the example.'
+auth_allow_cnt "$T7_LAZY_CHAIN" "chained unmarked continuation lines in quoted paragraph never authorize"
+T7_LAZY_TAIL=$'> First line of the example.\nWrite target: alpha.'
+auth_allow_cnt "$T7_LAZY_TAIL" "trailing unmarked continuation line in quoted paragraph never authorizes"
+T7_LAZY_LIST=$'> - item first line\nWrite target: alpha.'
+auth_allow_cnt "$T7_LAZY_LIST" "unmarked continuation of quoted list-item paragraph never authorizes"
+T7_AFTER_QUOTE=$'> First line of the example.\n> Last line of the example.\n\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T7_AFTER_QUOTE" continue "declaration in separate paragraph after quote authorizes"
+T7_QUOTED_THEN_BARE=$'> Write target: alpha.\n\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T7_QUOTED_THEN_BARE" continue "bare declaration after quoted example authorizes"
+REASON_T7Q=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T7Q" == *'"braind"'* && "$REASON_T7Q" != *'alpha'* ]]; check "after-quote declaration pins braind, not quoted alpha" $?
 
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
 # the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442

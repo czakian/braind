@@ -102,7 +102,13 @@
 #      quote/code context is preserved before sentence splitting
 #      (fences and inline code close only on a delimiter of the
 #      opening character and length — tilde fences, longer fences
-#      around shorter examples, multi-backtick spans)
+#      around shorter examples, multi-backtick spans; a fence
+#      whose enclosing container ends without a closer in it
+#      suppresses declaration authorization for the turn, and a
+#      quoted paragraph lazily absorbs bare continuation lines —
+#      a standalone "[x]" box or setext-looking line never ends
+#      it, only a blank line, heading, thematic break, or real
+#      list item does)
 #      and exactly one BrainName-valid token may follow, with only
 #      terminal "." or "!" afterward; quoted multi-sentence
 #      examples, suffix-bearing or unresolved-choice tokens,
@@ -905,22 +911,14 @@ def fence_run(line):
     return (s[0], j, s[j:], column, base, frames) if j >= 3 else None
 
 
-def closes_fence(line, fence):
-    """True iff line is the closing delimiter of fence
-    (char, opening length, opening frames), in the SAME container
-    the fence opened in — the fenced region is otherwise opaque.
-    The line is consumed through the opening frames only, in
-    order: a '>' frame must repeat its marker, a list frame is
-    plain indentation up to its content column. After those frames
-    the delimiter itself must follow within three columns, same
-    character, run at least as long, nothing but whitespace after.
-    A list/blockquote marker that was not an opening frame is
-    literal content ('- ~~~' inside a top-level fence closed it
-    early when the line was container-stripped afresh), and a
-    delimiter indented past three columns is content too. A line
-    that cannot be established as the closer leaves the fence
-    open; an unterminated fence quotes the rest of the turn."""
-    char, length, frames = fence
+def consume_frames(line, frames):
+    """Index just past the opening container frames, in order, or
+    None when the line cannot be inside that container at all: a
+    '>' frame must repeat its marker, a list frame is plain
+    indentation up to its content column. This is the ONE test of
+    container membership — closing a fence and detecting that its
+    container has ended are the same question asked of the same
+    frames, never of whatever prefixes a later line carries."""
     i, n = 0, len(line)
     for kind, col in frames:
         if kind == ">":
@@ -929,15 +927,37 @@ def closes_fence(line, fence):
                 j += 1
                 spaces += 1
             if j >= n or line[j] != ">":
-                return False
+                return None
             j += 1
             if j < n and line[j] == " ":
                 j += 1
             i = j
         elif col > i:
             if line[i:col].strip(" "):
-                return False
+                return None
             i = col
+    return i
+
+
+def closes_fence(line, fence):
+    """True iff line is the closing delimiter of fence
+    (char, opening length, opening frames), in the SAME container
+    the fence opened in — the fenced region is otherwise opaque.
+    The line is consumed through the opening frames only (see
+    consume_frames); after those frames the delimiter itself must
+    follow within three columns, same character, run at least as
+    long, nothing but whitespace after. A list/blockquote marker
+    that was not an opening frame is literal content ('- ~~~'
+    inside a top-level fence closed it early when the line was
+    container-stripped afresh), and a delimiter indented past
+    three columns is content too. A line that cannot be
+    established as the closer leaves the fence open; an
+    unterminated fence quotes the rest of the turn."""
+    char, length, frames = fence
+    i = consume_frames(line, frames)
+    if i is None:
+        return False
+    n = len(line)
     column = 0
     while i < n and line[i] in " \t":
         column += 4 if line[i] == "\t" else 1
@@ -952,24 +972,38 @@ def closes_fence(line, fence):
 
 HEADING_RE = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
 THEMATIC_RE = re.compile(r" {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
-SETEXT_RE = re.compile(r" {0,3}(?:=+|-+)[ \t]*$")
-LIST_START_RE = re.compile(r" {0,3}(?:[-*+]|\d{1,9}[.)]|\[[ xX]\])[ \t]+\S")
-
-
-def block_start(s):
-    """True iff s opens a non-paragraph block that cannot be (or
-    lazily continue) paragraph text: an ATX heading, a thematic
-    break, or a setext underline. Fences and quotes are recognized
-    by their own paths before this is consulted."""
-    return bool(HEADING_RE.match(s) or THEMATIC_RE.match(s)
-                or SETEXT_RE.match(s))
+LIST_START_RE = re.compile(
+    r" {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+\S|[ \t]*$)")
 
 
 def para_interrupt(line):
-    """True iff a bare line starts a new block instead of lazily
-    continuing the preceding paragraph: a block_start, or a
-    non-empty list item (a list interrupts a paragraph)."""
-    return block_start(line) or bool(LIST_START_RE.match(line))
+    """True iff a bare line UNAMBIGUOUSLY starts a new block instead
+    of lazily continuing the preceding (possibly quoted) paragraph:
+    an ATX heading, a thematic break, or a real list item. That is
+    the whole list. A standalone checklist box ("[x] ..." with no
+    bullet) is not a list in CommonMark, and a setext-looking line
+    ("===", "--") is paragraph continuation text — a thematic
+    "---" is caught above — so neither interrupts: classifying
+    either as an interrupt once ended blockquote tracking while the
+    lines that followed were still inside the quoted paragraph,
+    and its declaration selected a write destination. Fences and
+    quotes are recognized by their own paths before this is
+    consulted; anything else ambiguous resolves to continuation
+    (quoted), never to a bare declaration."""
+    return bool(HEADING_RE.match(line) or THEMATIC_RE.match(line)
+                or LIST_START_RE.match(line))
+
+
+def leaves_para_open(rest):
+    """True iff quoted content may leave a paragraph open that the
+    bare lines after it lazily continue. Only an ATX heading and a
+    thematic break unambiguously leave none open; every other
+    non-blank content — plain text, a list item's text, a
+    setext-looking line read as paragraph text ("> ===" opens a
+    paragraph the next bare line continues) — is treated as
+    leaving one open, so ambiguity resolves to quoted."""
+    return bool(rest.strip()) and not (
+        HEADING_RE.match(rest) or THEMATIC_RE.match(rest))
 
 
 def authorized_targets(text):
@@ -984,21 +1018,43 @@ def authorized_targets(text):
     # check once treated a four-space-indented ~~~ inside a fence
     # as its closer; and re-stripping containers line by line once
     # let a list/blockquote marker first appearing INSIDE a fence
-    # ("- ~~~") close it early. Quoted PARAGRAPHS quote onward too
+    # ("- ~~~") close it early. A fence also ENDS with its
+    # container: a line inside it that consume_frames cannot place
+    # in the opening frames (a blank or unmarked line inside a
+    # blockquote fence, an unindented line inside a list fence) is
+    # a container boundary. Keeping the fence open across it once
+    # missed the NEXT fence's opener and read that fence's literal
+    # "> ~~~" line as this fence's closer, exposing the example
+    # after it. The boundary's other side cannot be re-established
+    # here — a later line might be bare prose, a new fence's
+    # content, or a resumed quote — so the ambiguity resolves
+    # conservatively: no declaration in this turn authorizes at
+    # all (an acknowledged attach destination is unaffected; it
+    # never came from this text). Quoted PARAGRAPHS quote onward too
     # (quote_para): Markdown laziness continues a blockquote
     # paragraph on following lines that repeat no '>', so an
     # unmarked continuation line is quoted material whether or not
     # a later line resumes the '>' — dropping only the '>' lines
     # once let the middle line of a three-line quote authorize.
     # Laziness ends at a blank line (a separate paragraph after the
-    # quote is bare again), a fence, or a block that interrupts a
-    # paragraph; chain lines stay quoted while they continue it.
+    # quote is bare again), a fence, or a line that unambiguously
+    # interrupts a paragraph (para_interrupt: heading, thematic
+    # break, real list item — never a standalone "[x]" box or a
+    # setext-looking line, which CommonMark keeps inside the
+    # quoted paragraph); chain lines stay quoted while they
+    # continue it.
     kept, fence = [], None  # fence: (char, opening length, frames)
     quote_para = False  # last quoted block was a paragraph, unbroken
     for line in text.split("\n"):
         if fence is not None:
             if closes_fence(line, fence):
                 fence, quote_para = None, False
+                continue
+            if fence[2] and consume_frames(line, fence[2]) is None:
+                # The fence's container ended without a closer in
+                # it: what follows cannot be classified, so no
+                # declaration in this turn is a write instruction.
+                return set()
             continue
         run = fence_run(line)
         if run is not None:
@@ -1020,7 +1076,7 @@ def authorized_targets(text):
             # Quoted material. The paragraph it leaves open (if its
             # innermost content is paragraph text) lazily absorbs
             # the bare lines that follow it.
-            quote_para = bool(rest.strip()) and not block_start(rest)
+            quote_para = leaves_para_open(rest)
             continue
         if quote_para and not para_interrupt(line):
             continue  # lazy continuation of the quoted paragraph

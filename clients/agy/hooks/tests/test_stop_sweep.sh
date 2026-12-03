@@ -39,8 +39,11 @@
 #    GOVERNING turn only — one complete unquoted declaration
 #    (quote/code context preserved before sentence splitting:
 #    a fence closes only in the container it opened in, markers
-#    first appearing inside it are literal content, and a quoted
-#    paragraph continues lazily on unmarked continuation lines;
+#    first appearing inside it are literal content, a fence whose
+#    container ends without a closer in it suppresses declaration
+#    authorization for the turn, and a quoted paragraph continues
+#    lazily on unmarked continuation lines — a standalone "[x]"
+#    box or setext-looking line never ends it;
 #    exactly one BrainName-valid token, only terminal . or !
 #    afterward) — with quoted multi-sentence/code examples,
 #    suffix-bearing or unresolved-choice tokens, questions,
@@ -1273,6 +1276,59 @@ T7_QUOTED_THEN_BARE=$'> Write target: alpha.\n\nWrite target: braind. fix the ho
 auth_case "$T7_QUOTED_THEN_BARE" continue "bare declaration after quoted example authorizes"
 REASON_T7Q=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
 [[ "$REASON_T7Q" == *'"braind"'* && "$REASON_T7Q" != *'alpha'* ]]; check "after-quote declaration pins braind, not quoted alpha" $?
+
+# --- Turn-8 (bac1) finding 1: a fence opened inside a blockquote
+# ends with its container. Keeping it open across the blank line that
+# ended the quote once missed the second fence's opener, treated the
+# literal "> ~~~" inside it as the FIRST fence's closer, and let the
+# code example's declaration select alpha. A line inside a fence
+# that cannot be consumed through the fence's opening frames is a
+# container boundary this parser cannot re-establish, so
+# declaration-based authorization is suppressed for the whole turn
+# (exact allow, no counter). Two fences that each close in their own
+# container, or a list fence whose blank code line stays inside it,
+# leave a genuine declaration after the real closers eligible.
+T8_TWO_FENCE=$'> ~~~text\n> Earlier example.\n\n~~~markdown\n> ~~~\nWrite target: alpha.\n~~~'
+auth_allow_cnt "$T8_TWO_FENCE" "second fence example after blockquote fence ended with its container never authorizes"
+T8_TWO_FENCE_NOBLANK=$'> ~~~text\n> Earlier example.\n~~~markdown\n> ~~~\nWrite target: alpha.\n~~~'
+auth_allow_cnt "$T8_TWO_FENCE_NOBLANK" "unmarked line inside blockquote fence is a container boundary that suppresses declaration authorization"
+T8_TWO_FENCE_BT=$'> ```text\n> Earlier example.\n\n```markdown\n> ```\nWrite target: alpha.\n```'
+auth_allow_cnt "$T8_TWO_FENCE_BT" "second backtick-fence example after blockquote fence ended never authorizes"
+T8_LIST_FENCE_UNINDENTED=$'- ~~~text\nWrite target: alpha.\n  ~~~'
+auth_allow_cnt "$T8_LIST_FENCE_UNINDENTED" "unindented line inside list fence is a container boundary that suppresses declaration authorization"
+T8_QUOTE_FENCE_THEN_BARE=$'> ~~~text\n> Earlier example.\n\nWrite target: alpha.'
+auth_allow_cnt "$T8_QUOTE_FENCE_THEN_BARE" "declaration after a blockquote fence whose container ended without a closer never authorizes"
+T8_TWO_FENCE_CLOSED=$'> ~~~text\n> Earlier example.\n> ~~~\n\n~~~markdown\nWrite target: alpha.\n~~~\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T8_TWO_FENCE_CLOSED" continue "bare declaration after two fences each closed in their own container authorizes"
+REASON_T8=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T8" == *'"braind"'* && "$REASON_T8" != *'alpha'* ]]; check "after two closed fences declaration pins braind, not fenced alpha" $?
+T8_LIST_FENCE_BLANK=$'- ~~~text\n  first example line\n\n  Write target: alpha.\n  ~~~\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T8_LIST_FENCE_BLANK" continue "bare declaration after list fence with a blank code line authorizes"
+REASON_T8B=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T8B" == *'"braind"'* && "$REASON_T8B" != *'alpha'* ]]; check "after blank-containing list fence declaration pins braind, not fenced alpha" $?
+
+# --- Turn-8 (bac1) finding 2: a standalone checklist box and a
+# setext-looking line are paragraph continuation text, not blocks
+# that end a blockquote. Treating "[x]" as a list marker and "==="
+# as a paragraph interrupt once ended quote tracking while the
+# declaration was still inside the quoted paragraph (CommonMark
+# keeps all three lines in one blockquote paragraph). A blank line
+# still ends the quote, and an ATX heading still interrupts it, so a
+# genuine declaration after either remains eligible.
+T8_CHECKLIST=$'> Copied from the project checklist.\n[x] Reviewed the draft.\nWrite target: alpha.'
+auth_allow_cnt "$T8_CHECKLIST" "standalone checklist line does not end quoted paragraph before declaration"
+T8_CHECKLIST_OPEN=$'> Copied from the project checklist.\n[ ] Review the draft.\nWrite target: alpha.'
+auth_allow_cnt "$T8_CHECKLIST_OPEN" "standalone unchecked checklist line does not end quoted paragraph"
+T8_SETEXT_LAZY=$'> Copied from the project checklist.\n===\nWrite target: alpha.'
+auth_allow_cnt "$T8_SETEXT_LAZY" "unmarked setext-looking line does not end quoted paragraph before declaration"
+T8_SETEXT_FIRST=$'> ===\nWrite target: alpha.'
+auth_allow_cnt "$T8_SETEXT_FIRST" "quoted setext-looking first line leaves a paragraph the declaration lazily continues"
+T8_DASHES_LAZY=$'> Copied from the project checklist.\n--\nWrite target: alpha.'
+auth_allow_cnt "$T8_DASHES_LAZY" "two-dash line is paragraph continuation, not an interrupt of the quoted paragraph"
+T8_AFTER_CHECKLIST_QUOTE=$'> Copied from the project checklist.\n> [x] Reviewed the draft.\n\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T8_AFTER_CHECKLIST_QUOTE" continue "declaration after blank line ends quoted checklist authorizes"
+T8_AFTER_HEADING=$'> Copied example line.\n# Notes\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T8_AFTER_HEADING" continue "declaration after an ATX heading ends the quote authorizes"
 
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
 # the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442

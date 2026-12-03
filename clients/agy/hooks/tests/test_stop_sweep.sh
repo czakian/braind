@@ -40,8 +40,17 @@
 #    (quote/code context preserved before sentence splitting:
 #    a fence closes only in the container it opened in, markers
 #    first appearing inside it are literal content, a fence
-#    indented 4+ columns is code not a fence, raw HTML blocks
-#    (<pre>...) are quoted, a fence whose container ends without
+#    indented 4+ columns is code not a fence, established
+#    top-level raw HTML blocks (<pre>..., comments to "-->",
+#    block-tag blocks) are quoted while raw HTML in any other
+#    context (inline-tag line, container-nested, mid-line) is
+#    indeterminate and allows — binding requires an unambiguous
+#    plain declaration; indented code is measured in visual
+#    columns (space+tab = 4); format labels, result-as-format
+#    requests and make-phrased write prohibitions restrict; an
+#    unparseable serialized MCP call is ambiguous (not a
+#    recognized unrelated call) and no earlier binding survives
+#    it; a fence whose container ends without
 #    a closer in it makes the parse indeterminate and the whole
 #    turn allows (even against an acked attach), and a quoted
 #    paragraph continues lazily on unmarked continuation lines —
@@ -1498,6 +1507,170 @@ CNT_BEFORE=$(cnt_lines)
 run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_DUPARGS")"
 expect_allow "4484 F5: duplicate member in serialized tool arguments never establishes scope/binding"
 [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 F5 duplicate-args case appended no counter" $?
+
+# --- 4484 turn-2 finding 1: a closed INLINE HTML element on its own
+# line is paragraph content in CommonMark, not an HTML block. The
+# generic-block treatment discarded the genuine declaration after
+# it, erasing its conflict with a different acked attach binding
+# (and, with a matching binding, let the ack stand on a parse that
+# never established the declaration was bare). Destination binding
+# requires an UNAMBIGUOUS plain declaration: unsupported HTML
+# context is indeterminate, so the whole turn allows before any
+# counter IO, whichever destination the ack names.
+T2F1_INLINE=$'Press this key.\n<kbd>Enter</kbd>\nWrite target: project-docs.'
+mktp "$TP_T3" "$T2F1_INLINE" attach:team-notes:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$T2F1_INLINE" "$TP_T3")"
+expect_allow "4484 t2 F1: inline-HTML line cannot hide a conflicting genuine declaration from the acked attach"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t2 F1 conflict case appended no counter" $?
+T2F1_INLINE_MATCH=$'Press this key.\n<span>Enter</span>\nWrite target: braind. fix the hooks and note the gotcha'
+mktp "$TP_T3" "$T2F1_INLINE_MATCH" attach:braind:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$T2F1_INLINE_MATCH" "$TP_T3")"
+expect_allow "4484 t2 F1: inline-HTML context is indeterminate even when declaration and ack agree"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t2 F1 matching case appended no counter" $?
+# Positive control: inline HTML INSIDE a prose line obscures no
+# block structure — the plain declaration after it still binds.
+T2F1_INLINE_PROSE=$'Press <kbd>Enter</kbd> to continue.\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T2F1_INLINE_PROSE" continue "4484 t2 F1: plain declaration after inline HTML inside a prose line authorizes"
+
+# --- 4484 turn-2 finding 2: hidden and preformatted examples in
+# contexts the block parser does not establish still supplied
+# destinations: a multiline HTML comment (which runs to "-->",
+# across any blank lines, not to the next blank), a <pre> example
+# inside a list item (raw HTML in a container is unsupported
+# context: indeterminate), and an indented code block whose
+# indent is a space followed by a tab (four columns once tabs
+# advance to the next multiple of four, not literal "    "/"\t").
+T2F2_COMMENT=$'Review this draft.\n<!--\n\nWrite target: project-docs.\n-->'
+auth_allow_cnt "$T2F2_COMMENT" "4484 t2 F2: declaration inside a multiline HTML comment never authorizes"
+T2F2_LIST_PRE=$'Explain this example.\n- <pre>\n  Write target: project-docs.\n  </pre>'
+auth_allow_cnt "$T2F2_LIST_PRE" "4484 t2 F2: declaration inside a list-item <pre> example never authorizes"
+T2F2_OLIST_PRE=$'Explain this example.\n1. <pre>\n   Write target: project-docs.\n   </pre>'
+auth_allow_cnt "$T2F2_OLIST_PRE" "4484 t2 F2: declaration inside an ordered-list <pre> example never authorizes"
+T2F2_SPACETAB=$'Explain this example.\n\n \tWrite target: project-docs.'
+auth_allow_cnt "$T2F2_SPACETAB" "4484 t2 F2: space-then-tab indented code declaration never authorizes"
+T2F2_2SPACETAB=$'Explain this example.\n\n  \tWrite target: project-docs.'
+auth_allow_cnt "$T2F2_2SPACETAB" "4484 t2 F2: two-spaces-then-tab indented code declaration never authorizes"
+# Same rule, unenumerated contexts: raw HTML nested in other
+# containers or opened mid-line is likewise unestablished.
+T2F2_LIST_DIV=$'Explain this example.\n- <div>\n  Write target: project-docs.\n  </div>'
+auth_allow_cnt "$T2F2_LIST_DIV" "4484 t2 F2: declaration inside a list-item <div> example never authorizes"
+T2F2_LIST_COMMENT=$'Explain this example.\n- <!--\n  Write target: project-docs.\n  -->'
+auth_allow_cnt "$T2F2_LIST_COMMENT" "4484 t2 F2: declaration inside a list-item HTML comment never authorizes"
+T2F2_MIDLINE_PRE=$'Explain the <pre> element.\nWrite target: project-docs.'
+auth_allow_cnt "$T2F2_MIDLINE_PRE" "4484 t2 F2: mid-line raw-text opener makes the turn indeterminate"
+# Positive control: an established top-level comment ends at its
+# "-->"; the plain declaration after it binds, pinning the bare
+# name and never the hidden one.
+T2F2_AFTER_COMMENT=$'Review this draft.\n<!--\nWrite target: project-docs.\n-->\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T2F2_AFTER_COMMENT" continue "4484 t2 F2: bare declaration after a closed HTML comment authorizes"
+REASON_T2F2=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T2F2" == *'"braind"'* && "$REASON_T2F2" != *'project-docs'* ]]; check "4484 t2 F2 after-comment declaration pins braind, not hidden project-docs" $?
+
+# --- 4484 turn-2 finding 3: explicit output-format labels,
+# result-as-format requests, and write prohibitions phrased with
+# "make" restrict like every other RESTRICTED form — in the
+# governing turn and sticky from an earlier explicit turn, each
+# with an otherwise eligible acked destination, no counter.
+for PROMPT in "Output format: JSON." \
+              "Return the result as JSON." \
+              "Do not make any writes." \
+              "Response format: YAML." \
+              "Return the answer in XML." \
+              "Never make any writes." \
+              "Format: JSON." \
+              "Output format = JSON." \
+              "Give the output as YAML." \
+              "Don't make writes."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "4484 t2 F3 restricted current turn allows: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t2 F3 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "4484 t2 F3 earlier turn stays sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t2 F3 sticky turn appended no counter: $PROMPT" $?
+done
+mktp "$TP_RESTR" "Discuss the output format, make any writes the fix needs, and return a summary." attach:braind:OK
+run_hook "$(pay_in "$BRAINCWD" "Discuss the output format, make any writes the fix needs, and return a summary." "$TP_RESTR")"
+expect_continue "4484 t2 F3: format/writes discussion without a label or prohibition continues"
+
+# --- 4484 turn-2 finding 4: an unparseable serialized MCP call is
+# NOT a recognized unrelated call. With duplicate members in the
+# serialized args the call's effect (a detach?) cannot be
+# established, so a previously acked binding does not survive it:
+# exact allow on the ambiguous transcript, acked result or not,
+# and no counter append. A serialized call that parses cleanly
+# and names another server IS recognized-unrelated and leaves
+# the binding untouched.
+TP_T2AMB="$TMPH/tp-t2amb.jsonl"
+TP_T2AMB_UNACKED="$TMPH/tp-t2amb-unacked.jsonl"
+TP_T2AMB_BADJSON="$TMPH/tp-t2amb-badjson.jsonl"
+TP_T2AMB_ARRAY="$TMPH/tp-t2amb-array.jsonl"
+TP_T2OTHER="$TMPH/tp-t2other.jsonl"
+python3 - "$TP_T2AMB" "$TP_T2AMB_UNACKED" "$TP_T2AMB_BADJSON" "$TP_T2AMB_ARRAY" "$TP_T2OTHER" "$BENIGN" <<'PY'
+import json, sys
+amb_out, unacked_out, badjson_out, array_out, other_out, prompt = \
+    sys.argv[1:7]
+ack = json.dumps({"attached": ["braind"], "write": "braind"})
+detach_ack = json.dumps({"attached": [], "write": None})
+meta = "Created At: 2026-11-27T00:00:00Z\n"
+def recs(second_args, second_result):
+    out = [
+        {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+         "status": "DONE",
+         "content": "<USER_REQUEST>\n" + prompt + "\n</USER_REQUEST>"},
+        {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+         "status": "DONE", "content": "",
+         "tool_calls": [{"name": "call_mcp_tool", "args": {
+             "ServerName": "brains", "ToolName": "attach",
+             "Arguments": {"brains": ["braind"], "write": "braind"}}}]},
+        {"step_index": 2, "source": "MODEL", "type": "GENERIC",
+         "status": "DONE", "content": meta + ack},
+        {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE",
+         "status": "DONE", "content": "",
+         "tool_calls": [{"name": "call_mcp_tool", "args": second_args}]},
+    ]
+    if second_result is not None:
+        out.append({"step_index": 4, "source": "MODEL", "type": "GENERIC",
+                    "status": "DONE", "content": meta + second_result})
+    out.append({"step_index": 5, "source": "MODEL",
+                "type": "PLANNER_RESPONSE", "status": "DONE",
+                "content": "done"})
+    return "\n".join(json.dumps(r) for r in out) + "\n"
+dup_args = ('{"ServerName":"brains","ToolName":"attach",'
+            '"ToolName":"detach","Arguments":{"brains":["braind"]}}')
+open(amb_out, "w").write(recs(dup_args, detach_ack))
+open(unacked_out, "w").write(recs(dup_args, None))
+open(badjson_out, "w").write(recs('{"ServerName":"brains",', detach_ack))
+open(array_out, "w").write(recs('["brains","detach"]', detach_ack))
+open(other_out, "w").write(recs(
+    json.dumps({"ServerName": "other", "ToolName": "detach",
+                "Arguments": {}}), detach_ack))
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T2AMB")"
+expect_allow "4484 t2 F4: ambiguous serialized MCP call voids the earlier acked binding"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t2 F4 ambiguous-call case appended no counter" $?
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T2AMB_UNACKED")"
+expect_allow "4484 t2 F4: unacked ambiguous serialized MCP call voids the earlier acked binding"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t2 F4 unacked ambiguous-call case appended no counter" $?
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T2AMB_BADJSON")"
+expect_allow "4484 t2 F4: syntactically invalid serialized MCP args void the earlier acked binding"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t2 F4 invalid-JSON args case appended no counter" $?
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T2AMB_ARRAY")"
+expect_allow "4484 t2 F4: non-object serialized MCP args void the earlier acked binding"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t2 F4 array args case appended no counter" $?
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T2OTHER")"
+expect_continue "4484 t2 F4: clean serialized call naming another server leaves the binding"
+REASON_T2F4=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T2F4" == *'"braind"'* ]]; check "4484 t2 F4 surviving binding pins braind" $?
 
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
 # the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442

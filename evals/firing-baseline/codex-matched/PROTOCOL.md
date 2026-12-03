@@ -373,6 +373,49 @@ owner/Analyst and is untouched by this amendment.
    validated outside the live `~/.codex` tree before any
    directory is created or removed.
 
+## Amendment 8 (2026-12-03, review codex-20261127-182803-4139 turn 8, before any AFTER arm)
+
+Runner mechanics only: no frozen prompt, fixture, task, margin,
+verdict, sample rule or count changed, and no model arm reran. The
+live-revert comparator question remains OPEN for the
+owner/Analyst and is untouched by this amendment.
+
+1. **Recovery re-verifies provenance; the manifest must
+   describe its rows.** A recovered attempt record must carry
+   exactly one row per declared task id (missing, duplicate or
+   unexpected rows refuse before any retry launches), and
+   per-row pin/fingerprint stamps must agree with the record's
+   own claims. Recovery returns the cohort's pin + fingerprint
+   provenance with its rows, and before publication the
+   manifest's pin/fingerprint are verified against every
+   selected binding observation — including when no earlier
+   `results.json` exists — so an unpinned cohort can no longer
+   be certified as pin-verified by a later pinned retry whose
+   rows were all rejected.
+2. **Invalid contenders are removed before collisions are
+   resolved.** When incoming rows claim the same thread or
+   rollout file, individually invalid rows are rejected first
+   and the remaining verified rows are re-clustered on the
+   claims they share with each other; a malformed bridge row
+   can no longer connect two independently verified failures
+   into one ambiguous cluster and erase both.
+3. **Manifest and frozen scanner count the same roots.**
+   Rollout discovery and validation accept only names the
+   frozen scanner reads (`.jsonl`, `.jsonl.zst`). On the
+   manifest path the staged copies are validated once more
+   before the view digest is taken and copies failing that
+   final staged validation are excluded from the view, so
+   eligibility in the manifest is computed from the same
+   staged copies that get published; the eligible primary
+   roots the scanner finds in the view are then verified
+   against the selection before publication.
+4. **Compressed rollouts get the same ownership checks.**
+   Ownership reads rollouts through the frozen probe's own
+   line reader — the reader eligibility uses — so a
+   `.jsonl.zst` rollout's recorded prompt and workspace are
+   checked exactly as plain JSONL; compression alone no
+   longer makes a rollout ownership-neutral.
+
 ## Metrics (per arm)
 
 Repo probe over the arm's selected rollouts (`HOME=<scratch

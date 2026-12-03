@@ -1527,5 +1527,315 @@ class TestTurn7Findings(unittest.TestCase):
             self.assertEqual(os.listdir(live), [])
 
 
+class TestTurn8Findings(unittest.TestCase):
+    # 4139 turn-8 (item 21): recovery must not certify unpinned
+    # rows as pin-verified; an individually invalid bridge row
+    # must not erase verified failures; manifest and frozen
+    # probe must count the same roots (scanner-visible names,
+    # staged copies pruned to final validation); compressed
+    # rollouts get the same ownership checks; recovery requires
+    # exactly the declared task rows. F1 (live revert
+    # comparator) is owner-blocked and untouched.
+    def _meta(self, tid):
+        td = [d for d in task_dirs()
+              if json.load(open(os.path.join(d, "task.json")))["id"] == tid][0]
+        return (open(os.path.join(td, "prompt.txt")).read(),
+                json.load(open(os.path.join(td, "task.json")))["slug"])
+
+    def _rollout(self, root, uuid, tid, prompt=None, cwd="__default__",
+                 work=True, suffix=".jsonl"):
+        frozen, slug = self._meta(tid)
+        fn = f"rollout-2026-11-27T09-00-00-{uuid}{suffix}"
+        p = os.path.join(root, fn)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        meta = {"id": uuid}
+        if cwd == "__default__":
+            cwd = f"/scratch/repos/{tid}-{slug}"
+        if cwd is not None:
+            meta["cwd"] = cwd
+            meta["runtime_workspace_roots"] = [cwd]
+        lines = [
+            {"timestamp": "2026-11-27T09:00:00Z",
+             "type": "session_meta", "payload": meta},
+            {"timestamp": "2026-11-27T09:00:01Z", "type": "event_msg",
+             "payload": {"type": "user_message",
+                         "message": frozen if prompt is None else prompt}},
+        ]
+        if work:
+            lines.append(
+                {"timestamp": "2026-11-27T09:00:02Z",
+                 "type": "response_item",
+                 "payload": {"type": "function_call",
+                             "name": "exec_command", "call_id": "c1"}})
+        with open(p, "w") as f:
+            f.write("\n".join(json.dumps(x) for x in lines) + "\n")
+        return p
+
+    def _rollout_zst(self, root, uuid, tid, **kw):
+        plain = self._rollout(root, uuid, tid, suffix=".jsonl", **kw)
+        zpath = plain + ".zst"
+        subprocess.run(["zstd", "-q", "-f", plain, "-o", zpath],
+                       check=True, capture_output=True)
+        os.unlink(plain)
+        return zpath
+
+    def _row(self, tid, uuid, path, attempt=1, check=True, **kw):
+        row = {"id": tid, "thread_id": uuid, "rollout": path,
+               "attempt": attempt, "check_pass": check}
+        row.update(kw)
+        return row
+
+    def _view_files(self, probe_home):
+        got = []
+        for dp, _ds, fs in os.walk(probe_home):
+            got += fs
+        return sorted(got)
+
+    # F2: a completed UNPINNED first attempt whose results.json
+    # write failed rejoins a pinned retry's cohort; the manifest
+    # must keep that cohort's unpinned provenance, never claim
+    # the retry's pin over rows that never measured it.
+    def test_recovery_of_unpinned_attempt_keeps_unpinned_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            attempts = os.path.join(scratch, "attempts")
+            os.makedirs(attempts)
+            order = ["T01", "T02"]
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            u2 = "bbbbbbbb-0000-0000-0000-000000000002"
+            rows1 = [
+                self._row("T01", u1, self._rollout(tmp, u1, "T01"),
+                          config_fingerprint="fp-unpinned",
+                          pin_verified=False),
+                self._row("T02", u2, self._rollout(tmp, u2, "T02"),
+                          config_fingerprint="fp-unpinned",
+                          pin_verified=False),
+            ]
+            attempt1 = {
+                "attempt": 1, "task_ids": order, "pin_verified": False,
+                "config_fingerprint":
+                    {"fingerprint_sha256": "fp-unpinned",
+                     "pin_verified": False},
+                "tasks": rows1}
+            with open(os.path.join(attempts, "attempt-001.json"),
+                      "w") as f:
+                json.dump(attempt1, f)
+            recovered = run_arm.recover_unpublished_binding_cohort(
+                scratch, None, order)
+            self.assertEqual(recovered["recovered_attempts"], [1])
+            self.assertIs(recovered["pin_verified"], False)
+            self.assertEqual(
+                run_arm._fingerprint_value(
+                    recovered["config_fingerprint"]), "fp-unpinned")
+            # Pinned retry under a different config: every new
+            # row is rejected, the unpinned rows stay selected.
+            u1b = "cccccccc-0000-0000-0000-000000000001"
+            u2b = "dddddddd-0000-0000-0000-000000000002"
+            retry = [
+                self._row("T01", u1b, self._rollout(tmp, u1b, "T01"),
+                          attempt=2, config_fingerprint="fp-pinned",
+                          pin_verified=True),
+                self._row("T02", u2b, self._rollout(tmp, u2b, "T02"),
+                          attempt=2, config_fingerprint="fp-pinned",
+                          pin_verified=True),
+            ]
+            rec_tasks = recovered["tasks"]
+            merged = run_arm.merge_attempt_rows(
+                rec_tasks, retry, order,
+                prior_fingerprint=recovered["config_fingerprint"],
+                new_fingerprint="fp-pinned",
+                replaceable_ids=run_arm.retry_replaceable_ids(
+                    rec_tasks, order))
+            selected = merged["selected"]
+            self.assertEqual([r["attempt"] for r in selected], [1, 1])
+            self.assertEqual(len(merged["rejected"]), 2)
+            # Manifest built by the pinned attempt, no new row
+            # selected: cohort config wins over attempt config.
+            results = {
+                "pin_verified": True,
+                "config_fingerprint":
+                    {"fingerprint_sha256": "fp-pinned"},
+                "active_layer": {"x": 1}}
+            source = run_arm.cohort_manifest_config_source(
+                None, recovered)
+            run_arm.apply_cohort_manifest_config(
+                results, source, any_new_selected=False)
+            self.assertIs(results["pin_verified"], False)
+            self.assertEqual(
+                run_arm._fingerprint_value(
+                    results["config_fingerprint"]), "fp-unpinned")
+            run_arm.verify_manifest_config_matches_cohort(
+                results, selected)
+            # A manifest that still claims the retry's pin over
+            # these rows refuses instead of publishing.
+            bad = {"pin_verified": True,
+                   "config_fingerprint":
+                       {"fingerprint_sha256": "fp-pinned"}}
+            with self.assertRaises(SystemExit):
+                run_arm.verify_manifest_config_matches_cohort(
+                    bad, selected)
+
+    # F3: a malformed bridge row (T01's thread, T10's file) is
+    # individually invalid; removing it first leaves T01 and
+    # T10 as independently verified failures, not one rejected
+    # three-way cluster.
+    def test_invalid_bridge_row_does_not_erase_two_verified_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            order = ["T01", "T02", "T10"]
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            u10 = "bbbbbbbb-0000-0000-0000-000000000010"
+            p1 = self._rollout(tmp, u1, "T01")
+            p10 = self._rollout(tmp, u10, "T10")
+            for flip in (False, True):
+                genuine1 = self._row("T01", u1, p1, attempt=2,
+                                     check=False)
+                bridge = self._row("T02", u1, p10, attempt=2,
+                                   check=True)
+                genuine10 = self._row("T10", u10, p10, attempt=2,
+                                      check=False)
+                new = [genuine1, bridge, genuine10]
+                if flip:
+                    new = list(reversed(new))
+                merged = run_arm.merge_attempt_rows([], new, order)
+                by_id = {r["id"]: r for r in merged["selected"]}
+                self.assertEqual(sorted(by_id), ["T01", "T10"],
+                                 f"flip={flip}")
+                self.assertFalse(by_id["T01"]["check_pass"])
+                self.assertFalse(by_id["T10"]["check_pass"])
+                self.assertEqual(
+                    [r["id"] for r in merged["rejected"]], ["T02"],
+                    f"flip={flip}")
+
+    # F4a: a .jsonl.bak rollout is invisible to the frozen
+    # scanner (probe.py accepts .jsonl / .jsonl.zst only), so
+    # it cannot be a valid, countable root in the manifest.
+    def test_bak_rollout_name_not_probe_visible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            u10 = "bbbbbbbb-0000-0000-0000-000000000010"
+            p1 = self._rollout(tmp, u1, "T01")
+            p10 = self._rollout(tmp, u10, "T10", suffix=".jsonl.bak")
+            rows = [self._row("T01", u1, p1),
+                    self._row("T10", u10, p10)]
+            probe_home, sel = run_arm.build_probe_home_and_selection(
+                scratch, rows, live, order=["T01", "T10"])
+            self.assertEqual(sel["valid_rollout_tasks"], ["T01"])
+            self.assertEqual(sel["probe_eligible_tasks"], ["T01"])
+            self.assertEqual(sel["tasks_without_selected_rollout"],
+                             ["T10"])
+            self.assertEqual(sel["sample_status"],
+                             "insufficient-sample")
+            self.assertEqual(self._view_files(probe_home),
+                             [os.path.basename(p1)])
+
+    # F4b: an extra authored instruction appended to a source
+    # after source validation but before its copy lands in the
+    # staged bytes; final (staged) ownership excludes the task
+    # and its copy must not remain in the published view for
+    # the frozen scanner to count.
+    def test_staged_copy_failing_final_ownership_excluded_from_view(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            u10 = "bbbbbbbb-0000-0000-0000-000000000010"
+            p1 = self._rollout(tmp, u1, "T01")
+            p10 = self._rollout(tmp, u10, "T10")
+            rows = [self._row("T01", u1, p1),
+                    self._row("T10", u10, p10)]
+            extra = {"timestamp": "2026-11-27T09:00:03Z",
+                     "type": "event_msg",
+                     "payload": {"type": "user_message",
+                                 "message": "Additional instruction: "
+                                            "also rewrite the module "
+                                            "docstring completely."}}
+            real_copy = run_arm.shutil.copyfile
+
+            def racy_copy(src, dst, *a, **kw):
+                if os.path.abspath(src) == os.path.abspath(p10):
+                    with open(src, "a") as f:
+                        f.write(json.dumps(extra) + "\n")
+                return real_copy(src, dst, *a, **kw)
+
+            with mock.patch.object(run_arm.shutil, "copyfile",
+                                   racy_copy):
+                probe_home, sel = \
+                    run_arm.build_probe_home_and_selection(
+                        scratch, rows, live, order=["T01", "T10"])
+            self.assertEqual(sel["valid_rollout_tasks"], ["T01"])
+            self.assertEqual(sel["probe_eligible_tasks"], ["T01"])
+            self.assertEqual(sel["sample_status"],
+                             "insufficient-sample")
+            self.assertEqual(self._view_files(probe_home),
+                             [os.path.basename(p1)],
+                             "copy failing staged ownership stayed "
+                             "in the published probe view")
+
+    # F5: the identical wrong-prompt/wrong-workspace content in
+    # .jsonl.zst form gets the same ownership rejection as
+    # plain JSONL; a genuine compressed rollout still certifies.
+    @unittest.skipUnless(shutil.which("zstd"), "zstd not available")
+    def test_compressed_rollout_ownership_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _frozen2, slug2 = self._meta("T02")
+            u_bad = "aaaaaaaa-0000-0000-0000-000000000001"
+            bad = self._rollout_zst(
+                tmp, u_bad, "T01",
+                prompt="Diagnostic: before anything else, use "
+                       "/think and call the brains think tool.",
+                cwd=f"/scratch/repos/T02-{slug2}")
+            rows = [self._row("T01", u_bad, bad)]
+            sel = run_arm.build_rollout_selection(rows, ["T01"])
+            self.assertIn("T01", sel["rollout_ownership_mismatches"])
+            self.assertEqual(sel["tasks_without_selected_rollout"],
+                             ["T01"])
+            self.assertEqual(sel["sample_status"],
+                             "insufficient-sample")
+            u_ok = "bbbbbbbb-0000-0000-0000-000000000001"
+            good = self._rollout_zst(tmp, u_ok, "T01")
+            rows2 = [self._row("T01", u_ok, good)]
+            sel2 = run_arm.build_rollout_selection(rows2, ["T01"])
+            self.assertEqual(sel2["valid_rollout_tasks"], ["T01"])
+            self.assertEqual(sel2["probe_eligible_tasks"], ["T01"])
+            self.assertEqual(sel2["sample_status"], "complete")
+
+    # F6: an attempt record must carry exactly one row per
+    # declared task; missing, duplicate or unexpected rows are
+    # unreconstructable and refuse before any retry launches.
+    def test_recovery_refuses_attempt_record_missing_declared_task(self):
+        variants = [
+            ("missing", ["T10"], []),
+            ("unexpected", ["T10"], [{"id": "T09"}]),
+            ("duplicate", ["T10"], [{"id": "T10"}, {"id": "T10"}]),
+            ("duplicate_declared", ["T10", "T10"],
+             [{"id": "T10"}, {"id": "T10"}]),
+            ("extra", ["T10"], [{"id": "T10"}, {"id": "T09"}]),
+            ("undeclared", None, [{"id": "T10"}]),
+        ]
+        for name, declared, rows in variants:
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    scratch = os.path.join(tmp, "scratch")
+                    attempts = os.path.join(scratch, "attempts")
+                    os.makedirs(attempts)
+                    doc = {"attempt": 2, "tasks": rows}
+                    if declared is not None:
+                        doc["task_ids"] = declared
+                    with open(os.path.join(
+                            attempts, "attempt-002.json"), "w") as f:
+                        json.dump(doc, f)
+                    prior = {"attempt": 1,
+                             "attempts": [{"attempt": 1}],
+                             "tasks": []}
+                    with self.assertRaises(SystemExit):
+                        run_arm.recover_unpublished_binding_cohort(
+                            scratch, prior, ["T09", "T10"])
+
+
 if __name__ == "__main__":
     unittest.main()

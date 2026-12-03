@@ -217,7 +217,21 @@
 #      envelope id, exact source, delivery_visible, target kind)
 #      validates or is indeterminate; an explicit transcript is
 #      never substituted (discovery needs exactly one match);
-#      and delivered state is terminal under accepted replays. A
+#      and delivered state is terminal under accepted replays.
+#      Review 4370 t3: evaluation is a function of the record
+#      SET — forward delivery references join the grounding walk
+#      so cycles close in either arrival order; runs already
+#      holding a delivery when a newer start opens are
+#      superseded (their delayed first confirmation is
+#      historical); receiver bindings from starts and ownerless
+#      delivery identities reconcile with confirmations; drains
+#      re-resolve against all queues at the end (explicit or
+#      recovered item alike); every supplied start alias, steer
+#      prompt location, snapshot and drain target validates
+#      before any fallback; every restriction-clearing record
+#      joins the parent grounding, anonymous records under a
+#      synthetic node; and a first acceptance arriving after
+#      its delivery lands on the proven receiver. A
 #      repeated start confirmation never clears
 #      that run's later steers; a recognized user event (by
 #      payload_type) with a malformed non-object payload, and a
@@ -488,9 +502,28 @@ mat_runs = {}  # materialization identity key -> receiver run of
 # causation) or replaying one record under a second receiver —
 # on EITHER outcome branch — is one conflicting receiver.
 mat_sightings = []  # (candidate ids, record id, outcome kind,
-# receiver) per materialization (4370 #1/#3): receiver consistency
-# is revalidated at transcript end, so an owner that arrives only
-# after both sightings still unifies their canonical identity.
+# receiver, delivery ids) per materialization (4370 #1/#3):
+# receiver consistency is revalidated at transcript end, so an
+# owner that arrives only after both sightings still unifies
+# their canonical identity — and two sightings naming one
+# delivery (intent / envelope / delivery record / causation)
+# keep one receiver even when no acceptance ever owned it
+# (4370 t3 #3).
+receiver_bindings = []  # (id set, run) per START that consumed
+# an accepted entry by identity (4370 t3 #3): a start is a
+# receiver binding exactly like a materialization, so the final
+# receiver reconciliation weighs both record types together.
+drain_sightings = []  # (item id or None, snapshot texts,
+# targets, drain ids) per decoded user drain (4370 t3 #4):
+# drain-to-queue resolution is repeated against the COMPLETE
+# queue set at transcript end — a queue arriving after its
+# drain still contributes its stored texts to the receiver,
+# and a late conflicting queue still poisons ID-less recovery.
+superseded_receivers = set()  # runs that already held a
+# delivered instruction when a later verified top-level start
+# opened (4370 t3 #2): a delayed first confirmation for one of
+# these is historical evidence, never a reopening of the newer
+# reply, unless it positively names that reply's start.
 accepted_seen = {}  # canonical accepted key -> (intent, rec,
 # texts) of its first sighting (4370 #9): delivered state is
 # terminal, so a compatible replay appends no fresh pending
@@ -585,6 +618,41 @@ def apply_run_texts(run):
     for t in run_texts.pop(run, []):
         if t not in seg_prompts:
             seg_add(t)
+
+def note_new_top_start(new_run):
+    # A verified new top-level start supersedes every run that
+    # ALREADY held a delivered instruction at this moment (4370
+    # t3 #2): retained receiver texts, started/confirmed runs,
+    # and the provisionally seated receiver alike. Their later
+    # first confirmations are historical unless they name THIS
+    # start.
+    superseded_receivers.update(
+        r for r in (set(run_texts) | started_runs | confirmed_runs
+                    | drained_user_runs | {current_run})
+        if r and r != new_run)
+
+def claim_parent_check(node_ids, caus):
+    # Every restriction-clearing record joins the final parent
+    # grounding under a node of its own (4370 t3 #6): when the
+    # record supplies a causal parent but no identifier a claim
+    # could attach to, a synthetic per-record node carries the
+    # edge, so an absent or cyclic parent is seen instead of
+    # the edge vanishing with the missing child id.
+    nodes = [i for i in node_ids if isinstance(i, str) and i]
+    if isinstance(caus, str) and caus and not nodes:
+        nodes = [f"\x00anon:{cur_seq}"]
+        note_causation(caus, nodes)
+    if nodes:
+        provisional_claims.append(set(nodes))
+
+def _as_id_list(v):
+    # Normalize a supplied-alias argument (one id or several,
+    # 4370 t3 #5) to the list of usable string ids.
+    if isinstance(v, str):
+        return [v] if v else []
+    if isinstance(v, (list, tuple)):
+        return [i for i in v if isinstance(i, str) and i]
+    return []
 
 def inspect_run_texts(run):
     # Weigh a run's retained texts in the segment WITHOUT removing
@@ -833,14 +901,18 @@ def note_start_ids(rec_id, source_id, prompt, run_id):
     # A start already identified (e.g. by an earlier
     # confirmation, 7e30 t8 #3) keeps its established canonical
     # key: never mint a second identity for the same start.
-    canon = resolve_start_ref(rec_id) or resolve_start_ref(
-        source_id) or (
+    # EVERY supplied alias (payload and event locations alike,
+    # 4370 t3 #5) resolves and merges together: placement never
+    # decides which alias the gate can see.
+    _srcs = _as_id_list(source_id)
+    canon = resolve_start_ref(rec_id) or next(
+        (r for r in (resolve_start_ref(s) for s in _srcs) if r),
+        None) or (
         rec_id if isinstance(rec_id, str) and rec_id else (
-            source_id if isinstance(source_id, str) and source_id
-            else None))
+            _srcs[0] if _srcs else None))
     if canon is None:
         return None
-    for i in (rec_id, source_id):
+    for i in [rec_id] + _srcs:
         if isinstance(i, str) and i:
             start_alias.setdefault(i, canon)
     if canon not in start_records:
@@ -886,7 +958,7 @@ def owners_for(ids):
              if i in accepted_owner},
             any(i in accepted_conflicts for i in expanded))
 
-def persist_start_owner(entry, rec_id, source_id):
+def persist_start_owner(entry, rec_id, source_id, run_id=None):
     # A start that consumes an accepted entry by an
     # instruction-bearing identity (53ca t6 #3b; a receiver run id
     # alone is never such an identity, 4370 t2 #2) persists that entry's
@@ -897,10 +969,16 @@ def persist_start_owner(entry, rec_id, source_id):
     if owner is None:
         return
     ids = set()
-    for i in (rec_id, source_id):
+    for i in [rec_id] + _as_id_list(source_id):
         ids.update(canonical_ids(i))
         if isinstance(i, str) and i:
             ids.add(i)
+    if isinstance(run_id, str) and run_id:
+        # A start binding is receiver evidence (4370 t3 #3):
+        # reconciled with every materialization at the end.
+        receiver_bindings.append((ids | {
+            i for i in entry.get("ids", ())
+            if isinstance(i, str) and i}, run_id))
     # The start's consumption of the entry is a retirement like
     # any other (53ca t6 #1): claim start ids + entry ids as one
     # instruction, revalidated when the owner window closes.
@@ -922,8 +1000,12 @@ def start_replay(rec_id, prompt, run_id, source_id=None):
     # t8 #3); IDs resolving to DIFFERENT starts are a conflict.
     global current_run, current_provisional
     pkey = prompt if isinstance(prompt, str) else None
-    canons = {r for r in (resolve_start_ref(rec_id),
-                          resolve_start_ref(source_id)) if r}
+    # All supplied aliases resolve TOGETHER before replay
+    # detection (4370 t3 #5): a known alias counts wherever it
+    # was supplied, and aliases naming different starts conflict.
+    _srcs = _as_id_list(source_id)
+    canons = {r for r in [resolve_start_ref(rec_id)]
+              + [resolve_start_ref(s) for s in _srcs] if r}
     if len(canons) > 1:
         return "conflict"
     key = next(iter(canons)) if canons else (
@@ -932,7 +1014,7 @@ def start_replay(rec_id, prompt, run_id, source_id=None):
         # A prompt-less record is cached for replay detection
         # only: it is never evidence of a user-turn start, and a
         # confirmation referencing it is unverifiable (t8 #4).
-        for i in (key, rec_id, source_id):
+        for i in [key, rec_id] + _srcs:
             if isinstance(i, str) and i:
                 non_user_start_recs.add(i)
     if key is None:
@@ -986,7 +1068,7 @@ def start_replay(rec_id, prompt, run_id, source_id=None):
     # and can reseat its run on fresh drain credit. Prompt-less
     # records (prev prompt None) establish no start identity.
     if prev[0] is not None:
-        for i in (rec_id, source_id):
+        for i in [rec_id] + _srcs:
             if isinstance(i, str) and i:
                 start_alias.setdefault(i, key)
     return "replay"
@@ -1319,13 +1401,36 @@ if path:
                     continue
                 if _acc_key is not None:
                     accepted_seen[_acc_key] = _acc_sig
-                unbound.append({  # pending, keyed by intent (7e30 t2 #1)
-                    "ids": {i for i in (payload.get("intent_id"), rec_id)
-                            if isinstance(i, str) and i},
-                    "texts": list(texts), "seq": cur_seq,
-                    "owner": _owner})
-                for t in texts:
-                    add_instruction(t)
+                # A FIRST acceptance whose delivery was already
+                # recorded (4370 t3 #9) is delivered, not pending:
+                # reconcile it against every receiver claim its
+                # ids already carry (materializations that named
+                # this intent/envelope, drains chained to it) and
+                # land its full texts on that proven receiver.
+                _acc_ids = {i for i in (
+                    payload.get("intent_id"), rec_id)
+                    if isinstance(i, str) and i}
+                _prior_recv = {
+                    _sr for (_si, _srec2, _sk2, _sr, _sd2)
+                    in mat_sightings if _si & _acc_ids} | {
+                    _tg[0] for (_xi2, _it2, _st2, _tg, _di2)
+                    in drain_sightings
+                    if _tg and _di2 & _acc_ids} | {
+                    _br for (_bi, _br) in receiver_bindings
+                    if _bi & _acc_ids}
+                if len(_prior_recv) > 1:
+                    verifiable = False
+                if len(_prior_recv) == 1:
+                    _recv9 = next(iter(_prior_recv))
+                    for t in texts:
+                        apply_receiver_text(t, [_recv9])
+                else:
+                    unbound.append({  # pending, keyed by intent (7e30 t2 #1)
+                        "ids": set(_acc_ids),
+                        "texts": list(texts), "seq": cur_seq,
+                        "owner": _owner})
+                    for t in texts:
+                        add_instruction(t)
         elif ptype == "runtime.user_intent.materialized":
             outcome = payload.get("outcome")
             okind = outcome.get("kind") if isinstance(outcome, dict) else None
@@ -1459,7 +1564,17 @@ if path:
                         {c for c in candidates + _owner_check
                          if isinstance(c, str) and c},
                         rec_id if isinstance(rec_id, str) else None,
-                        okind, _mrun))
+                        okind, _mrun,
+                        # Delivery identity (4370 t3 #3): the ids
+                        # naming WHAT was delivered, causation
+                        # included — an ownerless delivery keeps
+                        # one receiver across sightings.
+                        {c for c in (
+                            payload.get("intent_id"),
+                            payload.get("envelope_record_id"),
+                            outcome.get("delivery_record_id"),
+                            caus_id)
+                         if isinstance(c, str) and c}))
                 # Resolve ALL supplied references and take the
                 # union of their decoded texts (53ca #2): stopping
                 # at the first known ID hid additional instructions
@@ -1497,6 +1612,14 @@ if path:
                                     matched.append(t)
                 matched_id = matched_ids[0] if matched_ids else None
                 if matched is not None:
+                    # This record's grounding node (4370 t3 #6):
+                    # an anonymous materialization gets a
+                    # synthetic node, so its explicit causal
+                    # parent undergoes the same complete check
+                    # an identified record's does.
+                    _mat_node = rec_id if isinstance(
+                        rec_id, str) and rec_id \
+                        else f"\x00mat:{cur_seq}"
                     # Provisional claim (53ca t6 #1): everything
                     # this materialization is about to retire or
                     # establish rests on its candidates naming ONE
@@ -1510,7 +1633,7 @@ if path:
                     # when no later record references it.
                     provisional_claims.append(
                         {c for c in candidates + _owner_check
-                         + [rec_id] if isinstance(c, str) and c})
+                         + [_mat_node] if isinstance(c, str) and c})
                     if okind == "top_level_turn_started":
                         # Resolve this run's start ownership AGAIN
                         # at transcript end (53ca t8 #3): evidence
@@ -1528,7 +1651,7 @@ if path:
                     # so a later queue/start referencing this
                     # record decides against that same owner
                     # instead of passing through ownerless.
-                    note_causation(caus_id, [rec_id])
+                    note_causation(caus_id, [_mat_node])
                     # Retain this record's dependency on EVERY
                     # delivery identity it resolved (4370 #3):
                     # ownership that becomes known only later for
@@ -1539,7 +1662,7 @@ if path:
                     for _dep_src in matched_ids:
                         if isinstance(_dep_src, str) and _dep_src \
                                 and _dep_src != rec_id:
-                            note_causation(_dep_src, [rec_id])
+                            note_causation(_dep_src, [_mat_node])
                     # Explicit references that did NOT resolve yet
                     # are retained too (4370 t2 #4): when this
                     # record itself names an intent whose
@@ -1723,6 +1846,7 @@ if path:
                             apply_run_texts(orun)
                         elif orun in started_runs \
                                 or orun in started_identity \
+                                or orun in superseded_receivers \
                                 or ref_rec is not None \
                                 or ref_conflict:
                             # Already-observed start (7e30 t5 #1,
@@ -1735,6 +1859,10 @@ if path:
                                     orun, (ref_rec,
                                            start_records[ref_rec][0]))
                         else:
+                            # This confirmation itself opens the
+                            # reply (4370 t3 #2): prior receivers
+                            # are superseded from here on.
+                            note_new_top_start(orun)
                             if seg_prompts != matched:
                                 seg_prompts.clear()
                                 for t in matched:
@@ -1893,15 +2021,25 @@ if path:
                                 inner.get("prompt"), str)) or (
                             "body" in event
                             and event.get("body") is not None
-                            and not isinstance(event.get("body"), str)):
+                            and not isinstance(event.get("body"), str)) or (
+                            # Prompts supplied in the OTHER
+                            # recognized locations validate too
+                            # (4370 t3 #8).
+                            any(k in c and c.get(k) is not None
+                                and not isinstance(c.get(k), str)
+                                for c in (event, payload)
+                                for k in ("prompt",))):
                     verifiable = False
                 qtexts = []
-                # BOTH fields are decoded user texts (7e30 t8 #5,
-                # as for drains in t7 #5): preferring the prompt
-                # must never hide a distinct body instruction,
-                # here or in the item's stored texts.
+                # EVERY supplied instruction field is a decoded
+                # user text (7e30 t8 #5, 4370 t3 #8): the nested
+                # prompt and body, plus a prompt carried on the
+                # event or the carrier payload — preferring one
+                # location must never hide a restriction in
+                # another, here or in the item's stored texts.
                 for cand in (inner.get("prompt") if isinstance(
-                        inner, dict) else None, event.get("body")):
+                        inner, dict) else None, event.get("body"),
+                        event.get("prompt"), payload.get("prompt")):
                     if isinstance(cand, str) and cand \
                             and cand not in qtexts:
                         qtexts.append(cand)
@@ -1918,6 +2056,8 @@ if path:
                         {i for i in (rec_id, event.get("item_id"),
                                      caus_id)
                          if isinstance(i, str) and i})
+                    claim_parent_check(
+                        [rec_id, event.get("item_id")], caus_id)
                     orphans = []
                     for text in qtexts:
                         queue_note(sname, text, event.get("item_id"))
@@ -1974,7 +2114,10 @@ if path:
                 inner = event.get("payload")
                 ncands = [c for c in dict.fromkeys(
                     c for c in (inner.get("prompt") if isinstance(
-                        inner, dict) else None, event.get("body"))
+                        inner, dict) else None, event.get("body"),
+                        # Same supplied locations as user steers
+                        # (4370 t3 #8), for drain identity.
+                        event.get("prompt"), payload.get("prompt"))
                     if isinstance(c, str) and c)]
                 for cand in ncands or [None]:
                     queue_note(sname, cand, event.get("item_id"))
@@ -1999,6 +2142,14 @@ if path:
             pending_drain_receiver = None
             snap = event.get("delivery_snapshot")
             snap_present = "delivery_snapshot" in event and snap is not None
+            if snap_present and not isinstance(snap, dict):
+                # A PRESENT malformed snapshot (4370 t3 #7) is
+                # indeterminate in itself: a stored queue item
+                # can never establish what a string/array
+                # snapshot says, so no recovery path below may
+                # replace it with benign stored evidence. Only
+                # the absent/null snapshot stays recoverable.
+                verifiable = False
             ssrc = snap.get("source") if isinstance(snap, dict) else None
             sname = ssrc.get("source") if isinstance(ssrc, dict) else None
             if "item_id" in event \
@@ -2015,6 +2166,11 @@ if path:
                 verifiable = False
             iid = event.get("item_id")
             iid = iid if isinstance(iid, str) and iid else None
+            # The EXPLICIT item id, before any text recovery
+            # below may supply one (4370 t3 #4): a drain that
+            # only recovered its item is rechecked at the end
+            # as ID-less, however clean the recovery looked.
+            _explicit_iid = iid
             stored_item = queued_items.get(iid) if iid else None
             snap_decoded = isinstance(sname, str) and bool(sname)
             # The snapshot's OWN decoded source observation for
@@ -2231,6 +2387,19 @@ if path:
             tgt_id = tgt_id if isinstance(tgt_id, str) and tgt_id else None
             _tgt_sid = tgt.get("id") if isinstance(tgt, dict) \
                 else None
+            if tgt_present and (
+                    (tgt is not None and not isinstance(tgt, dict))
+                    or (isinstance(tgt, dict) and "id" in tgt
+                        and _tgt_sid is not None
+                        and not (isinstance(_tgt_sid, str)
+                                 and _tgt_sid))):
+                # A present target whose stream id is malformed
+                # (4370 t3 #7) cannot prove its receiver on ANY
+                # path, user_steer included: the recording-run
+                # fallback would prove a receiver the supplied
+                # target never established.
+                verifiable = False
+                drain_conflict = True
             if tgt_present and not tgt_id \
                     and isinstance(_tgt_sid, str) and _tgt_sid:
                 # A supplied target naming a DECODABLE stream
@@ -2391,6 +2560,14 @@ if path:
                                 snap_texts + stored_texts))})
                     if not snap_texts and not stored_texts:
                         verifiable = False  # drained steer, no text
+                    # Re-resolve this drain against the COMPLETE
+                    # queue set at transcript end (4370 t3 #4).
+                    drain_sightings.append((
+                        _explicit_iid, iid, tuple(snap_texts),
+                        tuple(targets),
+                        {i for i in (rec_id, iid, caus_id)
+                         if isinstance(i, str) and i}))
+                    claim_parent_check([rec_id, iid], caus_id)
         elif ptype == "turn.input.user":
             # payload_type dispatches BEFORE any inner event kind
             # (53ca t3 #6): the session-carrier branches above are
@@ -2428,15 +2605,26 @@ if path:
             prompt = payload.get("prompt")
             if not (isinstance(prompt, str) and prompt):
                 prompt = event.get("prompt")
-            src_rec_id = payload.get("source_run_record_id") \
-                or event.get("source_run_record_id")
-            replay = start_replay(rec_id, prompt, run_id, src_rec_id)
+            # Every supplied alias counts (4370 t3 #5), in
+            # either container; the scalar keeps the first for
+            # the identity fallbacks below.
+            _srcs = [s for s in dict.fromkeys(
+                c.get("source_run_record_id")
+                for c in (payload, event))
+                if isinstance(s, str) and s]
+            src_rec_id = _srcs[0] if _srcs else None
+            replay = start_replay(rec_id, prompt, run_id, _srcs)
             if isinstance(prompt, str) and prompt:
-                note_start_ids(rec_id, src_rec_id, prompt, run_id)
+                note_start_ids(rec_id, _srcs, prompt, run_id)
                 # Persist the accepted owner on BOTH start
                 # aliases when the start binds an intent by
                 # causation identity (53ca t5 #2).
-                note_causation(caus_id, [rec_id, src_rec_id])
+                note_causation(caus_id, [rec_id] + _srcs)
+                if isinstance(caus_id, str) and caus_id and run_id:
+                    # A caus-named start is a receiver claim for
+                    # its intent (4370 t3 #3/#9), acceptance or not.
+                    receiver_bindings.append((
+                        expand_ids([rec_id] + _srcs) | {caus_id}, run_id))
             if replay != "new":
                 if replay == "conflict":
                     verifiable = False
@@ -2460,7 +2648,7 @@ if path:
                     # intent sharing the prompt and stays pending.
                     if matched_by_id and len(entries) == 1:
                         unbound.remove(entries[0])
-                        persist_start_owner(entries[0], rec_id, src_rec_id)  # canonical owner (53ca t6 #3)
+                        persist_start_owner(entries[0], rec_id, _srcs, run_id)  # canonical owner (53ca t6 #3)
                     # Record the first ACTUAL start even when a
                     # prior delivery only provisionally seated this
                     # run as current (7e30 t5 #1): its late first
@@ -2480,6 +2668,12 @@ if path:
                         prompts.append(prompt)
                 else:
                     add_instruction(prompt, new_turn=True)
+                    # A verified new top-level turn (4370 t3
+                    # #2/#6): prior receivers are superseded,
+                    # and this clearing start joins the
+                    # complete parent grounding.
+                    note_new_top_start(run_id)
+                    claim_parent_check([rec_id] + _srcs, caus_id)
                     if len(entries) == 1:
                         texts = list(entries[0]["texts"])
                         # Provisional load only (7e30 t5 #2): a
@@ -2488,7 +2682,7 @@ if path:
                         # this start names its intent.
                         if matched_by_id:
                             unbound.remove(entries[0])
-                            persist_start_owner(entries[0], rec_id, src_rec_id)  # canonical owner (53ca t6 #3)
+                            persist_start_owner(entries[0], rec_id, _srcs, run_id)  # canonical owner (53ca t6 #3)
                         seg_load(texts if prompt in texts
                                  else [prompt] + texts)
                     elif entries:
@@ -2541,7 +2735,8 @@ if path:
                     continue
                 if start_replay(
                         rec_id, None, run_id,
-                        payload.get("source_run_record_id")) \
+                        [c.get("source_run_record_id")
+                         for c in (payload, event)]) \
                         == "conflict":
                     verifiable = False
                 continue
@@ -2568,17 +2763,29 @@ if path:
                 verifiable = False
             prompt = event["prompt"] if "prompt" in event else payload.get(
                 "prompt")
-            src_rec_id = payload.get("source_run_record_id")
-            replay = start_replay(rec_id, prompt, run_id, src_rec_id)
+            # The event-carried alias counts exactly like the
+            # payload-carried one (4370 t3 #5): this path used
+            # to read only the payload location.
+            _srcs = [s for s in dict.fromkeys(
+                c.get("source_run_record_id")
+                for c in (payload, event))
+                if isinstance(s, str) and s]
+            src_rec_id = _srcs[0] if _srcs else None
+            replay = start_replay(rec_id, prompt, run_id, _srcs)
             if isinstance(prompt, str) and prompt:
-                note_start_ids(rec_id, src_rec_id, prompt, run_id)
+                note_start_ids(rec_id, _srcs, prompt, run_id)
                 # Persist the accepted owner on BOTH start
                 # aliases when the start binds an intent by
                 # causation identity (53ca t5 #2): a later
                 # confirmation naming either alias beside a
                 # different intent then reads as the conflict
                 # it is, before it retires any pending entry.
-                note_causation(caus_id, [rec_id, src_rec_id])
+                note_causation(caus_id, [rec_id] + _srcs)
+                if isinstance(caus_id, str) and caus_id and run_id:
+                    # A caus-named start is a receiver claim for
+                    # its intent (4370 t3 #3/#9), acceptance or not.
+                    receiver_bindings.append((
+                        expand_ids([rec_id] + _srcs) | {caus_id}, run_id))
             if isinstance(prompt, str) and not prompt:
                 # A drain-backed EMPTY start keeps its explicit
                 # causal parent too (4370 #5): the parent is
@@ -2586,19 +2793,22 @@ if path:
                 # replay skip below, so compatible replays retain
                 # it as well — instead of being dropped inside
                 # the nonempty-prompt branch above.
-                note_causation(caus_id, [rec_id, src_rec_id])
+                note_causation(caus_id, [rec_id] + _srcs)
+                if isinstance(caus_id, str) and caus_id and run_id:
+                    # A caus-named start is a receiver claim for
+                    # its intent (4370 t3 #3/#9), acceptance or not.
+                    receiver_bindings.append((
+                        expand_ids([rec_id] + _srcs) | {caus_id}, run_id))
             if replay != "new":
                 if replay == "conflict":
                     verifiable = False
                 continue
             if isinstance(prompt, str) and prompt:
-                register([rec_id, payload.get("source_run_record_id")],
-                         [prompt])
+                register([rec_id] + _srcs, [prompt])
                 # Instruction-bearing references only (4370
                 # t2 #2, as on the tiu path): run_id excluded.
                 entries, matched_by_id = unbound_matches(
-                    prompt, ids=[rec_id, payload.get("source_run_record_id"),
-                                 caus_id])
+                    prompt, ids=[rec_id] + _srcs + [caus_id])
                 if run_id and (run_id in started_runs
                                or run_id == current_run):
                     # Replay/re-log of an already-started run (its
@@ -2615,7 +2825,7 @@ if path:
                     # consume it (t2 #1, t3 #1).
                     if matched_by_id and len(entries) == 1:
                         unbound.remove(entries[0])
-                        persist_start_owner(entries[0], rec_id, src_rec_id)  # canonical owner (53ca t6 #3)
+                        persist_start_owner(entries[0], rec_id, _srcs, run_id)  # canonical owner (53ca t6 #3)
                     # First ACTUAL start, provisionally-current run
                     # included (7e30 t5 #1, as on the tiu path).
                     started_runs.add(run_id)
@@ -2640,6 +2850,12 @@ if path:
                     # start cannot distinguish them: keep them all
                     # pending and union their blocks here (t2 #1).
                     add_instruction(prompt, new_turn=True)
+                    # A verified new top-level turn (4370 t3
+                    # #2/#6): prior receivers are superseded,
+                    # and this clearing start joins the
+                    # complete parent grounding.
+                    note_new_top_start(run_id)
+                    claim_parent_check([rec_id] + _srcs, caus_id)
                     if len(entries) == 1:
                         texts = list(entries[0]["texts"])
                         # Provisional load only (7e30 t5 #2): the
@@ -2647,7 +2863,7 @@ if path:
                         # this start names its intent as owner.
                         if matched_by_id:
                             unbound.remove(entries[0])
-                            persist_start_owner(entries[0], rec_id, src_rec_id)  # canonical owner (53ca t6 #3)
+                            persist_start_owner(entries[0], rec_id, _srcs, run_id)  # canonical owner (53ca t6 #3)
                         seg_load(texts if prompt in texts
                                  else [prompt] + texts)
                     elif entries:
@@ -2694,7 +2910,9 @@ if path:
                     # reply and read the new owner's deliveries as
                     # historical.
                     _ecanon = resolve_start_ref(rec_id) \
-                        or resolve_start_ref(src_rec_id) or (
+                        or next((r for r in (
+                            resolve_start_ref(s) for s in _srcs)
+                            if r), None) or (
                         rec_id if isinstance(rec_id, str) and rec_id
                         else (src_rec_id if isinstance(
                             src_rec_id, str) and src_rec_id
@@ -2704,7 +2922,7 @@ if path:
                     # for prompt-carrying starts: a later row
                     # reusing either ID replay-resolves to this
                     # one start instead of opening a second turn.
-                    for _aid in (rec_id, src_rec_id):
+                    for _aid in [rec_id] + _srcs:
                         if isinstance(_aid, str) and _aid:
                             start_alias.setdefault(_aid, _ecanon)
                     note_causation(caus_id, [_ecanon])  # canon (4370 #5)
@@ -2808,26 +3026,87 @@ for _iid, _dsrcs in drain_sources.items():
             and _q[0] not in _dsrcs):
         verifiable = False
         break
+# Re-resolve every user drain against the COMPLETE queue set
+# (4370 t3 #4): stored texts of a queue that arrived only after
+# its drain still belong to the drain's receiver, and an
+# ID-less drain's text recovery is rechecked against late
+# queues — a conflicting source poisons it whenever it arrived.
+for _dxit, _dit, _dsnap_ts, _dtgts, _dids in drain_sightings:
+    _dstored = []
+    if _dxit:
+        _dq = queued_items.get(_dit)
+        if _dq is not None and _dq[0] == "user_steer":
+            _dstored = list(_dq[1])
+        elif _dq is not None and _dq[0] is not None:
+            verifiable = False
+            break
+    else:
+        _ditems = set()
+        _dsrcs2 = set()
+        _dpoison = False
+        for _cand in _dsnap_ts:
+            for (_s2, _qi2, _sq2) in queued_by_text.get(_cand, ()):
+                _dsrcs2.add(_s2)
+                if _qi2 is not None:
+                    _ditems.add(_qi2)
+                    if _qi2 in queued_conflicts:
+                        _dpoison = True
+        if _dpoison or len(_ditems) > 1 or len(_dsrcs2) > 1:
+            verifiable = False
+            break
+        if len(_ditems) == 1:
+            _dq = queued_items.get(next(iter(_ditems)))
+            if _dq is not None and _dq[0] == "user_steer":
+                _dstored = list(_dq[1])
+    for _t in _dstored:
+        if _t in _dsnap_ts:
+            continue
+        if _dtgts:
+            apply_receiver_text(_t, list(_dtgts))
+        else:
+            unresolved.append({"ids": set(_dids), "texts": [_t]})
 # Revalidate materialization receivers against COMPLETE owner
 # evidence (4370 #1/#3): two sightings that named the same
 # accepted record differently (or replayed one record) keep one
 # receiver, even when the unifying owner arrived after both.
-_final_mat_runs = {}
-for _sids, _srec, _skind, _srun in mat_sightings:
+# Start bindings and ownerless delivery identities reconcile in
+# the same pass (4370 t3 #3): one instruction, one receiver,
+# whichever record type established the binding.
+_all_bindings = [(_sids, _srec, _srun, _sdel, _skind)
+                 for (_sids, _srec, _skind, _srun, _sdel)
+                 in mat_sightings]
+_all_bindings += [(_bids, None, _brun, set(_bids), "start")
+                  for (_bids, _brun) in receiver_bindings]
+def _binding_keys(_sids, _srec, _sdel):
     _so, _sc = owners_for(sorted(_sids))
     if _sc or len(_so) > 1:
-        verifiable = False
-        break
-    _skeys = ["rec:" + _srec] if _srec else []
+        return None
+    _keys = ["rec:" + _srec] if _srec else []
     if len(_so) == 1:
         # Across outcome kinds (4370 t2 #3), as at first sight.
-        _skeys.append("owner:" + next(iter(_so)))
-    if any(_final_mat_runs.get(k) not in (None, _srun)
-           for k in _skeys):
-        verifiable = False
+        _keys.append("owner:" + next(iter(_so)))
+    return _keys + ["del:" + _d for _d in sorted(_sdel)]
+# Materializations reconcile among themselves across kinds;
+# START bindings are turn ownership, so they reconcile only
+# against top-level confirmations (and each other) — an active
+# delivery of a start-bound intent to another run is a delivery,
+# not a second turn claiming that instruction (53ca t7 #2b).
+for _sel in (lambda k: k != "start",
+             lambda k: k in ("start", "top_level_turn_started")):
+    _final_mat_runs = {}
+    for _sids, _srec, _srun, _sdel, _skind in _all_bindings:
+        if not _sel(_skind):
+            continue
+        _skeys = _binding_keys(_sids, _srec, _sdel)
+        if _skeys is None or any(
+                _final_mat_runs.get(k) not in (None, _srun)
+                for k in _skeys):
+            verifiable = False
+            break
+        for k in _skeys:
+            _final_mat_runs.setdefault(k, _srun)
+    if not verifiable:
         break
-    for k in _skeys:
-        _final_mat_runs.setdefault(k, _srun)
 # Revalidate drain consumptions by the IDENTITY actually consumed
 # (53ca t8 #2): owner evidence arriving after the drain can prove
 # the drain carried a different instruction than the entry it
@@ -2871,6 +3150,14 @@ _rev_caus = {}
 for _ca, _deps in pending_causation.items():
     for _dep in _deps:
         _rev_caus.setdefault(_dep, set()).add(_ca)
+# Forward delivery references are grounding parents too (4370
+# t3 #1): a materialization that named a queue as its delivery
+# depends on that queue, so a cycle closing through the queue's
+# own causal parent is walked whichever record arrived first.
+_rev_owner = {}
+for _src, _deps in owner_dep_edges.items():
+    for _dep in _deps:
+        _rev_owner.setdefault(_dep, set()).add(_src)
 _known_ids = seen_ids | set(decoded_ids) | set(start_records) \
     | set(start_alias) | set(queued_items)
 for _claim in _merged:
@@ -2898,6 +3185,13 @@ for _claim in _merged:
         _causes = set()
         for _xd in _xnode:
             _causes.update(_rev_caus.get(_xd, ()))
+            # Owner-dependency parents join the walk only when
+            # some record actually supplied them (4370 t3 #1):
+            # a dummy delivery id no record carries is not a
+            # parent, but a resolved queue closing a cycle is.
+            _causes.update(
+                _p for _p in _rev_owner.get(_xd, ())
+                if expand_ids([_p]) & _known_ids)
         if not _causes:
             _memo[_node] = True
             return True

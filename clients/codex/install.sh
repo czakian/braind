@@ -92,6 +92,15 @@
 # valid hooks.json in place, recovery verifies the displaced
 # document before settling an exchange, and a stale protected
 # record never substitutes for current template validation.
+# Ownership is complete-record + current-bytes + provenance only
+# (9f8c): a lone command match, hook shape, a partial name-only
+# record and a byte-identical replacement inode each prove
+# nothing; two exact occurrences are ambiguous and refuse; an
+# existing hooks.json is never unlinked without an atomic
+# exchange; known-unpublished failures cancel their intent;
+# recovery reconciles the displaced document on every branch;
+# rollback retirement re-verifies a fresh read; and stage-1
+# pruning requires the very directory inode mkdir created.
 # --dry-run: none.
 #
 # This installer writes no AGENTS.md anywhere: ~/.codex/AGENTS.md
@@ -123,7 +132,7 @@ while [ $# -gt 0 ]; do
     --stop-hook) STOP_HOOK=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --stage) STAGE="${2:?--stage needs a number}"; shift 2 ;;
-    -h|--help) sed -n '2,96p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,105p' "$0"; exit 0 ;;
     *) echo "codex install: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -1929,6 +1938,20 @@ def recover_state(st):
             _rel_prot = [_p for _p in settled["protected"]
                          if _p["event"] == _e["event"]
                          and _p["command"] == _e["command"]]
+            if sum(1 for _o in _bases
+                   if ("group_base" not in _e
+                       or _o[0] == _e.get("group_base", {}))
+                   and ("hook" not in _e or _o[1] == _e["hook"])) > 1:
+                raise SystemExit(
+                    f"codex install: an interrupted operation was "
+                    f"removing {_e['command']} from {_e['event']}, "
+                    "and several surviving occurrences match the "
+                    "complete recorded registration — recovery "
+                    "cannot tell which occurrence is whose, "
+                    "refusing before touching anything (the intent "
+                    "record is retained); remove the duplicate "
+                    "registration(s) you do not want kept, then "
+                    "rerun")
             try:
                 _reserved = _reserve_protected(
                     _bases, _rel_prot, _own_b, _own_h)
@@ -2336,9 +2359,9 @@ try:
     # Ownership for stripping (b55f t2-3): with a v2 record, ONLY the
     # exact recorded (event, command) entries of the selected stage
     # are ours — the current checkout's snippet proves nothing, and
-    # a stage that owns no recorded entries is a true no-op. Without
-    # a v2 record (never installed here, or a v1 record), fall back to
-    # the literal path-shape identity confined to shipped stages.
+    # a stage that owns no recorded entries is a true no-op. With
+    # no record at all nothing is owned (9f8c-3, below); only a v1
+    # legacy record uses the confined literal path-shape rule.
     recorded = list(state.get("installed") or []) if state else []
     use_recorded = state is not None and not legacy
     strip_recorded = {}   # (event, command) -> recorded entry
@@ -2369,22 +2392,18 @@ try:
             # recorded (event, command) identities (b55f t5-3): a
             # literal path match must not reach an unrecorded
             # registration the user authored under another event.
-            # The path-shape fallback below is for first-ever and
-            # legacy merges only, and is confined to each script's
-            # own event there too.
+            # The path-shape rule below is for legacy merges only
+            # (a first-ever merge owns nothing, 9f8c-3), and is
+            # confined to each script's own event there too.
             strip_scripts = set()
     # A recorded identity owns ONE identifiable occurrence (b55f
-    # t6-1/t7-2), decided BEFORE any mutation: a lone occurrence is
-    # it (a user-edited group base then relinquishes only group
-    # ownership, t5-2); among duplicates the occurrence whose group
-    # base equals the recorded group_base is it (the first such —
-    # exact duplicates are indistinguishable in every recorded
-    # respect); with no recorded group_base, duplicates are
-    # identifiable only when every one shares one group base.
-    # Duplicates the record cannot distinguish REFUSE here, before
-    # anything is touched: consuming the first command match removed
-    # a user's matcher-specific registration and left the
-    # installer's own registered.
+    # t6-1/t7-2, 9f8c-2/5), decided BEFORE any mutation: exactly
+    # one occurrence matching the COMPLETE recorded registration
+    # (event, raw command, recorded group metadata and hook
+    # definition). An edited lone occurrence is preserved and
+    # refuses; two exact occurrences are ambiguous and refuse —
+    # consuming the first command match removed a user's
+    # registration and left the installer's own registered.
     owned_occ = set()  # (event, group index, hook index)
     protected_entries = list(state.get("protected") or []) if state else []
     for (_ev, _cmd), _entry in strip_recorded.items():
@@ -2444,6 +2463,24 @@ try:
         _rel_prot = [_p for _p in protected_entries
                      if _p.get("event") == _ev
                      and _p.get("command") == _cmd]
+        # Two occurrences matching the complete recorded
+        # registration are ambiguous BEFORE any reservation
+        # (9f8c-5): a protected entry with the identical recorded
+        # definition cannot identify which copy it names either,
+        # so reservation by count or list order is no evidence.
+        if sum(1 for _o in _occ
+               if (_own_base is None or _o[2] == _own_base)
+               and (_own_hook is None or _o[4] == _own_hook)) > 1:
+            raise SystemExit(
+                f"codex install: {_ev} registers the recorded "
+                f"command {_cmd} as several occurrences matching "
+                "the complete recorded registration, and no "
+                "recorded evidence (a protected entry with the "
+                "same definition included) identifies which ONE "
+                "is the installer's — refusing before touching "
+                "anything and retaining the ownership record; "
+                "remove the duplicate registration(s) you do not "
+                "want kept, then rerun")
         # The removal fingerprint is the COMPLETE resulting event
         # array, group and hook positions included (1de6t5-3):
         # group-local remainders can tie ([braind, audit] and
@@ -2631,6 +2668,7 @@ try:
         _tpl_base = {k: v for k, v in _tpl.items() if k != "hooks"}
         _occs2 = []
         _occ_tokens = []
+        _claims_list = []
         _per_group_claims = []
         _claim_group_sizes = []  # hooks-list size per claimable occ
         _gs = hooks.get(_ev)
@@ -2655,9 +2693,14 @@ try:
                     if _claim:
                         _gclaims += 1
                         _claim_group_sizes.append(len(_g["hooks"]))
-                        if legacy:
-                            shape_claimable.add((_ev, _gi, _hi))
+                        _claims_list.append((_ev, _gi, _hi))
                 _per_group_claims.append(_gclaims)
+        # A legacy record claims a shape occurrence only when it
+        # is the SINGLE such occurrence (9f8c-5): several plain
+        # copies cannot all be the one historical registration,
+        # so none is claimable and all are preserved.
+        if legacy and len(_claims_list) == 1:
+            shape_claimable.add(_claims_list[0])
         if mode == "install" and _nm in add and state is None \
                 and _occs2:
             _want_tok9 = _literal_token(_htpl.get("command"))
@@ -2692,10 +2735,7 @@ try:
             # beside a user audit hook) cannot all be its
             # registration, and no record says which slot it placed.
             # Preserve the file and refuse before any is claimed,
-            # deleted or recorded as owned. Sole-hook duplicate
-            # GROUPS remain the b55f t2-6 dedup case: each group is
-            # its own registration unit, emptied slots retain the
-            # following foreign groups' trust indices.
+            # deleted or recorded as owned.
             raise SystemExit(
                 f"codex install: {_ev} already registers "
                 f"{max(_per_group_claims)} plain occurrences of "
@@ -2707,23 +2747,20 @@ try:
                 "ownership; remove the registration(s) you do not "
                 "want kept, then rerun")
         if mode == "install" and _nm in add \
-                and sum(_per_group_claims) > 1 \
-                and any(_sz > 1 for _sz in _claim_group_sizes):
-            # The legacy duplicate exception applies ONLY to its
-            # provably legacy-shaped group (1de6t4-4): duplicate
-            # groups each containing ONLY the hook (b55f t2-6).
-            # Candidates spread across groups that also contain
-            # user hooks are outside it — deduping them would erase
-            # a registration and shift a user hook's trust index,
-            # so refuse before anything is claimed or changed.
+                and sum(_per_group_claims) > 1:
+            # No duplicate exception (9f8c-5): several plain
+            # occurrences across groups — sole-hook duplicate
+            # groups included — carry no evidence saying which
+            # one a historical installation placed, and deduping
+            # them would erase a registration (and can shift a
+            # user hook's trust index), so refuse before anything
+            # is claimed or changed.
             raise SystemExit(
                 f"codex install: {_ev} already registers "
                 f"{sum(_per_group_claims)} plain occurrences of "
-                f"{_nm} across groups that also contain user hooks, "
+                f"{_nm} across several groups, "
                 "and no ownership record says which one a "
-                "historical installation placed — the legacy "
-                "duplicate exception covers only duplicate groups "
-                "containing solely that hook, so refusing before "
+                "historical installation placed — refusing before "
                 "changing hooks.json, minting a backup or recording "
                 "ownership; remove the registration(s) you do not "
                 "want kept, then rerun")
@@ -3526,10 +3563,10 @@ try:
                 write_state_obj(intent)
                 try:
                     check_unchanged()
+                    _disp = _displace_target()
                 except BaseException:
                     _cancel_intent()
                     raise
-                _disp = _displace_target()
                 if _displaced_bytes(_disp) != raw_before:
                     _cas_refuse(_disp, "was saved over")
                 os.unlink(_disp)  # verified checked bytes, ours to remove

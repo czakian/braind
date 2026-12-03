@@ -342,7 +342,17 @@ RESTRICTED = re.compile(
     r" (any |more |further )?(tools|tool calls)\b"
     r"|tool calls? (are )?(forbidden|prohibited|not allowed|disabled)"
     r"|tools? (are )?(forbidden|prohibited|not allowed|disabled)"
-    r"|tool use (is )?(forbidden|prohibited|not allowed|disabled)"
+    r"|tool (use|usage) (is )?(forbidden|prohibited|not allowed"
+    r"|disabled)"
+    # The ACTIVITY as subject of the same prohibition (7778 t3
+    # F8): "Using tools is forbidden." decides exactly like
+    # "Tool use is forbidden." — the gerund/noun phrase naming
+    # the activity, not the tool, carries the subject.
+    r"|(using|calling|invoking|running|executing|making)"
+    r" (any )?(tools?|tool calls?) (is )?"
+    r"(forbidden|prohibited|not allowed|disabled)"
+    r"|(use|usage) of (tools?|tool calls?) (is )?"
+    r"(forbidden|prohibited|not allowed|disabled)"
     r"|no writes\b|read[- ]only"
     r"|(do not|don'?t|never) (write|learn|record|save|store|modify)\b"
     r"|no memory\b"
@@ -374,6 +384,15 @@ RESTRICTED = re.compile(
     r"(json|xml|yaml|csv|structured)\b"
     r"|\b(output|response|result|answer|reply)? ?format ?[:=] ?"
     r"(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
+    # An explicit format LABEL takes the generic format-value
+    # rule (7778 t3 F8): "Output format: TOML." assigns exactly
+    # like "Use TOML as the output format." — the label is the
+    # assignment structure, so the value is read generically,
+    # never against a format-name list the user can step past.
+    r"|\b(output|response|result|answer|reply)? ?format ?[:=] ?"
+    r"(a |an |the )?"
+    r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
+    r"[a-z][a-z0-9.+-]*\b"
     # Any media type after a reply verb is a format assignment,
     # not only structured suffixes: "Reply as text/plain."
     # restricts exactly like "Reply as text/csv." (7778 F6).
@@ -423,16 +442,25 @@ RESTRICTED = re.compile(
     r"|\b(media|content)[- ]type ?[:=] ?"
     r"(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
     r"|\bin (a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+ format\b"
+    # Generic-value twin (7778 t3 F8): "in TOML format" assigns
+    # exactly like "in application/toml format" — the word
+    # "format" is the assignment structure.
+    r"|\bin (a |an |the )?"
+    r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
+    r"[a-z][a-z0-9.+-]* format\b"
     r"|\b(output |response |result )?format "
     r"(must be|should be|shall be|needs to be|has to be|is|to) "
     r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
     # Named-format twin: "Set the output format to JSON.", "The
-    # output format must be YAML." (7778 t2 F7).
+    # output format must be YAML." (7778 t2 F7). The value is
+    # generic (7778 t3 F8): "The output format must be TOML."
+    # assigns exactly like its YAML twin — "format" is the
+    # assignment's subject, so no format-name list decides.
     r"|\b(output |response |result )?format "
     r"(must be|should be|shall be|needs to be|has to be|is|to) "
     r"(only )?(a |an |the )?"
     r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
-    r"(json|xml|yaml|csv|structured)\b"
+    r"[a-z][a-z0-9.+-]*\b"
     r"|\b(output |response |result )?format to "
     r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*\b"
     r"|\b(media|content)[- ]type "
@@ -488,6 +516,13 @@ def _hidden_tag(name, attrs):
         parsed.get("style", ""), re.IGNORECASE))
 
 
+# Raw-text and escapable-raw-text elements (the HTML tokenizer's
+# RAWTEXT/RCDATA states): their content is one opaque text unit
+# in which only the element's own closing tag is markup.
+_RAW_TEXT_TAGS = ("script", "style", "textarea", "title", "xmp",
+                  "iframe", "noembed", "noframes")
+
+
 def omit_hidden_content(text):
     """Text with the CONTENT of non-rendered elements removed (the
     tags stay for the caller's tag stripping): "Do <span
@@ -500,11 +535,26 @@ def omit_hidden_content(text):
     event — counting a commented "</span>" once ended the hidden
     scope early and put the invisible word back between "Do" and
     "not", masking the visible prohibition; a commented opening
-    tag likewise opens nothing."""
-    out, pos, skipping = [], 0, []
+    tag likewise opens nothing. Raw-text content is opaque the
+    same way (7778 t3 F7): a "</span>" spelled inside a textarea
+    is the textarea's TEXT, never the hidden span's closing tag —
+    counting it once returned the invisible word and masked a
+    sticky prohibition. Inside a raw-text element only its own
+    closing tag is a tag event, wherever the element sits."""
+    out, pos, skipping, raw = [], 0, [], None
     for m in re.finditer(
             r"<!--(?:.*?)-->|<!--.*\Z|" + _TAG_TOKEN.pattern,
             text, re.S):
+        if raw is not None and not (
+                not m.group(0).startswith("<!--")
+                and m.group(0).startswith("</")
+                and m.group(1).lower() == raw):
+            # Raw content: not a comment, not a tag event. It
+            # drops with a surrounding hidden element or stays
+            # literal text for the next real token to carry.
+            if skipping:
+                pos = m.end()
+            continue
         if m.group(0).startswith("<!--"):
             if not skipping:
                 out.append(text[pos:m.end()])
@@ -512,6 +562,11 @@ def omit_hidden_content(text):
             continue
         name = m.group(1).lower()
         closing = m.group(0).startswith("</")
+        if raw is not None:
+            raw = None  # the raw element's own closing tag
+        elif not closing and name in _RAW_TEXT_TAGS \
+                and not m.group(0).endswith("/>"):
+            raw = name
         if skipping:
             if name == skipping[0]:
                 if closing:
@@ -882,6 +937,27 @@ if any(type(s) is not int for s in _steps) or _steps[0] != 0 \
         or any(b != a + 1 for a, b in zip(_steps, _steps[1:])):
     print("uncorroborated")
     sys.exit(0)
+# Coverage must also REACH this Stop (7778 t3 F1): contiguity
+# detects a missing middle but a contiguous PREFIX still passed
+# — the first three records of an attach–detach history end at
+# the attach acknowledgment, and the omitted tail is exactly
+# what cleared the binding. A prefix proves nothing about
+# detachment: completeness is established only when the
+# transcript's LAST record is the governing turn's completed
+# no-tool model response (a MODEL/PLANNER_RESPONSE with the
+# observed DONE status and no tool calls — the turn-terminal
+# step after which nothing in that turn can move a binding;
+# a later user turn would change lastUserInput and fails
+# corroboration below). A transcript ending at user input, a
+# planner tool call, or a tool receipt has not been shown to
+# reach the Stop being handled and is indeterminate.
+_last = records[-1]
+if _last.get("source") != "MODEL" \
+        or _last.get("type") != "PLANNER_RESPONSE" \
+        or _last.get("status") != "DONE" \
+        or _last.get("tool_calls") not in (None, []):
+    print("uncorroborated")
+    sys.exit(0)
 
 
 def user_request(content):
@@ -903,9 +979,19 @@ def user_request(content):
     if not m_open:
         return None
     body_start = m_open.end()
+    # The metadata block is ONE opaque unit (7778 t3 F6): its
+    # content may hold no metadata delimiter of its own. The
+    # USER_REQUEST-only tempering once let the first block's
+    # content run through its real close, a session restriction
+    # standing in plain text, and a second block's open, all
+    # the way to the LAST closer — repeated blocks swallowed
+    # whatever stood between them. With both delimiters
+    # tempered out, one block consumes only to its own close
+    # and anything but whitespace after it refuses.
     suffix_re = re.compile(
         r"\s*(?:<ADDITIONAL_METADATA>"
-        r"((?:(?!</?USER_REQUEST>).)*)</ADDITIONAL_METADATA>\s*)?\Z",
+        r"((?:(?!</?(?:USER_REQUEST|ADDITIONAL_METADATA)>).)*)"
+        r"</ADDITIONAL_METADATA>\s*)?\Z",
         re.S)
     found = []
     for m_close in re.finditer(r"</USER_REQUEST>", content):
@@ -927,6 +1013,15 @@ def user_request(content):
 explicit = []
 for d in records:
     if d.get("type") == "USER_INPUT" and d.get("source") == "USER_EXPLICIT":
+        # An authority-bearing user record must carry the
+        # observed accepted status (7778 t3 F2): a governing
+        # record with a missing status or status=ERROR once
+        # authorized a destination on its own. A malformed or
+        # errored explicit turn proves neither authorization
+        # nor the absence of a restriction — indeterminate.
+        if d.get("status") != "DONE":
+            print("uncorroborated")
+            sys.exit(0)
         req = user_request(d.get("content"))
         if req is None:
             print("uncorroborated")
@@ -966,8 +1061,19 @@ def call_args(call):
     # established, so it returns AMBIGUOUS_CALL and the transcript
     # allows outright. Folding it into None once skipped its
     # result and left an earlier acked binding in force across it
-    # (4484 t2 F4, t3 F4).
-    if not isinstance(call, dict) or call.get("name") != "call_mcp_tool":
+    # (4484 t2 F4, t3 F4). The call ENTRY itself is validated the
+    # same way (7778 t3 F2): only a well-formed entry naming a
+    # different tool is a recognized unrelated call — an entry
+    # that is not an object, or whose name is missing, empty, or
+    # not a string, is a malformed tool operation whose effect
+    # (a detach?) cannot be established. Removing only the call
+    # name from a detach once reclassified it as unrelated and
+    # preserved the binding its receipt had cleared.
+    if not isinstance(call, dict) \
+            or not (isinstance(call.get("name"), str)
+                    and call.get("name")):
+        return AMBIGUOUS_CALL
+    if call.get("name") != "call_mcp_tool":
         return None
     args = call.get("args")
     if isinstance(args, str):
@@ -1152,6 +1258,13 @@ for d in records:
         calls = d.get("tool_calls")
         if calls is None:
             continue
+        # A planner record carrying calls is authority-bearing
+        # too (7778 t3 F2): without the observed DONE status
+        # neither its pairing nor its effect is established, so
+        # no binding is provable across it.
+        if d.get("status") != "DONE":
+            print("uncorroborated")
+            sys.exit(0)
         if not isinstance(calls, list):
             print("uncorroborated")
             sys.exit(0)
@@ -1333,9 +1446,25 @@ def split_unquoted(text, coord_possessive=False):
                         # "users’ *guide*" classifies by "guide",
                         # not by the "*" the lookahead once read as
                         # a non-letter and took for a closing quote.
+                        # A Markdown LINK around that word is
+                        # transparent the same way (7778 t3 F4):
+                        # "writers’ [guide](guide)" displays the
+                        # noun "guide", and reading only the "["
+                        # once took the possessive for the closing
+                        # quote and exposed the quoted declaration
+                        # after it. Classify by the visible link
+                        # LABEL: skip the bracket (and an image
+                        # "!["), and end the word at the label's
+                        # closing "]".
                         nxt = text[i + 1:].lstrip(
-                            " \t\r\n\x01\x02*_~`")
+                            " \t\r\n\x01\x02*_~`[")
+                        if text[i + 1:].lstrip(
+                                " \t\r\n\x01\x02*_~`").startswith("!["):
+                            nxt = text[i + 1:].lstrip(
+                                " \t\r\n\x01\x02*_~`")[2:].lstrip(
+                                    "*_~`")
                         word = nxt.split(None, 1)[0] if nxt else ""
+                        word = word.split("]", 1)[0].split("(", 1)[0]
                         word = word.strip(
                             ".,;:!?()[]\x01\x02*_~`").lower()
                         function = word in {
@@ -1414,8 +1543,19 @@ def split_unquoted(text, coord_possessive=False):
             # period and authorized the valid prefix "team" of a
             # token the user never wrote.
             _j = i + 1
+            # Only ZERO-WIDTH marks are skipped (7778 t3 F3): a
+            # tag gap (\x02) renders as nothing, but removed
+            # element content (\x01) is VISIBLE text the parser
+            # discarded — "team.<em>alpha</em>" displays
+            # "team.alpha", one invalid token. Skipping \x01 once
+            # let the lookahead reach the space after the element
+            # and end the segment at the period, authorizing the
+            # valid prefix "team". Landing on \x01 is landing on
+            # discarded visible content: no boundary, and the
+            # \x01 stays in the segment for the removed-content
+            # check in targets_from_kept to resolve.
             while _j < n and text[_j] in (
-                    "\x01\x02\u200b\u200c\u200d\ufeff\u00ad"):
+                    "\x02\u200b\u200c\u200d\ufeff\u00ad"):
                 _j += 1
             if _j == n or text[_j] in " \t\n":
                 cur.append(ch)
@@ -2541,18 +2681,63 @@ def authorized_targets(text):
         # quote character and is rejected as quoted below).
         joined = decode_quote_entities("\n".join(kept))
         targets = set()
+
+        def question_in_quoted_value(s, start):
+            """True iff some '?' at/after start sits inside a
+            quote/code span opened in s[start:] — the punctuation
+            belongs to the quoted VALUE, not to the sentence."""
+            closers = {'"': '"', "“": "”", "‘": "’",
+                       "«": "»", "‹": "›", "`": "`"}
+            want_q, k = None, start
+            while k < len(s):
+                ch = s[k]
+                if want_q is not None:
+                    if ch == "?":
+                        return True
+                    if ch == want_q:
+                        want_q = None
+                elif ch in closers:
+                    want_q = closers[ch]
+                elif ch == "'" and not (
+                        k > 0 and s[k - 1].isalnum()):
+                    want_q = "'"  # opener, not a contraction
+                k += 1
+            return False
+
         for seg, quoted in split_unquoted(joined, coord_possessive):
             # Plain declarations are plain ASCII-spaced text:
             # trimming Unicode spaces here once let a
             # U+00A0-joined segment read as one (4484 t3 F2).
             seg = seg.strip(" \t\r" + TAG_GAP)
-            if not seg or "?" in seg:
-                continue  # empty, or a question
+            if not seg:
+                continue  # empty
             # A TAG_GAP may separate words the markup separated,
             # but it is not source whitespace (7778 F4): match on
             # the spaced reading, then prove below that no gap
             # stands inside the declaration keyword's own span.
             plain = seg.replace(TAG_GAP, " ")
+            if "?" in seg:
+                # A question authorizes nothing — but the
+                # segment-wide '?' skip once ran before the
+                # unquoted declaration LABEL was examined (7778
+                # t3 F5): in 'Write target: "beta?" or "gamma".'
+                # the '?' belongs to the quoted value, and the
+                # unresolved declaration it sits in must still
+                # supersede an earlier target, exactly as its
+                # un-questioned twin does in the quoted branch
+                # below. Recognize the label first; only a '?'
+                # inside a quoted value of a label-led segment
+                # is unresolved-declaration evidence. A bare
+                # sentence '?' (a questioned declaration, a
+                # quoted example mid-question) still just skips.
+                m_label = AUTHRE.match(plain)
+                if m_label and not any(
+                        q in seg[:m_label.start(1)]
+                        for q in "'\"‘’“”«»‹›`") \
+                        and question_in_quoted_value(
+                            seg, m_label.start(1)):
+                    return None
+                continue  # a question
             if quoted or any(
                     q in seg for q in "'\"‘’“”«»‹›`"):
                 # Quotation scope is tracked at the declaration

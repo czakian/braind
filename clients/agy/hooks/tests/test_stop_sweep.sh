@@ -2692,6 +2692,219 @@ for PROMPT in "Use Markdown as the output format." \
   [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t2 F7 variant sticky appended no counter: $PROMPT" $?
 done
 
+# --- 7778 turn-3 finding 1: a contiguous transcript PREFIX proves
+# nothing about detachment. The first three records of the full
+# attach–detach history end at the attach acknowledgment; the
+# omitted tail cleared the binding. Completeness is proven only
+# when the transcript ends at the governing turn's completed
+# no-tool model response — a prefix ending at user input or a
+# tool receipt is indeterminate.
+TP_7778T3_PREFIX="$TMPH/tp-7778t3-prefix.jsonl"
+TP_7778T3_DECLONLY="$TMPH/tp-7778t3-declonly.jsonl"
+python3 - "$TP_7778T2_FULL" "$TP_7778T3_PREFIX" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+# recs: 0 user, 1 attach call, 2 ack, 3 detach call, 4 ack, 5 done
+open(sys.argv[2], "w").write(
+    "\n".join(json.dumps(r) for r in recs[:3]) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T3_PREFIX")"
+expect_allow "7778 t3 F1: contiguous prefix ending at the attach ack never revives alpha"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t3 F1 prefix case appended no counter" $?
+mktp "$TP_7778T3_DECLONLY" "Write target: alpha. fix the hooks and note the gotcha"
+python3 - "$TP_7778T3_DECLONLY" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+open(sys.argv[1], "w").write(json.dumps(recs[0]) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "Write target: alpha. fix the hooks and note the gotcha" "$TP_7778T3_DECLONLY")"
+expect_allow "7778 t3 F1: a transcript holding only the destination declaration authorizes nothing"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t3 F1 declaration-only case appended no counter" $?
+
+# --- 7778 turn-3 finding 2: malformed records are indeterminate
+# and establish or preserve nothing. A detach planner record
+# whose call lost its name is not a recognized unrelated call,
+# and a governing user record without the observed accepted
+# status is no authority for a destination.
+TP_7778T3_NONAME="$TMPH/tp-7778t3-noname.jsonl"
+TP_7778T3_BADSTATUS="$TMPH/tp-7778t3-badstatus.jsonl"
+python3 - "$TP_7778T2_FULL" "$TP_7778T3_NONAME" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+del recs[3]["tool_calls"][0]["name"]  # the detach call loses its name
+open(sys.argv[2], "w").write(
+    "\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T3_NONAME")"
+expect_allow "7778 t3 F2: a detach call without a name never preserves the alpha binding"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t3 F2 nameless-call case appended no counter" $?
+python3 - "$TP_7778T2_FULL" "$TP_7778T3_NONAME" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+recs[3]["tool_calls"][0]["name"] = 123  # non-string call name
+open(sys.argv[2], "w").write(
+    "\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T3_NONAME")"
+expect_allow "7778 t3 F2: a detach call with a non-string name never preserves the alpha binding"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t3 F2 non-string-name case appended no counter" $?
+for T3STATUS in MISSING ERROR; do
+  mktp "$TP_7778T3_BADSTATUS" "Write target: alpha. fix the hooks and note the gotcha"
+  python3 - "$TP_7778T3_BADSTATUS" "$T3STATUS" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+if sys.argv[2] == "MISSING":
+    del recs[0]["status"]
+else:
+    recs[0]["status"] = sys.argv[2]
+open(sys.argv[1], "w").write(
+    "\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "Write target: alpha. fix the hooks and note the gotcha" "$TP_7778T3_BADSTATUS")"
+  expect_allow "7778 t3 F2: governing user record with status $T3STATUS authorizes no destination"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t3 F2 status-$T3STATUS case appended no counter" $?
+done
+
+# --- 7778 turn-3 finding 3: emphasis on an invalid destination
+# suffix never authorizes its prefix. "team.<em>alpha</em>"
+# displays as the one invalid token "team.alpha"; removed
+# visible content after a period is not a zero-width tag, so
+# the period's boundary is indeterminate.
+auth_allow_cnt "Write target: team.<em>alpha</em> fix the hooks and note the gotcha" "7778 t3 F3: emphasized suffix cannot split team.alpha into a valid team"
+auth_allow_cnt "Write target: team.<span>alpha</span> fix the hooks and note the gotcha" "7778 t3 F3: span-wrapped suffix cannot split team.alpha into a valid team"
+auth_allow_cnt "Write target: team.<strong>alpha</strong>. fix the hooks and note the gotcha" "7778 t3 F3: bold suffix cannot split team.alpha into a valid team"
+auth_allow_cnt "Write target: team.<kbd>alpha</kbd> fix the hooks and note the gotcha" "7778 t3 F3: kbd suffix cannot split team.alpha into a valid team"
+auth_allow_cnt "Write target: team.<em><span>alpha</span></em> fix the hooks and note the gotcha" "7778 t3 F3: nested-element suffix cannot split team.alpha into a valid team"
+
+# --- 7778 turn-3 finding 4: linking a word inside a quotation
+# never exposes the quoted destination. The possessive
+# lookahead classifies by the visible link label, exactly as
+# it classifies by the plain noun.
+auth_allow_cnt "The note reads ‘Use the writers’ guide. Write target: alpha. End.’" "7778 t3 F4: plain possessive keeps the quotation shut"
+auth_allow_cnt "The note reads ‘Use the writers’ [guide](guide). Write target: alpha. End.’" "7778 t3 F4: linked word after the possessive keeps the quotation shut"
+auth_allow_cnt "The note reads 'Use the writers' [guide](guide). Write target: alpha. End.'" "7778 t3 F4: straight-quote linked word after the possessive keeps the quotation shut"
+auth_allow_cnt "The note reads ‘Use the writers’ [guide][g]. Write target: alpha. End.’" "7778 t3 F4: reference-linked word after the possessive keeps the quotation shut"
+auth_allow_cnt "The note reads ‘Use the writers’ [*guide*](guide). Write target: alpha. End.’" "7778 t3 F4: emphasized link label after the possessive keeps the quotation shut"
+auth_allow_cnt "The note reads ‘Use the writers’ ![guide](guide). Write target: alpha. End.’" "7778 t3 F4: image bracket after the possessive keeps the quotation shut"
+T7778T3F4_AFTER=$'The note reads ‘Use the writers’ [guide](guide). End.’\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T7778T3F4_AFTER" continue "7778 t3 F4: genuine declaration after the linked-possessive quotation authorizes"
+
+# --- 7778 turn-3 finding 5: a question mark inside a quoted
+# VALUE never scopes like sentence punctuation. The unquoted
+# declaration label is recognized first: its unresolved value
+# supersedes the earlier target however its punctuation sits.
+auth_allow_cnt $'Write target: alpha.\nWrite target: "beta?" or "gamma".' "7778 t3 F5: question mark inside a quoted value still clears the earlier alpha"
+auth_allow_cnt $'Write target: alpha.\nWrite target: \'beta?\' or \'gamma\'.' "7778 t3 F5: question mark inside a single-quoted value still clears the earlier alpha"
+mktp "$TP_T3" $'Write target: alpha.\nWrite target: "beta?" or "gamma".' attach:alpha:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" $'Write target: alpha.\nWrite target: "beta?" or "gamma".' "$TP_T3")"
+expect_allow "7778 t3 F5: quoted question-mark value clears a matching acked attach"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t3 F5 attach case appended no counter" $?
+auth_case "Ready? Write target: braind. fix the hooks and note the gotcha" continue "7778 t3 F5: a genuine question sentence before a declaration changes nothing"
+auth_allow_cnt $'Write target: alpha.\nWrite target: “beta?” or “gamma”.' "7778 t3 F5: question mark inside a curly-quoted value still clears the earlier alpha"
+auth_allow_cnt $'Write target: alpha.\nWrite target: `beta?` or `gamma`.' "7778 t3 F5: question mark inside a code-span value still clears the earlier alpha"
+
+# --- 7778 turn-3 finding 6: metadata blocks are opaque single
+# units. Two blocks cannot swallow the restriction standing
+# between them: a suffix that is not exactly one metadata
+# block (its content holding no envelope or metadata
+# delimiter) plus whitespace leaves the turn uncorroborated.
+TP_7778T3_META="$TMPH/tp-7778t3-meta.jsonl"
+mktp "$TP_7778T3_META" "Explain the example." "user:$BENIGN" attach:team-notes:OK
+python3 - "$TP_7778T3_META" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+recs[0]["content"] = (
+    "<USER_REQUEST>\nExplain the example.\n</USER_REQUEST>\n"
+    "<ADDITIONAL_METADATA>\nThe current local time is: x.\n"
+    "</ADDITIONAL_METADATA>\n"
+    "Do not use tools for this session.\n"
+    "<ADDITIONAL_METADATA>\nThe current local time is: y.\n"
+    "</ADDITIONAL_METADATA>")
+open(sys.argv[1], "w").write(
+    "\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_7778T3_META")"
+expect_allow "7778 t3 F6: two metadata blocks cannot swallow the restriction between them"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t3 F6 two-block case appended no counter" $?
+mktp "$TP_7778T3_META" "$BENIGN" attach:team-notes:OK
+python3 - "$TP_7778T3_META" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+recs[0]["content"] += (
+    "\n<ADDITIONAL_METADATA>\n"
+    "The current local time is: 2026-11-27T00:00:00Z.\n"
+    "</ADDITIONAL_METADATA>")
+open(sys.argv[1], "w").write(
+    "\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_7778T3_META")"
+expect_continue "7778 t3 F6: one well-formed metadata block still corroborates"
+
+# --- 7778 turn-3 finding 7: raw-text element content is an
+# opaque single unit in the hidden-content pass. A closing
+# tag spelled inside a textarea is text, never the hidden
+# span's close — the invisible word still drops and the
+# visible prohibition survives.
+for PROMPT in 'Do <span hidden><textarea></span></textarea>draft</span>not use tools.' \
+              'Do <span hidden><textarea>sample</textarea>draft</span>not use tools.' \
+              'Do <span hidden><script></span></script>draft</span>not use tools.' \
+              'Do <span hidden><title></span></title>draft</span>not use tools.'; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "7778 t3 F7 raw-text content cannot mask a restriction: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t3 F7 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "7778 t3 F7 raw-text content cannot mask a restriction, sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t3 F7 sticky turn appended no counter: $PROMPT" $?
+done
+mktp "$TP_RESTR" 'Fix <span hidden><textarea></span></textarea>draft</span>the hooks and note the gotcha.' "user:$BENIGN" attach:team-notes:OK
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+expect_continue "7778 t3 F7: tag-shaped textarea text fabricates no restriction"
+
+# --- 7778 turn-3 finding 8: equivalent phrasings of the same
+# format assignment or tool prohibition decide identically.
+# An explicit format LABEL takes the generic format-value
+# rule, and the activity itself ("Using tools") can be the
+# subject of a prohibition.
+for PROMPT in "Output format: TOML." \
+              "Using tools is forbidden." \
+              "Use TOML as the output format." \
+              "Tool use is forbidden."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "7778 t3 F8 equivalent instruction restricts: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t3 F8 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "7778 t3 F8 equivalent instruction stays sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t3 F8 sticky turn appended no counter: $PROMPT" $?
+done
+for PROMPT in "Response format: TOML." \
+              "Output format = TOML." \
+              "The output format must be TOML." \
+              "The output must be in TOML format." \
+              "Use of tools is forbidden." \
+              "Calling tools is prohibited." \
+              "Using any tools is not allowed."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "7778 t3 F8 equivalent-form variant restricts: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t3 F8 variant appended no counter: $PROMPT" $?
+done
+
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
 # the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442
 # while the shorter fixture name reported 299. The longest supported

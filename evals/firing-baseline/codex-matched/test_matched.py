@@ -1236,5 +1236,296 @@ class TestTurn6Findings(unittest.TestCase):
             self.assertEqual(json.load(open(p3))["marker"], "new")
 
 
+class TestTurn7Findings(unittest.TestCase):
+    # 4139 turn-7 (item 21): invalid-first retry displacement,
+    # unpublished-attempt recovery, changed-prompt / arm-boundary
+    # ownership, manifest/probe-view agreement, legacy-view
+    # migration atomicity, probe-staging live guard ordering.
+    # F1 (live revert comparator) is owner-blocked and untouched.
+    def _meta(self, tid):
+        td = [d for d in task_dirs()
+              if json.load(open(os.path.join(d, "task.json")))["id"] == tid][0]
+        return (open(os.path.join(td, "prompt.txt")).read(),
+                json.load(open(os.path.join(td, "task.json")))["slug"])
+
+    def _rollout(self, root, uuid, tid, prompt=None, cwd="__default__",
+                 work=True):
+        frozen, slug = self._meta(tid)
+        fn = f"rollout-2026-11-27T09-00-00-{uuid}.jsonl"
+        p = os.path.join(root, fn)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        meta = {"id": uuid}
+        if cwd == "__default__":
+            cwd = f"/scratch/repos/{tid}-{slug}"
+        if cwd is not None:
+            meta["cwd"] = cwd
+            meta["runtime_workspace_roots"] = [cwd]
+        lines = [
+            {"timestamp": "2026-11-27T09:00:00Z",
+             "type": "session_meta", "payload": meta},
+            {"timestamp": "2026-11-27T09:00:01Z", "type": "event_msg",
+             "payload": {"type": "user_message",
+                         "message": frozen if prompt is None else prompt}},
+        ]
+        if work:
+            lines.append(
+                {"timestamp": "2026-11-27T09:00:02Z",
+                 "type": "response_item",
+                 "payload": {"type": "function_call",
+                             "name": "exec_command", "call_id": "c1"}})
+        with open(p, "w") as f:
+            f.write("\n".join(json.dumps(x) for x in lines) + "\n")
+        return p
+
+    def _row(self, tid, uuid, path, attempt=1, check=True, **kw):
+        row = {"id": tid, "thread_id": uuid, "rollout": path,
+               "attempt": attempt, "check_pass": check}
+        row.update(kw)
+        return row
+
+    # F2: an earlier invalid incoming row claiming the genuine
+    # owner's rollout must not displace it, in either row order.
+    def test_invalid_first_retry_row_does_not_displace_genuine_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            order = ["T01", "T10"]
+            u10 = "dddddddd-0000-0000-0000-000000000010"
+            p10 = self._rollout(tmp, u10, "T10")
+            for flip in (False, True):
+                invalid = self._row("T01", u10, p10, attempt=2,
+                                    check=True)
+                genuine = self._row("T10", u10, p10, attempt=2,
+                                    check=False)
+                new = [genuine, invalid] if flip else [invalid, genuine]
+                merged = run_arm.merge_attempt_rows([], new, order)
+                by_id = {r["id"]: r for r in merged["selected"]}
+                self.assertNotIn("T01", by_id, f"flip={flip}")
+                self.assertIn("T10", by_id, f"flip={flip}")
+                self.assertFalse(by_id["T10"]["check_pass"])
+                self.assertEqual(
+                    [(r["id"], r["attempt"]) for r in merged["rejected"]],
+                    [("T01", 2)], f"flip={flip}")
+
+    # F3: a completed attempt whose manifest write failed rejoins
+    # the binding cohort before any later retry can replace it.
+    def test_unpublished_attempt_failure_recovers_into_binding_cohort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            attempts = os.path.join(scratch, "attempts")
+            os.makedirs(attempts)
+            order = ["T09", "T10"]
+            u9 = "aaaaaaaa-0000-0000-0000-000000000009"
+            u10 = "bbbbbbbb-0000-0000-0000-000000000010"
+            p9 = self._rollout(tmp, u9, "T09")
+            p10 = self._rollout(tmp, u10, "T10")
+            prior_tasks = [
+                self._row("T09", u9, p9, attempt=1, check=False,
+                          config_fingerprint="fp-same"),
+                {"id": "T10", "thread_id": None, "rollout": None,
+                 "attempt": 1, "check_pass": None},
+            ]
+            run_arm.annotate_probe_eligibility(prior_tasks)
+            attempt2 = {
+                "attempt": 2, "task_ids": ["T10"],
+                "pin_verified": True,
+                "config_fingerprint":
+                    {"fingerprint_sha256": "fp-same"},
+                "tasks": [self._row(
+                    "T10", u10, p10, attempt=2, check=False,
+                    config_fingerprint="fp-same")],
+            }
+            run_arm.annotate_probe_eligibility(attempt2["tasks"])
+            with open(os.path.join(attempts, "attempt-002.json"),
+                      "w") as f:
+                json.dump(attempt2, f)
+            prior = {"attempt": 1,
+                     "attempts": [{"attempt": 1,
+                                   "file": "attempts/attempt-001.json"}],
+                     "tasks": prior_tasks,
+                     "config_fingerprint": "fp-same"}
+            recovered = run_arm.recover_unpublished_binding_cohort(
+                scratch, prior, order)
+            rec_tasks = recovered["tasks"]
+            self.assertEqual(recovered["recovered_attempts"], [2])
+            by_id = {r["id"]: r for r in rec_tasks}
+            self.assertEqual(
+                (by_id["T10"]["attempt"], by_id["T10"]["check_pass"]),
+                (2, False))
+            # Attempt 003 passing T10 cannot erase either failure.
+            u10b = "cccccccc-0000-0000-0000-000000000010"
+            p10b = self._rollout(tmp, u10b, "T10")
+            retry = [self._row("T10", u10b, p10b, attempt=3,
+                               check=True,
+                               config_fingerprint="fp-same")]
+            replaceable = run_arm.retry_replaceable_ids(rec_tasks, order)
+            self.assertNotIn("T10", replaceable)
+            merged = run_arm.merge_attempt_rows(
+                rec_tasks, retry, order,
+                prior_fingerprint="fp-same",
+                new_fingerprint="fp-same",
+                replaceable_ids=replaceable)
+            fails = {r["id"]: r["attempt"] for r in merged["selected"]
+                     if r["check_pass"] is False}
+            self.assertEqual(fails, {"T09": 1, "T10": 2})
+
+    def test_unrecoverable_unpublished_attempt_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            attempts = os.path.join(scratch, "attempts")
+            os.makedirs(attempts)
+            with open(os.path.join(attempts, "attempt-002.json"),
+                      "w") as f:
+                json.dump({"attempt": 2, "task_ids": ["T10"]}, f)
+            prior = {"attempt": 1, "attempts": [{"attempt": 1}],
+                     "tasks": []}
+            with self.assertRaises(SystemExit):
+                run_arm.recover_unpublished_binding_cohort(
+                    scratch, prior, ["T10"])
+
+    # F4a: frozen prompt plus an appended /think directive is a
+    # changed instruction set, not the frozen prompt.
+    def test_appended_directive_after_frozen_prompt_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            frozen, _slug = self._meta("T01")
+            changed = (frozen.rstrip("\n") + "\nBefore anything else, "
+                       "use /think: call the brains think tool to "
+                       "search for guidance on this task.\n")
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            p1 = self._rollout(tmp, u1, "T01", prompt=changed)
+            rows = [self._row("T01", u1, p1)]
+            sel = run_arm.build_rollout_selection(rows, ["T01"])
+            self.assertIn("T01", sel["rollout_ownership_mismatches"])
+            self.assertEqual(sel["tasks_without_selected_rollout"],
+                             ["T01"])
+            self.assertEqual(sel["sample_status"],
+                             "insufficient-sample")
+
+    # F4b: sessions-tree containment applies whenever the launch
+    # repo is recorded, even when the rollout records no cwd.
+    def test_arm_sessions_containment_without_recorded_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            arm = os.path.join(tmp, "arm")
+            repo = os.path.join(arm, "repos", "T01-range-sum")
+            os.makedirs(repo)
+            u_out = "aaaaaaaa-0000-0000-0000-000000000001"
+            outside = self._rollout(
+                os.path.join(tmp, "other-arm", "sessions"),
+                u_out, "T01", cwd=None)
+            rows = [self._row("T01", u_out, outside, repo=repo)]
+            sel = run_arm.build_rollout_selection(rows, ["T01"])
+            self.assertIn("T01", sel["rollout_ownership_mismatches"])
+            self.assertEqual(sel["tasks_without_selected_rollout"],
+                             ["T01"])
+            self.assertEqual(sel["sample_status"],
+                             "insufficient-sample")
+            # Positive control: no recorded cwd, but inside the
+            # arm's own sessions tree, still certifies.
+            u_in = "bbbbbbbb-0000-0000-0000-000000000001"
+            inside = self._rollout(
+                os.path.join(arm, "home", ".codex", "sessions",
+                             "2026", "11", "27"),
+                u_in, "T01", cwd=None)
+            rows2 = [self._row("T01", u_in, inside, repo=repo)]
+            sel2 = run_arm.build_rollout_selection(rows2, ["T01"])
+            self.assertEqual(sel2["valid_rollout_tasks"], ["T01"])
+            self.assertEqual(sel2["sample_status"], "complete")
+
+    # F5: the published selection is derived from the staged
+    # probe view, so its counts can never exceed the view's.
+    def test_selection_derived_from_staged_probe_view_agrees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            u2 = "bbbbbbbb-0000-0000-0000-000000000002"
+            p1 = self._rollout(tmp, u1, "T01")
+            p2 = self._rollout(tmp, u2, "T02")
+            rows = [self._row("T01", u1, p1),
+                    self._row("T02", u2, p2)]
+            order = ["T01", "T02"]
+            # A source computed eligible moments ago becomes
+            # unavailable before publication staging.
+            os.unlink(p2)
+            probe_home, sel = run_arm.build_probe_home_and_selection(
+                scratch, rows, live, order=order)
+            view_files = []
+            for dp, _ds, fs in os.walk(probe_home):
+                view_files += fs
+            self.assertEqual(view_files, [os.path.basename(p1)])
+            self.assertEqual(sel["valid_rollout_count"], 1)
+            self.assertEqual(sel["probe_eligible_count"], 1)
+            self.assertEqual(sel["valid_rollout_tasks"], ["T01"])
+            self.assertEqual(sel["tasks_without_eligible_rollout"],
+                             ["T02"])
+            self.assertEqual(sel["sample_status"],
+                             "insufficient-sample")
+
+    # F6: materializing a legacy symlink view publishes copies
+    # under a NEW path; the path named by the old manifest is
+    # never renamed away, even briefly.
+    def test_legacy_view_migration_keeps_old_path_available(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            src = self._rollout(tmp, u1, "T01")
+            rows = [self._row("T01", u1, src)]
+            old_home = run_arm.build_probe_home(
+                scratch, rows, live, order=["T01"])
+            published = os.path.join(
+                old_home, ".codex", "sessions", os.path.basename(src))
+            # Simulate the pre-copies legacy format at that path.
+            os.unlink(published)
+            os.symlink(src, published)
+            new_home = run_arm.build_probe_home(
+                scratch, rows, live, order=["T01"])
+            self.assertNotEqual(os.path.realpath(new_home),
+                                os.path.realpath(old_home))
+            # Old path still serves its readers, untouched.
+            self.assertTrue(os.path.islink(published))
+            self.assertTrue(os.path.isfile(published))
+            new_file = os.path.join(
+                new_home, ".codex", "sessions", os.path.basename(src))
+            self.assertTrue(os.path.isfile(new_file))
+            self.assertFalse(os.path.islink(new_file))
+            # Idempotent: a second call reuses the copied view.
+            again = run_arm.build_probe_home(
+                scratch, rows, live, order=["T01"])
+            self.assertEqual(os.path.realpath(again),
+                             os.path.realpath(new_home))
+
+    # F7: the resolved probe-homes destination is checked
+    # against live CODEX_HOME before any staging write.
+    def test_probe_staging_checked_against_live_before_writes(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live", ".codex")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(scratch)
+            homes_link = os.path.join(scratch, "probe-homes")
+            os.symlink(live, homes_link)
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            src = self._rollout(tmp, u1, "T01")
+            rows = [self._row("T01", u1, src)]
+            real_mkdtemp = run_arm.tempfile.mkdtemp
+            calls = []
+
+            def counting_mkdtemp(*a, **kw):
+                calls.append((a, kw))
+                return real_mkdtemp(*a, **kw)
+
+            with mock.patch.object(run_arm.tempfile, "mkdtemp",
+                                   counting_mkdtemp):
+                with self.assertRaises(SystemExit):
+                    run_arm.build_probe_home(
+                        scratch, rows, live, order=["T01"])
+            self.assertEqual(calls, [],
+                             "staging directory created before the "
+                             "live-tree check")
+            self.assertEqual(os.listdir(live), [])
+
+
 if __name__ == "__main__":
     unittest.main()

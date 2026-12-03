@@ -327,6 +327,52 @@ owner/Analyst and is untouched by this amendment.
    whose `results.json` publication failed rejoins the next
    manifest's attempt history from its retained record.
 
+## Amendment 7 (2026-12-03, review codex-20261127-182803-4139 turn 7, before any AFTER arm)
+
+Runner mechanics only: no frozen prompt, fixture, task, margin,
+verdict, sample rule or count changed, and no model arm reran. The
+live-revert comparator question remains OPEN for the
+owner/Analyst and is untouched by this amendment.
+
+1. **Competing retry rows are resolved together.** When incoming
+   rows in one retry claim the same thread or rollout file,
+   ownership is validated for the contenders before any claim is
+   assigned: the uniquely verified owner is retained in either
+   row order, and when ownership is ambiguous every contender is
+   rejected and those tasks stay insufficient. An earlier invalid
+   row can no longer displace the genuine owner of a failure.
+2. **Unpublished attempts rejoin the binding cohort.** Before a
+   retry launches, completed attempts numbered after the last
+   published manifest — exactly those whose `results.json` write
+   failed — are recovered from their exclusive attempt records
+   in order, through the same probe-eligibility, replaceability,
+   ownership and config-fingerprint checks as a published merge.
+   A record whose task rows cannot be reconstructed refuses
+   before any verdict is published, so a failed manifest write
+   can no longer remove a known failure from the cohort.
+3. **Ownership requires the frozen prompt and the arm
+   boundary.** Any authored prompt recorded in a rollout,
+   harness wrappers stripped, must be exactly the assigned
+   task's frozen prompt — an appended directive or additional
+   user instruction means different instructions were measured.
+   Sessions-tree containment applies whenever the launch repo is
+   recorded, independently of whether the rollout records a cwd.
+4. **The manifest derives from its staged probe view.** The
+   immutable copies are staged once and the published
+   `rollout_selection` (valid mappings, probe eligibility,
+   counts, sample status) is derived from those staged copies,
+   so a manifest cannot declare more eligible roots than the
+   probe view it names contains. A legacy pre-copies view at an
+   already-published digest path is never renamed away: the
+   copied format is published under a new versioned path and
+   the next manifest switches to it atomically, keeping the old
+   path available to its readers (superseding Amendment 6 §4's
+   same-path materialization wording).
+5. **Probe staging checks its destination first.** The resolved
+   `probe-homes` parent (and each staging destination) is
+   validated outside the live `~/.codex` tree before any
+   directory is created or removed.
+
 ## Metrics (per arm)
 
 Repo probe over the arm's selected rollouts (`HOME=<scratch

@@ -2501,8 +2501,13 @@ class TestB7f6Findings(unittest.TestCase):
             prior2 = {"tasks": [row],
                       "rollout_selection": {
                           "probe_home_rollout_files": {"T01": stored}}}
-            run_arm.rebind_published_rollout_copies(
-                prior2, scratch=scratch)
+            # 0126 t3-1: an out-of-arm published mapping for a
+            # KNOWN outcome refuses outright — silently keeping
+            # the mutable source let a later pass replace the
+            # published failure. The row is never adopted.
+            with self.assertRaises(SystemExit):
+                run_arm.rebind_published_rollout_copies(
+                    prior2, scratch=scratch)
             self.assertEqual(row["rollout"], src)
 
     def test_linked_sessions_root_outside_scratch_not_trusted(self):
@@ -4432,8 +4437,15 @@ class TestClosing0126Turn2Findings(unittest.TestCase):
             os.unlink(pub)
             run_arm.rebind_published_rollout_copies(
                 prior, scratch=scratch)
-            self.assertEqual(row["rollout"], src)
+            # 0126 t3-1: the verified surviving bytes are
+            # materialized back into the IMMUTABLE published
+            # copy inside the locked arm and the row binds to
+            # that copy — never to the mutable source, whose
+            # later continuation displaced the failure.
+            self.assertEqual(row["rollout"], pub)
             self.assertTrue(os.path.isfile(row["rollout"]))
+            self.assertEqual(open(pub, "rb").read(),
+                             open(src, "rb").read())
             replaceable = run_arm.retry_replaceable_ids(
                 [row], ["T01"])
             self.assertNotIn("T01", replaceable)
@@ -4782,6 +4794,373 @@ class TestClosing0126Turn2Findings(unittest.TestCase):
                 run_arm._recovered_pinned_skills_problem(
                     core_old, scratch2, pin=pin)
             self.assertIn("outside", str(cm.exception).lower())
+
+
+class TestClosing0126Turn3Findings(unittest.TestCase):
+    # Review 0126 turn-3 (item 21). Each test below was written
+    # to FAIL on 6d02a21. F1 comparator stays owner-blocked.
+
+    def _t2(self):
+        return TestClosing0126Turn2Findings()
+
+    def _ctx(self, sandbox, approval="never"):
+        return [{"timestamp": "2026-11-27T09:00:03Z",
+                 "type": "turn_context",
+                 "payload": {"approval_policy": approval,
+                             "sandbox_policy": {"type": sandbox}}}]
+
+    def _stripped(self, helper, root, uuid, tid="T01"):
+        p = helper._rollout(root, uuid, tid)
+        keep = [ln for ln in open(p).read().splitlines()
+                if '"turn_context"' not in ln]
+        with open(p, "w") as f:
+            f.write("\n".join(keep) + "\n")
+        return p
+
+    # 0126t3-1: a recovered published failure binds to an
+    # immutable copy inside the locked arm. Losing BOTH tasks'
+    # published copies while exact sources survive restores
+    # the whole selection (multi-task), and a source that
+    # CONTINUES after verification (one more user message)
+    # cannot make the published failure replaceable.
+    def test_published_failure_binds_to_restored_immutable_copies(self):
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(os.path.join(scratch, "attempts"))
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            u2 = "bbbbbbbb-0000-0000-0000-000000000002"
+            src1 = helper._rollout(os.path.join(tmp, "s1"), u1, "T01")
+            src2 = helper._rollout(os.path.join(tmp, "s2"), u2, "T02")
+            probe_rows = [helper._row("T01", u1, src1, check=False),
+                          helper._row("T02", u2, src2, check=True)]
+            digest = run_arm._published_selection_digest(
+                {"tasks": probe_rows}, {"T01": src1, "T02": src2})
+            self.assertIsNotNone(digest)
+            pubs = {}
+            for tid, src in (("T01", src1), ("T02", src2)):
+                pub = os.path.join(
+                    scratch, "probe-homes", digest, ".codex",
+                    "sessions", os.path.basename(src))
+                os.makedirs(os.path.dirname(pub), exist_ok=True)
+                shutil.copyfile(src, pub)
+                pubs[tid] = pub
+            rows = [helper._row(
+                        "T01", u1, pubs["T01"], check=False,
+                        rollout_source=src1,
+                        rollout_from_published_copy=True),
+                    helper._row(
+                        "T02", u2, pubs["T02"], check=True,
+                        rollout_source=src2,
+                        rollout_from_published_copy=True)]
+            prior = {"attempt": 1, "tasks": rows,
+                     "rollout_selection": {
+                         "probe_home_rollout_files": pubs}}
+            for pub in pubs.values():
+                os.unlink(pub)
+            run_arm.rebind_published_rollout_copies(
+                prior, scratch=scratch)
+            for row, tid in zip(rows, ("T01", "T02")):
+                self.assertEqual(row["rollout"], pubs[tid])
+                self.assertTrue(os.path.isfile(pubs[tid]))
+            # The source session continues AFTER verification.
+            with open(src1, "a") as f:
+                f.write(json.dumps(
+                    {"timestamp": "2026-11-27T10:00:00Z",
+                     "type": "event_msg",
+                     "payload": {"type": "user_message",
+                                 "message": "one more thing"}}) + "\n")
+            replaceable = run_arm.retry_replaceable_ids(
+                rows, ["T01", "T02"])
+            self.assertNotIn("T01", replaceable)
+            u3 = "cccccccc-0000-0000-0000-000000000001"
+            p3 = helper._rollout(tmp, u3, "T01")
+            merged = run_arm.merge_attempt_rows(
+                rows, [helper._row("T01", u3, p3, attempt=2,
+                                   check=True)],
+                ["T01", "T02"], replaceable_ids=replaceable)
+            self.assertEqual(
+                [(r["id"], r["attempt"], r["check_pass"])
+                 for r in merged["selected"]],
+                [("T01", 1, False), ("T02", 1, True)])
+
+    # 0126t3-1b: an out-of-arm published-copy mapping refuses
+    # before its mutable source is ever considered.
+    def test_out_of_arm_published_mapping_refuses(self):
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(os.path.join(scratch, "attempts"))
+            u1, src, _pub = self._t2()._published(
+                tmp, scratch, helper)
+            digest = os.path.basename(os.path.dirname(
+                os.path.dirname(os.path.dirname(_pub))))
+            foreign = os.path.join(
+                tmp, "other-arm", "probe-homes", digest, ".codex",
+                "sessions", os.path.basename(src))
+            os.makedirs(os.path.dirname(foreign))
+            shutil.copyfile(src, foreign)
+            row = helper._row("T01", u1, src, check=False)
+            prior = {"attempt": 1, "tasks": [row],
+                     "rollout_selection": {
+                         "probe_home_rollout_files": {"T01": foreign}}}
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.rebind_published_rollout_copies(
+                    prior, scratch=scratch)
+            self.assertIn("published", str(cm.exception).lower())
+            self.assertEqual(row["rollout"], src)
+
+    # 0126t3-2: launch settings may come only from the row's
+    # OWN launch — its persisted verified settings or a
+    # rollout validated as this arm/thread/task's own. A
+    # pilot row with no persisted settings borrowing the
+    # genuine BEFORE arm's rollout (session mismatch,
+    # outside this arm's sessions) certifies nothing, in
+    # recovery and in final manifest verification alike.
+    def test_recovery_cannot_borrow_foreign_launch_settings(self):
+        helper = TestB7f6Findings()
+        t2 = self._t2()
+        with tempfile.TemporaryDirectory() as tmp:
+            pin, core, _snap, _sha = t2._pin_core(tmp)
+            fp = core["fingerprint_sha256"]
+            u_before = "bbbbbbbb-0000-0000-0000-000000000002"
+            u_pilot = "aaaaaaaa-0000-0000-0000-000000000001"
+            foreign = helper._rollout(
+                os.path.join(tmp, "before-arm", "sessions"),
+                u_before, "T01",
+                extra_lines=self._ctx("danger-full-access"))
+            borrowed = helper._row(
+                "T01", u_pilot, foreign, attempt=1, check=True,
+                pin_verified=True, config_fingerprint=fp)
+            manifest = {"pin_verified": True,
+                        "config_fingerprint": core, "arm": "before",
+                        "model": "gpt-6.2-sol", "effort": "xhigh",
+                        "rollout_selection":
+                            {"probe_eligible_tasks": ["T01"]}}
+            with self.assertRaises(SystemExit):
+                run_arm.verify_manifest_config_matches_cohort(
+                    manifest, [dict(borrowed)])
+            with tempfile.TemporaryDirectory() as t:
+                with self.assertRaises(SystemExit):
+                    run_arm.recover_unpublished_binding_cohort(
+                        t2._recovery(t, core, dict(borrowed)),
+                        None, ["T01"], pin=pin)
+            # Borrowing the foreign thread id too does not help
+            # when the row's own recorded repo places its arm
+            # sessions elsewhere: outside-arm stays foreign.
+            repo = os.path.join(tmp, "scratch", "repos",
+                                "T01-" + borrowed.get("slug", "x"))
+            borrowed2 = helper._row(
+                "T01", u_before, foreign, attempt=1, check=True,
+                pin_verified=True, config_fingerprint=fp,
+                repo=repo)
+            with self.assertRaises(SystemExit):
+                run_arm.verify_manifest_config_matches_cohort(
+                    manifest, [dict(borrowed2)])
+            # Positive controls: the row's OWN rollout, and
+            # independent persisted verified settings recorded
+            # for the actual launch, both certify.
+            own = helper._row(
+                "T01", u_pilot,
+                helper._rollout(
+                    os.path.join(tmp, "own"), u_pilot, "T01",
+                    extra_lines=self._ctx("danger-full-access")),
+                attempt=1, check=True, pin_verified=True,
+                config_fingerprint=fp)
+            run_arm.verify_manifest_config_matches_cohort(
+                manifest, [dict(own)])
+            with tempfile.TemporaryDirectory() as t:
+                got = run_arm.recover_unpublished_binding_cohort(
+                    t2._recovery(t, core, dict(own)),
+                    None, ["T01"], pin=pin)
+            self.assertIs(got["pin_verified"], True)
+
+    # 0126t3-3: an unknown checker (check_pass=None) whose
+    # rollout is probe-eligible still sits in the pinned
+    # firing denominator, so it needs the SAME affirmative
+    # launch evidence as a known checker — in recovery,
+    # preflight and final verification. Stripping
+    # turn_context must refuse identically in all three.
+    def test_unknown_checker_needs_launch_evidence_everywhere(self):
+        helper = TestB7f6Findings()
+        t2 = self._t2()
+        with tempfile.TemporaryDirectory() as tmp:
+            pin, core, _snap, _sha = t2._pin_core(tmp)
+            fp = core["fingerprint_sha256"]
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            noev = helper._row(
+                "T01", u1,
+                self._stripped(helper, tmp, u1),
+                attempt=1, check=None, pin_verified=True,
+                config_fingerprint=fp)
+            run_arm.annotate_probe_eligibility([dict(noev)])
+            manifest = {"pin_verified": True,
+                        "config_fingerprint": core, "arm": "before",
+                        "model": "gpt-6.2-sol", "effort": "xhigh",
+                        "rollout_selection":
+                            {"probe_eligible_tasks": ["T01"]}}
+            with self.assertRaises(SystemExit, msg="final verify"):
+                run_arm.verify_manifest_config_matches_cohort(
+                    manifest, [dict(noev)])
+            with tempfile.TemporaryDirectory() as t:
+                with self.assertRaises(SystemExit, msg="recovery"):
+                    run_arm.recover_unpublished_binding_cohort(
+                        t2._recovery(t, core, dict(noev)),
+                        None, ["T01"], pin=pin)
+            with self.assertRaises(SystemExit, msg="preflight"):
+                run_arm.refuse_incompatible_retained_contributors(
+                    [dict(noev)], ["T02"], core,
+                    prior_fingerprint=core, replaceable_ids=set())
+            # Positive control: unknown checker WITH protocol
+            # turn_context evidence passes all three.
+            u2 = "bbbbbbbb-0000-0000-0000-000000000002"
+            ok = helper._row(
+                "T01", u2,
+                helper._rollout(
+                    os.path.join(tmp, "ok"), u2, "T01",
+                    extra_lines=self._ctx("danger-full-access")),
+                attempt=1, check=None, pin_verified=True,
+                config_fingerprint=fp)
+            run_arm.verify_manifest_config_matches_cohort(
+                manifest, [dict(ok)])
+            run_arm.refuse_incompatible_retained_contributors(
+                [dict(ok)], ["T02"], core, prior_fingerprint=core,
+                replaceable_ids=set())
+            with tempfile.TemporaryDirectory() as t:
+                got = run_arm.recover_unpublished_binding_cohort(
+                    t2._recovery(t, core, dict(ok)),
+                    None, ["T01"], pin=pin)
+            self.assertIs(got["pin_verified"], True)
+
+    # 0126t3-4: a NEW row whose stamped settings contradict
+    # the protocol stops the attempt immediately — before the
+    # next launch and before any exclusive attempt record —
+    # so the scratch stays recoverable to its last consistent
+    # state instead of being poisoned by an attempt recovery
+    # must refuse forever.
+    def test_new_sandbox_contradiction_quarantines_recoverably(self):
+        from unittest import mock
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            pin_path, live, scratch, _ch = \
+                TestB7f6Turn8Findings()._prepare_pinned(tmp)
+            uuids = {"T01": "aaaaaaaa-0000-0000-0000-000000000001",
+                     "T02": "bbbbbbbb-0000-0000-0000-000000000002"}
+
+            def launch(task, *a, **k):
+                tid = task["id"]
+                sandbox = ("workspace-write" if tid == "T01"
+                           else "danger-full-access")
+                path = helper._rollout(
+                    os.path.join(tmp, "runs", tid), uuids[tid], tid,
+                    extra_lines=self._ctx(sandbox))
+                return {"id": tid, "thread_id": uuids[tid],
+                        "rollout": path, "codex_exit": 0,
+                        "check_pass": True, "seconds": 0}
+
+            argv = ["run_arm.py", "--scratch", scratch, "--execute",
+                    "--pin-file", pin_path,
+                    "--live-codex-home", live,
+                    "--only", "T01", "--only", "T02"]
+            with mock.patch.object(run_arm, "run_one",
+                                   side_effect=launch) as run_one, \
+                    mock.patch.object(sys, "argv", argv):
+                with self.assertRaises(SystemExit) as cm:
+                    run_arm.main()
+            self.assertIn("sandbox", str(cm.exception).lower())
+            self.assertEqual(run_one.call_count, 1,
+                             "T02 must never launch after T01's "
+                             "contradiction is observed")
+            attempts = os.path.join(scratch, "attempts")
+            recorded = (os.listdir(attempts)
+                        if os.path.isdir(attempts) else [])
+            self.assertEqual(recorded, [],
+                             "the invalid attempt is diagnostic "
+                             "only, never a completed attempt "
+                             "record recovery must merge or refuse")
+            self.assertFalse(os.path.exists(
+                os.path.join(scratch, "results.json")))
+            # The scratch is recoverable as-is: recovery sees
+            # its last consistent (empty) cohort, not a refusal.
+            got = run_arm.recover_unpublished_binding_cohort(
+                scratch, None, ["T01", "T02"])
+            self.assertEqual(got["tasks"], [])
+            self.assertEqual(got["recovered_attempts"], [])
+
+    # 0126t3-5: preflight verifies plugin-cache completeness.
+    # A cold live source establishes a stable, verified empty
+    # tree (never "absent, will populate during T01"); an
+    # interrupted/partial copy and a tree that lost a file
+    # after freezing refuse BEFORE the first measured task.
+    def test_cold_or_partial_plugin_cache_refuses_preflight(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            codex_home = os.path.join(tmp, "codex")
+            os.makedirs(codex_home)
+            # Cold source: stable empty frozen tree + marker.
+            self.assertTrue(run_arm.freeze_plugin_skill_roots(
+                codex_home, live))
+            self.assertTrue(os.path.isdir(
+                os.path.join(codex_home, "plugins")))
+            run_arm.verify_plugin_cache_frozen(codex_home)
+            # Partial pre-existing copy (interrupted freeze):
+            live2 = os.path.join(tmp, "live2")
+            for rel in ("a/SKILL.md", "b/SKILL.md"):
+                p = os.path.join(live2, "plugins", "cache", rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                open(p, "w").write("skill\n")
+            codex2 = os.path.join(tmp, "codex2")
+            partial = os.path.join(
+                codex2, "plugins", "cache", "a", "SKILL.md")
+            os.makedirs(os.path.dirname(partial))
+            open(partial, "w").write("skill\n")
+            with self.assertRaises(SystemExit):
+                run_arm.freeze_plugin_skill_roots(codex2, live2)
+            with self.assertRaises(SystemExit):
+                run_arm.verify_plugin_cache_frozen(codex2)
+            # Complete verified copy, then a lost file refuses.
+            codex3 = os.path.join(tmp, "codex3")
+            os.makedirs(codex3)
+            self.assertTrue(run_arm.freeze_plugin_skill_roots(
+                codex3, live2))
+            run_arm.verify_plugin_cache_frozen(codex3)
+            os.unlink(os.path.join(
+                codex3, "plugins", "cache", "b", "SKILL.md"))
+            with self.assertRaises(SystemExit):
+                run_arm.verify_plugin_cache_frozen(codex3)
+            # Main-entry preflight: a prepared scratch whose
+            # frozen plugin tree lost a file refuses before T01.
+            helper_pin = TestPinnedInputs()
+            pin = helper_pin._pin(tmp, "A\n",
+                                  {"s1/SKILL.md": "skill\n"})
+            live4 = os.path.join(tmp, "live4")
+            os.makedirs(os.path.join(live4, "skills", "s1"))
+            open(os.path.join(live4, "AGENTS.md"), "w").write("A\n")
+            open(os.path.join(live4, "skills", "s1", "SKILL.md"),
+                 "w").write("skill\n")
+            pskill = os.path.join(
+                live4, "plugins", "cache", "mkt", "plug", "1.0",
+                "skills", "pskill", "SKILL.md")
+            os.makedirs(os.path.dirname(pskill))
+            open(pskill, "w").write("plugin skill\n")
+            scratch = os.path.join(tmp, "scratch")
+            _h, ch = run_arm.prepare_home(
+                scratch, live4, "/braind", "/bin/braind",
+                "gpt-6.2-sol", "xhigh", True, [], pin_file=pin)
+            os.unlink(os.path.join(
+                ch, "plugins", "cache", "mkt", "plug", "1.0",
+                "skills", "pskill", "SKILL.md"))
+            argv = ["run_arm.py", "--scratch", scratch, "--execute",
+                    "--pin-file", pin, "--live-codex-home", live4,
+                    "--only", "T01"]
+            with mock.patch.object(run_arm, "run_one") as run_one, \
+                    mock.patch.object(sys, "argv", argv):
+                with self.assertRaises(SystemExit) as cm:
+                    run_arm.main()
+            self.assertIn("plugin", str(cm.exception).lower())
+            run_one.assert_not_called()
 
 
 if __name__ == "__main__":

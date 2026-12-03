@@ -351,14 +351,21 @@ def _published_digest_name(copy):
     return None
 
 
-def _published_selection_digest(prior, mapping, substitute_id=None):
+def _published_selection_digest(prior, mapping, substitute_id=None,
+                                substitute_ids=None):
     """Recompute the published selection digest, or None.
 
     Rows are taken in the manifest's own (frozen) task order,
-    each from its published copy; `substitute_id`'s row may
+    each from its published copy; a substituted row may
     instead supply its recorded source bytes — the one
-    recovery a lost copy admits, and only when those bytes
-    reproduce the published digest exactly (0126-2)."""
+    recovery lost copies admit, and only when those bytes
+    reproduce the published digest exactly (0126-2). The
+    COMPLETE set of lost copies substitutes together
+    (0126 t3-1): verifying one row at a time made a
+    multi-task restore unverifiable."""
+    substitutes = set(substitute_ids or ())
+    if substitute_id is not None:
+        substitutes.add(substitute_id)
     rows = []
     tasks = [r for r in ((prior or {}).get("tasks") or [])
              if isinstance(r, dict)]
@@ -369,7 +376,7 @@ def _published_selection_digest(prior, mapping, substitute_id=None):
     by_id = {r.get("id"): r for r in tasks}
     for tid in ordered:
         path = mapping.get(tid)
-        if tid == substitute_id and not (
+        if tid in substitutes and not (
                 path and os.path.isfile(path)):
             row = by_id.get(tid) or {}
             path = row.get("rollout_source") or row.get("rollout")
@@ -407,65 +414,126 @@ def rebind_published_rollout_copies(prior, scratch=None):
                .get("probe_home_rollout_files") or {})
     if not mapping:
         return prior
+    _rows = [r for r in (prior.get("tasks") or [])
+             if isinstance(r, dict) and mapping.get(r.get("id"))]
+    # An invalid published mapping refuses BEFORE any mutable
+    # source is considered (0126 t3-1): physical containment
+    # (b7f6 t3) requires the probe-homes root itself to resolve
+    # inside the locked scratch. Silently skipping an
+    # out-of-arm copy kept the mutable source as a known
+    # failure's evidence, and an attempt-2 pass replaced it.
+    _skip_ids = set()
+    for row in _rows:
+        copy = mapping.get(row.get("id"))
+        if scratch and not (
+                _is_within(os.path.join(scratch, "probe-homes"),
+                           scratch)
+                and _is_within(
+                    copy, os.path.join(scratch, "probe-homes"))):
+            if isinstance(row.get("check_pass"), bool):
+                raise SystemExit(
+                    "refusing: published rollout copy mapping "
+                    f"for {row.get('id')} ({copy}) does not "
+                    "resolve inside this arm's published probe "
+                    "views under the locked scratch; its known "
+                    "published checker outcome (check_pass="
+                    f"{row.get('check_pass')!r}) binds only to "
+                    "an immutable published copy inside the "
+                    "locked arm, never to its mutable source. "
+                    "Restore the published probe view or use "
+                    "a fresh scratch.")
+            _skip_ids.add(row.get("id"))
+    # Lost published copies of KNOWN observations restore as
+    # one complete selection (0126 t3-1): every lost copy's
+    # surviving bytes substitute together, the digest must
+    # reproduce over that whole set, and the verified bytes
+    # are materialized back into the immutable published
+    # copies inside the locked arm. Rows then bind to those
+    # copies (phase below), so source bytes after publication
+    # — a session continuing with one more user message —
+    # are irrelevant. Anything unverifiable refuses and
+    # preserves the published result (0126-2).
+    _missing = [r for r in _rows
+                if r.get("id") not in _skip_ids
+                and isinstance(r.get("check_pass"), bool)
+                and not os.path.isfile(mapping.get(r.get("id")))]
+    if _missing:
+        # Every lost copy substitutes for the digest (an
+        # unknown row's lost copy must not make the known
+        # rows' restore unverifiable); all verified lost
+        # copies are then materialized.
+        _all_missing = [r for r in _rows
+                        if r.get("id") not in _skip_ids
+                        and not os.path.isfile(
+                            mapping.get(r.get("id")))]
+        _ids = {r.get("id") for r in _all_missing}
+        _digests = {_published_digest_name(mapping.get(i))
+                    for i in _ids}
+        _computed = _published_selection_digest(
+            prior, mapping, substitute_ids=_ids)
+        if len(_digests) != 1 or None in _digests or \
+                _computed != next(iter(_digests)):
+            row = _missing[0]
+            raise SystemExit(
+                "refusing: published rollout copy for "
+                f"{row.get('id')} ({mapping.get(row.get('id'))}) "
+                "is missing and no surviving copy reproduces "
+                "the published selection digest; its known "
+                "published checker outcome (check_pass="
+                f"{row.get('check_pass')!r}) is terminal and "
+                "must never become replaceable through a "
+                "partial restore. Restore the published probe "
+                "view or use a fresh scratch.")
+        _digest_name = next(iter(_digests))
+        for row in _all_missing:
+            copy = mapping.get(row.get("id"))
+            survivor = row.get("rollout_source") or \
+                row.get("rollout")
+            if "rollout_source" not in row and survivor:
+                row["rollout_source"] = survivor
+            if scratch and survivor and os.path.isfile(survivor):
+                os.makedirs(os.path.dirname(copy), exist_ok=True)
+                if os.path.islink(copy):
+                    os.unlink(copy)
+                _tmp_copy = copy + ".restore-tmp"
+                if os.path.islink(_tmp_copy):
+                    os.unlink(_tmp_copy)
+                shutil.copyfile(survivor, _tmp_copy)
+                os.replace(_tmp_copy, copy)
+        # The digest must now reproduce over the restored
+        # immutable copies themselves, with no substitution.
+        if scratch and _published_selection_digest(
+                prior, mapping) != _digest_name:
+            raise SystemExit(
+                "refusing: restored published rollout copies "
+                f"under probe-homes/{_digest_name} do not "
+                "reproduce their published selection digest; "
+                "unverifiable published bytes cannot certify "
+                "the outcome the manifest published. Restore "
+                "the published probe view or use a fresh "
+                "scratch.")
     _digest_cache = {}
-    for row in (prior.get("tasks") or []):
-        if not isinstance(row, dict):
+    for row in _rows:
+        if row.get("id") in _skip_ids:
             continue
         src = row.get("rollout")
         copy = mapping.get(row.get("id"))
         if not copy:
             continue
         if not os.path.isfile(copy):
-            # A lost published copy of a KNOWN observation is
-            # terminal (0126-2): silently keeping the mutable
-            # source path made the row replaceable once the
-            # source was gone too, and let an attempt-2 pass
-            # replace the published attempt-1 failure. The one
-            # recovery is another copy (here, the recorded
-            # source) whose bytes reproduce the published
-            # selection digest exactly; anything else refuses
-            # in preflight and preserves the published result.
-            if isinstance(row.get("check_pass"), bool):
-                digest_name = _published_digest_name(copy)
-                if digest_name is not None and \
-                        _published_selection_digest(
-                            prior, mapping,
-                            substitute_id=row.get("id")) \
-                        == digest_name:
-                    # The verified surviving bytes become the
-                    # row's evidence (0126 t2-1): on a second
-                    # retry the row may already name the lost
-                    # published copy, and leaving it pointing
-                    # there made the known outcome replaceable
-                    # even though verification had just passed
-                    # on the recorded source.
-                    survivor = row.get("rollout_source") or \
-                        row.get("rollout")
-                    if survivor and os.path.isfile(survivor):
-                        if "rollout_source" not in row:
-                            row["rollout_source"] = survivor
-                        row["rollout"] = survivor
-                        row["rollout_from_published_copy"] = True
-                    continue
-                raise SystemExit(
-                    "refusing: published rollout copy for "
-                    f"{row.get('id')} ({copy}) is missing and no "
-                    " surviving copy reproduces the published "
-                    "selection digest; its known published "
-                    f"checker outcome (check_pass="
-                    f"{row.get('check_pass')!r}) is terminal and "
-                    "must never become replaceable through a "
-                    "partial restore. Restore the published "
-                    "probe view or use a fresh scratch.")
-            continue
-        # Physical containment (b7f6 t3): the probe-homes root
-        # itself must resolve inside the locked scratch, not
-        # merely contain the copy after following its own link.
-        if scratch and not (
-                _is_within(os.path.join(scratch, "probe-homes"),
-                           scratch)
-                and _is_within(
-                    copy, os.path.join(scratch, "probe-homes"))):
+            # Only unknown observations reach here (known ones
+            # restored or refused above): nothing terminal
+            # binds to the lost copy.
+            if not scratch and isinstance(
+                    row.get("check_pass"), bool):
+                # No locked arm to materialize into (synthetic
+                # callers only; production always passes the
+                # scratch): keep the verified survivor binding.
+                survivor = row.get("rollout_source") or \
+                    row.get("rollout")
+                if survivor and os.path.isfile(survivor):
+                    row["rollout"] = survivor
+                    row["rollout_from_published_copy"] = True
             continue
         # The copy's bytes must reproduce the published
         # selection digest before they are anyone's evidence
@@ -833,28 +901,35 @@ def recover_unpublished_binding_cohort(scratch, prior, order,
                 "the record/snapshot, re-run its tasks in a "
                 "fresh attempt, or use a fresh scratch.")
         # Pilot validity in recovery (0126-5): a pinned
-        # record's known checker results need launch-setting
-        # evidence — a rollout that recorded a sandbox or
-        # approval policy contradicting the protocol (the
-        # invalidated workspace-write pilot), or no rollout
-        # at all, can never count as a pinned observation,
-        # however its checkers scored.
+        # record's CONTRIBUTORS need launch-setting evidence
+        # — known checker results AND probe-eligible rows
+        # with an unknown checker, which still enter the
+        # pinned firing denominator (0126 t3-3). A rollout
+        # that recorded a sandbox or approval policy
+        # contradicting the protocol (the invalidated
+        # workspace-write pilot), or no rollout at all, can
+        # never count as a pinned observation, however its
+        # checkers scored; evidence is read only from the
+        # row's own arm/thread/task rollout (0126 t3-2).
+        annotate_probe_eligibility(doc_tasks)
         if _doc_claim:
             for r in doc_tasks:
-                if not isinstance(r.get("check_pass"), bool):
+                if not _row_is_pinned_contributor(r):
                     continue
                 _launch_problem = _row_launch_settings_problem(
-                    r, require_evidence=True)
+                    r, require_evidence=True,
+                    sessions_tree=sessions_tree_arg)
                 if _launch_problem:
                     raise SystemExit(
                         f"refusing: unpublished attempt record "
                         f"{path} row {r['id']} cannot certify "
-                        f"its pinned checker result "
+                        f"its pinned observation "
                         f"({_launch_problem}); sandbox-invalid "
-                        "or unevidenced checker outcomes never "
-                        "count as pinned observations. Re-run "
-                        "its tasks in a fresh attempt or use a "
-                        "fresh scratch.")
+                        "or unevidenced outcomes — known checker "
+                        "or probe-eligible unknown checker — "
+                        "never count as pinned observations. "
+                        "Re-run its tasks in a fresh attempt "
+                        "or use a fresh scratch.")
         for r in doc_tasks:
             row_fp = _fingerprint_value(r.get("config_fingerprint"))
             if row_fp is not None and doc_fp is not None \
@@ -1774,7 +1849,8 @@ def cohort_manifest_config_source(prior, recovered_cohort):
 
 
 def verify_manifest_config_matches_cohort(results, selected_rows,
-                                          probe_eligible_ids=None):
+                                          probe_eligible_ids=None,
+                                          sessions_tree=None):
     """Refuse a manifest whose pin/fingerprint misdescribe rows.
 
     Every binding selected row carries the pin state and config
@@ -1890,20 +1966,28 @@ def verify_manifest_config_matches_cohort(results, selected_rows,
             bad.append(
                 f"{row['id']} pin_verified={row['pin_verified']!r} "
                 f"!= manifest {manifest_pin!r}")
-        if bool(manifest_pin) and known_checker:
-            # Sandbox-invalid checkers never count as pinned
-            # observations (0126-5): selection excludes the
-            # pilot's rollouts from the firing denominator,
+        if bool(manifest_pin):
+            # Sandbox-invalid contributors never count as
+            # pinned observations (0126-5): selection excludes
+            # the pilot's rollouts from the firing denominator,
             # but task_success counts every known checker
             # result — a rollout that itself recorded
             # contradicting sandbox/approval settings must
-            # refuse the pinned manifest here too.
-            # One evidence rule, fresh and in recovery
-            # (0126 t2-2): affirmative evidence of both
-            # mandatory settings, from the rollout or the
-            # attempt's persisted verified settings.
+            # refuse the pinned manifest here too. The same
+            # requirement covers probe-eligible rows with an
+            # UNKNOWN checker (0126 t3-3): they enter the
+            # pinned firing denominator, so checker
+            # availability does not establish sandbox validity.
+            # One evidence rule in recovery, preflight and
+            # here (0126 t2-2/t3-3): affirmative evidence of
+            # both mandatory settings, from the row's OWN
+            # rollout (0126 t3-2) or the attempt's persisted
+            # verified settings. Every row reaching this
+            # point is a contributor (binding, eligible or
+            # known checker) by the filter above.
             _launch_problem = _row_launch_settings_problem(
-                row, require_evidence=True)
+                row, require_evidence=True,
+                sessions_tree=sessions_tree)
             if _launch_problem:
                 bad.append(f"{row['id']} {_launch_problem}")
         if bool(manifest_pin) and (eligible or known_checker):
@@ -2205,7 +2289,7 @@ def retry_replaceable_ids(prior_rows, order, sessions_tree=None):
 def refuse_incompatible_retained_contributors(
         prior_rows, requested_ids, config_fingerprint,
         prior_fingerprint=None, replaceable_ids=None,
-        cohort_manifest=None):
+        cohort_manifest=None, sessions_tree=None):
     """Refuse a KNOWN-incompatible partial retry before launch.
 
     Final verification refuses when any retained measured
@@ -2241,7 +2325,8 @@ def refuse_incompatible_retained_contributors(
         if cohort_manifest is not None:
             try:
                 verify_manifest_config_matches_cohort(
-                    dict(cohort_manifest), rows)
+                    dict(cohort_manifest), rows,
+                    sessions_tree=sessions_tree)
             except SystemExit as e:
                 raise SystemExit(
                     "refusing before launch: every requested "
@@ -2270,14 +2355,18 @@ def refuse_incompatible_retained_contributors(
         row_fp = _fingerprint_value(r.get("config_fingerprint"))
         effective = row_fp if row_fp is not None else prior_top
         # Publication checks apply to retained rows HERE, in
-        # preflight (0126 t2-3): a retained known checker whose
+        # preflight (0126 t2-3): a retained CONTRIBUTOR whose
         # launch settings contradict — or do not affirmatively
         # evidence — the protocol can never publish under a
         # pinned attempt, so discovering that after the retry
-        # recorded its attempt only spends the retry.
+        # recorded its attempt only spends the retry. The
+        # contributor set includes probe-eligible rows with
+        # an unknown checker (0126 t3-3): every row reaching
+        # here passed the binding/known/eligible filter.
         launch_problem = _row_launch_settings_problem(
-            r, require_evidence=True) \
-            if bool(new_pin) and known_checker else None
+            r, require_evidence=True,
+            sessions_tree=sessions_tree) \
+            if bool(new_pin) else None
         reason = None
         if "pin_verified" in r and new_pin is not None and \
                 bool(r["pin_verified"]) != bool(new_pin):
@@ -2376,7 +2465,85 @@ def _rollout_ownership(path):
     return info
 
 
-def _row_launch_settings_evidence(row):
+def _row_is_pinned_contributor(row):
+    """A row that counts in a pinned cohort (0126 t3-3).
+
+    Binding rows, known checker outputs (task_success), AND
+    probe-eligible rows with an UNKNOWN checker — the last
+    sit in the firing-rate denominator, so checker
+    availability never decides whether launch evidence is
+    required. Recovery, preflight and final verification
+    all judge contributors by this one predicate."""
+    if not isinstance(row, dict):
+        return False
+    return (row_is_binding(row)
+            or isinstance(row.get("check_pass"), bool)
+            or bool(row.get("eligible") or row.get("probe_eligible")
+                    or row.get("probe_status") == "eligible"))
+
+
+def _rollout_belongs_to_row(row, path, info=None, sessions_tree=None):
+    """Whether a rollout file is THIS row's own launch.
+
+    Launch settings may be read only from the arm's own
+    rollout (0126 t3-2): thread/session identity, recorded
+    workspace, sessions-tree containment (explicit trees, or
+    the tree derived from the row's recorded repo, published
+    probe views included) and the frozen task's prompt must
+    all agree with the row. A rollout disqualified on any
+    axis — another arm's genuine rollout included — supplies
+    no evidence for this row; neutral (unrecorded) identity
+    is not disqualifying, exactly as in mapping validation."""
+    row = row or {}
+    if info is None:
+        info = _rollout_ownership(path)
+    thread = row.get("thread_id")
+    if thread and str(thread) not in os.path.basename(str(path)):
+        return False
+    if info.get("session_id") and thread and \
+            info["session_id"] != thread:
+        return False
+    repo = row.get("repo")
+    if repo and info.get("cwd") and \
+            os.path.realpath(str(info["cwd"])) != \
+            os.path.realpath(str(repo)):
+        return False
+    trees = []
+    if sessions_tree:
+        if isinstance(sessions_tree, (list, tuple, set)):
+            trees = [str(t) for t in sessions_tree if t]
+        else:
+            trees = [str(sessions_tree)]
+    elif repo and os.path.basename(
+            os.path.dirname(os.path.realpath(str(repo)))) == "repos":
+        derived_scratch = os.path.dirname(os.path.dirname(
+            os.path.realpath(str(repo))))
+        derived = os.path.realpath(os.path.join(
+            derived_scratch, "home", ".codex", "sessions"))
+        if not _is_within(derived, derived_scratch):
+            return False
+        trees = [derived, os.path.join(derived_scratch,
+                                        "probe-homes")]
+    if trees and not any(_is_within(path, t) for t in trees):
+        return False
+    tid = row.get("id")
+    refs = _frozen_task_refs()
+    if tid in refs:
+        if info.get("cwd"):
+            base = os.path.basename(str(info["cwd"]).rstrip("/"))
+            for oid, o in refs.items():
+                if oid != tid and o.get("slug") and \
+                        base == f"{oid}-{o['slug']}":
+                    return False
+        authored = _authored_prompts(info.get("prompts"))
+        own = _norm_ws(refs[tid].get("prompt"))
+        if authored and own and \
+                any(_norm_ws(a) != own for a in authored):
+            return False
+    return True
+
+
+def _row_launch_settings_evidence(row, sessions_tree=None):
     """All launch-settings evidence a row carries (0126 t2-2).
 
     Two independent sources, unioned so a contradiction in
@@ -2384,9 +2551,12 @@ def _row_launch_settings_evidence(row):
     it was recorded (`launch_settings`, stamped from the
     per-launch verified config and the rollout itself), and
     the rollout file's own turn_context records when the
-    file still exists. Returns (sandbox_values,
-    approval_values) as lists of strings; empty means that
-    setting is unevidenced — absence, never affirmation."""
+    file still exists AND is validated as this row's own
+    arm/thread/task rollout (0126 t3-2) — settings come only
+    from the row's own launch, never another arm's rollout.
+    Returns (sandbox_values, approval_values) as lists of
+    strings; empty means that setting is unevidenced —
+    absence, never affirmation."""
     sandboxes, approvals = [], []
 
     def _add(dst, value):
@@ -2406,8 +2576,15 @@ def _row_launch_settings_evidence(row):
     path = (row or {}).get("rollout")
     if path and os.path.isfile(path):
         info = _rollout_ownership(path)
-        _add(sandboxes, info.get("sandbox_policies"))
-        _add(approvals, info.get("approval_policies"))
+        # Ownership BEFORE evidence (0126 t3-2): a rollout
+        # already disqualified as another launch's supplies
+        # no settings for this row. Independent persisted
+        # settings recorded for the actual launch (above)
+        # are then the only evidence that can certify it.
+        if _rollout_belongs_to_row(row, path, info=info,
+                                   sessions_tree=sessions_tree):
+            _add(sandboxes, info.get("sandbox_policies"))
+            _add(approvals, info.get("approval_policies"))
     return sandboxes, approvals
 
 
@@ -2435,7 +2612,8 @@ def stamp_row_launch_settings(row, verified_sandbox=None,
     return row
 
 
-def _row_launch_settings_problem(row, require_evidence=False):
+def _row_launch_settings_problem(row, require_evidence=False,
+                                 sessions_tree=None):
     """Launch settings contradicting — or not evidencing —
     the protocol (0126-5, t2-2).
 
@@ -2449,7 +2627,8 @@ def _row_launch_settings_problem(row, require_evidence=False):
     settings, evidences nothing about the settings the
     checker ran under, and absence of evidence is never
     affirmative evidence of either mandatory setting."""
-    sandboxes, approvals = _row_launch_settings_evidence(row)
+    sandboxes, approvals = _row_launch_settings_evidence(
+        row, sessions_tree=sessions_tree)
     bad_sandbox = [s for s in sandboxes
                    if s != "danger-full-access"]
     bad_approval = [a for a in approvals if a != "never"]
@@ -3853,6 +4032,77 @@ def resolve_prepare_inputs(live_codex, live_skills, pin_file=None,
             "extra": extra}
 
 
+def _plugins_frozen_marker(codex_home):
+    return os.path.join(codex_home, "plugins-frozen.json")
+
+
+def _write_plugins_frozen_marker(codex_home, live_codex, source):
+    fp = fingerprint_tree(os.path.join(codex_home, "plugins"))
+    safe_write_json(
+        _plugins_frozen_marker(codex_home),
+        {"source": source,
+         "file_count": fp["file_count"],
+         "aggregate_sha256": fp["aggregate_sha256"]},
+        live_codex)
+    return fp
+
+
+def verify_plugin_cache_frozen(codex_home):
+    """Preflight: the frozen plugin tree is complete (t3-5).
+
+    A cold scratch (no plugin tree at all) or a partial one
+    (no completeness marker, or a tree that no longer matches
+    the fingerprint recorded when it was frozen — an
+    interrupted copy, a lost file, cache populated during a
+    task) refuses BEFORE the first measured task, never after
+    spending it. Returns the verified fingerprint."""
+    dst = os.path.join(codex_home, "plugins")
+    marker = _plugins_frozen_marker(codex_home)
+    if not os.path.isdir(dst):
+        raise SystemExit(
+            "refusing: plugin cache is cold — no frozen "
+            f"plugin tree at {dst}; the first measured task "
+            "would run against whatever the cache populates "
+            "during it instead of one frozen skill set. "
+            "Re-prepare the scratch so the plugin tree is "
+            "frozen and verified before T01.")
+    if not os.path.isfile(marker):
+        raise SystemExit(
+            "refusing: plugin tree at "
+            f"{dst} carries no completeness marker "
+            f"({marker}); a partially copied or unverified "
+            "plugin cache cannot be the frozen skill set a "
+            "measured task sees. Re-prepare the scratch so "
+            "the plugin tree is materialized and verified "
+            "before T01.")
+    try:
+        with open(marker) as f:
+            recorded = json.load(f)
+    except Exception as e:
+        raise SystemExit(
+            f"refusing: plugin-cache completeness marker "
+            f"{marker} cannot be read ({type(e).__name__}); "
+            "the frozen plugin tree is unverifiable. "
+            "Re-prepare the scratch.")
+    fp = fingerprint_tree(dst)
+    if not isinstance(recorded, dict) or \
+            recorded.get("file_count") != fp["file_count"] or \
+            recorded.get("aggregate_sha256") != \
+            fp["aggregate_sha256"]:
+        raise SystemExit(
+            "refusing: plugin tree at "
+            f"{dst} does not match the fingerprint recorded "
+            "when it was frozen (recorded "
+            f"{(recorded or {}).get('file_count')!r} files / "
+            f"{str((recorded or {}).get('aggregate_sha256'))[:12]}, "
+            f"found {fp['file_count']} files / "
+            f"{fp['aggregate_sha256'][:12]}); a partial, "
+            "drifted or mid-population plugin cache must "
+            "refuse before the first measured task. Restore "
+            "the frozen plugin tree or re-prepare.")
+    return fp
+
+
 def freeze_plugin_skill_roots(codex_home, live_codex):
     """Freeze the plugin skill set at scratch creation (0126 t2-4).
 
@@ -3869,13 +4119,53 @@ def freeze_plugin_skill_roots(codex_home, live_codex):
     execute snapshot fingerprints exactly that state, and
     the drift check then holds it fixed through the last
     task. An already-present plugin tree is never
-    overwritten: it is the state earlier tasks measured."""
+    overwritten: it is the state earlier tasks measured.
+
+    Completeness is verified, never assumed (0126 t3-5):
+    the tree is copied to a temporary sibling, fingerprint-
+    compared against the live source, and only then renamed
+    into place and marked with its frozen fingerprint
+    (`plugins-frozen.json`). A cold live source (no plugins
+    directory) freezes a stable EMPTY tree with the same
+    marker, so "absent" is a verified configuration rather
+    than a cache that populates during T01. An
+    already-present tree must verify against its marker —
+    a partially copied tree refuses instead of passing."""
     src = os.path.join(live_codex, "plugins")
     dst = os.path.join(codex_home, "plugins")
-    if os.path.lexists(dst) or not os.path.isdir(src):
-        return False
-    shutil.copytree(src, dst, symlinks=False,
+    if os.path.lexists(dst):
+        verify_plugin_cache_frozen(codex_home)
+        return True
+    if not os.path.isdir(src):
+        os.makedirs(dst)
+        _write_plugins_frozen_marker(
+            codex_home, live_codex, "stable-empty (no live "
+            "plugins directory)")
+        return True
+    tmp_dst = os.path.join(codex_home, "plugins.freeze-tmp")
+    if os.path.islink(tmp_dst) or os.path.isfile(tmp_dst):
+        os.unlink(tmp_dst)
+    elif os.path.isdir(tmp_dst):
+        shutil.rmtree(tmp_dst)
+    shutil.copytree(src, tmp_dst, symlinks=False,
                     ignore_dangling_symlinks=True)
+    src_fp = fingerprint_tree(src)
+    tmp_fp = fingerprint_tree(tmp_dst)
+    expected = {rel: sha for rel, sha in src_fp["files"].items()
+                if not str(sha).startswith("UNREADABLE:")}
+    if tmp_fp["files"] != expected:
+        shutil.rmtree(tmp_dst, ignore_errors=True)
+        raise SystemExit(
+            "refusing: frozen plugin copy does not reproduce "
+            f"the live plugin tree at {src} "
+            f"({len(tmp_fp['files'])} of {len(expected)} "
+            "readable files verified); an incomplete plugin "
+            "cache must never become the prepared tree. Fix "
+            "the live plugin tree and re-prepare.")
+    os.rename(tmp_dst, dst)
+    _write_plugins_frozen_marker(
+        codex_home, live_codex, os.path.abspath(src))
+    verify_plugin_cache_frozen(codex_home)
     return True
 
 
@@ -4298,6 +4588,11 @@ def main():
     if not os.path.exists(os.path.join(args.scratch, "results.json")) \
             and not _listdir_refusing(_attempts_dir, "attempt records"):
         freeze_plugin_skill_roots(codex_home, args.live_codex_home)
+    # Plugin-cache completeness is a preflight (0126 t3-5),
+    # verified for EVERY execute — cold, partially copied,
+    # or drifted-since-freeze trees refuse here, before the
+    # snapshot and before T01, never after spending a task.
+    verify_plugin_cache_frozen(codex_home)
     # ONE capture of the measured home (b7f6 t7): the pin
     # verifier, the attempt fingerprint and the published
     # active layer all consume this snapshot's file map, so
@@ -4394,7 +4689,8 @@ def main():
             or {}).get("config_fingerprint"),
         replaceable_ids=prior_replaceable,
         cohort_manifest=cohort_manifest_config_source(
-            prior, recovered_cohort))
+            prior, recovered_cohort),
+        sessions_tree=trusted_trees)
     safe_write_json(os.path.join(args.scratch, "execute-snapshot.json"),
                     snapshot, args.live_codex_home)
     results = {"arm": settings["arm"], "model": settings["model"],
@@ -4456,6 +4752,29 @@ def main():
             verified_sandbox=("danger-full-access"
                               if pin_verified else None),
             verified_approval=("never" if pin_verified else None))
+        # Validate THIS row immediately (0126 t3-4): a newly
+        # observed sandbox/approval contradiction is known
+        # the moment its task returns. Quarantine loudly NOW
+        # — before the next launch spends another task and
+        # before any exclusive attempt record exists — so the
+        # invalid attempt stays diagnostic-only (its run
+        # outputs under runs/) and the scratch remains
+        # recoverable to its last consistent state. Recording
+        # it as a completed attempt first created a record
+        # recovery had to refuse before any repair could run.
+        # A pinned row additionally needs affirmative evidence.
+        _new_problem = _row_launch_settings_problem(
+            row, require_evidence=bool(pin_verified),
+            sessions_tree=trusted_trees)
+        if _new_problem:
+            raise SystemExit(
+                f"refusing: task {t['id']} just measured "
+                f"recorded launch settings that invalidate "
+                f"this attempt ({_new_problem}); stopping "
+                "before any further launch and before "
+                "recording the attempt, so the scratch stays "
+                "recoverable to its last consistent state. "
+                "Fix the launch settings and re-run.")
         print(f"   exit={row['codex_exit']} check_pass={row['check_pass']} "
               f"thread={row['thread_id']} {row['seconds']}s", flush=True)
         new_rows.append(row)
@@ -4516,7 +4835,8 @@ def main():
                            results.get("started")) if s]
     if _starts:
         results["started"] = min(_starts)
-    verify_manifest_config_matches_cohort(results, selected)
+    verify_manifest_config_matches_cohort(
+        results, selected, sessions_tree=trusted_trees)
     results["tasks"] = selected
     results["attempt"] = attempt_no
     results["attempts"] = prior_attempts + [
@@ -4583,7 +4903,8 @@ def main():
     # the manifest's pin/fingerprint must describe the FINAL
     # staged binding rows, not only the rows as they stood at
     # merge time — staging can change which rows are binding.
-    verify_manifest_config_matches_cohort(results, selected)
+    verify_manifest_config_matches_cohort(
+        results, selected, sessions_tree=trusted_trees)
     out = os.path.join(args.scratch, "results.json")
     safe_write_json(out, results, args.live_codex_home)
     publish_probe_home_link(args.scratch, results["probe_home"],

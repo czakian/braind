@@ -146,7 +146,19 @@
 #      task record is never evidence of a user-turn start;
 #      queued items preserve both texts; and decoded-ID
 #      registration accumulates, so a later materialization
-#      recovers a drain's full text set. A
+#      recovers a drain's full text set. Receiver-less drain
+#      texts stay pending by delivery ID until a materialization
+#      assigns them; a materialization resolves EVERY reference
+#      it supplies, not the first; a first confirmation records
+#      both start IDs it names on every branch and promotes a
+#      provisional receiver only on positive evidence it owns
+#      the latest start; a drain-backed empty start applies its
+#      proven receiver's retained texts; disagreeing prompt
+#      locations on one start, malformed record/event envelopes
+#      and undecodable transcript bytes are unverifiable; and
+#      the raw Stop input bytes are validated (no NUL, no
+#      duplicate keys) before any shell-string conversion
+#      (53ca). A
 #      repeated start confirmation never clears
 #      that run's later steers; a recognized user event (by
 #      payload_type) with a malformed non-object payload, and a
@@ -181,7 +193,30 @@
 
 command -v jq >/dev/null 2>&1 || exit 0
 command -v timeout >/dev/null 2>&1 || exit 0
-input=$(timeout 3 cat 2>/dev/null) || exit 0
+command -v python3 >/dev/null 2>&1 || exit 0
+# Validate the ORIGINAL input bytes before any shell-string conversion
+# (53ca #8): bash command substitution silently drops NUL bytes and
+# jq keeps the last duplicate key, so a raw NUL or a duplicated gate
+# field must be rejected here, on the bytes as delivered. The
+# validator re-emits a normalized single JSON value (or nothing).
+input=$(timeout 3 python3 -c '
+import json, sys
+raw = sys.stdin.buffer.read()
+if not raw or b"\x00" in raw:
+    sys.exit(1)
+def no_dup(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError("duplicate key")
+        obj[k] = v
+    return obj
+try:
+    obj = json.loads(raw.decode("utf-8"), object_pairs_hook=no_dup)
+except Exception:
+    sys.exit(1)
+sys.stdout.write(json.dumps(obj))
+' 2>/dev/null) || exit 0
 [[ -n "$input" ]] || exit 0
 
 # 1. Strict guard: exactly one value, an object, a Stop, boolean false.
@@ -225,7 +260,13 @@ def read_log(path):
         f.seek(0, os.SEEK_END)
         size = f.tell()
         f.seek(max(0, size - LIMIT))
-        return f.read().decode("utf-8", "ignore"), size <= LIMIT
+        data = f.read()
+        try:
+            # Strict decode (53ca #7): discarding undecodable bytes
+            # could hide an instruction, so the log is unverifiable.
+            return data.decode("utf-8"), size <= LIMIT
+        except UnicodeDecodeError:
+            return "", False
 
 def ancestors(d):
     for _ in range(9):
@@ -310,6 +351,12 @@ confirmed_runs = set()  # runs whose FIRST associated start confirmation
 decoded_ids = {}  # intent/delivery/record id -> decoded instruction texts
 drained_runs = set()  # runs whose empty started a decoded drain explains
 pending_drain = False  # drain seen, its (run-id-less) empty start pending
+pending_drain_receiver = None  # that pending drain's receiver, when
+# the drain record itself proves one (53ca #5); None = unproven
+unresolved = []  # user drain texts whose receiver no record has
+# proven yet, each {"ids": {...}, "texts": [...]} (53ca #1): an
+# exact demand here could belong to any later start, so it stays
+# silent until a materialization assigns it by ID
 # The active top-level reply (current_run + seg_prompts) is tracked
 # independently of inbox receivers (review 7e30 #1): a child drain or a
 # delayed delivery names a RECEIVING run, never a new top-level turn,
@@ -384,6 +431,13 @@ def apply_run_texts(run):
     for t in run_texts.pop(run, []):
         if t not in seg_prompts:
             seg_add(t)
+
+def unresolved_resolve(ids):
+    # A materialization naming an unresolved drain by ID assigns
+    # its texts through the normal receiver paths (53ca #1): the
+    # pool entry leaves, whichever run the assignment proved.
+    unresolved[:] = [e for e in unresolved if not any(
+        isinstance(i, str) and i and i in e["ids"] for i in ids)]
 
 def apply_receiver_text(text, targets):
     # Apply a user text recovered by queue item id to its RECEIVING
@@ -655,6 +709,10 @@ if path:
             verifiable = False
             continue
         if not isinstance(d, dict):
+            # A non-object record (53ca #7) is a malformed envelope:
+            # it could carry a user record the dispatch below would
+            # never see, so eligibility is unknown.
+            verifiable = False
             continue
         cur_seq += 1
         ptype = d.get("payload_type")
@@ -667,12 +725,20 @@ if path:
             # name no user instruction and stay ignored.
             if ptype in ("runtime.user_intent.accepted",
                          "runtime.user_intent.materialized",
-                         "turn.input.user"):
+                         "turn.input.user", "runtime.session"):
                 verifiable = False
             continue
-        event = payload.get("event") or {}
-        if not isinstance(event, dict):
+        raw_event = payload.get("event")
+        if raw_event is not None and not isinstance(raw_event, dict):
+            # A present but non-object event on the session carrier
+            # (53ca #7) could hide a started/steer record: the
+            # delivered instructions are unverifiable. Other
+            # payload types carry no event-dispatched instruction.
+            if ptype == "runtime.session":
+                verifiable = False
             event = {}
+        else:
+            event = raw_event or {}
         kind = event.get("kind")
         if kind == "assistant_tool_calls_committed":
             calls = event.get("tool_calls")
@@ -719,13 +785,27 @@ if path:
                               outcome.get("delivery_record_id"),
                               outcome.get("run_started_session_record_id"),
                               outcome.get("run_started_source_record_id")]
+                # Resolve ALL supplied references and take the
+                # union of their decoded texts (53ca #2): stopping
+                # at the first known ID hid additional instructions
+                # the same outcome explicitly names (e.g. a benign
+                # intent ID in front of an exact drain record).
                 matched = None
-                matched_id = None  # the id that associated (7e30 t2 #1)
+                matched_ids = []  # every id that associated (t2 #1)
                 for c in candidates:
-                    if isinstance(c, str) and c in decoded_ids:
-                        matched = decoded_ids[c]
-                        matched_id = c
-                        break
+                    if isinstance(c, str) and c in decoded_ids \
+                            and c not in matched_ids:
+                        matched_ids.append(c)
+                        for t in decoded_ids[c]:
+                            if matched is None:
+                                matched = []
+                            if t not in matched:
+                                matched.append(t)
+                if matched is not None:
+                    if not matched:
+                        matched = []
+                    unresolved_resolve(matched_ids)
+                matched_id = matched_ids[0] if matched_ids else None
                 if matched is None:
                     verifiable = False  # unmatched user delivery
                 elif okind == "top_level_turn_started":
@@ -752,9 +832,10 @@ if path:
                     # distinct turn, so it resets nothing.
                     orun = outcome.get("run_id")
                     if isinstance(orun, str) and orun:
-                        # Consume only the entry this confirmation's
-                        # associating id names (7e30 t2 #1).
-                        unbound_bind_id(matched_id)
+                        # Consume only entries this confirmation's
+                        # associating ids name (7e30 t2 #1, 53ca #2).
+                        for _mid in matched_ids:
+                            unbound_bind_id(_mid)
                     # A confirmation may reference its start record
                     # directly (7e30 t6 #1): when that record was
                     # already observed — its start omitted the run
@@ -822,17 +903,25 @@ if path:
                             # whose owner is still unproven. Record
                             # it, but preserve latest_start_rec and
                             # the provisional seating.
-                            superseded_ref = bool(
+                            # Promotion past a provisional seating
+                            # requires POSITIVE evidence this run
+                            # owns the LATEST start (53ca #4): a
+                            # missing or unresolved start reference
+                            # proves nothing, exactly like one
+                            # naming an older start, so the
+                            # provisional seating (and the final
+                            # retained-text check it enables) stands.
+                            proven_latest = bool(
                                 ref_rec and latest_start_rec
-                                and ref_rec != latest_start_rec)
-                            if not superseded_ref:
+                                and ref_rec == latest_start_rec)
+                            if proven_latest:
                                 current_provisional = False
                             started_runs.add(orun)
                             if ref_rec:
                                 started_identity.setdefault(
                                     orun, (ref_rec,
                                            start_records[ref_rec][0]))
-                                if not superseded_ref:
+                                if proven_latest:
                                     latest_start_rec = ref_rec
                             for t in matched:
                                 if t not in seg_prompts:
@@ -899,6 +988,26 @@ if path:
                                     orun)
                             apply_run_texts(orun)
                             pending_drain = False  # distinct turn (7e30 #3)
+                        # Record the start IDs this first
+                        # confirmation supplied even when no start
+                        # row has been seen under them yet (53ca
+                        # #3): on the current/record-only branches
+                        # they were previously dropped, so the
+                        # run's late start row looked like a new
+                        # turn and cleared a later segment. Both
+                        # supplied IDs alias one canonical start
+                        # whose prompt is this turn's first decoded
+                        # block, so a late row carrying either ID
+                        # replay-resolves to this same start.
+                        if raw_refs and not ref_conflict and not any(
+                                resolve_start_ref(c) for c in raw_refs):
+                            _canon = f"\x00conf-alias:{cur_seq}"
+                            for c in raw_refs:
+                                start_alias.setdefault(c, _canon)
+                            start_records.setdefault(_canon, (
+                                matched[0] if matched else None, orun))
+                            started_identity.setdefault(orun, (
+                                _canon, matched[0] if matched else None))
                 else:  # active_run_delivery (7e30 #1 + #2)
                     # Apply the matched blocks to the RECEIVING run:
                     # into the segment when that run owns the active
@@ -910,7 +1019,8 @@ if path:
                     receiver = orun if isinstance(orun, str) and orun \
                         else run_id
                     if receiver:
-                        unbound_bind_id(matched_id)  # own entry only (t2 #1)
+                        for _mid in matched_ids:
+                            unbound_bind_id(_mid)  # own entries (t2 #1)
                         if receiver == current_run or current_run is None:
                             for t in matched:
                                 if t not in seg_prompts:
@@ -991,6 +1101,7 @@ if path:
             # association: after an intervening drain, which delivery
             # an ID-less empty start belongs to is ambiguous (7e30 #3).
             pending_drain = False
+            pending_drain_receiver = None
             snap = event.get("delivery_snapshot")
             snap_present = "delivery_snapshot" in event and snap is not None
             ssrc = snap.get("source") if isinstance(snap, dict) else None
@@ -1156,6 +1267,10 @@ if path:
                         drained_user_runs.update(targets)
                     if not no_fallback:
                         pending_drain = True
+                        # Retain WHO this drain proved as receiver
+                        # (53ca #5), not just that a drain happened.
+                        pending_drain_receiver = targets[0] \
+                            if targets else None
                     # The receiver is recorded above only: a drain
                     # (notably a split child drain) never moves the
                     # active top-level reply (7e30 #1).
@@ -1205,6 +1320,17 @@ if path:
                             unbound_consume_text(
                                 stored_text, ids=drain_ids)
                         apply_receiver_text(stored_text, targets)
+                    if not targets and (snap_texts or stored_texts):
+                        # No record on this drain proves a receiver
+                        # (53ca #1): keep its texts pending by
+                        # delivery identity instead of letting the
+                        # next start clear them from the segment.
+                        unresolved.append({
+                            "ids": {i for i in (rec_id,
+                                                event.get("item_id"))
+                                    if isinstance(i, str) and i},
+                            "texts": list(dict.fromkeys(
+                                snap_texts + stored_texts))})
                     if not snap_texts and not stored_texts:
                         verifiable = False  # drained steer, no text
         elif ptype == "turn.input.user":
@@ -1216,6 +1342,18 @@ if path:
             # it never clears the segment a same-run steer has since
             # joined (7e30 t2 #2). The same ID with a CHANGED prompt
             # or run is contradictory evidence (7e30 t3 #4).
+            _pvals = ([payload.get("prompt")] if "prompt" in payload
+                      else []) + ([event.get("prompt")]
+                                  if "prompt" in event else [])
+            _pstrs = {v for v in _pvals if isinstance(v, str) and v}
+            if len(_pstrs) > 1 or (_pstrs and any(
+                    not isinstance(v, str) and v is not None
+                    for v in _pvals)):
+                # The start's supported prompt locations disagree
+                # (53ca #6): which text the user instructed is
+                # unverifiable, so field precedence must not hide
+                # a restriction in either location.
+                verifiable = False
             prompt = payload.get("prompt")
             if not (isinstance(prompt, str) and prompt):
                 prompt = event.get("prompt")
@@ -1311,6 +1449,16 @@ if path:
             # never clear the segment or switch the active reply.
             # The same ID with a CHANGED prompt or run is
             # contradictory evidence (7e30 t3 #4).
+            _pvals = ([event.get("prompt")] if "prompt" in event
+                      else []) + ([payload.get("prompt")]
+                                  if "prompt" in payload else [])
+            _pstrs = {v for v in _pvals if isinstance(v, str) and v}
+            if len(_pstrs) > 1 or (_pstrs and any(
+                    not isinstance(v, str) and v is not None
+                    for v in _pvals)):
+                # Conflicting prompt locations on one start (53ca
+                # #6), as on the turn.input.user path.
+                verifiable = False
             prompt = event["prompt"] if "prompt" in event else payload.get(
                 "prompt")
             src_rec_id = payload.get("source_run_record_id")
@@ -1421,7 +1569,21 @@ if path:
                             current_run = run_id
                             current_provisional = False
                             apply_run_texts(run_id)
+                    elif pending_drain_receiver:
+                        # The pending drain itself proved its
+                        # receiver (53ca #5): apply that receiver's
+                        # retained texts exactly as the explicit
+                        # run_id form above does, instead of
+                        # accepting the start on the bare boolean.
+                        apply_run_texts(pending_drain_receiver)
+                    else:
+                        # Receiver unproven: no single run's texts
+                        # can be credited, so every retained text
+                        # joins the segment check (53ca #5).
+                        for _r in list(run_texts):
+                            apply_run_texts(_r)
                     pending_drain = False
+                    pending_drain_receiver = None
                 else:
                     verifiable = False
             elif payload.get("kind") == "run":
@@ -1442,6 +1604,11 @@ if any(STICKY.search(p) for p in prompts):
 # An accepted exact demand whose receiving turn was never established
 # could still belong to the current reply: stay silent (7e30 #2).
 if any(EXACT.search(t) for entry in unbound for t in entry["texts"]):
+    print("restricted")
+    sys.exit(0)
+# A receiver-less drain's exact demand was never assigned to a run
+# by any record (53ca #1): it could belong to the current reply.
+if any(EXACT.search(t) for entry in unresolved for t in entry["texts"]):
     print("restricted")
     sys.exit(0)
 # Ownership must be PROVEN (7e30 t8 #1): while the active reply's

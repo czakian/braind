@@ -135,6 +135,100 @@ def safe_write_json(path, obj, live_codex):
     return safe_write_text(path, json.dumps(obj, indent=1), live_codex)
 
 
+def safe_write_json_exclusive(path, obj, live_codex):
+    """Create `path` once; never overwrite an existing record (t6).
+
+    Attempt records are audit history: a retry after a failed
+    manifest publication must not replace the previous attempt's
+    observations. The write lands through a same-directory temp
+    file hard-linked into place, so an existing destination (or a
+    planted symlink at it) refuses instead of being followed."""
+    ap = os.path.abspath(path)
+    parent = os.path.dirname(ap)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+        assert_outside_live(parent, live_codex)
+    assert_outside_live(ap, live_codex)
+    if os.path.lexists(ap):
+        raise SystemExit(
+            f"refusing: attempt record {ap} already exists; attempt "
+            "records are created exclusively and never overwritten. "
+            "Allocate the next attempt number instead.")
+    data = json.dumps(obj, indent=1).encode("utf-8")
+    fd, tmp = tempfile.mkstemp(dir=parent or ".", prefix=".run_arm-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        try:
+            os.link(tmp, ap)
+        except FileExistsError:
+            raise SystemExit(
+                f"refusing: attempt record {ap} already exists; "
+                "attempt records are created exclusively and never "
+                "overwritten.")
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return ap
+
+
+def _attempt_file_number(name):
+    if name.startswith("attempt-") and name.endswith(".json"):
+        mid = name[len("attempt-"):-len(".json")]
+        if mid.isdigit():
+            return int(mid)
+    return None
+
+
+def discover_attempt_records(scratch):
+    """Attempt summaries from the on-disk attempt files (4139 t6).
+
+    Includes attempts whose final manifest publication failed —
+    exactly the records `results.json` cannot name yet — in
+    attempt order."""
+    out = []
+    d = os.path.join(scratch, "attempts")
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return out
+    for name in names:
+        n = _attempt_file_number(name)
+        if n is None:
+            continue
+        rec = {"attempt": n, "file": os.path.join("attempts", name)}
+        try:
+            with open(os.path.join(d, name)) as f:
+                doc = json.load(f)
+        except Exception:
+            doc = {}
+        if isinstance(doc, dict):
+            for k in ("task_ids", "pin_verified", "config_fingerprint",
+                      "started", "finished"):
+                if k in doc:
+                    rec[k] = doc[k]
+        out.append(rec)
+    out.sort(key=lambda r: r["attempt"])
+    return out
+
+
+def next_attempt_number(scratch, prior_attempts=None, prior_attempt=None):
+    """Next attempt id, independent of the last published manifest.
+
+    Deriving it from `results.json` alone reused the number of an
+    attempt whose manifest write had failed, overwriting its
+    record (4139 t6). On-disk attempt files count too."""
+    seen = [0]
+    for a in (prior_attempts or []):
+        if isinstance(a, dict) and isinstance(a.get("attempt"), int):
+            seen.append(a["attempt"])
+    if isinstance(prior_attempt, int):
+        seen.append(prior_attempt)
+    for rec in discover_attempt_records(scratch):
+        seen.append(rec["attempt"])
+    return max(seen) + 1
+
+
 def resolve_execute_settings(manifest, arm=None, model=None, effort=None,
                              pin=None):
     """Effective arm/model/effort for execute: the PREPARED values.
@@ -288,9 +382,13 @@ def probe_rollout_status(path):
     Uses the repo probe's own parse + session-row eligibility, so a
     prompt-only rollout (decoded, no work call) is `ineligible`
     here exactly as in the binding metric — never a known check
-    result alone."""
+    result alone. Eligibility here is PRIMARY-ROOT eligibility
+    (4139 t6): the binding metric's denominator is the probe's
+    `primary_root` block, so a probe-eligible subagent thread is
+    reported as `subagent`, never counted eligible."""
     if not path or not os.path.isfile(path):
         return {"eligible": False, "probe_eligible": False,
+                "probe_eligible_any": False, "subagent": False,
                 "probe_decode_status": None, "probe_status": "missing"}
     try:
         probe = _load_probe()
@@ -300,16 +398,22 @@ def probe_rollout_status(path):
         row = probe._session_row("codex", path, parsed, status, "stream")
     except Exception as e:
         return {"eligible": False, "probe_eligible": False,
+                "probe_eligible_any": False, "subagent": False,
                 "probe_decode_status": f"unknown:{type(e).__name__}",
                 "probe_status": "unknown"}
-    eligible = bool(row.get("eligible"))
+    eligible_any = bool(row.get("eligible"))
+    subagent = bool(row.get("subagent"))
+    eligible = eligible_any and not subagent
     if eligible:
         probe_status = "eligible"
+    elif eligible_any and subagent:
+        probe_status = "subagent"
     elif str(status).startswith("decoded"):
         probe_status = "ineligible"
     else:
         probe_status = "unknown"
     return {"eligible": eligible, "probe_eligible": eligible,
+            "probe_eligible_any": eligible_any, "subagent": subagent,
             "probe_decode_status": status, "probe_status": probe_status}
 
 
@@ -355,7 +459,10 @@ def row_is_binding(row):
     be replaced by a retry."""
     if row.get("eligible") is False:
         return False
-    if row.get("probe_status") in ("missing", "unknown", "ineligible"):
+    if row.get("subagent"):
+        return False
+    if row.get("probe_status") in ("missing", "unknown", "ineligible",
+                                    "subagent"):
         return False
     return (isinstance(row.get("check_pass"), bool)
             and bool(row.get("thread_id"))
@@ -390,15 +497,44 @@ def merge_attempt_rows(prior_rows, new_rows, order,
     by_id, superseded, rejected = {}, [], []
     for row in (prior_rows or []):
         by_id[row["id"]] = row
-    replaceable = set(replaceable_ids or ())
+    # A binding row that validates on its own is never made
+    # replaceable by a sibling claiming its thread/file (4139 t6):
+    # the duplicate makes the *cohort* invalid, but ownership
+    # still identifies this row as the owner, so only the claimant
+    # may be replaced. Filtering here also protects against a
+    # caller that derived replaceability from raw invalid ids.
+    replaceable = {
+        i for i in (replaceable_ids or ())
+        if not (i in by_id and row_is_binding(by_id[i])
+                and _row_individually_valid(by_id[i]))}
+    # Claims of retained binding rows: an incoming retry that
+    # claims a retained row's thread or file is rejected before
+    # merging (4139 t6), preserving the retained observation and
+    # leaving the incoming task replaceable.
+    def _claim_keys(r):
+        src = r.get("rollout")
+        return (r.get("thread_id"),
+                os.path.realpath(src) if src else None,
+                os.path.basename(src) if src else None)
+
+    claims = [(r["id"],) + _claim_keys(r) for r in (prior_rows or [])
+              if row_is_binding(r) and r["id"] not in replaceable]
     for row in (new_rows or []):
         prev = by_id.get(row["id"])
         if prev is not None:
             if row["id"] not in replaceable and row_is_binding(prev):
                 rejected.append(row)
                 continue
+        keys = _claim_keys(row)
+        if any(cid != row["id"] and any(
+                k and k == ck for k, ck in zip(keys, ckeys))
+               for cid, *ckeys in claims):
+            rejected.append(row)
+            continue
+        if prev is not None:
             superseded.append(prev)
         by_id[row["id"]] = row
+        claims.append((row["id"],) + keys)
     selected = [by_id[i] for i in order if i in by_id]
     selected += [by_id[i] for i in sorted(by_id) if i not in order]
     new_selected = [r for r in selected
@@ -432,6 +568,61 @@ def merge_attempt_rows(prior_rows, new_rows, order,
 
 def _norm_ws(text):
     return " ".join(str(text or "").split())
+
+
+def _authored_prompts(prompts):
+    """User-authored prompt text, wrappers stripped (4139 t6).
+
+    `environment_context` blocks and AGENTS preambles are harness
+    furniture, not the launched task prompt; what remains must
+    carry the assigned frozen prompt for the rollout to certify
+    that task."""
+    out = []
+    for txt in (prompts or []):
+        txt = str(txt)
+        while "<environment_context>" in txt:
+            head, _, rest = txt.partition("<environment_context>")
+            _, _, tail = rest.partition("</environment_context>")
+            txt = head + tail
+        txt = txt.strip()
+        if txt and not txt.startswith("# AGENTS.md"):
+            out.append(txt)
+    return out
+
+
+def _row_individually_valid(row):
+    """This row's mapping, judged alone (no duplicate siblings).
+
+    A binding owner stays individually valid even when another
+    row claims its thread/file (4139 t6); the claimant does not
+    (its session/prompt/workspace belong to the owner)."""
+    src = (row or {}).get("rollout")
+    if not src or not os.path.isfile(src):
+        return False
+    return row["id"] in validate_rollout_mapping(
+        [row], [row["id"]])["valid"]
+
+
+def retry_replaceable_ids(prior_rows, order):
+    """Tasks a retry may replace (4139 t4/t6).
+
+    Non-binding rows, plus rows whose mapping no longer validates
+    — except a binding row that is invalid only through a
+    sibling's duplicate claim while its own mapping validates:
+    replacing the claimant restores it, replacing it would erase
+    a known observation."""
+    rows = list(prior_rows or [])
+    annotate_probe_eligibility(rows)
+    replaceable = {r["id"] for r in rows if not row_is_binding(r)}
+    if rows:
+        by_id = {r["id"]: r for r in rows}
+        for i in validate_rollout_mapping(rows, order)["invalid_ids"]:
+            row = by_id.get(i)
+            if row is not None and row_is_binding(row) \
+                    and _row_individually_valid(row):
+                continue
+            replaceable.add(i)
+    return replaceable
 
 
 def _rollout_ownership(path):
@@ -600,15 +791,38 @@ def validate_rollout_mapping(selected_rows, order):
                 if oid != i and o.get("slug") and \
                         base == f"{oid}-{o['slug']}":
                     reasons.append("rollout_workspace_mismatch")
-        if info["prompts"]:
-            joined = _norm_ws("\n".join(info["prompts"]))
+            # Recorded launch identity (4139 t6): when the row
+            # records the repo it was launched in, the rollout's
+            # own cwd must be that repo (basename alone also
+            # matches a same-named repo in an unrelated scratch
+            # arm), and the file must live under that arm's
+            # sessions tree.
+            repo = row.get("repo")
+            if repo and os.path.realpath(str(info["cwd"])) != \
+                    os.path.realpath(str(repo)):
+                reasons.append("rollout_workspace_mismatch")
+            if repo and os.path.basename(
+                    os.path.dirname(os.path.realpath(str(repo)))) \
+                    == "repos":
+                arm_sessions = os.path.join(
+                    os.path.dirname(os.path.dirname(
+                        os.path.realpath(str(repo)))),
+                    "home", ".codex", "sessions")
+                src_real = os.path.realpath(src)
+                if os.path.commonpath([src_real, arm_sessions]) \
+                        != arm_sessions:
+                    reasons.append("rollout_outside_arm_sessions")
+        authored = _authored_prompts(info["prompts"])
+        if authored:
+            joined = _norm_ws("\n".join(authored))
             own = _norm_ws(refs[i].get("prompt"))
+            # An authored prompt that is not the assigned frozen
+            # prompt does not certify this task (4139 t6) — a
+            # diagnostic prompting a think call in a same-named
+            # workspace is not spontaneous primary work. Only a
+            # rollout recording no authored prompt is neutral.
             if own and own not in joined:
-                for oid, o in refs.items():
-                    oprompt = _norm_ws(o.get("prompt"))
-                    if oid != i and oprompt and oprompt in joined:
-                        reasons.append("rollout_prompt_mismatch")
-                        break
+                reasons.append("rollout_prompt_mismatch")
         if reasons:
             ownership_mismatches.append(i)
             invalid.add(i)
@@ -658,6 +872,10 @@ def build_rollout_selection(selected_rows, order):
     probe_ineligible = [i for i in order
                          if probe_by_id.get(i, {}).get("probe_status")
                          == "ineligible"]
+    probe_subagent = [i for i in order
+                      if probe_by_id.get(i, {}).get("probe_status")
+                      == "subagent"
+                      or probe_by_id.get(i, {}).get("subagent")]
     probe_unknown = [i for i in order
                       if probe_by_id.get(i, {}).get("probe_status")
                       in ("unknown", "missing")]
@@ -668,7 +886,7 @@ def build_rollout_selection(selected_rows, order):
                 "= sessions/**/rollout-*<thread_id>.jsonl under this "
                 "arm's CODEX_HOME (never date-window alone), "
                 "validated task/thread/file together; measure via "
-                "probe-home below, which links exactly the valid "
+                "probe-home below, which copies exactly the valid "
                 "mappings",
         "thread_ids": thread_ids,
         "unique_thread_ids": len({t for t in thread_ids if t}),
@@ -693,7 +911,10 @@ def build_rollout_selection(selected_rows, order):
                            else "insufficient-sample"),
         "probe_eligible_tasks": probe_eligible,
         "probe_eligible_count": len(probe_eligible),
+        "probe_primary_root_eligible_tasks": probe_eligible,
+        "probe_primary_root_eligible_count": len(probe_eligible),
         "probe_ineligible_tasks": probe_ineligible,
+        "probe_subagent_tasks": probe_subagent,
         "probe_unknown_tasks": probe_unknown,
         "probe_decode_status": {
             i: probe_by_id[i]["probe_decode_status"]
@@ -761,40 +982,76 @@ def build_probe_home(scratch, selected_rows, live_codex, order=None,
     assert_outside_live(os.path.join(scratch_abs, "probe-home"),
                         live_codex)
     os.makedirs(scratch_abs, exist_ok=True)
-    digest_rows = []
-    for i in order:
-        if i in valid:
-            try:
-                content = sha256_file(valid[i])
-            except Exception as e:
-                content = f"UNREADABLE:{type(e).__name__}"
-            digest_rows.append(f"{i}\0{valid[i]}\0{content}")
-    digest = sha256_bytes("\n".join(digest_rows).encode())[:24]
     homes = os.path.join(scratch_abs, "probe-homes")
     os.makedirs(homes, exist_ok=True)
+    # Stage independent COPIES of the selected bytes (4139 t6) and
+    # derive the digest from the copies actually published: a
+    # symlink view changed whenever a source rollout was appended
+    # or removed after publication.
+    staging = tempfile.mkdtemp(dir=homes, prefix=".staging-")
+    try:
+        sessions = os.path.join(staging, ".codex", "sessions")
+        os.makedirs(sessions)
+        assert_outside_live(sessions, live_codex)
+        digest_rows = []
+        for i in order:
+            if i in valid:
+                dst = os.path.join(sessions,
+                                   os.path.basename(valid[i]))
+                shutil.copyfile(valid[i], dst)
+                try:
+                    content = sha256_file(dst)
+                except Exception as e:
+                    content = f"UNREADABLE:{type(e).__name__}"
+                digest_rows.append(f"{i}\0{valid[i]}\0{content}")
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    digest = sha256_bytes("\n".join(digest_rows).encode())[:24]
     immutable = os.path.join(homes, digest)
     assert_outside_live(immutable, live_codex)
-    if not os.path.isdir(immutable):
-        staging = tempfile.mkdtemp(dir=homes, prefix=".staging-")
+
+    def _published_matches(tree):
+        staged = os.path.join(staging, ".codex", "sessions")
+        live_tree = os.path.join(tree, ".codex", "sessions")
+        if not os.path.isdir(live_tree):
+            return False
+        for name in sorted(os.listdir(staged)):
+            p = os.path.join(live_tree, name)
+            if os.path.islink(p) or not os.path.isfile(p):
+                return False
+            try:
+                if sha256_file(p) != sha256_file(
+                        os.path.join(staged, name)):
+                    return False
+            except Exception:
+                return False
+        return True
+
+    if os.path.isdir(immutable) and _published_matches(immutable):
+        shutil.rmtree(staging, ignore_errors=True)
+    elif os.path.isdir(immutable):
+        # A pre-t6 view of this same selection holds symlinks (or
+        # stale bytes): materialize the staged copies in its
+        # place, same digest path, same bytes.
+        retired = immutable + ".retired-tmp"
+        if os.path.exists(retired):
+            shutil.rmtree(retired, ignore_errors=True)
+        os.rename(immutable, retired)
         try:
-            sessions = os.path.join(staging, ".codex", "sessions")
-            os.makedirs(sessions)
-            assert_outside_live(sessions, live_codex)
-            for i in order:
-                if i in valid:
-                    os.symlink(valid[i],
-                               os.path.join(
-                                   sessions,
-                                   os.path.basename(valid[i])))
+            os.rename(staging, immutable)
         except BaseException:
-            shutil.rmtree(staging, ignore_errors=True)
+            os.rename(retired, immutable)
             raise
+        shutil.rmtree(retired, ignore_errors=True)
+    else:
         try:
             os.rename(staging, immutable)
         except OSError:
-            shutil.rmtree(staging, ignore_errors=True)
-            if not os.path.isdir(immutable):
+            if not (os.path.isdir(immutable)
+                    and _published_matches(immutable)):
                 raise
+            shutil.rmtree(staging, ignore_errors=True)
     if not defer_publish:
         publish_probe_home_link(scratch_abs, immutable, live_codex)
     return immutable
@@ -1299,7 +1556,19 @@ def main():
     prior_attempts = []
     if prior and isinstance(prior.get("attempts"), list):
         prior_attempts = prior["attempts"]
-    attempt_no = len(prior_attempts) + 1
+    # Attempt ids are allocated from the on-disk attempt records,
+    # not only the last published manifest (4139 t6): an attempt
+    # whose manifest write failed keeps its number and record.
+    # Such unpublished attempts also rejoin the manifest history.
+    attempt_no = next_attempt_number(
+        args.scratch, prior_attempts,
+        prior_attempt=(prior or {}).get("attempt"))
+    known = {a.get("attempt"): a for a in prior_attempts
+             if isinstance(a, dict)}
+    for rec in discover_attempt_records(args.scratch):
+        known.setdefault(rec["attempt"], rec)
+    prior_attempts = [known[k] for k in sorted(known)
+                      if isinstance(k, int)]
     attempt_started = datetime.now(timezone.utc).isoformat()
     # This attempt's pin+layer fingerprint (4139 turn-4): recorded in
     # the attempt file, stamped on every new row, and required to
@@ -1316,12 +1585,9 @@ def main():
     # Tasks a retry may replace: previously missing/unknown/
     # ineligible — non-binding rows, plus rows whose task/thread/
     # file mapping no longer validates (e.g. rollout file gone).
-    prior_replaceable = {r["id"] for r in prior_tasks
-                         if not row_is_binding(r)}
-    if prior_tasks:
-        prior_replaceable |= set(
-            validate_rollout_mapping(prior_tasks, frozen_order)
-            ["invalid_ids"])
+    # A binding owner invalid only through a sibling's duplicate
+    # claim stays binding (4139 t6); only the claimant replaces.
+    prior_replaceable = retry_replaceable_ids(prior_tasks, frozen_order)
     retained_binding = [r for r in prior_tasks
                         if row_is_binding(r)
                         and r["id"] not in prior_replaceable]
@@ -1389,7 +1655,7 @@ def main():
     annotate_probe_eligibility(new_rows)
     finished = datetime.now(timezone.utc).isoformat()
     attempt_rel = os.path.join("attempts", f"attempt-{attempt_no:03d}.json")
-    safe_write_json(
+    safe_write_json_exclusive(
         os.path.join(args.scratch, attempt_rel),
         {"attempt": attempt_no, "arm": settings["arm"],
          "model": settings["model"], "effort": settings["effort"],

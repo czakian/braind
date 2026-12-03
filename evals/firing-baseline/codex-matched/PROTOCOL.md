@@ -285,6 +285,48 @@ owner/Analyst and is untouched by this amendment.
    succeeds, so an interrupted or failed manifest write leaves
    the last published manifest measuring its own cohort.
 
+## Amendment 6 (2026-12-03, review codex-20261127-182803-4139 turn 6, before any AFTER arm)
+
+Runner mechanics only: no frozen prompt, fixture, task, margin,
+verdict, sample rule or count changed, and no model arm reran. The
+live-revert comparator question remains OPEN for the
+owner/Analyst and is untouched by this amendment.
+
+1. **Authored prompts must be the frozen prompt.** Ownership now
+   requires any authored prompt recorded in a rollout (harness
+   wrappers stripped) to carry the assigned task's frozen prompt;
+   an unrelated diagnostic that prompts its own `think` call in a
+   same-named workspace no longer certifies a task. When the row
+   records its launch repo, the rollout's recorded cwd must be
+   that repo and the file must live under that arm's sessions
+   tree. A rollout recording no authored prompt stays neutral on
+   the prompt axis, as before.
+2. **Bad retries cannot unbind a failure.** An incoming retry row
+   claiming a retained binding row's thread or rollout file is
+   rejected before merging; the retained observation stays and
+   the incoming task stays replaceable. A binding owner that is
+   invalid only through such a duplicate claim — including in an
+   already-published cohort — is likewise not replaceable; only
+   the claimant is.
+3. **Primary-root eligibility.** Runner eligibility is the frozen
+   probe's primary-root eligibility: a probe-eligible subagent
+   thread is reported separately (`probe_subagent_tasks`,
+   `probe_status`/`subagent`), is not binding, does not count
+   toward `probe_eligible_count`, and its task stays replaceable.
+4. **Published probe views hold copies.** Each immutable
+   `probe-homes/<selection-digest>/` tree now contains independent
+   copies of the selected rollout bytes, with the digest derived
+   from those copies, so appending to or removing a source
+   rollout cannot change metrics reproduced from a published
+   manifest. A pre-Amendment-6 symlink view of the same selection
+   is materialized into copies at the same digest path.
+5. **Attempt ids survive publication failure.** Attempt numbers
+   are allocated from the on-disk attempt records as well as the
+   last published manifest, each `attempts/attempt-NNN.json` is
+   created exclusively and never overwritten, and an attempt
+   whose `results.json` publication failed rejoins the next
+   manifest's attempt history from its retained record.
+
 ## Metrics (per arm)
 
 Repo probe over the arm's selected rollouts (`HOME=<scratch

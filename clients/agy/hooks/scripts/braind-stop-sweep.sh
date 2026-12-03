@@ -46,7 +46,9 @@
 #      only..." and plain/qualified "Return (valid) JSON." forms,
 #      format labels ("Output format: JSON."), result-as-format
 #      ("Return the result as JSON."), and make-phrased write
-#      prohibitions ("Do not make any writes.")).
+#      prohibitions ("Do not make any writes.") — matched on the
+#      VISIBLE inline text, so emphasis or a code span around the
+#      same wording restricts identically).
 #      lastUserInput ALONE
 #      never governs: a hook userMessage injection replaces it while
 #      the transcript keeps the original request (item-22 hooks-A),
@@ -110,9 +112,13 @@
 #      opening character and length — tilde fences, longer fences
 #      around shorter examples, multi-backtick spans; a fence
 #      indented four or more columns is indented code, not a
-#      fence; established top-level raw HTML blocks are quoted
+#      fence; structural whitespace is space/tab only (a U+00A0
+#      tail or blank-looking line ends nothing); established
+#      top-level raw HTML blocks are quoted
 #      material (<pre> to its closing tag, a comment to "-->",
-#      a block-tag block to a blank line), while raw HTML in any
+#      a block element to ITS closing tag across blank lines,
+#      a scopeless block-tag block to a blank line), while raw
+#      HTML in any
 #      other context (an inline-tag line, a tag inside a list or
 #      quote container, a mid-line comment/raw-text opener) and
 #      indented code measured in visual columns (space+tab = 4)
@@ -137,9 +143,11 @@
 #      No confirmed destination, a rendered S1+S2
 #      reason at/over the 300-token budget for that destination, or
 #      a transcript that is unreadable, not strict UTF-8 complete
-#      duplicate-member-free JSONL (serialized tool arguments
-#      included — an unparseable serialized MCP call is ambiguous,
-#      not a recognized unrelated call, and no earlier binding
+#      duplicate-member-free JSONL (tool arguments included,
+#      native and serialized through one validation path — an MCP
+#      call that is unparseable, not an object, or names brains
+#      without ToolName / no server at all is ambiguous, not a
+#      recognized unrelated call, and no earlier binding
 #      survives it), or over the 4 MiB bound, allows.
 #   4. Bounded IO + counter first — input, every jq/date, the gate check
 #      and the $BRAIND_HOME/hooks/counters.jsonl append each run under
@@ -323,9 +331,20 @@ def restriction_text(text):
     above. Apostrophe variants fold to ', dash variants to -, and
     every whitespace run (newlines and Unicode spaces included)
     collapses to one space; zero-width characters vanish. The
-    ORIGINAL text still governs transcript corroboration and
-    declaration parsing — normalizing those would let a rewritten
-    prompt corroborate a turn it never matched."""
+    matcher also sees the VISIBLE inline text: emphasis, code-span
+    and link markup and inline HTML tags vanish first, because
+    formatting a prohibition ("Do **not** make any writes.",
+    "Output format: `JSON`.") once disabled the gate while the
+    visible wording was identical (4484 t3 F3). Underscores
+    between word characters are text, not emphasis, and stay
+    ("submit_result"). The ORIGINAL text still governs transcript
+    corroboration and declaration parsing — normalizing those
+    would let a rewritten prompt corroborate a turn it never
+    matched."""
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = text.translate({ord(c): None for c in "*`~"})
+    text = re.sub(r"(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])", "", text)
     text = text.translate({
         ord(c): "'" for c in "‘’ʼ′´`"})
     text = text.translate({
@@ -596,13 +615,18 @@ AMBIGUOUS_CALL = object()
 
 def call_args(call):
     # None means a RECOGNIZED unrelated call (another tool, or a
-    # call_mcp_tool whose arguments parse cleanly and name another
-    # server). A call_mcp_tool whose SERIALIZED arguments cannot be
-    # parsed strictly (duplicate members included) is a different
-    # thing: its effect — a detach? — cannot be established, so it
-    # returns AMBIGUOUS_CALL and the transcript allows outright.
-    # Folding it into None once skipped its result and left an
-    # earlier acked binding in force across it (4484 t2 F4).
+    # call_mcp_tool whose arguments — native or serialized, both
+    # validated through this ONE path — are an object naming
+    # another server). A call_mcp_tool whose arguments cannot be
+    # parsed strictly (duplicate members included), are not an
+    # object in EITHER representation (a native [] was once
+    # "unrelated" while its serialized twin was ambiguous), name
+    # brains with no ToolName, or name no server at all is a
+    # different thing: its effect — a detach? — cannot be
+    # established, so it returns AMBIGUOUS_CALL and the transcript
+    # allows outright. Folding it into None once skipped its
+    # result and left an earlier acked binding in force across it
+    # (4484 t2 F4, t3 F4).
     if not isinstance(call, dict) or call.get("name") != "call_mcp_tool":
         return None
     args = call.get("args")
@@ -611,12 +635,14 @@ def call_args(call):
             args = loads_strict(args)
         except ValueError:
             return AMBIGUOUS_CALL
-        if not isinstance(args, dict):
-            return AMBIGUOUS_CALL
-    if not (isinstance(args, dict) and args.get("ServerName") == "brains"
-            and isinstance(args.get("ToolName"), str)
-            and args.get("ToolName")):
-        return None
+    if not isinstance(args, dict):
+        return AMBIGUOUS_CALL
+    server = args.get("ServerName")
+    if isinstance(server, str) and server and server != "brains":
+        return None  # another server cannot move a brains binding
+    if server != "brains" or not (isinstance(args.get("ToolName"), str)
+                                   and args.get("ToolName")):
+        return AMBIGUOUS_CALL
     return args
 
 
@@ -855,7 +881,7 @@ attach_target = binding if binding_known else None
 # earlier turn has expired by this Stop: it is not the governing
 # turn's declaration.
 AUTHRE = re.compile(
-    r"(?:write target|destination brain|target brain)\s*[:=]\s*(.*)$",
+    r"(?:write target|destination brain|target brain)[ \t]*[:=][ \t]*(.*)$",
     re.IGNORECASE)
 AUTH_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]*$")
 AUTH_VOID = re.compile(
@@ -1072,7 +1098,11 @@ def closes_fence(line, fence):
     j = i
     while j < n and line[j] == char:
         j += 1
-    return j - i >= length and not line[j:].strip()
+    # Only space/tab may trail a closing delimiter: a U+00A0 tail
+    # is literal content in CommonMark, and Python's bare strip()
+    # once accepted it as a closer, exposing the fenced example
+    # on the next line (4484 t3 F2). "\r" is CRLF line residue.
+    return j - i >= length and not line[j:].strip(" \t\r")
 
 
 HEADING_RE = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
@@ -1099,6 +1129,17 @@ def para_interrupt(line):
                 or LIST_START_RE.match(line))
 
 
+def md_blank(line):
+    """Markdown blank line: spaces and tabs only ("\r" is CRLF
+    residue). A line holding only U+00A0 is paragraph TEXT in
+    CommonMark; Python's bare strip() once read it as blank and
+    ended a blockquote — and an HTML block — one line early,
+    exposing the quoted declaration after it (4484 t3 F2).
+    Structural whitespace in this parser is space/tab throughout:
+    a marker joined by anything else is not structural."""
+    return not line.strip(" \t\r")
+
+
 def leaves_para_open(rest):
     """True iff quoted content may leave a paragraph open that the
     bare lines after it lazily continue. Only an ATX heading and a
@@ -1107,13 +1148,15 @@ def leaves_para_open(rest):
     setext-looking line read as paragraph text ("> ===" opens a
     paragraph the next bare line continues) — is treated as
     leaving one open, so ambiguity resolves to quoted."""
-    return bool(rest.strip()) and not (
+    return not md_blank(rest) and not (
         HEADING_RE.match(rest) or THEMATIC_RE.match(rest))
 
 
 # CommonMark HTML-block condition-6 tag names: a top-level line
 # opened by one of these (or its closing tag) is an established raw
-# block running to the next blank line. A line opened by any OTHER
+# block; an element it opens keeps its scope to its own closing
+# tag (see HTML_VOID_TAGS), a scopeless block runs to the next
+# blank line. A line opened by any OTHER
 # tag (<kbd>, <span>, ...) is inline HTML in paragraph content —
 # treating it as a block once discarded the genuine declaration
 # after it and erased its conflict with an acked attach (4484 t2
@@ -1135,6 +1178,25 @@ HTML_TAG_OPEN = re.compile(
     r" {0,3}</?([A-Za-z][A-Za-z0-9-]*)(?:[ \t/>]|$)")
 HTML_RAW_OPEN = re.compile(
     r"<(pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE)
+# Void elements among the block tags open no scope: their block
+# still ends at the next blank line. Every other block element
+# keeps its scope until its OWN closing tag — a blank line ends
+# only the Markdown raw block, and ending the element's scope
+# there once exposed a declaration still inside a hidden <div>
+# or an HTML <blockquote> in the rendering (4484 t3 F1).
+HTML_VOID_TAGS = {
+    "base", "basefont", "col", "frame", "hr", "link", "param",
+    "track"}
+
+
+def html_opens(line, tag):
+    return len(re.findall(r"<" + tag + r"(?:[ \t/>]|$)", line,
+                          re.IGNORECASE))
+
+
+def html_closes(line, tag):
+    return len(re.findall(r"</[ \t]*" + tag + r"[ \t]*>", line,
+                          re.IGNORECASE))
 
 
 def indent_columns(line):
@@ -1182,9 +1244,11 @@ def authorized_targets(text):
     # genuine declaration that preceded the ambiguity and let the
     # attach binding stand alone against it (4484 F1). Established
     # top-level raw HTML blocks are quoted material too (4484 F2):
-    # pre/script/style/textarea run to their closing tag, a
-    # comment to "-->", a block-tag-opened block to the next blank
-    # line. Raw HTML in ANY other context is indeterminate the
+    # pre/script/style/textarea and any block element run to their
+    # own closing tag — across blank lines, which end only the raw
+    # block, never the element (4484 t3 F1) — a comment to "-->",
+    # a scopeless block-tag block to the next blank line. Raw HTML
+    # in ANY other context is indeterminate the
     # same way (4484 t2 F1/F2, see HTML_BLOCK_TAGS): one
     # conservative rule — destination binding requires an
     # unambiguous PLAIN declaration, and anything HTML-wrapped,
@@ -1204,7 +1268,9 @@ def authorized_targets(text):
     # quoted paragraph); chain lines stay quoted while they
     # continue it.
     kept, fence = [], None  # fence: (char, opening length, frames)
-    html = None  # raw-HTML block: closing tag name, or "" to next blank
+    html = None  # raw-HTML block: tag name (scope to its own
+    html_depth = 0  # closing tag), "comment" to "-->", or "" (a
+    # block holding no open element) to the next blank line
     quote_para = False  # last quoted block was a paragraph, unbroken
     for line in text.split("\n"):
         if fence is not None:
@@ -1225,10 +1291,15 @@ def authorized_targets(text):
                 # hidden declaration after it (4484 t2 F2).
                 if "-->" in line:
                     html = None
-            elif html and re.search(r"</\s*" + html + r"\s*>", line,
-                                    re.IGNORECASE):
-                html = None
-            elif not html and not line.strip():
+            elif html:
+                # Element scope: same-tag opens nest, only the
+                # balancing close ends it — a blank line ends the
+                # raw block but not the element (4484 t3 F1).
+                html_depth += (html_opens(line, html)
+                               - html_closes(line, html))
+                if html_depth <= 0:
+                    html, html_depth = None, 0
+            elif not html and md_blank(line):
                 html = None
                 kept.append(line)  # blank separator ends the block
             continue
@@ -1250,16 +1321,26 @@ def authorized_targets(text):
             line, re.IGNORECASE)
         if m_html:
             tag = m_html.group(1).lower()
-            if not re.search(r"</\s*" + tag + r"\s*>", line,
-                             re.IGNORECASE):
-                html = tag
+            depth = html_opens(line, tag) - html_closes(line, tag)
+            if depth > 0:
+                html, html_depth = tag, depth
             quote_para = False
             continue
         m_gen = HTML_TAG_OPEN.match(line)
         if m_gen and m_gen.group(1).lower() in HTML_BLOCK_TAGS:
-            html, quote_para = "", False  # established HTML block
+            tag = m_gen.group(1).lower()
+            # An opening non-void element carries its scope to the
+            # balancing close; a closing tag, a void element, or an
+            # element already balanced on this line opens none, and
+            # its block ends at the next blank line as before.
+            depth = 0 if (tag in HTML_VOID_TAGS
+                          or "</" in m_gen.group(0)) else (
+                html_opens(line, tag) - html_closes(line, tag))
+            html = tag if depth > 0 else ""
+            html_depth = depth if depth > 0 else 0
+            quote_para = False  # established HTML block
             continue
-        if not line.strip():
+        if md_blank(line):
             quote_para = False
             kept.append(line)
             continue
@@ -1293,7 +1374,10 @@ def authorized_targets(text):
         kept.append(line)
     targets = set()
     for seg, quoted in split_unquoted("\n".join(kept)):
-        seg = seg.strip()
+        # Plain declarations are plain ASCII-spaced text: trimming
+        # Unicode spaces here once let a U+00A0-joined segment read
+        # as one (4484 t3 F2).
+        seg = seg.strip(" \t\r")
         if not seg or quoted or "?" in seg or any(
                 q in seg for q in "'\"‘’“”`"):
             continue  # a question or quoted/code example, never a declaration
@@ -1306,7 +1390,7 @@ def authorized_targets(text):
         # beta" (an unresolved choice), and any trailing words fail
         # the full-token match; team.alpha is one whole token and
         # fails the BrainName grammar — never its valid prefix.
-        rest = m.group(1).strip()
+        rest = m.group(1).strip(" \t\r")
         if rest.endswith((".", "!")):
             rest = rest[:-1]
         if not AUTH_TOKEN.match(rest):

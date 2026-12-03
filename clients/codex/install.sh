@@ -421,8 +421,17 @@ for rel, pend in list(pending.items()):
     cur = sha(dst) if st is not None and stat.S_ISREG(st.st_mode) else None
     if cur is not None and cur == pend["sha256"]:
         manifest[rel] = pend["sha256"]   # payload landed: it is ours
-    # else the payload never landed (prior/absent) or was since replaced
-    # (kept/not-ours via the recorded digest rules below) — drop intent.
+    else:
+        # The payload never landed: any created_dirs claim along its
+        # path is UNCONFIRMED (1de6t2-8) — the interrupted run may
+        # have recorded the intent before creating anything, and an
+        # empty directory now there may be the user's own later
+        # creation. Drop the pruning authority rather than guess.
+        _pp = rel.split("/")[:-1]
+        for _i in range(1, len(_pp) + 1):
+            created_dirs.discard("/".join(_pp[:_i]))
+    # (a since-replaced payload is kept/not-ours via the recorded
+    # digest rules below either way)
 
 if mode == "install":
     # Preflight EVERY destination before writing anything (b55f F2/F6):
@@ -473,15 +482,21 @@ if mode == "install":
         # (b55f t2-4), then settle it after every single file (b55f F6).
         pend = {"sha256": want, "prior_exists": st is not None,
                 "prior_sha256": prior}
-        # Record installer-created parent directories BEFORE the
-        # payload write creates them (1de6-8), intent included.
+        # Parent directories this write will create are recorded
+        # only AFTER the payload lands (1de6t2-8): created_dirs is
+        # CONFIRMED creation, and an intent published before the
+        # write must never carry pruning authority over a directory
+        # that may never be created by this installer.
         _parts = rel.split("/")[:-1]
-        for _i in range(1, len(_parts) + 1):
-            _drel = "/".join(_parts[:_i])
-            if lstat_or_none(os.path.join(home, _drel)) is None:
-                created_dirs.add(_drel)
+        _new_dirs = ["/".join(_parts[:_i])
+                     for _i in range(1, len(_parts) + 1)
+                     if lstat_or_none(os.path.join(
+                         home, "/".join(_parts[:_i]))) is None]
         publish_manifest(new_manifest, {rel: pend})
         atomic_write(dst, data, bits)
+        for _drel in _new_dirs:
+            if os.path.isdir(os.path.join(home, _drel)):
+                created_dirs.add(_drel)
         new_manifest[rel] = sha(dst)
         publish_manifest(new_manifest)
     # Settle outs (unowned identicals popped above) even when no file
@@ -829,6 +844,16 @@ def _valid_state(doc, allow_prior=True):
     prot = doc.get("protected", [])
     if not isinstance(prot, list) or not all(_valid_entry(e) for e in prot):
         return False
+    # Complete writer formats only (1de6t2-5): the entry fields
+    # hook/event_created/hooks_key_created/description_added_sha256
+    # ship only from writers that ALWAYS write the top-level
+    # protected list, so a record carrying any of them without
+    # `protected` is a partial modern record — a missing protection
+    # list is never read as an empty one.
+    if "protected" not in doc and any(
+            {"hook", "event_created", "hooks_key_created",
+             "description_added_sha256"} & set(e) for e in inst):
+        return False
     # A legacy discriminator (b55f t6-2) describes exactly the v1
     # marker's knowledge: creation flag only, no recorded entries
     # and no published digest to compare against.
@@ -1002,10 +1027,9 @@ def recover_state(st):
     # so a newly intended entry is owned after recovery only when the
     # surviving file holds exactly one occurrence and it matches the
     # intended definition (recorded hook, or the plain shipped
-    # {type,command} hook) under its recorded group base. A single
-    # mismatching occurrence (e.g. under the user's own matcher)
-    # proves the intended registration never landed: ownership is
-    # dropped and that occurrence is recorded protected instead.
+    # {type,command} hook) under its recorded group base. A
+    # mismatching surviving occurrence proves NEITHER side of the
+    # publication boundary (1de6t2-3), so recovery refuses then.
     _new_only = [e for e in _intent
                  if (e["event"], e["command"]) not in _prior_keys]
     _resurrected = []
@@ -1039,19 +1063,51 @@ def recover_state(st):
                     for _h in _g["hooks"]:
                         if isinstance(_h, dict) \
                                 and _h.get("command") == _e["command"]:
-                            _bases.append(_b)
+                            _bases.append((_b, _h))
+            # The SAME shrunken-pool check as ordinary rollback
+            # (1de6t2-4): subtracting protected occurrences first
+            # discarded the evidence that an indistinguishable copy
+            # disappeared, letting recovery clear ownership while
+            # the owned hook stayed registered.
+            _own_b = _e.get("group_base") if "group_base" in _e else None
+            _own_h = _e.get("hook")
+            def _rindist(_pb2, _ph2):
+                return (_own_b is None or _pb2 is None
+                        or _pb2 == _own_b) \
+                    and (_own_h is None or _ph2 is None
+                         or _ph2 == _own_h)
+            _pool = [o for o in _bases if _rindist(o[0], o[1])]
+            _iprot = sum(
+                1 for _p in settled["protected"]
+                if _p["event"] == _e["event"]
+                and _p["command"] == _e["command"]
+                and _rindist(
+                    _p.get("group_base") if "group_base" in _p else None,
+                    _p.get("hook")))
+            if _iprot and 0 < len(_pool) < 1 + _iprot:
+                raise SystemExit(
+                    f"codex install: an interrupted operation was "
+                    f"removing {_e['command']} from {_e['event']}, "
+                    f"which held {1 + _iprot} indistinguishable "
+                    "registrations (one installer-owned, the rest "
+                    f"recorded as not owned) but only {len(_pool)} "
+                    "survive(s), and recovery cannot tell which "
+                    "occurrence disappeared — refusing before touching "
+                    "anything (the intent record is retained); remove "
+                    "the surviving registration(s) you do not want "
+                    "kept, then rerun")
             for _p in settled["protected"]:
                 if _p["event"] == _e["event"] \
                         and _p["command"] == _e["command"]:
                     _pb = _p.get("group_base", {})
                     for _i in range(len(_bases) - 1, -1, -1):
-                        if _bases[_i] == _pb:
+                        if _bases[_i][0] == _pb:
                             del _bases[_i]
                             break
             if not _bases:
                 continue
             if len(_bases) == 1 or ("group_base" in _e and sum(
-                    1 for _b in _bases
+                    1 for _b, _h2 in _bases
                     if _b == _e.get("group_base", {})) == 1):
                 _resurrected.append(_e)
                 continue
@@ -1087,23 +1143,27 @@ def recover_state(st):
             if len(_occs) == 1 and len(_exact) == 1:
                 _kept.append(_e)  # publication proven by the file
                 continue
-            if len(_exact) > 1 or (len(_occs) > 1 and _exact):
-                raise SystemExit(
-                    f"codex install: an interrupted operation was "
-                    f"adding {_e['command']} to {_e['event']}, but the "
-                    "surviving hooks.json holds multiple occurrences "
-                    "recovery cannot tell apart — refusing before "
-                    "touching anything (the intent record is "
-                    "retained); remove the duplicate registration(s) "
-                    "you do not want kept, then rerun")
-            # Never published as intended: drop the claim and protect
-            # every surviving occurrence (the user's own hook).
-            for _b, _h in _occs:
-                settled["protected"].append(
-                    {"script": _e["script"], "stage": _e["stage"],
-                     "event": _e["event"], "command": _e["command"],
-                     "group_created": False, "group_base": _b,
-                     "hook": _h})
+            if not _occs:
+                continue  # nothing survived: no claim to settle
+            # A surviving occurrence that does not EXACTLY match the
+            # intended registration cannot prove publication never
+            # landed (1de6t2-3): the same bytes arise from "never
+            # published, the user authored their own" and from
+            # "published, the user then edited it (e.g. added a
+            # matcher)". Settling either way by assumption would
+            # falsely report success or claim user bytes, so refuse
+            # with the pending intent retained.
+            raise SystemExit(
+                f"codex install: an interrupted operation was adding "
+                f"{_e['command']} to {_e['event']}, and the surviving "
+                "hooks.json holds a registration of that command "
+                "that does not exactly match the intended one — "
+                "recovery cannot tell whether publication landed "
+                "and was later edited, or never landed beside a "
+                "user-authored registration — refusing before "
+                "touching anything (the intent record is retained); "
+                "remove that registration (or restore hooks.json to "
+                "the intended bytes), then rerun")
         settled["installed"] = _kept + _resurrected
     if not settled.get("installed"):
         if not cur_exists:
@@ -1365,9 +1425,20 @@ try:
             if _p.get("event") != _ev or _p.get("command") != _cmd:
                 continue
             for _i in range(len(_occ) - 1, -1, -1):
-                if ("group_base" not in _p
-                        or _occ[_i][2] == _p.get("group_base", {})) \
-                        and ("hook" not in _p or _occ[_i][4] == _p["hook"]):
+                # Protection survives a hook-definition edit while
+                # the GROUP still distinguishes the protected
+                # occurrence from the owned one (1de6t2-2): an exact
+                # group-base match that differs from the owned
+                # entry's recorded base reserves it even when the
+                # user edited e.g. its timeout.
+                _distinguishes = "group_base" in _p \
+                    and _occ[_i][2] == _p.get("group_base", {}) \
+                    and _p.get("group_base", {}) != _own_base
+                if _distinguishes or (
+                        ("group_base" not in _p
+                         or _occ[_i][2] == _p.get("group_base", {}))
+                        and ("hook" not in _p
+                             or _occ[_i][4] == _p["hook"])):
                     del _occ[_i]
                     break
         if not _occ:
@@ -1491,6 +1562,49 @@ try:
                     "hook; revert stage 2 for the recorded checkout "
                     "first, or remove the duplicate registration, "
                     "then reinstall")
+    # Without a recorded identity, the literal path shape alone can
+    # claim ONLY an occurrence indistinguishable from a historical
+    # installer entry (1de6t2-1): the shipped template's group base
+    # (no matcher) and exactly the shipped hook shape (no timeout
+    # or other user keys). A matcher-specific or otherwise
+    # user-shaped registration of the same script is the user's:
+    # on install it refuses the merge before anything is claimed,
+    # emptied or duplicated; on a legacy revert it is simply kept.
+    shape_claimable = set()  # (event, group index, hook index)
+    for _nm in sorted(strip_scripts):
+        _ev, _tpl, _htpl = desired.get(
+            _nm, (EVENT_OF[_nm], {},
+                  {"type": "command", "command": ""}))
+        _tpl_base = {k: v for k, v in _tpl.items() if k != "hooks"}
+        _occs2 = []
+        _gs = hooks.get(_ev)
+        if isinstance(_gs, list):
+            for _gi, _g in enumerate(_gs):
+                if not isinstance(_g, dict) \
+                        or not isinstance(_g.get("hooks"), list):
+                    continue
+                _base = {k: v for k, v in _g.items() if k != "hooks"}
+                for _hi, _h in enumerate(_g["hooks"]):
+                    if not isinstance(_h, dict) \
+                            or managed_name(_h.get("command")) != _nm:
+                        continue
+                    _claim = _base == _tpl_base \
+                        and set(_h) == set(_htpl) and all(
+                            _h[k] == _htpl[k] for k in _htpl
+                            if k != "command")
+                    _occs2.append(_claim)
+                    if _claim:
+                        shape_claimable.add((_ev, _gi, _hi))
+        if mode == "install" and _nm in add and _occs2 \
+                and not all(_occs2):
+            raise SystemExit(
+                f"codex install: {_ev} already registers this "
+                f"checkout's {_nm} in a form no shipped installer "
+                "writes (e.g. under a matcher or with a timeout) "
+                "and no ownership record distinguishes "
+                "it from user configuration — refusing before "
+                "changing hooks.json or claiming any occurrence; "
+                "remove or adjust that registration, then rerun")
     # Merge in place (b55f F7/t2-6): Codex trust keys carry positional
     # indices, so a managed entry is updated at its existing position
     # and a group emptied by removing OUR entry RETAINS its empty
@@ -1511,16 +1625,37 @@ try:
     _pre_hooks_key_created = bool(existed and "hooks" not in doc)
     _pre_desc_sha = None if (existed and "description" in doc) \
         else _sha(snippet_description.encode("utf-8"))
+    _pre_desc_present = bool(existed and "description" in doc)
+    _pre_desc_value_sha = _sha(doc["description"].encode("utf-8")) \
+        if _pre_desc_present and isinstance(doc.get("description"), str) \
+        else None
     _pre_events = set(hooks)
     placed_meta = {}           # script -> introduced-metadata record
-    def _meta_for(rec, event_created):
-        def _inh(key, default):
-            return rec[key] if rec and key in rec else default
-        return {"event_created": _inh("event_created", event_created),
-                "hooks_key_created": _inh("hooks_key_created",
-                                          _pre_hooks_key_created),
-                "description_added_sha256": _inh(
-                    "description_added_sha256", _pre_desc_sha)}
+    def _meta_for(rec, event_created, in_place=False):
+        # Metadata ownership is computed from the CURRENT pre-merge
+        # document (1de6t2-6): a historical flag describes the
+        # earlier document and carries forward only for an in-place
+        # refresh of the recorded occurrence while that metadata
+        # still survives (hooks/event keys holding that occurrence;
+        # an installer-added description only while byte-identical).
+        # A fresh placement into a user replacement inherits none.
+        if rec and in_place:
+            if not _pre_desc_present:
+                _dsha = _pre_desc_sha
+            elif rec.get("description_added_sha256") is not None \
+                    and rec["description_added_sha256"] \
+                    == _pre_desc_value_sha:
+                _dsha = rec["description_added_sha256"]
+            else:
+                _dsha = None
+            return {"event_created": rec.get("event_created",
+                                             event_created),
+                    "hooks_key_created": rec.get(
+                        "hooks_key_created", _pre_hooks_key_created),
+                    "description_added_sha256": _dsha}
+        return {"event_created": event_created,
+                "hooks_key_created": _pre_hooks_key_created,
+                "description_added_sha256": _pre_desc_sha}
     removed_count = 0
     found_recorded = set()
     displaced = []
@@ -1552,7 +1687,9 @@ try:
                 name = managed_name(cmd) if isinstance(h, dict) else None
                 owned = rec is not None or (name is not None
                                             and name in strip_scripts
-                                            and EVENT_OF[name] == event)
+                                            and EVENT_OF[name] == event
+                                            and (event, gi, hi)
+                                            in shape_claimable)
                 if owned:
                     eff = (rec or {}).get("script") or name
                     if rec is not None:
@@ -1562,7 +1699,8 @@ try:
                         kept.append({**h, **desired[eff][2]})
                         placed.add(eff)
                         placed_hook[eff] = kept[-1]
-                        placed_meta[eff] = _meta_for(rec, False)
+                        placed_meta[eff] = _meta_for(rec, False,
+                                                      in_place=True)
                         # An in-place placement inherits group creation
                         # only from the install-time record it replaced
                         # AND only while the group's base is still the

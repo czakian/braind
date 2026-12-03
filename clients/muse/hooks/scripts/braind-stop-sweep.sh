@@ -107,7 +107,17 @@
 #      for one item are preserved, never last-write-wins; and a
 #      start replay retains the first concrete run ID learned on a
 #      compatible replay, so a later disagreeing concrete ID is
-#      unverifiable (7e30 turn 4). A repeated start confirmation never clears
+#      unverifiable (7e30 turn 4). A run's first ACTUAL start is
+#      recorded even when an earlier delivery only provisionally
+#      made it current, so its late first confirmation can never
+#      reset a later run's segment; a first start loads
+#      text-matched pending blocks provisionally but consumes the
+#      pending entry only when an ID names its owner; delivered
+#      text is retained under its identified receiver until that
+#      receiver's start consumes it, even when the active run is
+#      unknown; and ID-less drain recovery weighs the snapshot's
+#      prompt and body together, staying silent when they
+#      implicate incompatible items (7e30 turn 5). A repeated start confirmation never clears
 #      that run's later steers; a recognized user event (by
 #      payload_type) with a malformed non-object payload, and a
 #      drained user_steer whose receiving-run identifiers disagree,
@@ -332,6 +342,14 @@ def apply_receiver_text(text, targets):
     if recv is None or recv == current_run or current_run is None:
         if text not in seg_prompts:
             seg_add(text)
+        if recv and recv not in started_runs \
+                and text not in run_texts.get(recv, []):
+            # Retain under the identified receiver until ITS start
+            # consumes it (7e30 t5 #3): when the active run is
+            # unknown this branch also provisionally seats the text
+            # in the segment, which an intervening turn would clear
+            # before the receiver's own start.
+            run_texts.setdefault(recv, []).append(text)
         if recv and current_run is None:
             current_run = recv
     elif recv not in started_runs:
@@ -612,8 +630,12 @@ if path:
                             for t in matched:
                                 if t not in seg_prompts:
                                     seg_add(t)
-                        elif orun in started_runs:
-                            pass  # record only (74cd turn 8)
+                        elif orun in started_runs \
+                                or orun in started_identity:
+                            # Already-observed start (7e30 t5 #1):
+                            # record only, never reset the active
+                            # segment to this run's texts.
+                            started_runs.add(orun)
                         else:
                             if seg_prompts != matched:
                                 seg_prompts.clear()
@@ -639,6 +661,13 @@ if path:
                             for t in matched:
                                 if t not in seg_prompts:
                                     seg_add(t)
+                                if receiver not in started_runs \
+                                        and t not in run_texts.get(
+                                            receiver, []):
+                                    # Retained under the receiver
+                                    # until its own start (t5 #3).
+                                    run_texts.setdefault(
+                                        receiver, []).append(t)
                             if current_run is None:
                                 current_run = receiver
                         elif receiver not in started_runs:
@@ -723,9 +752,17 @@ if path:
                     sinner = snap.get("payload")
                     stext = sinner.get("prompt") if isinstance(
                         sinner, dict) else None
-                    for cand in (stext, snap.get("body")):
-                        if not (isinstance(cand, str) and cand):
-                            continue
+                    # Weigh BOTH snapshot fields before choosing a
+                    # source (7e30 t5 #4): a clean match in one field
+                    # never outruns the other field implicating a
+                    # source-conflicted or simply different item —
+                    # incompatible evidence establishes nothing.
+                    poisoned = False
+                    usable = set()
+                    items = set()
+                    for cand in dict.fromkeys(
+                            c for c in (stext, snap.get("body"))
+                            if isinstance(c, str) and c):
                         compat = [(s, qi) for (s, qi, _sq)
                                   in queued_by_text.get(cand, ())
                                   if qi is None or iid is None
@@ -737,11 +774,13 @@ if path:
                             # sources: removing the item ID supplies
                             # no new evidence, so it stays silent
                             # (7e30 t4 #3).
-                            continue
-                        usable = {s for (s, _qi) in compat}
-                        if len(usable) == 1:
-                            est = next(iter(usable))
-                            break
+                            poisoned = True
+                        usable.update(s for (s, _qi) in compat)
+                        items.update(qi for (_s, qi) in compat
+                                     if qi is not None)
+                    if not poisoned and len(usable) == 1 \
+                            and len(items) <= 1:
+                        est = next(iter(usable))
                 if est:
                     sname = est
                 else:
@@ -866,19 +905,32 @@ if path:
                     # intent sharing the prompt and stays pending.
                     if matched_by_id and len(entries) == 1:
                         unbound.remove(entries[0])
+                    # Record the first ACTUAL start even when a
+                    # prior delivery only provisionally seated this
+                    # run as current (7e30 t5 #1): its late first
+                    # confirmation must then read as already-started
+                    # and never reset a later run's segment.
+                    started_runs.add(run_id)
+                    started_identity.setdefault(run_id, (rec_id, prompt))
                     if run_id == current_run:
                         for e in entries:
                             for t in e["texts"]:
                                 if t not in seg_prompts:
                                     seg_add(t)
                         add_instruction(prompt)
+                        apply_run_texts(run_id)
                     elif not prompts or prompts[-1] != prompt:
                         prompts.append(prompt)
                 else:
                     add_instruction(prompt, new_turn=True)
                     if len(entries) == 1:
                         texts = list(entries[0]["texts"])
-                        unbound.remove(entries[0])
+                        # Provisional load only (7e30 t5 #2): a
+                        # text-only match is no ownership, so the
+                        # pending entry leaves only when an ID on
+                        # this start names its intent.
+                        if matched_by_id:
+                            unbound.remove(entries[0])
                         seg_load(texts if prompt in texts
                                  else [prompt] + texts)
                     elif entries:
@@ -933,12 +985,17 @@ if path:
                     # consume it (t2 #1, t3 #1).
                     if matched_by_id and len(entries) == 1:
                         unbound.remove(entries[0])
+                    # First ACTUAL start, provisionally-current run
+                    # included (7e30 t5 #1, as on the tiu path).
+                    started_runs.add(run_id)
+                    started_identity.setdefault(run_id, (rec_id, prompt))
                     if run_id == current_run:
                         for e in entries:
                             for t in e["texts"]:
                                 if t not in seg_prompts:
                                     seg_add(t)
                         add_instruction(prompt)
+                        apply_run_texts(run_id)
                     elif not prompts or prompts[-1] != prompt:
                         prompts.append(prompt)
                 else:
@@ -953,7 +1010,11 @@ if path:
                     add_instruction(prompt, new_turn=True)
                     if len(entries) == 1:
                         texts = list(entries[0]["texts"])
-                        unbound.remove(entries[0])
+                        # Provisional load only (7e30 t5 #2): the
+                        # pending entry leaves only when an ID on
+                        # this start names its intent as owner.
+                        if matched_by_id:
+                            unbound.remove(entries[0])
                         seg_load(texts if prompt in texts
                                  else [prompt] + texts)
                     elif entries:

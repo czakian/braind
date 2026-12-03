@@ -51,10 +51,15 @@
 #      to the response or the output format in either word order
 #      ("The response must be application/json.", "Use
 #      application/json as the output format."), and make-phrased
-#      write prohibitions ("Do not make any writes.") — matched
+#      write prohibitions ("Do not make any writes."), and their
+#      plain-register twins ("Do not run any tools.", "Reply as
+#      text/plain.", "The response must be JSON." — 7778 F6) —
+#      matched
 #      on the VISIBLE inline text (hidden element content
 #      omitted: it is not rendered and can never split a visible
-#      restriction; visibility reads complete attribute names,
+#      restriction; visibility reads complete attribute names
+#      with character references decoded first ("display:
+#      n&#111;ne" hides like "display: none" — 7778 F7),
 #      so data-* neither hides nor masks the hiding style)
 #      AND the original typography-normalized
 #      text, so emphasis or a code span around the same wording
@@ -68,8 +73,11 @@
 #      So the gate corroborates against the transcript's USER_EXPLICIT
 #      turns (parsed structurally, USER_REQUEST unwrapped): ANY
 #      explicit restricted turn is sticky, and the LAST explicit turn
-#      must equal lastUserInput — otherwise the governing contract
-#      cannot be established and the hook allows. Flag-driven
+#      must equal lastUserInput EXACTLY after unwrapping (indentation
+#      is evidence: a stripped comparison let an indented code
+#      example corroborate a plain declaration — 7778 F2) —
+#      otherwise the governing contract cannot be established and
+#      the hook allows. Flag-driven
 #      structured runs (output/input-format json|stream-json,
 #      json-schema — agy 1.5.18 accepts single- AND double-dash,
 #      separate and equals forms; the flag NAME is split at the
@@ -115,7 +123,10 @@
 #      a resumed conversation/new bridge keeps the transcript but
 #      starts with no write target and leaves no transport marker,
 #      so binding state resets at each explicit user turn and
-#      only a governing-turn ack counts — or a narrow explicit
+#      only a governing-turn ack counts; supersession is
+#      monotonic in step_index — every record's integer index
+#      must strictly increase, so a moved or replayed older ack
+#      pair can never revive its destination (7778 F1) — or a narrow explicit
 #      user authorization (a documented "Write target: <brain>"
 #      declaration as its own line/sentence in the GOVERNING
 #      USER_EXPLICIT turn — one complete unquoted declaration:
@@ -149,15 +160,22 @@
 #      heading, thematic break, or real list item does)
 #      and exactly one BrainName-valid token may follow, with only
 #      terminal "." or "!" afterward; quoted multi-sentence
-#      examples, suffix-bearing or unresolved-choice tokens,
+#      examples, suffix-bearing tokens,
 #      questions, negations, and earlier-turn declarations never
-#      authorize. Quotation boundaries survive stripping:
+#      authorize; a recognized declaration with an UNRESOLVED
+#      value ("beta or gamma") is indeterminate, not absent — it
+#      supersedes any earlier declaration and any attach
+#      fallback (7778 F5) — and a tag inside the keyword span
+#      ("Write<wbr>target:") is indeterminate the same way,
+#      because tag removal never synthesizes the separating
+#      whitespace (7778 F4). Quotation boundaries survive stripping:
 #      character-reference quotes decode through the standard
 #      entity table before splitting, a quote opened inside
 #      dropped element content still governs later sentences, an
 #      apostrophe there keeps its classifying source neighbours
-#      (an emphasis-split contraction never changes a
-#      candidate's kind), and a coordinated possessive in either
+#      read through emphasis markers (an emphasis-split
+#      contraction or an italicized possessive "*users*’" never
+#      changes a candidate's kind — 7778 F3), and a coordinated possessive in either
 #      form ("writers’ and editors’", "writers’ and
 #      publisher’s") readable as a closing quote makes a
 #      destination the readings disagree on indeterminate;
@@ -307,11 +325,11 @@ if not lui:
     sys.exit(0)
 
 RESTRICTED = re.compile(
-    r"(do not|don'?t|never) (call|use|invoke|make)"
+    r"(do not|don'?t|never) (call|use|invoke|make|run|execute)"
     r" (any |more |further |additional |other |anymore )*"
     r"(tools?|tool calls?)\b"
     r"|no (more |further |additional )?tool(s| calls)?\b"
-    r"|without (calling|using|making)"
+    r"|without (calling|using|making|running|executing)"
     r" (any |more |further )?(tools|tool calls)\b"
     r"|tool calls? (are )?(forbidden|prohibited|not allowed|disabled)"
     r"|tools? (are )?(forbidden|prohibited|not allowed|disabled)"
@@ -346,12 +364,15 @@ RESTRICTED = re.compile(
     r"(json|xml|yaml|csv|structured)\b"
     r"|\b(output|response|result|answer|reply)? ?format ?[:=] ?"
     r"(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
+    # Any media type after a reply verb is a format assignment,
+    # not only structured suffixes: "Reply as text/plain."
+    # restricts exactly like "Reply as text/csv." (7778 F6).
     r"|(reply|respond|answer|output|return|provide|give|print)"
     r"( with| in| as)? (only )?(a |an |the )?"
-    r"[a-z][a-z0-9.+-]*/[a-z0-9.+-]*(json|xml|yaml|csv)\b"
+    r"[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
     r"|(reply|respond|answer|output|return|provide|give|print)"
     r" (the |a |an )?(result|answer|response|output) (as|in)"
-    r" (a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]*(json|xml|yaml|csv)\b"
+    r" (a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
     # Any explicit media type ASSIGNED to the response or the
     # output format, in either word order (4484 t8 F4): "The
     # response must be application/json.", "Use application/json
@@ -360,6 +381,14 @@ RESTRICTED = re.compile(
     r"|\b(response|output|result|answer|reply) "
     r"(must be|should be|shall be|needs to be|has to be|is|be) "
     r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
+    # The same assignment with a NAMED format: "The response
+    # must be JSON." plain-register twin of the media-type form
+    # above (7778 F6).
+    r"|\b(response|output|result|answer|reply) "
+    r"(must be|should be|shall be|needs to be|has to be|is|be) "
+    r"(only )?(a |an |the )?"
+    r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
+    r"(json|xml|yaml|csv|structured)\b"
     r"|\b(use|using|set|setting|choose|select) "
     r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+ "
     r"(as )?(the |a |an )?(output |response |result )?"
@@ -406,7 +435,16 @@ def _hidden_tag(name, attrs):
         if len(value) >= 2 and value[0] in "\"'" \
                 and value[-1] == value[0]:
             value = value[1:-1]
-        parsed.setdefault(m.group(1).lower(), value)
+        # Character references in an attribute value decode
+        # BEFORE hiding analysis (7778 F7): "display: n&#111;ne"
+        # is the parsed style "display: none" (HTMLParser decodes
+        # it the same way), and classifying the raw spelling once
+        # left the hidden word in place to split a visible
+        # prohibition. Attribute names decode the same way.
+        import html as _html_refs
+        parsed.setdefault(
+            _html_refs.unescape(m.group(1)).lower(),
+            _html_refs.unescape(value))
     if "hidden" in parsed:
         return True
     return bool(re.search(
@@ -776,6 +814,18 @@ records = read_transcript(tp)
 if records is None:
     print("uncorroborated")
     sys.exit(0)
+# Record identity (7778 F1): supersession is monotonic in
+# step_index. Physical line order alone once let a moved or
+# replayed OLDER ack pair (original indices preserved) pair last
+# and revive its superseded destination. Every record must carry
+# an integer step_index (the observed Agy shape) and the sequence
+# must strictly increase; a repeated, backwards, missing, or
+# non-integer index makes call/result pairing unprovable.
+_steps = [d.get("step_index") for d in records]
+if any(type(s) is not int for s in _steps) or any(
+        b <= a for a, b in zip(_steps, _steps[1:])):
+    print("uncorroborated")
+    sys.exit(0)
 
 
 def user_request(content):
@@ -800,7 +850,14 @@ if not explicit:
 if any(is_restricted(t) for t in explicit):
     print("restricted-transcript")
     sys.exit(0)
-if explicit[-1].strip() != lui.strip():
+# Corroboration is EXACT once user_request has removed the
+# USER_REQUEST envelope (7778 F2): indentation is evidence — it
+# distinguishes an indented code example from a plain
+# declaration — and a stripped comparison once let the indented
+# example in lastUserInput corroborate the plain declaration
+# parsed from the transcript, which the user never made in the
+# payload. No stripping on either side.
+if explicit[-1] != lui:
     print("uncorroborated")
     sys.exit(0)
 
@@ -1152,18 +1209,31 @@ def split_unquoted(text, coord_possessive=False):
                 # punctuation ("...quotation.’") is unambiguous
                 # and always closes.
                 apostrophe = False
-                if want in ("'", "’") and 0 < i \
-                        and text[i - 1].isalnum():
-                    if i + 1 < n and text[i + 1].isalnum():
+                # Emphasis is transparent to this classification
+                # (7778 F3): in "*users*’" the character before the
+                # apostrophe is "*", and reading only it once ended
+                # the quotation at a mere possessive when one word
+                # was italicized. The visible word boundary is read
+                # through adjacent emphasis markers on either side.
+                _pi = i - 1
+                while _pi >= 0 and text[_pi] in "*_~":
+                    _pi -= 1
+                _prev = text[_pi] if _pi >= 0 else ""
+                _ni = i + 1
+                while _ni < n and text[_ni] in "*_~":
+                    _ni += 1
+                _next = text[_ni] if _ni < n else ""
+                if want in ("'", "’") and _prev.isalnum():
+                    if _next.isalnum():
                         apostrophe = True
-                    elif text[i - 1] in "sS":
+                    elif _prev in "sS":
                         # \x01 (removed element content) is
                         # transparent to this lookahead: the word
                         # that classifies the candidate may sit on
                         # either side of the mark (4484 t8 F1).
-                        nxt = text[i + 1:].lstrip(" \t\r\n\x01")
+                        nxt = text[i + 1:].lstrip(" \t\r\n\x01\x02")
                         word = nxt.split(None, 1)[0] if nxt else ""
-                        word = word.strip(".,;:!?()[]\x01").lower()
+                        word = word.strip(".,;:!?()[]\x01\x02").lower()
                         function = word in {
                             "and", "or", "but", "then", "than",
                             "is", "are", "was", "were", "be", "to",
@@ -1195,9 +1265,9 @@ def split_unquoted(text, coord_possessive=False):
                             esc = re.escape(want)
                             if re.search(
                                     r"[A-Za-z]+[sS]" + esc
-                                    + r"(?=[\s,;:\x01])"
+                                    + r"(?=[\s,;:\x01\x02])"
                                     + r"|[A-Za-z]+" + esc
-                                    + r"[sS](?=[\s,;:\x01])", window):
+                                    + r"[sS](?=[\s,;:\x01\x02])", window):
                                 apostrophe = True
                 if not apostrophe:
                     want = None
@@ -1212,7 +1282,10 @@ def split_unquoted(text, coord_possessive=False):
             i = j
             continue
         elif ch in close:
-            if ch == "'" and 0 < i and text[i - 1].isalnum():
+            _pi = i - 1
+            while _pi >= 0 and text[_pi] in "*_~":
+                _pi -= 1
+            if ch == "'" and _pi >= 0 and text[_pi].isalnum():
                 # Word-attached: a contraction or possessive
                 # ("users' guide"), never an opening quote —
                 # opening a span here once quoted every line
@@ -1227,7 +1300,7 @@ def split_unquoted(text, coord_possessive=False):
         elif ch in "\n;":
             segs.append(("".join(cur), quoted))
             cur, quoted = [], False
-        elif ch in ".!?" and (i + 1 == n or text[i + 1] in " \t\n"):
+        elif ch in ".!?" and (i + 1 == n or text[i + 1] in " \t\n\x02"):
             cur.append(ch)
             segs.append(("".join(cur), quoted))
             cur, quoted = [], False
@@ -1660,6 +1733,12 @@ def inline_apply(events, stack):
 REMOVED_CONTENT = "\x01"  # marks dropped element content in
 # kept outside text (4484 t6 F1): a candidate sentence carrying
 # it was assembled around removed words and can never authorize
+TAG_GAP = "\x02"  # marks where a tag token stood in kept outside
+# text (7778 F4): a tag is not whitespace — "<wbr>" contributes no
+# space to the rendering — so it leaves this mark, never a plain
+# space. targets_from_kept may read it as a separator only after
+# proving the declaration keyword's own whitespace is intact in
+# the source: a mark inside that span is indeterminate.
 
 # Quotation characters and the character references that render
 # as them (4484 t7 F2): "&ldquo;" IS the opening quote in the
@@ -1723,6 +1802,9 @@ def dropped_quote_skeleton(line, start, end, ch):
                 r"</?[A-Za-z][^>]*>", before[lt:]):
             break
         before = before[:lt]
+    # Emphasis markers are not the word boundary either (7778 F3):
+    # "*users*’" classifies by its s-final letter, not the "*".
+    before = before.rstrip("*_~")
     prev = before[-1] if before else ""
     after = end
     m_tag = re.match(r"</?[A-Za-z][^>]*>", line[after:])
@@ -1758,7 +1840,8 @@ def inline_outside_text(line, state, stack, span):
     mark opened before the element (exposing the quoted
     declaration on the next line) — 4484 t5 F1. Only element
     CONTENT is example material and drops; tags themselves leave
-    one space, so words the markup separated stay separated.
+    one TAG_GAP mark, so words the markup separated stay
+    separated without synthesizing source whitespace (7778 F4).
     Dropped content leaves REMOVED_CONTENT instead: joining the
     fragments around it once turned a negated candidate
     ("<strong>not</strong>" between the label and the name) and
@@ -1816,7 +1899,7 @@ def inline_outside_text(line, state, stack, span):
                     if not tag["closing"] \
                             and tag["name"] in HTML_RAW_TEXT_TAGS:
                         state["raw"] = tag["name"]
-                out.append(" ")
+                out.append(TAG_GAP)
             i += 1
             continue
         if span["run"]:
@@ -2343,10 +2426,15 @@ def authorized_targets(text):
             # Plain declarations are plain ASCII-spaced text:
             # trimming Unicode spaces here once let a
             # U+00A0-joined segment read as one (4484 t3 F2).
-            seg = seg.strip(" \t\r")
+            seg = seg.strip(" \t\r" + TAG_GAP)
             if not seg or quoted or "?" in seg or any(
                     q in seg for q in "'\"‘’“”«»‹›`"):
                 continue  # a question or quoted/code example
+            # A TAG_GAP may separate words the markup separated,
+            # but it is not source whitespace (7778 F4): match on
+            # the spaced reading, then prove below that no gap
+            # stands inside the declaration keyword's own span.
+            plain = seg.replace(TAG_GAP, " ")
             if REMOVED_CONTENT in seg:
                 # The candidate sentence is not intact in the
                 # original text: removed element content sits
@@ -2357,12 +2445,20 @@ def authorized_targets(text):
                 # never a declaration joined around the gap,
                 # never a silently absent one (4484 t6 F1). A
                 # separate sentence carries no mark.
-                if AUTHRE.match(seg):
+                if AUTHRE.match(plain):
                     return None
                 continue
-            m = AUTHRE.match(seg)
+            m = AUTHRE.match(plain)
             if not m:
                 continue
+            if TAG_GAP in seg[:m.start(1)]:
+                # The keyword and its separating whitespace are
+                # not intact in the source — a tag ("<wbr>" in
+                # "Write<wbr>target:") manufactured the space the
+                # spaced reading matched on (7778 F4). Neither the
+                # source nor its rendering contains the phrase:
+                # indeterminate, against any attach binding too.
+                return None
             # One COMPLETE declaration: after the keyword,
             # exactly one token and only terminal sentence
             # punctuation (. or !). team@staging (a suffix past
@@ -2370,16 +2466,24 @@ def authorized_targets(text):
             # choice), and any trailing words fail the
             # full-token match; team.alpha is one whole token
             # and fails the BrainName grammar — never its prefix.
+            # A recognized declaration whose value resolves to no
+            # single valid brain is UNRESOLVED, not absent (7778
+            # F5): "Write target: beta or gamma." after a valid
+            # "Write target: alpha." reopens the destination
+            # choice, and skipping it once left alpha (or an
+            # acked attach fallback) active. Indeterminate wins —
+            # the whole turn's destination is unprovable.
             rest = m.group(1).strip(" \t\r")
             if rest.endswith((".", "!")):
                 rest = rest[:-1]
             if not AUTH_TOKEN.match(rest):
-                continue
+                return None
             if rest.lower() in AUTH_STOPWORDS \
                     or AUTH_VOID.search(rest):
-                continue
-            if valid_brain(rest):
-                targets.add(rest)
+                return None
+            if not valid_brain(rest):
+                return None
+            targets.add(rest)
         return targets
 
     targets = targets_from_kept()

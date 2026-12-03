@@ -1839,6 +1839,193 @@ if os.path.exists(p):
 PY
 check "1de6t4-5 manifest does not claim the intervening user file" $?
 
+# ---------- 1de6t5-1: missing final newline must not make a user hook deletable ----------
+# The t4-1 fixture without the final newline: the parsed document
+# already satisfies the install, so install must publish nothing and
+# claim nothing — a formatting-only difference never transfers
+# ownership of a pre-existing registration to the installer.
+CHT51="$TMP/cht51"; mkdir -p "$CHT51"
+python3 - "$CHT51/hooks.json" "$CODEX_DIR" <<'PY'
+import json,os,shlex,sys
+p,root=sys.argv[1:3]
+cmd=shlex.quote(os.path.join(root,"hooks","scripts","braind-session-start.sh"))
+doc={"description":"user hooks t5","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":cmd}]}]}}
+with open(p,"w") as f: json.dump(doc,f,indent=2)  # NO trailing newline
+PY
+SUMT51=$(sha256sum "$CHT51/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHT51" bash "$INSTALL" --hooks >"$TMP/t51a.log" 2>&1; check "1de6t5-1 no-op first install over a satisfying user registration without final newline exits 0" $?
+[[ $(sha256sum "$CHT51/hooks.json" | cut -d' ' -f1) == "$SUMT51" ]]; check "1de6t5-1 install published nothing (user bytes, missing newline included, byte-identical)" $?
+[[ ! -e "$CHT51/.braind-codex-hooks-state.json" ]]; check "1de6t5-1 formatting-only outcome recorded NO hook ownership state (no claim)" $?
+CODEX_HOME="$CHT51" bash "$INSTALL" --uninstall --stage 2 >"$TMP/t51b.log" 2>&1; check "1de6t5-1 revert after the formatting-only install exits 0" $?
+[[ $(sha256sum "$CHT51/hooks.json" | cut -d' ' -f1) == "$SUMT51" && $(managed_count "$CHT51/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6t5-1 revert PRESERVED the user registration byte-identical" $?
+
+# ---------- 1de6t5-2: matcher-only edit of a plain protected hook refuses ----------
+# Like t4-2 but both hook definitions are PLAIN: after the installer
+# group is removed and the protected copy's matcher changes resume ->
+# compact, the sole remaining occurrence fits both histories (the
+# protected registration with an edited matcher, or the owned one
+# with an edited matcher and the protected copy deleted). Rollback
+# must refuse and retain the record instead of deleting it.
+CHT52="$TMP/cht52"
+CODEX_HOME="$CHT52" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHT52/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p)); cmd=s["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+s["hooks"]["SessionStart"].append({"matcher":"resume","hooks":[{"type":"command","command":cmd}]})
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+CODEX_HOME="$CHT52" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert any(e.get("group_base")=={"matcher":"resume"} and "timeout" not in (e.get("hook") or {}) for e in s.get("protected",[])), s' "$CHT52/.braind-codex-hooks-state.json" 2>/dev/null; check "1de6t5-2 setup: plain resume occurrence recorded protected" $?
+python3 - "$CHT52/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p))
+s["hooks"]["SessionStart"]=[g for g in s["hooks"]["SessionStart"] if g.get("matcher")=="resume"]
+s["hooks"]["SessionStart"][0]["matcher"]="compact"
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+SUMT52=$(sha256sum "$CHT52/hooks.json" | cut -d' ' -f1); SUMT52S=$(sha256sum "$CHT52/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+CODEX_HOME="$CHT52" bash "$INSTALL" --uninstall --stage 2 >"$TMP/t52.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t5-2 rollback REFUSED when the sole plain occurrence fits both matcher-edited histories" $?
+[[ $(sha256sum "$CHT52/hooks.json" | cut -d' ' -f1) == "$SUMT52" && $(sha256sum "$CHT52/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMT52S" && $(managed_count "$CHT52/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6t5-2 refusal kept the compact hook and the ownership record byte-identical" $?
+
+# ---------- 1de6t5-3: equal GROUP-LOCAL removal results still refuse ----------
+# Protected resume group [braind-t17, audit]; installer group
+# [audit, braind]. The user then gives the installer copy the same
+# matcher and timeout as the protected copy. Removing braind from
+# either group leaves [audit] IN THAT GROUP, but the complete event
+# arrays differ, so the candidates are not interchangeable.
+CHT53="$TMP/cht53"
+CODEX_HOME="$CHT53" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHT53/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p)); cmd=s["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+audit={"type":"command","command":"/tools/audit-t5.sh"}
+s["hooks"]["SessionStart"][0]["hooks"]=[audit,{"type":"command","command":cmd}]
+s["hooks"]["SessionStart"].insert(0,{"matcher":"resume","hooks":[{"type":"command","command":cmd,"timeout":17},audit]})
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+CODEX_HOME="$CHT53" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert any(e.get("group_base")=={"matcher":"resume"} and (e.get("hook") or {}).get("timeout")==17 for e in s.get("protected",[])), s' "$CHT53/.braind-codex-hooks-state.json" 2>/dev/null; check "1de6t5-3 setup: resume [braind, audit] occurrence recorded protected" $?
+python3 - "$CHT53/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p))
+g=s["hooks"]["SessionStart"][1]; g["matcher"]="resume"; g["hooks"][1]["timeout"]=17
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+SUMT53=$(sha256sum "$CHT53/hooks.json" | cut -d' ' -f1); SUMT53S=$(sha256sum "$CHT53/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+CODEX_HOME="$CHT53" bash "$INSTALL" --uninstall --stage 2 >"$TMP/t53.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t5-3 rollback REFUSED when group-local removals tie but full event arrays differ" $?
+python3 - "$CHT53/hooks.json" <<'PY'
+import json,sys
+g=json.load(open(sys.argv[1]))["hooks"]["SessionStart"]
+assert len(g[0]["hooks"])==2 and g[0]["hooks"][1]["command"]=="/tools/audit-t5.sh", g
+PY
+AUDIT53=$?
+[[ $(sha256sum "$CHT53/hooks.json" | cut -d' ' -f1) == "$SUMT53" && $(sha256sum "$CHT53/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMT53S" && $(managed_count "$CHT53/hooks.json" braind-session-start.sh) == 2 && $AUDIT53 -eq 0 ]]; check "1de6t5-3 refusal kept both copies, audit at index 1 of the protected group, and the record byte-identical" $?
+
+# ---------- 1de6t5-4: stage-1 upgrade must not overwrite a post-digest-check edit ----------
+# A sitecustomize shim appends a user edit to the installed agent
+# immediately after the upgrade publishes its pending manifest for
+# that file. Replacement must be conditional on the destination
+# still holding the verified bytes: refuse, preserve the edit, and
+# leave no pending or settled claim on the new release digest.
+RACEPY5="$TMP/racepy5"; mkdir -p "$RACEPY5"
+cat > "$RACEPY5/sitecustomize.py" <<'PY'
+import json, os
+_mode = os.environ.get("BRAIND_TEST_RACE5")
+if _mode == "agent-upgrade-edit":
+    _real_replace = os.replace
+    _done = []
+    def _patched_replace(src, dst, *a, **k):
+        r = _real_replace(src, dst, *a, **k)
+        try:
+            d = str(dst)
+            if not _done and os.path.basename(d) == ".braind-codex-manifest.json":
+                doc = json.load(open(d))
+                if "agents/braind-agent.toml" in (doc.get("pending") or {}):
+                    _done.append(True)
+                    agent = os.path.join(os.path.dirname(d), "agents", "braind-agent.toml")
+                    with open(agent, "ab") as f:
+                        f.write(b"\n# user edit during upgrade t5\n")
+        except Exception:
+            pass
+        return r
+    os.replace = _patched_replace
+elif _mode == "agent-link-collision":
+    _real_link = os.link
+    def _patched_link(src, dst, *a, **k):
+        try:
+            d = str(dst)
+            if d.endswith("agents/braind-agent.toml") and not os.path.lexists(d):
+                with open(src, "rb") as f:
+                    data = f.read()
+                with open(d, "wb") as f:
+                    f.write(data)  # byte-identical USER file races in
+        except OSError:
+            pass
+        return _real_link(src, dst, *a, **k)
+    os.link = _patched_link
+PY
+CHT54="$TMP/cht54"
+CODEX_HOME="$CHT54" bash "$INSTALL" >/dev/null 2>&1
+ALT54="$TMP/alt54checkout"; mkdir -p "$ALT54/clients"; cp -r "$CODEX_DIR" "$ALT54/clients/codex"
+printf '\n# release t5\n' >> "$ALT54/clients/codex/agents/braind-agent.toml"
+env CODEX_HOME="$CHT54" PYTHONPATH="$RACEPY5" BRAIND_TEST_RACE5=agent-upgrade-edit bash "$ALT54/clients/codex/install.sh" >"$TMP/t54.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t5-4 stage-1 upgrade REFUSED when the agent was edited after its pending manifest (no --force)" $?
+grep -q "user edit during upgrade t5" "$CHT54/agents/braind-agent.toml" && ! grep -q "release t5" "$CHT54/agents/braind-agent.toml"; check "1de6t5-4 intervening user edit preserved, release bytes NOT landed" $?
+python3 - "$CHT54/.braind-codex-manifest.json" "$CODEX_DIR" <<'PY'
+import hashlib,json,os,sys
+mp,root=sys.argv[1:3]; d=json.load(open(mp))
+old=hashlib.sha256(open(os.path.join(root,"agents","braind-agent.toml"),"rb").read()).hexdigest()
+assert d.get("files",{}).get("agents/braind-agent.toml")==old, d
+assert "agents/braind-agent.toml" not in (d.get("pending") or {}), d
+PY
+check "1de6t5-4 manifest keeps the OLD digest and holds no pending claim for the agent" $?
+
+# ---------- 1de6t5-5: whole-document match cannot prove an unpublished intent ----------
+# First install over a user file was interrupted after writing
+# intent and before replacing hooks.json; the user then independently
+# appended the plain braind group in the same formatting, so the
+# whole file digest matches the pending intent exactly. That digest
+# proves content, not authorship: recovery must refuse and preserve.
+CHT55="$TMP/cht55"; mkdir -p "$CHT55"
+python3 - "$CHT55" "$CODEX_DIR" <<'PY'
+import hashlib,json,os,shlex,sys
+home,root=sys.argv[1:3]; hj=os.path.join(home,"hooks.json")
+cmd=shlex.quote(os.path.join(root,"hooks","scripts","braind-session-start.sh"))
+orig_doc={"description":"user hooks t5-5","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/personal.sh"}]}]}}
+orig=(json.dumps(orig_doc,indent=2)+"\n").encode()
+final_doc={"description":"user hooks t5-5","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/personal.sh"}]},{"hooks":[{"type":"command","command":cmd}]}]}}
+final=(json.dumps(final_doc,indent=2)+"\n").encode()
+open(hj,"wb").write(final)
+entry={"script":"braind-session-start.sh","stage":"2","event":"SessionStart","command":cmd,"group_created":True,"group_base":{},"hook":{"type":"command","command":cmd},"event_created":False,"hooks_key_created":False,"description_added_sha256":None}
+intent={"version":2,"created_hooks_json":False,"installed_sha256":hashlib.sha256(final).hexdigest(),"intended_exists":True,"installed":[entry],"settled":False,"prior_state":None,"prior_target_exists":True,"prior_target_sha256":hashlib.sha256(orig).hexdigest(),"legacy_v1":False,"backup_owed":False,"protected":[]}
+with open(os.path.join(home,".braind-codex-hooks-state.json"),"w") as f: json.dump(intent,f,indent=2); f.write("\n")
+PY
+SUMT55=$(sha256sum "$CHT55/hooks.json" | cut -d' ' -f1); SUMT55S=$(sha256sum "$CHT55/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+CODEX_HOME="$CHT55" bash "$INSTALL" --uninstall --stage 2 >"$TMP/t55.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t5-5 rollback REFUSED (whole-document digest match does not prove the installer published it)" $?
+[[ $(sha256sum "$CHT55/hooks.json" | cut -d' ' -f1) == "$SUMT55" && $(sha256sum "$CHT55/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMT55S" && $(managed_count "$CHT55/hooks.json" braind-session-start.sh) == 1 && $(has_cmd "$CHT55/hooks.json" "/tools/personal.sh") == yes ]]; check "1de6t5-5 user-added group and personal hook preserved, intent retained byte-identical" $?
+
+# ---------- 1de6t5-6: failed stage-1 link leaves no pending claim ----------
+# A byte-identical user agent file appears at the no-overwrite link.
+# Install refuses and preserves it; the failed file's pending claim
+# must be cancelled so neither a direct uninstall nor a retry can
+# ever delete it as installer-owned.
+CHT56="$TMP/cht56"
+env CODEX_HOME="$CHT56" PYTHONPATH="$RACEPY5" BRAIND_TEST_RACE5=agent-link-collision bash "$INSTALL" >"$TMP/t56a.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t5-6 stage-1 install REFUSED at the byte-identical link collision" $?
+cmp -s "$CODEX_DIR/agents/braind-agent.toml" "$CHT56/agents/braind-agent.toml"; check "1de6t5-6 colliding user agent file preserved byte-identical" $?
+python3 - "$CHT56/.braind-codex-manifest.json" <<'PY'
+import json,os,sys
+p=sys.argv[1]
+if os.path.exists(p):
+    d=json.load(open(p))
+    assert "agents/braind-agent.toml" not in (d.get("files") or {}), d
+    assert "agents/braind-agent.toml" not in (d.get("pending") or {}), d
+PY
+check "1de6t5-6 manifest holds NO settled or pending claim on the colliding file" $?
+CODEX_HOME="$CHT56" bash "$INSTALL" --uninstall --stage 1 >"$TMP/t56b.log" 2>&1; check "1de6t5-6 direct stage-1 uninstall after the collision exits 0" $?
+cmp -s "$CODEX_DIR/agents/braind-agent.toml" "$CHT56/agents/braind-agent.toml"; check "1de6t5-6 direct uninstall PRESERVED the colliding user file" $?
+CODEX_HOME="$CHT56" bash "$INSTALL" >"$TMP/t56c.log" 2>&1; check "1de6t5-6 retry install after the collision exits 0" $?
+CODEX_HOME="$CHT56" bash "$INSTALL" --uninstall --stage 1 >"$TMP/t56d.log" 2>&1; check "1de6t5-6 stage-1 uninstall after retry exits 0" $?
+cmp -s "$CODEX_DIR/agents/braind-agent.toml" "$CHT56/agents/braind-agent.toml"; check "1de6t5-6 retry+uninstall still PRESERVED the colliding user file (kept unowned)" $?
+
 # ---------- installer text invariants ----------
 grep -q "CODEX_HOME" "$INSTALL"; check "installer target is CODEX_HOME-overridable" $?
 ! grep -q "AGENTS.md" "$INSTALL" || grep -qi "no AGENTS\|never.*AGENTS\|does not write AGENTS\|writes no AGENTS" "$INSTALL"; check "installer writes no AGENTS.md (any mention is the no-write note)" $?

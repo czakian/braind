@@ -260,6 +260,67 @@ def atomic_write_new(path, data, mode_bits=0o644):
         try: os.unlink(tmp)
         except OSError: pass
 
+def _rename_exchange(a, b):
+    """Atomically exchange two pathnames (renameat2 RENAME_EXCHANGE)."""
+    import ctypes, platform
+    _num = {"x86_64": 316, "amd64": 316, "aarch64": 276,
+            "arm64": 276, "i386": 353, "i686": 353}.get(
+                platform.machine())
+    if _num is None:
+        raise OSError("renameat2 unavailable on this platform")
+    try:
+        _libc = ctypes.CDLL(None, use_errno=True)
+        _libc.syscall.restype = ctypes.c_long
+        _r = _libc.syscall(_num, -100, os.fsencode(a), -100,
+                           os.fsencode(b), 2)
+    except OSError:
+        raise
+    except Exception as _ex:
+        raise OSError(f"renameat2 unavailable: {_ex}")
+    if _r != 0:
+        _e = ctypes.get_errno()
+        raise OSError(_e, os.strerror(_e))
+
+def atomic_replace_expected(path, data, mode_bits, expected_sha):
+    """Replace an EXPECTED-PRESENT destination only while it still
+    holds the verified bytes (1de6t5-4): the staged temp is
+    atomically EXCHANGED with the destination, the displaced file
+    (now at the temp path) is digest-checked, and a mismatch
+    exchanges it back untouched and reports False — an edit saved
+    after the caller's digest check is preserved, never silently
+    displaced. Where renameat2 is unavailable the fallback
+    re-verifies the digest immediately before replacing."""
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".braind-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data); f.flush(); os.fsync(f.fileno())
+        os.chmod(tmp, mode_bits)
+        try:
+            _rename_exchange(tmp, path)
+        except OSError:
+            try:
+                _cur = sha(path) if stat.S_ISREG(
+                    os.lstat(path).st_mode) else None
+            except OSError:
+                _cur = None
+            if _cur != expected_sha:
+                return False
+            os.replace(tmp, path)
+            return True
+        try:
+            _displaced = sha(tmp) if stat.S_ISREG(
+                os.lstat(tmp).st_mode) else None
+        except OSError:
+            _displaced = None
+        if _displaced == expected_sha:
+            return True
+        _rename_exchange(tmp, path)  # restore the displaced bytes
+        return False
+    finally:
+        try: os.unlink(tmp)
+        except OSError: pass
+
 # Managed sources: every file under skills/<name>/ plus agents/*.toml.
 sources = {}  # dest rel path -> source abs path
 skills_dir = os.path.join(root, "skills")
@@ -559,11 +620,27 @@ if mode == "install":
             try:
                 atomic_write_new(dst, data, bits)
             except FileExistsError:
+                # The link proves our payload never landed, so the
+                # pending claim is cancelled before refusing
+                # (1de6t5-6): a left-behind intent would let a later
+                # revert delete the intervening (even byte-identical)
+                # user file as if the installer had published it.
+                publish_manifest(new_manifest)
                 refuse(f"{dst} appeared while it was being "
                        "installed; refusing to overwrite the "
                        "intervening file (rerun to reconcile it)")
         else:
-            atomic_write(dst, data, bits)
+            # Conditional replacement (1de6t5-4): an edit saved after
+            # the checks above (the pending manifest included) is
+            # detected from the displaced bytes and restored, the
+            # pending claim is cancelled, and the run refuses.
+            if not atomic_replace_expected(dst, data, bits, prior):
+                publish_manifest(new_manifest)
+                refuse(f"{dst} changed after it was verified for "
+                       "replacement (an intervening edit); "
+                       "preserving the current bytes and refusing "
+                       "to overwrite them (rerun to reconcile, or "
+                       "--force once the edit is saved elsewhere)")
         created_dirs.update(_made_dirs)
         # Settle with the INTENDED payload digest (1de6t3-5): the
         # installer knows what it published, and hashing the
@@ -801,7 +878,8 @@ def _backup_unusable(p):
 STATE_KEYS = ("version", "created_hooks_json", "installed_sha256",
               "intended_exists", "installed", "settled", "prior_state",
               "prior_target_exists", "prior_target_sha256",
-              "legacy_v1", "backup_owed", "protected")
+              "legacy_v1", "backup_owed", "protected",
+              "staged_target_id")
 # The fields every shipped v2 writer (55d1110 on, e138779 included)
 # always wrote. Ownership comes only from a COMPLETE record (b55f
 # t8-3): a partial record missing any of these is no writer's output
@@ -812,7 +890,10 @@ def _snapshot(st):
     if st is None:
         return None
     snap = {k: st.get(k) for k in STATE_KEYS}
-    snap.update({"version": 2, "settled": True, "prior_state": None})
+    # A settled snapshot never carries staged-publication evidence:
+    # it describes one unsettled intent's staged temp only (1de6t5-5).
+    snap.update({"version": 2, "settled": True, "prior_state": None,
+                 "staged_target_id": None})
     if not isinstance(snap.get("protected"), list):
         snap["protected"] = []
     return snap
@@ -914,6 +995,13 @@ def _valid_state(doc, allow_prior=True):
         if value is not None and not (isinstance(value, str)
                                       and HEX64.match(value)):
             return False
+    # Staged-publication evidence (1de6t5-5): the [st_dev, st_ino]
+    # of the temp an unsettled intent staged for hooks.json, or null.
+    _stid = doc.get("staged_target_id")
+    if _stid is not None and not (
+            isinstance(_stid, list) and len(_stid) == 2
+            and all(type(v) is int and v >= 0 for v in _stid)):
+        return False
     inst = doc.get("installed", [])
     if not isinstance(inst, list) or not all(_valid_entry(e) for e in inst):
         return False
@@ -1033,7 +1121,9 @@ def _reserve_protected(occs, protected_list, own_base, own_hook=None):
     every protected entry. Two exact matches are never resolved by
     list order (1de6t4-3): they are interchangeable only when
     removing either one has the identical effect (the
-    removal_effect fingerprint of the group each sits in), and any
+    removal_effect fingerprint of the COMPLETE resulting event
+    array, group and hook positions included — group-local results
+    can tie while the full arrays differ, 1de6t5-3), and any
     difference — a user entry beside one copy, a different trust
     index shifted — raises ValueError so the caller refuses with
     its record retained instead of guessing. Only a protected
@@ -1075,6 +1165,25 @@ def _reserve_protected(occs, protected_list, own_base, own_hook=None):
             if _hb:
                 reserved.add(_hb[0])
                 continue
+        if "hook" in _p and own_hook is not None \
+                and _p.get("hook") == own_hook \
+                and "group_base" in _p and own_base is not None:
+            # Both definitions are the SAME hook (1de6t5-2, the
+            # plain counterpart of t4-2): an occurrence under a
+            # group matching NEITHER recorded base fits both
+            # matcher-edited histories — the protected registration
+            # with its matcher changed, or the owned one with its
+            # matcher changed and the protected copy deleted. No
+            # recorded fact distinguishes them, so refuse.
+            _amb = [_i for _i, _o in enumerate(occs)
+                    if _i not in reserved and _o[1] == _p["hook"]
+                    and _o[0] != _p.get("group_base", {})
+                    and _o[0] != own_base]
+            if _amb:
+                raise ValueError(
+                    "protected registration's hook definition fits "
+                    "both histories under a group matching neither "
+                    "recorded group")
         _still.append(_p)
     for _p in _still:
         _fb = [_i for _i, _o in enumerate(occs)
@@ -1099,6 +1208,46 @@ def recover_state(st):
         with open(target_path, "rb") as f:
             cur_sha = _sha(f.read())
     intended_exists = bool(st.get("intended_exists", True))
+    # A whole-file digest matching the intent proves CONTENT, not
+    # that this installer published it (1de6t5-5): interrupted before
+    # its replace, it could equally have been authored by the user
+    # in the same formatting. Settling a NEW registration from
+    # intended bytes therefore requires the staged temp's identity
+    # to be the surviving file's (the replace is what moves that
+    # inode into place); an older intent without staged evidence
+    # over a pre-existing file leaves both histories possible and
+    # refuses, preserving the registration and the intent record.
+    _staged = st.get("staged_target_id")
+    _staged_present = isinstance(_staged, list)
+    _staged_proven = False
+    if _staged_present and cur_exists \
+            and stat.S_ISREG(os.lstat(target_path).st_mode):
+        _tst = os.lstat(target_path)
+        _staged_proven = [_tst.st_dev, _tst.st_ino] == list(_staged)
+    _prior_inst_keys = {
+        (e.get("event"), e.get("command"))
+        for e in ((st.get("prior_state") or {}).get("installed") or [])
+        if isinstance(e, dict)}
+    _added_entries = [
+        e for e in (st.get("installed") or [])
+        if isinstance(e, dict)
+        and (e.get("event"), e.get("command")) not in _prior_inst_keys]
+    if intended_exists and cur_sha is not None \
+            and cur_sha == st.get("installed_sha256") \
+            and _added_entries and not _staged_proven \
+            and (_staged_present or st.get("prior_target_exists")):
+        raise SystemExit(
+            "codex install: an interrupted operation's intended "
+            "hooks.json matches the surviving file byte-for-byte, "
+            "but no staged-publication evidence ties that file to "
+            "the installer's own replace — it may never have been "
+            "published by the installer beside a user-authored "
+            "registration with identical bytes, so recovery "
+            "refuses to claim "
+            + ", ".join(str(e.get("command")) for e in _added_entries)
+            + " before touching anything (the intent record is "
+            "retained); remove that registration, or restore "
+            "hooks.json to its prior bytes, then rerun")
     if (intended_exists and cur_sha is not None
             and cur_sha == st.get("installed_sha256")) \
             or (not intended_exists and not cur_exists):
@@ -1204,7 +1353,7 @@ def recover_state(st):
             _bases = []
             _gs = _hooks_map.get(_e["event"])
             if isinstance(_gs, list):
-                for _g in _gs:
+                for _gi2, _g in enumerate(_gs):
                     if not isinstance(_g, dict) \
                             or not isinstance(_g.get("hooks"), list):
                         continue
@@ -1212,11 +1361,18 @@ def recover_state(st):
                     for _hi2, _h in enumerate(_g["hooks"]):
                         if isinstance(_h, dict) \
                                 and _h.get("command") == _e["command"]:
+                            # The removal fingerprint is the COMPLETE
+                            # resulting event array (1de6t5-3), never
+                            # the group-local remainder.
                             _eff = json.dumps(
-                                {**_b, "hooks": [
+                                [{**_g2, "hooks": [
                                     _x for _j, _x in
-                                    enumerate(_g["hooks"])
-                                    if _j != _hi2]},
+                                    enumerate(_g2["hooks"])
+                                    if not (_gj == _gi2
+                                            and _j == _hi2)]}
+                                 if isinstance(_g2, dict) and isinstance(
+                                     _g2.get("hooks"), list) else _g2
+                                 for _gj, _g2 in enumerate(_gs)],
                                 sort_keys=True, default=str)
                             _bases.append((_b, _h, _eff))
             # The SAME shrunken-pool check as ordinary rollback
@@ -1452,6 +1608,12 @@ try:
     hooks = doc.get("hooks") or {}
     if not isinstance(hooks, dict):
         raise SystemExit("hooks.json: 'hooks' is not an object; refusing")
+    # The pre-merge document, for the formatting-only test at publish
+    # time (1de6t5-1): a merge that changes no parsed content must
+    # publish nothing, whatever serialization (a missing final
+    # newline included) the user's bytes use.
+    _doc_before_key = json.dumps(doc, sort_keys=True, default=str) \
+        if existed else None
     # Provably pristine output of the shipped v1 installer (07414d0),
     # judged on the PRE-merge document (b55f t3-6): only description+
     # hooks keys, the exact 07414d0 (or this checkout's) description,
@@ -1597,21 +1759,33 @@ try:
         _rel_prot = [_p for _p in protected_entries
                      if _p.get("event") == _ev
                      and _p.get("command") == _cmd]
+        # The removal fingerprint is the COMPLETE resulting event
+        # array, group and hook positions included (1de6t5-3):
+        # group-local remainders can tie ([braind, audit] and
+        # [audit, braind] both leaving [audit]) while removing one
+        # candidate or the other changes different positions.
+        def _full_effect(_gi2, _hi2):
+            return json.dumps(
+                [{**_g2, "hooks": [
+                    _hx for _jx, _hx in enumerate(_g2["hooks"])
+                    if not (_gj == _gi2 and _jx == _hi2)]}
+                 if isinstance(_g2, dict) and isinstance(
+                     _g2.get("hooks"), list) else _g2
+                 for _gj, _g2 in enumerate(_gs)],
+                sort_keys=True, default=str)
         try:
             _reserved = _reserve_protected(
-                [(_o[2], _o[4], json.dumps(
-                    {**_o[2], "hooks": [
-                        _hx for _jx, _hx in enumerate(
-                            _gs[_o[0]]["hooks"]) if _jx != _o[1]]},
-                    sort_keys=True, default=str)) for _o in _occ],
+                [(_o[2], _o[4], _full_effect(_o[0], _o[1]))
+                 for _o in _occ],
                 _rel_prot, _own_base, _own_hook)
         except ValueError:
             raise SystemExit(
                 f"codex install: {_ev} holds a registration of "
-                f"{_cmd} recorded as not owned that matches "
-                "several surviving occurrences it cannot tell "
-                "apart (removing one or another changes different "
-                "user entries), and the install-time ownership "
+                f"{_cmd} recorded as not owned whose surviving "
+                "occurrence(s) it cannot tell apart from the "
+                "owned one (removing one or another changes "
+                "different user entries, or a matcher-only edit "
+                "fits both histories), and the install-time ownership "
                 "record cannot identify which occurrence it owns "
                 "— refusing before touching anything and "
                 "retaining the ownership record; remove the "
@@ -2239,7 +2413,15 @@ try:
                 # never for a value merely equal to this checkout's
                 # current description on an otherwise user-shaped file.
                 delete_file = only_empty and legacy_pristine
-        modified = delete_file or not existed or new_bytes != raw_before
+        # Formatting-only outcomes publish nothing (1de6t5-1): when
+        # the parsed document is unchanged, new_bytes differing only
+        # in serialization (e.g. a final newline we would add) is
+        # not a publication, and the no-publish/no-claim rules below
+        # govern every pre-existing registration in the file.
+        modified = delete_file or not existed or (
+            new_bytes != raw_before
+            and json.dumps(doc, sort_keys=True, default=str)
+            != _doc_before_key)
         if not modified:
             # Byte-identical outcome: publish nothing, mint no backup;
             # only settle the ownership record onto the existing bytes.
@@ -2337,7 +2519,14 @@ try:
                             raise SystemExit("hooks.json changed on disk during merge; rerun to avoid clobbering it")
                 elif os.path.lexists(target_path):
                     raise SystemExit("hooks.json appeared on disk during merge; rerun to avoid clobbering it")
-            # Intent BEFORE the payload becomes visible (b55f t2-4).
+            # Intent BEFORE the payload becomes visible (b55f t2-4),
+            # carrying the staged temp's identity (1de6t5-5): the
+            # temp is completed first (still invisible at the target
+            # name), its [st_dev, st_ino] is recorded in the intent,
+            # and only the replace below moves that very inode to
+            # hooks.json — recovery can then tie a surviving
+            # byte-identical file to THIS publication, never to a
+            # user file with merely identical bytes.
             intent = {"version": 2, "created_hooks_json": created_flag,
                       "installed_sha256": None if delete_file else _sha(new_bytes),
                       "intended_exists": not delete_file,
@@ -2346,10 +2535,11 @@ try:
                       "prior_target_exists": existed,
                       "prior_target_sha256": cur_sha,
                       "legacy_v1": False, "backup_owed": False,
+                      "staged_target_id": None,
                       "protected": scan_protected(stripped, final_entries)}
-            write_state_obj(intent)
-            check_unchanged()
             if delete_file:
+                write_state_obj(intent)
+                check_unchanged()
                 os.unlink(target_path)
                 fsync_dir(target_dir)
                 removed_created = True
@@ -2359,6 +2549,10 @@ try:
                     with os.fdopen(fd, "wb") as f:
                         f.write(new_bytes); f.flush(); os.fsync(f.fileno())
                     os.chmod(tmp_path, before_mode)
+                    _tst = os.lstat(tmp_path)
+                    intent["staged_target_id"] = [_tst.st_dev,
+                                                  _tst.st_ino]
+                    write_state_obj(intent)
                     check_unchanged()
                     os.replace(tmp_path, target_path)
                     fsync_dir(target_dir)
@@ -2369,6 +2563,7 @@ try:
             if final_entries or not delete_file:
                 settled = dict(intent)
                 settled.update({"settled": True, "prior_state": None,
+                                "staged_target_id": None,
                                 "prior_target_exists": not delete_file,
                                 "prior_target_sha256": intent["installed_sha256"]})
                 if not final_entries:

@@ -37,7 +37,7 @@ vs pinned 4364f700...), a live stage needs a separately recorded matched
 control under the changed instructions before it can be evaluated
 against this BEFORE. See PROTOCOL.md Amendment 2.
 """
-import argparse, hashlib, json, os, shutil, subprocess, sys, time
+import argparse, hashlib, json, os, shutil, subprocess, sys, tempfile, time
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -96,6 +96,122 @@ def assert_scratch_outside_live(scratch, live_codex):
               os.path.join(scratch, "prepared.json"),
               os.path.join(scratch, "results.json")):
         assert_outside_live(p, live_codex)
+
+
+def safe_write_bytes(path, data, live_codex):
+    """Write `path` without ever following a planted file symlink.
+
+    The destination's parent must resolve outside the live tree; an
+    existing symlink AT the destination is unlinked (the link, never
+    its target) and the write lands through a same-directory temp file
+    + os.replace, so a scratch output name cannot redirect content
+    into live ~/.codex (4139 turn-2 F5).
+    """
+    ap = os.path.abspath(path)
+    parent = os.path.dirname(ap)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+        assert_outside_live(parent, live_codex)
+    if os.path.islink(ap):
+        os.unlink(ap)
+    assert_outside_live(ap, live_codex)
+    fd, tmp = tempfile.mkstemp(dir=parent or ".", prefix=".run_arm-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, ap)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    return ap
+
+
+def safe_write_text(path, text, live_codex):
+    return safe_write_bytes(path, text.encode("utf-8"), live_codex)
+
+
+def safe_write_json(path, obj, live_codex):
+    return safe_write_text(path, json.dumps(obj, indent=1), live_codex)
+
+
+def resolve_execute_settings(manifest, arm=None, model=None, effort=None,
+                             pin=None):
+    """Effective arm/model/effort for execute: the PREPARED values.
+
+    A CLI value that disagrees with prepared.json refuses (4139 turn-2
+    F3: execute once relabelled a prepared stage1 arm as "before" and
+    ran --effort low while still reporting pin_verified). When the pin
+    names model/effort, the prepared settings must match it too.
+    """
+    out = {}
+    for key, cli in (("arm", arm), ("model", model), ("effort", effort)):
+        prepared = (manifest or {}).get(key)
+        if prepared is None:
+            raise SystemExit(
+                f"refusing: prepared manifest has no {key}; re-run "
+                "--prepare-only so execute can inherit its settings.")
+        if cli is not None and cli != prepared:
+            raise SystemExit(
+                f"refusing: --execute {key} {cli!r} disagrees with the "
+                f"prepared {key} {prepared!r} in prepared.json; execute "
+                "inherits the prepared settings so the measured arm is "
+                "the prepared one. Re-prepare to change them.")
+        out[key] = prepared
+    if pin:
+        for key in ("model", "effort"):
+            if pin.get(key) and out[key] != pin[key]:
+                raise SystemExit(
+                    f"refusing: prepared {key} {out[key]!r} disagrees "
+                    f"with the pin {key} {pin[key]!r} in "
+                    "pinned-before-inputs.json; a pin-verified run must "
+                    "measure the pinned model/effort.")
+    return out
+
+
+def merge_attempt_rows(prior_rows, new_rows, order):
+    """Final task selection across attempts (4139 turn-2 F4).
+
+    The latest attempt wins per task id; replaced rows are returned as
+    `superseded` (their attempt files are retained on disk). Selected
+    rows come back in frozen task order.
+    """
+    by_id, superseded = {}, []
+    for row in (prior_rows or []):
+        by_id[row["id"]] = row
+    for row in (new_rows or []):
+        if row["id"] in by_id:
+            superseded.append(by_id[row["id"]])
+        by_id[row["id"]] = row
+    selected = [by_id[i] for i in order if i in by_id]
+    selected += [by_id[i] for i in sorted(by_id) if i not in order]
+    return {"selected": selected, "superseded": superseded}
+
+
+def build_probe_home(scratch, selected_rows, live_codex):
+    """A HOME whose sessions tree holds ONLY the selected rollouts.
+
+    The frozen probe selects by HOME + date window, so pointing it at
+    this probe-home (`HOME=<probe-home> python3 ../probe.py --harness
+    codex ...`) measures exactly the final task-to-rollout selection,
+    never both attempts of a retried task (4139 turn-2 F4).
+    """
+    probe_home = os.path.join(os.path.abspath(scratch), "probe-home")
+    assert_outside_live(probe_home, live_codex)
+    if os.path.islink(probe_home):
+        os.unlink(probe_home)
+    elif os.path.isdir(probe_home):
+        shutil.rmtree(probe_home)
+    sessions = os.path.join(probe_home, ".codex", "sessions")
+    os.makedirs(sessions)
+    assert_outside_live(sessions, live_codex)
+    for row in selected_rows:
+        src = row.get("rollout")
+        if not src or not os.path.isfile(src):
+            continue
+        os.symlink(os.path.abspath(src),
+                   os.path.join(sessions, os.path.basename(src)))
+    return probe_home
 
 
 def load_pin(pin_file):
@@ -184,6 +300,19 @@ def verify_pinned_in_home(codex_home, pin):
     additions = []
     if not pin:
         return additions
+    # Codex gives a global AGENTS.override.md precedence over AGENTS.md
+    # (instruction-loading record plan/braind-hooks:01M8DARWJF...), so
+    # ANY override in the prepared home — even empty — means the
+    # effective instructions are not the pinned AGENTS.md (4139 F2).
+    override = os.path.join(codex_home, "AGENTS.override.md")
+    if os.path.lexists(override):
+        raise SystemExit(
+            "refusing: AGENTS.override.md is present in the prepared "
+            f"home ({override}); Codex loads it INSTEAD of the pinned "
+            "AGENTS.md, so a pin-verified execute would measure "
+            "different instructions than BEFORE. Remove it (no stage "
+            "owns the instruction layer) or run --no-pin for a "
+            "non-comparable diagnostic.")
     agents = os.path.join(codex_home, "AGENTS.md")
     if pin.get("agents_sha256"):
         if not os.path.isfile(agents):
@@ -312,14 +441,25 @@ def prepare_home(scratch, live_codex, braind_home, braind_bin, model, effort,
 
     home = os.path.join(scratch, "home")
     codex_home = os.path.join(home, ".codex")
-    os.makedirs(codex_home, mode=0o700, exist_ok=True)
+    # Prepare requires a FRESH destination (4139 turn-2 F5): in a
+    # reused scratch tree a planted file-level symlink (config.toml,
+    # prepared.json, ...) could redirect a prepare write into live.
+    if os.path.lexists(codex_home) or os.path.lexists(
+            os.path.join(scratch, "prepared.json")):
+        raise SystemExit(
+            "refusing: scratch destination is not fresh "
+            f"({scratch} already contains a prepared home); prepare "
+            "requires a fresh scratch so reused files or symlinks "
+            "cannot redirect writes. Use a new --scratch, or remove "
+            "the old scratch tree explicitly outside this tool.")
+    os.makedirs(codex_home, mode=0o700)
     auth = os.path.join(live_codex, "auth.json")
     if os.path.exists(auth):
         shutil.copyfile(auth, os.path.join(codex_home, "auth.json"))
         os.chmod(os.path.join(codex_home, "auth.json"), 0o600)
     if agents_bytes is not None:
-        with open(os.path.join(codex_home, "AGENTS.md"), "wb") as g:
-            g.write(agents_bytes)
+        safe_write_bytes(os.path.join(codex_home, "AGENTS.md"),
+                         agents_bytes, live_codex)
     skills_fp = None
     if skills_src:
         shutil.copytree(skills_src, os.path.join(codex_home, "skills"),
@@ -351,10 +491,11 @@ def prepare_home(scratch, live_codex, braind_home, braind_bin, model, effort,
         config_text += "\n# --extra-config " + frag["path"] + "\n" + frag["text"]
         if not config_text.endswith("\n"):
             config_text += "\n"
-    with open(os.path.join(codex_home, "config.toml"), "w") as f:
-        f.write(config_text)
+    safe_write_text(os.path.join(codex_home, "config.toml"), config_text,
+                    live_codex)
     manifest = {
         "arm": arm, "model": model, "effort": effort,
+        "live_skills": bool(live_skills),
         "scratch": os.path.abspath(scratch), "home": home,
         "codex_home": codex_home,
         "config_sha256": sha256_bytes(config_text.encode()),
@@ -373,8 +514,8 @@ def prepare_home(scratch, live_codex, braind_home, braind_bin, model, effort,
         "task_repos": list(task_repos),
         "prepared_at": datetime.now(timezone.utc).isoformat(),
     }
-    with open(os.path.join(scratch, "prepared.json"), "w") as f:
-        json.dump(manifest, f, indent=1)
+    safe_write_json(os.path.join(scratch, "prepared.json"), manifest,
+                    live_codex)
     return home, codex_home
 
 
@@ -434,8 +575,14 @@ def run_one(task, repo, home, codex_home, model, effort, timeout, run_dir,
         err = (e.stderr or b"").decode("utf-8", "replace") \
             if isinstance(e.stderr, bytes) else (e.stderr or "")
     seconds = round(time.time() - t0, 1)
-    open(os.path.join(run_dir, "events.jsonl"), "w").write(out or "")
-    open(os.path.join(run_dir, "stderr.txt"), "w").write(err or "")
+    if live_codex:
+        safe_write_text(os.path.join(run_dir, "events.jsonl"), out or "",
+                        live_codex)
+        safe_write_text(os.path.join(run_dir, "stderr.txt"), err or "",
+                        live_codex)
+    else:
+        open(os.path.join(run_dir, "events.jsonl"), "w").write(out or "")
+        open(os.path.join(run_dir, "stderr.txt"), "w").write(err or "")
     parsed = parse_codex_events(out or "")
     chk = run_check(task["_dir"], repo, home, codex_home)
     rollout = None
@@ -457,11 +604,18 @@ def run_one(task, repo, home, codex_home, model, effort, timeout, run_dir,
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--scratch", required=True)
-    ap.add_argument("--arm", default="before",
-                    help="result label only; the measured configuration is "
-                         "whatever the prepared home contains (snapshotted)")
-    ap.add_argument("--model", default="gpt-6.2-sol")
-    ap.add_argument("--effort", default="xhigh")
+    ap.add_argument("--arm", default=None,
+                    help="prepare: arm label recorded in prepared.json "
+                         "(default before). --execute inherits the "
+                         "prepared label and refuses a different one. "
+                         "The measured configuration is whatever the "
+                         "prepared home contains (snapshotted)")
+    ap.add_argument("--model", default=None,
+                    help="prepare: model (default gpt-6.2-sol); "
+                         "--execute inherits the prepared model")
+    ap.add_argument("--effort", default=None,
+                    help="prepare: reasoning effort (default xhigh); "
+                         "--execute inherits the prepared effort")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--only", action="append", default=[],
                     help="task id to run (repeatable); default all")
@@ -510,15 +664,27 @@ def main():
                     "re-layer the stage, then --execute.")
         home, codex_home, manifest = load_prepared(
             args.scratch, args.live_codex_home)
-        print(f"executing prepared HOME={home} CODEX_HOME={codex_home}",
-              flush=True)
+        # Execute measures the PREPARED arm/model/effort (4139 F3);
+        # disagreeing CLI values or pin settings refuse pre-launch.
+        settings = resolve_execute_settings(
+            manifest, arm=args.arm, model=args.model, effort=args.effort,
+            pin=load_pin(pin_file))
+        print(f"executing prepared HOME={home} CODEX_HOME={codex_home} "
+              f"arm={settings['arm']} model={settings['model']} "
+              f"effort={settings['effort']}", flush=True)
     else:
+        settings = {"arm": args.arm or "before",
+                    "model": args.model or "gpt-6.2-sol",
+                    "effort": args.effort or "xhigh"}
+        if load_pin(pin_file):
+            resolve_execute_settings(settings, pin=load_pin(pin_file))
         home, codex_home = prepare_home(
             args.scratch, args.live_codex_home, args.braind_home,
-            args.braind_bin, args.model, args.effort, args.live_skills,
+            args.braind_bin, settings["model"], settings["effort"],
+            args.live_skills,
             list(repos.values()), pin_file=pin_file,
             extra_config=args.extra_config, agents_file=args.agents_file,
-            skills_dir=args.skills_dir, arm=args.arm)
+            skills_dir=args.skills_dir, arm=settings["arm"])
         with open(os.path.join(args.scratch, "prepared.json")) as f:
             manifest = json.load(f)
         print(f"prepared HOME={home} CODEX_HOME={codex_home}", flush=True)
@@ -528,11 +694,29 @@ def main():
     pin = load_pin(pin_file)
     additions = verify_pinned_in_home(codex_home, pin)
     snapshot = snapshot_codex_home(codex_home)
-    with open(os.path.join(args.scratch, "execute-snapshot.json"), "w") as f:
-        json.dump(snapshot, f, indent=1)
-    results = {"arm": args.arm, "model": args.model, "effort": args.effort,
+    safe_write_json(os.path.join(args.scratch, "execute-snapshot.json"),
+                    snapshot, args.live_codex_home)
+    # Prior attempts (partial retries, 4139 F4): results.json is the
+    # FINAL selection manifest, merged below; never overwritten blind.
+    prior = None
+    prior_path = os.path.join(args.scratch, "results.json")
+    if os.path.exists(prior_path) and not os.path.islink(prior_path):
+        with open(prior_path) as f:
+            prior = json.load(f)
+    prior_attempts = []
+    if prior and isinstance(prior.get("attempts"), list):
+        prior_attempts = prior["attempts"]
+    attempt_no = len(prior_attempts) + 1
+    attempt_started = datetime.now(timezone.utc).isoformat()
+    results = {"arm": settings["arm"], "model": settings["model"],
+               "effort": settings["effort"],
                "scratch": os.path.abspath(args.scratch),
-               "live_skills": bool(args.live_skills),
+               # Skill provenance comes from the manifest, not from
+               # execute-phase flags (4139 F3).
+               "live_skills": manifest.get(
+                   "live_skills", bool(manifest.get("skills_source"))),
+               "skills_source": manifest.get("skills_source"),
+               "skills_fingerprint": manifest.get("skills_fingerprint"),
                "pin_verified": pin is not None,
                "active_layer": {
                    "snapshot_aggregate_sha256": snapshot["aggregate_sha256"],
@@ -544,34 +728,82 @@ def main():
                        != manifest.get("config_sha256"),
                    "hooks_json_sha256": snapshot["files"].get("hooks.json"),
                    "agents_sha256": snapshot["files"].get("AGENTS.md"),
+                   "agents_override_sha256":
+                       snapshot["files"].get("AGENTS.override.md"),
                    "skills_additions_vs_pin": additions,
                },
-               "started": datetime.now(timezone.utc).isoformat(), "tasks": []}
+               "started": (prior or {}).get("started", attempt_started),
+               "tasks": []}
+    new_rows = []
     for t in tasks:
         print(f"== {t['id']} {t['slug']} ({t['stratum']})", flush=True)
-        row = run_one(t, repos[t["id"]], home, codex_home, args.model,
-                      args.effort, args.timeout,
+        row = run_one(t, repos[t["id"]], home, codex_home,
+                      settings["model"], settings["effort"], args.timeout,
                       os.path.join(args.scratch, "runs", t["id"]),
                       live_codex=args.live_codex_home)
+        row["attempt"] = attempt_no
         print(f"   exit={row['codex_exit']} check_pass={row['check_pass']} "
               f"thread={row['thread_id']} {row['seconds']}s", flush=True)
-        results["tasks"].append(row)
-    thread_ids = [r["thread_id"] for r in results["tasks"]]
+        new_rows.append(row)
+    finished = datetime.now(timezone.utc).isoformat()
+    attempt_rel = os.path.join("attempts", f"attempt-{attempt_no:03d}.json")
+    safe_write_json(
+        os.path.join(args.scratch, attempt_rel),
+        {"attempt": attempt_no, "arm": settings["arm"],
+         "model": settings["model"], "effort": settings["effort"],
+         "started": attempt_started, "finished": finished,
+         "task_ids": [r["id"] for r in new_rows], "tasks": new_rows},
+        args.live_codex_home)
+    # Final selection: latest attempt per frozen task (4139 F4).
+    frozen_order = [t["id"] for t in list_tasks(None)]
+    merged = merge_attempt_rows((prior or {}).get("tasks") or [],
+                                new_rows, frozen_order)
+    selected = merged["selected"]
+    results["tasks"] = selected
+    results["attempt"] = attempt_no
+    results["attempts"] = prior_attempts + [
+        {"attempt": attempt_no, "file": attempt_rel,
+         "task_ids": [r["id"] for r in new_rows],
+         "started": attempt_started, "finished": finished}]
+    results["superseded_attempts"] = (
+        ((prior or {}).get("superseded_attempts") or []) + [
+            {"id": r["id"], "thread_id": r.get("thread_id"),
+             "attempt": r.get("attempt")} for r in merged["superseded"]])
+    results["final_selection"] = [
+        {"id": r["id"], "thread_id": r.get("thread_id"),
+         "rollout": r.get("rollout"), "attempt": r.get("attempt"),
+         "check_pass": r.get("check_pass")} for r in selected]
+    thread_ids = [r["thread_id"] for r in selected]
+    selected_ids = {r["id"] for r in selected}
     results["rollout_selection"] = {
-        "rule": "thread.started thread_id per task in frozen order; "
-                "rollout = sessions/**/rollout-*<thread_id>.jsonl under "
-                "this arm's CODEX_HOME (never date-window alone)",
+        "rule": "thread.started thread_id per task in frozen order, "
+                "latest attempt per task; rollout = "
+                "sessions/**/rollout-*<thread_id>.jsonl under this "
+                "arm's CODEX_HOME (never date-window alone); measure "
+                "via probe-home below so superseded attempts are "
+                "excluded",
         "thread_ids": thread_ids,
         "unique_thread_ids": len({t for t in thread_ids if t}),
-        "missing_thread_ids": [r["id"] for r in results["tasks"]
+        "missing_thread_ids": [r["id"] for r in selected
                                if not r["thread_id"]],
+        "tasks_without_selected_rollout": [
+            i for i in frozen_order
+            if i not in selected_ids
+            or not [r for r in selected if r["id"] == i][0]["thread_id"]],
     }
-    results["finished"] = datetime.now(timezone.utc).isoformat()
-    results["task_success"] = sum(1 for r in results["tasks"] if r["check_pass"])
+    results["probe_home"] = build_probe_home(
+        args.scratch, selected, args.live_codex_home)
+    results["probe_command"] = (
+        f"HOME={results['probe_home']} python3 "
+        f"{os.path.join(HERE, '..', 'probe.py')} --harness codex "
+        "--start <window-start> --end <window-end> --out <outdir>")
+    results["finished"] = finished
+    results["task_success"] = sum(1 for r in selected if r["check_pass"])
     out = os.path.join(args.scratch, "results.json")
-    with open(out, "w") as f:
-        json.dump(results, f, indent=1)
-    print(f"wrote {out}: {results['task_success']}/{len(results['tasks'])} passed")
+    safe_write_json(out, results, args.live_codex_home)
+    print(f"wrote {out}: {results['task_success']}/{len(selected)} passed "
+          f"(attempt {attempt_no}; final selection over "
+          f"{len(results['attempts'])} attempt(s))")
     return 0
 
 

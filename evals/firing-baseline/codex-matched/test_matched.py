@@ -331,6 +331,204 @@ class TestPrepareExecuteSplit(unittest.TestCase):
             self.assertTrue(man["extra_config"][0]["sha256"])
 
 
+class TestOverridePin(unittest.TestCase):
+    # 4139 turn-2 F2: a global AGENTS.override.md takes precedence over
+    # AGENTS.md in Codex (record 01M8DARW), so a pinned home carrying
+    # one must refuse even when AGENTS.md itself matches the pin.
+    def _home_with_pin(self, tmp):
+        pin = run_arm.load_pin(TestPinnedInputs()._pin(
+            tmp, "A\n", {"s1/SKILL.md": "skill\n"}))
+        codex_home = os.path.join(tmp, "home")
+        os.makedirs(os.path.join(codex_home, "skills", "s1"))
+        open(os.path.join(codex_home, "AGENTS.md"), "w").write("A\n")
+        open(os.path.join(codex_home, "skills", "s1", "SKILL.md"),
+             "w").write("skill\n")
+        return pin, codex_home
+
+    def test_execute_override_refused_when_pinned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pin, codex_home = self._home_with_pin(tmp)
+            open(os.path.join(codex_home, "AGENTS.override.md"),
+                 "w").write("different instructions\n")
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.verify_pinned_in_home(codex_home, pin)
+            self.assertIn("AGENTS.override.md", str(cm.exception))
+
+    def test_execute_empty_override_refused_when_pinned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pin, codex_home = self._home_with_pin(tmp)
+            open(os.path.join(codex_home, "AGENTS.override.md"), "w").write("")
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.verify_pinned_in_home(codex_home, pin)
+            self.assertIn("AGENTS.override.md", str(cm.exception))
+
+
+class TestExecuteSettings(unittest.TestCase):
+    # 4139 turn-2 F3: execute inherits the prepared arm/model/effort;
+    # CLI values that disagree (or a pin disagreeing with the prepared
+    # settings) refuse instead of silently changing what is measured.
+    MANIFEST = {"arm": "stage1", "model": "gpt-6.2-sol", "effort": "xhigh"}
+
+    def test_execute_inherits_prepared_settings(self):
+        got = run_arm.resolve_execute_settings(self.MANIFEST, pin=None)
+        self.assertEqual(got, {"arm": "stage1", "model": "gpt-6.2-sol",
+                               "effort": "xhigh"})
+
+    def test_execute_refuses_cli_effort_change(self):
+        with self.assertRaises(SystemExit) as cm:
+            run_arm.resolve_execute_settings(
+                self.MANIFEST, effort="low", pin=None)
+        self.assertIn("effort", str(cm.exception))
+
+    def test_execute_refuses_cli_model_change(self):
+        with self.assertRaises(SystemExit) as cm:
+            run_arm.resolve_execute_settings(
+                self.MANIFEST, model="other-model", pin=None)
+        self.assertIn("model", str(cm.exception))
+
+    def test_execute_refuses_cli_arm_mislabel(self):
+        with self.assertRaises(SystemExit) as cm:
+            run_arm.resolve_execute_settings(
+                self.MANIFEST, arm="before", pin=None)
+        self.assertIn("arm", str(cm.exception))
+
+    def test_execute_accepts_matching_cli_values(self):
+        got = run_arm.resolve_execute_settings(
+            self.MANIFEST, arm="stage1", model="gpt-6.2-sol",
+            effort="xhigh", pin=None)
+        self.assertEqual(got["arm"], "stage1")
+
+    def test_execute_refuses_settings_disagreeing_with_pin(self):
+        pin = {"model": "gpt-6.2-sol", "effort": "xhigh"}
+        bad = dict(self.MANIFEST, effort="low")
+        with self.assertRaises(SystemExit) as cm:
+            run_arm.resolve_execute_settings(bad, pin=pin)
+        self.assertIn("pin", str(cm.exception).lower())
+
+    def test_prepare_records_live_skills_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(os.path.join(live, "skills"))
+            scratch = os.path.join(tmp, "scratch")
+            run_arm.prepare_home(
+                scratch, live, "/braind", "/bin/braind",
+                "gpt-6.2-sol", "xhigh", True, [], pin_file=False)
+            man = json.load(open(os.path.join(scratch, "prepared.json")))
+            self.assertTrue(man["live_skills"])
+
+
+class TestAttemptMerge(unittest.TestCase):
+    # 4139 turn-2 F4: a partial retry keeps every attempt and the final
+    # manifest still selects exactly one rollout per frozen task.
+    def _rows(self, ids, attempt):
+        return [{"id": i, "thread_id": f"th-{i}-a{attempt}",
+                 "attempt": attempt, "check_pass": True} for i in ids]
+
+    def test_partial_retry_keeps_all_ten_selected(self):
+        order = [f"T{i:02d}" for i in range(1, 11)]
+        prior = self._rows(order, 1)
+        retry = self._rows(["T09"], 2)
+        merged = run_arm.merge_attempt_rows(prior, retry, order)
+        self.assertEqual([r["id"] for r in merged["selected"]], order)
+        t09 = [r for r in merged["selected"] if r["id"] == "T09"][0]
+        self.assertEqual(t09["attempt"], 2)
+        self.assertEqual(t09["thread_id"], "th-T09-a2")
+        sup = merged["superseded"]
+        self.assertEqual([(r["id"], r["attempt"]) for r in sup],
+                         [("T09", 1)])
+
+    def test_probe_home_contains_exactly_selected_rollouts(self):
+        import datetime as _dt
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            sessions = os.path.join(tmp, "codex", "sessions", "2026", "11", "27")
+            os.makedirs(sessions)
+
+            def rollout(uuid, hh):
+                fn = f"rollout-2026-11-27T{hh}-00-00-{uuid}.jsonl"
+                p = os.path.join(sessions, fn)
+                lines = [
+                    json.dumps({"timestamp": "2026-11-27T09:00:00Z",
+                                "type": "session_meta",
+                                "payload": {"id": uuid}}),
+                    json.dumps({"timestamp": "2026-11-27T09:00:01Z",
+                                "type": "event_msg",
+                                "payload": {"type": "user_message",
+                                            "message": "do the frozen task work please"}}),
+                ]
+                open(p, "w").write("\n".join(lines) + "\n")
+                return p
+
+            sel = rollout("aaaaaaaa-0000-0000-0000-000000000001", "09")
+            old = rollout("bbbbbbbb-0000-0000-0000-000000000002", "10")
+            scratch = os.path.join(tmp, "scratch")
+            rows = [{"id": "T09", "thread_id": "aaaaaaaa-0000-0000-0000-000000000001",
+                     "rollout": sel, "attempt": 2}]
+            probe_home = run_arm.build_probe_home(scratch, rows, live)
+            got_files = []
+            for dp, _ds, fs in os.walk(probe_home):
+                got_files += fs
+            self.assertEqual(got_files, [os.path.basename(sel)])
+            # The unchanged frozen probe, pointed at probe-home, sees
+            # only the selected rollout (not both attempts).
+            old_home = probe.HOME
+            probe.HOME = probe_home
+            try:
+                found, _tools, _dupes = probe.scan_codex(
+                    _dt.datetime(2026, 11, 27, tzinfo=_dt.timezone.utc),
+                    _dt.datetime(2026, 11, 28, tzinfo=_dt.timezone.utc))
+            finally:
+                probe.HOME = old_home
+            sids = [r["session_id"] for r in found]
+            self.assertEqual(
+                sids, ["aaaaaaaa-0000-0000-0000-000000000001"])
+
+
+class TestWriteGuardFiles(unittest.TestCase):
+    # 4139 turn-2 F5: a file-level symlink in a reused scratch tree
+    # must never redirect a write into live ~/.codex.
+    def test_safe_write_replaces_symlink_not_live_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live", ".codex")
+            os.makedirs(live)
+            target = os.path.join(live, "victim.json")
+            open(target, "w").write("LIVE\n")
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(scratch)
+            out = os.path.join(scratch, "execute-snapshot.json")
+            os.symlink(target, out)
+            run_arm.safe_write_text(out, "SCRATCH\n", live)
+            self.assertEqual(open(target).read(), "LIVE\n")
+            self.assertFalse(os.path.islink(out))
+            self.assertEqual(open(out).read(), "SCRATCH\n")
+
+    def test_safe_write_inside_live_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live", ".codex")
+            os.makedirs(live)
+            with self.assertRaises(SystemExit):
+                run_arm.safe_write_text(
+                    os.path.join(live, "results.json"), "x\n", live)
+
+    def test_prepare_into_reused_home_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            _h, codex_home = run_arm.prepare_home(
+                scratch, live, "/braind", "/bin/braind",
+                "gpt-6.2-sol", "xhigh", False, [], pin_file=False)
+            cfg = os.path.join(codex_home, "config.toml")
+            before = open(cfg).read()
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.prepare_home(
+                    scratch, live, "/braind", "/bin/braind",
+                    "gpt-6.2-sol", "xhigh", False, [], pin_file=False)
+            self.assertIn("fresh", str(cm.exception).lower())
+            self.assertEqual(open(cfg).read(), before)
+
+
 class TestCheckerEnv(unittest.TestCase):
     def test_pristine_fails_under_parent_optimize(self):
         td = task_dirs()[0]

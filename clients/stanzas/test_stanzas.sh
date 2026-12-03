@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test_stanzas.sh — scratch smoke for the item-7 DRAFT canonical texts:
+# test_stanzas.sh — scratch smoke for the item-7 canonical texts:
 # docs/persona-stanzas.draft.md (common + seven role braind-flow
 # stanzas) and docs/braind-agent-canonical.draft.md (single canonical
 # agent contract + per-client rendering notes).
@@ -11,9 +11,10 @@
 # persona fetch, at-most-six-lines braind-flow plan, pre-exit sweep
 # with refs-or-nothing-durable return — in the common stanza, in the
 # canonical agent text, and (role-specific form) in each role stanza;
-# asserts both drafts carry the NOT LIVE / item-14 gate header; and
-# asserts the new stanza marker has NOT leaked into any live source
-# (installed agent files, persona seeds). Negative cases mutate
+# asserts the persona header records the item-14 live application and
+# the agent draft remains NOT LIVE; and asserts the exit marker is
+# present in the applied persona seeds but not in unrendered agent
+# files. Negative cases mutate
 # scratch copies and must fail the same checks.
 #
 # Exit nonzero on any failure.
@@ -88,19 +89,29 @@ fenced() { awk '/^```markdown$/{on=1; next} /^```$/{on=0} on {print}' "$1" | tr 
 check_markers "canonical agent fence markers" "$(fenced "$AGENT")" 'name: braind-agent' "${CORE_MARKERS[@]}" 'Pre-exit sweep' 'expect_status' || true
 check_markers "agent draft rendering notes" "$(norm "$AGENT")" 'braind-agent.toml' 'developer_instructions' 'braind-agent-json.sh' 'ToolSearch' 'item 26' 'never reword' || true
 
-# Draft gate headers: NOT LIVE + item 14 on both drafts.
-for f in "$STANZAS" "$AGENT"; do
-  check_markers "gate header: ${f#"$REPO"/}" "$(norm "$f")" 'DRAFT' 'NOT LIVE' 'item 14' || true
-done
+# Gate headers: the persona stanzas were applied under the item-14
+# owner decision; the canonical agent rendering remains a draft.
+check_markers "gate header: ${STANZAS#"$REPO"/}" "$(norm "$STANZAS")" \
+  'APPLIED TO SEEDS' '01M8WPQ4N0P43PTPNXE5846PP4' || true
+check_markers "gate header: ${AGENT#"$REPO"/}" "$(norm "$AGENT")" \
+  'DRAFT' 'NOT LIVE' 'item 14' || true
 
-# Nothing leaked live: the new exit marker is absent from every live
-# source an install or seed import would ship today.
+# The exit marker is intentionally present in the seven persona seed
+# bodies after live application, but the canonical agent text has not
+# been rendered into the installed Muse or Claude agent files yet.
 leak=0
-for f in "$REPO/clients/muse/agents/braind-agent.md" "$REPO/clients/claude-code/agents/braind-agent.md" \
-         "$REPO"/personas/dev/*.md "$REPO/personas/research/analyst.md"; do
-  if grep -q 'nothing-durable' "$f"; then fail "stanza marker leaked live: ${f#"$REPO"/}"; leak=1; fi
+for f in "$REPO/clients/muse/agents/braind-agent.md" "$REPO/clients/claude-code/agents/braind-agent.md"; do
+  if grep -q 'nothing-durable' "$f"; then fail "stanza marker leaked into unrendered agent file: ${f#"$REPO"/}"; leak=1; fi
 done
-[[ $leak -eq 0 ]] && ok "no stanza marker in live agent files or persona seeds"
+[[ $leak -eq 0 ]] && ok "no stanza marker in unrendered live agent files"
+applied=0
+for f in "$REPO/personas/dev/architect.md" "$REPO/personas/dev/debugger.md" \
+         "$REPO/personas/dev/implementer.md" "$REPO/personas/dev/junior_dev.md" \
+         "$REPO/personas/dev/orchestrator.md" "$REPO/personas/dev/reviewer.md" \
+         "$REPO/personas/research/analyst.md"; do
+  if grep -q 'nothing-durable' "$f"; then applied=$((applied + 1)); else fail "stanza marker missing from applied persona seed: ${f#"$REPO"/}"; fi
+done
+[[ $applied -eq 7 ]] && ok "stanza marker applied in all seven persona seeds"
 
 # Negative cases in scratch: the same checks must FAIL on mutated copies.
 SCRATCH="$(mktemp -d)"; trap 'rm -rf "$SCRATCH"' EXIT

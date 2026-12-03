@@ -1,11 +1,11 @@
-<!-- DRAFT — NOT LIVE. Canonical braind-flow stanzas proposed for the
-     seven base personas (plan/braind-hooks item 7, draft portion).
-     Nothing here is applied: no persona record is relearned, no seed
-     under personas/ is changed, and no client reads this file.
-     Application is orchestrator-gated on items 3+4+5 evidence AND
-     owner first-slice disposition (item 14) plus an orchestrator
-     canary; the orchestrator appends each stanza verbatim to its
-     persona (seed + relearn) in one batch and owns the outcomes.
+<!-- APPLIED TO SEEDS 2026-12-03 under the owner item-14 decision
+     (plan/braind-hooks:01M8WPQ4N0P43PTPNXE5846PP4). Canonical
+     braind-flow stanzas for the seven base personas: each stanza is
+     appended verbatim to its seed body under personas/, whose
+     condensed frontmatter summary is the live persona record and
+     whose full body is the record's source layer. No client reads
+     this file directly; this remains the single canonical source
+     for future stanza revisions.
 
      Single source: the common stanza below is the ONLY copy of the
      shared text. Role stanzas add role read/write/exit points and

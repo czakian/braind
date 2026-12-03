@@ -64,7 +64,10 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   turns (any explicit no-tools/no-writes/read-only/exact/structured/
   single-word turn — including "Reply with only…", "Return JSON.",
   "Don't write anything to memory.", "Do not make any tool calls."
-  and "Answer in one word." — is sticky, the
+  and "Answer in one word." — matched on a typography- and
+  wrapping-normalized copy (curly apostrophes, line breaks and
+  non-breaking spaces restrict exactly as their plain spellings;
+  the original text still governs corroboration) — is sticky, the
   last explicit turn must equal `lastUserInput`, and the real agy
   ancestor argv in `/proc` must not be structured in any spelling
   agy accepts: `-`/`--` × output/input-format/json-schema, separate
@@ -93,8 +96,10 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   follow it, so a nested `{"details": …}` object or trailing text
   never confirms an attach or a delete — parsed whole in any
   member order, `agent` member included; a duplicate top-level
-  member, a malformed `attached` spec, or a `write` no returned
-  attachment covers (exact match, or a `prefix/` spec covering
+  member, a malformed `attached` spec — names are full-matched
+  against the BrainName grammar, so a newline-suffixed `write` or
+  attachment is malformed, never trimmed into a valid name — or a
+  `write` no returned attachment covers (exact match, or a `prefix/` spec covering
   itself and nested names, as the daemon's `covers()` requires)
   is contradictory and confirms nothing; parallel read batches
   create no pairing uncertainty). The documented authorization is
@@ -106,7 +111,11 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   quote/code context is preserved before sentence splitting —
   fences and inline code close only on a delimiter of the opening
   character and length (tilde fences, a longer fence around a
-  shorter example, multi-backtick spans) — so
+  shorter example, multi-backtick spans); fences may open inside
+  Markdown containers (a list item's `- ~~~text`) and close only
+  within three columns of the opener's container base, so a
+  four-space-indented delimiter inside a top-level fence is
+  content, not a closer — so
   quoted multi-sentence or code-fenced examples, questions,
   negations, invalid or suffix-bearing tokens (`team.alpha`,
   `team@staging`), unresolved choices (`alpha or beta`), and
@@ -116,7 +125,9 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   scope/conflict only, never a destination and never a veto; a
   marker whose value cannot be established at all (no `tomllib`,
   unreadable file) is unknown rather than nameless, and distinct
-  markers that cannot be compared allow. The
+  markers that cannot be compared allow — distinct by file
+  identity, so two spellings of one marker (cwd and `cwd/.`) need
+  no comparison. The
   rendered reason must keep S1+S2 <300 proxy tokens for that
   destination or the hook allows before any counter IO. The
   transcript bound is enforced on the bytes the bounded read

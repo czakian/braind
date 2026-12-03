@@ -415,6 +415,12 @@ accepted_owner = {}  # accepted intent/record id -> canonical id of
 # whose intent_id and envelope_record_id name DIFFERENT accepted
 # records is contradictory and consumes neither
 accepted_conflicts = set()  # ids claimed by two accepted records
+pending_causation = {}  # causation id -> {ids first seen chaining
+# to it before its accepted record arrived}: provenance is durable
+# at first sight (53ca t5 #3) — the link is recorded when the
+# queue/drain/start record is read and reconciled by identity when
+# the referenced accepted record appears, never reconstructed
+# later from weaker evidence (shared text, chronology)
 drained_runs = set()  # runs whose empty started a decoded drain explains
 pending_drain = False  # drain seen, its (run-id-less) empty start pending
 pending_drain_receiver = None  # that pending drain's receiver, when
@@ -583,6 +589,23 @@ def inherit_accepted_owner(ids, new_ids):
                 accepted_owner.setdefault(i, owner)
     return True
 
+def note_causation(caus_id, new_ids):
+    # Record a causation link at FIRST SIGHT (53ca t5 #2/#3). When
+    # the referenced accepted record is already known the new ids
+    # inherit its owner immediately; when it has not arrived yet
+    # the link is retained verbatim and reconciled by identity in
+    # the accepted branch. A link whose target never arrives
+    # proves nothing and is simply never resolved.
+    if not (isinstance(caus_id, str) and caus_id):
+        return
+    ids = [i for i in new_ids if isinstance(i, str) and i]
+    if not ids:
+        return
+    if caus_id in accepted_owner or caus_id in accepted_conflicts:
+        inherit_accepted_owner([caus_id], ids)
+    else:
+        pending_causation.setdefault(caus_id, set()).update(ids)
+
 def unbound_link(text, ids, new_ids):
     # Transfer, don't retire (53ca t2 #2): a queue/drain line that
     # proves WHICH accepted instruction it carries (causation/id
@@ -750,6 +773,17 @@ def start_replay(rec_id, prompt, run_id, source_id=None):
             current_run = run_id
             current_provisional = False
             apply_run_texts(run_id)
+    # Merge compatible NEW aliases before returning (53ca t5 #4):
+    # a replay that first supplies the start's other identifier
+    # (session or source record id) must SAVE it under the same
+    # canonical start, owner unchanged — otherwise a later row
+    # carrying only that alias looks like a distinct new start
+    # and can reseat its run on fresh drain credit. Prompt-less
+    # records (prev prompt None) establish no start identity.
+    if prev[0] is not None:
+        for i in (rec_id, source_id):
+            if isinstance(i, str) and i:
+                start_alias.setdefault(i, key)
     return "replay"
 
 def queue_note(source, text, item_id):
@@ -933,6 +967,17 @@ if path:
                             accepted_conflicts.add(_aid)
                         else:
                             accepted_owner.setdefault(_aid, _owner)
+                # Reconcile causation links recorded at first
+                # sight against this now-arrived record (53ca
+                # t5 #3): ids that chained to either of its IDs
+                # inherit this owner (or record a conflict when
+                # another owner claimed them meanwhile).
+                for _aid in (payload.get("intent_id"), rec_id):
+                    if isinstance(_aid, str) and _aid:
+                        _pend = pending_causation.pop(_aid, None)
+                        if _pend:
+                            inherit_accepted_owner(
+                                [_aid], sorted(_pend))
                 unbound.append({  # pending, keyed by intent (7e30 t2 #1)
                     "ids": {i for i in (payload.get("intent_id"), rec_id)
                             if isinstance(i, str) and i},
@@ -945,6 +990,15 @@ if path:
             okind = outcome.get("kind") if isinstance(outcome, dict) else None
             if okind not in ("top_level_turn_started", "active_run_delivery"):
                 verifiable = False  # delivery we cannot associate
+            elif "run_id" in outcome and not (
+                    isinstance(outcome.get("run_id"), str)
+                    and outcome.get("run_id")):
+                # A PRESENT but malformed outcome receiver (53ca
+                # t5 #6) is not an absent one: the payload-run
+                # fallback may name a run this outcome never
+                # established as receiver. Preserve every pending
+                # entry and establish nothing.
+                verifiable = False
             else:
                 # The delivery must associate by an available intent /
                 # delivery / record ID with an instruction already
@@ -1322,9 +1376,12 @@ if path:
                 if qtexts:
                     register([rec_id, event.get("item_id")], qtexts)
                     # The causation link names this queue's accepted
-                    # owner even when a text differs (t4 #4).
-                    inherit_accepted_owner(
-                        [caus_id], [rec_id, event.get("item_id")])
+                    # owner even when a text differs (t4 #4), and is
+                    # recorded at first sight even when the
+                    # referenced accepted record arrives later
+                    # (53ca t5 #3).
+                    note_causation(
+                        caus_id, [rec_id, event.get("item_id")])
                     orphans = []
                     for text in qtexts:
                         queue_note(sname, text, event.get("item_id"))
@@ -1413,15 +1470,17 @@ if path:
                 # queue and drain evidence together prove nothing.
                 verifiable = False
             if not snap_present and stored_item is None \
-                    and "delivery_visible" in event \
                     and event.get("delivery_visible") is not False:
-                # A VISIBLE delivery with neither a snapshot nor
-                # a uniquely identified stored queue item (53ca
-                # t4 #5): the receiver may be named, but neither
-                # source nor delivered text is proven, so the
-                # drain is unverifiable — an earlier benign start
-                # never lends it eligibility. An explicitly
-                # invisible drain classifies nothing new.
+                # A delivery with neither a snapshot nor a
+                # uniquely identified stored queue item (53ca
+                # t4 #5), and no explicit invisibility: the
+                # receiver may be named, but neither source nor
+                # delivered text is proven, so the drain is
+                # unverifiable — an earlier benign start never
+                # lends it eligibility. Omitted visibility is
+                # unclassified, not invisible (53ca t5 #7): only
+                # an explicitly invisible drain (delivery_visible
+                # false) classifies nothing new.
                 verifiable = False
             if not snap_present and stored_item \
                     and stored_item[0] == "user_steer":
@@ -1548,6 +1607,27 @@ if path:
                         stored_item = rec_item
                         if iid is None:
                             iid = recovered
+            # Joint identity check BEFORE any consumption or
+            # drain credit (53ca t5 #1): this drain's causation,
+            # record and item ids must name at most ONE accepted
+            # owner, no supplied id may be claimed by two
+            # accepted records, and a causation id beside an
+            # item/record with a known owner must resolve to
+            # that same owner. A detected conflict — or an
+            # unresolvable causation contradicting a known
+            # owner — makes the transcript unverifiable and
+            # this drain consumes nothing.
+            _drain_ids = [caus_id, rec_id, iid]
+            _downers = {accepted_owner[i] for i in _drain_ids
+                        if isinstance(i, str) and i
+                        and i in accepted_owner}
+            drain_conflict = len(_downers) > 1 or any(
+                isinstance(i, str) and i in accepted_conflicts
+                for i in _drain_ids) or (
+                isinstance(caus_id, str) and caus_id and _downers
+                and accepted_owner.get(caus_id) not in _downers)
+            if drain_conflict:
+                verifiable = False
             tgt_present = "drain_target_run_stream" in event
             tgt = event.get("drain_target_run_stream")
             tgt_id = tgt.get("id") if isinstance(tgt, dict) else None
@@ -1576,7 +1656,8 @@ if path:
                 targets = []
             else:
                 targets = [run_id] if run_id else []
-            if snap_present and isinstance(sname, str) and sname:
+            if snap_present and isinstance(sname, str) and sname \
+                    and not drain_conflict:
                 if sname == "user_steer" and tgt_id and run_id \
                         and tgt_id != run_id:
                     # The available receiving-run identifiers
@@ -1619,8 +1700,9 @@ if path:
                         and stored_item[1] else []
                     drain_ids = [rec_id, iid, caus_id, run_id, tgt_id]
                     # Causation provenance for this drain's ids,
-                    # independent of text matching (t4 #4).
-                    inherit_accepted_owner([caus_id], [rec_id, iid])
+                    # independent of text matching (t4 #4),
+                    # durable at first sight (53ca t5 #3).
+                    note_causation(caus_id, [rec_id, iid])
                     for snap_text in snap_texts:
                         register([rec_id, event.get("item_id")], [snap_text])
                         if targets:
@@ -1716,6 +1798,10 @@ if path:
             replay = start_replay(rec_id, prompt, run_id, src_rec_id)
             if isinstance(prompt, str) and prompt:
                 note_start_ids(rec_id, src_rec_id, prompt, run_id)
+                # Persist the accepted owner on BOTH start
+                # aliases when the start binds an intent by
+                # causation identity (53ca t5 #2).
+                note_causation(caus_id, [rec_id, src_rec_id])
             if replay != "new":
                 if replay == "conflict":
                     verifiable = False
@@ -1796,6 +1882,20 @@ if path:
             else:
                 verifiable = False
         elif ptype == "runtime.session" and kind == "started":
+            if "kind" in payload and payload.get("kind") != "run":
+                # The run/task discriminator is checked BEFORE
+                # any user turn opens (53ca t5 #5): a task start
+                # stays ignored even when it unexpectedly carries
+                # a prompt — its text is a task instruction, never
+                # a top-level user turn, and must not clear the
+                # active reply. Its ids cache as non-user starts
+                # exactly as a prompt-less task's do.
+                if start_replay(
+                        rec_id, None, run_id,
+                        payload.get("source_run_record_id")) \
+                        == "conflict":
+                    verifiable = False
+                continue
             # Replaying the SAME start record opens nothing on this
             # path either (7e30 t2 #2): its top-level id — the start
             # identity also recorded in started_identity — was
@@ -1819,6 +1919,13 @@ if path:
             replay = start_replay(rec_id, prompt, run_id, src_rec_id)
             if isinstance(prompt, str) and prompt:
                 note_start_ids(rec_id, src_rec_id, prompt, run_id)
+                # Persist the accepted owner on BOTH start
+                # aliases when the start binds an intent by
+                # causation identity (53ca t5 #2): a later
+                # confirmation naming either alias beside a
+                # different intent then reads as the conflict
+                # it is, before it retires any pending entry.
+                note_causation(caus_id, [rec_id, src_rec_id])
             if replay != "new":
                 if replay == "conflict":
                     verifiable = False

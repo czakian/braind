@@ -27,7 +27,7 @@
 //! never advance a cursor; only an explicit ack of previously SENT
 //! event_ids does, contiguously per source.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use brain_core::{BrainName, HostOrigin, NameSpec};
 use chrono::{DateTime, Datelike, Utc};
@@ -319,13 +319,24 @@ pub fn merge_pages_for_delivery(
 /// foreign-version blob refuses loudly ([`StoreError::InvalidCursor`]):
 /// never a silent reset, which would redeliver the whole log as if
 /// nothing had ever been acked — or worse, be mistaken for one.
-/// A v1 blob (or a v2 entry with no binding) is a legacy unbound
-/// position: it keeps working against whatever incarnation it
-/// next settles on, and the ack that settles binds it.
+/// A v1 blob — and equally, any position a decoded blob carries
+/// WITHOUT an incarnation binding — is a legacy unproven
+/// position: the blob cannot say WHICH log under that name
+/// earned it, so [`Cursor::decode`] marks it `legacy` and it
+/// spends as ZERO against every incarnation (redelivery,
+/// at-least-once) until an ack settles the live log from zero
+/// and binds it (b149 turn-5 F1 / 675e turn-4). Spending it
+/// verbatim could silently skip a recreated log's first events,
+/// which is the one outcome this cursor must never produce.
+/// The mark is decode provenance, not wire shape: a cursor
+/// built in memory ([`Cursor::from_positions`], resync) asserts
+/// its positions against the current log by construction and
+/// carries no mark.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cursor {
     pos: BTreeMap<BrainName, i64>,
     inc: BTreeMap<BrainName, String>,
+    legacy: BTreeSet<BrainName>,
 }
 
 #[derive(Serialize)]
@@ -518,6 +529,7 @@ impl Cursor {
         Ok(Cursor {
             pos,
             inc: BTreeMap::new(),
+            legacy: BTreeSet::new(),
         })
     }
 
@@ -565,7 +577,15 @@ impl Cursor {
             }
             inc.insert(name, id);
         }
-        Ok(Cursor { pos, inc })
+        // Every decoded position with no incarnation binding is
+        // legacy-unproven (see the type notes): it must spend as
+        // zero until an ack re-earns it against a proven log.
+        let legacy: BTreeSet<BrainName> = pos
+            .keys()
+            .filter(|n| !inc.contains_key(*n))
+            .cloned()
+            .collect();
+        Ok(Cursor { pos, inc, legacy })
     }
 
     /// `None` (a session that never acked) is the empty cursor.
@@ -630,6 +650,7 @@ impl Cursor {
         let mut next = self.clone();
         next.pos.remove(source);
         next.inc.remove(source);
+        next.legacy.remove(source);
         next
     }
 
@@ -790,30 +811,61 @@ impl Cursor {
     /// `next_cursor` over the stored bytes. A refusal therefore
     /// still moves nothing, not even an incarnation rebind. The
     /// reconciled cursor may differ from this one only the way
-    /// reconciliation can: per source it may drop a position
-    /// and/or change the binding, it may stamp a binding where
-    /// none was, and it may never raise or invent a position —
-    /// anything else refuses here, so this entry point cannot be
-    /// used to smuggle an advance past the boundary.
+    /// reconciliation can: per source it may RETIRE a position
+    /// (drop it while binding a different incarnation — the
+    /// stale-bound and legacy-unproven cases), it may stamp a
+    /// binding on a source that has no position, and it may never
+    /// raise, invent, lower, or erase a position any other way.
+    /// In particular a position of a source this ack never
+    /// touches must ride through EXACTLY (b149 turn-5 F5: an
+    /// empty or partial reconciliation may not mint a token that
+    /// resets sources it did not settle). Anything else refuses
+    /// here, so this entry point cannot be used to smuggle an
+    /// advance — or a reset — past the boundary.
     pub fn validate_ack_reconciled(
         &self,
         reconciled: &Cursor,
         acked: &[SourcedEvent],
         sent: &SentIds,
     ) -> Result<ValidatedAck> {
-        for (source, seq) in &reconciled.pos {
-            let mine = self.position(source);
-            if *seq > mine || (mine == 0 && !self.pos.contains_key(source) && *seq != 0) {
-                return Err(StoreError::AckRefused(format!(
-                    "reconciled cursor raises {source} to {seq} over checkpoint {mine}"
-                )));
-            }
-            if let Some(bound) = self.incarnation(source) {
-                if reconciled.incarnation(source) != Some(bound) {
+        for (source, mine) in &self.pos {
+            let stored_inc = self.incarnation(source);
+            let rec_inc = reconciled.incarnation(source);
+            // Retired: the reconciled cursor binds a DIFFERENT
+            // incarnation than the one that earned the position
+            // (including binding where a legacy position had
+            // none). Only retirement may drop the position.
+            let retired = rec_inc.is_some() && rec_inc != stored_inc;
+            match reconciled.pos.get(source) {
+                None if retired => {}
+                None => {
+                    return Err(StoreError::AckRefused(format!(
+                        "reconciled cursor erases {source} at {mine} without retiring its incarnation"
+                    )));
+                }
+                Some(seq) if *seq > *mine => {
+                    return Err(StoreError::AckRefused(format!(
+                        "reconciled cursor raises {source} to {seq} over checkpoint {mine}"
+                    )));
+                }
+                Some(seq) if *seq < *mine => {
+                    return Err(StoreError::AckRefused(format!(
+                        "reconciled cursor lowers {source} to {seq} over checkpoint {mine}"
+                    )));
+                }
+                Some(_) if rec_inc != stored_inc => {
                     return Err(StoreError::AckRefused(format!(
                         "reconciled cursor rebinds {source} without retiring its position"
                     )));
                 }
+                Some(_) => {}
+            }
+        }
+        for (source, seq) in &reconciled.pos {
+            if !self.pos.contains_key(source) && *seq != 0 {
+                return Err(StoreError::AckRefused(format!(
+                    "reconciled cursor raises {source} to {seq} over checkpoint 0"
+                )));
             }
         }
         let mut validated = reconciled.validate_ack(acked, sent)?;
@@ -1666,8 +1718,13 @@ fn head_in(conn: &Connection) -> Result<i64> {
 /// The archived half of the pre-window question
 /// ([`Bus::page_after_matching`]): tags ride along, so the
 /// predicate sees exactly what a live delivery filter sees.
-/// Proving "none" scans the window — the archive is the only
-/// place the answer lives.
+/// Rows STREAM and the probe stops at the first match (b149
+/// turn-5 F6): the archived range — bodies included — is never
+/// materialized before the first predicate evaluation, so one
+/// subscription's probe cost stops growing with another brain's
+/// permanent archive the moment its answer exists. Proving
+/// "none" still scans the window — the archive is the only
+/// place that answer lives.
 fn archived_any_eligible(
     conn: &Connection,
     source: &BrainName,
@@ -1679,13 +1736,10 @@ fn archived_any_eligible(
         "SELECT {EVENT_COLS}, archived_at FROM bus_events_archive \
          WHERE seq > ?1 AND seq <= ?2 ORDER BY seq ASC"
     ))?;
-    let rows = stmt.query_map(params![pos, floor_seq], |r| {
-        let archived_at = Some(r.get::<_, String>(10)?);
-        row_to_event(r, archived_at)
-    })?;
-    let events: Vec<Event> = rows.collect::<rusqlite::Result<_>>()?;
-    drop(stmt);
-    for ev in events {
+    let mut rows = stmt.query(params![pos, floor_seq])?;
+    while let Some(row) = rows.next()? {
+        let archived_at = Some(row.get::<_, String>(10)?);
+        let ev = row_to_event(row, archived_at)?;
         let sourced = SourcedEvent {
             source: source.clone(),
             event: with_tags(conn, ev)?,
@@ -2299,30 +2353,45 @@ impl Bus<'_> {
     /// source, with its canonical name: a position bound to a
     /// different incarnation (this name was deleted and recreated
     /// over a fresh log) spends as zero, so the new log delivers
-    /// from its first event; a bound match and a legacy unbound
-    /// position spend as recorded. Pure read — the caller's
-    /// checkpoint bytes are never rewritten here.
+    /// from its first event; a legacy-unproven decoded position
+    /// (no binding — a v1 blob names no log) spends as zero too,
+    /// against EVERY incarnation, until an ack re-earns it; a
+    /// bound match and an in-memory asserted position spend as
+    /// recorded. Pure read — the caller's checkpoint bytes are
+    /// never rewritten here.
     fn effective_position(&self, cursor: &Cursor) -> Result<(BrainName, i64)> {
         let source = self.canonical_source()?;
-        let pos = match cursor.incarnation(&source) {
-            Some(bound) if bound != self.source_incarnation()? => 0,
-            _ => cursor.position(&source),
+        let pos = if cursor.legacy.contains(&source) {
+            0
+        } else {
+            match cursor.incarnation(&source) {
+                Some(bound) if bound != self.source_incarnation()? => 0,
+                _ => cursor.position(&source),
+            }
         };
         Ok((source, pos))
     }
 
     /// `cursor` made spendable against THIS source for settlement:
     /// a stale-incarnation position is dropped and the source is
-    /// (re)bound to the current incarnation; an unbound legacy
-    /// position keeps its seq and gains the binding. Every other
-    /// source rides verbatim. The daemon reconciles a stored
-    /// checkpoint through each source an ack touches before
-    /// validating it — the rule itself lives here, next to the
-    /// ack boundary, never in the daemon.
+    /// (re)bound to the current incarnation; a legacy-unproven
+    /// position is dropped the same way — the ack must re-earn
+    /// this log from zero, contiguously, and the settled cursor
+    /// comes back bound; an in-memory asserted unbound position
+    /// keeps its seq and gains the binding. Every other source
+    /// rides verbatim. The daemon reconciles a stored checkpoint
+    /// through each source an ack touches before validating it —
+    /// the rule itself lives here, next to the ack boundary,
+    /// never in the daemon.
     pub fn reconciled_cursor(&self, cursor: &Cursor) -> Result<Cursor> {
         let source = self.canonical_source()?;
         let current = self.source_incarnation()?;
         let mut next = cursor.clone();
+        if next.legacy.remove(&source) {
+            next.pos.remove(&source);
+            next.inc.insert(source, current);
+            return Ok(next);
+        }
         match next.inc.get(&source) {
             Some(bound) if *bound == current => {}
             Some(_) => {
@@ -2436,8 +2505,12 @@ impl Bus<'_> {
     /// between the row write and that persist simply redelivers, and
     /// the re-ack is idempotent.
     ///
-    /// Multi-source acks: resolve every source's events, validate
-    /// the WHOLE batch once with `Cursor::validate_ack`, run
+    /// Multi-source acks: resolve every source's events, reconcile
+    /// the checkpoint through EVERY touched source
+    /// ([`Bus::reconciled_cursor`] — a persisted cursor must be
+    /// incarnation-bound, or it restores legacy-unproven), validate
+    /// the WHOLE batch once with
+    /// [`Cursor::validate_ack_reconciled`], run
     /// [`Bus::verify_presented`] for EVERY source (so a slot that no
     /// longer resolves is decided before any source writes), then
     /// settle each source with [`Bus::record_presented`] from that
@@ -5313,7 +5386,14 @@ mod tests {
             br#"{"v":1,"pos":{"tester/testhost/alpha":1,"tester/testhost/braind":2}}"#.to_vec()
         );
         let back = Cursor::decode(&cursor.encode()).unwrap();
-        assert_eq!(back, cursor);
+        // The blob round-trips byte-identical, but a DECODED v1
+        // position is legacy-unproven (b149 turn-5 F1): same
+        // positions, same bytes, spendable only as zero until an
+        // ack re-earns it against a bound incarnation — so the
+        // cursors differ exactly in that provenance mark.
+        assert_eq!(back.encode(), cursor.encode());
+        assert_eq!(back.positions(), cursor.positions());
+        assert_ne!(back, cursor);
         assert_eq!(
             back.position(&BrainName::parse("tester/testhost/alpha").unwrap()),
             1
@@ -5324,7 +5404,7 @@ mod tests {
             "an unpositioned source reads from the beginning"
         );
         assert_eq!(Cursor::decode_opt(None).unwrap(), Cursor::new());
-        assert_eq!(Cursor::decode_opt(Some(&cursor.encode())).unwrap(), cursor);
+        assert_eq!(Cursor::decode_opt(Some(&cursor.encode())).unwrap(), back);
         // A negative position is not constructible either.
         let mut bad = std::collections::BTreeMap::new();
         bad.insert(BrainName::parse("tester/testhost/alpha").unwrap(), -1i64);
@@ -6040,7 +6120,19 @@ mod tests {
         // The page is handed off: only now do its slots become sent.
         sent.mark_sent_events(&page1).unwrap();
         let ids: Vec<&str> = page1.iter().map(|e| e.event.event_id.as_str()).collect();
-        let validated = cursor.validate_ack(&page1, &sent).unwrap();
+        // The checkpoint this test persists must be incarnation-
+        // bound — the daemon's ack path reconciles per touched
+        // source before validating, and an unbound (v1) blob
+        // would restore legacy-unproven and spend as zero
+        // (b149 turn-5 F1), which is a different scenario than
+        // the cross-page conflict under test here.
+        let reconciled = beta
+            .bus()
+            .reconciled_cursor(&alpha.bus().reconciled_cursor(&cursor).unwrap())
+            .unwrap();
+        let validated = cursor
+            .validate_ack_reconciled(&reconciled, &page1, &sent)
+            .unwrap();
         alpha.bus().verify_presented(&validated).unwrap();
         beta.bus().verify_presented(&validated).unwrap();
         alpha.bus().record_presented(&validated).unwrap();
@@ -7346,8 +7438,9 @@ mod tests {
     // recreated after delete) is a new log: delivery and ack
     // restart at seq 0 instead of silently skipping to the old
     // position. The original partition — the one that survives a
-    // FAILED delete — keeps honoring the position, and a legacy
-    // v1 blob (no incarnation binding) keeps its position too.
+    // FAILED delete — keeps honoring the position. A legacy v1
+    // blob (no incarnation binding) proves nothing about which
+    // log earned it, so it restarts at zero rather than spend.
     #[test]
     fn codex675e_bound_cursor_restarts_on_recreated_source() {
         let (_d1, p1) = partition();
@@ -7372,11 +7465,21 @@ mod tests {
         assert_eq!(retry.encode(), cursor.encode());
 
         // A legacy v1 blob (written before incarnation binding)
-        // also keeps its position against the original source.
+        // names NO incarnation, so its position is spendable
+        // against none — not even the original source's, whose
+        // identity the blob cannot prove (b149 turn-5 F1 / 675e
+        // turn-4). It restarts at zero: acked events redeliver
+        // (at-least-once), never skip.
         let legacy = Cursor::decode(br#"{"v":1,"pos":{"tester/testhost/space":2}}"#).unwrap();
-        assert!(
-            p1.bus().page_after(&legacy, 10).unwrap().is_empty(),
-            "a v1 cursor keeps its position on the original source"
+        assert_eq!(
+            p1.bus()
+                .page_after(&legacy, 10)
+                .unwrap()
+                .iter()
+                .map(|e| e.event.seq)
+                .collect::<Vec<_>>(),
+            [1, 2],
+            "a v1 cursor restarts the original source at zero instead of spending unproven"
         );
 
         // The recreated source: same canonical name, a brand-new
@@ -7458,5 +7561,162 @@ mod tests {
             .page_after_matching(&at_floor, 10, &|_| true)
             .unwrap();
         assert_eq!(page.iter().map(|e| e.event.seq).collect::<Vec<_>>(), [3, 4]);
+    }
+
+    // b149 turn-5 F1 / 675e turn-4 (items 25/20): a pre-upgrade v1
+    // checkpoint at seq 2 whose source is deleted and recreated
+    // before the session acks again must not ask the fresh log
+    // for seq > 2. The legacy position names no incarnation, so
+    // delivery restarts at zero (seq 1 IS delivered) and an ack
+    // settles the new log from zero; an ack that tries to spend
+    // the legacy position by naming only seq 2 refuses as a gap.
+    #[test]
+    fn b149t5_legacy_v1_cursor_never_skips_recreated_source() {
+        let legacy = Cursor::decode(br#"{"v":1,"pos":{"tester/testhost/space":2}}"#).unwrap();
+        // The recreated source: fresh log, one event at seq 1.
+        let (_d2, p2) = partition();
+        let fresh = append_n(&p2, 951, 1);
+        let page = p2.bus().page_after(&legacy, 10).unwrap();
+        assert_eq!(
+            page.iter().map(|e| e.event.seq).collect::<Vec<_>>(),
+            [fresh[0].seq],
+            "the recreated log's seq 1 delivers to a legacy cursor, never skips"
+        );
+        // Acking it against the legacy checkpoint settles the NEW
+        // log from zero and binds the checkpoint to it.
+        let fresh_ids: Vec<&str> = fresh.iter().map(|e| e.event_id.as_str()).collect();
+        let mut sent2 = SentIds::new("sess-a", "agent-a");
+        mark(&mut sent2, &p2, &fresh_ids);
+        let next = p2.bus().ack_presented(&legacy, &fresh_ids, &sent2).unwrap();
+        let src = p2.bus().canonical_source().unwrap();
+        assert_eq!(next.position(&src), fresh[0].seq);
+        assert_eq!(
+            next.incarnation(&src),
+            Some(p2.bus().source_incarnation().unwrap().as_str()),
+            "the settled checkpoint binds to the live incarnation"
+        );
+        assert!(p2.bus().page_after(&next, 10).unwrap().is_empty());
+
+        // Against a two-event log, acking ONLY seq 2 over the
+        // legacy position is a gap from the spendable base (0),
+        // never a silent settle of an unseen seq 1.
+        let (_d1, p1) = partition();
+        let evs = append_n(&p1, 952, 2);
+        let ids: Vec<&str> = evs.iter().map(|e| e.event_id.as_str()).collect();
+        let mut sent = SentIds::new("sess-a", "agent-a");
+        mark(&mut sent, &p1, &ids);
+        let err = p1
+            .bus()
+            .ack_presented(&legacy, &ids[1..], &sent)
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::AckGap { expected: 1, .. }),
+            "legacy ack of seq 2 alone gaps from zero, got {err}"
+        );
+        // The redelivered run acks contiguously and binds.
+        let next = p1.bus().ack_presented(&legacy, &ids, &sent).unwrap();
+        assert_eq!(next.position(&src), 2);
+        assert!(p1.bus().page_after(&next, 10).unwrap().is_empty());
+    }
+
+    // b149 turn-5 F5 (item 25): `validate_ack_reconciled` must
+    // refuse a reconciliation that erases or lowers sources the
+    // ack does not touch. An empty ack over an empty reconciled
+    // cursor may not mint a token that persists an empty cursor
+    // over a nonempty checkpoint, and acking A may not remove B.
+    #[test]
+    fn b149t5_reconciled_ack_cannot_erase_untouched_positions() {
+        let a = "tester/testhost/alpha";
+        let b = "tester/testhost/beta";
+        let stored = Cursor::from_positions(BTreeMap::from([
+            (BrainName::parse(a).unwrap(), 2),
+            (BrainName::parse(b).unwrap(), 3),
+        ]))
+        .unwrap();
+        let mut sent = SentIds::new("sess-a", "agent-a");
+        // Empty ack, empty reconciliation: refuses, mints nothing.
+        let err = stored
+            .validate_ack_reconciled(&Cursor::new(), &[], &sent)
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::AckRefused(_)),
+            "empty reconciliation over a nonempty checkpoint refuses, got {err}"
+        );
+        // Ack A's seq 3 while the reconciliation silently drops B.
+        let a3 = sourced(a, 3, 9901, &[]);
+        sent.mark_sent_events(std::slice::from_ref(&a3)).unwrap();
+        let dropped_b =
+            Cursor::from_positions(BTreeMap::from([(BrainName::parse(a).unwrap(), 2)])).unwrap();
+        let err = stored
+            .validate_ack_reconciled(&dropped_b, std::slice::from_ref(&a3), &sent)
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::AckRefused(_)),
+            "acking A cannot erase B, got {err}"
+        );
+        // Dropping A's own position without an incarnation change
+        // (no binding before, none after) refuses too.
+        let a1 = sourced(a, 1, 9902, &[]);
+        sent.mark_sent_events(std::slice::from_ref(&a1)).unwrap();
+        let dropped_a =
+            Cursor::from_positions(BTreeMap::from([(BrainName::parse(b).unwrap(), 3)])).unwrap();
+        let err = stored
+            .validate_ack_reconciled(&dropped_a, std::slice::from_ref(&a1), &sent)
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::AckRefused(_)),
+            "lowering A without retiring its incarnation refuses, got {err}"
+        );
+        // The faithful reconciliation (identical) validates, and
+        // the token's next cursor keeps B exactly where it was.
+        let ok = stored
+            .validate_ack_reconciled(&stored, &[a3], &sent)
+            .unwrap();
+        assert_eq!(ok.next_cursor().position(&BrainName::parse(a).unwrap()), 3);
+        assert_eq!(ok.next_cursor().position(&BrainName::parse(b).unwrap()), 3);
+        assert_eq!(ok.checkpoint_base(), &stored);
+    }
+
+    // b149 turn-5 F6 (item 25): the archived-eligibility probe
+    // streams rows and stops at the first match — it may not
+    // materialize the whole archived range (bodies included)
+    // before testing the first event. A corrupt later row (a
+    // non-UTF8 event_id blob) is never read once seq 1 matches.
+    #[test]
+    fn b149t5_archived_probe_stops_at_first_match() {
+        let (_d, p) = partition();
+        let t0 = e4_t0();
+        let caps = BusCaps::default();
+        let mut tagged = NewEvent::new(e4_id(1), EventClass::Chat, "m");
+        tagged.tags = vec!["wanted/topic".into()];
+        p.bus().append_with_caps(&tagged, &caps, t0).unwrap();
+        p.bus()
+            .append_with_caps(&NewEvent::new(e4_id(2), EventClass::Chat, "m"), &caps, t0)
+            .unwrap();
+        p.bus()
+            .append_with_caps(&NewEvent::new(e4_id(3), EventClass::Chat, "m"), &caps, t0)
+            .unwrap();
+        archive(&p, &e4_id(1));
+        archive(&p, &e4_id(2));
+        // Corrupt the seq-2 archived row's identity beyond UTF-8:
+        // reading it into an Event must fail, so any probe that
+        // collects the range before matching errors out instead
+        // of reporting the seq-1 match.
+        let conn = p.conn();
+        conn.execute(
+            "UPDATE bus_events_archive SET event_id = X'FFFE' WHERE seq = 2",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let spec = NameSpec::parse("wanted/").unwrap();
+        let err = p
+            .bus()
+            .page_after_matching(&Cursor::new(), 10, &|ev| ev.matches(&spec))
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::ResyncRequired { .. }),
+            "first archived match resyncs without reading later rows, got {err}"
+        );
     }
 }

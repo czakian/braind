@@ -1300,8 +1300,18 @@ impl AppState {
                         && attached
                         && addressed_to(session, ev.event.recipient_agent_id.as_deref()))
             };
-            pages
-                .push(all_after(&sb.brain, base, &eligible).map_err(|e| map_store_err(e, stored))?);
+            // Eligibility filters BEFORE the merge (b149 turn-5
+            // F4): the merge's cross-source identity check only
+            // ever sees rows this subscriber could be delivered,
+            // so one event_id conflicting across two UNMATCHED
+            // sources cannot block a subscription that reaches
+            // neither copy. Conflict detection across eligible
+            // rows — and against the session's sent evidence at
+            // registration — is unchanged.
+            let mut page =
+                all_after(&sb.brain, base, &eligible).map_err(|e| map_store_err(e, stored))?;
+            page.retain(&eligible);
+            pages.push(page);
         }
         let merged = brain_store::merge_pages(pages).map_err(|e| map_store_err(e, stored))?;
         let attached_sources: HashSet<&BrainName> = scanned
@@ -1342,8 +1352,34 @@ impl AppState {
         let stored = stored_cursor(&session)?;
         self.seed_checkpoint_evidence(session_id, &key, &stored)
             .await?;
-        let collected = self.collect_inbox(session_id, &session).await?;
+        let (collected, scanned) = self.collect_inbox_scanned(session_id, &session).await?;
         let page: Vec<(SourcedEvent, InboxItem)> = collected.into_iter().take(limit).collect();
+        // The handoff registration is serialized with retirement
+        // (b149 turn-5 F3): delivered+sent evidence is registered
+        // under the retirement read guard, against the very
+        // handles the page was collected from, so a delete cannot
+        // sweep this session's evidence for a source and then
+        // watch this in-flight page restore the dead
+        // incarnation's slots. A page whose source retired since
+        // collection registers nothing — the events redeliver
+        // from the recreated log on the next pull.
+        let live_sources: Vec<(BrainName, Arc<OpenBrain>)> = page
+            .iter()
+            .filter_map(|(ev, _)| {
+                scanned
+                    .iter()
+                    .find(|sb| sb.brain.canonical == ev.source)
+                    .map(|sb| (sb.local.clone(), sb.brain.clone()))
+            })
+            .collect();
+        let open = self.retirement_read_guard().await;
+        #[cfg(test)]
+        run_before_register_pause(session_id).await;
+        if !Self::handles_still_live(&open, &live_sources) {
+            return Err(BusError::Internal(format!(
+                "stale inbox page for session {session_id}: a source was retired"
+            )));
+        }
         let sourced: Vec<SourcedEvent> = page.iter().map(|(ev, _)| ev.clone()).collect();
         let registry = self.bus_sessions();
         registry.register_delivered(session_id, &key, &sourced)?;
@@ -1352,6 +1388,7 @@ impl AppState {
                 .mark_sent_events(&sourced)
                 .map_err(|e| BusError::Internal(e.to_string()))
         })?;
+        drop(open);
         Ok(page.into_iter().map(|(_, item)| item).collect())
     }
 
@@ -1362,6 +1399,18 @@ impl AppState {
         session_id: &str,
         session: &Session,
     ) -> Result<Vec<(SourcedEvent, InboxItem)>, BusError> {
+        Ok(self.collect_inbox_scanned(session_id, session).await?.0)
+    }
+
+    /// [`AppState::collect_inbox`] plus the scanned source
+    /// handles the items were collected from — the inbox handoff
+    /// proves those exact handles still live before it registers
+    /// delivery evidence under the retirement guard (F3).
+    async fn collect_inbox_scanned(
+        &self,
+        session_id: &str,
+        session: &Session,
+    ) -> Result<(Vec<(SourcedEvent, InboxItem)>, Vec<ScannedBrain>), BusError> {
         let (expand, subs) = Self::inbox_specs(session)?;
         let scanned = self.scanned_brains(session, &expand).await?;
         let stored = stored_cursor(session)?;
@@ -1377,7 +1426,7 @@ impl AppState {
             let item = inbox_item(&sb.local, &sb.brain, &key, &ev)?;
             out.push((ev, item));
         }
-        Ok(out)
+        Ok((out, scanned))
     }
 
     /// Complete per-class counts + every unacked item in preview
@@ -1634,8 +1683,27 @@ impl EventSource for AppState {
         self.seed_checkpoint_evidence(session_id, &key, &stored)
             .await?;
         let events = self.collect_unacked(&session, &scanned, &base, &stored, &specs, false)?;
+        // Registration under the retirement guard, like the
+        // inbox handoff (F3): no dead incarnation's delivered
+        // evidence can be restored after its sweep.
+        let live_sources: Vec<(BrainName, Arc<OpenBrain>)> = events
+            .iter()
+            .filter_map(|ev| {
+                scanned
+                    .iter()
+                    .find(|sb| sb.brain.canonical == ev.source)
+                    .map(|sb| (sb.local.clone(), sb.brain.clone()))
+            })
+            .collect();
+        let open = self.retirement_read_guard().await;
+        if !Self::handles_still_live(&open, &live_sources) {
+            return Err(BusError::Internal(format!(
+                "stale subscribe page for session {session_id}: a source was retired"
+            )));
+        }
         self.bus_sessions()
             .register_delivered(session_id, &key, &events)?;
+        drop(open);
         let by_source: HashMap<&BrainName, &BrainName> = scanned
             .iter()
             .map(|sb| (&sb.brain.canonical, &sb.local))
@@ -1663,12 +1731,28 @@ impl EventSource for AppState {
         let resolved = self
             .resolve_for_session(session_id, &session, event_ids, true, false)
             .await?;
+        // Sent marking under the retirement guard (F3, stream
+        // half): the resolved handles are proven still-live and
+        // the mark lands in the same retirement-free span, so a
+        // sweep can never be undone by this in-flight mark.
+        let live_sources: Vec<(BrainName, Arc<OpenBrain>)> = resolved
+            .iter()
+            .map(|(_, brain, local)| (local.clone(), brain.clone()))
+            .collect();
         let sourced: Vec<SourcedEvent> = resolved.into_iter().map(|(ev, _, _)| ev).collect();
-        self.bus_sessions().with(session_id, &key, |d| {
+        let open = self.retirement_read_guard().await;
+        if !Self::handles_still_live(&open, &live_sources) {
+            return Err(BusError::Internal(format!(
+                "stale mark_sent for session {session_id}: a source was retired"
+            )));
+        }
+        let marked = self.bus_sessions().with(session_id, &key, |d| {
             d.sent
                 .mark_sent_events(&sourced)
                 .map_err(|e| BusError::Internal(e.to_string()))
-        })
+        });
+        drop(open);
+        marked
     }
 
     async fn ack(&self, session_id: &str, event_ids: &[String]) -> Result<OpaqueCursor, BusError> {
@@ -1747,6 +1831,56 @@ async fn run_after_settle_pause(session_id: &str) {
     }
 }
 
+#[cfg(test)]
+type BeforeRegisterPause = std::collections::BTreeMap<
+    String,
+    (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ),
+>;
+
+#[cfg(test)]
+static BEFORE_REGISTER_PAUSE: std::sync::Mutex<BeforeRegisterPause> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Install a one-shot pause for one session's next inbox handoff,
+/// fired after collection and before the delivered+sent
+/// registration (b149 turn-5 F3 barrier); keyed BY SESSION ID
+/// like [`install_after_settle_pause`].
+#[cfg(test)]
+fn install_before_register_pause(
+    session_id: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let prior = BEFORE_REGISTER_PAUSE
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string(), (paused_tx, resume_rx));
+    assert!(
+        prior.is_none(),
+        "a before-register pause is already installed for {session_id}"
+    );
+    (paused_rx, resume_tx)
+}
+
+/// One-shot test seam: pause one named session's inbox handoff
+/// between collection and registration, so a test can attempt a
+/// source retirement in between. Removes ONLY the matching
+/// session's entry.
+#[cfg(test)]
+async fn run_before_register_pause(session_id: &str) {
+    let pair = BEFORE_REGISTER_PAUSE.lock().unwrap().remove(session_id);
+    if let Some((paused, resume)) = pair {
+        let _ = paused.send(());
+        let _ = resume.await;
+    }
+}
+
 impl AppState {
     /// One ack attempt: resolve, validate the WHOLE batch at the
     /// brain-store ack boundary, verify every source, settle every
@@ -1808,6 +1942,26 @@ impl AppState {
                 .verify_presented(&validated)
                 .map_err(|e| map_store_err(e, &stored))?;
         }
+        // Settlement and publish are ONE retirement-free span
+        // (b149 turn-5 F2): the retirement read guard lands
+        // BEFORE the first `presented` receipt is written and is
+        // held through the checkpoint publish, so a multi-source
+        // ack can never be refused at publish with one source's
+        // durable receipt already committed and its checkpoint
+        // still at zero. Every handle is proven still-live under
+        // the guard first — a source retired since resolution
+        // refuses here, before any source writes, and the CAS
+        // retry above re-resolves against current reality.
+        let live_sources: Vec<(BrainName, Arc<OpenBrain>)> = resolved
+            .iter()
+            .map(|(_, brain, local)| (local.clone(), brain.clone()))
+            .collect();
+        let open = self.retirement_read_guard().await;
+        if !Self::handles_still_live(&open, &live_sources) {
+            return Err(BusError::Internal(format!(
+                "stale cursor for session {session_id}"
+            )));
+        }
         for source in validated.sources() {
             by_source[source]
                 .partition
@@ -1817,23 +1971,22 @@ impl AppState {
         }
         #[cfg(test)]
         run_after_settle_pause(session_id).await;
-        // Publish serialized with retirement, against the very
-        // handles this ack resolved and settled (local name +
-        // handle per source): a source retired — or retired and
-        // recreated — since settlement refuses the publish
-        // instead of restoring its old position over a fresh log.
-        let live_sources: Vec<(BrainName, Arc<OpenBrain>)> = resolved
-            .iter()
-            .map(|(_, brain, local)| (local.clone(), brain.clone()))
-            .collect();
-        self.ack_cursor_validated_live(session_id, expected.as_deref(), &validated, &live_sources)
-            .await
-            .map_err(|e| match e {
-                StoreError::StaleCursor(_) => {
-                    BusError::Internal(format!("stale cursor for session {session_id}"))
-                }
-                other => map_store_err(other, &stored),
-            })?;
+        // Publish under the same guard, against the very handles
+        // this ack resolved and settled: no source can have been
+        // retired — or retired and recreated — since settlement.
+        self.ack_cursor_validated_live_under(
+            &open,
+            session_id,
+            expected.as_deref(),
+            &validated,
+            &live_sources,
+        )
+        .map_err(|e| match e {
+            StoreError::StaleCursor(_) => {
+                BusError::Internal(format!("stale cursor for session {session_id}"))
+            }
+            other => map_store_err(other, &stored),
+        })?;
         Ok(OpaqueCursor(validated.next_cursor().encode()))
     }
 }
@@ -3618,11 +3771,13 @@ mod tests {
         brain_store::Cursor::decode_opt(st.session_snapshot(s).cursor_blob.as_deref()).unwrap()
     }
 
-    // F1: a session with NO position for A settles its first ack
-    // of A1; A is then deleted and recreated before the ack's
-    // checkpoint publish. The resumed ack must refuse — it may
-    // not restore A=1 over the fresh log (which would silently
-    // skip the new A1).
+    // F1, re-expressed on b149 turn-5 F2: settlement and the
+    // checkpoint publish are serialized with retirement by the
+    // open map's read guard, so a delete issued while a first
+    // ack is in flight cannot land between them — the ack
+    // completes against the still-live source, the delete
+    // follows, and the position it published is bound to the
+    // dead incarnation, spending as zero on the recreated log.
     #[tokio::test]
     async fn b149t4_inflight_first_ack_cannot_restore_retired_source() {
         let home = tempfile::tempdir().unwrap();
@@ -3640,22 +3795,21 @@ mod tests {
             b149_ack(&st2, "sess-inflight", std::slice::from_ref(&a1)).await
         });
         paused_rx.await.expect("ack paused after settlement");
-        // Retirement completes while the ack is in flight.
-        st.delete_brain(&alpha).await.unwrap();
-        st.create_brain(&alpha, "a2").await.unwrap();
-        let fresh = b149_append(&st, "team/alpha", 8402, vec![]).await;
+        // Retirement is issued while the ack is in flight; it may
+        // not complete between settlement and publish.
+        let st3 = st.clone();
+        let alpha2 = alpha.clone();
+        let mut delete_task = tokio::spawn(async move { st3.delete_brain(&alpha2).await });
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), &mut delete_task).await;
         let _ = resume_tx.send(());
         let acked = ack_task.await.unwrap();
         assert!(
-            acked.is_err(),
-            "an ack settled against the retired incarnation must refuse, got {acked:?}"
+            acked.is_ok(),
+            "the in-flight ack is serialized ahead of retirement, got {acked:?}"
         );
-        let cur = b149_positions(&st, "sess-inflight");
-        assert_eq!(
-            cur.position(&BrainName::parse("tester/testhost/team/alpha").unwrap()),
-            0,
-            "no position for the retired source may be restored"
-        );
+        delete_task.await.unwrap().unwrap();
+        st.create_brain(&alpha, "a2").await.unwrap();
+        let fresh = b149_append(&st, "team/alpha", 8402, vec![]).await;
         let page = st.inbox_page("sess-inflight", 10).await.unwrap();
         let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
         assert_eq!(ids, vec![fresh], "the recreated brain's seq 1 delivers");
@@ -3874,6 +4028,217 @@ mod tests {
             ids,
             vec![fresh],
             "recreated nested brain delivers its seq 1; imported stays acked"
+        );
+    }
+
+    // ── b149 turn-5 + 675e turn-4 (items 25/20): legacy cursor,
+    // refused-ack atomicity, in-flight delivery, unmatched
+    // conflicts ─────────────────────────────────────────────────
+
+    // F1 (675e turn-4): a retained v1 checkpoint is installed by
+    // acking under the current code and then downgrading the
+    // stored blob to its v1 spelling (position only, no
+    // incarnation) — the pre-upgrade shape. After the source is
+    // deleted and recreated, the new log's seq 1 must deliver.
+    #[tokio::test]
+    async fn b149t5_retained_v1_checkpoint_survives_recreate() {
+        let home = tempfile::tempdir().unwrap();
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        let canon = BrainName::parse("tester/testhost/team/alpha").unwrap();
+        let fresh = {
+            let st = open_state(home.path());
+            st.create_brain(&alpha, "a").await.unwrap();
+            b149_subscribe(&st, "sess-v1", &["team/"]);
+            let a1 = b149_append(&st, "team/alpha", 8901, vec![]).await;
+            b149_append(&st, "team/alpha", 8902, vec![]).await;
+            let page = st.inbox_page("sess-v1", 10).await.unwrap();
+            assert_eq!(page.len(), 2);
+            let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+            b149_ack(&st, "sess-v1", &ids).await.unwrap();
+            let _ = a1;
+            // Downgrade the stored blob to the v1 spelling a
+            // pre-upgrade daemon would have written: same
+            // position, no incarnation binding. No further ack
+            // may bind it before the recreate below.
+            let v1 = brain_store::Cursor::from_positions(std::collections::BTreeMap::from([(
+                canon.clone(),
+                2,
+            )]))
+            .unwrap()
+            .encode();
+            st.update_session("sess-v1", |s| s.cursor_blob = Some(v1))
+                .unwrap();
+            st.delete_brain(&alpha).await.unwrap();
+            st.create_brain(&alpha, "a2").await.unwrap();
+            let fresh = b149_append(&st, "team/alpha", 8903, vec![]).await;
+            fresh
+        };
+        // Restart so only the durable v1 checkpoint carries over.
+        let st = open_state(home.path());
+        let page = st.inbox_page("sess-v1", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(
+            ids,
+            vec![fresh],
+            "the recreated log's seq 1 delivers to the retained v1 session"
+        );
+        b149_ack(&st, "sess-v1", std::slice::from_ref(&ids[0]))
+            .await
+            .unwrap();
+        let cur = b149_positions(&st, "sess-v1");
+        assert_eq!(cur.position(&canon), 1, "the ack binds to the new log");
+        assert!(st.inbox_page("sess-v1", 10).await.unwrap().is_empty());
+    }
+
+    // F2: a first multi-source ack (A1 + B1) racing B's
+    // retirement must be atomic — never a refused ack that left
+    // A's durable `presented` receipt behind with the checkpoint
+    // at zero. Settlement is serialized with retirement, so
+    // either the whole ack lands (receipts AND checkpoint) or
+    // nothing does.
+    #[tokio::test]
+    async fn b149t5_multi_source_ack_vs_retirement_is_atomic() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let beta = BrainName::parse("team/beta").unwrap();
+        st.create_brain(&BrainName::parse("team/alpha").unwrap(), "a")
+            .await
+            .unwrap();
+        st.create_brain(&beta, "b").await.unwrap();
+        b149_subscribe(&st, "sess-atomic", &["team/"]);
+        let a1 = b149_append(&st, "team/alpha", 9001, vec![]).await;
+        let b1 = b149_append(&st, "team/beta", 9002, vec![]).await;
+        let page = st.inbox_page("sess-atomic", 10).await.unwrap();
+        assert_eq!(page.len(), 2);
+
+        let (paused_rx, resume_tx) = install_after_settle_pause("sess-atomic");
+        let st2 = st.clone();
+        let batch = vec![a1.clone(), b1.clone()];
+        let ack_task = tokio::spawn(async move { b149_ack(&st2, "sess-atomic", &batch).await });
+        paused_rx.await.expect("ack paused after settlement");
+        let st3 = st.clone();
+        let beta2 = beta.clone();
+        let mut delete_task = tokio::spawn(async move { st3.delete_brain(&beta2).await });
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), &mut delete_task).await;
+        let _ = resume_tx.send(());
+        let acked = ack_task.await.unwrap();
+        delete_task.await.unwrap().unwrap();
+        // Whatever the caller saw, the durable facts must agree:
+        // A's presented receipt exists iff the checkpoint moved.
+        let alpha_brain = st
+            .brain(&BrainName::parse("team/alpha").unwrap())
+            .await
+            .unwrap();
+        let a_receipts = alpha_brain
+            .partition
+            .bus()
+            .acks(&a1, "session:sess-atomic")
+            .unwrap();
+        let cur = b149_positions(&st, "sess-atomic");
+        let a_pos = cur.position(&BrainName::parse("tester/testhost/team/alpha").unwrap());
+        assert_eq!(
+            acked.is_ok(),
+            !a_receipts.is_empty() && a_pos == 1,
+            "ack outcome, A's receipts, and the checkpoint agree \
+             (acked={acked:?} receipts={a_receipts:?} a_pos={a_pos})"
+        );
+        assert!(
+            acked.is_ok(),
+            "serialized settlement lands the ack ahead of retirement"
+        );
+        // B recreated: its seq 1 delivers fresh; A stays acked.
+        st.create_brain(&beta, "b2").await.unwrap();
+        let fresh_b = b149_append(&st, "team/beta", 9003, vec![]).await;
+        let page = st.inbox_page("sess-atomic", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(ids, vec![fresh_b], "recreated B delivers; A stays acked");
+    }
+
+    // F3: an inbox handoff racing its source's retirement may
+    // not restore the dead incarnation's sent evidence after
+    // the retirement sweep cleared it. Old A1=X; recreated
+    // A1=Y, A2=X must deliver cleanly, not conflict on X's
+    // restored slot.
+    #[tokio::test]
+    async fn b149t5_inflight_inbox_handoff_cannot_restore_dead_evidence() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        st.create_brain(&alpha, "a").await.unwrap();
+        b149_subscribe(&st, "sess-handoff", &["team/"]);
+        let x = b149_id(9101);
+        let a1x = b149_append(&st, "team/alpha", 9101, vec![]).await;
+        assert_eq!(a1x, x);
+
+        let (paused_rx, resume_tx) = install_before_register_pause("sess-handoff");
+        let st2 = st.clone();
+        let page_task = tokio::spawn(async move { st2.inbox_page("sess-handoff", 10).await });
+        paused_rx.await.expect("inbox paused before registration");
+        let st3 = st.clone();
+        let alpha2 = alpha.clone();
+        let mut delete_task = tokio::spawn(async move { st3.delete_brain(&alpha2).await });
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), &mut delete_task).await;
+        let _ = resume_tx.send(());
+        let _first = page_task.await.unwrap();
+        delete_task.await.unwrap().unwrap();
+
+        st.create_brain(&alpha, "a2").await.unwrap();
+        let y = b149_append(&st, "team/alpha", 9102, vec![]).await;
+        let x2 = b149_append(&st, "team/alpha", 9101, vec![]).await;
+        assert_eq!(x2, x, "X recurs at the new log's seq 2");
+        let page = st.inbox_page("sess-handoff", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(
+            ids,
+            vec![y, x],
+            "the recreated log delivers cleanly; no restored dead evidence"
+        );
+        b149_ack(&st, "sess-handoff", &ids).await.unwrap();
+        assert!(st.inbox_page("sess-handoff", 10).await.unwrap().is_empty());
+    }
+
+    // F4: two UNMATCHED live sources carrying one event_id at
+    // conflicting slots may not block an exact subscription's
+    // delivery — eligibility filters before the merge. A
+    // matched copy still conflicts only with eligible rows.
+    #[tokio::test]
+    async fn b149t5_unmatched_conflicting_ids_do_not_block_subscription() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        st.create_brain(&BrainName::parse("team/alpha").unwrap(), "a")
+            .await
+            .unwrap();
+        st.create_brain(&BrainName::parse("ops/beta").unwrap(), "b")
+            .await
+            .unwrap();
+        st.create_brain(&BrainName::parse("ops/gamma").unwrap(), "g")
+            .await
+            .unwrap();
+        let y = b149_append(&st, "team/alpha", 9201, vec![]).await;
+        let bx = b149_append(&st, "ops/beta", 9202, vec![]).await;
+        let gx = b149_append(&st, "ops/gamma", 9202, vec![]).await;
+        assert_eq!(bx, gx, "one id in two unmatched sources");
+
+        b149_subscribe(&st, "sess-exact5", &["team/alpha"]);
+        let page = st.inbox_page("sess-exact5", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(ids, vec![y], "exact A subscription reaches its event");
+
+        // The same X tagged into eligibility in ONE source (beta
+        // via a matching tag on a second event is a different id;
+        // here subscribe to beta only): it delivers once, and
+        // gamma's unmatched copy cannot block it.
+        b149_subscribe(&st, "sess-beta5", &["ops/beta"]);
+        let page = st.inbox_page("sess-beta5", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(ids, vec![bx], "the matched copy delivers alone");
+
+        // Both copies eligible: the conflict still refuses whole.
+        b149_subscribe(&st, "sess-ops5", &["ops/"]);
+        let err = st.inbox_page("sess-ops5", 10).await.unwrap_err();
+        assert!(
+            matches!(err, BusError::Internal(ref m) if m.contains("conflicting")),
+            "two eligible copies still conflict, got {err:?}"
         );
     }
 }

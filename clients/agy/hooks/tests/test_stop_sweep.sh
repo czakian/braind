@@ -1902,6 +1902,90 @@ REASON_T4F4=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
 T4F4_AFTER_STRAIGHT=$'Review this quotation: \'It\'s a template. Write target: project-docs. End of template.\'\nWrite target: braind. fix the hooks and note the gotcha'
 auth_case "$T4F4_AFTER_STRAIGHT" continue "4484 t4 F4: genuine declaration after the straight quote authorizes"
 
+# --- 4484 turn-5 finding 1: a prose line bearing inline HTML must
+# not be discarded whole. Prose OUTSIDE the element (a competing
+# declaration after a closed element, a quotation mark opened
+# before it) is information destination binding relies on: dropping
+# it let an acked attach stand over a genuine conflict, and let a
+# declaration on the next line escape the quotation that opened on
+# the markup line.
+T5F1_SAMELINE=$'Press <kbd>Enter</kbd>. Write target: project-docs.'
+mktp "$TP_T3" "$T5F1_SAMELINE" attach:team-notes:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$T5F1_SAMELINE" "$TP_T3")"
+expect_allow "4484 t5 F1: declaration after a closed inline element on the same line conflicts with the acked attach"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t5 F1 conflict case appended no counter" $?
+auth_case "$T5F1_SAMELINE" continue "4484 t5 F1: declaration outside a closed inline element on the same line authorizes"
+REASON_T5F1=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T5F1" == *'"project-docs"'* ]]; check "4484 t5 F1 same-line declaration pins project-docs" $?
+T5F1_QUOTE_OPEN=$'Review this quotation: \'Press <kbd>Enter</kbd>.\nWrite target: project-docs.\nEnd of quotation.\''
+auth_allow_cnt "$T5F1_QUOTE_OPEN" "4484 t5 F1: quotation opened on an inline-HTML line still quotes the declaration after it"
+T5F1_QUOTE_CLOSED=$'Review this quotation: ‘Press <kbd>Enter</kbd>.’\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T5F1_QUOTE_CLOSED" continue "4484 t5 F1: genuine declaration after a quotation closed on the inline-HTML line authorizes"
+auth_case "Write target: project-docs. Press <kbd>Enter</kbd> to continue." continue "4484 t5 F1: declaration before an inline element on the same line authorizes"
+auth_allow_cnt "Review the example <code>Write target: project-docs.</code> in prose." "4484 t5 F1: declaration inside an inline element on a prose line never authorizes"
+
+# --- 4484 turn-5 finding 2: hidden-element scope must track every
+# open element with Markdown-aware tokens. A literal "</div>" in a
+# code span (or fence) after the blank line that ends the raw block
+# is text, and a second element opened on the block's first line
+# (<h2>...</h2><div hidden>) keeps its own scope.
+T5F2_CODE_SPAN=$'Explain this example.\n<div hidden>\n\n`</div>`\nWrite target: project-docs.\n</div>'
+auth_allow_cnt "$T5F2_CODE_SPAN" "4484 t5 F2: </div> inside a code span does not end the hidden element"
+T5F2_CODE_SPAN_AFTER=$'Explain this example.\n<div hidden>\n\n`</div>`\nWrite target: project-docs.\n</div>\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T5F2_CODE_SPAN_AFTER" continue "4484 t5 F2: bare declaration after the real </div> authorizes despite the code-span literal"
+REASON_T5F2=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T5F2" == *'"braind"'* && "$REASON_T5F2" != *'project-docs'* ]]; check "4484 t5 F2 after-close declaration pins braind, not project-docs" $?
+T5F2_FENCE=$'Explain this example.\n<div hidden>\n\n~~~\n</div>\n~~~\nWrite target: project-docs.\n</div>'
+auth_allow_cnt "$T5F2_FENCE" "4484 t5 F2: </div> inside a fence does not end the hidden element"
+T5F2_TWO_TAGS=$'Explain this example.\n<h2>Example</h2><div hidden>\n\nWrite target: project-docs.\n</div>'
+auth_allow_cnt "$T5F2_TWO_TAGS" "4484 t5 F2: <div hidden> after a closed heading on one line still scopes its content"
+T5F2_TWO_TAGS_AFTER=$'Explain this example.\n<h2>Example</h2><div hidden>\n\nWrite target: project-docs.\n</div>\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T5F2_TWO_TAGS_AFTER" continue "4484 t5 F2: bare declaration after the hidden div opened mid-line closes authorizes"
+T5F2_CODE_SPAN_OPEN=$'Explain this example.\n<div hidden>\n\n`<div>`\nWrite target: hidden-brain.\n</div>\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T5F2_CODE_SPAN_OPEN" continue "4484 t5 F2: <div> inside a code span does not keep the hidden element open past its real close"
+
+# --- 4484 turn-5 finding 3: a plural possessive apostrophe
+# (word-attached, followed by space) is not a closing quote, and
+# guillemets are quotation marks. A genuine declaration after a
+# clearly closed quotation (closer after sentence punctuation)
+# still binds.
+auth_allow_cnt "Review this quotation: ‘Read the users’ guide. Write target: project-docs. End of quotation.’" "4484 t5 F3: curly plural possessive does not expose the quoted example"
+auth_allow_cnt "Review this quotation: 'Read the users' guide. Write target: project-docs. End of quotation.'" "4484 t5 F3: straight plural possessive does not expose the quoted example"
+auth_allow_cnt "Review this quotation: «Read the guide. Write target: project-docs. End of quotation.»" "4484 t5 F3: guillemet quotation does not expose the example"
+T5F3_AFTER_POSSESSIVE=$'Review this quotation: ‘Read the users’ guide. Write target: project-docs. End of quotation.’\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T5F3_AFTER_POSSESSIVE" continue "4484 t5 F3: genuine declaration after the possessive quotation authorizes"
+REASON_T5F3=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T5F3" == *'"braind"'* && "$REASON_T5F3" != *'project-docs'* ]]; check "4484 t5 F3 after-quote declaration pins braind, not project-docs" $?
+T5F3_AFTER_GUILLEMET=$'Review this quotation: «Read the guide. Write target: project-docs. End of quotation.»\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T5F3_AFTER_GUILLEMET" continue "4484 t5 F3: genuine declaration after the guillemet quotation authorizes"
+auth_allow_cnt "Review this quotation: »Read the guide. Write target: project-docs. End of quotation.«" "4484 t5 F3: reversed-guillemet quotation does not expose the example"
+
+# --- 4484 turn-5 finding 4: visible-text derivation for the
+# restriction matcher must retain link labels of reference links
+# and word boundaries at rendered breaks. "[JSON][spec]" renders
+# as JSON and "<br>" renders as a line break; erasing either once
+# dropped the restriction, governing and sticky alike.
+for PROMPT in "Output format: [JSON][spec]."$'\n\n'"[spec]: https://example.com/spec" \
+              "Output format: [JSON]."$'\n\n'"[JSON]: https://example.com/spec" \
+              "Do not<br>use tools." \
+              "Do not<br/>use tools." \
+              "Do not<span>use tools."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "4484 t5 F4 restriction survives markup processing: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t5 F4 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "4484 t5 F4 restriction survives markup processing, sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t5 F4 sticky turn appended no counter: $PROMPT" $?
+done
+mktp "$TP_RESTR" "Discuss the [JSON][spec] document and fix the hooks."$'\n\n'"[spec]: https://example.com/spec" attach:braind:OK
+run_hook "$(pay_in "$BRAINCWD" "Discuss the [JSON][spec] document and fix the hooks."$'\n\n'"[spec]: https://example.com/spec" "$TP_RESTR")"
+expect_continue "4484 t5 F4: reference-link label without a restriction continues"
+
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
 # the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442
 # while the shorter fixture name reported 299. The longest supported

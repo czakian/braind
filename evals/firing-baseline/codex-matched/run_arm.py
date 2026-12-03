@@ -42,6 +42,7 @@ from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIN_FILE = os.path.join(HERE, "pinned-before-inputs.json")
+_PIN_UNSET = object()
 USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens",
               "reasoning_output_tokens")
 
@@ -493,7 +494,7 @@ def recover_unpublished_binding_cohort(scratch, prior, order):
     # manifest whose rows and fingerprint describe B while its
     # layer still describes A otherwise republishes A's layer
     # unchanged through every rejected retry.
-    _prior_problem = _pin_fingerprint_problem(current_pin, current_fp) \
+    _prior_problem = _affirmative_pin_problem(current_pin, current_fp) \
         or _active_layer_fingerprint_problem(current_active_layer,
                                              current_fp)
     if _prior_problem:
@@ -589,8 +590,17 @@ def recover_unpublished_binding_cohort(scratch, prior, order):
         # before its rows are used (b7f6 t4): a record
         # claiming pin_verified over an unpinned fingerprint
         # contains direct evidence against its own claim.
-        _doc_problem = _pin_fingerprint_problem(
-            doc.get("pin_verified"), doc.get("config_fingerprint")) \
+        # An affirmative claim anywhere in the record (its own
+        # stamp or a row's) needs the record's verifiable core
+        # (b7f6 t6); digest-only row stamps stay supported
+        # underneath such a core.
+        _doc_claim = True if (
+            doc.get("pin_verified") is True
+            or any(r.get("pin_verified") is True
+                   for r in doc_tasks)) \
+            else doc.get("pin_verified")
+        _doc_problem = _affirmative_pin_problem(
+            _doc_claim, doc.get("config_fingerprint")) \
             or _active_layer_fingerprint_problem(
                 doc.get("active_layer"),
                 doc.get("config_fingerprint"))
@@ -687,6 +697,14 @@ def resolve_execute_settings(manifest, arm=None, model=None, effort=None,
             "refusing: an empty pin document checks no BEFORE "
             "input; it cannot certify execute settings. Supply "
             "a complete pin or run --no-pin.")
+    if pin:
+        _conflict = _skills_aggregate_conflict(pin)
+        if _conflict:
+            raise SystemExit(
+                f"refusing: execute control pin {_conflict}; "
+                "verification and fingerprinting would use "
+                "different skills trees. Supply a pin whose "
+                "summary agrees with its skills map.")
     out = {}
     for key, cli in (("arm", arm), ("model", model), ("effort", effort)):
         prepared = (manifest or {}).get(key)
@@ -725,6 +743,14 @@ def resolve_execute_settings(manifest, arm=None, model=None, effort=None,
                     "prepared without it. Re-run --prepare-only "
                     "with the pin, or run --no-pin for a "
                     "non-comparable diagnostic.")
+            _prep_conflict = _skills_aggregate_conflict(
+                manifest["pin"])
+            if _prep_conflict:
+                raise SystemExit(
+                    "refusing: pin recorded at prepare time in "
+                    f"prepared.json {_prep_conflict}; it does "
+                    "not identify one control. Re-run "
+                    "--prepare-only with a consistent pin.")
             prepared_id = _control_pin_identity(manifest["pin"])
             execute_id = _control_pin_identity(pin)
             changed = [k for k in ("agents_sha256",
@@ -749,6 +775,27 @@ def _fingerprint_value(v):
     return v
 
 
+def _skills_aggregate_conflict(pin):
+    """Top-level summary aggregate vs nested skills aggregate.
+
+    A full pin carries its aggregate inside `skills` (the hash
+    of its file map, checked by `validate_pin` and used by the
+    in-home verifier); a prepared/canonical summary carries it
+    at the top level. A document carrying BOTH with different
+    values (b7f6 t6) made verification use one tree while
+    fingerprinting and the prepare check used the other."""
+    if not isinstance(pin, dict):
+        return None
+    top = pin.get("skills_aggregate_sha256")
+    skills = pin.get("skills")
+    nested = skills.get("aggregate_sha256") \
+        if isinstance(skills, dict) else None
+    if top is not None and nested is not None and top != nested:
+        return (f"skills_aggregate_sha256 {top} conflicts with "
+                f"skills.aggregate_sha256 {nested}")
+    return None
+
+
 def _control_pin_identity(pin):
     """Canonical identity of one BEFORE control pin (b7f6 t5).
 
@@ -756,13 +803,17 @@ def _control_pin_identity(pin):
     records in prepared.json, or an already-canonical identity.
     The skills aggregate is itself a hash of the pin's file map
     (`validate_pin`), so these four fields identify the control
-    a pin-verified run was compared against."""
+    a pin-verified run was compared against. A full pin's
+    identity derives from its validated NESTED skills map
+    (b7f6 t6); the top-level summary field is used only when
+    no nested map is present (prepared/canonical summaries)."""
     if not isinstance(pin, dict) or not pin:
         return None
     skills = pin.get("skills")
-    aggregate = pin.get("skills_aggregate_sha256")
-    if aggregate is None and isinstance(skills, dict):
-        aggregate = skills.get("aggregate_sha256")
+    aggregate = skills.get("aggregate_sha256") \
+        if isinstance(skills, dict) else None
+    if aggregate is None:
+        aggregate = pin.get("skills_aggregate_sha256")
     return {"agents_sha256": pin.get("agents_sha256"),
             "skills_aggregate_sha256": aggregate,
             "model": pin.get("model"), "effort": pin.get("effort")}
@@ -820,6 +871,9 @@ def _pin_fingerprint_problem(pin_claim, fp):
                 "control_pin_sha256" not in fp:
             return ("incomplete fingerprint core (missing control "
                     "pin identity) cannot support a pin claim")
+        _conflict = _skills_aggregate_conflict(fp["control_pin"])
+        if _conflict:
+            return f"control_pin {_conflict}"
         if _control_pin_sha256(fp["control_pin"]) != \
                 fp["control_pin_sha256"]:
             return ("control_pin does not hash to its own "
@@ -829,6 +883,32 @@ def _pin_fingerprint_problem(pin_claim, fp):
             != fp["fingerprint_sha256"]:
         return ("fingerprint core does not hash to its own "
                 "fingerprint_sha256")
+    return None
+
+
+def _affirmative_pin_problem(pin_claim, fp):
+    """An AFFIRMATIVE pin claim needs a verifiable core (t6).
+
+    `_pin_fingerprint_problem` judges contradictions and the
+    completeness of a structured core, but a bare digest string
+    or a digest-only object makes no claim there — so the same
+    unpinned digest, stored without its core, once certified a
+    pinned cohort on record+row stamps alone. A digest can
+    identify a row's parent attempt; it cannot by itself
+    establish that the attempt was pinned. Complete historical
+    cores (including pre-control-pin shapes that rehash) stay
+    verifiable; unpinned claims need no core."""
+    problem = _pin_fingerprint_problem(pin_claim, fp)
+    if problem:
+        return problem
+    if not pin_claim:
+        return None
+    if not isinstance(fp, dict) or not any(
+            k in fp for k in ("effective_inputs", "arm", "model",
+                              "effort", "control_pin",
+                              "control_pin_sha256")):
+        return ("digest-only fingerprint (no verifiable core) "
+                "cannot support a pin claim")
     return None
 
 
@@ -1183,6 +1263,25 @@ def verify_manifest_config_matches_cohort(results, selected_rows,
                 bad.append(
                     f"manifest {key}={(results or {}).get(key)!r} "
                     f"!= fingerprint {fp_core[key]!r}")
+        # The certified control identity must agree with the
+        # measured model/effort (b7f6 t6): a core checked
+        # against one pin read and fingerprinted from another
+        # could otherwise publish effort=xhigh under a
+        # control_pin naming low.
+        _cp = fp_core.get("control_pin")
+        if isinstance(_cp, dict):
+            _conflict = _skills_aggregate_conflict(_cp)
+            if _conflict:
+                bad.append(f"manifest control_pin {_conflict}")
+            for key in ("model", "effort"):
+                measured = (results or {}).get(key)
+                if measured is None:
+                    measured = fp_core.get(key)
+                if _cp.get(key) is not None and measured is not None \
+                        and _cp[key] != measured:
+                    bad.append(
+                        f"manifest control_pin {key}={_cp[key]!r} "
+                        f"!= measured {measured!r}")
     if probe_eligible_ids is None:
         _sel = (results or {}).get("rollout_selection")
         if isinstance(_sel, dict) and \
@@ -1195,6 +1294,7 @@ def verify_manifest_config_matches_cohort(results, selected_rows,
                     r.get("eligible") or r.get("probe_eligible")
                     or r.get("probe_status") == "eligible")]
     eligible_ids = set(probe_eligible_ids or ())
+    has_contributor = False
     for row in (selected_rows or []):
         if not isinstance(row, dict) or "id" not in row:
             continue
@@ -1207,6 +1307,7 @@ def verify_manifest_config_matches_cohort(results, selected_rows,
         known_checker = isinstance(row.get("check_pass"), bool)
         if not binding and not eligible and not known_checker:
             continue
+        has_contributor = True
         row_fp = _fingerprint_value(row.get("config_fingerprint"))
         if row_fp is not None and row_fp != manifest_fp:
             bad.append(
@@ -1232,6 +1333,14 @@ def verify_manifest_config_matches_cohort(results, selected_rows,
                     f"{row['id']} is a measured contributor but "
                     "carries no config fingerprint for a "
                     f"pin-verified manifest ({str(manifest_fp)[:12]})")
+    # A pinned manifest certifying measured contributors needs
+    # a verifiable attempt-level core, not a bare digest
+    # (b7f6 t6); digest-only row stamps underneath such a core
+    # stay supported, as do complete historical cores.
+    if bool(manifest_pin) and has_contributor:
+        _core_problem = _affirmative_pin_problem(True, fp_core)
+        if _core_problem and f"manifest {_core_problem}" not in bad:
+            bad.append(f"manifest {_core_problem}")
     if bad:
         raise SystemExit(
             "refusing: manifest pin/config fingerprint does not "
@@ -1507,7 +1616,8 @@ def retry_replaceable_ids(prior_rows, order, sessions_tree=None):
 
 def refuse_incompatible_retained_contributors(
         prior_rows, requested_ids, config_fingerprint,
-        prior_fingerprint=None, replaceable_ids=None):
+        prior_fingerprint=None, replaceable_ids=None,
+        cohort_manifest=None):
     """Refuse a KNOWN-incompatible partial retry before launch.
 
     Final verification refuses when any retained measured
@@ -1533,6 +1643,27 @@ def refuse_incompatible_retained_contributors(
     locked = {r["id"] for r in rows
               if row_is_binding(r) and r["id"] not in replaceable}
     if all(t in locked for t in requested):
+        # Wholly rejected: no new row can enter or repair the
+        # cohort, so its own publication metadata is the final
+        # word (b7f6 t6). Validate it NOW — a cohort final
+        # verification would predictably refuse (e.g. a legacy
+        # top-level pin claim over unstamped rows) must not run
+        # tasks or record an attempt first. A valid cohort
+        # passes and the retry proceeds as before.
+        if cohort_manifest is not None:
+            try:
+                verify_manifest_config_matches_cohort(
+                    dict(cohort_manifest), rows)
+            except SystemExit as e:
+                raise SystemExit(
+                    "refusing before launch: every requested "
+                    "task is already locked, so this retry can "
+                    f"only republish the retained cohort, whose "
+                    f"own provenance does not verify ({e}) "
+                    "Running would record rows that can never "
+                    "enter the cohort or repair it. Restore "
+                    "the cohort's provenance or use a fresh "
+                    "scratch.")
         return
     new_hash = _fingerprint_value(config_fingerprint)
     new_pin = config_fingerprint.get("pin_verified") \
@@ -2446,6 +2577,18 @@ def validate_pin(pin, source="pin file"):
                 skills.get("file_count") is not None and \
                 skills["file_count"] != len(files):
             problems.append("skills.file_count (!= len(skills.files))")
+    # A duplicate top-level summary aggregate must agree with
+    # the nested map (b7f6 t6): in-home verification reads the
+    # nested tree while identity/fingerprinting read summaries,
+    # so a conflict would certify two different controls.
+    if pin.get("skills_aggregate_sha256") is not None:
+        if not _is_sha256(pin.get("skills_aggregate_sha256")):
+            problems.append(
+                "skills_aggregate_sha256 (64-hex sha256)")
+        elif _skills_aggregate_conflict(pin):
+            problems.append(
+                "skills_aggregate_sha256 (conflicts with "
+                "skills.aggregate_sha256)")
     if problems:
         raise SystemExit(
             f"refusing: {source} does not pin every BEFORE input "
@@ -2706,7 +2849,8 @@ def list_tasks(only=None):
 
 def resolve_prepare_inputs(live_codex, live_skills, pin_file=None,
                            extra_config=None, agents_file=None,
-                           skills_dir=None, model=None, effort=None):
+                           skills_dir=None, model=None, effort=None,
+                           pin=_PIN_UNSET):
     """Resolve + verify ALL prepare inputs, read-only (b7f6 t2).
 
     Nothing is created or written here, so the CLI can run it
@@ -2714,8 +2858,12 @@ def resolve_prepare_inputs(live_codex, live_skills, pin_file=None,
     leaves no filesystem state, as PROTOCOL promises (prepare
     verifies BEFORE writing anything). `prepare_home` calls it
     again under the lock, so the authoritative check still
-    happens with exclusive ownership of the scratch root."""
-    pin = load_pin(pin_file)
+    happens with exclusive ownership of the scratch root. A
+    caller that already loaded the pin passes that ONE object
+    (b7f6 t6): every check then consumes the same snapshot of
+    the pin file instead of re-reading it."""
+    if pin is _PIN_UNSET:
+        pin = load_pin(pin_file)
     agents_src = agents_file or os.path.join(live_codex, "AGENTS.md")
     agents_bytes = None
     if os.path.exists(agents_src):
@@ -2744,7 +2892,8 @@ def resolve_prepare_inputs(live_codex, live_skills, pin_file=None,
 
 def prepare_home(scratch, live_codex, braind_home, braind_bin, model, effort,
                  live_skills, task_repos, pin_file=None, extra_config=None,
-                 agents_file=None, skills_dir=None, arm="before"):
+                 agents_file=None, skills_dir=None, arm="before",
+                 pin=_PIN_UNSET):
     assert_scratch_outside_live(scratch, live_codex)
     for repo in task_repos:
         assert_outside_live(repo, live_codex)
@@ -2752,7 +2901,7 @@ def prepare_home(scratch, live_codex, braind_home, braind_bin, model, effort,
     inputs = resolve_prepare_inputs(
         live_codex, live_skills, pin_file=pin_file,
         extra_config=extra_config, agents_file=agents_file,
-        skills_dir=skills_dir, model=model, effort=effort)
+        skills_dir=skills_dir, model=model, effort=effort, pin=pin)
     pin = inputs["pin"]
     agents_src = inputs["agents_src"]
     agents_bytes = inputs["agents_bytes"]
@@ -3039,6 +3188,13 @@ def main():
     if args.prepare_only and args.execute:
         raise SystemExit("refusing: --prepare-only and --execute together")
     pin_file = False if args.no_pin else args.pin_file
+    # ONE read of the pin file (b7f6 t6): this single validated
+    # object feeds the prepared-settings check, source and
+    # in-home verification, and the attempt fingerprint, so a
+    # replacement of the external pin file mid-run can never
+    # check one document and certify another. (The scratch
+    # lock does not protect a pin file outside the scratch.)
+    pin = load_pin(pin_file)
     if not args.execute:
         # Read-only prepare-input validation BEFORE any write
         # (b7f6 t2) — including the scratch lock below, whose
@@ -3051,7 +3207,7 @@ def main():
             pin_file=pin_file, extra_config=args.extra_config,
             agents_file=args.agents_file, skills_dir=args.skills_dir,
             model=args.model or "gpt-6.2-sol",
-            effort=args.effort or "xhigh")
+            effort=args.effort or "xhigh", pin=pin)
     # One execution owns this scratch root from prior-state
     # loading through manifest + link publication (b7f6-3); a
     # second execution refuses instead of racing it.
@@ -3077,7 +3233,7 @@ def main():
         # disagreeing CLI values or pin settings refuse pre-launch.
         settings = resolve_execute_settings(
             manifest, arm=args.arm, model=args.model, effort=args.effort,
-            pin=load_pin(pin_file))
+            pin=pin)
         print(f"executing prepared HOME={home} CODEX_HOME={codex_home} "
               f"arm={settings['arm']} model={settings['model']} "
               f"effort={settings['effort']}", flush=True)
@@ -3085,15 +3241,15 @@ def main():
         settings = {"arm": args.arm or "before",
                     "model": args.model or "gpt-6.2-sol",
                     "effort": args.effort or "xhigh"}
-        if load_pin(pin_file):
-            resolve_execute_settings(settings, pin=load_pin(pin_file))
+        if pin:
+            resolve_execute_settings(settings, pin=pin)
         home, codex_home = prepare_home(
             args.scratch, args.live_codex_home, args.braind_home,
             args.braind_bin, settings["model"], settings["effort"],
             args.live_skills,
             list(repos.values()), pin_file=pin_file,
             extra_config=args.extra_config, agents_file=args.agents_file,
-            skills_dir=args.skills_dir, arm=settings["arm"])
+            skills_dir=args.skills_dir, arm=settings["arm"], pin=pin)
         with open(os.path.join(args.scratch, "prepared.json")) as f:
             manifest = json.load(f)
         print(f"prepared HOME={home} CODEX_HOME={codex_home}", flush=True)
@@ -3101,7 +3257,6 @@ def main():
             release_scratch_lock(scratch_lock)
             return 0
 
-    pin = load_pin(pin_file)
     additions = verify_pinned_in_home(codex_home, pin)
     # pin_verified is the OUTCOME of the verification above
     # (schema-valid pin, sources and in-home base checked,
@@ -3183,7 +3338,9 @@ def main():
         prior_fingerprint=(
             cohort_manifest_config_source(prior, recovered_cohort)
             or {}).get("config_fingerprint"),
-        replaceable_ids=prior_replaceable)
+        replaceable_ids=prior_replaceable,
+        cohort_manifest=cohort_manifest_config_source(
+            prior, recovered_cohort))
     safe_write_json(os.path.join(args.scratch, "execute-snapshot.json"),
                     snapshot, args.live_codex_home)
     results = {"arm": settings["arm"], "model": settings["model"],

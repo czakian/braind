@@ -244,6 +244,22 @@ def atomic_write(path, data, mode_bits=0o644):
         except OSError: pass
         raise
 
+def atomic_write_new(path, data, mode_bits=0o644):
+    """Publish to an expected-ABSENT destination (1de6t4-5): the
+    complete temp is linked into place, and link fails if a file
+    has appeared since the destination was checked — a file that
+    races in is user content, never overwritten."""
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".braind-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data); f.flush(); os.fsync(f.fileno())
+        os.chmod(tmp, mode_bits)
+        os.link(tmp, path)
+    finally:
+        try: os.unlink(tmp)
+        except OSError: pass
+
 # Managed sources: every file under skills/<name>/ plus agents/*.toml.
 sources = {}  # dest rel path -> source abs path
 skills_dir = os.path.join(root, "skills")
@@ -498,8 +514,22 @@ if mode == "install":
         with open(src, "rb") as f:
             data = f.read()
         want = hashlib.sha256(data).hexdigest()
+        # Re-verify at WRITE time, not only in preflight (1de6t4-5):
+        # a destination that appears or changes after preflight is
+        # user content, and the managed-digest/force decision is
+        # reapplied to the `prior` bytes actually observed here
+        # before any intent for this file is published.
+        prob = parent_problem(rel) or leaf_problem(dst)
+        if prob:
+            refuse(prob)
         st = lstat_or_none(dst)
         prior = sha(dst) if st is not None else None
+        if st is not None and prior != want \
+                and prior != manifest.get(rel) and not force:
+            refuse(f"refusing to clobber edited/unmanaged {rel} in "
+                   f"{home} — its current bytes appeared or changed "
+                   "after preflight, or were never digest-owned "
+                   "(rerun with --force to replace)")
         # A pre-existing byte-identical copy that is not digest-owned
         # is NOT ours (b55f t2-2): leave it in place and unowned so a
         # later revert preserves it. (--force explicitly claims it.)
@@ -523,7 +553,17 @@ if mode == "install":
         # user) created in the window.
         publish_manifest(new_manifest, {rel: pend})
         _made_dirs = create_parent_dirs(rel)
-        atomic_write(dst, data, bits)
+        if st is None:
+            # Expected-absent: publication itself fails if a file
+            # raced in after the re-verification above (1de6t4-5).
+            try:
+                atomic_write_new(dst, data, bits)
+            except FileExistsError:
+                refuse(f"{dst} appeared while it was being "
+                       "installed; refusing to overwrite the "
+                       "intervening file (rerun to reconcile it)")
+        else:
+            atomic_write(dst, data, bits)
         created_dirs.update(_made_dirs)
         # Settle with the INTENDED payload digest (1de6t3-5): the
         # installer knows what it published, and hashing the
@@ -984,35 +1024,63 @@ def load_state():
             "legacy_v1": True, "backup_owed": False, "protected": []}, True
 
 def _reserve_protected(occs, protected_list, own_base, own_hook=None):
-    """Indices in occs ([(group_base, hook), ...]) that the record
-    names as NOT owned, reserved BEFORE any owned occurrence is
-    selected — the ONE selection routine recovery and ordinary
-    rollback share (1de6t3-1/2). Identity is per-registration:
-    exact definitions (recorded group base AND hook definition
-    together) are reserved in a first pass over every protected
-    entry; only a protected entry no exact occurrence satisfies
-    may fall back to its group alone (a hook-definition edit the
-    group still distinguishes from the owned entry, 1de6t2-2),
-    and only when that fallback names a UNIQUE remaining
-    occurrence — ambiguity raises ValueError so the caller can
-    refuse with its record retained instead of guessing."""
+    """Indices in occs ([(group_base, hook, removal_effect), ...])
+    that the record names as NOT owned, reserved BEFORE any owned
+    occurrence is selected — the ONE selection routine recovery and
+    ordinary rollback share (1de6t3-1/2). Identity is
+    per-registration: exact definitions (recorded group base AND
+    hook definition together) are reserved in a first pass over
+    every protected entry. Two exact matches are never resolved by
+    list order (1de6t4-3): they are interchangeable only when
+    removing either one has the identical effect (the
+    removal_effect fingerprint of the group each sits in), and any
+    difference — a user entry beside one copy, a different trust
+    index shifted — raises ValueError so the caller refuses with
+    its record retained instead of guessing. Only a protected
+    entry no exact occurrence satisfies may fall back: first to
+    its hook definition alone when that definition differs from
+    the owned one (a matcher change on the protected registration
+    makes it user-edited, never ours to delete, 1de6t4-2), then to
+    its group alone (a hook-definition edit the group still
+    distinguishes from the owned entry, 1de6t2-2) — each only when
+    it names a UNIQUE remaining occurrence."""
     reserved = set()
     unmatched = []
     for _p in protected_list:
-        _exact = [_i for _i, (_b, _h) in enumerate(occs)
+        _exact = [_i for _i, _o in enumerate(occs)
                   if _i not in reserved
                   and ("group_base" not in _p
-                       or _b == _p.get("group_base", {}))
-                  and ("hook" not in _p or _h == _p["hook"])]
+                       or _o[0] == _p.get("group_base", {}))
+                  and ("hook" not in _p or _o[1] == _p["hook"])]
         if _exact:
+            if len(_exact) > 1 and len(
+                    {occs[_i][2] if len(occs[_i]) > 2 else None
+                     for _i in _exact}) > 1:
+                raise ValueError(
+                    "protected registration matches several "
+                    "occurrences whose removals differ")
             reserved.add(_exact[-1])
         else:
             unmatched.append(_p)
+    _still = []
     for _p in unmatched:
-        _fb = [_i for _i, (_b, _h) in enumerate(occs)
+        if "hook" in _p and own_hook is not None \
+                and _p.get("hook") != own_hook:
+            _hb = [_i for _i, _o in enumerate(occs)
+                   if _i not in reserved and _o[1] == _p["hook"]]
+            if len(_hb) > 1:
+                raise ValueError(
+                    "protected registration matches several "
+                    "occurrences by hook definition alone")
+            if _hb:
+                reserved.add(_hb[0])
+                continue
+        _still.append(_p)
+    for _p in _still:
+        _fb = [_i for _i, _o in enumerate(occs)
                if _i not in reserved
                and "group_base" in _p
-               and _b == _p.get("group_base", {})
+               and _o[0] == _p.get("group_base", {})
                and _p.get("group_base", {}) != own_base]
         if len(_fb) > 1:
             raise ValueError(
@@ -1141,10 +1209,16 @@ def recover_state(st):
                             or not isinstance(_g.get("hooks"), list):
                         continue
                     _b = {k: v for k, v in _g.items() if k != "hooks"}
-                    for _h in _g["hooks"]:
+                    for _hi2, _h in enumerate(_g["hooks"]):
                         if isinstance(_h, dict) \
                                 and _h.get("command") == _e["command"]:
-                            _bases.append((_b, _h))
+                            _eff = json.dumps(
+                                {**_b, "hooks": [
+                                    _x for _j, _x in
+                                    enumerate(_g["hooks"])
+                                    if _j != _hi2]},
+                                sort_keys=True, default=str)
+                            _bases.append((_b, _h, _eff))
             # The SAME shrunken-pool check as ordinary rollback
             # (1de6t2-4): subtracting protected occurrences first
             # discarded the evidence that an indistinguishable copy
@@ -1193,19 +1267,20 @@ def recover_state(st):
                     f"codex install: an interrupted operation was "
                     f"removing {_e['command']} from {_e['event']}, "
                     "and a registration recorded as not owned "
-                    "matches several surviving occurrences by group "
-                    "alone — recovery cannot tell which occurrence "
-                    "is whose, refusing before touching anything "
-                    "(the intent record is retained); remove the "
-                    "duplicate registration(s) you do not want "
-                    "kept, then rerun")
+                    "matches several surviving occurrences it "
+                    "cannot tell apart — recovery cannot tell "
+                    "which occurrence is whose, refusing before "
+                    "touching anything (the intent record is "
+                    "retained); remove the duplicate "
+                    "registration(s) you do not want kept, then "
+                    "rerun")
             _bases = [_o for _i, _o in enumerate(_bases)
                       if _i not in _reserved]
             if not _bases:
                 continue
             if len(_bases) == 1 or ("group_base" in _e and sum(
-                    1 for _b, _h2 in _bases
-                    if _b == _e.get("group_base", {})) == 1):
+                    1 for _o in _bases
+                    if _o[0] == _e.get("group_base", {})) == 1):
                 _resurrected.append(_e)
                 continue
             raise SystemExit(
@@ -1524,18 +1599,24 @@ try:
                      and _p.get("command") == _cmd]
         try:
             _reserved = _reserve_protected(
-                [(_o[2], _o[4]) for _o in _occ],
+                [(_o[2], _o[4], json.dumps(
+                    {**_o[2], "hooks": [
+                        _hx for _jx, _hx in enumerate(
+                            _gs[_o[0]]["hooks"]) if _jx != _o[1]]},
+                    sort_keys=True, default=str)) for _o in _occ],
                 _rel_prot, _own_base, _own_hook)
         except ValueError:
             raise SystemExit(
                 f"codex install: {_ev} holds a registration of "
-                f"{_cmd} recorded as not owned that matches several "
-                "surviving occurrences by group alone, and the "
-                "install-time ownership record cannot identify "
-                "which occurrence it owns — refusing before "
-                "touching anything and retaining the ownership "
-                "record; remove the duplicate registration(s) you "
-                "do not want kept, then rerun")
+                f"{_cmd} recorded as not owned that matches "
+                "several surviving occurrences it cannot tell "
+                "apart (removing one or another changes different "
+                "user entries), and the install-time ownership "
+                "record cannot identify which occurrence it owns "
+                "— refusing before touching anything and "
+                "retaining the ownership record; remove the "
+                "duplicate registration(s) you do not want kept, "
+                "then rerun")
         _occ = [_o for _i, _o in enumerate(_occ)
                 if _i not in _reserved]
         if not _occ:
@@ -1675,6 +1756,7 @@ try:
         _tpl_base = {k: v for k, v in _tpl.items() if k != "hooks"}
         _occs2 = []
         _per_group_claims = []
+        _claim_group_sizes = []  # hooks-list size per claimable occ
         _gs = hooks.get(_ev)
         if isinstance(_gs, list):
             for _gi, _g in enumerate(_gs):
@@ -1694,6 +1776,7 @@ try:
                     _occs2.append(_claim)
                     if _claim:
                         _gclaims += 1
+                        _claim_group_sizes.append(len(_g["hooks"]))
                         shape_claimable.add((_ev, _gi, _hi))
                 _per_group_claims.append(_gclaims)
         if mode == "install" and _nm in add \
@@ -1716,6 +1799,27 @@ try:
                 "from different checkouts), and no ownership record "
                 "says which single occurrence a historical "
                 "installation placed there — refusing before "
+                "changing hooks.json, minting a backup or recording "
+                "ownership; remove the registration(s) you do not "
+                "want kept, then rerun")
+        if mode == "install" and _nm in add \
+                and sum(_per_group_claims) > 1 \
+                and any(_sz > 1 for _sz in _claim_group_sizes):
+            # The legacy duplicate exception applies ONLY to its
+            # provably legacy-shaped group (1de6t4-4): duplicate
+            # groups each containing ONLY the hook (b55f t2-6).
+            # Candidates spread across groups that also contain
+            # user hooks are outside it — deduping them would erase
+            # a registration and shift a user hook's trust index,
+            # so refuse before anything is claimed or changed.
+            raise SystemExit(
+                f"codex install: {_ev} already registers "
+                f"{sum(_per_group_claims)} plain occurrences of "
+                f"{_nm} across groups that also contain user hooks, "
+                "and no ownership record says which one a "
+                "historical installation placed — the legacy "
+                "duplicate exception covers only duplicate groups "
+                "containing solely that hook, so refusing before "
                 "changing hooks.json, minting a backup or recording "
                 "ownership; remove the registration(s) you do not "
                 "want kept, then rerun")
@@ -2144,9 +2248,18 @@ try:
             # file is user-owned and no first backup exists yet, the
             # backup is still OWED to the first later operation that
             # actually modifies the file, digest match or not.
-            if final_entries and (state is None or legacy
-                                  or state.get("installed") != final_entries
-                                  or state.get("installed_sha256") != cur_sha):
+            # NO PUBLISH, NO CLAIM (1de6t4-1): with no prior record,
+            # an unrecorded registration that already satisfies the
+            # install was merely OBSERVED here — settling it as
+            # installed would let a later revert delete a hook this
+            # installer never published, so it stays unowned and no
+            # state is written at all. Adoption on a byte-identical
+            # outcome requires evidence of a prior installation
+            # (an existing record, legacy included), below.
+            if final_entries and state is not None and (
+                    legacy
+                    or state.get("installed") != final_entries
+                    or state.get("installed_sha256") != cur_sha):
                 write_state_obj({"version": 2, "created_hooks_json": created_flag,
                                  "installed_sha256": cur_sha,
                                  "intended_exists": True,

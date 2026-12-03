@@ -1342,7 +1342,65 @@ impl AppState {
         }
         let committed = self.update_session_inner(id, register, f);
         drop(open);
+        // M4 (item 43) fire-after-commit presence hook: the
+        // register+scope transaction has landed, so the session's
+        // attached spaces get their ONE `registered` presence_delta
+        // each. Deliberately AFTER the commit and outside every lock
+        // above (emission opens brains); a delta failure is logged
+        // inside `emit_presence_delta` and never fails the
+        // registration the caller is about to acknowledge.
+        if register.is_some() {
+            if let Ok(session) = &committed {
+                self.emit_presence_delta(id, session, crate::bus::PresenceChange::Registered)
+                    .await;
+            }
+        }
         committed
+    }
+
+    /// End one registered agent (the state.rs lifecycle half of the
+    /// M4 presence contract): the registry `end` commits FIRST;
+    /// only a real end (not unknown / already-ended) then evicts
+    /// the cached session and emits the ONE `ended` presence_delta
+    /// per space the session was attached to at that moment,
+    /// snapshotted before the commit. `Ok(false)` mirrors
+    /// `Registry::end` and emits nothing. Delta failures never fail
+    /// the end (`emit_presence_delta` logs loudly instead) — the
+    /// derived roster is the truth either way.
+    pub async fn end_agent(&self, agent_id: &str) -> Result<bool, StoreError> {
+        let snapshot: Option<(String, Session)> = self
+            .registry
+            .restore_all()?
+            .into_iter()
+            .find(|r| r.agent.as_ref().is_some_and(|a| a.agent_id == agent_id))
+            .map(|restored| {
+                let session_id = restored.session_id.clone();
+                let session = self
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(&session_id)
+                    .cloned()
+                    .unwrap_or_else(|| session_from_restored(&restored));
+                (session_id, session)
+            });
+        if !self.registry.end(agent_id, Utc::now())? {
+            return Ok(false);
+        }
+        match snapshot {
+            Some((session_id, session)) => {
+                self.sessions.lock().unwrap().remove(&session_id);
+                self.emit_presence_delta(&session_id, &session, crate::bus::PresenceChange::Ended)
+                    .await;
+            }
+            None => {
+                tracing::error!(
+                    agent = %agent_id,
+                    "presence_delta: ended agent had no restored row; ended delta not emitted"
+                );
+            }
+        }
+        Ok(true)
     }
 
     /// Write-through one session to the registry. Callers hold the

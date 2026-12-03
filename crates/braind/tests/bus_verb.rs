@@ -174,6 +174,18 @@ fn event_id_of(reference: &str) -> &str {
         .unwrap_or_else(|| panic!("ref shape: {reference}"))
 }
 
+/// Inbox items of one class on a page (M4: pages also carry the
+/// daemon's `presence_delta` notifications for each registration —
+/// class-filtered views keep the M1 chat semantics exact).
+fn items_of_class<'a>(page: &'a Value, class: &str) -> Vec<&'a Value> {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["class"] == class)
+        .collect()
+}
+
 /// (a) Chat round-trips dispatch + gRPC + MCP-HTTP between two
 /// sessions (B subscribed via R3 attach): publish -> inbox ->
 /// read_ack (cursor still) -> ack (cursor moves) -> digest empty.
@@ -184,7 +196,7 @@ async fn m1_chat_round_trip_both_transports_two_sessions() {
     let mut srv = serve(st.clone()).await;
     let (a, b) = ("sess-a", "sess-b");
     let agent_a = register(&st, a, &["room"], &["room"]).await;
-    register(&st, b, &["room"], &["room"]).await;
+    let agent_b = register(&st, b, &["room"], &["room"]).await;
 
     // Publish via direct dispatch.
     let published = dispatch(&st, a, "bus", publish_args("hello from A")).await;
@@ -212,9 +224,18 @@ async fn m1_chat_round_trip_both_transports_two_sessions() {
     .await;
     assert!(err.contains("not yet sent"), "ack-before-inbox: {err}");
 
-    // B's inbox via dispatch: one unread chat from A.
+    // B's inbox via dispatch: one unread chat from A, plus the two
+    // M4 presence deltas (one per registration in this space).
     let page = dispatch(&st, b, "bus", json!({ "op": "inbox" })).await;
-    let items = page["items"].as_array().unwrap();
+    let presence = items_of_class(&page, "presence_delta");
+    assert_eq!(presence.len(), 2, "{page}");
+    let presence_from: Vec<&Value> = presence.iter().map(|i| &i["from"]).collect();
+    assert!(
+        presence_from.contains(&&json!(agent_a)) && presence_from.contains(&&json!(agent_b)),
+        "one registered delta per agent: {page}"
+    );
+    let presence_ids: Vec<Value> = presence.iter().map(|i| i["event_id"].clone()).collect();
+    let items = items_of_class(&page, "chat");
     assert_eq!(items.len(), 1, "{page}");
     assert_eq!(items[0]["ref"], json!(reference));
     assert_eq!(items[0]["event_id"], json!(event_id));
@@ -236,24 +257,30 @@ async fn m1_chat_round_trip_both_transports_two_sessions() {
     assert_eq!(read["events"][0]["event_id"], json!(event_id));
     assert_eq!(read["events"][0]["ref"], json!(reference));
     let page = dispatch(&st, b, "bus", json!({ "op": "inbox" })).await;
-    assert_eq!(page["items"].as_array().unwrap().len(), 1, "still unacked");
-    assert_eq!(page["items"][0]["state"], "read");
+    let chats = items_of_class(&page, "chat");
+    assert_eq!(chats.len(), 1, "still unacked: {page}");
+    assert_eq!(chats[0]["state"], "read");
 
-    // Digest counts it while unacked.
+    // Digest counts it while unacked (presence counts too, M4).
     let digest = dispatch(&st, b, "bus", json!({ "op": "digest" })).await;
     assert_eq!(digest["counts"]["chat"], 1, "{digest}");
+    assert_eq!(digest["counts"]["presence_delta"], 2, "{digest}");
     assert_eq!(digest["truncated"], false);
     assert_eq!(digest["items"][0]["event_id"], json!(event_id));
 
-    // Ack over the real gRPC Bus RPC; inbox over gRPC is then empty.
+    // Ack over the real gRPC Bus RPC — the whole handed-out page,
+    // presence deltas included (the contiguous-cursor ack law);
+    // inbox over gRPC is then empty.
+    let mut ack_ids = presence_ids.clone();
+    ack_ids.push(json!(event_id));
     let acked = grpc_ok(
         &mut srv.client,
         b,
         "bus",
-        json!({ "op": "ack", "event_ids": [event_id] }),
+        json!({ "op": "ack", "event_ids": ack_ids }),
     )
     .await;
-    assert_eq!(acked["acked"], json!([event_id]));
+    assert_eq!(acked["acked"], json!(ack_ids));
     let page = grpc_ok(&mut srv.client, b, "bus", json!({ "op": "inbox" })).await;
     assert_eq!(page["items"].as_array().unwrap().len(), 0, "{page}");
     let digest = grpc_ok(&mut srv.client, b, "bus", json!({ "op": "digest" })).await;
@@ -344,10 +371,11 @@ async fn m1_request_id_retry_is_one_event_via_receipts() {
 
     let page = dispatch(&st, s, "bus", json!({ "op": "inbox" })).await;
     assert_eq!(
-        page["items"].as_array().unwrap().len(),
+        items_of_class(&page, "chat").len(),
         1,
-        "exactly one event: {page}"
+        "exactly one chat event (plus the M4 registration delta): {page}"
     );
+    assert_eq!(items_of_class(&page, "presence_delta").len(), 1, "{page}");
 
     let err = dispatch_err(
         &st,
@@ -359,7 +387,7 @@ async fn m1_request_id_retry_is_one_event_via_receipts() {
     .await;
     assert!(err.contains("different payload"), "{err}");
     let page = dispatch(&st, s, "bus", json!({ "op": "inbox" })).await;
-    assert_eq!(page["items"].as_array().unwrap().len(), 1, "still one");
+    assert_eq!(items_of_class(&page, "chat").len(), 1, "still one chat");
 }
 
 /// (b′) Publish refusals: unpublishable classes name their phase,
@@ -609,5 +637,8 @@ async fn m1_inbox_limit_pages_without_advancing() {
     let again = dispatch(&st, s, "bus", json!({ "op": "inbox", "limit": 2 })).await;
     assert_eq!(page, again, "paging never advances the cursor");
     let all = dispatch(&st, s, "bus", json!({ "op": "inbox" })).await;
-    assert_eq!(all["items"].as_array().unwrap().len(), 3);
+    // Three chats + the one M4 presence delta from registration.
+    assert_eq!(items_of_class(&all, "chat").len(), 3, "{all}");
+    assert_eq!(items_of_class(&all, "presence_delta").len(), 1, "{all}");
+    assert_eq!(all["items"].as_array().unwrap().len(), 4);
 }

@@ -45,10 +45,13 @@ unrecognized filenames are parsed window-blind); all 475 Codex rows in
 both retained CSVs carry recognized timestamped names with an identical
 session-id set, so the morning-rerun Codex change (`exec_command`
 161991 → 162118) came from changed contents within the same scanned
-cohort, not new sessions. Muse (`scan_claude`) prefilters only on
-file mtime before the window start and parses post-window sessions, so
-post-window population growth IS a valid explanation there (evening
-gate: 117 post-window Muse sessions with 6435 calls). Scan-wide drift
+cohort, not new sessions. Claude (`scan_claude`) prefilters only on
+file mtime before the window start and parses post-window sessions;
+Muse (`scan_muse`) walks every `session.jsonl` in its session store
+with no filename or mtime prefilter at all and likewise parses
+post-window sessions, so post-window population growth IS a valid
+explanation there (evening gate: 117 post-window Muse sessions with
+6435 calls). Scan-wide drift
 is expected population/content change, not decoder drift. (c) LIVE AUDIT METADATA — `generated_at`, absolute
 probe/roster paths, the empty-brain audit catalog and Agy reconciliation
 totals, which describe the machine at rerun time. All later runs use the
@@ -426,6 +429,56 @@ owner/Analyst and is untouched by this amendment.
    `.jsonl.zst` rollout's recorded prompt and workspace are
    checked exactly as plain JSONL; compression alone no
    longer makes a rollout ownership-neutral.
+
+## Amendment 9 (2026-12-03, review codex-20261203-045432-b7f6 turn 2, before any AFTER arm)
+
+Runner mechanics only: no frozen prompt, fixture, task, margin,
+verdict, sample rule or count changed, and no model arm reran. The
+live-revert comparator question remains OPEN for the
+owner/Analyst and is untouched by this amendment.
+
+1. **Published copies are authoritative on every retry.** A
+   previously published row is rebound to its immutable
+   published copy whenever that copy exists — not only when
+   the source file is gone — so a source changed after
+   publication (a session continued with a later user
+   message) can no longer make a known failure replaceable.
+   The original path stays recorded as provenance.
+2. **Final staged rows are re-verified before publication.**
+   Staging re-derives eligibility from the staged copies, so
+   the manifest's pin/fingerprint are verified against the
+   final staged binding rows — inside the staging step and
+   again immediately before `results.json` is written. A row
+   that was ineligible at merge time (hence unverified then)
+   cannot become binding at staging under a pin claim it was
+   not measured under.
+3. **Trust derives from the locked scratch.** Allowed
+   sessions/view roots are derived from the locked scratch
+   root; stored manifest paths (`probe_home`,
+   `prepared.json` home/CODEX_HOME, published-copy paths)
+   are validated against those roots before use, and a
+   published copy is trusted only for its recorded task
+   mapping. A copied or restored manifest can no longer
+   import another arm's home or rollouts.
+4. **Discovery covers both session trees.** Thread rollout
+   discovery collects candidates from `sessions` and
+   `archived_sessions` — the trees the frozen scanner reads —
+   before the decoded-content ambiguity check, so moving a
+   rollout between them neither hides a divergent copy nor
+   makes a completed task appear missing.
+5. **Refused prepare writes nothing.** Prepare inputs are
+   validated read-only before the scratch lock (and its
+   directory) is created; the lock is then held exclusively
+   through preparation and publication, where the inputs are
+   re-verified. This restores Amendment 2 §1's "verifies
+   BEFORE writing anything" for the CLI path, lock included.
+6. **Drift attribution corrected (documentation only).** The
+   post-window scan-wide drift explanation now names Muse's
+   own scanner (`scan_muse`: every `session.jsonl`, no
+   prefilter) for the 117-session evening-gate observation,
+   in the Frozen-probe section above and in `../README.md`;
+   the mtime prefilter described there is Claude's
+   (`scan_claude`). No count changed.
 
 ## Metrics (per arm)
 

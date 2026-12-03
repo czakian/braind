@@ -167,12 +167,28 @@ def trusted_sessions_trees(scratch, prior=None, codex_home=None):
     if scratch:
         trees.append(os.path.abspath(
             os.path.join(scratch, "probe-homes")))
+    # A stored `probe_home` path is trusted only when it names
+    # a published view of THIS scratch (under its probe-homes,
+    # b7f6 t2): the allowed roots derive from the locked
+    # scratch, never from a copied or restored manifest, whose
+    # stale absolute path once admitted another arm's rollouts.
     pub = (prior or {}).get("probe_home")
-    if pub:
+    if pub and scratch and _is_within(
+            pub, os.path.join(scratch, "probe-homes")):
         p = os.path.abspath(os.path.join(pub, ".codex", "sessions"))
         if p not in trees:
             trees.append(p)
     return trees
+
+
+def _is_within(path, root):
+    """Realpath containment: `path` is `root` or lives under it."""
+    try:
+        return os.path.commonpath(
+            [os.path.realpath(path), os.path.realpath(root)]) == \
+            os.path.realpath(root)
+    except (ValueError, TypeError):
+        return False
 
 
 def existing_trusted_trees(scratch, prior=None, codex_home=None):
@@ -205,15 +221,23 @@ def existing_trusted_trees(scratch, prior=None, codex_home=None):
     return out
 
 
-def rebind_published_rollout_copies(prior):
-    """Point prior rows at their published copies (b7f6-2).
+def rebind_published_rollout_copies(prior, scratch=None):
+    """Point prior rows at their published copies (b7f6-2, t2).
 
     A binding row's evidence is the immutable copy the prior
-    manifest published (`probe_home_rollout_files`); when the
-    original source file is gone but that copy still exists,
-    the row is rebound to the copy so archiving a source cannot
-    make a known observation replaceable. The original path is
-    retained as `rollout_source` provenance. Idempotent."""
+    manifest published (`probe_home_rollout_files`): on EVERY
+    retry the validated published copy is the authoritative
+    observation, including when the original source still
+    exists — a source that merely changed after publication
+    (a session continued, appending a later user message)
+    once displaced a known failure exactly as a deleted
+    source did. The original path is retained as
+    `rollout_source` provenance. A copy is trusted only for
+    its recorded task mapping, and — when the locked scratch
+    is known — only when it lives under that scratch's
+    published views (`probe-homes`), so a stored path cannot
+    import another arm's rollout as this task's evidence.
+    Idempotent."""
     if not isinstance(prior, dict):
         return prior
     mapping = ((prior.get("rollout_selection") or {})
@@ -224,14 +248,18 @@ def rebind_published_rollout_copies(prior):
         if not isinstance(row, dict):
             continue
         src = row.get("rollout")
-        if src and os.path.isfile(src):
-            continue
         copy = mapping.get(row.get("id"))
-        if copy and os.path.isfile(copy):
-            if "rollout_source" not in row:
-                row["rollout_source"] = src
-            row["rollout"] = copy
-            row["rollout_from_published_copy"] = True
+        if not copy or not os.path.isfile(copy):
+            continue
+        if scratch and not _is_within(
+                copy, os.path.join(scratch, "probe-homes")):
+            continue
+        if src and os.path.realpath(src) == os.path.realpath(copy):
+            continue
+        if "rollout_source" not in row:
+            row["rollout_source"] = src
+        row["rollout"] = copy
+        row["rollout_from_published_copy"] = True
     return prior
 
 
@@ -388,10 +416,11 @@ def recover_unpublished_binding_cohort(scratch, prior, order):
     fingerprint provenance is returned alongside its rows so a
     later manifest can never relabel — e.g. certify an unpinned
     cohort as pin-verified — rows it recovered."""
-    # A previously published row whose source file is gone is
-    # rebound to its immutable published copy first (b7f6-2),
-    # so the copy — not the missing source — is its evidence.
-    rebind_published_rollout_copies(prior)
+    # A previously published row is rebound to its immutable
+    # published copy first (b7f6-2, t2): the copy — not a
+    # missing OR CHANGED source — is its evidence, and only a
+    # copy under this scratch's published views is trusted.
+    rebind_published_rollout_copies(prior, scratch=scratch)
     current = list((prior or {}).get("tasks") or [])
     # Previously published ids must be unique frozen-roster
     # members (b7f6-8): an off-roster row inflates task success
@@ -1719,7 +1748,8 @@ def probe_view_eligible_root_files(sessions_dir):
 
 def build_probe_home_and_selection(scratch, selected_rows, live_codex,
                                    order=None, defer_publish=False,
-                                   source_sessions_tree=None):
+                                   source_sessions_tree=None,
+                                   manifest=None):
     """Stage the probe view once; derive the selection from it.
 
     Computing sample status from the source files and only then
@@ -1872,6 +1902,16 @@ def build_probe_home_and_selection(scratch, selected_rows, live_codex,
             ", ".join(final["probe_eligible_tasks"]) +
             "); no manifest may give two answers about whether "
             "a task contributed a measured rollout.")
+    # Final staged binding rows are re-verified against the
+    # manifest being published (b7f6 t2): staging re-derives
+    # eligibility from the staged copies, so a row that was
+    # prompt-only (ineligible, non-binding) at merge-time
+    # verification can become binding here; without this
+    # check an unpinned row joined a pin-verified manifest's
+    # measured denominator after the only verification ran.
+    if manifest is not None:
+        verify_manifest_config_matches_cohort(
+            manifest, selected_rows)
     return probe_home, final
 
 
@@ -2072,14 +2112,18 @@ def list_tasks(only=None):
     return out
 
 
-def prepare_home(scratch, live_codex, braind_home, braind_bin, model, effort,
-                 live_skills, task_repos, pin_file=None, extra_config=None,
-                 agents_file=None, skills_dir=None, arm="before"):
-    assert_scratch_outside_live(scratch, live_codex)
-    for repo in task_repos:
-        assert_outside_live(repo, live_codex)
+def resolve_prepare_inputs(live_codex, live_skills, pin_file=None,
+                           extra_config=None, agents_file=None,
+                           skills_dir=None):
+    """Resolve + verify ALL prepare inputs, read-only (b7f6 t2).
+
+    Nothing is created or written here, so the CLI can run it
+    before even the scratch lock exists: a refused prepare
+    leaves no filesystem state, as PROTOCOL promises (prepare
+    verifies BEFORE writing anything). `prepare_home` calls it
+    again under the lock, so the authoritative check still
+    happens with exclusive ownership of the scratch root."""
     pin = load_pin(pin_file)
-    # Resolve + verify ALL inputs before creating or writing anything.
     agents_src = agents_file or os.path.join(live_codex, "AGENTS.md")
     agents_bytes = None
     if os.path.exists(agents_src):
@@ -2100,6 +2144,27 @@ def prepare_home(scratch, live_codex, braind_home, braind_bin, model, effort,
                       "sha256": sha256_bytes(data),
                       "text": data.decode("utf-8")})
     verify_pinned_sources(agents_bytes, skills_src, pin)
+    return {"pin": pin, "agents_src": agents_src,
+            "agents_bytes": agents_bytes, "skills_src": skills_src,
+            "extra": extra}
+
+
+def prepare_home(scratch, live_codex, braind_home, braind_bin, model, effort,
+                 live_skills, task_repos, pin_file=None, extra_config=None,
+                 agents_file=None, skills_dir=None, arm="before"):
+    assert_scratch_outside_live(scratch, live_codex)
+    for repo in task_repos:
+        assert_outside_live(repo, live_codex)
+    # Resolve + verify ALL inputs before creating or writing anything.
+    inputs = resolve_prepare_inputs(
+        live_codex, live_skills, pin_file=pin_file,
+        extra_config=extra_config, agents_file=agents_file,
+        skills_dir=skills_dir)
+    pin = inputs["pin"]
+    agents_src = inputs["agents_src"]
+    agents_bytes = inputs["agents_bytes"]
+    skills_src = inputs["skills_src"]
+    extra = inputs["extra"]
 
     home = os.path.join(scratch, "home")
     codex_home = os.path.join(home, ".codex")
@@ -2194,6 +2259,25 @@ def load_prepared(scratch, live_codex):
     home, codex_home = manifest["home"], manifest["codex_home"]
     assert_outside_live(home, live_codex)
     assert_outside_live(codex_home, live_codex)
+    # Stored paths are validated against THIS locked scratch
+    # (b7f6 t2): a prepared.json copied or restored under a
+    # different root once imported the original arm's absolute
+    # CODEX_HOME into the new root's trusted trees, and two
+    # roots could then share one Codex home under different
+    # locks. Prepare always writes home/codex_home at the
+    # scratch-derived locations; anything else refuses.
+    expected_home = os.path.join(scratch, "home")
+    expected_codex = os.path.join(expected_home, ".codex")
+    if os.path.realpath(home) != os.path.realpath(expected_home) or \
+            os.path.realpath(codex_home) != \
+            os.path.realpath(expected_codex):
+        raise SystemExit(
+            f"refusing: prepared manifest {manifest_path} names "
+            f"home {home} / CODEX_HOME {codex_home}, not this "
+            f"scratch root's {expected_home} / {expected_codex}; "
+            "a copied or restored manifest must not extend this "
+            "root's trust into another arm. Re-run --prepare-only "
+            "in this scratch.")
     if not os.path.exists(os.path.join(codex_home, "config.toml")):
         raise SystemExit(
             f"refusing: prepared CODEX_HOME {codex_home} has no config.toml")
@@ -2224,13 +2308,18 @@ def select_thread_rollout(codex_home, thread_id):
     Returns (path_or_None, candidates)."""
     candidates = []
     if thread_id:
-        for root, _dirs, files in os.walk(
-                os.path.join(codex_home, "sessions")):
-            for fn in files:
-                # Discovery accepts only names the frozen
-                # scanner reads (4139 t8), never a .bak sibling.
-                if thread_id in fn and _scanner_accepted_name(fn):
-                    candidates.append(os.path.join(root, fn))
+        # Both trees the frozen scanner and the trusted-root
+        # logic read (b7f6 t2): sessions-only discovery let a
+        # rollout moved to archived_sessions vanish, and hid a
+        # divergent archived copy behind an active one.
+        for sub in ("sessions", "archived_sessions"):
+            for root, _dirs, files in os.walk(
+                    os.path.join(codex_home, sub)):
+                for fn in files:
+                    # Discovery accepts only names the frozen
+                    # scanner reads (4139 t8), never a .bak sibling.
+                    if thread_id in fn and _scanner_accepted_name(fn):
+                        candidates.append(os.path.join(root, fn))
     candidates.sort()
     if len(candidates) <= 1:
         return (candidates[0] if candidates else None), candidates
@@ -2356,12 +2445,23 @@ def main():
     args = ap.parse_args()
     if args.prepare_only and args.execute:
         raise SystemExit("refusing: --prepare-only and --execute together")
+    pin_file = False if args.no_pin else args.pin_file
+    if not args.execute:
+        # Read-only prepare-input validation BEFORE any write
+        # (b7f6 t2) — including the scratch lock below, whose
+        # creation (directory + lock file) is itself state a
+        # refused prepare must not leave. prepare_home
+        # re-verifies under the lock, which is then held
+        # exclusively through preparation and publication.
+        resolve_prepare_inputs(
+            args.live_codex_home, args.live_skills,
+            pin_file=pin_file, extra_config=args.extra_config,
+            agents_file=args.agents_file, skills_dir=args.skills_dir)
     # One execution owns this scratch root from prior-state
     # loading through manifest + link publication (b7f6-3); a
     # second execution refuses instead of racing it.
     scratch_lock = acquire_scratch_lock(
         args.scratch, args.live_codex_home)
-    pin_file = False if args.no_pin else args.pin_file
 
     tasks = list_tasks(set(args.only) or None)
     repos = {t["id"]: os.path.join(args.scratch, "repos", t["id"] + "-" + t["slug"])
@@ -2442,11 +2542,12 @@ def main():
         pin is not None, snapshot, settings["arm"], settings["model"],
         settings["effort"])
     frozen_order = [t["id"] for t in list_tasks(None)]
-    # Published copies are the evidence for already-published
-    # rows whose source files are gone (b7f6-2), and source
-    # validation is bounded to this arm's trusted sessions
-    # trees (b7f6-1) from merge through staging.
-    rebind_published_rollout_copies(prior)
+    # Published copies are the authoritative evidence for
+    # already-published rows on every retry (b7f6-2, t2: a
+    # changed source displaces a failure exactly as a deleted
+    # one did), and source validation is bounded to this arm's
+    # trusted sessions trees (b7f6-1) from merge through staging.
+    rebind_published_rollout_copies(prior, scratch=args.scratch)
     trusted_trees = trusted_sessions_trees(
         args.scratch, prior, codex_home=codex_home)
     prior_tasks = (prior or {}).get("tasks") or []
@@ -2620,7 +2721,8 @@ def main():
         build_probe_home_and_selection(
             args.scratch, selected, args.live_codex_home,
             order=frozen_order, defer_publish=True,
-            source_sessions_tree=trusted_trees)
+            source_sessions_tree=trusted_trees,
+            manifest=results)
     results["sample_status"] = \
         results["rollout_selection"]["sample_status"]
     results["insufficient_sample_tasks"] = (
@@ -2638,6 +2740,11 @@ def main():
     results["task_success"] = sum(
         1 for r in selected
         if r["id"] in _frozen_set and r.get("check_pass") is True)
+    # Last check immediately before publication (b7f6 t2):
+    # the manifest's pin/fingerprint must describe the FINAL
+    # staged binding rows, not only the rows as they stood at
+    # merge time — staging can change which rows are binding.
+    verify_manifest_config_matches_cohort(results, selected)
     out = os.path.join(args.scratch, "results.json")
     safe_write_json(out, results, args.live_codex_home)
     publish_probe_home_link(args.scratch, results["probe_home"],

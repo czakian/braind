@@ -2435,6 +2435,54 @@ mod tests {
         st.delete_brain(&bundle).await.unwrap();
     }
 
+    // (9605 turn-3 F2) an already-open bundle that owes a knowledge
+    // emission — a durable pending_emissions obligation whose
+    // outbox insert never landed, so bus_outbox itself is empty —
+    // must refuse closeout: deleting state.sqlite would destroy
+    // the only evidence of the owed completion. Once the
+    // obligation is resolved (heal enqueues and drains it), the
+    // same bundle closes out normally.
+    #[tokio::test]
+    async fn d3_bundle_with_pending_emission_obligation_refuses_closeout() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let (_space, bundle) = d3_space_and_bundle(&st).await;
+        // Already open and cached: closeout reuses this handle
+        // without any heal in between.
+        let b = st.brain(&bundle).await.unwrap();
+        let db = home.path().join("brains/plan/run/state.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "INSERT INTO pending_emissions (version_id, entity_id, at) \
+                 VALUES ('v-owed', 'e-owed', '2026-01-01T00:00:00+00:00')",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            b.partition.bus().outbox_backlog().unwrap().0,
+            1,
+            "the obligation counts as unpublished bundle-local work"
+        );
+        let err = st.delete_brain(&bundle).await.unwrap_err().to_string();
+        assert!(err.contains("unpublished_outbox=1"), "{err}");
+        assert!(
+            db.is_file(),
+            "refused closeout leaves the obligation's only evidence intact"
+        );
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "DELETE FROM pending_emissions WHERE version_id = 'v-owed'",
+                [],
+            )
+            .unwrap();
+        }
+        st.delete_brain(&bundle).await.unwrap();
+        assert!(!db.is_file());
+    }
+
     // (d) A space refuses while a bundle names it; after that
     // bundle closes out, the space deletes normally.
     #[tokio::test]

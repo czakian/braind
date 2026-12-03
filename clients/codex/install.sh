@@ -49,16 +49,23 @@
 # followed, so it can never alias or create AGENTS.md or the
 # installer's own records), hook ownership comes from the install-time
 # record in .braind-codex-hooks-state.json (original presence,
-# published digest, recorded commands, installer-appended groups;
-# intent is written BEFORE hooks.json is published; the record —
-# pending prior state included — is validated WHOLE before any
-# mutation, script/stage/event/literal-command consistency included)
-# — never from the current checkout's snippet — so cross-version
-# revert works (a v1 marker carries creation ownership — direct
+# published digest, recorded commands, installer-appended groups,
+# registrations explicitly recorded as NOT owned (protected —
+# retirement never reactivates the destructive path fallback while
+# hooks.json exists); intent is written BEFORE hooks.json is
+# published; the record — pending prior state included — is
+# validated WHOLE before any mutation, script/stage/event/literal-
+# command consistency included; a recorded identity owns the ONE
+# occurrence its recorded group metadata identifies — duplicates it
+# cannot distinguish refuse before mutation) — never from the
+# current checkout's snippet — so cross-version revert works (a v1
+# marker, and an e138779-era pre-legacy_v1/backup_owed record whose
+# shape proves that origin, carry creation ownership — direct
 # rollback and v1-to-v2 upgrade alike — only for provably pristine
-# shipped-legacy output; otherwise preserved, limitation reported),
-# a user replacement is kept, and reverting a stage that owns
-# nothing is a true no-op. An installer-created file or group with
+# shipped-legacy output; a missing backup_owed is owed-unknown, not
+# false; otherwise preserved, limitation reported), a user
+# replacement is kept, and reverting a stage that owns nothing is a
+# true no-op. An installer-created file or group with
 # user-authored edits stops being installer-owned at the first
 # divergence from its recorded digest/group base; an absent target
 # retires the reverted stage's record so a later user file starts a
@@ -103,7 +110,7 @@ while [ $# -gt 0 ]; do
     --stop-hook) STOP_HOOK=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --stage) STAGE="${2:?--stage needs a number}"; shift 2 ;;
-    -h|--help) sed -n '2,87p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,94p' "$0"; exit 0 ;;
     *) echo "codex install: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -558,15 +565,17 @@ else:
     strip = (MANAGED if stage == "all-hooks" else STAGE_SCRIPTS[stage]) & shipped
     add = set()
 
-def managed_name(command):
-    """Exact installer-owned identity ONLY (b55f F9): the RAW command
-    must be a supported literal spelling of one absolute normalized
-    path ending clients/codex/hooks/scripts/<managed script> —
-    bare-safe, shlex.quote output (what this installer writes), or a
-    legacy double-quoted literal. shlex loses quoting, so the raw
-    spelling is checked: $vars, globs and other shell expressions,
-    wrappers/extra tokens, and //-leading paths (which POSIX
-    normpath preserves) are foreign even if they would resolve here."""
+def _literal_token(command):
+    """The validated literal absolute path a RAW command names, or
+    None: a supported literal spelling only — bare-safe, shlex.quote
+    output (what this installer writes), or a legacy double-quoted
+    literal. shlex loses quoting, so the raw spelling is checked:
+    $vars, globs and other shell expressions, wrappers/extra tokens,
+    and //-leading paths (which POSIX normpath preserves) name no
+    literal here even if they would resolve to one. Collision checks
+    compare THESE tokens, never raw spellings, so equivalent quoting
+    cannot bypass them (b55f t7-4); ownership/trust identity stays
+    the raw recorded command."""
     if not isinstance(command, str) or not command.strip():
         return None
     raw = command.strip()
@@ -585,6 +594,15 @@ def managed_name(command):
         return None
     if not os.path.isabs(token) or token.startswith("//") \
             or os.path.normpath(token) != token:
+        return None
+    return token
+
+def managed_name(command):
+    """Exact installer-owned identity ONLY (b55f F9): the RAW command
+    must be a supported literal spelling of one absolute normalized
+    path ending clients/codex/hooks/scripts/<managed script>."""
+    token = _literal_token(command)
+    if token is None:
         return None
     parts = token.split("/")
     if len(parts) >= 6 and parts[-5:-1] == MANAGED_TAIL and parts[-1] in MANAGED:
@@ -633,13 +651,15 @@ def _sha(data):
 STATE_KEYS = ("version", "created_hooks_json", "installed_sha256",
               "intended_exists", "installed", "settled", "prior_state",
               "prior_target_exists", "prior_target_sha256",
-              "legacy_v1", "backup_owed")
+              "legacy_v1", "backup_owed", "protected")
 
 def _snapshot(st):
     if st is None:
         return None
     snap = {k: st.get(k) for k in STATE_KEYS}
     snap.update({"version": 2, "settled": True, "prior_state": None})
+    if not isinstance(snap.get("protected"), list):
+        snap["protected"] = []
     return snap
 
 def write_state_obj(st):
@@ -713,10 +733,26 @@ def _valid_state(doc, allow_prior=True):
         return False
     if len({(e["event"], e["command"]) for e in inst}) != len(inst):
         return False
+    # Registrations explicitly recorded as NOT owned (b55f t7-1):
+    # validated exactly like owned entries, distinct among
+    # themselves (group base included, so two matchers can both be
+    # protected), and never overlapping an owned identity.
+    prot = doc.get("protected", [])
+    if not isinstance(prot, list) or not all(_valid_entry(e) for e in prot):
+        return False
+    def _prot_key(e):
+        return (e["event"], e["command"],
+                json.dumps(e.get("group_base", {}), sort_keys=True,
+                           default=str))
+    if len({_prot_key(e) for e in prot}) != len(prot):
+        return False
+    if {(e["event"], e["command"]) for e in prot} \
+            & {(e["event"], e["command"]) for e in inst}:
+        return False
     # A legacy discriminator (b55f t6-2) describes exactly the v1
     # marker's knowledge: creation flag only, no recorded entries
     # and no published digest to compare against.
-    if doc.get("legacy_v1") is True and (inst
+    if doc.get("legacy_v1") is True and (inst or prot
                                          or doc.get("installed_sha256") is not None):
         return False
     prior = doc.get("prior_state")
@@ -725,6 +761,32 @@ def _valid_state(doc, allow_prior=True):
                               or prior.get("settled") is not True):
         return False
     return True
+
+def _migrate_pre_t6(s):
+    """Migrate an e138779-era (pre-95546f5) record in place (b55f
+    t7-3/t7-5). That writer had neither legacy_v1 nor backup_owed —
+    key ABSENCE is its signature (the current writer always writes
+    both) — so a missing field is unknown, never a trusted false.
+    Legacy origin is inferred ONLY from the one shape that writer
+    could persist solely as the synthetic v1 state: settled, no
+    recorded entries, no published digest; its native settled
+    records always carried entries. A missing backup_owed for a
+    not-installer-created file is owed-unknown: that writer settled
+    byte-identical upgrades by merely OBSERVING the digest, so no
+    backup was minted then and the first modification still owes it
+    (when its bytes really were published over a user file, a backup
+    was minted at that publish and the mint check sees it)."""
+    if not isinstance(s, dict):
+        return
+    if "legacy_v1" not in s:
+        s["legacy_v1"] = bool(
+            s.get("settled") is True and not (s.get("installed") or [])
+            and s.get("installed_sha256") is None
+            and not (s.get("protected") or []))
+    if "backup_owed" not in s:
+        s["backup_owed"] = not bool(s.get("created_hooks_json"))
+    if not isinstance(s.get("protected"), list):
+        s["protected"] = []
 
 def load_state():
     """(state|None, legacy). A v1 record (created flag only) has no
@@ -754,6 +816,8 @@ def load_state():
                 "before touching anything (fix or remove the record)")
         doc.setdefault("settled", True)
         doc.setdefault("installed", [])
+        _migrate_pre_t6(doc)
+        _migrate_pre_t6(doc.get("prior_state"))
         return doc, doc.get("legacy_v1") is True
     if doc.get("version") is not None \
             or set(doc) != {"created_hooks_json"} \
@@ -766,7 +830,7 @@ def load_state():
             "installed_sha256": None, "intended_exists": True, "installed": [],
             "settled": True, "prior_state": None,
             "prior_target_exists": True, "prior_target_sha256": None,
-            "legacy_v1": True, "backup_owed": False}, True
+            "legacy_v1": True, "backup_owed": False, "protected": []}, True
 
 def recover_state(st):
     """Settle or roll back an intent record whose payload publish may
@@ -782,8 +846,17 @@ def recover_state(st):
             or (not intended_exists and not cur_exists):
         settled = _snapshot(st)  # payload landed
         if not settled.get("installed"):
-            delete_state()
-            return None
+            if not cur_exists:
+                delete_state()
+                return None
+            # The file SURVIVES an ownership-empty landing (b55f
+            # t7-1): retain the settled record as protection instead
+            # of deleting it and reactivating the destructive path
+            # fallback against registrations this installer already
+            # found unowned in that file.
+            settled["created_hooks_json"] = False
+            write_state_obj(settled)
+            return settled
         write_state_obj(settled)
         return settled
     prior_exists = st.get("prior_target_exists")
@@ -801,8 +874,17 @@ def recover_state(st):
     settled = _snapshot(st)
     settled["installed_sha256"] = None
     if not settled.get("installed"):
-        delete_state()
-        return None
+        if not cur_exists:
+            delete_state()
+            return None
+        # Unknown surviving bytes are the user's (b55f t7-1): keep a
+        # protective record — never hand this same run back to the
+        # path fallback with the record deleted.
+        settled["created_hooks_json"] = False
+        settled["backup_owed"] = not os.path.lexists(
+            target_path + ".bak-braind-hooks")
+        write_state_obj(settled)
+        return settled
     write_state_obj(settled)
     return settled
 
@@ -975,6 +1057,53 @@ try:
             # legacy merges only, and is confined to each script's
             # own event there too.
             strip_scripts = set()
+    # A recorded identity owns ONE identifiable occurrence (b55f
+    # t6-1/t7-2), decided BEFORE any mutation: a lone occurrence is
+    # it (a user-edited group base then relinquishes only group
+    # ownership, t5-2); among duplicates the occurrence whose group
+    # base equals the recorded group_base is it (the first such —
+    # exact duplicates are indistinguishable in every recorded
+    # respect); with no recorded group_base, duplicates are
+    # identifiable only when every one shares one group base.
+    # Duplicates the record cannot distinguish REFUSE here, before
+    # anything is touched: consuming the first command match removed
+    # a user's matcher-specific registration and left the
+    # installer's own registered.
+    owned_occ = set()  # (event, group index, hook index)
+    for (_ev, _cmd), _entry in strip_recorded.items():
+        _occ = []
+        _gs = hooks.get(_ev)
+        if isinstance(_gs, list):
+            for _gi, _g in enumerate(_gs):
+                if not isinstance(_g, dict) \
+                        or not isinstance(_g.get("hooks"), list):
+                    continue
+                _base = {k: v for k, v in _g.items() if k != "hooks"}
+                for _hi, _h in enumerate(_g["hooks"]):
+                    if isinstance(_h, dict) and _h.get("command") == _cmd:
+                        _occ.append((_gi, _hi, _base))
+        if not _occ:
+            continue
+        if len(_occ) == 1:
+            owned_occ.add((_ev, _occ[0][0], _occ[0][1]))
+            continue
+        if "group_base" in _entry:
+            _matching = [o for o in _occ
+                         if o[2] == _entry.get("group_base", {})]
+        elif all(o[2] == _occ[0][2] for o in _occ):
+            _matching = _occ
+        else:
+            _matching = []
+        if not _matching:
+            raise SystemExit(
+                f"codex install: {_ev} registers the recorded command "
+                f"{_cmd} {len(_occ)} times under differing groups "
+                "(e.g. different matchers), and the install-time "
+                "ownership record cannot identify which occurrence "
+                "it owns — refusing before touching anything; remove "
+                "the duplicate registration(s) you do not want kept, "
+                "then rerun")
+        owned_occ.add((_ev, _matching[0][0], _matching[0][1]))
     if mode == "install" and use_recorded:
         # A desired registration the RECORD does not own must never
         # be claimed or duplicated (b55f t6-1): e.g. the record
@@ -984,24 +1113,53 @@ try:
         # delete the user's own registration. Refuse the ambiguous
         # merge before anything is published; the user resolves it
         # (revert the old record or remove their duplicate) first.
+        # Comparison is by validated literal path (b55f t7-4): any
+        # supported quoting of B's absolute path collides. Scoped to
+        # what this merge would actually introduce: an unowned copy
+        # of the desired path collides unless the RECORD already
+        # owns that literal path (a same-checkout refresh then
+        # replaces nothing and a user duplicate stays the user's),
+        # and when no owned occurrence exists to refresh in place,
+        # ANY unowned managed registration of the same script in
+        # the event collides — appending ours would duplicate it.
         for _nm in sorted(add):
             _ev, _tpl, _hook = desired[_nm]
             _want = _hook["command"]
-            _present = any(
-                isinstance(g, dict) and isinstance(g.get("hooks"), list)
-                and any(isinstance(h, dict) and h.get("command") == _want
-                        for h in g["hooks"])
-                for g in hooks.get(_ev, [])
-                if isinstance(hooks.get(_ev), list))
-            if _present and (_ev, _want) not in strip_recorded:
+            _want_tok = _literal_token(_want)
+            _recorded_tok = any(
+                _e.get("script") == _nm
+                and _literal_token(_e["command"]) == _want_tok
+                for _e in strip_recorded.values())
+            _has_owned_occ = any(_o[0] == _ev for _o in owned_occ)
+            _collision = None
+            _gs = hooks.get(_ev)
+            if isinstance(_gs, list):
+                for _gi, _g in enumerate(_gs):
+                    if not isinstance(_g, dict) \
+                            or not isinstance(_g.get("hooks"), list):
+                        continue
+                    for _hi, _h in enumerate(_g["hooks"]):
+                        if not isinstance(_h, dict) \
+                                or (_ev, _gi, _hi) in owned_occ:
+                            continue
+                        _c = _h.get("command")
+                        if _literal_token(_c) is not None \
+                                and _literal_token(_c) == _want_tok \
+                                and not _recorded_tok:
+                            _collision = _c
+                        elif not _has_owned_occ \
+                                and managed_name(_c) == _nm:
+                            _collision = _c
+            if _collision is not None:
                 raise SystemExit(
-                    f"codex install: {_ev} already registers {_want} "
-                    "but the install-time ownership record does not "
-                    "own that registration (it records a different "
-                    "checkout's command) — refusing to claim or "
-                    "duplicate a user-supplied hook; revert stage 2 "
-                    "for the recorded checkout first, or remove the "
-                    "duplicate registration, then reinstall")
+                    f"codex install: {_ev} already registers "
+                    f"{_collision} but the install-time ownership "
+                    "record does not own that registration (it "
+                    "records a different checkout's command) — "
+                    "refusing to claim or duplicate a user-supplied "
+                    "hook; revert stage 2 for the recorded checkout "
+                    "first, or remove the duplicate registration, "
+                    "then reinstall")
     # Merge in place (b55f F7/t2-6): Codex trust keys carry positional
     # indices, so a managed entry is updated at its existing position
     # and a group emptied by removing OUR entry RETAINS its empty
@@ -1014,7 +1172,6 @@ try:
     placed_group_base = {}     # script -> that group's non-hooks keys
     removed_count = 0
     found_recorded = set()
-    consumed_recorded = set()  # one record owns ONE occurrence (t6-1)
     displaced = []
     stripped = {}
     group_meta = {}  # event -> per-group {"droppable": bool}, parallel
@@ -1024,23 +1181,23 @@ try:
             continue
         kept_groups = []
         metas = []
-        for grp in groups:
+        for gi, grp in enumerate(groups):
             if not isinstance(grp, dict) or not isinstance(grp.get("hooks"), list):
                 kept_groups.append(grp)
                 metas.append({"droppable": False})
                 continue
             kept, seen_removed, removed_recs = [], False, []
             base = {k: v for k, v in grp.items() if k != "hooks"}
-            for h in grp["hooks"]:
+            for hi, h in enumerate(grp["hooks"]):
                 cmd = h.get("command", "") if isinstance(h, dict) else ""
-                # A single recorded identity owns at most its FIRST
-                # occurrence (b55f t6-1): further identical copies
-                # are registrations the user duplicated themselves
-                # and stay foreign, on reinstall and revert alike.
+                # A recorded identity owns only the ONE occurrence
+                # the pre-scan identified from its recorded group
+                # metadata (b55f t6-1/t7-2): every other identical
+                # copy is a registration the user duplicated
+                # themselves and stays foreign, on reinstall and
+                # revert alike.
                 rec = strip_recorded.get((event, cmd)) \
-                    if (event, cmd) not in consumed_recorded else None
-                if rec is not None:
-                    consumed_recorded.add((event, cmd))
+                    if (event, gi, hi) in owned_occ else None
                 name = managed_name(cmd) if isinstance(h, dict) else None
                 owned = rec is not None or (name is not None
                                             and name in strip_scripts
@@ -1167,6 +1324,59 @@ try:
                  "command": hook["command"],
                  "group_created": placed_group_created.get(nm, False),
                  "group_base": placed_group_base.get(nm, {})})
+    # Registrations in a hooks map this installer does NOT own,
+    # recorded explicitly so retirement protects them (b55f t7-1):
+    # every surviving managed-shaped registration in its script's
+    # own event that no final entry owns. (A duplicate copy of an
+    # OWNED identity cannot be a distinct protected entry; the
+    # one-occurrence rule protects it while any record exists.)
+    def scan_protected(hmap, owned):
+        owned_keys = {(e["event"], e["command"]) for e in owned}
+        out, seen = [], set()
+        for ev, gs in hmap.items():
+            if not isinstance(gs, list):
+                continue
+            for g in gs:
+                if not isinstance(g, dict) \
+                        or not isinstance(g.get("hooks"), list):
+                    continue
+                gbase = {k: v for k, v in g.items() if k != "hooks"}
+                for h in g["hooks"]:
+                    if not isinstance(h, dict):
+                        continue
+                    nm = managed_name(h.get("command", ""))
+                    if nm is None or EVENT_OF[nm] != ev \
+                            or (ev, h["command"]) in owned_keys:
+                        continue
+                    key = (ev, h["command"],
+                           json.dumps(gbase, sort_keys=True, default=str))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    out.append({"script": nm, "stage": stage_of[nm],
+                                "event": ev, "command": h["command"],
+                                "group_created": False,
+                                "group_base": gbase})
+        return out
+
+    def write_retired(sha_after, hmap):
+        """Ownership ended but hooks.json SURVIVES (b55f t7-1):
+        settle a protective record — installed empty, surviving
+        unowned registrations named in protected — instead of
+        deleting the record and reactivating the destructive literal
+        path fallback on the next uninstall. State deletion is
+        reserved for an ABSENT hooks.json (original-absence restore
+        and the absent-target baseline reset)."""
+        write_state_obj({"version": 2, "created_hooks_json": False,
+                         "installed_sha256": sha_after,
+                         "intended_exists": True, "installed": [],
+                         "protected": scan_protected(hmap, []),
+                         "settled": True, "prior_state": None,
+                         "prior_target_exists": True,
+                         "prior_target_sha256": sha_after,
+                         "legacy_v1": False,
+                         "backup_owed": not os.path.lexists(backup_path)})
+
     # Uninstall that removed nothing touches nothing — not the file
     # (not even a reformat), not the backup. Recorded entries already
     # gone from the file are dropped from the record only: the file
@@ -1187,10 +1397,12 @@ try:
                                  state.get("backup_owed"))
                              or bool(not created_flag
                                      and cur_sha != state.get("installed_sha256")
-                                     and not os.path.lexists(backup_path))})
+                                     and not os.path.lexists(backup_path)),
+                             "protected": scan_protected(
+                                 hooks, final_entries)})
                 write_state_obj(keep)
             else:
-                delete_state()
+                write_retired(cur_sha, hooks)
             note = ("uninstall hooks: recorded entries already gone; "
                     "hooks.json kept as-is")
         else:
@@ -1250,11 +1462,13 @@ try:
                                  "prior_target_exists": existed,
                                  "prior_target_sha256": cur_sha,
                                  "legacy_v1": False,
+                                 "protected": scan_protected(
+                                     stripped, final_entries),
                                  "backup_owed": bool(
                                      existed and not created_flag
                                      and not os.path.lexists(backup_path))})
             elif not final_entries and state is not None and not legacy:
-                delete_state()
+                write_retired(cur_sha, stripped)
             if legacy_limit and not delete_file:
                 print("warning: legacy v1 hooks ownership record (created "
                       "flag only) cannot prove this hooks.json is pristine "
@@ -1307,7 +1521,8 @@ try:
                       "prior_state": _snapshot(state),
                       "prior_target_exists": existed,
                       "prior_target_sha256": cur_sha,
-                      "legacy_v1": False, "backup_owed": False}
+                      "legacy_v1": False, "backup_owed": False,
+                      "protected": scan_protected(stripped, final_entries)}
             write_state_obj(intent)
             check_unchanged()
             if delete_file:
@@ -1327,11 +1542,19 @@ try:
                     try: os.unlink(tmp_path)
                     except OSError: pass
                     raise
-            if final_entries:
+            if final_entries or not delete_file:
                 settled = dict(intent)
                 settled.update({"settled": True, "prior_state": None,
                                 "prior_target_exists": not delete_file,
                                 "prior_target_sha256": intent["installed_sha256"]})
+                if not final_entries:
+                    # Protective retirement (b55f t7-1): the file
+                    # survives with nothing owned — it is the
+                    # user's, and its unowned registrations stay
+                    # named in intent's protected scan.
+                    settled.update({
+                        "created_hooks_json": False,
+                        "backup_owed": not os.path.lexists(backup_path)})
                 write_state_obj(settled)
             else:
                 delete_state()

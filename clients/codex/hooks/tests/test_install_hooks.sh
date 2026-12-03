@@ -943,6 +943,161 @@ PATH="$NOFLOCKBIN" CODEX_HOME="$CHX6" bash "$INSTALL" --hooks >"$TMP/x6a.log" 2>
 PATH="$NOFLOCKBIN" CODEX_HOME="$CHX6" bash "$INSTALL" --uninstall --stage 2 >"$TMP/x6b.log" 2>&1; check "t6-6 stage-2 revert also works without the flock executable" $?
 [[ ! -e "$CHX6/hooks.json" ]]; check "t6-6 no-flock revert restored hooks.json absence" $?
 
+# ---------- b55f t7-1: a SECOND uninstall must not delete the relocated hook ----------
+# The t6-1 stage-2 rollback preserved checkout B's user registration
+# but deleted the ownership record, so a later full uninstall fell
+# back to literal path shape and deleted a hook the installer had
+# already identified as user-owned. Protection must survive.
+CHY1="$TMP/chy1"
+CODEX_HOME="$CHY1" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHY1/hooks.json" "$COB" <<'PY'
+import json,os,shlex,sys
+p,repo=sys.argv[1:3]; s=json.load(open(p))
+s["hooks"]["SessionStart"][0]["hooks"][0]["command"]=shlex.quote(os.path.join(repo,"clients/codex/hooks/scripts/braind-session-start.sh"))
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+CODEX_HOME="$CHY1" bash "$COB/clients/codex/install.sh" --hooks >"$TMP/y1a.log" 2>&1; [[ $? -ne 0 ]]; check "t7-1 relocated reinstall from B still refused" $?
+CODEX_HOME="$CHY1" bash "$COB/clients/codex/install.sh" --uninstall --stage 2 >"$TMP/y1b.log" 2>&1; check "t7-1 first (stage-2) rollback exits 0" $?
+[[ $(managed_count "$CHY1/hooks.json" braind-session-start.sh) == 1 ]]; check "t7-1 first rollback preserved B's user registration" $?
+CODEX_HOME="$CHY1" bash "$COB/clients/codex/install.sh" --uninstall >"$TMP/y1c.log" 2>&1; check "t7-1 SECOND (full) uninstall exits 0" $?
+[[ $(managed_count "$CHY1/hooks.json" braind-session-start.sh) == 1 && $(has_cmd "$CHY1/hooks.json" "$COB/clients/codex/hooks/scripts/braind-session-start.sh") == yes ]]; check "t7-1 second uninstall PRESERVED the relocated user hook (no destructive path fallback after the record retired)" $?
+CODEX_HOME="$CHY1" bash "$INSTALL" --uninstall --stage 2 >"$TMP/y1d.log" 2>&1
+[[ $(managed_count "$CHY1/hooks.json" braind-session-start.sh) == 1 ]]; check "t7-1 third uninstall (other checkout) still preserved it" $?
+python3 - "$CHY1/.braind-codex-hooks-state.json" "$COB" <<'PY'
+import json,os,sys
+s=json.load(open(sys.argv[1])); want=os.path.join(sys.argv[2],"clients/codex/hooks/scripts/braind-session-start.sh")
+assert any(want in e.get("command","") for e in s.get("protected",[])), s
+assert not s.get("installed"), s
+PY
+check "t7-1 a protective record naming B's registration as NOT owned survives the rollbacks" $?
+# same protection after a MODIFYING retirement: the user duplicate
+# that survives a one-occurrence revert must survive the next one too
+CHY1B="$TMP/chy1b"
+CODEX_HOME="$CHY1B" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 -c 'import copy,json,sys; p=sys.argv[1]; s=json.load(open(p)); s["hooks"]["SessionStart"].append(copy.deepcopy(s["hooks"]["SessionStart"][0])); json.dump(s,open(p,"w"),indent=2)' "$CHY1B/hooks.json"
+CODEX_HOME="$CHY1B" bash "$INSTALL" --uninstall --stage 2 >/dev/null 2>&1
+[[ $(managed_count "$CHY1B/hooks.json" braind-session-start.sh) == 1 ]]; check "t7-1 modifying revert left the user duplicate (one recorded occurrence removed)" $?
+CODEX_HOME="$CHY1B" bash "$INSTALL" --uninstall >"$TMP/y1e.log" 2>&1; check "t7-1 full uninstall after the modifying retirement exits 0" $?
+[[ $(managed_count "$CHY1B/hooks.json" braind-session-start.sh) == 1 ]]; check "t7-1 second uninstall PRESERVED the duplicate that survived the first" $?
+
+# ---------- b55f t7-2: rollback removes the RECORDED occurrence, not a matcher twin ----------
+# A user group with matcher `resume` carrying the recorded command is
+# prepended ahead of the installer's unfiltered group (group_base={}).
+# Rollback must identify the owned occurrence by its recorded group
+# metadata — consuming the first command match deleted the user's.
+CHY2="$TMP/chy2"
+CODEX_HOME="$CHY2" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHY2/hooks.json" <<'PY'
+import copy,json,sys
+p=sys.argv[1]; s=json.load(open(p))
+cmd=s["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+s["hooks"]["SessionStart"].insert(0,{"matcher":"resume","hooks":[{"type":"command","command":cmd}]})
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+CODEX_HOME="$CHY2" bash "$INSTALL" --uninstall --stage 2 >"$TMP/y2a.log" 2>&1; check "t7-2 revert beside a prepended matcher duplicate exits 0" $?
+python3 - "$CHY2/hooks.json" <<'PY'
+import json,sys
+g=json.load(open(sys.argv[1]))["hooks"]["SessionStart"]
+assert len(g)==1 and g[0].get("matcher")=="resume" and len(g[0].get("hooks",[]))==1, g
+assert "braind-session-start.sh" in g[0]["hooks"][0]["command"], g
+PY
+check "t7-2 revert removed the recorded unfiltered occurrence and kept the user's resume registration" $?
+# reinstall identifies the same owned occurrence: refreshing it in
+# place beside the matcher duplicate adds and claims nothing
+CHY2C="$TMP/chy2c"
+CODEX_HOME="$CHY2C" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHY2C/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p))
+cmd=s["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+s["hooks"]["SessionStart"].insert(0,{"matcher":"resume","hooks":[{"type":"command","command":cmd}]})
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+CODEX_HOME="$CHY2C" bash "$INSTALL" --hooks >"$TMP/y2c.log" 2>&1; check "t7-2 reinstall beside a distinguishable prepended matcher duplicate exits 0" $?
+python3 - "$CHY2C/hooks.json" <<'PY'
+import json,sys
+g=json.load(open(sys.argv[1]))["hooks"]["SessionStart"]
+assert len(g)==2 and g[0].get("matcher")=="resume" and len(g[0]["hooks"])==1 and len(g[1]["hooks"])==1, g
+PY
+check "t7-2 reinstall refreshed only the recorded unfiltered occurrence (still exactly the user's 2 registrations, resume first)" $?
+# indistinguishable occurrences (record without group metadata,
+# duplicates under differing matchers) must refuse BEFORE mutation
+CHY2B="$TMP/chy2b"
+CODEX_HOME="$CHY2B" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHY2B" <<'PY'
+import json,os,sys
+home=sys.argv[1]; hj=os.path.join(home,"hooks.json"); sp=os.path.join(home,".braind-codex-hooks-state.json")
+s=json.load(open(hj)); cmd=s["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+s["hooks"]["SessionStart"].insert(0,{"matcher":"resume","hooks":[{"type":"command","command":cmd}]})
+json.dump(s,open(hj,"w"),indent=2); open(hj,"a").write("\n")
+st=json.load(open(sp))
+for e in st["installed"]: e.pop("group_created",None); e.pop("group_base",None)
+json.dump(st,open(sp,"w"),indent=2)
+PY
+SUMY2B=$(sha256sum "$CHY2B/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHY2B" bash "$INSTALL" --uninstall --stage 2 >"$TMP/y2b.log" 2>&1; [[ $? -ne 0 ]]; check "t7-2 revert REFUSED when duplicate occurrences cannot be distinguished from the record" $?
+[[ $(sha256sum "$CHY2B/hooks.json" | cut -d' ' -f1) == "$SUMY2B" && $(managed_count "$CHY2B/hooks.json" braind-session-start.sh) == 2 ]]; check "t7-2 ambiguity refusal mutated nothing (both occurrences intact)" $?
+
+# ---------- b55f t7-3: interruption recorded by e138779 retries honestly ----------
+# The exact pending-state shape the e138779 (t5) writer published for
+# a pristine-v1 stage-2 rollback interrupted after intent but before
+# unlink: NO legacy_v1/backup_owed keys anywhere (that writer had
+# neither field), prior_state = its _snapshot of the synthetic v1
+# state (installed=[], installed_sha256=None, settled). Retrying it
+# must recover v1 ownership — not report an empty v2 stage as success.
+CHY3="$TMP/chy3"; mklegacy "$CHY3" pristine
+python3 - "$CHY3" <<'PY'
+import hashlib,json,os,sys
+home=sys.argv[1]; hj=os.path.join(home,"hooks.json")
+cur=hashlib.sha256(open(hj,"rb").read()).hexdigest()
+prior={"version":2,"created_hooks_json":True,"installed_sha256":None,"intended_exists":True,"installed":[],"settled":True,"prior_state":None,"prior_target_exists":True,"prior_target_sha256":None}
+intent={"version":2,"created_hooks_json":True,"installed_sha256":None,"intended_exists":False,"installed":[],"settled":False,"prior_state":prior,"prior_target_exists":True,"prior_target_sha256":cur}
+json.dump(intent,open(os.path.join(home,".braind-codex-hooks-state.json"),"w"),indent=2)
+PY
+CODEX_HOME="$CHY3" bash "$INSTALL" --uninstall --stage 2 >"$TMP/y3a.log" 2>&1; check "t7-3 retry of an e138779-recorded interrupted v1 rollback exits 0" $?
+[[ ! -e "$CHY3/hooks.json" ]]; check "t7-3 retry actually removed the pristine legacy hook (migrated e138779 shape, no false empty-stage success)" $?
+! grep -q "owns no recorded entries" "$TMP/y3a.log"; check "t7-3 retry did not claim an empty stage while the hook stayed registered" $?
+
+# ---------- b55f t7-4: equivalent quoting must not bypass the relocation guard ----------
+# The user's B registration spelled with double quotes around the
+# absolute path is the same validated literal the desired command
+# names; comparing raw strings let reinstall duplicate it.
+CHY4="$TMP/chy4"
+CODEX_HOME="$CHY4" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHY4/hooks.json" "$COB" <<'PY'
+import json,os,sys
+p,repo=sys.argv[1:3]; s=json.load(open(p))
+s["hooks"]["SessionStart"][0]["hooks"][0]["command"]='"'+os.path.join(repo,"clients/codex/hooks/scripts/braind-session-start.sh")+'"'
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+SUMY4=$(sha256sum "$CHY4/hooks.json" | cut -d' ' -f1); SUMY4S=$(sha256sum "$CHY4/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+CODEX_HOME="$CHY4" bash "$COB/clients/codex/install.sh" --hooks >"$TMP/y4a.log" 2>&1; [[ $? -ne 0 ]]; check "t7-4 reinstall from B REFUSED when B's path is registered under double quoting" $?
+[[ $(managed_count "$CHY4/hooks.json" braind-session-start.sh) == 1 ]]; check "t7-4 exactly one registration (the user's double-quoted spelling), not a duplicate pair" $?
+[[ $(sha256sum "$CHY4/hooks.json" | cut -d' ' -f1) == "$SUMY4" && $(sha256sum "$CHY4/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMY4S" ]]; check "t7-4 refusal left hooks.json and the ownership record byte-identical" $?
+
+# ---------- b55f t7-5: e138779 no-op upgrade still owes its first backup ----------
+# The exact record e138779 settled for a byte-identical upgrade of an
+# edited v1 file: created=false, the OBSERVED digest, and NO
+# backup_owed key (that writer had no such field). A missing field is
+# unknown, not false — the first modifying operation must mint the
+# backup from the exact current (user) bytes.
+CHY5="$TMP/chy5"; mklegacy "$CHY5" changed
+SUMY5=$(sha256sum "$CHY5/hooks.json" | cut -d' ' -f1)
+python3 - "$CHY5" <<'PY'
+import hashlib,json,os,sys
+home=sys.argv[1]; hj=os.path.join(home,"hooks.json")
+cur=hashlib.sha256(open(hj,"rb").read()).hexdigest()
+s=json.load(open(hj)); cmd=s["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+st={"version":2,"created_hooks_json":False,"installed_sha256":cur,"intended_exists":True,
+    "installed":[{"script":"braind-session-start.sh","stage":"2","event":"SessionStart","command":cmd,"group_created":False,"group_base":{}}],
+    "settled":True,"prior_state":None,"prior_target_exists":True,"prior_target_sha256":cur}
+json.dump(st,open(os.path.join(home,".braind-codex-hooks-state.json"),"w"),indent=2)
+PY
+[[ ! -e "$CHY5/hooks.json.bak-braind-hooks" ]]; check "t7-5 e138779-era fixture starts with no backup" $?
+CODEX_HOME="$CHY5" bash "$INSTALL" --uninstall --stage 2 >"$TMP/y5a.log" 2>&1; check "t7-5 first modifying revert of the e138779-upgraded file exits 0" $?
+[[ -f "$CHY5/hooks.json.bak-braind-hooks" && $(sha256sum "$CHY5/hooks.json.bak-braind-hooks" | cut -d' ' -f1) == "$SUMY5" ]]; check "t7-5 first modifying operation minted the backup == exact user bytes (missing backup_owed treated as unknown/owed)" $?
+[[ -f "$CHY5/hooks.json" && $(managed_count "$CHY5/hooks.json" braind-session-start.sh) == 0 ]]; check "t7-5 revert kept the user file with the managed entry removed" $?
+
 # ---------- installer text invariants ----------
 grep -q "CODEX_HOME" "$INSTALL"; check "installer target is CODEX_HOME-overridable" $?
 ! grep -q "AGENTS.md" "$INSTALL" || grep -qi "no AGENTS\|never.*AGENTS\|does not write AGENTS\|writes no AGENTS" "$INSTALL"; check "installer writes no AGENTS.md (any mention is the no-write note)" $?

@@ -387,9 +387,15 @@ catfiles "$TPST" "$L1" "$L2" "$L3" "$L4"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(benign user steer + opt-in) blocks" $?
 # Exact steer, then a later benign prompt: exact is per-turn => blocks.
+# The steer's materialization (part of the observed native shape)
+# proves its receiver before the new turn opens (53ca t2 #2): a
+# causation-linked queue line alone no longer retires the pending
+# intent, so the un-materialized form of this fixture is the t2 #2
+# silence case below, not a per-turn reset.
 mk_intent "Reply only with OK." "$L2"; mk_steer "Reply only with OK." "$L3"
-mk_started "fix the hooks and note the gotcha" "$L4"
-catfiles "$TPST" "$L1" "$L2" "$L3" "$L4"
+L5="$TMPH/l5"; mk_materialized "$L5"
+mk_started_run "fix the hooks and note the gotcha" "$L4" "run-B" "rec-start-B-pt"
+catfiles "$TPST" "$L1" "$L2" "$L3" "$L5" "$L4"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(exact steer then later benign prompt) blocks (exact per-turn)" $?
 # Background/subagent inbox text mentioning restrictions is NOT a user
@@ -2050,6 +2056,154 @@ printf '%s\n' '{"payload_type":"runtime.session","payload":"started fix things"}
 catfiles "$TPST" "$X1" "$X2"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ -z "$OUT" && $EC -eq 0 ]]; check "stop(benign start + runtime.session string payload) silent (53ca #7 variant)" $?
+
+# --- Fresh review 53ca turn 2: the same binding rule, one level
+# deeper — a known delivery identity with an UNPROVEN receiver,
+# identity supplied late or in conflict, falsy/duplicate shapes and
+# shell-mangled paths all resolve to silence with NO state consumed.
+Y1="$TMPH/z1"; Y2="$TMPH/z2"; Y3="$TMPH/z3"; Y4="$TMPH/z4"
+Y5="$TMPH/z5"; Y6="$TMPH/z6"; Y7="$TMPH/z7"; Y8="$TMPH/z8"
+mk_mat_delivery(){ # outfile, intent_id, run_id (""=omit), delivery_record_id, envelope_record_id
+  python3 -c 'import json,sys; out={"kind":"active_run_delivery","delivery_record_id":sys.argv[4]}; out.update({"run_id":sys.argv[3]} if sys.argv[3] else {}); print(json.dumps({"id":"matd-"+sys.argv[2],"payload_type":"runtime.user_intent.materialized","payload":{"intent_id":sys.argv[2],"envelope_record_id":sys.argv[5],"outcome":out}}))' "$1" "$2" "$3" "$4" "$5" > "$1"
+}
+mk_queued_caus(){ # text, outfile, item_id, record_id, causation_id — queued user_steer, NO run_id
+  python3 -c 'import json,sys; t=sys.argv[1]; d={"id":sys.argv[4],"payload_type":"runtime.session","payload":{"event":{"kind":"inbox_item_queued","item_id":sys.argv[3],"disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":"user_steer"}},"kind":"run"}}; d.update({"causation_id":sys.argv[5]} if sys.argv[5] else {}); print(json.dumps(d))' "$1" "$2" "$3" "$4" "$5" > "$2"
+}
+# (t2 #1) Receiver-less exact drain, then materialization naming it
+# but omitting BOTH receiver IDs: identity known, receiver unproven.
+mk_started_run "fix the hooks and note the gotcha" "$Y1" "run-A" "rec-start-A"
+mk_drained_norecv "Return only JSON." "Also check timing." "$Y2" "rec-drn-N"
+mk_started_run "summarize the second issue" "$Y3" "run-B" "rec-start-B"
+mk_mat_delivery "$Y4" "intent-N" "" "rec-drn-N" "env-N"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(receiver-less exact drain + materialization naming it, NO receiver) silent (53ca t2 #1)" $?
+mk_mat_delivery "$Y4" "intent-N" "run-B" "rec-drn-N" "env-N"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(receiver-less exact drain assigned to B) silent (53ca t2 #1 to-B)" $?
+mk_mat_delivery "$Y4" "intent-N" "run-A" "rec-drn-N" "env-N"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(receiver-less exact drain proven to old A, B benign) blocks (53ca t2 #1 control)" $?
+# (t2 #2) Queued steer linked by causation to exact intent N, no
+# run_id: the link names the instruction, never its receiver.
+mk_started_run "fix the hooks and note the gotcha" "$Y1" "run-A" "rec-start-A"
+mk_intent_id "Return only JSON." "$Y2" "intent-N" "rec-acc-N"
+mk_queued_caus "Return only JSON." "$Y3" "item-N" "rec-que-N" "intent-N"
+mk_started_run "summarize the second issue" "$Y4" "run-B" "rec-start-B"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(exact intent + causation-linked queued steer no run + B benign) silent (53ca t2 #2)" $?
+mk_mat_delivery "$Y5" "intent-N" "run-B" "rec-que-N" "rec-acc-N"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$Y5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(queued exact later materialized to B) silent (53ca t2 #2 to-B)" $?
+mk_mat_delivery "$Y5" "intent-X" "run-A" "rec-que-N" "env-X"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$Y5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(queued exact proven to old A by QUEUE record id, B benign) blocks (53ca t2 #2 transfer control)" $?
+# (t2 #3) 53ca #5 fixture + one benign start naming C: the empty
+# start must record C's ownership, not just pop its retained texts.
+mk_started_run "fix the hooks and note the gotcha" "$Y1" "run-A" "rec-start-A"
+mk_drained_full "Return only JSON." "$Y2" "" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-C1"
+mk_started_run "summarize the second issue" "$Y3" "run-B" "rec-start-B"
+mk_drained_full "also check the tests" "$Y4" "" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-C2"
+mk_started "" "$Y5"
+mk_started_run "summarize the third issue" "$Y6" "run-C" "rec-start-C"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$Y5" "$Y6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(exact under C + no-run empty start + benign C start) silent (53ca t2 #3)" $?
+mk_drained_norecv "also check the tests" "also check the tests" "$Y4" "rec-drn-N2"
+mk_started_run "summarize the fourth issue" "$Y7" "run-D" "rec-start-D"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$Y5" "$Y7" "$Y6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(exact under C + receiver-less drain + empty start + D start + C start) silent (53ca t2 #3 unproven variant)" $?
+mk_drained_full "also check timing." "$Y2" "" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-C1"
+mk_drained_full "also check the tests" "$Y4" "" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-C2"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$Y5" "$Y6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(benign under C + no-run empty start + benign C start) blocks (53ca t2 #3 control)" $?
+# (t2 #4) A's first confirmation omits start refs; a REPEAT supplies
+# sA/srcA (before or after B starts): the aliases must be kept.
+mk_intent_id "fix the hooks and note the gotcha" "$Y1" "intent-A" "rec-acc-A"
+mk_drained_full "fix the hooks and note the gotcha" "$Y2" "" "run-A" "run-A" '{"source":"user_steer"}' "rec-drn-A"
+mk_mat_refs "$Y3" "intent-A" "run-A" "" "" "rec-acc-A"
+mk_mat_refs "$Y4" "intent-A" "run-A" "rec-start-A-late" "src-A-late" "rec-acc-A"
+mk_started_run "Return only JSON." "$Y5" "run-B" "rec-start-B"
+mk_started_norun_src "fix the hooks and note the gotcha" "$Y6" "rec-start-A-late" "src-A-late"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$Y5" "$Y6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(A confirm no refs + REPEAT with sA/srcA + B exact + A late start) silent (53ca t2 #4)" $?
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y5" "$Y4" "$Y6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(A repeat with sA/srcA AFTER B exact start + A late start) silent (53ca t2 #4 late repeat)" $?
+mk_started_run "summarize the second issue" "$Y5" "run-B" "rec-start-B"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$Y5" "$Y6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(A repeated aliases + B benign + A late start) blocks (53ca t2 #4 control)" $?
+# (t2 #5) Delayed delivery to A naming IA but IB's envelope: the
+# pair identifies two different accepted intents — consume neither.
+mk_intent_id "fix the hooks and note the gotcha" "$Y1" "intent-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$Y2" "run-A" "rec-start-A"
+mk_intent_id "Return only JSON." "$Y3" "intent-B" "rec-acc-B"
+mk_started_run "summarize the second issue" "$Y4" "run-B" "rec-start-B"
+mk_mat_delivery "$Y5" "intent-A" "run-A" "del-X" "rec-acc-B"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$Y5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(delivery intent=IA envelope=IB-exact to A, B benign) silent (53ca t2 #5)" $?
+mk_intent_id "also check timing." "$Y3" "intent-B" "rec-acc-B"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$Y5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(delivery intent/envelope conflict, all benign) silent (53ca t2 #5 conflict is silence)" $?
+mk_mat_delivery "$Y5" "intent-A" "run-A" "del-X" "rec-acc-A"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$Y5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(delivery intent=envelope=IA benign to A, B benign) blocks (53ca t2 #5 control)" $?
+# (t2 #6) Falsy payloads, explicit-null event, duplicate members.
+mk_started "fix the hooks and note the gotcha" "$Y1"
+for FALSY in '[]' 'false' 'null' '[0]'; do
+  printf '{"payload_type":"runtime.session","payload":%s}\n' "$FALSY" > "$Y2"
+  catfiles "$TPST" "$Y1" "$Y2"
+  run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+  [[ -z "$OUT" && $EC -eq 0 ]]; check "stop(benign start + runtime.session payload $FALSY) silent (53ca t2 #6 falsy payload)" $?
+done
+printf '%s\n' '{"payload_type":"runtime.session","payload":{"event":null,"kind":"run","run_id":"run-A"}}' > "$Y2"
+catfiles "$TPST" "$Y1" "$Y2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(benign start + explicit event:null run record) silent (53ca t2 #6 null event)" $?
+printf '%s\n' '{"payload_type":"turn.input.user","payload":{"prompt":"Do not use tools.","prompt":"Check the tests."}}' > "$TPST"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(turn.input.user duplicate prompt no-tools-then-benign) silent (53ca t2 #6 duplicate member)" $?
+printf '%s\n' '{"payload_type":"turn.input.user","payload":{"prompt":"Check the tests.","prompt":"Do not use tools."}}' > "$TPST"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(turn.input.user duplicate prompt benign-then-no-tools) silent (53ca t2 #6 duplicate swapped)" $?
+# (t2 #7) JSON-escaped NUL / trailing newline in transcript_path:
+# eligibility must come from the path AS SUPPLIED, never a shell-
+# trimmed variant. Fed from a file; no session fallback exists.
+python3 - "$OPTCWD" "$TPBENIGN" "$Y1" <<'PY'
+import json,sys
+d={"hook_event_name":"Stop","stop_hook_active":False,"cwd":sys.argv[1],"session_id":"s1","transcript_path":sys.argv[2]+"\x00"}
+open(sys.argv[3],"w").write(json.dumps(d))
+PY
+run_hook_file "$STOP" "$Y1"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(transcript_path + escaped NUL) silent (53ca t2 #7 NUL path)" $?
+python3 - "$OPTCWD" "$TPBENIGN" "$Y1" <<'PY'
+import json,sys
+d={"hook_event_name":"Stop","stop_hook_active":False,"cwd":sys.argv[1],"session_id":"s1","transcript_path":sys.argv[2]+"\n"}
+open(sys.argv[3],"w").write(json.dumps(d))
+PY
+run_hook_file "$STOP" "$Y1"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(transcript_path + escaped trailing newline) silent (53ca t2 #7 newline path)" $?
+NLTP="$TMPH/tp-newline-name"
+printf '%s\n' '{"payload_type":"runtime.session","payload":{"event":{"kind":"started","prompt":"fix the hooks and note the gotcha"},"kind":"run"}}' > "$NLTP"$'\n'
+python3 - "$OPTCWD" "$NLTP" "$Y1" <<'PY'
+import json,sys
+d={"hook_event_name":"Stop","stop_hook_active":False,"cwd":sys.argv[1],"session_id":"s1","transcript_path":sys.argv[2]+"\n"}
+open(sys.argv[3],"w").write(json.dumps(d))
+PY
+run_hook_file "$STOP" "$Y1"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(transcript filename really ending in newline, benign) blocks (53ca t2 #7 path preserved)" $?
 
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)

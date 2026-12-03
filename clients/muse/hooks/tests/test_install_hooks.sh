@@ -346,5 +346,29 @@ bash "$INSTALL" --uninstall-hooks >"$TMP/run17.log" 2>&1; check "53ca foreign-ex
 [[ $(has_cmd '$PROFILE') == yes && $(has_cmd '//workspace/clients') == yes && $(has_cmd '/tools/keep.sh') == yes ]]; check "uninstall keeps expansion, double-slash and keep.sh foreign entries (53ca #9)" $?
 SETTINGS="$SETTINGS_SAVE9"; export MUSE_SETTINGS="$SETTINGS"
 
+# --- Foreign compound commands never stripped (53ca t2 #8):
+# shlex treats a no-space compound as one token, so an unquoted
+# shell operator or brace expansion must itself disqualify the
+# command. A single-quoted literal containing braces (the shape
+# this installer writes from such a checkout) stays managed.
+SETTINGS10="$TMP/settings-53ca-t2.json"; export MUSE_SETTINGS="$SETTINGS10"; SETTINGS_SAVE10="$SETTINGS"; SETTINGS="$SETTINGS10"
+cat > "$SETTINGS10" <<'JSON'
+{"hooks":{"Stop":[{"hooks":[
+ {"type":"command","command":"/usr/bin/true&&/work/clients/muse/hooks/scripts/braind-stop-sweep.sh"},
+ {"type":"command","command":"/work/{primary,backup}/clients/muse/hooks/scripts/braind-stop-sweep.sh"},
+ {"type":"command","command":"/usr/bin/true;/work/clients/muse/hooks/scripts/braind-stop-sweep.sh"},
+ {"type":"command","command":"'/work/{lit}/clients/muse/hooks/scripts/braind-stop-sweep.sh'"},
+ {"type":"command","command":"/tools/keep.sh"}
+]}]}}
+JSON
+bash "$INSTALL" --hooks >"$TMP/run18.log" 2>&1; check "53ca t2 compound install exits 0" $?
+[[ $(has_cmd '/usr/bin/true&&/work/clients') == yes ]]; check "install keeps foreign && compound command (53ca t2 #8)" $?
+[[ $(has_cmd '{primary,backup}') == yes ]]; check "install keeps foreign brace-expansion command (53ca t2 #8)" $?
+[[ $(has_cmd '/usr/bin/true;/work/clients') == yes ]]; check "install keeps foreign ; compound command (53ca t2 #8)" $?
+bash "$INSTALL" --uninstall-hooks >"$TMP/run19.log" 2>&1; check "53ca t2 compound uninstall exits 0" $?
+[[ $(has_cmd '/usr/bin/true&&/work/clients') == yes && $(has_cmd '{primary,backup}') == yes && $(has_cmd '/usr/bin/true;/work/clients') == yes && $(has_cmd '/tools/keep.sh') == yes ]]; check "uninstall keeps compound, brace and keep.sh foreign entries (53ca t2 #8)" $?
+[[ $(has_cmd '{lit}') == no ]]; check "uninstall removes single-quoted literal brace path (managed, 53ca t2 #8 control)" $?
+SETTINGS="$SETTINGS_SAVE10"; export MUSE_SETTINGS="$SETTINGS"
+
 echo "=== $PASS passed, $FAIL failed ==="
 [[ $FAIL -eq 0 ]]

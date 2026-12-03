@@ -85,13 +85,18 @@ MANAGED = {"braind-session-start.sh", "braind-stop-sweep.sh",
 MANAGED_TAIL = ["clients", "muse", "hooks", "scripts"]
 
 def has_active_expansion(command):
-    """True when the RAW command would expand something at execution
-    time — a $ or backtick outside single quotes, or an unquoted
-    glob character (53ca #9). Such a command selects its target
-    when it runs, so it is not the literal path this installer
-    wrote, however its tokenized suffix looks. A single-quoted
-    literal (the shlex.quote form this installer writes from a
-    checkout path containing $ or spaces) stays literal."""
+    """True when the RAW command would expand or combine something
+    at execution time — a $ or backtick outside single quotes, an
+    unquoted glob character (53ca #9), or an unquoted shell
+    operator / brace expansion / control character (53ca t2 #8:
+    shlex.split reads `/usr/bin/true&&/work/...sh` and
+    `/work/{a,b}/...sh` as ONE token each, so the raw character
+    scan is the only place the compound/expanding shape is
+    visible). Such a command is not the literal path this
+    installer wrote, however its tokenized suffix looks. Quoted
+    literals (the shlex.quote form this installer writes from a
+    checkout path containing $ or spaces) stay literal: inside
+    quotes the shell neither operates nor brace-expands."""
     in_single = in_double = False
     i = 0
     while i < len(command):
@@ -113,7 +118,7 @@ def has_active_expansion(command):
                 in_double = True
             elif ch == "\\":
                 i += 1
-            elif ch in "$`*?[":
+            elif ch in "$`*?[&|;()<>{}" or ord(ch) < 32:
                 return True
         i += 1
     return False

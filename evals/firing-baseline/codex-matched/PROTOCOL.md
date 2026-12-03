@@ -34,11 +34,22 @@ only move when in-window sessions keep appending (morning rerun
 2026-11-27: think +4, learn +3, state +4 vs v1.3). (b) SCAN-WIDE counts —
 `top_tool_names`, accumulated by every harness scanner over all parsed
 sessions BEFORE the window filter (`probe.py` toolname counters in each
-`scan_*`); these move whenever new sessions exist anywhere in the scanned
-tree, in or out of window (already in the morning rerun Codex
-`exec_command` 161991 → 162118; by the evening gate, 117 post-window Muse
-sessions with 6435 calls). Scan-wide drift is expected population change,
-not decoder drift. (c) LIVE AUDIT METADATA — `generated_at`, absolute
+`scan_*`); which sessions reach the parser is set by a per-harness
+prefilter, so scan-wide drift is NOT uniform across harnesses (corrected
+2026-12-03, review `codex-20261203-045432-b7f6`). Codex
+(`scan_codex`): a rollout whose timestamped filename
+(`rollout-<date>T<hh>-<mm>-<ss>-<id>.jsonl[.zst]`) falls outside the
+window is skipped BEFORE parsing, so out-of-window Codex sessions with
+recognized names cannot move Codex tool totals at all (only
+unrecognized filenames are parsed window-blind); all 475 Codex rows in
+both retained CSVs carry recognized timestamped names with an identical
+session-id set, so the morning-rerun Codex change (`exec_command`
+161991 → 162118) came from changed contents within the same scanned
+cohort, not new sessions. Muse (`scan_claude`) prefilters only on
+file mtime before the window start and parses post-window sessions, so
+post-window population growth IS a valid explanation there (evening
+gate: 117 post-window Muse sessions with 6435 calls). Scan-wide drift
+is expected population/content change, not decoder drift. (c) LIVE AUDIT METADATA — `generated_at`, absolute
 probe/roster paths, the empty-brain audit catalog and Agy reconciliation
 totals, which describe the machine at rerun time. All later runs use the
 repo copy.

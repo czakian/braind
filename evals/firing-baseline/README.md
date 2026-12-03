@@ -22,9 +22,11 @@ L_proxy 0.6%, Z 0.9%). Drift vs the v1.3 file falls in three classes
 windowed `verb_totals_eligible` from in-window sessions still appending
 (morning rerun 2026-11-27: think +4, learn +3, state +4); scan-wide
 `top_tool_names`, counted over all parsed sessions before the window
-filter, from new sessions anywhere in the scanned tree (morning rerun
-already: Codex `exec_command` 161991 → 162118; evening gate: +117
-post-window Muse sessions, 6435 calls); and live audit metadata
+filter but AFTER each scanner's own prefilter — Codex skips
+out-of-window timestamped filenames before parsing, so its morning
+change (`exec_command` 161991 → 162118) is changed contents within the
+same 475-session cohort, while Claude parses post-window sessions
+(evening gate: +117 post-window Muse sessions, 6435 calls); and live audit metadata
 (`generated_at`, paths, empty-brain catalog, Agy reconciliation). See
 `codex-matched/PROTOCOL.md`.
 

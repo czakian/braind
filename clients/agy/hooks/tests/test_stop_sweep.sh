@@ -504,12 +504,16 @@ REASON_A=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
 MENP="fix the hooks; the plan/braind-hooks brain came up earlier"
 TP_MEN2="$TMPH/tp-men2.jsonl"; mktp "$TP_MEN2" "$MENP"
 run_hook "$(pay_in "$BRAINCWD" "$MENP" "$TP_MEN2")"; expect_allow "bare brain-name mention never authorizes a write"
-run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_ACKPLAN")"; expect_continue "marker never vetoes a confirmed destination (S3 proof shape)"
+# Independent scenarios below reuse a swept fixture transcript, so
+# each carries its own conversationId: the coverage ledger (7778
+# t5 F1) is per-conversation, and one conversation presenting
+# already-swept coverage is the stale-prefix case pinned there.
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_ACKPLAN" | jq -c '.conversationId="conv-s3-marker"')"; expect_continue "marker never vetoes a confirmed destination (S3 proof shape)"
 run_hook "$(pay_in "$TMPH/nonamews" "$BENIGN" "$TP_BENIGN")"; expect_allow "brain.toml without name (no destination) allows"
 P_WS=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$BENIGN" --arg ws "$BRAINCWD" --arg tp "$TP_ACK" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$ws]}')")
-run_hook "$P_WS"; expect_continue "workspacePath under brain.toml scopes in (acked target)"
+run_hook "$(printf '%s' "$P_WS" | jq -c '.conversationId="conv-ws-scope"')"; expect_continue "workspacePath under brain.toml scopes in (acked target)"
 P_NL=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$BENIGN" --arg ws "$NLROOT" --arg tp "$TP_ACK" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$ws]}')")
-run_hook "$P_NL"; expect_continue "workspacePath containing newline preserved as one array element"
+run_hook "$(printf '%s' "$P_NL" | jq -c '.conversationId="conv-ws-nl"')"; expect_continue "workspacePath containing newline preserved as one array element"
 
 # --- Turn-3 (bac1) findings: discussed/quoted/negated/invalid/expired
 # write-target text never authorizes; only a documented unambiguous
@@ -714,14 +718,15 @@ REASON_P=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
 # file through the real hook allows.
 TP_GROW="$TMPH/tp-grow.jsonl"
 python3 - "$STOP" "$TP_GROW" "$BENIGN" > "$TMPH/grow.out" 2>"$TMPH/grow.err" <<'PY'
-import json, os, sys
+import hashlib, json, os, sys
 src = open(sys.argv[1]).read()
 start = src.index("def read_transcript(path):")
-end = src.index("\nrecords = read_transcript(tp)")
+end = src.index("\n_read = read_transcript(tp)")
 MAX = 4 * 1024 * 1024
 def bad_const(x):
     raise ValueError(x)
-g = {"json": json, "os": os, "bad_const": bad_const}
+g = {"json": json, "os": os, "bad_const": bad_const,
+     "hashlib": hashlib}
 exec(src[start:end], g)
 path, benign = sys.argv[2], sys.argv[3]
 line0 = json.dumps({"step_index": 0, "source": "USER_EXPLICIT",
@@ -768,7 +773,7 @@ toml_case(){ # dirname, toml-body, authorized-name, expect(continue|allow), labe
   printf '%s\n' "$2" > "$d/.braind/brain.toml"
   local p="Write target: $3. fix the hooks and note the gotcha"
   local t="$TMPH/tp-toml-$1.jsonl"; mktp "$t" "$p"
-  run_hook "$(pay_in "$d" "$p" "$t")"
+  run_hook "$(pay_in "$d" "$p" "$t" | jq -c --arg c "conv-toml-$1" '.conversationId=$c')"
   if [[ "$4" == continue ]]; then expect_continue "$5"; else expect_allow "$5"; fi
 }
 toml_case v1 'brain = "proj"' proj continue "marker v1 brain=proj parsed; matching authorization continues"
@@ -785,7 +790,7 @@ toml_pair(){ # name, tomlA, tomlB, authorized, expect, label
   printf '%s\n' "$3" > "$b/.braind/brain.toml"
   local p="Write target: $4. fix the hooks and note the gotcha"
   local t="$TMPH/tp-toml2-$1.jsonl"; mktp "$t" "$p"
-  run_hook "$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$p" --arg tp "$t" --arg a "$a" --arg b "$b" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$a,$b]}')")"
+  run_hook "$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$p" --arg tp "$t" --arg a "$a" --arg b "$b" --arg c "conv-toml2-$1" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$a,$b],conversationId:$c}')")"
   if [[ "$5" == continue ]]; then expect_continue "$6"; else expect_allow "$6"; fi
 }
 toml_pair prec 'brain = "primary"
@@ -880,9 +885,9 @@ run_hook_mode 'agy --print x -input-format=json' "$P_BRAIN_BENIGN"; expect_allow
 run_hook_mode 'agy --print x -json-schema {"type":"object"}' "$P_BRAIN_BENIGN"; expect_allow "structured: -json-schema (single dash) allows"
 run_hook_mode 'agy --print x -json-schema={"type":"object"}' "$P_BRAIN_BENIGN"; expect_allow "structured: -json-schema= allows"
 run_hook_mode 'agy --print x --json-schema={"type":"object"}' "$P_BRAIN_BENIGN"; expect_allow "structured: --json-schema= allows"
-run_hook_mode 'agy --print x --output-format text' "$P_BRAIN_BENIGN"; expect_continue "text mode (--output-format text) still continues"
-run_hook_mode 'agy --print x -output-format text' "$P_BRAIN_BENIGN"; expect_continue "text mode (-output-format text) still continues"
-run_hook_mode 'agy' "$P_BRAIN_BENIGN"; expect_continue "interactive argv (no print/format flags) continues"
+run_hook_mode 'agy --print x --output-format text' "$(printf '%s' "$P_BRAIN_BENIGN" | jq -c '.conversationId="conv-text-1"')"; expect_continue "text mode (--output-format text) still continues"
+run_hook_mode 'agy --print x -output-format text' "$(printf '%s' "$P_BRAIN_BENIGN" | jq -c '.conversationId="conv-text-2"')"; expect_continue "text mode (-output-format text) still continues"
+run_hook_mode 'agy' "$(printf '%s' "$P_BRAIN_BENIGN" | jq -c '.conversationId="conv-interactive"')"; expect_continue "interactive argv (no print/format flags) continues"
 OUT=$(printf '%s' "$P_BRAIN_BENIGN" | env -u BRAIND_AGY_CMDLINE BRAIND_HOME="$TMPH/home" bash "$STOP" 2>/dev/null); EC=$?
 expect_allow "no agy ancestor in /proc walk (test shell ancestry) allows (indeterminate)"
 # Inherited BRAIND_AGY_CMDLINE seam is GONE from the shipped path: a
@@ -1176,7 +1181,7 @@ printf 'name = "braind"\n' > "$T5_ONE/.braind/brain.toml"
 T5_ONE_P="Write target: braind. fix the hooks and note the gotcha"
 TP_T5ONE="$TMPH/tp-t5one.jsonl"; mktp "$TP_T5ONE" "$T5_ONE_P"
 SAVED_PP="${PYTHONPATH-}"; export PYTHONPATH="$NOTOML${SAVED_PP:+:$SAVED_PP}"
-run_hook "$(pay_in "$T5_ONE" "$T5_ONE_P" "$TP_T5ONE")"
+run_hook "$(pay_in "$T5_ONE" "$T5_ONE_P" "$TP_T5ONE" | jq -c '.conversationId="conv-t5one"')"
 if [[ -n "$SAVED_PP" ]]; then export PYTHONPATH="$SAVED_PP"; else unset PYTHONPATH; fi
 expect_continue "parser unavailable with a single marker still scopes in (no comparison needed)"
 
@@ -1198,7 +1203,7 @@ expect_allow "newline-only error is non-empty: exact allow"
 P_T5ERRBAD=$(PAY "$(jq -n --arg cwd "$BRAINCWD" --arg lui "$BENIGN" --arg tp "$TP_ACK" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,error:"bad",workspacePaths:[$cwd]}')")
 run_hook "$P_T5ERRBAD"
 expect_allow "error bad on otherwise eligible fixture exact allow"
-run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_ACK")"
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_ACK" | jq -c '.conversationId="conv-nl-control"')"
 expect_continue "eligible control for newline-extraction cases continues"
 
 # --- Turn-6 (bac1) finding 1: a fence opened inside a Markdown
@@ -1265,7 +1270,7 @@ for EV in attachnlwrite:alpha/beta attachnlattached:alpha; do
   [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "newline-malformed ack appended no counter: $EV" $?
 done
 mktp "$TP_T3" "$BENIGN" attachprefix:plan/braind-hooks
-run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3" | jq -c '.conversationId="conv-t6-prefix"')"
 expect_continue "well-formed prefix-covered ack still establishes (turn6 positive control)"
 
 # --- Turn-6 (bac1) finding 4: two path spellings of the SAME marker
@@ -1277,7 +1282,7 @@ printf 'name = "braind"\n' > "$T6_ONE/.braind/brain.toml"
 T6_ONE_P="Write target: braind. fix the hooks and note the gotcha"
 TP_T6ONE="$TMPH/tp-t6one.jsonl"; mktp "$TP_T6ONE" "$T6_ONE_P"
 SAVED_PP="${PYTHONPATH-}"; export PYTHONPATH="$NOTOML${SAVED_PP:+:$SAVED_PP}"
-run_hook "$(PAY "$(jq -n --arg cwd "$T6_ONE" --arg lui "$T6_ONE_P" --arg tp "$TP_T6ONE" --arg ws "$T6_ONE/." '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$ws]}')")"
+run_hook "$(PAY "$(jq -n --arg cwd "$T6_ONE" --arg lui "$T6_ONE_P" --arg tp "$TP_T6ONE" --arg ws "$T6_ONE/." '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$ws],conversationId:"conv-t6one"}')")"
 if [[ -n "$SAVED_PP" ]]; then export PYTHONPATH="$SAVED_PP"; else unset PYTHONPATH; fi
 expect_continue "parser unavailable: cwd and cwd/. reach one marker by identity (no comparison)"
 
@@ -1475,7 +1480,7 @@ AGY_ARGS=(--print x --json-schema "$SCHEMA_MULTI")
 run_hook "$P_BRAIN_BENIGN"
 expect_allow "4484 F3: multiline schema as a separate argv element allows"
 AGY_ARGS=(--print test)
-run_hook "$P_BRAIN_BENIGN"
+run_hook "$(printf '%s' "$P_BRAIN_BENIGN" | jq -c '.conversationId="conv-4484f3-text"')"
 expect_continue "4484 F3: same payload in text mode continues (argv-array control)"
 
 # --- 4484 turn-1 finding 4: qualified format requests and
@@ -2347,7 +2352,7 @@ replay = [recs[i] for i in (0, 1, 2, 3, 4, 1, 2, 5)]
 open(sys.argv[2], "w").write("\n".join(json.dumps(r) for r in moved) + "\n")
 open(sys.argv[3], "w").write("\n".join(json.dumps(r) for r in replay) + "\n")
 PY
-run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778_ORDER")"
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778_ORDER" | jq -c '.conversationId="conv-7778-order"')"
 expect_continue "7778 F1: chronological alpha-then-beta acks continue"
 REASON_7778=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
 [[ "$REASON_7778" == *'"beta"'* && "$REASON_7778" != *'"alpha"'* ]]; check "7778 F1 chronological acks pin beta, not alpha" $?
@@ -3022,6 +3027,228 @@ for PROMPT in "Do not use a single tool." \
   expect_allow "7778 t4 F6 direct instruction stays sticky: $PROMPT"
   [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t4 F6 sticky turn appended no counter: $PROMPT" $?
 done
+
+# --- 7778 turn-5 finding 5: direct no-tools and media-type
+# instructions restrict in every register/form. "Without tools"
+# prohibits exactly like "without using tools", and a media type
+# assigned with "in" assigns exactly like its bare twin.
+for PROMPT in "Respond without tools." \
+              "The response must be in application/json."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "7778 t5 F5 direct instruction restricts: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t5 F5 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "7778 t5 F5 direct instruction stays sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t5 F5 sticky turn appended no counter: $PROMPT" $?
+done
+for PROMPT in "Answer without any tools." \
+              "Reply without tools." \
+              "Respond without a single tool." \
+              "The output must be in text/csv." \
+              "The response must be in application/json format." \
+              "The output format must be in application/json."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "7778 t5 F5 equivalent-form variant restricts: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t5 F5 variant appended no counter: $PROMPT" $?
+done
+mktp "$TP_RESTR" "Summarize the application/json document and note the gotcha." attach:team-notes:OK
+run_hook "$(pay_in "$BRAINCWD" "Summarize the application/json document and note the gotcha." "$TP_RESTR")"
+expect_continue "7778 t5 F5: media type merely mentioned assigns nothing"
+
+# --- 7778 turn-5 finding 4: a partially classified user record
+# never erases a session-wide restriction. Removing source,
+# type, or both from the earlier restricting turn leaves its
+# provenance unestablished, so the transcript cannot corroborate
+# a later declaration it would otherwise defeat.
+TP_7778T5="$TMPH/tp-7778t5.jsonl"
+DECL_T5="Write target: alpha. fix the hooks and note the gotcha"
+for T5DROP in source type both; do
+  mktp "$TP_7778T5" "Do not use any tools in this session." "user:$DECL_T5"
+  python3 - "$TP_7778T5" "$T5DROP" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+if sys.argv[2] in ("source", "both"):
+    del recs[0]["source"]
+if sys.argv[2] in ("type", "both"):
+    del recs[0]["type"]
+open(sys.argv[1], "w").write(
+    "\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$DECL_T5" "$TP_7778T5")"
+  expect_allow "7778 t5 F4: restricting turn with $T5DROP removed never clears its restriction"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t5 F4 $T5DROP case appended no counter" $?
+done
+mktp "$TP_7778T5" "$BENIGN" "user:$DECL_T5"
+run_hook "$(pay_in "$BRAINCWD" "$DECL_T5" "$TP_7778T5")"
+expect_continue "7778 t5 F4 control: classified benign earlier turn lets the declaration stand"
+
+# --- 7778 turn-5 finding 2: a contradictory attach receipt is
+# indeterminate, never eligibility-conferring. Making the beta
+# receipt internally inconsistent with the alpha request must
+# not turn the no-op the consistent beta conflict earns into an
+# authorization for the declared alpha.
+mktp "$TP_7778T5" "$DECL_T5" attach:alpha:OK
+python3 - "$TP_7778T5" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+recs[2]["content"] = recs[2]["content"].replace("alpha", "beta")
+open(sys.argv[1], "w").write(
+    "\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$DECL_T5" "$TP_7778T5")"
+expect_allow "7778 t5 F2: receipt contradicting explicit write=alpha never confers declared alpha"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t5 F2 contradictory receipt appended no counter" $?
+DECL_T5B="Write target: beta. fix the hooks and note the gotcha"
+mktp "$TP_7778T5" "$DECL_T5B" attach:alpha:OK
+python3 - "$TP_7778T5" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+recs[2]["content"] = recs[2]["content"].replace("alpha", "beta")
+open(sys.argv[1], "w").write(
+    "\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$DECL_T5B" "$TP_7778T5")"
+expect_allow "7778 t5 F2: declaration matching the contradictory receipt side still allows"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t5 F2 receipt-side declaration appended no counter" $?
+mktp "$TP_7778T5" "$DECL_T5" attach:alpha:OK
+run_hook "$(pay_in "$BRAINCWD" "$DECL_T5" "$TP_7778T5")"
+expect_continue "7778 t5 F2 control: agreeing declaration and attach receipt continue"
+# Variant: a DONE receipt that omits a requested attachment spec
+# cannot describe the committed attach (the daemon commits every
+# requested spec into the state it returns).
+mktp "$TP_7778T5" "$BENIGN" attach:alpha:OK
+python3 - "$TP_7778T5" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+recs[2]["content"] = "Created At: 2026-11-27T00:00:00Z\n" + json.dumps(
+    {"attached": ["alp/"], "write": "alpha"})
+open(sys.argv[1], "w").write(
+    "\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T5")"
+expect_allow "7778 t5 F2 variant: receipt omitting the requested spec confirms nothing"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t5 F2 variant appended no counter" $?
+
+# --- 7778 turn-5 finding 3: detach semantics remove exactly
+# what the request named. A DONE detach receipt still listing
+# the removed spec cannot describe the requested operation:
+# the daemon removes the attachment before building the receipt,
+# so the pair is contradictory, never a retained destination.
+mktp "$TP_7778T5" "$BENIGN" attach:alpha:OK detach:alpha:OK
+python3 - "$TP_7778T5" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+recs[4]["content"] = "Created At: 2026-11-27T00:00:00Z\n" + json.dumps(
+    {"attached": ["alpha"], "write": "alpha"})
+open(sys.argv[1], "w").write(
+    "\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T5")"
+expect_allow "7778 t5 F3: detach receipt retaining the removed alpha selects no brain"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t5 F3 retained-detach case appended no counter" $?
+mktp "$TP_7778T5" "$DECL_T5" attach:alpha:OK detach:alpha:OK
+python3 - "$TP_7778T5" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+recs[4]["content"] = "Created At: 2026-11-27T00:00:00Z\n" + json.dumps(
+    {"attached": ["alpha"], "write": "alpha"})
+open(sys.argv[1], "w").write(
+    "\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$DECL_T5" "$TP_7778T5")"
+expect_allow "7778 t5 F3: retained detach receipt blocks the declared alpha too"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t5 F3 declared case appended no counter" $?
+# Variant: a detach whose requested specs are malformed could
+# never earn a DONE receipt from the daemon (parse refuses), so
+# the pair is contradictory, not a state report to trust.
+mktp "$TP_7778T5" "$BENIGN" attach:alpha:OK detach:alpha:OK
+python3 - "$TP_7778T5" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+recs[3]["tool_calls"][0]["args"]["Arguments"]["brains"] = [123]
+recs[4]["content"] = "Created At: 2026-11-27T00:00:00Z\n" + json.dumps(
+    {"attached": ["alpha"], "write": "alpha"})
+open(sys.argv[1], "w").write(
+    "\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T5")"
+expect_allow "7778 t5 F3 variant: malformed detach specs with a DONE receipt confirm nothing"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t5 F3 variant appended no counter" $?
+# Control: detaching a DIFFERENT spec legitimately retains alpha.
+mktp "$TP_7778T5" "$BENIGN" attach:alpha:OK
+python3 - "$TP_7778T5" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+done = recs.pop()
+n = done["step_index"]
+recs.append({"step_index": n, "source": "MODEL",
+             "type": "PLANNER_RESPONSE", "status": "DONE", "content": "",
+             "tool_calls": [{"name": "call_mcp_tool", "args": {
+                 "ServerName": "brains", "ToolName": "detach",
+                 "Arguments": {"brains": ["beta"]}}}]})
+recs.append({"step_index": n + 1, "source": "MODEL", "type": "GENERIC",
+             "status": "DONE",
+             "content": "Created At: 2026-11-27T00:00:00Z\n"
+             + json.dumps({"attached": ["alpha"], "write": "alpha"})})
+done["step_index"] = n + 2
+recs.append(done)
+open(sys.argv[1], "w").write(
+    "\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T5")"
+expect_continue "7778 t5 F3 control: detach of beta retaining alpha stays eligible"
+
+# --- 7778 turn-5 finding 1: the truncated half of the paired
+# regression. The same first-turn transcript (prefix ending at
+# the first completed answer) presented AGAIN for a later Stop
+# of the same conversation carries a coverage endpoint the hook
+# already swept: sequence evidence, not duplicate absence,
+# proves the transcript has not advanced to this Stop, so the
+# omitted later turn (a repeat prompt, an intervening session
+# restriction) can never be skipped by supplying the prefix.
+Q_T5="Check the project status."
+mktp "$TP_7778T5" "$Q_T5" attach:alpha:OK
+P_T5F1=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$Q_T5" --arg tp "$TP_7778T5" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$cwd],conversationId:"conv-t5f1"}')")
+CNT_BEFORE=$(cnt_lines)
+run_hook "$P_T5F1"
+expect_continue "7778 t5 F1: genuine first Stop on the first-turn transcript continues"
+[[ "$(cnt_lines)" == $((CNT_BEFORE+1)) ]]; check "7778 t5 F1 first Stop appended one counter" $?
+CNT_BEFORE=$(cnt_lines)
+run_hook "$P_T5F1"
+expect_allow "7778 t5 F1: stale prefix replayed for a later Stop of the same conversation allows"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t5 F1 stale replay appended no counter" $?
+# The same swept coverage at a copied path is still the same
+# coverage: byte identity for this conversation, not the file
+# name it arrived under, is the sequence evidence.
+TP_7778T5_COPY="$TMPH/tp-7778t5-copy.jsonl"
+cp "$TP_7778T5" "$TP_7778T5_COPY"
+P_T5F1C=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$Q_T5" --arg tp "$TP_7778T5_COPY" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$cwd],conversationId:"conv-t5f1"}')")
+CNT_BEFORE=$(cnt_lines)
+run_hook "$P_T5F1C"
+expect_allow "7778 t5 F1: stale prefix copied to a new path still allows"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t5 F1 copied-prefix replay appended no counter" $?
+# Advance control: the transcript grows a genuine second turn
+# (new prompt, fresh governing-turn ack) and the same
+# conversation sweeps again — coverage advanced past the
+# previously swept endpoint.
+Q_T5B="Check the deployment status."
+mktp "$TP_7778T5" "$Q_T5" attach:alpha:OK "user:$Q_T5B" attach:alpha:OK
+P_T5F1B=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$Q_T5B" --arg tp "$TP_7778T5" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$cwd],conversationId:"conv-t5f1"}')")
+run_hook "$P_T5F1B"
+expect_continue "7778 t5 F1 control: advanced transcript for the same conversation continues"
 
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
 # the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442

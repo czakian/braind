@@ -40,7 +40,8 @@
 #      (NaN/Infinity) are rejected as non-JSON.
 #   2. Restriction gate — lastUserInput must be present and must not
 #      forbid tools/writes (contracted "Don't write...", "Do not make
-#      any tool calls", "Do not use any more tools" included), ask
+#      any tool calls", "Do not use any more tools", bare "Respond
+#      without tools." included), ask
 #      read-only, or demand an exact/structured/single-word reply
 #      (muse RESTRICTED set, plus the item-22 K2 "Reply with
 #      only..." and plain/qualified "Return (valid) JSON." forms,
@@ -50,7 +51,8 @@
 #      any phrasing register), any explicit media type assigned
 #      to the response or the output format in either word order
 #      ("The response must be application/json.", "Use
-#      application/json as the output format."), and make-phrased
+#      application/json as the output format."), with or without
+#      "in" ("The response must be in application/json."), and make-phrased
 #      write prohibitions ("Do not make any writes."), and their
 #      plain-register twins ("Do not run any tools.", "Reply as
 #      text/plain.", "The response must be JSON." — 7778 F6) —
@@ -72,7 +74,10 @@
 #      and a resumed/benign follow-up reports only the latest turn.
 #      So the gate corroborates against the transcript's USER_EXPLICIT
 #      turns (parsed structurally, USER_REQUEST unwrapped): ANY
-#      explicit restricted turn is sticky, and the LAST explicit turn
+#      explicit restricted turn is sticky, a partially classified
+#      user record (source/type missing or contradictory, or an
+#      envelope on an unclassified record) is indeterminate and
+#      can never erase that stickiness (7778 t5 F4), and the LAST explicit turn
 #      must equal lastUserInput EXACTLY after unwrapping (indentation
 #      is evidence: a stripped comparison let an indented code
 #      example corroborate a plain declaration — 7778 F2) —
@@ -127,7 +132,19 @@
 #      monotonic in step_index with COMPLETE coverage — indices
 #      must run 0,1,2,... without a gap, so a moved or replayed
 #      older ack pair, or an omitted detach pair, can never
-#      revive its destination (7778 F1, t2 F1) — or a narrow explicit
+#      revive its destination (7778 F1, t2 F1); completeness at
+#      the END is sequence evidence in the counter ledger (7778
+#      t5 F1): every continue records the coverage it swept
+#      (conversation, transcript path, SHA-256 of the validated
+#      bytes) and coverage already swept for this conversation
+#      has not advanced to this Stop — duplicate-prompt absence
+#      in the supplied records detects no omitted tail. A
+#      governing-turn request/receipt contradiction (an attach
+#      receipt disagreeing with its explicit request, a detach
+#      receipt still listing a spec the request removed — the
+#      daemon removes it before replying) is indeterminate to
+#      the final decision, never an absent candidate a
+#      declaration can win by default (7778 t5 F2/F3) — or a narrow explicit
 #      user authorization (a documented "Write target: <brain>"
 #      declaration as its own line/sentence in the GOVERNING
 #      USER_EXPLICIT turn — one complete unquoted declaration:
@@ -199,7 +216,8 @@
 #      survives it), or over the 4 MiB bound, allows.
 #   4. Bounded IO + counter first — input, every jq/date, the gate check
 #      and the $BRAIND_HOME/hooks/counters.jsonl append each run under
-#      `timeout`; the counter append must succeed BEFORE continuing.
+#      `timeout`; the counter append (which also records the swept
+#      transcript coverage, gate 3) must succeed BEFORE continuing.
 #      ANY failure (no jq/python3/timeout, unwritable home, stall) is
 #      the exact allow, exit 0. The hook never talks to the daemon.
 
@@ -304,10 +322,11 @@ wsp=$(printf '%s' "$input" | timeout 3 jq -c '.workspacePaths // []' 2>/dev/null
 # 2+3. Restriction and scope gates (bounded; any failure or uncertainty
 # is an allow).
 command -v python3 >/dev/null 2>&1 || allow
-verdict=$(WSP_JSON="$wsp" timeout 4 python3 - "$cwd" "$lui" "$tp" "$err" 2>/dev/null <<'PY'
-import json, os, re, sys
+verdict=$(WSP_JSON="$wsp" timeout 4 python3 - "$cwd" "$lui" "$tp" "$err" "$conv" 2>/dev/null <<'PY'
+import hashlib, json, os, re, sys
 
 cwd, lui, tp, err = sys.argv[1:5]
+conv = sys.argv[5] if len(sys.argv) > 5 else ""
 try:
     wsp = json.loads(os.environ.get("WSP_JSON", "[]"))
 except ValueError:
@@ -345,6 +364,10 @@ RESTRICTED = re.compile(
     r"|without (calling|using|making|running|executing)"
     r" (a single |any single |any |more |further |single |one "
     r"|a |an )?(tools?|tool calls?)\b"
+    # Bare register of the same prohibition (7778 t5 F5):
+    # "Respond without tools." needs no verb to forbid tools.
+    r"|without (a single |any single |any |more |further |single "
+    r"|one |a |an )?(tools?|tool calls?)\b"
     r"|tool calls? (are )?(forbidden|prohibited|not allowed|disabled)"
     r"|tools? (are )?(forbidden|prohibited|not allowed|disabled)"
     r"|tool (use|usage) (is )?(forbidden|prohibited|not allowed"
@@ -416,9 +439,11 @@ RESTRICTED = re.compile(
     # response must be application/json.", "Use application/json
     # as the output format." A media type merely MENTIONED ("the
     # application/json document") assigns nothing and stays open.
+    # Assigned with "in" too (7778 t5 F5): "The response must
+    # be in application/json." is the bare twin's other register.
     r"|\b(response|output|result|answer|reply) "
     r"(must be|should be|shall be|needs to be|has to be|is|be) "
-    r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
+    r"(in )?(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
     # The same assignment with a NAMED format: "The response
     # must be JSON." plain-register twin of the media-type form
     # above (7778 F6).
@@ -459,7 +484,7 @@ RESTRICTED = re.compile(
     r"[a-z][a-z0-9.+-]* format\b"
     r"|\b(output |response |result )?format "
     r"(must be|should be|shall be|needs to be|has to be|is|to) "
-    r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
+    r"(in )?(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
     # Named-format twin: "Set the output format to JSON.", "The
     # output format must be YAML." (7778 t2 F7). The value is
     # generic (7778 t3 F8): "The output format must be TOML."
@@ -474,7 +499,7 @@ RESTRICTED = re.compile(
     r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*\b"
     r"|\b(media|content)[- ]type "
     r"(must be|should be|shall be|needs to be|has to be|is|to) "
-    r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
+    r"(in )?(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
     r"|(do not|don'?t|never) (make|perform)"
     r" (any |more |further |additional |other )*"
     r"(writes?|changes?|modifications?)\b"
@@ -936,13 +961,16 @@ def read_transcript(path):
         if not isinstance(d, dict):
             return None
         records.append(d)
-    return records or None
+    if not records:
+        return None
+    return records, hashlib.sha256(raw).hexdigest()
 
 
-records = read_transcript(tp)
-if records is None:
+_read = read_transcript(tp)
+if _read is None:
     print("uncorroborated")
     sys.exit(0)
+records, transcript_digest = _read
 # Record identity (7778 F1): supersession is monotonic in
 # step_index. Physical line order alone once let a moved or
 # replayed OLDER ack pair (original indices preserved) pair last
@@ -984,6 +1012,64 @@ if _last.get("source") != "MODEL" \
         or _last.get("tool_calls") not in (None, []):
     print("uncorroborated")
     sys.exit(0)
+# Coverage must be tied to THIS Stop by sequence evidence, not by
+# duplicate absence (7778 t5 F1): a byte-identical valid first-turn
+# transcript and a STALE copy of it presented for a later Stop are
+# indistinguishable from the transcript alone — the omitted turn
+# (a repeated prompt, an intervening session-wide restriction)
+# appears in neither. The hook's own counter ledger is the trusted
+# sequence: every continue records the exact transcript coverage
+# it swept (conversation, path, SHA-256 of the validated bytes).
+# A Stop whose coverage was already swept for this conversation
+# has not advanced past that earlier Stop, so the transcript
+# cannot be shown to reach the current one and is indeterminate.
+# A non-regular counters file (FIFO) is not read here — opening
+# it could block; the counter append below decides that case.
+_home = os.environ.get("BRAIND_HOME") \
+    or os.path.join(os.path.expanduser("~"), ".braind")
+_counters = os.path.join(_home, "hooks", "counters.jsonl")
+if os.path.isfile(_counters):
+    try:
+        with open(_counters, encoding="utf-8") as _f:
+            for _line in _f:
+                try:
+                    _e = json.loads(_line)
+                except ValueError:
+                    continue
+                if isinstance(_e, dict) \
+                        and _e.get("event") == "StopSweep" \
+                        and _e.get("transcript_sha256") \
+                        == transcript_digest \
+                        and (not conv
+                             or _e.get("conversation_id") == conv):
+                    print("uncorroborated")
+                    sys.exit(0)
+    except (OSError, UnicodeDecodeError):
+        print("uncorroborated")
+        sys.exit(0)
+# Partially classified user records are indeterminate BEFORE any
+# explicit turn is selected (7778 t5 F4): a record carrying user
+# input whose source or type is missing (or contradictory) still
+# bears user evidence, and skipping it once erased a session-wide
+# restriction its complete twin enforced — a malformed transcript
+# must never be MORE permissive than its complete counterpart.
+# Classified non-explicit injections (SYSTEM_SDK user input) keep
+# their established handling; a USER_REQUEST envelope opening a
+# record that is not classified user input at all is user evidence
+# with no provenance and takes the same no-op.
+for d in records:
+    _t, _s = d.get("type"), d.get("source")
+    if _s == "USER_EXPLICIT" and _t != "USER_INPUT":
+        print("uncorroborated")
+        sys.exit(0)
+    if _t == "USER_INPUT" and _s not in ("USER_EXPLICIT",
+                                         "SYSTEM_SDK"):
+        print("uncorroborated")
+        sys.exit(0)
+    if _t != "USER_INPUT" and isinstance(d.get("content"), str) \
+            and re.match(r"\s*<USER_REQUEST>", d["content"]):
+        print("uncorroborated")
+        sys.exit(0)
 
 
 def user_request(content):
@@ -1212,29 +1298,35 @@ def spec_covers(spec, name):
     return valid_brain(spec) and spec == name
 
 
+def valid_spec(s):
+    """One attachment specification as the daemon returns it: an
+    exact BrainName or a trailing-slash prefix over one."""
+    return isinstance(s, str) and valid_brain(
+        s[:-1] if s.endswith("/") else s)
+
+
 def ack_write(content):
-    """(found, write) from a MODEL/GENERIC result record: the daemon's
-    attach/detach reply is attachment_json {"attached":[...],
-    "write":...} (plus "agent" on agent-registering attaches) as the
-    result body's single top-level JSON object, any member order.
-    The daemon refuses a write target its final scope does not cover
-    (attach.rs), so an ack whose non-null write is covered by NO
-    returned attachment — or whose attached list carries a malformed
-    spec — is internally contradictory and confirms nothing."""
+    """(found, write, attached) from a MODEL/GENERIC result record:
+    the daemon's attach/detach reply is attachment_json
+    {"attached":[...], "write":...} (plus "agent" on
+    agent-registering attaches) as the result body's single
+    top-level JSON object, any member order. The daemon refuses a
+    write target its final scope does not cover (attach.rs), so an
+    ack whose non-null write is covered by NO returned attachment
+    — or whose attached list carries a malformed spec — is
+    internally contradictory and confirms nothing."""
     obj = result_object(content)
     if obj is None or "write" not in obj:
-        return False, None
+        return False, None, []
     attached = obj.get("attached")
     if not isinstance(attached, list) or any(
-            not isinstance(s, str)
-            or not valid_brain(s[:-1] if s.endswith("/") else s)
-            for s in attached):
-        return False, None
+            not valid_spec(s) for s in attached):
+        return False, None, []
     write = obj["write"]
     if write is not None and not any(
             spec_covers(s, write) for s in attached):
-        return False, None
-    return True, write
+        return False, None, []
+    return True, write, attached
 
 
 def ack_deleted(content):
@@ -1291,7 +1383,7 @@ def state_changing_receipt(d):
     reports a binding move no examined call explains."""
     if d.get("status") != "DONE":
         return False
-    found, _ = ack_write(d.get("content"))
+    found, _, _ = ack_write(d.get("content"))
     return found or ack_deleted(d.get("content")) is not None
 
 
@@ -1381,7 +1473,7 @@ for d in records:
             elif binding == name:
                 binding = None  # daemon clears a deleted write target
             continue
-        found, write = ack_write(d.get("content"))
+        found, write, attached = ack_write(d.get("content"))
         if not found or not (write is None or valid_brain(write)):
             binding_known = False
         else:
@@ -1393,14 +1485,32 @@ for d in records:
             # the explicit request, malformed Arguments, or a
             # malformed requested write confirms nothing.
             # Trusting the receipt alone once swept into beta
-            # on an attach that asked for alpha.
+            # on an attach that asked for alpha. The detach
+            # twin (7778 t5 F3): the daemon removes exactly the
+            # requested specs BEFORE building its receipt
+            # (attach.rs detach), so a DONE receipt still
+            # listing a removed spec cannot describe the
+            # requested operation — the receipt echo never
+            # retains what the request removed.
             targs = tool_arguments(args)
+            req_specs = targs.get("brains") if targs else None
+            specs_ok = isinstance(req_specs, list) and all(
+                valid_spec(s) for s in req_specs)
             if targs is None:
                 binding_known = False
-            elif tool == "attach" and "write" in targs and (
-                    not (targs["write"] is None
-                         or valid_brain(targs["write"]))
-                    or targs["write"] != write):
+            elif tool == "attach" and (
+                    ("write" in targs and (
+                        not (targs["write"] is None
+                             or valid_brain(targs["write"]))
+                        or targs["write"] != write))
+                    or ("brains" in targs and (
+                        not specs_ok
+                        or any(s not in attached
+                               for s in req_specs)))):
+                binding_known = False
+            elif tool == "detach" and (
+                    not specs_ok
+                    or any(s in attached for s in req_specs)):
                 binding_known = False
             else:
                 binding = write
@@ -2918,6 +3028,17 @@ if len(authorized) > 1:
     sys.exit(0)
 auth_target = next(iter(authorized), None)
 
+# An unprovable governing-turn binding is INDETERMINATE, never an
+# absent candidate (7778 t5 F2): a request/receipt contradiction
+# (or any mutator whose committed effect cannot be established)
+# means an actual destination conflicting with the declaration
+# cannot be ruled out. Converting it to "no attach evidence" once
+# let the declaration win by default — making the records more
+# inconsistent turned a no-op into an authorization.
+if not binding_known:
+    print("ambiguous-target")
+    sys.exit(0)
+
 if not (brains_use or brain_cwd):
     print("unscoped")
     sys.exit(0)
@@ -2958,9 +3079,47 @@ rtok=$(( (rlen + 3) / 4 ))
 # 4. Counter first: if escalation IO fails or stalls, do not continue.
 home="${BRAIND_HOME:-$HOME/.braind}"
 timeout 2 mkdir -p "$home/hooks" 2>/dev/null || allow
+# Coverage sequence evidence (7778 t5 F1): the counter line records
+# the exact transcript coverage swept (conversation, path, digest
+# of the file bytes), and the gate refuses coverage already swept
+# for this conversation. Recompute and recheck here, immediately
+# before appending, so the recorded coverage is the file this
+# continue actually stands on.
+tdigest=$(timeout 3 python3 -c '
+import hashlib, sys
+try:
+    with open(sys.argv[1], "rb") as f:
+        raw = f.read(4 * 1024 * 1024 + 1)
+except OSError:
+    sys.exit(1)
+if len(raw) > 4 * 1024 * 1024:
+    sys.exit(1)
+print(hashlib.sha256(raw).hexdigest())
+' "$tp" 2>/dev/null) || allow
+[[ "$tdigest" =~ ^[0-9a-f]{64}$ ]] || allow
+timeout 3 python3 -c '
+import json, os, sys
+path, conv, tp, dig = sys.argv[1:5]
+if not os.path.isfile(path):
+    sys.exit(0)
+try:
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(e, dict) and e.get("event") == "StopSweep" \
+                    and e.get("conversation_id") == conv \
+                    and e.get("transcript_sha256") == dig:
+                sys.exit(1)
+except (OSError, UnicodeDecodeError):
+    sys.exit(1)
+' "$home/hooks/counters.jsonl" "$conv" "$tp" "$tdigest" 2>/dev/null || allow
 ts=$(timeout 2 date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || allow
 line=$(timeout 3 jq -nc --arg ts "$ts" --arg conv "$conv" \
-  '{ts:$ts, event:"StopSweep", conversation_id:$conv}' 2>/dev/null) || allow
+  --arg tp "$tp" --arg dig "$tdigest" \
+  '{ts:$ts, event:"StopSweep", conversation_id:$conv, transcript_path:$tp, transcript_sha256:$dig}' 2>/dev/null) || allow
 [[ -n "$line" ]] || allow
 # The append open happens inside the timed child: a redirection set
 # up by this shell before exec'ing timeout could block forever on a

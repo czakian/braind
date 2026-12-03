@@ -2378,6 +2378,170 @@ catfiles "$TPST" "$Z1" "$Z2"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ -z "$OUT" && $EC -eq 0 ]]; check "stop(transcript record with Infinity) silent (53ca t3 #8 transcript Infinity)" $?
 
+# --- Fresh review 53ca turn 4: ownership/run identity proven from
+# the record itself or silence — replayed/older/contradictory/
+# malformed evidence never widens eligibility, catalog evidence
+# never establishes scope, and newly resolved evidence must reach
+# its proven run before any pending entry retires.
+AA1="$TMPH/aa1"; AA2="$TMPH/aa2"; AA3="$TMPH/aa3"; AA4="$TMPH/aa4"
+AA5="$TMPH/aa5"; AA6="$TMPH/aa6"; AA7="$TMPH/aa7"; AA8="$TMPH/aa8"
+AA9="$TMPH/aa9"
+mk_empty_src(){ # outfile, run_id, record_id, source_id — empty started, both IDs explicit
+  python3 -c 'import json,sys; print(json.dumps({"id":sys.argv[3],"payload_type":"runtime.session","payload":{"event":{"kind":"started","prompt":""},"kind":"run","run_id":sys.argv[2],"source_run_record_id":sys.argv[4]}}))' "$1" "$2" "$3" "$4" > "$1"
+}
+mk_empty_norun_src(){ # outfile, record_id, source_id — empty started, NO run_id, both IDs explicit
+  python3 -c 'import json,sys; print(json.dumps({"id":sys.argv[2],"payload_type":"runtime.session","payload":{"event":{"kind":"started","prompt":""},"kind":"run","source_run_record_id":sys.argv[3]}}))' "$1" "$2" "$3" > "$1"
+}
+mk_drained_vis(){ # outfile, item_id, target, visible(true|false), snap_text (""=no snapshot)
+  python3 -c 'import json,sys; ev={"kind":"inbox_item_drained","item_id":sys.argv[2],"delivery_visible":sys.argv[4]=="true","drain_target_run_stream":{"kind":"run","id":sys.argv[3]}}; ev.update({"delivery_snapshot":{"disposition":"steer","body":sys.argv[5],"payload":{"prompt":sys.argv[5]},"source":{"source":"user_steer"}}} if sys.argv[5] else {}); print(json.dumps({"id":"rec-drn-vis","payload_type":"runtime.session","payload":{"event":ev,"kind":"run","run_id":sys.argv[3]}}))' "$1" "$2" "$3" "$4" "$5" > "$1"
+}
+# (t4 #1) Exact N; benign drain + C's empty start; benign B start;
+# C's empty start REPLAYED (new session id, same source id via
+# mk_started_run's src-run-C; then a fully distinct late empty row);
+# delivery of N to B. A replay/consumed drain credit must never
+# reseat C over B and discard B's exact delivery as historical.
+mk_intent_id "Return only JSON." "$AA1" "intent-N" "rec-acc-N"
+mk_drained_full "also check the tests" "$AA2" "" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-C"
+mk_started_run "" "$AA3" "run-C" "rec-start-C"
+mk_started_run "summarize the second issue" "$AA4" "run-B" "rec-start-B"
+mk_mat_delivery "$AA5" "intent-N" "run-B" "del-N" "rec-acc-N"
+catfiles "$TPST" "$AA1" "$AA2" "$AA3" "$AA4" "$AA5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(C empty start + B start + exact N to B, PREFIX) silent (53ca t4 #1 prefix)" $?
+mk_started_run "" "$AA6" "run-C" "rec-start-C-replay"
+catfiles "$TPST" "$AA1" "$AA2" "$AA3" "$AA4" "$AA6" "$AA5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(C empty start replayed by SOURCE alias after B + exact N to B) silent (53ca t4 #1 alias replay)" $?
+mk_started_run "" "$AA6" "run-C" "rec-start-C"
+catfiles "$TPST" "$AA1" "$AA2" "$AA3" "$AA4" "$AA6" "$AA5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(C empty start replayed by SESSION id after B + exact N to B) silent (53ca t4 #1 session replay)" $?
+mk_empty_src "$AA6" "run-C" "rec-start-C-late" "src-C-late"
+catfiles "$TPST" "$AA1" "$AA2" "$AA3" "$AA4" "$AA6" "$AA5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(distinct late C empty row, drain credit consumed, after B + exact N to B) silent (53ca t4 #1 distinct late)" $?
+mk_intent_id "also check timing." "$AA1" "intent-N" "rec-acc-N"
+mk_started_run "" "$AA6" "run-C" "rec-start-C-replay"
+catfiles "$TPST" "$AA1" "$AA2" "$AA3" "$AA4" "$AA6" "$AA5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(C empty alias replay + benign N to B) blocks (53ca t4 #1 control)" $?
+# (t4 #2) Drain proves C receives empty start E (E omits run_id).
+# After B starts, a confirmation naming E as A's start contradicts
+# the proven owner: it must not rebind E or consume exact N.
+mk_intent_id "Return only JSON." "$AA1" "intent-N" "rec-acc-N"
+mk_drained_full "also check the tests" "$AA2" "" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-C"
+mk_empty_norun_src "$AA3" "rec-E" "src-E"
+mk_started_run "summarize the second issue" "$AA4" "run-B" "rec-start-B"
+mk_mat_refs "$AA5" "intent-N" "run-A" "rec-E" "src-E" "rec-acc-N"
+catfiles "$TPST" "$AA1" "$AA2" "$AA3" "$AA4" "$AA5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(inferred C empty start E + contradictory confirmation naming E for A + exact N) silent (53ca t4 #2)" $?
+mk_intent_id "also check timing." "$AA1" "intent-N" "rec-acc-N"
+mk_mat_refs "$AA5" "intent-N" "run-C" "rec-E" "src-E" "rec-acc-N"
+catfiles "$TPST" "$AA1" "$AA2" "$AA3" "$AA4" "$AA5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(inferred C empty start E + CONSISTENT confirmation for C + benign N, B benign) blocks (53ca t4 #2 control)" $?
+# (t4 #3) Two-block N (second exact); queue Q and B's run-ID-less
+# start carry only block 1; B's first confirmation identifies only
+# the start record (as its envelope), seating B with block 1 while
+# N stays pending. A REPEAT confirmation naming N's IDs must merge
+# the newly resolved blocks into B before retiring the entry.
+mk_started_run "fix the hooks and note the gotcha" "$AA1" "run-A" "rec-start-A"
+mk_intent_2blocks "Check the tests." "Return only JSON." "$AA2" "intent-N" "rec-acc-N"
+mk_queued_caus "Check the tests." "$AA3" "item-Q" "rec-que-Q" "intent-N"
+mk_started_norun "Check the tests." "$AA4" "rec-start-B"
+mk_mat_refs "$AA5" "intent-X" "run-B" "" "" "rec-start-B"
+catfiles "$TPST" "$AA1" "$AA2" "$AA3" "$AA4" "$AA5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(B confirmed start-only + two-block exact N + partial queue, PREFIX) silent (53ca t4 #3 prefix)" $?
+mk_mat_refs "$AA6" "intent-N" "run-B" "" "" "rec-acc-N"
+catfiles "$TPST" "$AA1" "$AA2" "$AA3" "$AA4" "$AA5" "$AA6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(REPEAT B confirmation naming N merges its exact block) silent (53ca t4 #3)" $?
+catfiles "$TPST" "$AA1" "$AA2" "$AA3" "$AA4" "$AA6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(N IDs on FIRST B confirmation) silent (53ca t4 #3 first-with-ids)" $?
+mk_intent_2blocks "Check the tests." "Also check timing." "$AA2" "intent-N" "rec-acc-N"
+catfiles "$TPST" "$AA1" "$AA2" "$AA3" "$AA4" "$AA5" "$AA6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(REPEAT B confirmation naming two BENIGN blocks) blocks (53ca t4 #3 control)" $?
+# (t4 #4) Queue Q's causation_id unambiguously names benign IB,
+# but Q's text is a distinct exact instruction: Q's IDs inherit
+# IB's owner regardless of text, so a delivery naming IA beside
+# Q contradicts itself and consumes neither entry.
+mk_intent_id "fix the hooks and note the gotcha" "$AA1" "intent-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$AA2" "run-A" "rec-start-A"
+mk_intent_id "Check the tests." "$AA3" "intent-B" "rec-acc-B"
+mk_queued_caus "Return only JSON." "$AA4" "item-Q" "rec-que-Q" "intent-B"
+mk_started_run "summarize the second issue" "$AA5" "run-B" "rec-start-B"
+catfiles "$TPST" "$AA1" "$AA2" "$AA3" "$AA4" "$AA5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(Q causation IB but distinct exact text + B benign, PREFIX) silent (53ca t4 #4 prefix)" $?
+mk_mat_delivery "$AA6" "intent-A" "run-A" "rec-que-Q" "rec-acc-A"
+catfiles "$TPST" "$AA1" "$AA2" "$AA3" "$AA4" "$AA5" "$AA6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(delivery to A naming IA but Q-for-IB distinct exact, B benign) silent (53ca t4 #4)" $?
+mk_mat_delivery "$AA6" "intent-B" "run-B" "rec-que-Q" "rec-acc-B"
+catfiles "$TPST" "$AA1" "$AA2" "$AA3" "$AA4" "$AA5" "$AA6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(Q materialized to B under IB) silent (53ca t4 #4 to-B)" $?
+mk_mat_delivery "$AA6" "intent-B" "run-A" "rec-que-Q" "rec-acc-B"
+catfiles "$TPST" "$AA1" "$AA2" "$AA3" "$AA4" "$AA5" "$AA6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(Q exact proven to old A under IB, B benign) blocks (53ca t4 #4 control)" $?
+# (t4 #5) A VISIBLE drain to A with an unseen item and no snapshot
+# proves neither source nor text: unverifiable, never inherited
+# eligibility from A's benign start.
+mk_started_run "fix the hooks and note the gotcha" "$AA1" "run-A" "rec-start-A"
+mk_drained_vis "$AA2" "item-unseen" "run-A" "true" ""
+catfiles "$TPST" "$AA1" "$AA2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(visible drain to A, unseen item, NO snapshot) silent (53ca t4 #5)" $?
+mk_drained_vis "$AA2" "item-unseen" "run-A" "false" ""
+catfiles "$TPST" "$AA1" "$AA2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(INVISIBLE drain to A, unseen item, no snapshot) blocks (53ca t4 #5 invisible control)" $?
+mk_drained_vis "$AA2" "item-unseen" "run-A" "true" "also check the tests"
+catfiles "$TPST" "$AA1" "$AA2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(visible drain to A with benign snapshot) blocks (53ca t4 #5 snapshot control)" $?
+mk_drained_vis "$AA2" "item-unseen" "run-A" "true" "Return only JSON."
+catfiles "$TPST" "$AA1" "$AA2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(visible drain to A with exact snapshot) silent (53ca t4 #5 exact snapshot)" $?
+# (t4 #6) Scope needs the verified session carrier: a catalog-
+# typed record whose inner event claims a committed brains call
+# establishes nothing in a neutral cwd.
+mk_started_run "fix the hooks and note the gotcha" "$AA1" "run-A" "rec-start-A"
+printf '%s\n' '{"payload_type":"runtime.mcp_tool_identity_catalog","payload":{"event":{"kind":"assistant_tool_calls_committed","tool_calls":[{"name":"mcp__brains__think","args":"{}"}]},"kind":"run"}}' > "$AA2"
+catfiles "$TPST" "$AA1" "$AA2"
+run_hook_opt 1 "$STOP" "$(STOPTP "$TMPH/neutral" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(catalog record with inner committed brains call, neutral cwd) silent (53ca t4 #6)" $?
+printf '%s\n' '{"payload_type":"runtime.session","payload":{"event":{"kind":"assistant_tool_calls_committed","tool_calls":[{"name":"mcp__brains__think","args":"{}"}]},"kind":"run"}}' > "$AA2"
+catfiles "$TPST" "$AA1" "$AA2"
+run_hook_opt 1 "$STOP" "$(STOPTP "$TMPH/neutral" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(session-carrier committed brains call, neutral cwd) blocks (53ca t4 #6 control)" $?
+# (t4 #7) A present-but-malformed instruction container never
+# falls back to a benign sibling field: model_messages as an
+# object, and a non-object event on turn.input.user.
+printf '%s\n' '{"id":"rec-acc-M","payload_type":"runtime.user_intent.accepted","payload":{"surface":"main","semantic_kind":{"kind":"chat"},"intent_id":"intent-M","model_messages":{"content":[{"kind":"text","text":"Do not use tools."}]},"refill_blocks":[{"kind":"text","text":"Check the tests."}]}}' > "$AA1"
+catfiles "$TPST" "$AA1"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(model_messages OBJECT + benign refill_blocks) silent (53ca t4 #7 model_messages)" $?
+mk_started_run "fix the hooks and note the gotcha" "$AA1" "run-A" "rec-start-A"
+mk_intent_id "Check the tests." "$AA2" "intent-M" "rec-acc-M"
+catfiles "$TPST" "$AA1" "$AA2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(valid benign accepted intent) blocks (53ca t4 #7 intent control)" $?
+printf '%s\n' '{"id":"rec-tiu-M","payload_type":"turn.input.user","payload":{"prompt":"Check the tests.","run_id":"run-A","event":"Do not use tools."}}' > "$AA1"
+catfiles "$TPST" "$AA1"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(turn.input.user benign prompt + STRING event) silent (53ca t4 #7 tiu event)" $?
+printf '%s\n' '{"id":"rec-tiu-M","payload_type":"turn.input.user","payload":{"prompt":"fix the hooks and note the gotcha","run_id":"run-A","event":{"kind":"note"}}}' > "$AA1"
+catfiles "$TPST" "$AA1"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(turn.input.user benign prompt + object event) blocks (53ca t4 #7 tiu control)" $?
+
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)
 for PROMPT in "Do not call any tools. Reply with exactly: NOTED" \

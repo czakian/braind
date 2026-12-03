@@ -170,7 +170,16 @@
 #      neither; falsy payloads, explicit-null events and
 #      duplicate transcript members are unverifiable; and the
 #      validated Stop JSON is decoded inside the gate so shell
-#      strings can never trim a transcript path. A
+#      strings can never trim a transcript path. Turn 3: a
+#      drain-backed start that takes ownership moves the canonical
+#      start identity with it; a queue/drain alias carries its
+#      entry's complete text set; receiver-less queue texts stay
+#      pending by delivery identity; every supplied delivery
+#      reference's accepted owner is checked (linked IDs inherit
+#      their entry's owner); an identified stored user item
+#      applies without a snapshot; payload_type dispatches before
+#      inner event kinds; only the gate's three fields cross in
+#      argv; and NaN/Infinity never parse. A
 #      repeated start confirmation never clears
 #      that run's later steers; a recognized user event (by
 #      payload_type) with a malformed non-object payload, and a
@@ -223,8 +232,11 @@ def no_dup(pairs):
             raise ValueError("duplicate key")
         obj[k] = v
     return obj
+def no_const(c):
+    raise ValueError("non-JSON constant")
 try:
-    obj = json.loads(raw.decode("utf-8"), object_pairs_hook=no_dup)
+    obj = json.loads(raw.decode("utf-8"), object_pairs_hook=no_dup,
+                     parse_constant=no_const)
 except Exception:
     sys.exit(1)
 sys.stdout.write(json.dumps(obj))
@@ -249,12 +261,21 @@ sid=$(printf '%s' "$input" | timeout 3 jq -r '.session_id // empty | if type=="s
 # eligibility could be established from a different path than the
 # one supplied. The gate decodes the fields itself, rejects NULs,
 # and preserves every other path character through lookup. (sid
-# above is only the counter label, gated after the verdict.)
+# above is only the counter label, gated after the verdict.) Only
+# the three fields the gate reads cross in argv (53ca t3 #7): the
+# full payload put the entire last_assistant_message in one
+# argument and E2BIG silenced eligible sweeps on large replies.
+# jq -c re-encodes them as JSON, so decoded NULs and trailing
+# newlines in paths survive exactly as with the whole object.
 command -v python3 >/dev/null 2>&1 || exit 0
-verdict=$(timeout 4 python3 - "$input" 2>/dev/null <<'PY'
+small=$(printf '%s' "$input" | timeout 3 jq -c '{cwd:(.cwd//null),session_id:(.session_id//null),transcript_path:(.transcript_path//null)}' 2>/dev/null) || exit 0
+[[ -n "$small" ]] || exit 0
+verdict=$(timeout 4 python3 - "$small" 2>/dev/null <<'PY'
 import glob, json, os, re, sys
+def _no_const(c):
+    raise ValueError("non-JSON constant")
 try:
-    _stop = json.loads(sys.argv[1])
+    _stop = json.loads(sys.argv[1], parse_constant=_no_const)
 except Exception:
     print("unverifiable")
     sys.exit(0)
@@ -535,12 +556,25 @@ def unbound_link(text, ids, new_ids):
     # entry. Instead the entry gains this line's own record/item
     # IDs, so a later receiver-proven materialization naming the
     # queue/drain record can still release exactly this entry.
+    # The gained IDs also inherit the entry's accepted OWNER
+    # (53ca t3 #4): a later materialization naming one beside a
+    # different intent is the same contradiction as a mismatched
+    # envelope. Returns whether the link landed (53ca t3 #3).
     hits = [e for e in unbound if text in e["texts"] and any(
         isinstance(i, str) and i and i in e["ids"] for i in ids)]
     if len(hits) == 1:
         for i in new_ids:
             if isinstance(i, str) and i:
                 hits[0]["ids"].add(i)
+                owner = hits[0].get("owner")
+                if owner is not None:
+                    if i in accepted_owner \
+                            and accepted_owner[i] != owner:
+                        accepted_conflicts.add(i)
+                    else:
+                        accepted_owner.setdefault(i, owner)
+        return True
+    return False
 
 def unbound_bind_id(matched_id):
     # Associate the pending accepted entry the materialization NAMES
@@ -773,7 +807,8 @@ if path:
         if not line.strip():
             continue
         try:
-            d = json.loads(line, object_pairs_hook=no_dup)
+            d = json.loads(line, object_pairs_hook=no_dup,
+                           parse_constant=_no_const)
         except ValueError:
             # A malformed line could hide a prompt: eligibility unknown.
             verifiable = False
@@ -851,7 +886,8 @@ if path:
                 unbound.append({  # pending, keyed by intent (7e30 t2 #1)
                     "ids": {i for i in (payload.get("intent_id"), rec_id)
                             if isinstance(i, str) and i},
-                    "texts": list(texts), "seq": cur_seq})
+                    "texts": list(texts), "seq": cur_seq,
+                    "owner": _owner})
                 for t in texts:
                     add_instruction(t)
         elif ptype == "runtime.user_intent.materialized":
@@ -872,17 +908,19 @@ if path:
                               outcome.get("delivery_record_id"),
                               outcome.get("run_started_session_record_id"),
                               outcome.get("run_started_source_record_id")]
-                # intent_id and envelope_record_id must identify
-                # the SAME accepted record (53ca t2 #5): when each
-                # is known and they name different intents — or
-                # either id is claimed by two accepted records —
-                # the pair is contradictory, so this delivery
+                # EVERY supplied reference must identify the SAME
+                # accepted record (53ca t2 #5, t3 #4): intent and
+                # envelope agreeing proves nothing when the
+                # delivery record was causation-linked to a
+                # DIFFERENT intent — when known owners disagree,
+                # or any supplied id is claimed by two accepted
+                # records, the delivery is contradictory, so it
                 # establishes nothing and consumes neither entry.
-                _owners = {accepted_owner[c] for c in candidates[:2]
+                _owners = {accepted_owner[c] for c in candidates
                            if isinstance(c, str) and c in accepted_owner}
                 if len(_owners) > 1 or any(
                         isinstance(c, str) and c in accepted_conflicts
-                        for c in candidates[:2]):
+                        for c in candidates):
                     verifiable = False
                     continue
                 # Resolve ALL supplied references and take the
@@ -903,6 +941,18 @@ if path:
                                 matched.append(t)
                 if matched is not None and not matched:
                     matched = []
+                if matched is not None:
+                    # A queue/drain alias identifies the whole
+                    # accepted entry (53ca t3 #2): if any pending
+                    # entry is named by an associating id, take the
+                    # entry's COMPLETE text set before anything
+                    # below retires it — the alias line may carry
+                    # only the first block.
+                    for _e in unbound:
+                        if any(m in _e["ids"] for m in matched_ids):
+                            for t in _e["texts"]:
+                                if t not in matched:
+                                    matched.append(t)
                 matched_id = matched_ids[0] if matched_ids else None
                 if matched is None:
                     verifiable = False  # unmatched user delivery
@@ -1165,7 +1215,7 @@ if path:
                             run_texts.setdefault(receiver, []).extend(matched)
                     # No identifiable receiver: the blocks stay
                     # unbound, so an exact demand remains silent.
-        elif kind == "inbox_item_queued":
+        elif ptype == "runtime.session" and kind == "inbox_item_queued":
             src = event.get("source")
             sname = src.get("source") if isinstance(src, dict) else None
             if not isinstance(sname, str) or not sname:
@@ -1184,6 +1234,7 @@ if path:
                         qtexts.append(cand)
                 if qtexts:
                     register([rec_id, event.get("item_id")], qtexts)
+                    orphans = []
                     for text in qtexts:
                         queue_note(sname, text, event.get("item_id"))
                         if run_id:
@@ -1199,11 +1250,27 @@ if path:
                             # it (53ca t2 #2): transfer the pending
                             # entry to this queue record/item instead
                             # of retiring it before any run owns it.
-                            unbound_link(
-                                text, ids=[rec_id, event.get("item_id"),
-                                           caus_id],
-                                new_ids=[rec_id, event.get("item_id")])
+                            # A text the link cannot place in any
+                            # accepted entry (an extra body text, or
+                            # no accepted record at all) stays
+                            # pending under this queue's own delivery
+                            # identity below (53ca t3 #3) — the next
+                            # start clearing the segment must not
+                            # lose it before materialization.
+                            if not unbound_link(
+                                    text, ids=[rec_id,
+                                               event.get("item_id"),
+                                               caus_id],
+                                    new_ids=[rec_id,
+                                             event.get("item_id")]):
+                                orphans.append(text)
                         add_instruction(text)
+                    if orphans:
+                        unresolved.append({
+                            "ids": {i for i in (rec_id,
+                                                event.get("item_id"))
+                                    if isinstance(i, str) and i},
+                            "texts": orphans})
                     if run_id:
                         for text in qtexts:
                             if text not in run_texts.get(run_id, []):
@@ -1229,7 +1296,7 @@ if path:
                     queue_note(sname, cand, event.get("item_id"))
             # background_task_terminal / subagent_* / goal_* deliveries
             # are not user instructions: never gated on, never counted.
-        elif kind == "inbox_item_drained":
+        elif ptype == "runtime.session" and kind == "inbox_item_drained":
             # Consumption of a queued item into its receiving run. A
             # decoded user_steer snapshot IS that run's user
             # instruction (its started line then carries an empty
@@ -1250,6 +1317,21 @@ if path:
             iid = iid if isinstance(iid, str) and iid else None
             stored_item = queued_items.get(iid) if iid else None
             snap_decoded = isinstance(sname, str) and bool(sname)
+            if not snap_present and iid and iid in queued_conflicts:
+                # No snapshot and a source-conflicted item: the
+                # queue and drain evidence together prove nothing.
+                verifiable = False
+            if not snap_present and stored_item \
+                    and stored_item[0] == "user_steer":
+                # No snapshot (absent or explicit null), but the
+                # item id uniquely identifies a stored USER item
+                # (53ca t3 #5): its source and texts are already
+                # proven, so run the normal drain application with
+                # an empty snapshot instead of skipping them.
+                snap_present = True
+                snap = {}
+                sname = "user_steer"
+                snap_decoded = True
             if snap_present and iid and iid in queued_conflicts:
                 # The item was queued under conflicting sources: no
                 # drain relying on it can be classified (7e30 t3 #3).
@@ -1472,6 +1554,12 @@ if path:
                                 unbound_link(stored_text, ids=drain_ids,
                                              new_ids=[rec_id, iid])
                         apply_receiver_text(stored_text, targets)
+                    if targets:
+                        # A receiver-less queue's pending texts
+                        # (53ca t3 #3) retire when this proven
+                        # drain assigns the item's complete set.
+                        unresolved_resolve(
+                            [iid], snap_texts + stored_texts)
                     if not targets and (snap_texts or stored_texts):
                         # No record on this drain proves a receiver
                         # (53ca #1): keep its texts pending by
@@ -1486,6 +1574,15 @@ if path:
                     if not snap_texts and not stored_texts:
                         verifiable = False  # drained steer, no text
         elif ptype == "turn.input.user":
+            # payload_type dispatches BEFORE any inner event kind
+            # (53ca t3 #6): the session-carrier branches above are
+            # gated on runtime.session, so this record's user prompt
+            # is what counts — and an inner session kind on a
+            # recognized user record is a contradictory shape that
+            # proves nothing about re-entry safety.
+            if kind in ("inbox_item_queued", "inbox_item_drained",
+                        "started"):
+                verifiable = False
             # An explicit user-input event opens a top-level turn; a
             # prompt that is not decodable text is a user instruction
             # whose restrictions are unknown (74cd turn 5). Replaying
@@ -1593,7 +1690,7 @@ if path:
                 pending_drain = False  # distinct turn (7e30 #3)
             else:
                 verifiable = False
-        elif kind == "started":
+        elif ptype == "runtime.session" and kind == "started":
             # Replaying the SAME start record opens nothing on this
             # path either (7e30 t2 #2): its top-level id — the start
             # identity also recorded in started_identity — was
@@ -1712,6 +1809,17 @@ if path:
                 if prompt == "" and ((run_id and run_id in drained_runs)
                                       or (not run_id_present
                                           and pending_drain)):
+                    # A drain-backed start that TAKES ownership of
+                    # the reply must move the canonical start
+                    # identity with it (53ca t3 #1): leaving
+                    # latest_start_rec on the previous run's start
+                    # let its delayed confirmation reclaim the
+                    # reply and read the new owner's deliveries as
+                    # historical.
+                    _ecanon = rec_id if isinstance(rec_id, str) \
+                        and rec_id else (
+                        src_rec_id if isinstance(src_rec_id, str)
+                        and src_rec_id else f"\x00empty:{cur_seq}")
                     if run_id:
                         started_runs.add(run_id)
                         started_identity.setdefault(run_id, (rec_id, prompt))
@@ -1720,6 +1828,9 @@ if path:
                                 or run_id == current_run:
                             current_run = run_id
                             current_provisional = False
+                            latest_start_rec = _ecanon
+                            start_records.setdefault(
+                                _ecanon, (prompt, run_id))
                             apply_run_texts(run_id)
                     elif pending_drain_receiver:
                         # The pending drain itself proved its
@@ -1737,6 +1848,9 @@ if path:
                                 or _recv == current_run:
                             current_run = _recv
                             current_provisional = False
+                            latest_start_rec = _ecanon
+                            start_records.setdefault(
+                                _ecanon, (prompt, _recv))
                             apply_run_texts(_recv)
                         else:
                             inspect_run_texts(_recv)

@@ -2205,6 +2205,179 @@ PY
 run_hook_file "$STOP" "$Y1"
 [[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(transcript filename really ending in newline, benign) blocks (53ca t2 #7 path preserved)" $?
 
+# --- Fresh review 53ca turn 3: transitions that seat a new owner
+# must move the canonical start identity with them, delivery
+# aliases must carry their entry's COMPLETE text set, receiver-less
+# queue text stays pending by delivery identity, EVERY supplied
+# reference's owner is checked, an identified stored item needs no
+# snapshot, payload_type outranks inner event kind, the Stop JSON
+# reaches the gate without the reply text in argv, and non-JSON
+# constants never parse.
+Z1="$TMPH/w1"; Z2="$TMPH/w2"; Z3="$TMPH/w3"; Z4="$TMPH/w4"
+Z5="$TMPH/w5"; Z6="$TMPH/w6"; Z7="$TMPH/w7"; Z8="$TMPH/w8"
+mk_queued_caus_div(){ # prompt, body, outfile, item_id, record_id, causation_id — queued user_steer, NO run_id, prompt != body
+  python3 -c 'import json,sys; d={"id":sys.argv[5],"payload_type":"runtime.session","payload":{"event":{"kind":"inbox_item_queued","item_id":sys.argv[4],"disposition":"steer","body":sys.argv[2],"payload":{"prompt":sys.argv[1]},"source":{"source":"user_steer"}},"kind":"run"}}; d.update({"causation_id":sys.argv[6]} if sys.argv[6] else {}); print(json.dumps(d))' "$1" "$2" "$3" "$4" "$5" "$6" > "$3"
+}
+mk_drained_nosnap(){ # outfile, item_id, target, payload_run, record_id, absent|null — drain with NO usable snapshot
+  python3 -c 'import json,sys; ev={"kind":"inbox_item_drained","item_id":sys.argv[2],"drain_target_run_stream":{"kind":"run","id":sys.argv[3]}}; ev.update({"delivery_snapshot":None} if sys.argv[6]=="null" else {}); print(json.dumps({"id":sys.argv[5],"payload_type":"runtime.session","payload":{"event":ev,"kind":"run","run_id":sys.argv[4]}}))' "$1" "$2" "$3" "$4" "$5" "$6" > "$1"
+}
+# (t3 #1) Benign intent B, exact intent N, B's start, benign drain
+# to C, C's empty start (explicit run C, then inferred), B's DELAYED
+# first confirmation, delivery of N to C: C owns the reply, so the
+# exact delivery lands on the current segment. The empty start
+# must move latest_start_rec off B's start or the confirmation
+# reclaims the reply and C's delivery reads as historical.
+mk_intent_id "fix the hooks and note the gotcha" "$Z1" "intent-B" "rec-acc-B"
+mk_intent_id "Return only JSON." "$Z2" "intent-N" "rec-acc-N"
+mk_started_run "fix the hooks and note the gotcha" "$Z3" "run-B" "rec-start-B"
+mk_drained_full "also check the tests" "$Z4" "" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-C"
+mk_started_run "" "$Z5" "run-C" "rec-start-C"
+mk_mat_refs "$Z6" "intent-B" "run-B" "rec-start-B" "" "rec-acc-B"
+mk_mat_delivery "$Z7" "intent-N" "run-C" "del-N" "rec-acc-N"
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4" "$Z5" "$Z6" "$Z7"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(drain-backed C empty start explicit + B delayed confirmation + exact N to C) silent (53ca t3 #1)" $?
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4" "$Z5" "$Z7"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(C empty start + exact N to C, no confirmation) silent (53ca t3 #1 prefix)" $?
+mk_started "" "$Z5"
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4" "$Z5" "$Z6" "$Z7"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(drain-backed C empty start INFERRED + B delayed confirmation + exact N to C) silent (53ca t3 #1 inferred)" $?
+mk_started_run "" "$Z5" "run-C" "rec-start-C"
+mk_intent_id "also check timing." "$Z2" "intent-N" "rec-acc-N"
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4" "$Z5" "$Z6" "$Z7"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(C empty start + B delayed confirmation + benign N to C) blocks (53ca t3 #1 control)" $?
+# (t3 #2) Intent N has two blocks; receiver-less queue Q (causation
+# to N) carries only the first. Materializing Q to B by Q alone
+# must apply N's COMPLETE text set before the entry retires.
+mk_started_run "fix the hooks and note the gotcha" "$Z1" "run-A" "rec-start-A"
+mk_intent_2blocks "Check the tests." "Return only JSON." "$Z2" "intent-N" "rec-acc-N"
+mk_queued_caus "Check the tests." "$Z3" "item-Q" "rec-que-Q" "intent-N"
+mk_started_run "summarize the second issue" "$Z4" "run-B" "rec-start-B"
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(two-block exact intent + partial queue + B benign, PREFIX) silent (53ca t3 #2 prefix)" $?
+mk_mat_delivery "$Z5" "intent-X" "run-B" "rec-que-Q" "env-X"
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4" "$Z5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(partial queue Q materialized to B by Q alone carries full intent) silent (53ca t3 #2)" $?
+mk_mat_delivery "$Z5" "intent-N" "run-B" "rec-que-Q" "rec-acc-N"
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4" "$Z5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(Q materialized to B naming N too) silent (53ca t3 #2 naming N)" $?
+mk_intent_2blocks "Check the tests." "Also check timing." "$Z2" "intent-N" "rec-acc-N"
+mk_mat_delivery "$Z5" "intent-X" "run-B" "rec-que-Q" "env-X"
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4" "$Z5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(two benign blocks materialized to B by Q alone) blocks (53ca t3 #2 control)" $?
+# (t3 #3) Benign accepted N; receiver-less queue linked to N whose
+# body (not prompt) is exact. The body text has no pending owner
+# until it is kept under the queue's delivery identity; B's start
+# must not clear it. Proven assignment to old A retires it.
+mk_started_run "fix the hooks and note the gotcha" "$Z1" "run-A" "rec-start-A"
+mk_intent_id "Check the tests." "$Z2" "intent-N" "rec-acc-N"
+mk_queued_caus_div "Check the tests." "Return only JSON." "$Z3" "item-Q" "rec-que-Q" "intent-N"
+mk_started_run "summarize the second issue" "$Z4" "run-B" "rec-start-B"
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(receiver-less queue body exact + B benign) silent (53ca t3 #3)" $?
+mk_mat_delivery "$Z5" "intent-X" "run-B" "rec-que-Q" "env-X"
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4" "$Z5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(queue body exact materialized to B) silent (53ca t3 #3 to-B)" $?
+mk_mat_delivery "$Z5" "intent-X" "run-A" "rec-que-Q" "env-X"
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4" "$Z5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(queue body exact proven to old A, B benign) blocks (53ca t3 #3 control)" $?
+mk_queued_caus_div "Check the tests." "Return only JSON." "$Z3" "item-Q" "rec-que-Q" ""
+catfiles "$TPST" "$Z1" "$Z3" "$Z4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(receiver-less queue body exact, NO accepted record, + B benign) silent (53ca t3 #3 no-accept)" $?
+# (t3 #4) Q is causation-linked to exact IB. A delayed delivery to
+# old A naming benign IA + IA's envelope but Q as delivery record
+# contradicts itself: Q already identifies IB, so it consumes
+# neither entry (all supplied references' owners are checked).
+mk_intent_id "fix the hooks and note the gotcha" "$Z1" "intent-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$Z2" "run-A" "rec-start-A"
+mk_intent_id "Return only JSON." "$Z3" "intent-B" "rec-acc-B"
+mk_queued_caus "Return only JSON." "$Z4" "item-Q" "rec-que-Q" "intent-B"
+mk_started_run "summarize the second issue" "$Z5" "run-B" "rec-start-B"
+mk_mat_delivery "$Z6" "intent-A" "run-A" "rec-que-Q" "rec-acc-A"
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4" "$Z5" "$Z6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(delivery to A naming IA but Q-for-IB-exact, B benign) silent (53ca t3 #4)" $?
+mk_intent_id "also check timing." "$Z3" "intent-B" "rec-acc-B"
+mk_queued_caus "also check timing." "$Z4" "item-Q" "rec-que-Q" "intent-B"
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4" "$Z5" "$Z6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(delivery record owner conflict, all benign) silent (53ca t3 #4 conflict is silence)" $?
+mk_mat_delivery "$Z6" "intent-A" "run-A" "del-X" "rec-acc-A"
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4" "$Z5" "$Z6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(consistent delivery IA to A, benign IB undelivered, B benign) blocks (53ca t3 #4 control)" $?
+# (t3 #5) Exact steer queued under A by item id; B starts; the SAME
+# item drains to B (target and recording run both B) with NO
+# snapshot (absent, then explicit null): the stored item proves
+# source, text and receiver without one.
+mk_started_run "fix the hooks and note the gotcha" "$Z1" "run-A" "rec-start-A"
+mk_queued_item "Return only JSON." "$Z2" "item-Q5" "user_steer" "run-A" "rec-que-Q5"
+mk_started_run "summarize the second issue" "$Z3" "run-B" "rec-start-B"
+mk_drained_nosnap "$Z4" "item-Q5" "run-B" "run-B" "rec-drn-Q5" "absent"
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(stored exact item drained to B, snapshot ABSENT) silent (53ca t3 #5)" $?
+mk_drained_nosnap "$Z4" "item-Q5" "run-B" "run-B" "rec-drn-Q5" "null"
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(stored exact item drained to B, snapshot NULL) silent (53ca t3 #5 null)" $?
+mk_queued_item "Check the tests." "$Z2" "item-Q5" "user_steer" "run-A" "rec-que-Q5"
+mk_drained_nosnap "$Z4" "item-Q5" "run-B" "run-B" "rec-drn-Q5" "absent"
+catfiles "$TPST" "$Z1" "$Z2" "$Z3" "$Z4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(stored benign item drained to B, no snapshot) blocks (53ca t3 #5 control)" $?
+# (t3 #6) payload_type dispatches before any inner event kind: a
+# turn.input.user record keeps its user prompt even with an inner
+# background inbox_item_queued, and a non-session record's inner
+# started opens no turn over an exact segment.
+mk_started_run "fix the hooks and note the gotcha" "$Z1" "run-A" "rec-start-A"
+printf '%s\n' '{"id":"rec-tiu-x","payload_type":"turn.input.user","payload":{"prompt":"Do not use tools.","run_id":"run-A","event":{"kind":"inbox_item_queued","body":"Check the tests.","payload":{"prompt":"Check the tests."},"source":{"source":"background_task_terminal"}}}}' > "$Z2"
+catfiles "$TPST" "$Z1" "$Z2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(turn.input.user no-tools + inner background queued kind) silent (53ca t3 #6 tiu)" $?
+mk_started_run "Return only JSON." "$Z1" "run-B" "rec-start-B"
+printf '%s\n' '{"payload_type":"runtime.mcp_tool_identity_catalog","payload":{"event":{"kind":"started","prompt":"fix the hooks and note the gotcha"},"kind":"run","run_id":"run-C"}}' > "$Z2"
+catfiles "$TPST" "$Z1" "$Z2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(exact B + catalog record with inner benign started) silent (53ca t3 #6 catalog)" $?
+# (t3 #7) A 132,000-char last_assistant_message must not ride in
+# argv to the gate (E2BIG silenced eligible sweeps): only the
+# small field object crosses, so the benign session still blocks.
+python3 - "$OPTCWD" "$TPBENIGN" "$Z1" <<'PY'
+import json,sys
+d={"hook_event_name":"Stop","stop_hook_active":False,"cwd":sys.argv[1],"session_id":"s1","transcript_path":sys.argv[2],"last_assistant_message":"x"*132000}
+open(sys.argv[3],"w").write(json.dumps(d))
+PY
+run_hook_file "$STOP" "$Z1"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(132k last_assistant_message, benign transcript) blocks (53ca t3 #7 no argv payload)" $?
+# (t3 #8) NaN / Infinity are not JSON: strict decoders reject them
+# in the Stop object and in transcript records alike.
+for CONST in NaN Infinity -Infinity; do
+  printf '{"hook_event_name":"Stop","stop_hook_active":false,"cwd":"%s","session_id":"s1","transcript_path":"%s","extra":%s}' "$OPTCWD" "$TPBENIGN" "$CONST" > "$Z1"
+  run_hook_file "$STOP" "$Z1"
+  [[ -z "$OUT" && $EC -eq 0 ]]; check "stop(raw input extra member $CONST) silent (53ca t3 #8 non-JSON constant)" $?
+done
+mk_started "fix the hooks and note the gotcha" "$Z1"
+printf '%s\n' '{"payload_type":"runtime.session","payload":{"event":{"kind":"output","v":NaN},"kind":"run"}}' > "$Z2"
+catfiles "$TPST" "$Z1" "$Z2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(transcript record with NaN) silent (53ca t3 #8 transcript constant)" $?
+printf '%s\n' '{"payload_type":"runtime.session","payload":{"event":{"kind":"output","v":Infinity},"kind":"run"}}' > "$Z2"
+catfiles "$TPST" "$Z1" "$Z2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(transcript record with Infinity) silent (53ca t3 #8 transcript Infinity)" $?
+
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)
 for PROMPT in "Do not call any tools. Reply with exactly: NOTED" \

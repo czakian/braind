@@ -1385,6 +1385,18 @@ pub async fn unresolved_published_intents(
 ) -> Result<Vec<String>> {
     let mut unresolved = Vec::new();
     for (version_id, _entity_id) in partition.pending_writes()? {
+        // A durable delivery receipt is terminal (64a6 F3): the
+        // outbox insert precedes the intent/obligation cleanup
+        // in its transaction, so a cleanup fault can leave a
+        // stamped intent standing BESIDE a delivered, receipted
+        // outbox row. That completion needs no recovery, so it
+        // must not block closeout while the cleanup faults.
+        if partition
+            .bus()
+            .has_published_receipt(&crate::bus::source_event_id_for_version(&version_id))?
+        {
+            continue;
+        }
         let Some(meta) = knowledge.get_version_meta(&version_id).await? else {
             continue;
         };
@@ -1817,6 +1829,67 @@ mod tests {
         assert!(
             p.pending_writes().unwrap().is_empty(),
             "intent clears only after the emit lands"
+        );
+    }
+
+    // (64a6 turn-1 F3) the pending_emissions DELETE faults AFTER
+    // the outbox insert landed in the same transaction: the
+    // publication stands, the stamped intent and obligation
+    // survive, and the outbox row is deliverable. Once delivery
+    // is durably receipted (published_event_id), the surviving
+    // intent is NOT unresolved — a delivered completion is
+    // terminal for closeout even while the cleanup fault stays
+    // active. Without the receipt it stays unresolved.
+    #[tokio::test]
+    async fn delivered_completion_is_terminal_despite_cleanup_fault() {
+        use crate::bus::source_event_id_for_version;
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        {
+            let conn = p.conn();
+            conn.execute_batch(
+                "CREATE TRIGGER kill_marker_delete BEFORE DELETE ON pending_emissions \
+                 BEGIN SELECT RAISE(ABORT, 'marker cleanup fault'); END;",
+            )
+            .unwrap();
+        }
+        publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+        // The outbox insert preceded the faulted DELETE: the row
+        // landed, the intent was kept.
+        let rows = p.bus().drain_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1, "the outbox row landed: {rows:?}");
+        assert_eq!(
+            p.pending_writes().unwrap().len(),
+            1,
+            "the stamped intent survives the cleanup fault"
+        );
+        // No delivery evidence yet: still unresolved, fault or not.
+        assert_eq!(
+            unresolved_published_intents(&p, &k).await.unwrap(),
+            vec!["v1".to_string()],
+            "a tagged publication with no delivery receipt stays unresolved"
+        );
+        // Delivery lands and is durably receipted.
+        let sid = source_event_id_for_version("v1");
+        assert!(p
+            .bus()
+            .mark_published(&sid, &source_event_id_for_version("delivery-v1"))
+            .unwrap());
+        assert_eq!(p.bus().outbox_backlog().unwrap().0, 0);
+        // Reconciliation under the still-active fault keeps the
+        // intent — and the delivered completion is terminal.
+        reconcile_pending_writes(&p, &k).await.unwrap();
+        assert_eq!(
+            p.pending_writes().unwrap().len(),
+            1,
+            "the cleanup fault still holds the intent"
+        );
+        assert_eq!(
+            unresolved_published_intents(&p, &k).await.unwrap(),
+            Vec::<String>::new(),
+            "a delivered completion must not block closeout over a cleanup fault"
         );
     }
 

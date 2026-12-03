@@ -22,6 +22,112 @@ use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 use crate::config::Config;
 use crate::projection::{ProjectionDirty, Projector};
 
+#[cfg(test)]
+type AfterClassifyPause = std::collections::BTreeMap<
+    String,
+    (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ),
+>;
+
+#[cfg(test)]
+static AFTER_CLASSIFY_PAUSE: std::sync::Mutex<AfterClassifyPause> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Install a one-shot pause for one brain's next `delete_brain`,
+/// fired after its on-disk kind is classified and before the
+/// open map's write guard is taken (64a6 F2); keyed BY BRAIN
+/// NAME so parallel tests deleting other brains cannot
+/// interfere. Returns (fires once paused, release to resume).
+#[cfg(test)]
+fn install_after_classify_pause(
+    brain: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let prior = AFTER_CLASSIFY_PAUSE
+        .lock()
+        .unwrap()
+        .insert(brain.to_string(), (paused_tx, resume_rx));
+    assert!(
+        prior.is_none(),
+        "an after-classify pause is already installed for {brain}"
+    );
+    (paused_rx, resume_tx)
+}
+
+/// One-shot test seam: pause one named brain's delete between
+/// classification and the open-map write guard, so a test can
+/// retire and RECREATE the partition in between (64a6 F2).
+#[cfg(test)]
+async fn run_after_classify_pause(brain: &BrainName) {
+    let pair = AFTER_CLASSIFY_PAUSE
+        .lock()
+        .unwrap()
+        .remove(&brain.to_string());
+    if let Some((paused, resume)) = pair {
+        let _ = paused.send(());
+        let _ = resume.await;
+    }
+}
+
+/// One on-disk partition classification for the delete gate
+/// (64a6 F1/F2): the proven kind, the file-bound identity the
+/// kind decision belongs to, and the preserved failure when a
+/// partition open or its kind keys could not be read.
+struct DiskPartition {
+    kind: Option<PartitionKind>,
+    identity: Option<String>,
+    open_error: Option<String>,
+    broken_kind: Option<String>,
+}
+
+impl DiskPartition {
+    /// The refusal this classification imposes on a delete, if
+    /// any: broken kind keys, or a proven bundle/space whose
+    /// partition cannot be opened for its closeout gate. A
+    /// proven-plain partition (even under an open failure) and
+    /// a foreign file impose none.
+    fn refusal(&self, name: &BrainName) -> Option<StoreError> {
+        if let Some(broken) = &self.broken_kind {
+            return Some(StoreError::CloseoutRefused {
+                brain: name.to_string(),
+                detail: format!("partition kind cannot be established: {broken}"),
+            });
+        }
+        if let (Some(err), Some(kind)) = (&self.open_error, &self.kind) {
+            if *kind != PartitionKind::Plain {
+                return Some(StoreError::CloseoutRefused {
+                    brain: name.to_string(),
+                    detail: format!(
+                        "partition kind is {kind:?} but the partition cannot be opened \
+                         for closeout: {err}"
+                    ),
+                });
+            }
+        }
+        None
+    }
+
+    /// Whether `other` still describes the SAME partition file
+    /// this classification was taken from: same proven kind,
+    /// and no identity change where an identity was bound.
+    fn same_partition(&self, other: &DiskPartition) -> bool {
+        if self.kind != other.kind {
+            return false;
+        }
+        match (&self.identity, &other.identity) {
+            (Some(a), Some(b)) => a == b,
+            (Some(_), None) => false,
+            _ => true,
+        }
+    }
+}
+
 /// One open brain: the shared handles plus the per-brain write mutex —
 /// writer exclusion is in-process because the daemon is the only writer
 /// on the host (§2).
@@ -809,16 +915,66 @@ impl AppState {
     /// directory itself is removed only once it is empty.
     /// The on-disk space/bundle kind of `name` (D3 gate input),
     /// read through a plain partition open like the catalog scan.
-    /// `None` = unreadable (corrupt, foreign, broken kind keys):
-    /// such a partition deletes exactly as it did before D3, when
-    /// delete never opened anything — the gate applies only to a
-    /// partition PROVEN bundle- or space-kind.
-    fn partition_kind_on_disk(&self, name: &BrainName) -> Option<PartitionKind> {
+    /// `None` = no manifest evidence at all (a foreign file at
+    /// the partition path): such a file deletes exactly as it
+    /// did before D3, when delete never opened anything.
+    ///
+    /// A failed partition OPEN never degrades to `None` when
+    /// the kind keys are still readable (64a6 F1): the open can
+    /// fail on a recoverable write (the v9→v10 manifest stamp
+    /// faults and the upgrade rolls back) while the bundle kind
+    /// and its unpublished outbox rows survive intact, and the
+    /// old open-error→`None` fold deleted straight past the
+    /// closeout gate. The classification therefore preserves
+    /// the open error and falls back to a READ-ONLY manifest
+    /// lookup (`brain_store::bus::read_only_partition_kind`):
+    /// a proven-plain partition still deletes as before, a
+    /// proven bundle/space refuses in `delete_brain`, and
+    /// present-but-broken kind keys refuse as unestablishable.
+    /// The classification also binds the partition's file
+    /// identity (`bus_source_id`, 64a6 F2) so the unlink can
+    /// verify it still acts on the partition it classified.
+    fn classify_partition_on_disk(&self, name: &BrainName) -> DiskPartition {
         let dir = self.home.brain_dir(name);
-        Partition::open_in(&self.home.brains_dir(), &dir)
-            .ok()?
-            .partition_kind()
-            .ok()
+        match Partition::open_in(&self.home.brains_dir(), &dir) {
+            Ok(p) => match p.partition_kind() {
+                Ok(kind) => DiskPartition {
+                    kind: Some(kind),
+                    identity: p.bus_source_id().ok(),
+                    open_error: None,
+                    broken_kind: None,
+                },
+                Err(e) => DiskPartition {
+                    kind: None,
+                    identity: p.bus_source_id().ok(),
+                    open_error: None,
+                    broken_kind: Some(e.to_string()),
+                },
+            },
+            Err(e) => {
+                let open_error = Some(e.to_string());
+                match brain_store::bus::read_only_partition_kind(&dir.join(STATE_DB)) {
+                    Some((Ok(kind), identity)) => DiskPartition {
+                        kind: Some(kind),
+                        identity,
+                        open_error,
+                        broken_kind: None,
+                    },
+                    Some((Err(broken), identity)) => DiskPartition {
+                        kind: None,
+                        identity,
+                        open_error,
+                        broken_kind: Some(broken),
+                    },
+                    None => DiskPartition {
+                        kind: None,
+                        identity: None,
+                        open_error,
+                        broken_kind: None,
+                    },
+                }
+            }
+        }
     }
 
     /// Every bundle whose manifest `bundle_space` names `space`
@@ -875,7 +1031,17 @@ impl AppState {
         // or whose space will not, refuses here with every session
         // untouched — the append target must be proven before the
         // gate can promise the closeout record lands.
-        let kind = self.partition_kind_on_disk(name);
+        let classified = self.classify_partition_on_disk(name);
+        #[cfg(test)]
+        run_after_classify_pause(name).await;
+        // A failed open never bypasses the gate (64a6 F1): a
+        // proven bundle/space that cannot be opened, or kind
+        // keys too broken to establish a kind, refuses here
+        // with every store intact.
+        if let Some(err) = classified.refusal(name) {
+            return Err(err);
+        }
+        let kind = classified.kind.clone();
         let mut bundle_handles: Option<(Arc<OpenBrain>, Arc<OpenBrain>)> = None;
         let mut unresolved: Vec<String> = Vec::new();
         let mut _bundle_write: Option<OwnedMutexGuard<()>> = None;
@@ -940,6 +1106,30 @@ impl AppState {
         // In-flight operations on already-shared Arc handles fail benignly
         // (POSIX keeps their open fds valid until dropped).
         let mut open = self.open.write().await;
+        // Bind the decision to the partition it was made for
+        // (64a6 F2): classification happened BEFORE this write
+        // guard, so the partition at this path may since have
+        // been retired and REPLACED under the same name (an
+        // overlapping delete + recreate). Re-classify under the
+        // guard, before any decision or mutation: a changed
+        // kind or file identity means this delete is stale and
+        // refuses, leaving the replacement — and any completion
+        // it owes — intact for its own delete to gate.
+        if !dir.join(STATE_DB).is_file() {
+            return Err(StoreError::BrainNotFound(name.to_string()));
+        }
+        let reclassified = self.classify_partition_on_disk(name);
+        if let Some(err) = reclassified.refusal(name) {
+            return Err(err);
+        }
+        if !classified.same_partition(&reclassified) {
+            return Err(StoreError::CloseoutRefused {
+                brain: name.to_string(),
+                detail: "stale delete: the partition identity or kind changed \
+                         since classification"
+                    .into(),
+            });
+        }
         // D3 closeout gate, decision half — INSIDE the delete
         // protocol and BEFORE any registry retained-row clearing,
         // so a refusal leaves sessions byte-identical and the
@@ -3151,6 +3341,187 @@ mod tests {
         assert_eq!(delivered[0].class, brain_store::EventClass::Completion);
         st.delete_brain(&bundle).await.unwrap();
         assert!(!db.is_file());
+    }
+
+    // Rewind one partition's state.sqlite to a genuine v9 shape
+    // and fault the v9→v10 manifest stamp, so every partition
+    // OPEN fails and rolls the upgrade back while the kind keys
+    // and outbox rows stay readable read-only (64a6 F1).
+    fn fault_v10_upgrade(db: &std::path::Path) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE pending_writes DROP COLUMN bus_qualified; \
+             UPDATE manifest SET value = '9' WHERE key = 'schema_version'; \
+             PRAGMA user_version = 9; \
+             CREATE TRIGGER kill_manifest_stamp BEFORE UPDATE ON manifest \
+               WHEN NEW.key = 'schema_version' \
+               BEGIN SELECT RAISE(ABORT, 'manifest stamp fault'); END; \
+             CREATE TRIGGER kill_manifest_stamp_ins BEFORE INSERT ON manifest \
+               WHEN NEW.key = 'schema_version' \
+               BEGIN SELECT RAISE(ABORT, 'manifest stamp fault'); END;",
+        )
+        .unwrap();
+    }
+
+    // (64a6 turn-1 F1) a COLD bundle whose partition open fails
+    // (the v9→v10 manifest write is faulted, so the upgrade
+    // rolls back with the bundle kind and one unpublished
+    // outbox row intact) must REFUSE deletion with every store
+    // kept — the open failure can never bypass the closeout
+    // gate and erase the unpublished completion. A proven-plain
+    // partition under the same open failure still deletes
+    // exactly as before: its kind is established read-only.
+    #[tokio::test]
+    async fn d3_failed_partition_open_never_bypasses_closeout() {
+        let home = tempfile::tempdir().unwrap();
+        let bundle_db = home.path().join("brains/plan/run/state.sqlite");
+        let bundle_lance = home.path().join("brains/plan/run/knowledge.lance");
+        let plain_db = home.path().join("brains/notes/state.sqlite");
+        let bundle;
+        let plain;
+        {
+            let st = open_state(home.path());
+            let (_space, b) = d3_space_and_bundle(&st).await;
+            bundle = b;
+            // The plain brain is created FIRST: creating (fresh-
+            // opening) any brain drains every open brain's outbox,
+            // so the emit below must be the last write or its row
+            // publishes before the partition ever goes cold.
+            plain = BrainName::parse("notes").unwrap();
+            st.create_brain(&plain, "x").await.unwrap();
+            st.brain(&plain).await.unwrap();
+            let bh = st.brain(&bundle).await.unwrap();
+            bh.partition
+                .ledger()
+                .add(
+                    &brain_store::NewItem {
+                        item_type: "task".into(),
+                        title: "emitter".into(),
+                        emit: Some(brain_store::OutboxEmit::new(
+                            d3_ulid("d3-cold-fault-1"),
+                            "team",
+                            brain_store::EventClass::Chat,
+                            "queued chat",
+                        )),
+                        ..Default::default()
+                    },
+                    "tester",
+                )
+                .unwrap();
+            assert_eq!(
+                bh.partition.bus().outbox_backlog().unwrap().0,
+                1,
+                "setup: one unpublished completion goes cold with the bundle"
+            );
+            // Both partitions go cold: the whole AppState drops.
+        }
+        fault_v10_upgrade(&bundle_db);
+        fault_v10_upgrade(&plain_db);
+
+        let st = open_state(home.path());
+        let err = st.delete_brain(&bundle).await.unwrap_err().to_string();
+        assert!(
+            err.contains("closeout") || err.contains("kind"),
+            "a failed open refuses loudly, never bypasses: {err}"
+        );
+        assert!(bundle_db.is_file(), "state.sqlite survives the refusal");
+        assert!(
+            bundle_lance.is_dir(),
+            "knowledge.lance survives the refusal"
+        );
+        {
+            let conn = rusqlite::Connection::open_with_flags(
+                &bundle_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let unpublished: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM bus_outbox WHERE published_event_id IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(unpublished, 1, "the unpublished completion survives");
+        }
+        // Proven plain under the same fault: deletes as before.
+        st.delete_brain(&plain).await.unwrap();
+        assert!(
+            !plain_db.is_file(),
+            "a proven-plain partition still deletes"
+        );
+    }
+
+    // (64a6 turn-1 F2) a delete paused after classifying a PLAIN
+    // partition must not unlink a REPLACEMENT created under the
+    // same name while it paused: a second delete retires the
+    // plain brain, a bundle is created in its place and acquires
+    // an unpublished completion, and the resumed first delete
+    // refuses as stale — the replacement and its outbox row
+    // survive, because the kind decision is bound to the
+    // partition identity re-verified at unlink time.
+    #[tokio::test]
+    async fn d3_stale_delete_never_unlinks_replacement_partition() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let space = BrainName::parse("team").unwrap();
+        st.create_brain_with_kind(&space, "s", &PartitionKind::Space)
+            .await
+            .unwrap();
+        // A brain name no parallel test uses: the pause map is
+        // keyed by name process-wide, and any other test deleting
+        // a same-named brain would consume this pause.
+        let name = BrainName::parse("stale64a6/run").unwrap();
+        st.create_brain(&name, "plain first").await.unwrap();
+
+        let (paused_rx, resume_tx) = install_after_classify_pause("stale64a6/run");
+        let st2 = st.clone();
+        let name2 = name.clone();
+        let first_delete = tokio::spawn(async move { st2.delete_brain(&name2).await });
+        paused_rx
+            .await
+            .expect("first delete paused after classifying");
+
+        // The interleaving: retire the plain brain, create a
+        // BUNDLE under the same name, give it an unpublished
+        // completion.
+        st.delete_brain(&name).await.unwrap();
+        st.create_brain_with_kind(&name, "bundle second", &PartitionKind::Bundle { space })
+            .await
+            .unwrap();
+        let b = st.brain(&name).await.unwrap();
+        b.partition
+            .ledger()
+            .add(
+                &brain_store::NewItem {
+                    item_type: "task".into(),
+                    title: "emitter".into(),
+                    emit: Some(brain_store::OutboxEmit::new(
+                        d3_ulid("d3-stale-1"),
+                        "team",
+                        brain_store::EventClass::Chat,
+                        "queued chat",
+                    )),
+                    ..Default::default()
+                },
+                "tester",
+            )
+            .unwrap();
+        assert_eq!(b.partition.bus().outbox_backlog().unwrap().0, 1);
+
+        let _ = resume_tx.send(());
+        let first = first_delete.await.unwrap();
+        assert!(
+            first.is_err(),
+            "the stale delete must refuse, got {first:?}"
+        );
+        let db = home.path().join("brains/stale64a6/run/state.sqlite");
+        assert!(db.is_file(), "the replacement partition survives");
+        assert_eq!(
+            b.partition.bus().outbox_backlog().unwrap().0,
+            1,
+            "the replacement bundle's unpublished completion survives"
+        );
     }
 
     // (d) A space refuses while a bundle names it; after that

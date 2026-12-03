@@ -1465,6 +1465,62 @@ pub fn source_event_id_for_version(version_id: &str) -> String {
     ulid::Ulid::from(u128::from(hi) << 64 | u128::from(lo)).to_string()
 }
 
+/// The partition kind + file identity read from a
+/// `state.sqlite` through a READ-ONLY connection — no open, no
+/// migration, no writes (64a6 F1). This is the fallback a
+/// delete gate uses when the full partition open FAILS: the
+/// failure can be a recoverable write (a schema upgrade's
+/// manifest stamp faults and rolls back) that leaves the kind
+/// keys and every owed outbox row intact, so the kind must be
+/// established without the open — proven plain deletes as
+/// before, proven bundle/space refuses. Returns `None` when
+/// the file carries no readable manifest at all (foreign or
+/// corrupt beyond kind evidence); `Some((Err(_), _))` when
+/// manifest kind keys are present but broken. The identity is
+/// the file-bound `bus_source_id` (legacy partitions derive it
+/// from `created_at`, exactly like
+/// [`Partition::bus_source_id`]), so a caller can bind a kind
+/// decision to the partition file it was read from (64a6 F2).
+pub fn read_only_partition_kind(
+    state_db: &std::path::Path,
+) -> Option<(
+    std::result::Result<crate::partition::PartitionKind, String>,
+    Option<String>,
+)> {
+    use crate::partition::PartitionKind;
+    let conn =
+        Connection::open_with_flags(state_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let get = |key: &str| -> Option<Option<String>> {
+        conn.query_row(
+            "SELECT value FROM manifest WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+    };
+    let kind = get("space_kind")?;
+    let space = get("bundle_space")?;
+    let source_id = get("bus_source_id")?.filter(|s| !s.is_empty());
+    let identity = match source_id {
+        Some(id) => Some(id),
+        None => get("created_at")?.map(|c| format!("legacy:{c}")),
+    };
+    let parsed = match (kind.as_deref(), space.as_deref()) {
+        (None | Some(""), None | Some("")) => Ok(PartitionKind::Plain),
+        (Some("space"), None | Some("")) => Ok(PartitionKind::Space),
+        (Some("bundle"), Some(s)) if !s.is_empty() => BrainName::parse(s)
+            .map(|space| PartitionKind::Bundle { space })
+            .map_err(|e| format!("bundle_space: {e}")),
+        (Some("bundle"), _) => Err("space_kind 'bundle' without a bundle_space".to_string()),
+        (Some("space"), Some(_)) => Err("bundle_space with space_kind 'space'".to_string()),
+        (None | Some(""), Some(_)) => Err("bundle_space without space_kind 'bundle'".to_string()),
+        (Some(other), _) => Err(format!("space_kind: expected space|bundle, got {other:?}")),
+    };
+    Some((parsed, identity))
+}
+
 /// Read-only bundle-closeout probe over the bus (D3, item 39).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BusCloseout {
@@ -2208,12 +2264,14 @@ impl Bus<'_> {
     /// [`Bus::append`] under explicit caps with the production
     /// admission clock (9605 turn-7 F2, turn-8 F2): the wall
     /// clock is sampled INSIDE the append transaction, under
-    /// the write lock SQLite serializes with, and the rate
-    /// windows run on that sample exactly — no later-sampled
-    /// writer can commit ahead of this append's clock, and no
-    /// stored future timestamp can advance it or slide its
-    /// windows: a future admission counts only in its own
-    /// window and frees nothing early. Production callers use
+    /// the write lock SQLite serializes with. The windows run
+    /// on that sample with the SAME bounded settle as the
+    /// injected clock (64a6 F5): a committed admission within
+    /// the 5s horizon ahead of the sample — the shape a genuine
+    /// delivery takes after a backward wall-clock step — is
+    /// counted, so its burst slot is never re-spent; anything
+    /// further ahead advances nothing and frees nothing early.
+    /// Production callers use
     /// this form; the injectable sample lives on
     /// [`Bus::append_with_caps`].
     pub fn append_with_caps_now(&self, new: &NewEvent, caps: &BusCaps) -> Result<Event> {
@@ -2413,9 +2471,10 @@ impl Bus<'_> {
         // caller's pre-transaction `Utc::now()` can never be
         // overtaken by a later-sampled writer committing first).
         //
-        // The settle exists only for jitter-scale reversal by a
-        // CALLER-SUPPLIED sample (`Live(Some)`) — an injectable
-        // clock sampled before its transaction: raising the
+        // The settle exists for jitter-scale reversal against
+        // a live sample — an injectable clock sampled before
+        // its transaction, or a production wall reading taken
+        // after a backward clock step (64a6 F5): raising the
         // effective time to the newest committed admission JUST
         // ahead of the sample makes that row visible to this
         // append's check and keeps stored stamps monotonic in
@@ -2437,13 +2496,17 @@ impl Bus<'_> {
         // row's `created_at` is a source timestamp, and source
         // timestamps never advance the live clock.
         //
-        // The production clock (`Live(None)`) never settles at
-        // all (9605 turn-8 F2): its sample is taken HERE, inside
-        // the serialized transaction, so no caller sample can be
-        // reversed against it, and the rate windows run on that
-        // in-transaction wall reading exactly. And even on the
-        // caller-supplied path, the settle may raise only the
-        // window's END (visibility + stamp); the window's START
+        // The production clock (`Live(None)`) settles by the
+        // same bounded rule (64a6 F5, superseding turn-8's
+        // no-settle production path): its sample is taken HERE,
+        // inside the serialized transaction, so no caller sample
+        // can be reversed against it — but the WALL clock itself
+        // can step backward between transactions, and that is
+        // the same reversal shape, so both live clocks raise
+        // their window END to a committed admission within the
+        // horizon ahead of the sample. On either path the settle
+        // may raise only the window's END (visibility + stamp);
+        // the window's START
         // stays anchored at the caller's sample — `window_anchor`
         // below — never at the settled time. Sliding both bounds
         // to a stamp four seconds ahead used to drop genuine
@@ -2457,8 +2520,18 @@ impl Bus<'_> {
                 let t = source.min(wall_now);
                 (t, t)
             }
-            AdmissionClock::Live(None) => (wall_now, wall_now),
-            AdmissionClock::Live(Some(base)) => {
+            AdmissionClock::Live(sample) => {
+                // ONE live-clock semantics (64a6 F5): the
+                // production sample (taken here, in-transaction)
+                // and an injected sample settle identically. A
+                // wall clock can step BACK between serialized
+                // transactions, so a genuine admission committed
+                // just before the step sits a second or few AHEAD
+                // of the next sample; without the settle on the
+                // production path that row fell outside the
+                // `<= now` window and its burst slot was spent
+                // twice, while the injected path counted it.
+                let base = sample.unwrap_or(wall_now);
                 let horizon = base + chrono::Duration::seconds(SETTLE_HORIZON_SECS);
                 let committed: Option<String> = tx.query_row(
                     "SELECT MAX(admitted_at) FROM ( \
@@ -3217,6 +3290,20 @@ impl Bus<'_> {
         Ok(n == 1)
     }
 
+    /// Whether an outbox row carries a durable delivery receipt
+    /// (`published_event_id` stamped) under `source_event_id`
+    /// (64a6 F3): a delivered completion is terminal even if a
+    /// faulted cleanup left its write intent standing.
+    pub fn has_published_receipt(&self, source_event_id: &str) -> Result<bool> {
+        let conn = self.p.conn();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bus_outbox \
+             WHERE source_event_id = ?1 AND published_event_id IS NOT NULL)",
+            params![source_event_id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The read-only closeout probe (D3): the unpublished outbox
     /// backlog, the blocking events in THIS partition's own log
     /// (live + archive) that no agent has a `presented` ack for,
@@ -3274,16 +3361,16 @@ impl Bus<'_> {
     /// will clear without emitting — neither is unpublished bus
     /// traffic, and counting them reports ordinary writes as a
     /// backlog and blocks closeout of an otherwise clear bundle
-    /// until heal happens to run. Qualification is proven two
-    /// ways, both from metadata the publication itself committed:
-    /// the durable `bus_qualified` stamp `finish_publish` writes
-    /// on the intent before attempting the obligation (it
-    /// survives later supersession), or — for an intent that
-    /// predates the stamp — the version still standing as its
-    /// entity's current, non-tombstone version in `shadow` with
-    /// a tag in the one namespace in `topic_index`, the exact
-    /// facts the faulted `finish_publish` transaction committed
-    /// alongside the kept intent. An intent with neither proof
+    /// until heal happens to run. Qualification is proven ONE
+    /// way (stamp-only accounting, 64a6 F4): the durable
+    /// `bus_qualified` stamp `finish_publish` writes on the
+    /// intent before attempting the obligation (it survives
+    /// later supersession). Current+tagged in the derived
+    /// indexes is NOT proof: those facts commit alongside a
+    /// kept intent even when the qualification write itself
+    /// faulted, so accepting them counts a fresh stamp failure
+    /// until supersession silently drops it. An intent without
+    /// the stamp
     /// owes nothing this probe may count; if its version DID
     /// publish to the records table without reaching
     /// `finish_publish` (a crash in that window), heal — at open,
@@ -3341,40 +3428,23 @@ impl Bus<'_> {
                 intents.push(row?);
             }
             drop(stmt);
-            for (version_id, entity_id, at, stamped) in intents {
-                let qualified = if stamped != 0 {
-                    true
-                } else {
-                    // Pre-stamp intent: the version must still
-                    // stand published as current, not tombstoned,
-                    // carrying a tag in the one namespace.
-                    let current: bool = conn
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM shadow \
-                             WHERE entity_id = ?1 AND current_version_id = ?2 \
-                               AND tombstoned = 0)",
-                            params![entity_id, version_id],
-                            |r| r.get(0),
-                        )
-                        .optional()?
-                        .unwrap_or(false);
-                    if !current {
-                        false
-                    } else {
-                        let mut topics =
-                            conn.prepare("SELECT topic FROM topic_index WHERE entity_id = ?1")?;
-                        let rows =
-                            topics.query_map(params![entity_id], |r| r.get::<_, String>(0))?;
-                        let mut tagged = false;
-                        for topic in rows {
-                            if BrainName::parse(&topic?).is_ok() {
-                                tagged = true;
-                                break;
-                            }
-                        }
-                        tagged
-                    }
-                };
+            for (version_id, _entity_id, at, stamped) in intents {
+                // Stamp-only accounting (64a6 F4): the durable
+                // `bus_qualified` stamp is the ONE proof this
+                // count accepts. The former current+tagged
+                // fallback also accepted a fresh v10 intent whose
+                // qualification UPDATE was the write that faulted
+                // (shadow + topic commit alongside the kept
+                // intent), counting it until supersession dropped
+                // it with neither stamp nor delivery changed.
+                // Legacy unstamped intents are reconciled against
+                // the authoritative records by heal /
+                // `reconcile_pending_writes` — which stamps or
+                // clears them — before any closeout reads this
+                // count, and closeout's separate
+                // `unresolved_published_intents` check refuses a
+                // persistent stamp failure on its own authority.
+                let qualified = stamped != 0;
                 if !qualified {
                     continue;
                 }
@@ -6895,14 +6965,13 @@ mod tests {
     // authoritative version metadata (turn-3 F1). The backlog and
     // the closeout probe must see that intent too, or an
     // already-open bundle (which closeout does not heal) deletes
-    // state.sqlite over an owed completion. But the intent counts
-    // only because the publication metadata proves the version
-    // OWES a bus event under the E3 closed emit list: it was
-    // published, became current (shadow), is no tombstone, and
-    // carries a tag in the one namespace (topic_index) — the same
-    // facts `finish_publish` committed in the transaction whose
-    // obligation insert faulted. A bare intent proves none of
-    // that (see the turn-5 controls below). One logical event
+    // state.sqlite over an owed completion. The intent counts
+    // because its durable `bus_qualified` stamp landed in the
+    // `finish_publish` transaction whose obligation insert
+    // faulted — the one proof stamp-only accounting accepts
+    // (64a6 F4); shadow/topic metadata alone proves nothing,
+    // since it commits identically when the stamp write itself
+    // faulted. One logical event
     // counts ONCE across intent, obligation, and outbox row, aged
     // by its earliest durable stamp.
     #[test]
@@ -6911,9 +6980,15 @@ mod tests {
         let at = "2026-01-01T10:00:00+00:00";
         {
             let conn = p.conn();
+            // The intent carries its durable qualification stamp:
+            // `finish_publish` stamps it BEFORE the obligation
+            // insert it here simulates faulting, and the stamp
+            // commits with the publication (64a6 F4 — an
+            // UNSTAMPED copy of this setup counts nowhere; see
+            // `unstamped_intent_after_failed_qualification_write_counts_nowhere`).
             conn.execute(
-                "INSERT INTO pending_writes (version_id, entity_id, at) \
-                 VALUES ('v1', 'e1', ?1)",
+                "INSERT INTO pending_writes (version_id, entity_id, at, bus_qualified) \
+                 VALUES ('v1', 'e1', ?1, 1)",
                 params![at],
             )
             .unwrap();
@@ -7066,7 +7141,9 @@ mod tests {
         intent("v-next", "e-plain");
         assert_eq!(p.bus().outbox_backlog().unwrap(), (0, None));
 
-        // Qualified control: tagged, published, current — counts.
+        // Apparent-qualified control: tagged, published, current —
+        // but UNSTAMPED, so under stamp-only accounting it counts
+        // nothing until its stamp durably lands (64a6 F4).
         intent("v-owed", "e-owed");
         {
             let conn = p.conn();
@@ -7084,8 +7161,8 @@ mod tests {
         }
         assert_eq!(
             p.bus().outbox_backlog().unwrap(),
-            (1, Some(at.to_string())),
-            "only the proven-qualified intent counts"
+            (0, None),
+            "current + tagged is NOT proof: only the durable stamp counts (64a6 F4)"
         );
 
         // Superseded control: v-owed is replaced as current before
@@ -7115,6 +7192,72 @@ mod tests {
         let probe = p.bus().closeout_probe().unwrap();
         assert_eq!(probe.unpublished_outbox, 1, "{probe:?}");
         assert!(probe.blocks(), "closeout must refuse: {probe:?}");
+    }
+
+    // (64a6 turn-1 F4) a v10 intent whose qualification UPDATE is
+    // the write that faulted: shadow + topic committed alongside
+    // the kept intent, but the stamp never landed. Stamp-only
+    // accounting counts it NOWHERE — not while current, and the
+    // count must not change when it is superseded either (its
+    // stamp and delivery state did not change). Closeout's
+    // separate authoritative check, not this count, preserves
+    // the completion for recovery.
+    #[test]
+    fn unstamped_intent_after_failed_qualification_write_counts_nowhere() {
+        let (_d, p) = partition();
+        let at = "2026-01-01T10:00:00+00:00";
+        {
+            let conn = p.conn();
+            conn.execute(
+                "INSERT INTO pending_writes (version_id, entity_id, at, bus_qualified) \
+                 VALUES ('v-faulted', 'e-faulted', ?1, 0)",
+                params![at],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO shadow (entity_id, current_version_id, current_rev, tombstoned) \
+                 VALUES ('e-faulted', 'v-faulted', 1, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO topic_index (topic, entity_id) VALUES ('test/topic', 'e-faulted')",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap(),
+            (0, None),
+            "an intent whose qualification write failed is unqualified in every count"
+        );
+        assert!(!p.bus().closeout_probe().unwrap().blocks());
+        // Supersession changes neither stamp nor delivery: no change.
+        {
+            let conn = p.conn();
+            conn.execute(
+                "UPDATE shadow SET current_version_id = 'v-faulted-2', current_rev = 2 \
+                 WHERE entity_id = 'e-faulted'",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(p.bus().outbox_backlog().unwrap(), (0, None));
+        // Once the stamp durably lands (a later heal), it counts —
+        // superseded or not.
+        {
+            let conn = p.conn();
+            conn.execute(
+                "UPDATE pending_writes SET bus_qualified = 1 WHERE version_id = 'v-faulted'",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap(),
+            (1, Some(at.to_string())),
+            "the durable stamp is the one proof this count accepts"
+        );
     }
 
     // (E3-c) a rolled-back update (CAS failure) leaves NO outbox row;
@@ -8201,6 +8344,122 @@ mod tests {
             "production append spent freed future capacity: {err}"
         );
         assert_eq!(p2.bus().count().unwrap(), 3, "the refusal wrote nothing");
+    }
+
+    // (64a6 turn-1 F5) ONE live admission-clock semantics: with
+    // burst=1 and ONLY a stored admission four seconds ahead of
+    // the append's clock, the injected-clock path and the
+    // production in-transaction wall clock must decide the same
+    // way. The row four seconds ahead is inside the bounded
+    // settle horizon, so it is a committed admission this append
+    // can see: both clocks count it and refuse.
+    #[test]
+    fn live_clocks_agree_on_four_second_future_admission() {
+        let caps = BusCaps {
+            burst: 1,
+            rate_per_min: 1_000_000,
+            ..Default::default()
+        };
+        let seed_one = |p: &Partition, at: DateTime<Utc>| {
+            let conn = p.conn();
+            conn.execute(
+                "INSERT INTO bus_events (event_id, class, body, created_at, admitted_at) \
+                 VALUES (?1, 'chat', 'seeded admission', ?2, ?2)",
+                params![e4_id(211), at.to_rfc3339()],
+            )
+            .unwrap();
+        };
+
+        // Injected clock at t0, stored admission at t0+4s.
+        let t0 = e4_t0();
+        let (_d, p) = partition();
+        seed_one(&p, t0 + chrono::Duration::seconds(4));
+        let next = NewEvent::new(e4_id(212), EventClass::Completion, "second spend");
+        let err = p.bus().append_with_caps(&next, &caps, t0).unwrap_err();
+        assert!(
+            matches!(err, StoreError::BusRateLimited { .. }),
+            "injected clock must count the +4s admission: {err}"
+        );
+        assert_eq!(p.bus().count().unwrap(), 1, "the refusal wrote nothing");
+
+        // Production clock: stored admission four seconds ahead of
+        // the wall clock the transaction is about to sample.
+        let (_d2, p2) = partition();
+        seed_one(&p2, Utc::now() + chrono::Duration::seconds(4));
+        let err = p2
+            .bus()
+            .append_with_caps_now(
+                &NewEvent::new(e4_id(212), EventClass::Completion, "x"),
+                &caps,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::BusRateLimited { .. }),
+            "production clock must decide the +4s row identically: {err}"
+        );
+        assert_eq!(p2.bus().count().unwrap(), 1, "the refusal wrote nothing");
+    }
+
+    // (64a6 turn-1 F5) a genuine production delivery commits, then
+    // the wall clock steps BACK one second before the next
+    // transaction samples it: the committed row now sits one
+    // second ahead of the sampled clock, and it must still spend
+    // its burst slot — a backward step never re-spends the last
+    // slot. From the second transaction's seat the committed row
+    // is stamped +1s ahead of `Utc::now()`, which is exactly the
+    // shape seeded here; the injected clock at the stepped-back
+    // sample decides the same state the same way.
+    #[test]
+    fn backward_clock_step_never_respends_the_last_burst_slot() {
+        let caps = BusCaps {
+            burst: 1,
+            rate_per_min: 1_000_000,
+            ..Default::default()
+        };
+        let seed_one = |p: &Partition, at: DateTime<Utc>| {
+            let conn = p.conn();
+            conn.execute(
+                "INSERT INTO bus_events (event_id, class, body, created_at, admitted_at) \
+                 VALUES (?1, 'chat', 'committed before the step', ?2, ?2)",
+                params![e4_id(221), at.to_rfc3339()],
+            )
+            .unwrap();
+        };
+
+        // Production path at the stepped-back wall clock.
+        let (_d, p) = partition();
+        seed_one(&p, Utc::now() + chrono::Duration::seconds(1));
+        let err = p
+            .bus()
+            .append_with_caps_now(
+                &NewEvent::new(e4_id(222), EventClass::Completion, "x"),
+                &caps,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::BusRateLimited { .. }),
+            "the step back must not hide the committed admission: {err}"
+        );
+        assert_eq!(p.bus().count().unwrap(), 1, "the refusal wrote nothing");
+
+        // Injected path at the stepped-back sample (commit at
+        // t0+1s, next writer samples t0): identical decision.
+        let t0 = e4_t0();
+        let (_d2, p2) = partition();
+        seed_one(&p2, t0 + chrono::Duration::seconds(1));
+        let err = p2
+            .bus()
+            .append_with_caps(
+                &NewEvent::new(e4_id(222), EventClass::Completion, "x"),
+                &caps,
+                t0,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::BusRateLimited { .. }),
+            "injected clock must agree across the step: {err}"
+        );
+        assert_eq!(p2.bus().count().unwrap(), 1, "the refusal wrote nothing");
     }
 
     // (9605 turn-5 F1, the Bus::append shape) an event carrying a

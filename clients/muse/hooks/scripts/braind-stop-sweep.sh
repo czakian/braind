@@ -135,7 +135,18 @@
 #      that start, and a confirmation whose references identify
 #      different starts establishes nothing; and ID-less drain
 #      item recovery runs whether or not the snapshot source
-#      decodes, applying both snapshot texts (7e30 turn 7). A
+#      decodes, applying both snapshot texts (7e30 turn 7).
+#      Ownership must be PROVEN (7e30 turn 8): while the latest
+#      start's run is unidentified (or seated only provisionally
+#      as a delivery receiver), a retained exact demand under any
+#      other run could own the reply and stays silent; a delayed
+#      confirmation for a provisional receiver never supersedes
+#      the latest start; replay detection resolves BOTH start IDs
+#      against confirmation-established history; a prompt-less
+#      task record is never evidence of a user-turn start;
+#      queued items preserve both texts; and decoded-ID
+#      registration accumulates, so a later materialization
+#      recovers a drain's full text set. A
 #      repeated start confirmation never clears
 #      that run's later steers; a recognized user event (by
 #      payload_type) with a malformed non-object payload, and a
@@ -323,6 +334,10 @@ start_alias = {}  # observed start identifier (session record id
 # OR source_run_record_id) -> canonical start_records key: both
 # IDs a native start carries name the SAME start, so a
 # confirmation referencing either resolves to it (7e30 t7 #4)
+non_user_start_recs = set()  # start identifiers observed on
+# prompt-less records (task starts): cached for replay detection
+# only — they supplied no user instruction, so a confirmation
+# referencing one proves no user-turn start (7e30 t8 #4)
 cur_seq = 0  # log-line counter (queue observation order)
 unbound = []  # decoded accepted entries not yet associated with a
 # receiving run, each {"ids": {intent/record ids}, "texts": [...]}
@@ -344,9 +359,17 @@ queued_by_text = {}  # text -> {(source, item_id, seq)} (drain identity
 # read as ambiguity instead of last-write-wins (7e30 t2 #3)
 
 def register(ids, texts):
+    # Registration ACCUMULATES the deduplicated text set under
+    # each id (7e30 t8 #6): one delivery identity can carry
+    # several decoded texts (snapshot prompt + body + stored),
+    # and a later materialization resolving that id must recover
+    # all of them — last-write-wins silently dropped all but one.
     for i in ids:
         if isinstance(i, str) and i:
-            decoded_ids[i] = list(texts)
+            cur = decoded_ids.setdefault(i, [])
+            for t in texts:
+                if t not in cur:
+                    cur.append(t)
 
 def seg_add(text):
     if not seg_prompts or seg_prompts[-1] != text:
@@ -444,9 +467,14 @@ def note_start_ids(rec_id, source_id, prompt, run_id):
     # that one start (7e30 t7 #4): a later confirmation may
     # reference either, and both must resolve alike. Prompt-less
     # records (task starts) establish no start identity at all.
-    canon = rec_id if isinstance(rec_id, str) and rec_id else (
-        source_id if isinstance(source_id, str) and source_id
-        else None)
+    # A start already identified (e.g. by an earlier
+    # confirmation, 7e30 t8 #3) keeps its established canonical
+    # key: never mint a second identity for the same start.
+    canon = resolve_start_ref(rec_id) or resolve_start_ref(
+        source_id) or (
+        rec_id if isinstance(rec_id, str) and rec_id else (
+            source_id if isinstance(source_id, str) and source_id
+            else None))
     if canon is None:
         return None
     for i in (rec_id, source_id):
@@ -468,24 +496,41 @@ def resolve_start_ref(ref):
         return ref
     return None
 
-def start_replay(rec_id, prompt, run_id):
+def start_replay(rec_id, prompt, run_id, source_id=None):
     # Classify a start record (7e30 t2 #2, t3 #4): "new" (record it
     # and process), "replay" (same record ID, compatible prompt/run
     # — skip), or "conflict" (same ID, changed prompt or run —
     # contradictory evidence; the caller marks unverifiable and
     # skips). A run_id omitted on either sighting is compatible.
+    # BOTH observed start IDs (session and source) resolve against
+    # established start history — including aliases an earlier
+    # confirmation recorded before the start row arrived (7e30
+    # t8 #3); IDs resolving to DIFFERENT starts are a conflict.
     global current_run, current_provisional
-    if not (isinstance(rec_id, str) and rec_id):
-        return "new"
     pkey = prompt if isinstance(prompt, str) else None
-    prev = start_records.get(rec_id)
+    canons = {r for r in (resolve_start_ref(rec_id),
+                          resolve_start_ref(source_id)) if r}
+    if len(canons) > 1:
+        return "conflict"
+    key = next(iter(canons)) if canons else (
+        rec_id if isinstance(rec_id, str) and rec_id else None)
+    if pkey is None:
+        # A prompt-less record is cached for replay detection
+        # only: it is never evidence of a user-turn start, and a
+        # confirmation referencing it is unverifiable (t8 #4).
+        for i in (key, rec_id, source_id):
+            if isinstance(i, str) and i:
+                non_user_start_recs.add(i)
+    if key is None:
+        return "new"
+    prev = start_records.get(key)
     if prev is None:
         for r, (first, p0) in started_identity.items():
-            if rec_id == first:
+            if key == first or rec_id == first:
                 prev = (p0 if isinstance(p0, str) else None, r)
                 break
     if prev is None:
-        start_records[rec_id] = (pkey, run_id)
+        start_records[key] = (pkey, run_id)
         return "new"
     if prev[0] != pkey or (prev[1] and run_id and prev[1] != run_id):
         return "conflict"
@@ -494,7 +539,7 @@ def start_replay(rec_id, prompt, run_id):
         # replay (7e30 t4 #4): a later concrete ID that disagrees
         # is then a contradiction instead of comparing only with
         # the initially missing value. Omitted IDs stay compatible.
-        start_records[rec_id] = (prev[0], run_id)
+        start_records[key] = (prev[0], run_id)
     # Bind a concrete run ID learned on a compatible replay to the
     # already-observed start (7e30 t6 #1): its later first
     # confirmation then reads as already-started, not a new turn.
@@ -507,10 +552,10 @@ def start_replay(rec_id, prompt, run_id):
     bind_run = run_id or prev[1]
     if bind_run and prev[0]:
         started_runs.add(bind_run)
-        started_identity.setdefault(bind_run, (rec_id, prev[0]))
-        if rec_id not in start_records:
-            start_records[rec_id] = (prev[0], bind_run)
-        if run_id and rec_id == latest_start_rec \
+        started_identity.setdefault(bind_run, (key, prev[0]))
+        if key not in start_records:
+            start_records[key] = (prev[0], bind_run)
+        if run_id and key == latest_start_rec \
                 and (current_run is None or current_provisional):
             # This replay first establishes ownership of the
             # active start: its retained receiver texts belong
@@ -740,6 +785,15 @@ if path:
                         verifiable = False
                     ref_rec = next(iter(resolved)) \
                         if len(resolved) == 1 else None
+                    if resolved & non_user_start_recs or any(
+                            c in non_user_start_recs for c in raw_refs):
+                        # The referenced "start" is a known
+                        # prompt-less task record (7e30 t8 #4): it
+                        # supplied no user instruction, so this
+                        # confirmation establishes no user turn and
+                        # eligibility is unverifiable.
+                        verifiable = False
+                        ref_conflict = True
                     if ref_rec:
                         for c in raw_refs:
                             start_alias.setdefault(c, ref_rec)
@@ -759,13 +813,27 @@ if path:
                             and orun not in confirmed_runs:
                         confirmed_runs.add(orun)
                         if orun == current_run:
-                            current_provisional = False
+                            # A confirmation referencing a start
+                            # OTHER than the latest is historical
+                            # evidence (7e30 t8 #2): when this run
+                            # is current only as a provisional
+                            # delivery receiver, promoting its old
+                            # start would replace the newer start
+                            # whose owner is still unproven. Record
+                            # it, but preserve latest_start_rec and
+                            # the provisional seating.
+                            superseded_ref = bool(
+                                ref_rec and latest_start_rec
+                                and ref_rec != latest_start_rec)
+                            if not superseded_ref:
+                                current_provisional = False
                             started_runs.add(orun)
                             if ref_rec:
                                 started_identity.setdefault(
                                     orun, (ref_rec,
                                            start_records[ref_rec][0]))
-                                latest_start_rec = ref_rec
+                                if not superseded_ref:
+                                    latest_start_rec = ref_rec
                             for t in matched:
                                 if t not in seg_prompts:
                                     seg_add(t)
@@ -868,17 +936,29 @@ if path:
                 verifiable = False  # cannot tell whose delivery this is
             elif sname == "user_steer":
                 inner = event.get("payload")
-                text = inner.get("prompt") if isinstance(inner, dict) else None
-                if not (isinstance(text, str) and text):
-                    text = event.get("body")
-                if isinstance(text, str) and text:
-                    register([rec_id, event.get("item_id")], [text])
-                    queue_note(sname, text, event.get("item_id"))
-                    unbound_consume_text(
-                        text, ids=[rec_id, event.get("item_id"), caus_id])
-                    add_instruction(text)
+                # BOTH fields are decoded user texts (7e30 t8 #5,
+                # as for drains in t7 #5): preferring the prompt
+                # must never hide a distinct body instruction,
+                # here or in the item's stored texts.
+                qtexts = []
+                for cand in (inner.get("prompt") if isinstance(
+                        inner, dict) else None, event.get("body")):
+                    if isinstance(cand, str) and cand \
+                            and cand not in qtexts:
+                        qtexts.append(cand)
+                if qtexts:
+                    register([rec_id, event.get("item_id")], qtexts)
+                    for text in qtexts:
+                        queue_note(sname, text, event.get("item_id"))
+                        unbound_consume_text(
+                            text, ids=[rec_id, event.get("item_id"),
+                                       caus_id])
+                        add_instruction(text)
                     if run_id:
-                        run_texts.setdefault(run_id, []).append(text)
+                        for text in qtexts:
+                            if text not in run_texts.get(run_id, []):
+                                run_texts.setdefault(
+                                    run_id, []).append(text)
                         if current_run is None:
                             current_run = run_id
                             current_provisional = True
@@ -888,13 +968,15 @@ if path:
                     verifiable = False  # user steer with no decodable text
             else:
                 # A decoded non-user queue line can later establish
-                # the identity of its drain snapshot (7e30 #4).
+                # the identity of its drain snapshot (7e30 #4):
+                # note BOTH fields, as above (7e30 t8 #5).
                 inner = event.get("payload")
-                qtext = inner.get("prompt") if isinstance(
-                    inner, dict) else None
-                if not (isinstance(qtext, str) and qtext):
-                    qtext = event.get("body")
-                queue_note(sname, qtext, event.get("item_id"))
+                ncands = [c for c in dict.fromkeys(
+                    c for c in (inner.get("prompt") if isinstance(
+                        inner, dict) else None, event.get("body"))
+                    if isinstance(c, str) and c)]
+                for cand in ncands or [None]:
+                    queue_note(sname, cand, event.get("item_id"))
             # background_task_terminal / subagent_* / goal_* deliveries
             # are not user instructions: never gated on, never counted.
         elif kind == "inbox_item_drained":
@@ -1139,7 +1221,7 @@ if path:
                 prompt = event.get("prompt")
             src_rec_id = payload.get("source_run_record_id") \
                 or event.get("source_run_record_id")
-            replay = start_replay(rec_id, prompt, run_id)
+            replay = start_replay(rec_id, prompt, run_id, src_rec_id)
             if isinstance(prompt, str) and prompt:
                 note_start_ids(rec_id, src_rec_id, prompt, run_id)
             if replay != "new":
@@ -1232,7 +1314,7 @@ if path:
             prompt = event["prompt"] if "prompt" in event else payload.get(
                 "prompt")
             src_rec_id = payload.get("source_run_record_id")
-            replay = start_replay(rec_id, prompt, run_id)
+            replay = start_replay(rec_id, prompt, run_id, src_rec_id)
             if isinstance(prompt, str) and prompt:
                 note_start_ids(rec_id, src_rec_id, prompt, run_id)
             if replay != "new":
@@ -1362,6 +1444,17 @@ if any(STICKY.search(p) for p in prompts):
 if any(EXACT.search(t) for entry in unbound for t in entry["texts"]):
     print("restricted")
     sys.exit(0)
+# Ownership must be PROVEN (7e30 t8 #1): while the active reply's
+# run is unidentified, or seated only provisionally as a delivery
+# receiver, an exact demand retained under any OTHER run could
+# still own this reply — the start that omitted its run ID may
+# be that receiver's. Stay silent until a replay or confirmation
+# proves which run owns the start.
+if current_run is None or current_provisional:
+    if any(EXACT.search(t) for r, ts in run_texts.items()
+           if r != current_run for t in ts):
+        print("restricted")
+        sys.exit(0)
 if any(EXACT.search(p) for p in seg_prompts):
     print("restricted")
     sys.exit(0)

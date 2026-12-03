@@ -1528,13 +1528,16 @@ assert len(hooks)==1 and hooks[0].get("timeout")==17, hooks
 PY
 check "1de6t3-1 rollback PRESERVED the protected timeout-17 hook and removed the installer's default hook" $?
 
-# ---------- 1de6t3-2: interrupted rollback keeps a distinct surviving hook owned ----------
+# ---------- 1de6t3-2 (narrowed by 1de6t8-3): interrupted rollback, distinct survivor ----------
 # An unfiltered timeout-17 copy is recorded protected beside the
 # owned default hook (same group base {}, distinct definition).
 # Rollback is interrupted after its intent write and only the
-# timeout-17 copy is removed. Recovery must compare the protected
-# DEFINITION: the surviving default hook is the owned one, so the
-# retry must remove it instead of settling empty ownership.
+# timeout-17 copy is removed. As of t8-3 recovery must NOT settle
+# this either way: "timeout-17 copy deleted, owned survived" and
+# "owned deleted, timeout-17 copy edited (timeout removed) into
+# the owned form" are byte-identical, so the retry REFUSES with
+# the hook and intent retained — never the t3-era empty-ownership
+# false success, and never a guess at which copy survived.
 CHS2="$TMP/chs2"
 CODEX_HOME="$CHS2" bash "$INSTALL" --hooks >/dev/null 2>&1
 python3 - "$CHS2/hooks.json" <<'PY'
@@ -1557,8 +1560,8 @@ s["hooks"]["SessionStart"]=[g for g in s["hooks"]["SessionStart"] if not any(h.g
 json.dump(s,open(hj,"w"),indent=2); open(hj,"a").write("\n")
 PY
 check "1de6t3-2 setup: timeout-17 copy was protected and is now the only copy removed" $?
-CODEX_HOME="$CHS2" bash "$INSTALL" --uninstall --stage 2 >"$TMP/s2t3b.log" 2>&1; check "1de6t3-2 retry of the interrupted rollback exits 0" $?
-[[ ! -e "$CHS2/hooks.json" || $(managed_count "$CHS2/hooks.json" braind-session-start.sh) == 0 ]]; check "1de6t3-2 retry REMOVED the surviving owned default hook (no empty-ownership false success)" $?
+CODEX_HOME="$CHS2" bash "$INSTALL" --uninstall --stage 2 >"$TMP/s2t3b.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t3-2/t8-3 retry of the interrupted rollback REFUSED (survivor fits both histories; no empty-ownership false success)" $?
+[[ $(managed_count "$CHS2/hooks.json" braind-session-start.sh) == 1 ]] && python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert s.get("settled") is False, s' "$CHS2/.braind-codex-hooks-state.json" 2>/dev/null; check "1de6t3-2/t8-3 surviving hook preserved and pending intent retained (ownership NOT settled empty)" $?
 ! grep -q "owns no recorded entries" "$TMP/s2t3b.log"; check "1de6t3-2 retry did not report an empty stage while its hook survived" $?
 
 # ---------- 1de6t3-3: exact intended hook still cannot prove an unpublished install ----------
@@ -2356,8 +2359,13 @@ PY
 CHT71A="$TMP/cht71a"; mkdir -p "$CHT71A"
 printf '%s\n' '{"description":"user t7","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/one-t7.sh"}]},{"hooks":[{"type":"command","command":"/tools/two-t7.sh"}]}]}}' > "$CHT71A/hooks.json"
 mv "$CHT71A/hooks.json" "$CHT71A/.hooks.braind-displaced-orphan7.tmp"
-CODEX_HOME="$CHT71A" bash "$INSTALL" --hooks >"$TMP/t71a.log" 2>&1; check "1de6t7-1a install over a displaced orphan (interrupted publish) exits 0" $?
-[[ $(has_cmd "$CHT71A/hooks.json" "/tools/one-t7.sh") == yes && $(has_cmd "$CHT71A/hooks.json" "/tools/two-t7.sh") == yes && $(managed_count "$CHT71A/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6t7-1a retry reconciled the displaced document (both user hooks kept, managed added)" $?
+SUMT71A=$(sha256sum "$CHT71A/.hooks.braind-displaced-orphan7.tmp" | cut -d' ' -f1)
+CODEX_HOME="$CHT71A" bash "$INSTALL" --hooks >"$TMP/t71a.log" 2>&1; check "1de6t7-1a/t8-1 install beside an UNRECORDED displaced-named file exits 0" $?
+# Since 1de6t8-1 a displaced-looking filename alone grants no
+# reconciliation authority (a user backup satisfies the same
+# checks): the orphan is preserved byte-identical and NOT promoted;
+# only an intent-recorded displacement reconciles (1de6t8-1d).
+[[ -f "$CHT71A/.hooks.braind-displaced-orphan7.tmp" && $(sha256sum "$CHT71A/.hooks.braind-displaced-orphan7.tmp" | cut -d' ' -f1) == "$SUMT71A" && $(managed_count "$CHT71A/hooks.json" braind-session-start.sh) == 1 && $(has_cmd "$CHT71A/hooks.json" "/tools/one-t7.sh") == no ]]; check "1de6t7-1a/t8-1 unrecorded orphan preserved untouched (not promoted by filename; fresh hooks.json carries only the managed hook)" $?
 CHT71B="$TMP/cht71b"; mkdir -p "$CHT71B"
 printf '%s\n' '{"description":"user t7","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/keep-t7.sh"}]}]}}' > "$CHT71B/hooks.json"
 env CODEX_HOME="$CHT71B" PYTHONPATH="$RACEPY7" BRAIND_TEST_RACE7=fail-hooks-link bash "$INSTALL" --hooks >"$TMP/t71b.log" 2>&1
@@ -2487,6 +2495,223 @@ PY
 CODEX_HOME="$CHT76B" bash "$INSTALL" --hooks >"$TMP/t76e.log" 2>&1; check "1de6t7-6 install over the older description-only protective record exits 0 (no false different-checkout refusal)" $?
 [[ $(managed_count "$CHT76B/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6t7-6 the protected registration was satisfied in place, not duplicated" $?
 CODEX_HOME="$CHT76B" bash "$INSTALL" --hooks >"$TMP/t76f.log" 2>&1; check "1de6t7-6 second install over that record also exits 0" $?
+
+# ---------- 1de6t8 shims: deterministic races/faults for findings 2 and 4 ----------
+RACEPY8="$TMP/racepy8"; mkdir -p "$RACEPY8"
+cat > "$RACEPY8/sitecustomize.py" <<'PY'
+import json, os
+_mode8 = os.environ.get("BRAIND_TEST_RACE8")
+if _mode8 == "replace-save-after-exchange":
+    _r_unlink8 = os.unlink
+    _done8 = []
+    def _w_unlink8(path, *a, **k):
+        _bn = os.path.basename(str(path))
+        _prior = None
+        if not _done8 and _bn.startswith(".hooks.braind-") \
+                and not _bn.startswith(".hooks.braind-displaced-") \
+                and _bn.endswith(".tmp"):
+            try:
+                _prior = open(str(path), "rb").read()
+            except OSError:
+                _prior = None
+        r = _r_unlink8(path, *a, **k)
+        if _prior is not None and not _done8:
+            _done8.append(True)
+            try:
+                doc = json.loads(_prior)
+                doc.setdefault("hooks", {}).setdefault("SessionStart", []).append(
+                    {"hooks": [{"type": "command", "command": "/tools/personal-t8.sh"}]})
+                _tgt = os.path.join(os.path.dirname(str(path)), "hooks.json")
+                with open(_tgt, "w") as f:
+                    json.dump(doc, f, indent=2); f.write("\n")
+            except Exception:
+                pass
+        return r
+    os.unlink = _w_unlink8
+elif _mode8 == "fallback-link-enospc":
+    import ctypes
+    def _syscall8(num, a1, a2, a3, a4, flags):
+        if flags == 2:
+            ctypes.set_errno(95)  # EOPNOTSUPP: exchange unavailable
+            return -1
+        raise OSError("unexpected syscall in t8 shim")
+    class _Proxy8: pass
+    def _fake_CDLL8(*a, **k):
+        p = _Proxy8(); p.syscall = _syscall8; return p
+    ctypes.CDLL = _fake_CDLL8
+    _r_link8 = os.link
+    def _w_link8(src, dst, *a, **k):
+        if os.path.basename(str(dst)) == "hooks.json":
+            _marker = os.environ.get("BRAIND_T8_MARKER")
+            if _marker:
+                with open(_marker, "a") as f:
+                    f.write("fired\n")
+            raise OSError(28, "No space left on device (injected t8)")
+        return _r_link8(src, dst, *a, **k)
+    os.link = _w_link8
+PY
+
+# ---------- 1de6t8-1: uninstall never promotes/deletes user files by filename ----------
+# No ownership record and no hooks.json: a user backup that merely
+# MATCHES the displaced-temp filename shape is not installer state.
+CHT81A="$TMP/cht81a"; mkdir -p "$CHT81A"
+printf '%s\n' '{"description":"my backup t8","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/backup-t8.sh"}]}]}}' > "$CHT81A/.hooks.braind-displaced-my-backup.tmp"
+SUMT81A=$(sha256sum "$CHT81A/.hooks.braind-displaced-my-backup.tmp" | cut -d' ' -f1)
+CODEX_HOME="$CHT81A" bash "$INSTALL" --uninstall --stage 2 >"$TMP/t81a.log" 2>&1
+[[ ! -e "$CHT81A/hooks.json" && -f "$CHT81A/.hooks.braind-displaced-my-backup.tmp" && $(sha256sum "$CHT81A/.hooks.braind-displaced-my-backup.tmp" | cut -d' ' -f1) == "$SUMT81A" ]]; check "1de6t8-1a unrecorded displaced-named user backup NOT promoted to hooks.json (kept byte-identical, no hooks.json created)" $?
+# Beside an identical hooks.json the backup is still the user's file.
+CHT81B="$TMP/cht81b"; mkdir -p "$CHT81B"
+cp "$CHT81A/.hooks.braind-displaced-my-backup.tmp" "$CHT81B/hooks.json"
+cp "$CHT81A/.hooks.braind-displaced-my-backup.tmp" "$CHT81B/.hooks.braind-displaced-my-backup.tmp"
+CODEX_HOME="$CHT81B" bash "$INSTALL" --uninstall --stage 2 >"$TMP/t81b.log" 2>&1
+[[ -f "$CHT81B/.hooks.braind-displaced-my-backup.tmp" && $(sha256sum "$CHT81B/.hooks.braind-displaced-my-backup.tmp" | cut -d' ' -f1) == "$SUMT81A" && -f "$CHT81B/hooks.json" ]]; check "1de6t8-1b byte-identical unrecorded backup beside hooks.json NOT deleted" $?
+# An empty matching file is likewise preserved.
+CHT81C="$TMP/cht81c"; mkdir -p "$CHT81C"; : > "$CHT81C/.hooks.braind-displaced-empty.tmp"
+CODEX_HOME="$CHT81C" bash "$INSTALL" --uninstall --stage 2 >"$TMP/t81c.log" 2>&1
+[[ -f "$CHT81C/.hooks.braind-displaced-empty.tmp" ]]; check "1de6t8-1c empty displaced-named user file NOT deleted" $?
+# A RECORDED displaced document (name + inode in the pending intent)
+# still reconciles: restored to hooks.json, then merged normally.
+CHT81D="$TMP/cht81d"; mkdir -p "$CHT81D"
+printf '%s\n' '{"description":"user t8","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/one-t8.sh"}]},{"hooks":[{"type":"command","command":"/tools/two-t8.sh"}]}]}}' > "$CHT81D/.hooks.braind-displaced-recorded8.tmp"
+python3 - "$CHT81D" <<'PY'
+import hashlib,json,os,sys
+home=sys.argv[1]; name=".hooks.braind-displaced-recorded8.tmp"; p=os.path.join(home,name)
+raw=open(p,"rb").read(); st=os.lstat(p)
+intent={"version":2,"created_hooks_json":False,
+ "installed_sha256":hashlib.sha256(b"unpublished intended t8").hexdigest(),
+ "intended_exists":True,"installed":[],"settled":False,"prior_state":None,
+ "prior_target_exists":True,"prior_target_sha256":hashlib.sha256(raw).hexdigest(),
+ "legacy_v1":False,"backup_owed":False,"protected":[],"staged_target_id":None,
+ "staged_target_name":None,"displaced_target_name":name,
+ "displaced_target_id":[st.st_dev, st.st_ino]}
+with open(os.path.join(home,".braind-codex-hooks-state.json"),"w") as f: json.dump(intent,f,indent=2); f.write("\n")
+PY
+CODEX_HOME="$CHT81D" bash "$INSTALL" --hooks >"$TMP/t81d.log" 2>&1; check "1de6t8-1d install over a RECORDED displaced document exits 0" $?
+[[ $(has_cmd "$CHT81D/hooks.json" "/tools/one-t8.sh") == yes && $(has_cmd "$CHT81D/hooks.json" "/tools/two-t8.sh") == yes && $(managed_count "$CHT81D/hooks.json" braind-session-start.sh) == 1 && ! -e "$CHT81D/.hooks.braind-displaced-recorded8.tmp" ]]; check "1de6t8-1d recorded displaced document restored and merged (both user hooks kept, managed added)" $?
+
+# ---------- 1de6t8-2: replacement rollback verifies the surviving document ----------
+CHT82="$TMP/cht82"; mkdir -p "$CHT82"
+printf '%s\n' '{"description":"user t8","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/mine-t8.sh"}]}]}}' > "$CHT82/hooks.json"
+CODEX_HOME="$CHT82" bash "$INSTALL" --hooks >/dev/null 2>&1
+env CODEX_HOME="$CHT82" PYTHONPATH="$RACEPY8" BRAIND_TEST_RACE8=replace-save-after-exchange bash "$INSTALL" --uninstall --stage 2 >"$TMP/t82a.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t8-2 replacement rollback REFUSED when an editor save lands right after the exchange (no settled-empty false success)" $?
+[[ $(managed_count "$CHT82/hooks.json" braind-session-start.sh) == 1 && $(has_cmd "$CHT82/hooks.json" "/tools/mine-t8.sh") == yes && $(has_cmd "$CHT82/hooks.json" "/tools/personal-t8.sh") == yes ]]; check "1de6t8-2 surviving document preserved whole (managed + both user hooks still registered)" $?
+python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert s.get("settled") is False, s' "$CHT82/.braind-codex-hooks-state.json" 2>/dev/null; check "1de6t8-2 ownership NOT retired: the pending intent is retained for reconciliation" $?
+CODEX_HOME="$CHT82" bash "$INSTALL" --uninstall --stage 2 >"$TMP/t82b.log" 2>&1; check "1de6t8-2 retry rollback exits 0" $?
+[[ $(managed_count "$CHT82/hooks.json" braind-session-start.sh) == 0 && $(has_cmd "$CHT82/hooks.json" "/tools/mine-t8.sh") == yes && $(has_cmd "$CHT82/hooks.json" "/tools/personal-t8.sh") == yes ]]; check "1de6t8-2 retry removed ONLY the managed registration from the surviving document" $?
+
+# ---------- 1de6t8-3: protected hook edited into the owned form is ambiguous ----------
+# History A: installer group removed; the protected resume/timeout-17
+# registration is edited (matcher cleared, timeout removed) into the
+# exact owned form. History B (control): only the protected group is
+# removed. Both converge on byte-identical hooks.json + records, so
+# BOTH rollbacks must refuse — edit history wins over content match.
+for HIST8 in a b; do
+  CHT83="$TMP/cht83$HIST8"
+  CODEX_HOME="$CHT83" bash "$INSTALL" --hooks >/dev/null 2>&1
+  python3 - "$CHT83/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p)); cmd=s["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+s["hooks"]["SessionStart"].append({"matcher":"resume","hooks":[{"type":"command","command":cmd,"timeout":17}]})
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+  CODEX_HOME="$CHT83" bash "$INSTALL" --hooks >/dev/null 2>&1
+  if [[ "$HIST8" == a ]]; then
+    python3 - "$CHT83/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p))
+s["hooks"]["SessionStart"]=[g for g in s["hooks"]["SessionStart"] if g.get("matcher")=="resume"]
+del s["hooks"]["SessionStart"][0]["matcher"]
+del s["hooks"]["SessionStart"][0]["hooks"][0]["timeout"]
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+  else
+    python3 - "$CHT83/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p))
+s["hooks"]["SessionStart"]=[g for g in s["hooks"]["SessionStart"] if g.get("matcher")!="resume"]
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+  fi
+done
+cmp -s "$TMP/cht83a/hooks.json" "$TMP/cht83b/hooks.json" && cmp -s "$TMP/cht83a/.braind-codex-hooks-state.json" "$TMP/cht83b/.braind-codex-hooks-state.json"; check "1de6t8-3 the edited-protected and deleted-protected histories really are byte-identical (file + record)" $?
+for HIST8 in a b; do
+  CHT83="$TMP/cht83$HIST8"
+  SUMT83=$(sha256sum "$CHT83/hooks.json" | cut -d' ' -f1); SUMT83S=$(sha256sum "$CHT83/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+  CODEX_HOME="$CHT83" bash "$INSTALL" --uninstall --stage 2 >"$TMP/t83$HIST8.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t8-3 history $HIST8 rollback REFUSED (sole survivor could be the edited protected registration)" $?
+  [[ $(sha256sum "$CHT83/hooks.json" | cut -d' ' -f1) == "$SUMT83" && $(sha256sum "$CHT83/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMT83S" && $(managed_count "$CHT83/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6t8-3 history $HIST8 surviving registration and record kept byte-identical" $?
+done
+
+# ---------- 1de6t8-4: fallback publication failure leaves the original in place ----------
+CHT84="$TMP/cht84"
+CODEX_HOME="$CHT84" bash "$INSTALL" >/dev/null 2>&1
+printf '%s\n' '{"description":"user t8","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/keep-t8.sh"}]}]}}' > "$CHT84/hooks.json"
+SUMT84=$(sha256sum "$CHT84/hooks.json" | cut -d' ' -f1); : > "$TMP/t84.marker"
+env CODEX_HOME="$CHT84" PYTHONPATH="$RACEPY8" BRAIND_TEST_RACE8=fallback-link-enospc BRAIND_T8_MARKER="$TMP/t84.marker" bash "$INSTALL" --hooks >"$TMP/t84a.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t8-4 install via the no-exchange fallback REFUSED on injected ENOSPC at the hooks.json link" $?
+[[ -s "$TMP/t84.marker" ]]; check "1de6t8-4 the injected link fault actually FIRED (fallback path really taken)" $?
+[[ -f "$CHT84/hooks.json" && $(sha256sum "$CHT84/hooks.json" | cut -d' ' -f1) == "$SUMT84" ]]; check "1de6t8-4 hooks.json PRESENT with the exact original bytes immediately after the failure (never absent)" $?
+CODEX_HOME="$CHT84" bash "$INSTALL" --hooks >"$TMP/t84b.log" 2>&1; check "1de6t8-4 plain retry after clearing the fault exits 0" $?
+[[ $(has_cmd "$CHT84/hooks.json" "/tools/keep-t8.sh") == yes && $(managed_count "$CHT84/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6t8-4 retry kept the user hook and installed the managed one" $?
+
+# ---------- 1de6t8-5: recovery verifies the displaced document before settling ----------
+# Craft the post-exchange crash state: hooks.json IS the staged inode
+# with the intended bytes, but the staged temp path still holds the
+# displaced document — an intervening user save (extra hook) that the
+# exchange displaced and nobody verified. Recovery must not settle
+# silently: the displaced save is preserved as a recovery copy and
+# reported via a refusal; the next retry then settles cleanly.
+CHT85="$TMP/cht85"; mkdir -p "$CHT85"
+printf '%s\n' '{"description":"user t8","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/seed-t8.sh"}]}]}}' > "$CHT85/hooks.json"
+cp "$CHT85/hooks.json" "$TMP/t85-seed.json"
+CODEX_HOME="$CHT85" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHT85" "$TMP/t85-seed.json" <<'PY'
+import hashlib,json,os,sys
+home,seedp=sys.argv[1:3]; hj=os.path.join(home,"hooks.json"); sp=os.path.join(home,".braind-codex-hooks-state.json")
+settled=json.load(open(sp)); seed=open(seedp,"rb").read()
+disp_doc=json.loads(seed)
+disp_doc["hooks"]["SessionStart"].append({"hooks":[{"type":"command","command":"/tools/intervening-t8.sh"}]})
+name=".hooks.braind-craft8.tmp"
+with open(os.path.join(home,name),"w") as f: json.dump(disp_doc,f,indent=2); f.write("\n")
+tst=os.lstat(hj)
+intent=dict(settled)
+intent.update({"settled":False,"prior_state":None,"prior_target_exists":True,
+ "prior_target_sha256":hashlib.sha256(seed).hexdigest(),
+ "staged_target_id":[tst.st_dev, tst.st_ino],"staged_target_name":name,
+ "displaced_target_name":None,"displaced_target_id":None})
+with open(sp,"w") as f: json.dump(intent,f,indent=2); f.write("\n")
+PY
+CODEX_HOME="$CHT85" bash "$INSTALL" --hooks >"$TMP/t85a.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t8-5 recovery REFUSED to settle the exchange before checking the displaced document" $?
+grep -lq "intervening-t8" "$CHT85"/hooks.json.braind-recovered* 2>/dev/null; check "1de6t8-5 the displaced intervening save is preserved at a named recovery copy (not dropped in a temp)" $?
+[[ ! -e "$CHT85/.hooks.braind-craft8.tmp" && $(managed_count "$CHT85/hooks.json" braind-session-start.sh) == 1 && $(has_cmd "$CHT85/hooks.json" "/tools/seed-t8.sh") == yes ]]; check "1de6t8-5 staged temp consumed by the recovery copy; active hooks.json untouched" $?
+CODEX_HOME="$CHT85" bash "$INSTALL" --hooks >"$TMP/t85b.log" 2>&1; check "1de6t8-5 retry after the displaced save was surfaced exits 0" $?
+
+# ---------- 1de6t8-6: stale protected record must not satisfy stage 2 ----------
+# The older description-only protective record names the plain
+# registration protected; the user then narrows it to resume-only.
+# A resume-only registration cannot provide the unfiltered
+# SessionStart behavior stage 2 ships: reinstall must preserve it
+# and refuse, exactly as the same file does in a fresh home.
+CHT86="$TMP/cht86"; mkdir -p "$CHT86"
+python3 - "$CHT86" "$CODEX_DIR" <<'PY'
+import hashlib,json,os,shlex,sys
+home,root=sys.argv[1:3]
+cmd=shlex.quote(os.path.join(root,"hooks","scripts","braind-session-start.sh"))
+desc=json.load(open(os.path.join(root,"hooks","hooks.json")))["description"]
+doc={"description":desc,"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":cmd}]}]}}
+raw=(json.dumps(doc,indent=2)+"\n").encode(); open(os.path.join(home,"hooks.json"),"wb").write(raw)
+sha=hashlib.sha256(raw).hexdigest()
+prot={"script":"braind-session-start.sh","stage":"2","event":"SessionStart","command":cmd,"group_created":False,"group_base":{},"hook":{"type":"command","command":cmd}}
+st={"version":2,"created_hooks_json":False,"installed_sha256":sha,"intended_exists":True,"installed":[],"protected":[prot],"settled":True,"prior_state":None,"prior_target_exists":True,"prior_target_sha256":sha,"legacy_v1":False,"backup_owed":False,"staged_target_id":None}
+with open(os.path.join(home,".braind-codex-hooks-state.json"),"w") as f: json.dump(st,f,indent=2); f.write("\n")
+PY
+CODEX_HOME="$CHT86" bash "$INSTALL" --hooks >"$TMP/t86a.log" 2>&1; check "1de6t8-6 setup: install over the satisfied protected record exits 0" $?
+python3 - "$CHT86/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p)); s["hooks"]["SessionStart"][0]["matcher"]="resume"
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+SUMT86=$(sha256sum "$CHT86/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHT86" bash "$INSTALL" --hooks >"$TMP/t86b.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t8-6 reinstall REFUSED: the resume-only registration does not satisfy stage 2 despite the stale protected record" $?
+[[ $(sha256sum "$CHT86/hooks.json" | cut -d' ' -f1) == "$SUMT86" && $(managed_count "$CHT86/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6t8-6 resume-only user registration preserved byte-identical, not duplicated" $?
 
 # ---------- installer text invariants ----------
 grep -q "CODEX_HOME" "$INSTALL"; check "installer target is CODEX_HOME-overridable" $?

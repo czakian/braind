@@ -83,7 +83,16 @@
 # foreign group needs its index, and removes or reuses an
 # installer-appended trailing slot so cycles do not accumulate empty
 # groups; an unavoidable in-group index shift names the affected
-# foreign hook and the /hooks re-review step. --dry-run: none.
+# foreign hook and the /hooks re-review step. File identity is
+# content+provenance, never filename alone (1de6t8): only a
+# displaced document the pending intent records (name + inode) is
+# ever reconciled, ownership retires only on a verified surviving
+# document, a protected registration edited into the owned form
+# stays undeletable-by-us, publication failure always leaves a
+# valid hooks.json in place, recovery verifies the displaced
+# document before settling an exchange, and a stale protected
+# record never substitutes for current template validation.
+# --dry-run: none.
 #
 # This installer writes no AGENTS.md anywhere: ~/.codex/AGENTS.md
 # symlinks the shared ~/.agents/AGENTS.md and the bootstrap item owns
@@ -342,13 +351,22 @@ def _displace_to_temp(path):
 def _restore_displaced_file(disp, path, why):
     """Link displaced bytes back no-overwrite. When a newer save
     already occupies path, that save wins and the displaced bytes
-    move to a reported recovery copy instead of being lost."""
+    move to a reported recovery copy instead of being lost. A link
+    FAILURE against an absent path falls back to renaming the
+    displaced file back (1de6t8-4): publication failure must never
+    strand the original bytes outside their active pathname."""
     try:
         os.link(disp, path)
     except FileExistsError:
         _preserve_displaced(disp, path, why)
         return
     except OSError:
+        if not os.path.lexists(path):
+            try:
+                os.rename(disp, path)
+                return
+            except OSError:
+                pass
         _preserve_displaced(disp, path, why)
         return
     try: os.unlink(disp)
@@ -1034,10 +1052,11 @@ import hashlib
 def _sha(data):
     return hashlib.sha256(data).hexdigest()
 
-def _rename_exchange_file(a, b):
-    """Atomically exchange two pathnames (renameat2
-    RENAME_EXCHANGE): hooks.json is never absent and never holds
-    partial bytes during a replacement (1de6t7-1)."""
+def _renameat2_file(a, b, flags):
+    """One renameat2 call: flags 2 exchanges two pathnames (hooks.json
+    is never absent and never holds partial bytes during a
+    replacement, 1de6t7-1); flags 1 renames only onto an absent name,
+    which restores displaced bytes without a link (1de6t8-4)."""
     import ctypes, platform
     _num = {"x86_64": 316, "amd64": 316, "aarch64": 276,
             "arm64": 276, "i386": 353, "i686": 353}.get(
@@ -1048,7 +1067,7 @@ def _rename_exchange_file(a, b):
         _libc = ctypes.CDLL(None, use_errno=True)
         _libc.syscall.restype = ctypes.c_long
         _r = _libc.syscall(_num, -100, os.fsencode(a), -100,
-                           os.fsencode(b), 2)
+                           os.fsencode(b), flags)
     except OSError:
         raise
     except Exception as _ex:
@@ -1056,6 +1075,12 @@ def _rename_exchange_file(a, b):
     if _r != 0:
         _e = ctypes.get_errno()
         raise OSError(_e, os.strerror(_e))
+
+def _rename_exchange_file(a, b):
+    _renameat2_file(a, b, 2)  # RENAME_EXCHANGE
+
+def _rename_noreplace_file(a, b):
+    _renameat2_file(a, b, 1)  # RENAME_NOREPLACE
 
 def _backup_regular(p):
     """The first-backup obligation is satisfied only by a REGULAR
@@ -1082,7 +1107,8 @@ STATE_KEYS = ("version", "created_hooks_json", "installed_sha256",
               "intended_exists", "installed", "settled", "prior_state",
               "prior_target_exists", "prior_target_sha256",
               "legacy_v1", "backup_owed", "protected",
-              "staged_target_id")
+              "staged_target_id", "staged_target_name",
+              "displaced_target_name", "displaced_target_id")
 # The fields every shipped v2 writer (55d1110 on, e138779 included)
 # always wrote. Ownership comes only from a COMPLETE record (b55f
 # t8-3): a partial record missing any of these is no writer's output
@@ -1096,7 +1122,9 @@ def _snapshot(st):
     # A settled snapshot never carries staged-publication evidence:
     # it describes one unsettled intent's staged temp only (1de6t5-5).
     snap.update({"version": 2, "settled": True, "prior_state": None,
-                 "staged_target_id": None})
+                 "staged_target_id": None, "staged_target_name": None,
+                 "displaced_target_name": None,
+                 "displaced_target_id": None})
     if not isinstance(snap.get("protected"), list):
         snap["protected"] = []
     return snap
@@ -1204,6 +1232,22 @@ def _valid_state(doc, allow_prior=True):
     if _stid is not None and not (
             isinstance(_stid, list) and len(_stid) == 2
             and all(type(v) is int and v >= 0 for v in _stid)):
+        return False
+    # Publication provenance (1de6t8-1/5): the BASENAMES of the staged
+    # temp an unsettled intent exchanged and of the displaced document
+    # it recorded, each with its inode identity. A filename alone
+    # never grants recovery authority over a file; these recorded
+    # name+identity pairs are the only files recovery may touch.
+    for key in ("staged_target_name", "displaced_target_name"):
+        _nm = doc.get(key)
+        if _nm is not None and not (
+                isinstance(_nm, str) and _nm not in ("", ".", "..")
+                and "/" not in _nm):
+            return False
+    _dtid = doc.get("displaced_target_id")
+    if _dtid is not None and not (
+            isinstance(_dtid, list) and len(_dtid) == 2
+            and all(type(v) is int and v >= 0 for v in _dtid)):
         return False
     inst = doc.get("installed", [])
     if not isinstance(inst, list) or not all(_valid_entry(e) for e in inst):
@@ -1444,9 +1488,16 @@ def _reserve_protected(occs, protected_list, own_base, own_hook=None):
     # user-edited hook, never ours to delete)", and no recorded fact
     # separates them. The same holds when a survivor matches
     # NEITHER recorded hook definition (matcher and hook both
-    # edited on one side or the other). A survivor still holding
-    # the owned definition exactly, where the protected definition
-    # differs, stays identifiable (1de6t3-2) and is allowed through.
+    # edited on one side or the other) — and, since 1de6t8-3, when
+    # the survivor matches the owned definition EXACTLY while the
+    # protected definition differs: "protected deleted, owned
+    # survived" and "owned deleted, protected edited on BOTH axes
+    # (matcher cleared, hook extras removed) into the exact owned
+    # form" produce byte-identical files and records, so edit
+    # history wins over content match and the survivor is
+    # undeletable-by-us either way. (This narrows the 1de6t3-2
+    # allowance, whose two histories the t8 control run showed to
+    # be indistinguishable.)
     if _unresolved and 0 < len(occs) < 1 + len(protected_list):
         for _p in _unresolved:
             _ph = _p.get("hook") if "hook" in _p else None
@@ -1469,6 +1520,17 @@ def _reserve_protected(occs, protected_list, own_base, own_hook=None):
                             "a protected registration is unresolved "
                             "in a shrunken pool and the survivor "
                             "matches neither recorded hook definition")
+                    if _o[1] == own_hook and (
+                            own_base is None or _o[0] == own_base):
+                        raise ValueError(
+                            "a protected registration is unresolved "
+                            "in a shrunken pool and the sole "
+                            "survivor matches the owned registration "
+                            "exactly — it fits both the owned "
+                            "registration (protected deleted) and "
+                            "the protected one edited into the "
+                            "owned form (owned deleted), which no "
+                            "recorded fact separates")
                 elif _pb is not None and _o[0] != _pb:
                     raise ValueError(
                         "a protected registration is unresolved in "
@@ -1531,6 +1593,58 @@ def recover_state(st):
     if (intended_exists and cur_sha is not None
             and cur_sha == st.get("installed_sha256")) \
             or (not intended_exists and not cur_exists):
+        # The staged inode at hooks.json proves the EXCHANGE
+        # happened; it cannot prove the document the exchange
+        # displaced passed its comparison (1de6t8-5). The displaced
+        # bytes sit at the staged temp's recorded name: verify them
+        # against the expected prior digest BEFORE settling. An
+        # intervening user save the exchange displaced is preserved
+        # at a named recovery copy and reported by this refusal —
+        # the next rerun settles with that save already surfaced.
+        _sname = st.get("staged_target_name")
+        if intended_exists and cur_exists \
+                and isinstance(_sname, str) \
+                and st.get("prior_target_exists"):
+            _spath = os.path.join(target_dir, _sname)
+            if os.path.lexists(_spath):
+                _sbytes = None
+                try:
+                    if stat.S_ISREG(os.lstat(_spath).st_mode):
+                        with open(_spath, "rb") as _f:
+                            _sbytes = _f.read()
+                except OSError:
+                    _sbytes = None
+                if _sbytes is None:
+                    raise SystemExit(
+                        f"codex install: the staged temp {_spath} "
+                        "left by an interrupted exchange is not a "
+                        "readable regular file, so the document it "
+                        "displaced cannot be verified — refusing to "
+                        "settle the exchange (the intent record is "
+                        "retained); inspect it, then rerun")
+                if _sha(_sbytes) in (st.get("prior_target_sha256"),
+                                     st.get("installed_sha256")):
+                    try: os.unlink(_spath)  # verified prior/staged bytes
+                    except OSError: pass
+                    try: fsync_dir(target_dir)
+                    except OSError: pass
+                else:
+                    _recp = target_path + ".braind-recovered"
+                    _n = 1
+                    while os.path.lexists(_recp):
+                        _recp = f"{target_path}.braind-recovered.{_n}"
+                        _n += 1
+                    try: os.rename(_spath, _recp)
+                    except OSError: _recp = _spath
+                    raise SystemExit(
+                        "codex install: an interrupted exchange "
+                        "displaced a hooks document that is NOT the "
+                        "checked prior document (an intervening "
+                        f"save); it is preserved at {_recp} "
+                        "(recovery copy) and the exchange is NOT "
+                        "settled until you reconcile it — move the "
+                        "recovery copy back to hooks.json if it is "
+                        "the document you want kept, then rerun")
         settled = _snapshot(st)  # payload landed
         if not settled.get("installed"):
             if not cur_exists:
@@ -1809,92 +1923,86 @@ if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
                      "refusing to use it as the hooks lock")
 try:
     fcntl.flock(lock_fd, fcntl.LOCK_EX)
-    # Reconcile a displaced document an interrupted publish left
-    # behind BEFORE anything reads the target (1de6t7-1): absence
-    # beside a .hooks.braind-displaced-*.tmp orphan is never a
-    # fresh installation. With no target, the single orphan IS
-    # the prior document and is linked back; beside a surviving
-    # target an identical orphan is a disposable duplicate and a
-    # differing one refuses with both preserved, so a retry can
-    # never silently drop the user's hooks.
-    _orphans = []
-    try:
-        _dir_names = os.listdir(target_dir)
-    except OSError:
-        _dir_names = []
-    for _n in sorted(_dir_names):
-        if not (_n.startswith(".hooks.braind-displaced-")
-                and _n.endswith(".tmp")):
-            continue
-        _p = os.path.join(target_dir, _n)
-        try:
-            _ost = os.lstat(_p)
-        except OSError:
-            continue
-        if not stat.S_ISREG(_ost.st_mode):
-            raise SystemExit(
-                f"codex install: displaced hooks document {_p} is "
-                "not a regular file; refusing to reconcile or drop "
-                "it — inspect it, then rerun")
-        if _ost.st_size == 0:
-            try: os.unlink(_p)  # our empty pre-rename placeholder
-            except OSError: pass
-            continue
-        _orphans.append(_p)
-    if _orphans and os.path.lexists(target_path):
-        _cur_orphan_cmp = None
-        try:
-            if stat.S_ISREG(os.lstat(target_path).st_mode):
-                with open(target_path, "rb") as _f:
-                    _cur_orphan_cmp = _f.read()
-        except OSError:
-            _cur_orphan_cmp = None
-        _differing = []
-        for _p in _orphans:
-            _same = False
-            if _cur_orphan_cmp is not None:
+    # Ownership state loads FIRST (1de6t8-1): a displaced document
+    # is reconciled only when the pending intent RECORDS it — its
+    # basename AND the inode identity of the document displaced.
+    # File identity is content+provenance, never filename alone: a
+    # user backup that merely matches the displaced-temp shape
+    # (empty and byte-identical ones included) is preserved
+    # untouched and never promoted, deleted or refused over.
+    state, legacy = load_state()
+    _rec_disp_name = state.get("displaced_target_name") \
+        if state is not None and not state.get("settled", True) else None
+    _rec_disp_id = state.get("displaced_target_id") \
+        if state is not None and not state.get("settled", True) else None
+    if isinstance(_rec_disp_name, str):
+        _p = os.path.join(target_dir, _rec_disp_name)
+        if os.path.lexists(_p):
+            try:
+                _ost = os.lstat(_p)
+            except OSError:
+                _ost = None
+            if _ost is None or not stat.S_ISREG(_ost.st_mode) \
+                    or (isinstance(_rec_disp_id, list)
+                        and [_ost.st_dev, _ost.st_ino]
+                        != list(_rec_disp_id)):
+                raise SystemExit(
+                    f"codex install: recorded displaced document "
+                    f"{_p} is not the regular file the pending "
+                    "operation displaced (its identity does not "
+                    "match the record); refusing to reconcile or "
+                    "drop it — inspect it, then rerun (the intent "
+                    "record is retained)")
+            if os.path.lexists(target_path):
+                _cur_orphan_cmp = None
+                try:
+                    if stat.S_ISREG(os.lstat(target_path).st_mode):
+                        with open(target_path, "rb") as _f:
+                            _cur_orphan_cmp = _f.read()
+                except OSError:
+                    _cur_orphan_cmp = None
                 try:
                     with open(_p, "rb") as _f:
-                        _same = _f.read() == _cur_orphan_cmp
+                        _disp_cmp = _f.read()
                 except OSError:
-                    _same = False
-            if _same:
-                try: os.unlink(_p)
-                except OSError: pass
+                    _disp_cmp = None
+                # Disposable only with provenance AND content:
+                # byte-identical to the surviving target, or the
+                # verified prior bytes beside the intended landing.
+                _disposable = _disp_cmp is not None and (
+                    _cur_orphan_cmp is not None
+                    and _disp_cmp == _cur_orphan_cmp
+                    or _sha(_disp_cmp) == state.get(
+                        "prior_target_sha256")
+                    and _cur_orphan_cmp is not None
+                    and _sha(_cur_orphan_cmp) == state.get(
+                        "installed_sha256"))
+                if _disposable:
+                    try: os.unlink(_p)
+                    except OSError: pass
+                else:
+                    raise SystemExit(
+                        f"codex install: recorded displaced hooks "
+                        f"document {_p} from an interrupted publish "
+                        "differs from the current hooks.json; "
+                        "refusing to drop either — move the "
+                        "document you want kept to hooks.json "
+                        "(and remove the other), then rerun")
             else:
-                _differing.append(_p)
-        if _differing:
-            raise SystemExit(
-                "codex install: displaced hooks document(s) "
-                + ", ".join(_differing)
-                + " from an interrupted publish differ from the "
-                "current hooks.json; refusing to drop either — "
-                "move the document you want kept to hooks.json "
-                "(and remove the other), then rerun")
-    elif _orphans:
-        if len(_orphans) > 1:
-            raise SystemExit(
-                "codex install: several displaced hooks documents "
-                + ", ".join(_orphans)
-                + " survive beside an absent hooks.json; refusing "
-                "to guess which is current — move the one you "
-                "want kept to hooks.json, then rerun")
-        try:
-            with open(_orphans[0], encoding="utf-8") as _f:
-                _odoc = json.load(_f)
-            if not isinstance(_odoc, dict):
-                raise ValueError("top level is not an object")
-        except (OSError, ValueError) as _e:
-            raise SystemExit(
-                f"codex install: displaced hooks document "
-                f"{_orphans[0]} cannot be reconciled ({_e}); it is "
-                "preserved untouched — inspect or move it to "
-                "hooks.json yourself, then rerun")
-        os.link(_orphans[0], target_path)
-        try: os.unlink(_orphans[0])
-        except OSError: pass
-        fsync_dir(target_dir)
-    state, legacy = load_state()
+                try:
+                    with open(_p, encoding="utf-8") as _f:
+                        _odoc = json.load(_f)
+                    if not isinstance(_odoc, dict):
+                        raise ValueError("top level is not an object")
+                except (OSError, ValueError) as _e:
+                    raise SystemExit(
+                        f"codex install: recorded displaced hooks "
+                        f"document {_p} cannot be reconciled "
+                        f"({_e}); it is preserved untouched — "
+                        "inspect or move it to hooks.json yourself, "
+                        "then rerun")
+                os.rename(_p, target_path)
+                fsync_dir(target_dir)
     if state is not None and not state.get("settled", True):
         state = recover_state(state)
         # Recovery restores the prior state's OWNERSHIP SEMANTICS,
@@ -2281,9 +2389,28 @@ try:
             # checkout's claim: the registration is known-unowned
             # and already satisfies the install, so it is kept in
             # place unclaimed instead of refusing or duplicating.
+            # Satisfaction is the COMPLETE current registration
+            # against the shipped template (1de6t8-6) — the event,
+            # the group base (matcher) and the hook definition:
+            # a stale protected record naming the command path
+            # alone never substitutes for that validation, so a
+            # registration since narrowed to resume-only does NOT
+            # satisfy stage 2 and falls through to the collision
+            # refusal below, preserved.
+            _tpl_base2 = {k: v for k, v in _tpl.items()
+                          if k != "hooks"}
+            def _reg_satisfies(_base, _h):
+                return _base == _tpl_base2 \
+                    and isinstance(_h, dict) \
+                    and set(_h) == set(_hook) and all(
+                        _h[k] == _hook[k] for k in _hook
+                        if k != "command") \
+                    and _literal_token(_h.get("command")) == _want_tok
             _prot_satisfied = not recorded and any(
                 _p.get("event") == _ev
-                and _literal_token(_p.get("command")) == _want_tok
+                and "group_base" in _p and "hook" in _p
+                and _reg_satisfies(_p.get("group_base", {}),
+                                   _p.get("hook"))
                 for _p in protected_entries)
             _collision = None
             _gs = hooks.get(_ev)
@@ -2303,7 +2430,9 @@ try:
                                 and not _prot_satisfied:
                             _collision = _c
                         elif _prot_satisfied \
-                                and _literal_token(_c) == _want_tok:
+                                and _reg_satisfies(
+                                    {k: v for k, v in _g.items()
+                                     if k != "hooks"}, _h):
                             satisfied_unowned.add(_nm)
                         elif not _has_owned_occ \
                                 and managed_name(_c) == _nm:
@@ -3010,16 +3139,36 @@ try:
             # later user save is restored untouched (or kept at a
             # reported recovery path if the name was taken again)
             # and the run refuses; the later save always wins.
+            def _fresh_displaced_path():
+                # A fresh NON-EXISTENT displaced name (1de6t8-1): no
+                # empty placeholder file is ever created, so an
+                # empty displaced-named file found later is never
+                # this installer's to delete.
+                while True:
+                    _disp = os.path.join(
+                        target_dir,
+                        ".hooks.braind-displaced-"
+                        + os.urandom(6).hex() + ".tmp")
+                    if not os.path.lexists(_disp):
+                        return _disp
+            def _record_displaced(_disp):
+                # Provenance BEFORE displacement (1de6t8-1): the
+                # pending intent records the displaced name and the
+                # CURRENT target's inode identity (the inode the
+                # rename/link is about to put there), so recovery
+                # may touch exactly that file and no other.
+                _tst2 = os.lstat(target_path)
+                intent["displaced_target_name"] = \
+                    os.path.basename(_disp)
+                intent["displaced_target_id"] = [_tst2.st_dev,
+                                                  _tst2.st_ino]
+                write_state_obj(intent)
             def _displace_target():
-                _fd, _disp = tempfile.mkstemp(
-                    dir=target_dir, prefix=".hooks.braind-displaced-",
-                    suffix=".tmp")
-                os.close(_fd)  # our empty placeholder; rename replaces it
+                _disp = _fresh_displaced_path()
+                _record_displaced(_disp)
                 try:
                     os.rename(target_path, _disp)
                 except OSError as _e:
-                    try: os.unlink(_disp)
-                    except OSError: pass
                     raise SystemExit(
                         "codex install: hooks.json changed after the "
                         f"final check ({_e}); refusing to overwrite or "
@@ -3034,12 +3183,16 @@ try:
                 except OSError:
                     return None
             def _restore_displaced(_disp):
-                """Link displaced bytes back no-overwrite; returns a
+                """Restore displaced bytes at hooks.json; returns a
                 recovery path when the name was taken again (the
-                displaced file is retained there), else None."""
-                try:
-                    os.link(_disp, target_path, follow_symlinks=False)
-                except FileExistsError:
+                displaced file is retained there), else None. The
+                restore itself never depends on a single primitive
+                (1de6t8-4): link first, then a no-replace rename,
+                then — only while the target is still absent — a
+                plain rename, so a publication failure always
+                leaves a valid hooks.json in place instead of
+                stranding the original in a displaced temp."""
+                def _recovery():
                     _rec = target_path + ".braind-recovered"
                     _n = 1
                     while os.path.lexists(_rec):
@@ -3048,8 +3201,23 @@ try:
                     try: os.rename(_disp, _rec)
                     except OSError: _rec = _disp
                     return _rec
+                try:
+                    os.link(_disp, target_path, follow_symlinks=False)
+                except FileExistsError:
+                    return _recovery()
                 except Exception:
-                    return _disp
+                    if os.path.lexists(target_path):
+                        return _recovery()
+                    try:
+                        _rename_noreplace_file(_disp, target_path)
+                    except OSError as _ne:
+                        if getattr(_ne, "errno", None) == 17 \
+                                or os.path.lexists(target_path):
+                            return _recovery()
+                        try: os.rename(_disp, target_path)
+                        except OSError: return _disp
+                    fsync_dir(target_dir)
+                    return None
                 try: os.unlink(_disp)
                 except OSError: pass
                 fsync_dir(target_dir)
@@ -3080,6 +3248,9 @@ try:
                       "prior_target_sha256": cur_sha,
                       "legacy_v1": False, "backup_owed": False,
                       "staged_target_id": None,
+                      "staged_target_name": None,
+                      "displaced_target_name": None,
+                      "displaced_target_id": None,
                       "protected": scan_protected(stripped, final_entries)}
             if delete_file:
                 write_state_obj(intent)
@@ -3115,6 +3286,12 @@ try:
                     _tst = os.lstat(tmp_path)
                     intent["staged_target_id"] = [_tst.st_dev,
                                                   _tst.st_ino]
+                    # The temp's NAME too (1de6t8-5): after an
+                    # exchange it holds the displaced document, and
+                    # recovery must verify THAT document before
+                    # settling — possible only if intent names it.
+                    intent["staged_target_name"] = \
+                        os.path.basename(tmp_path)
                     write_state_obj(intent)
                     check_unchanged()
                     if existed:
@@ -3184,9 +3361,55 @@ try:
                             os.unlink(tmp_path)  # verified old bytes
                             _tmp_disposable = True
                         else:
-                            _disp = _displace_target()
-                            if _displaced_bytes(_disp) != raw_before:
-                                _cas_refuse(_disp, "was saved over")
+                            # Link-first fallback (1de6t8-4): the
+                            # original is hardlinked to the recorded
+                            # displaced name while hooks.json STILL
+                            # names it, so a link failure refuses
+                            # BEFORE any displacement and the
+                            # original never leaves its pathname.
+                            # Only a verified displaced copy (same
+                            # inode, checked bytes) lets the name be
+                            # freed for the staged link; any later
+                            # failure restores by link-or-rename in
+                            # _restore_displaced.
+                            _disp = _fresh_displaced_path()
+                            _record_displaced(_disp)
+                            try:
+                                os.link(target_path, _disp)
+                            except OSError as _e:
+                                raise SystemExit(
+                                    "codex install: preserving "
+                                    "hooks.json before replacement "
+                                    f"failed ({_e}); refusing "
+                                    "before displacing it — the "
+                                    "original file is untouched; "
+                                    "rerun to reconcile it")
+                            try:
+                                _same_inode = (
+                                    os.lstat(_disp).st_ino
+                                    == os.lstat(target_path).st_ino
+                                    and os.lstat(_disp).st_dev
+                                    == os.lstat(target_path).st_dev)
+                            except OSError:
+                                _same_inode = False
+                            if not _same_inode \
+                                    or _displaced_bytes(_disp) \
+                                    != raw_before:
+                                # A concurrent save won: our link
+                                # name is the only thing we created
+                                # (the target was never displaced),
+                                # so dropping that name is safe and
+                                # the current file stays untouched.
+                                try: os.unlink(_disp)
+                                except OSError: pass
+                                raise SystemExit(
+                                    "codex install: hooks.json was "
+                                    "saved over after the final "
+                                    "check; refusing to overwrite "
+                                    "it — the current file is "
+                                    "untouched; rerun to reconcile "
+                                    "it")
+                            os.unlink(target_path)
                             try:
                                 os.link(tmp_path, target_path)
                             except FileExistsError:
@@ -3226,10 +3449,41 @@ try:
                         try: os.unlink(tmp_path)
                         except OSError: pass
                     raise
+            if not delete_file:
+                # Ownership settles only on a VERIFIED surviving
+                # document (1de6t8-2): an editor save that lands
+                # after the exchange (restoring its prior document,
+                # managed registration included) must not let a
+                # replacement rollback retire ownership while the
+                # owned registration survives. The surviving file
+                # must BE the staged inode holding the published
+                # bytes; anything else preserves the document and
+                # retains the pending intent for the rerun.
+                _post_ok = False
+                try:
+                    _pst = os.lstat(target_path)
+                    if stat.S_ISREG(_pst.st_mode) \
+                            and intent.get("staged_target_id") \
+                            == [_pst.st_dev, _pst.st_ino]:
+                        with open(target_path, "rb") as _f:
+                            _post_ok = _f.read() == new_bytes
+                except OSError:
+                    _post_ok = False
+                if not _post_ok:
+                    raise SystemExit(
+                        "codex install: hooks.json was saved over "
+                        "after publication, so the surviving "
+                        "document is not the one this operation "
+                        "published; preserving it and retaining "
+                        "the pending ownership record (nothing was "
+                        "retired) — rerun to reconcile it")
             if final_entries or not delete_file:
                 settled = dict(intent)
                 settled.update({"settled": True, "prior_state": None,
                                 "staged_target_id": None,
+                                "staged_target_name": None,
+                                "displaced_target_name": None,
+                                "displaced_target_id": None,
                                 "prior_target_exists": not delete_file,
                                 "prior_target_sha256": intent["installed_sha256"]})
                 if not final_entries:

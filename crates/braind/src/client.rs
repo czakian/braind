@@ -118,13 +118,32 @@ impl RelaunchKey {
     }
 
     fn current_from(proc_root: &Path, slot_env: Option<std::ffi::OsString>) -> Option<Self> {
-        let self_stat = std::fs::read(proc_root.join("self/stat")).ok()?;
+        Self::current_with(|p| std::fs::read(proc_root.join(p)).ok(), slot_env)
+    }
+
+    fn current_with(
+        mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+        slot_env: Option<std::ffi::OsString>,
+    ) -> Option<Self> {
+        let self_stat = read("self/stat")?;
         let (ppid, _) = parse_proc_stat(&self_stat)?;
         if ppid == 0 {
             return None;
         }
-        let parent_stat = std::fs::read(proc_root.join(ppid.to_string()).join("stat")).ok()?;
+        let parent_stat = read(&format!("{ppid}/stat"))?;
         let (_, start) = parse_proc_stat(&parent_stat)?;
+        // The ppid and the start just read must name the SAME
+        // process (675e turn-2): if the parent died between the two
+        // reads its pid can already be reused, and `start` would be
+        // the replacement's — a key that resumes THAT parent's
+        // session. A dead parent reparents this process at exit, so
+        // re-sample self: any change (or an unreadable re-sample)
+        // means the pair may be mixed, and there is no key.
+        let self_stat = read("self/stat")?;
+        let (ppid_now, _) = parse_proc_stat(&self_stat)?;
+        if ppid_now != ppid {
+            return None;
+        }
         Some(RelaunchKey {
             parent_pid: ppid,
             parent_start: start,
@@ -151,11 +170,29 @@ pub struct SessionClaim {
     store: PathBuf,
 }
 
+/// Whether `id` can ride the session-id wire format at all: MCP
+/// session ids are visible ASCII (`0x21..=0x7E` — no space, no
+/// controls, no DEL, nothing non-ASCII). Anything else is dropped
+/// to an empty id by `HeaderValue::to_str` daemon-side, so a stored
+/// id outside this set would pass a naive check yet be unusable on
+/// every relaunch (675e turn-2).
+fn is_wire_session_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
 impl SessionClaim {
     /// Store `session` as this key's relaunch target (atomic rename).
     /// `pub(crate)`: the shim (T2c) persists its self-minted id through
-    /// the same claim, so both transports share one store.
+    /// the same claim, so both transports share one store. A session
+    /// id the wire cannot carry is refused here rather than written
+    /// into a store every later relaunch would choke on.
     pub(crate) fn persist(&self, session: &str) -> std::io::Result<()> {
+        if !is_wire_session_id(session) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("session id {session:?} is not visible ASCII"),
+            ));
+        }
         let tmp = self.store.with_extension("tmp");
         std::fs::write(&tmp, format!("{session}\n"))?;
         std::fs::rename(&tmp, &self.store)
@@ -207,10 +244,10 @@ pub fn claim_session(home: &Path, key: &RelaunchKey) -> Result<ClaimOutcome, Str
     let stored = match std::fs::read_to_string(&store) {
         Ok(text) => {
             let id = text.trim();
-            if id.is_empty() || id.chars().any(char::is_whitespace) {
+            if !is_wire_session_id(id) {
                 return Err(format!(
-                    "connect session store {} is malformed (expected one session id); \
-                     preserved untouched — fix or remove it to start fresh",
+                    "connect session store {} is malformed (expected one visible-ASCII \
+                     session id); preserved untouched — fix or remove it to start fresh",
                     store.display()
                 ));
             }
@@ -615,6 +652,69 @@ mod tests {
         assert!(RelaunchKey::current_from(root.path(), None).is_none());
     }
 
+    // 675e turn-2: the ppid and the parent start must name the SAME
+    // process. If the parent dies (and its pid is reused) between the
+    // two reads, the bridge is reparented — a second self sample then
+    // disagrees, and the key must be refused (fresh without claim),
+    // never assembled from the replacement process's start time.
+    #[test]
+    fn current_key_rejects_a_parent_that_changes_between_samples() {
+        // Stable parent: both self samples agree, key is sampled.
+        let mut self_reads = 0;
+        let key = RelaunchKey::current_with(
+            |p| {
+                if p == "self/stat" {
+                    self_reads += 1;
+                    Some(fake_stat(100, 50, 1))
+                } else if p == "50/stat" {
+                    Some(fake_stat(50, 1, 777))
+                } else {
+                    None
+                }
+            },
+            None,
+        );
+        let key = key.expect("a stable parent still yields a key");
+        assert_eq!((key.parent_pid, key.parent_start.as_str()), (50, "777"));
+        assert!(self_reads >= 2, "parent identity is re-sampled");
+
+        // Parent changed between samples (died + pid reused; the
+        // bridge was reparented to pid 1): no key.
+        let mut self_reads = 0;
+        let key = RelaunchKey::current_with(
+            |p| {
+                if p == "self/stat" {
+                    self_reads += 1;
+                    Some(fake_stat(100, if self_reads == 1 { 50 } else { 1 }, 1))
+                } else if p == "50/stat" {
+                    // The reused pid's start: must never be adopted.
+                    Some(fake_stat(50, 1, 999))
+                } else {
+                    None
+                }
+            },
+            None,
+        );
+        assert!(key.is_none(), "a changed parent yields no key: {key:?}");
+
+        // Second self sample unreadable: no key either.
+        let mut self_reads = 0;
+        let key = RelaunchKey::current_with(
+            |p| {
+                if p == "self/stat" {
+                    self_reads += 1;
+                    (self_reads == 1).then(|| fake_stat(100, 50, 1))
+                } else if p == "50/stat" {
+                    Some(fake_stat(50, 1, 777))
+                } else {
+                    None
+                }
+            },
+            None,
+        );
+        assert!(key.is_none(), "an unreadable re-sample yields no key");
+    }
+
     #[test]
     fn slot_identity_is_the_exact_env_bytes() {
         use std::os::unix::ffi::OsStringExt as _;
@@ -727,7 +827,18 @@ mod tests {
         };
         let store = claim.store.clone();
         drop(claim);
-        for bad in ["two tokens\n", "", "  \n"] {
+        // 675e turn-2: valid UTF-8 the wire cannot carry (a non-ASCII
+        // letter, an embedded control byte, DEL) is as malformed as a
+        // blank store — `HeaderValue::to_str` would drop it to ""
+        // daemon-side on every relaunch.
+        for bad in [
+            "two tokens\n",
+            "",
+            "  \n",
+            "sess-é\n",
+            "sess-\u{1}x\n",
+            "sess-\u{7f}\n",
+        ] {
             std::fs::write(&store, bad).unwrap();
             let err = match claim_session(home.path(), &key) {
                 Ok(_) => panic!("malformed store {bad:?} must refuse, not claim fresh"),
@@ -746,6 +857,25 @@ mod tests {
             "non-UTF8 store must refuse, not claim fresh"
         );
         assert_eq!(std::fs::read(&store).unwrap(), [0xff, 0xfe]);
+    }
+
+    #[test]
+    fn persist_refuses_a_wire_invalid_session_id() {
+        let home = tempfile::tempdir().unwrap();
+        let key = RelaunchKey::new(7, "100", "alpha");
+        let ClaimOutcome::Fresh(claim) = claim_session(home.path(), &key).unwrap() else {
+            panic!("first claim is fresh");
+        };
+        for bad in ["sess-é", "sess-\u{1}x", "", "two tokens"] {
+            let err = claim.persist(bad).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
+            assert!(!claim.store.exists(), "nothing stored for {bad:?}");
+        }
+        claim.persist("sess-ok_1.~").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&claim.store).unwrap().trim(),
+            "sess-ok_1.~"
+        );
     }
 
     #[test]

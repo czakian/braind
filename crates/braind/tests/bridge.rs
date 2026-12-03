@@ -178,6 +178,16 @@ impl ParentStub {
     }
 }
 
+/// Whether a `/proc/<pid>/stat` read error means the process is
+/// gone: ENOENT (no such entry), or ESRCH — procfs answers ESRCH
+/// when the entry vanishes between open and read, e.g. the parent
+/// stub reaped the bridge mid-`read` (675e turn-2). Any other error
+/// is NOT evidence of death.
+fn stat_read_means_gone(e: &std::io::Error) -> bool {
+    const ESRCH: i32 = 3; // Linux: no such process
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(ESRCH)
+}
+
 /// Wait until `pid` is dead: gone from `/proc`, or (with
 /// `zombie_is_dead`) a zombie — state Z has released its fds, the
 /// claim flock included. Any other observation error is surfaced,
@@ -185,7 +195,7 @@ impl ParentStub {
 fn wait_for_death(pid: u32, zombie_is_dead: bool) {
     wait_for("bridge death", || {
         match std::fs::read(format!("/proc/{pid}/stat")) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(()),
+            Err(e) if stat_read_means_gone(&e) => Some(()),
             Err(e) => panic!("observing bridge {pid} death: {e}"),
             Ok(bytes) => {
                 let close = bytes
@@ -278,6 +288,44 @@ impl BridgeProc {
         wait_for_death(self.pid, false);
         self.writer.take();
     }
+}
+
+// 675e turn-2: a bridge that was successfully SIGKILLed and reaped
+// can answer ESRCH (not ENOENT) to a stat read whose open raced the
+// reap. That observation is death, not a test failure; other errors
+// (e.g. EACCES) never are.
+#[test]
+fn reaped_child_stat_read_esrch_means_gone() {
+    use std::io::Read as _;
+    const ESRCH: i32 = 3; // Linux
+    const ENOENT: i32 = 2;
+    const EACCES: i32 = 13;
+    assert!(stat_read_means_gone(&std::io::Error::from_raw_os_error(
+        ESRCH
+    )));
+    assert!(stat_read_means_gone(&std::io::Error::from_raw_os_error(
+        ENOENT
+    )));
+    assert!(!stat_read_means_gone(&std::io::Error::from_raw_os_error(
+        EACCES
+    )));
+
+    // The real procfs race: open a live child's stat, kill + reap
+    // the child, then read the still-open descriptor.
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut stat = std::fs::File::open(format!("/proc/{}/stat", child.id())).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let mut buf = Vec::new();
+    let err = stat
+        .read_to_end(&mut buf)
+        .expect_err("reading a reaped child's open stat must fail");
+    assert_eq!(err.raw_os_error(), Some(ESRCH), "{err}");
+    assert!(stat_read_means_gone(&err), "{err}");
+    wait_for_death(child.id(), false);
 }
 
 fn init_lines() -> Vec<String> {
@@ -645,22 +693,26 @@ async fn malformed_claim_store_refuses_relaunch_loudly_and_is_preserved() {
         .filter(|p| p.extension().is_some_and(|x| x == "session"))
         .collect();
     assert_eq!(stores.len(), 1, "one stored session in {connect:?}");
-    std::fs::write(&stores[0], "two tokens\n").unwrap();
 
-    // The relaunch dies at claim time naming the store — it never
-    // fresh-claims over the corrupted mapping.
-    let mut b = stub.launch("fragile");
-    wait_for("loud store refusal", || {
-        b.stderr().contains("session store").then_some(())
-    });
-    wait_for_death(b.pid, true);
-    stub.reap(b.pid);
-    wait_for_death(b.pid, false);
-    b.writer.take();
-    assert_eq!(
-        std::fs::read_to_string(&stores[0]).unwrap(),
-        "two tokens\n",
-        "the malformed store is preserved untouched"
-    );
+    // Every malformed store — including valid UTF-8 the session-id
+    // wire format cannot carry (675e turn-2: a non-ASCII letter, an
+    // embedded control byte) — refuses the relaunch at claim time
+    // naming the store; it never fresh-claims over the mapping.
+    for bad in ["two tokens\n", "sess-é\n", "sess-\u{1}x\n"] {
+        std::fs::write(&stores[0], bad).unwrap();
+        let mut b = stub.launch("fragile");
+        wait_for("loud store refusal", || {
+            b.stderr().contains("session store").then_some(())
+        });
+        wait_for_death(b.pid, true);
+        stub.reap(b.pid);
+        wait_for_death(b.pid, false);
+        b.writer.take();
+        assert_eq!(
+            std::fs::read_to_string(&stores[0]).unwrap(),
+            bad,
+            "the malformed store is preserved untouched"
+        );
+    }
     let _ = stub.child.kill();
 }

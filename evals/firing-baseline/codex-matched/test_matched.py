@@ -5163,5 +5163,423 @@ class TestClosing0126Turn3Findings(unittest.TestCase):
             run_one.assert_not_called()
 
 
+class TestClosing0126Turn4Findings(unittest.TestCase):
+    # Review 0126 turn-4 (item 21). Each test below was written
+    # to FAIL on the reviewed runner. F1 comparator stays
+    # owner-blocked and untouched.
+
+    def _t2(self):
+        return TestClosing0126Turn2Findings()
+
+    # 0126t4-1: an EMPTY published-copy map is absence of
+    # evidence, never permission to treat a published terminal
+    # failure as replaceable. When the manifest still declares
+    # its digest view, eligible tasks and published-copy count,
+    # the mapping is reconstructed from that view and verified
+    # against its digest — or the retry refuses.
+    def test_empty_published_map_keeps_terminal_failure_terminal(self):
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(os.path.join(scratch, "attempts"))
+            u1, src, pub = self._t2()._published(tmp, scratch, helper)
+            pub_home = os.path.dirname(os.path.dirname(
+                os.path.dirname(pub)))
+
+            def make_prior():
+                row = helper._row("T01", u1, src, check=False)
+                return row, {
+                    "attempt": 1, "tasks": [row],
+                    "probe_home": pub_home,
+                    "rollout_selection": {
+                        "probe_home_rollout_files": {},
+                        "probe_home_rollout_count": 1,
+                        "valid_rollout_tasks": ["T01"],
+                        "probe_eligible_tasks": ["T01"]}}
+
+            # The reviewer's replay: the published copy is
+            # available in the declared view, the original
+            # source is gone, only the map field was lost.
+            row, prior = make_prior()
+            os.unlink(src)
+            run_arm.rebind_published_rollout_copies(
+                prior, scratch=scratch)
+            self.assertEqual(row["rollout"], pub)
+            replaceable = run_arm.retry_replaceable_ids(
+                [row], ["T01"])
+            self.assertNotIn(
+                "T01", replaceable,
+                "an empty published-copy map must not make a "
+                "published failure replaceable")
+            u3 = "cccccccc-0000-0000-0000-000000000001"
+            p3 = helper._rollout(tmp, u3, "T01")
+            merged = run_arm.merge_attempt_rows(
+                [row], [helper._row("T01", u3, p3, attempt=2,
+                                     check=True)],
+                ["T01"], replaceable_ids=replaceable)
+            self.assertEqual(
+                [(r["attempt"], r["check_pass"])
+                 for r in merged["selected"]], [(1, False)])
+            # With the declared view's bytes unverifiable, the
+            # retry refuses instead of falling back to any
+            # mutable-source binding.
+            row2, prior2 = make_prior()
+            with open(pub, "a") as f:
+                f.write('{"type":"tampered"}\n')
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.rebind_published_rollout_copies(
+                    prior2, scratch=scratch)
+            self.assertIn("published", str(cm.exception).lower())
+            self.assertEqual(row2["rollout"], src)
+
+    # 0126t4-2: final pin verification reads only the staged
+    # (published) bytes. A retained unknown-checker row whose
+    # SOURCE rollout records protocol launch settings but
+    # whose staged copy does not cannot join a pinned
+    # selection, because recovery could never reproduce its
+    # certification from the published view.
+    def test_final_pin_verification_reads_staged_bytes_only(self):
+        from unittest import mock
+        helper = TestB7f6Findings()
+        t2 = self._t2()
+        with tempfile.TemporaryDirectory() as tmp:
+            _pin, core, _snap, _sha = t2._pin_core(tmp)
+            fp = core["fingerprint_sha256"]
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            src = helper._rollout(tmp, u1, "T01", work=True)
+            manifest = {"pin_verified": True,
+                        "config_fingerprint": core,
+                        "arm": "before", "model": "gpt-6.2-sol",
+                        "effort": "xhigh"}
+            real_copy = shutil.copyfile
+
+            def strip_on_stage(s, d):
+                if ".staging-" in str(d):
+                    keep = [ln for ln in open(s).read().splitlines()
+                            if '"turn_context"' not in ln]
+                    with open(d, "w") as f:
+                        f.write("\n".join(keep) + "\n")
+                else:
+                    real_copy(s, d)
+
+            def fresh_row():
+                row = helper._row(
+                    "T01", u1, src, check=None, pin_verified=True,
+                    config_fingerprint=fp)
+                run_arm.annotate_probe_eligibility([row])
+                self.assertTrue(row["eligible"])
+                return row
+
+            # Control: staged bytes carrying the source's
+            # evidence certify.
+            run_arm.build_probe_home_and_selection(
+                scratch, [fresh_row()], live, order=["T01"],
+                manifest=dict(manifest))
+            with mock.patch.object(shutil, "copyfile",
+                                   strip_on_stage):
+                with self.assertRaises(SystemExit) as cm:
+                    run_arm.build_probe_home_and_selection(
+                        scratch, [fresh_row()], live,
+                        order=["T01"], manifest=dict(manifest))
+            self.assertIn("sandbox", str(cm.exception).lower())
+            # Independently persisted per-launch settings still
+            # certify a staged copy without turn_context.
+            row = fresh_row()
+            row["launch_settings"] = _good_launch_settings()
+            with mock.patch.object(shutil, "copyfile",
+                                   strip_on_stage):
+                run_arm.build_probe_home_and_selection(
+                    scratch, [row], live, order=["T01"],
+                    manifest=dict(manifest))
+
+    # 0126t4-3a: recovery installs a restored published copy
+    # only after its bytes pass digest verification in private
+    # staging. A source append during copying refuses with
+    # the published view untouched, so restoring the correct
+    # source bytes makes the retry succeed.
+    def test_failed_restore_leaves_published_view_untouched(self):
+        from unittest import mock
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(os.path.join(scratch, "attempts"))
+            u1, src, pub = self._t2()._published(tmp, scratch, helper)
+
+            def make_prior():
+                row = helper._row(
+                    "T01", u1, pub, check=False, rollout_source=src,
+                    rollout_from_published_copy=True)
+                return row, {"attempt": 1, "tasks": [row],
+                             "rollout_selection": {
+                                 "probe_home_rollout_files":
+                                     {"T01": pub}}}
+
+            os.unlink(pub)
+            real_copy = shutil.copyfile
+
+            def appending_copy(s, d):
+                real_copy(s, d)
+                with open(d, "a") as f:
+                    f.write('{"type":"appended-during-copy"}\n')
+
+            _row, prior = make_prior()
+            with mock.patch.object(shutil, "copyfile",
+                                   appending_copy):
+                with self.assertRaises(SystemExit):
+                    run_arm.rebind_published_rollout_copies(
+                        prior, scratch=scratch)
+            self.assertFalse(
+                os.path.exists(pub),
+                "an unverified restore must never be installed "
+                "at the published path readers see")
+            row, prior = make_prior()
+            run_arm.rebind_published_rollout_copies(
+                prior, scratch=scratch)
+            self.assertEqual(row["rollout"], pub)
+            self.assertEqual(open(pub, "rb").read(),
+                             open(src, "rb").read())
+
+    # 0126t4-3b: fresh staging requires every staged content
+    # hash to succeed before a view is installed. A hash-read
+    # error refuses and leaves no digest-named view behind
+    # (a digest computed over an UNREADABLE placeholder named
+    # a view no later retry could verify).
+    def test_staged_hash_failure_installs_no_view(self):
+        from unittest import mock
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            src = helper._rollout(tmp, u1, "T01")
+            rows = [helper._row("T01", u1, src, check=True)]
+            real = run_arm.sha256_file
+
+            def flaky(path):
+                if ".staging-" in str(path):
+                    raise OSError("hash read denied")
+                return real(path)
+
+            with mock.patch.object(run_arm, "sha256_file", flaky):
+                with self.assertRaises(SystemExit) as cm:
+                    run_arm.build_probe_home(
+                        scratch, rows, live, order=["T01"])
+            self.assertIn("hash", str(cm.exception).lower())
+            homes = os.path.join(scratch, "probe-homes")
+            installed = (os.listdir(homes)
+                         if os.path.isdir(homes) else [])
+            self.assertEqual(installed, [],
+                             "no view may be installed from "
+                             "unhashed staged bytes")
+
+    # 0126t4-4: recovery derives the arm boundary from the
+    # locked scratch even when its sessions directories are
+    # missing (partial restore). Dropping the boundary let
+    # another arm's retained rollout certify a legacy pinned
+    # row with no recorded repo or persisted settings.
+    def test_recovery_missing_sessions_dirs_keeps_boundary(self):
+        helper = TestB7f6Findings()
+        t2 = self._t2()
+        with tempfile.TemporaryDirectory() as tmp:
+            pin, core, _snap, _sha = t2._pin_core(tmp)
+            fp = core["fingerprint_sha256"]
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            foreign = helper._rollout(
+                os.path.join(tmp, "other-arm", "sessions"), u1,
+                "T01",
+                extra_lines=t2._ctx("danger-full-access"))
+            legacy = helper._row(
+                "T01", u1, foreign, attempt=1, check=True,
+                pin_verified=True, config_fingerprint=fp)
+            with tempfile.TemporaryDirectory() as t:
+                scratch = t2._recovery(t, core, dict(legacy))
+                os.makedirs(os.path.join(
+                    scratch, "home", ".codex"))
+                # Both sessions directories stay absent.
+                with self.assertRaises(SystemExit) as cm:
+                    run_arm.recover_unpublished_binding_cohort(
+                        scratch, None, ["T01"], pin=pin)
+            self.assertTrue(any(
+                w in str(cm.exception).lower()
+                for w in ("sandbox", "evidence", "certify")))
+            # Positive control: independent persisted verified
+            # settings certify without any sessions tree.
+            with tempfile.TemporaryDirectory() as t:
+                ok = dict(legacy,
+                          launch_settings=_good_launch_settings())
+                scratch = t2._recovery(t, core, ok)
+                os.makedirs(os.path.join(
+                    scratch, "home", ".codex"))
+                got = run_arm.recover_unpublished_binding_cohort(
+                    scratch, None, ["T01"], pin=pin)
+            self.assertIs(got["pin_verified"], True)
+
+    # 0126t4-5: the empty plugin-cache marker freezes content
+    # from creation, including the first launch. A writable
+    # empty tree passes preflight today while Codex populates
+    # it during T01 (retained BEFORE: T01 zero plugin roots,
+    # T02-T10 five); population must be impossible, and a
+    # writable empty tree must not verify.
+    def test_empty_plugin_cache_frozen_from_creation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            codex_home = os.path.join(tmp, "codex")
+            os.makedirs(codex_home)
+            self.assertTrue(run_arm.freeze_plugin_skill_roots(
+                codex_home, live))
+            plugins = os.path.join(codex_home, "plugins")
+            run_arm.verify_plugin_cache_frozen(codex_home)
+            # Exercise first-launch population: it must fail.
+            with self.assertRaises(PermissionError):
+                os.makedirs(os.path.join(
+                    plugins, "cache", "mkt", "plug"))
+            # A writable empty tree (the reviewed state) does
+            # not pass preflight.
+            os.chmod(plugins, 0o755)
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.verify_plugin_cache_frozen(codex_home)
+            self.assertIn("plugin", str(cm.exception).lower())
+            os.chmod(plugins, 0o555)
+
+    # 0126t4-6: the completeness marker is compatible with
+    # unchanged scratches from the previous runner. When the
+    # current plugin files match the retained execute snapshot
+    # tied to the measured attempt, verification establishes
+    # the marker and proceeds; insufficient or contradicting
+    # historical evidence refuses without writing one.
+    def test_older_scratch_marker_established_from_snapshot(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            codex_home = os.path.join(scratch, "home", ".codex")
+            pskill = os.path.join(
+                codex_home, "plugins", "cache", "mkt", "plug",
+                "1.0", "skills", "pskill", "SKILL.md")
+            os.makedirs(os.path.dirname(pskill))
+            open(pskill, "w").write("plugin skill\n")
+            open(os.path.join(codex_home, "config.toml"),
+                 "w").write('sandbox_mode = "danger-full-access"\n')
+            snap = run_arm.snapshot_codex_home(codex_home)
+            with open(os.path.join(
+                    scratch, "execute-snapshot.json"), "w") as f:
+                json.dump(snap, f)
+            marker = os.path.join(codex_home, "plugins-frozen.json")
+            self.assertFalse(os.path.exists(marker))
+            # Direct verification without the retained snapshot
+            # still refuses (a partial tree proves nothing).
+            with self.assertRaises(SystemExit):
+                run_arm.verify_plugin_cache_frozen(codex_home)
+            run_arm.verify_plugin_cache_frozen(
+                codex_home, scratch=scratch, live_codex=live)
+            self.assertTrue(
+                os.path.isfile(marker),
+                "a snapshot-matching older tree establishes "
+                "its marker instead of locking the retry out")
+            # Drift against the snapshot refuses and writes no
+            # new marker over the established one.
+            before = open(marker).read()
+            open(pskill, "w").write("drifted\n")
+            os.unlink(marker)
+            with self.assertRaises(SystemExit):
+                run_arm.verify_plugin_cache_frozen(
+                    codex_home, scratch=scratch, live_codex=live)
+            self.assertFalse(os.path.exists(marker))
+            self.assertNotEqual(before, "")
+            # Main path: a complete older prepared scratch
+            # (marker deleted to simulate the previous runner,
+            # retained snapshot intact, measured state present)
+            # executes its retry instead of refusing pre-T01.
+            helper_pin = TestPinnedInputs()
+            pin = helper_pin._pin(tmp, "A\n",
+                                  {"s1/SKILL.md": "skill\n"})
+            live4 = os.path.join(tmp, "live4")
+            os.makedirs(os.path.join(live4, "skills", "s1"))
+            open(os.path.join(live4, "AGENTS.md"), "w").write("A\n")
+            open(os.path.join(live4, "skills", "s1", "SKILL.md"),
+                 "w").write("skill\n")
+            lp = os.path.join(
+                live4, "plugins", "cache", "mkt", "plug", "1.0",
+                "skills", "pskill", "SKILL.md")
+            os.makedirs(os.path.dirname(lp))
+            open(lp, "w").write("plugin skill\n")
+            scratch4 = os.path.join(tmp, "scratch4")
+            _h, ch4 = run_arm.prepare_home(
+                scratch4, live4, "/braind", "/bin/braind",
+                "gpt-6.2-sol", "xhigh", True, [], pin_file=pin)
+            os.unlink(os.path.join(ch4, "plugins-frozen.json"))
+            with open(os.path.join(
+                    scratch4, "execute-snapshot.json"), "w") as f:
+                json.dump(run_arm.snapshot_codex_home(ch4), f)
+            os.makedirs(os.path.join(scratch4, "attempts"))
+            open(os.path.join(scratch4, "attempts", ".keep"),
+                 "w").write("")
+            argv = ["run_arm.py", "--scratch", scratch4,
+                    "--execute", "--pin-file", pin,
+                    "--live-codex-home", live4, "--only", "T01"]
+            with mock.patch.object(
+                    run_arm, "run_one",
+                    side_effect=lambda t, *a, **k:
+                    {"id": t["id"], "thread_id": None,
+                     "rollout": None, "codex_exit": 0,
+                     "check_pass": False, "seconds": 0}), \
+                    mock.patch.object(sys, "argv", argv):
+                self.assertEqual(run_arm.main(), 0)
+            self.assertTrue(os.path.isfile(
+                os.path.join(ch4, "plugins-frozen.json")))
+
+    # 0126t4-7: the sandbox quarantine applies only to pinned
+    # scope. An explicitly unpinned (--no-pin) diagnostic that
+    # records workspace-write keeps its settings and its
+    # non-comparable result instead of aborting after spending
+    # its first task (the retained pilot's documented path).
+    def test_unpinned_diagnostic_survives_sandbox_contradiction(self):
+        from unittest import mock
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            _h, codex_home = run_arm.prepare_home(
+                scratch, live, "/braind", "/bin/braind",
+                "gpt-6.2-sol", "xhigh", False, [], pin_file=False)
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+
+            def launch(task, *a, **k):
+                path = helper._rollout(
+                    os.path.join(codex_home, "sessions"), u1,
+                    task["id"],
+                    extra_lines=self._t2()._ctx("workspace-write"))
+                return {"id": task["id"], "thread_id": u1,
+                        "rollout": path, "codex_exit": 0,
+                        "check_pass": True, "seconds": 0}
+
+            argv = ["run_arm.py", "--scratch", scratch, "--execute",
+                    "--no-pin", "--live-codex-home", live,
+                    "--only", "T01"]
+            with mock.patch.object(run_arm, "run_one",
+                                   side_effect=launch) as run_one, \
+                    mock.patch.object(sys, "argv", argv):
+                self.assertEqual(run_arm.main(), 0)
+            self.assertEqual(run_one.call_count, 1)
+            results = json.load(open(
+                os.path.join(scratch, "results.json")))
+            self.assertIs(results["pin_verified"], False)
+            row = results["tasks"][0]
+            self.assertIs(row["check_pass"], True)
+            self.assertIn(
+                "workspace-write",
+                row.get("launch_settings", {}).get(
+                    "sandbox_policies", []),
+                "the unpinned diagnostic preserves its own "
+                "recorded settings")
+
+
 if __name__ == "__main__":
     unittest.main()

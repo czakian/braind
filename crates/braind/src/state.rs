@@ -1344,18 +1344,64 @@ impl AppState {
         live: &[(BrainName, Arc<OpenBrain>)],
     ) -> Result<Session, StoreError> {
         let open = self.open.read().await;
+        let committed = self.ack_cursor_validated_live_under(&open, id, expected, validated, live);
+        drop(open);
+        committed
+    }
+
+    /// The retirement read guard: the open map's READ lock, which
+    /// `delete_brain`'s WRITE lock cannot cross. A caller that
+    /// must act on already-resolved handles without a retirement
+    /// landing mid-act (ack settlement, inbox handoff — b149
+    /// turn-5 F2/F3) acquires this AFTER every open/resolve step
+    /// is done (opens take the write lock) and holds it across
+    /// the act, checking liveness through
+    /// [`AppState::handles_still_live`] first. While it is held,
+    /// no nested `open.read()` may be taken — a queued writer
+    /// would fairly block it behind the very retirement the
+    /// guard excludes.
+    pub async fn retirement_read_guard(
+        &self,
+    ) -> tokio::sync::RwLockReadGuard<'_, HashMap<BrainName, Arc<OpenBrain>>> {
+        self.open.read().await
+    }
+
+    /// Every `(local name, handle)` pair still resolves to that
+    /// SAME handle in the guarded open map — a source deleted
+    /// (evicted) or deleted-and-recreated (a different handle)
+    /// since resolution is not live.
+    pub fn handles_still_live(
+        open: &HashMap<BrainName, Arc<OpenBrain>>,
+        live: &[(BrainName, Arc<OpenBrain>)],
+    ) -> bool {
+        live.iter()
+            .all(|(local, b)| open.get(local).is_some_and(|cur| Arc::ptr_eq(cur, b)))
+    }
+
+    /// [`AppState::ack_cursor_validated_live`] under a retirement
+    /// read guard the CALLER already holds (acquired before
+    /// settlement, so the receipt writes and this publish are
+    /// one retirement-free span): the same same-handle proof for
+    /// every source the token advances, then the CAS publish —
+    /// without re-taking the read lock the guard already proves.
+    pub fn ack_cursor_validated_live_under(
+        &self,
+        open: &HashMap<BrainName, Arc<OpenBrain>>,
+        id: &str,
+        expected: Option<&[u8]>,
+        validated: &brain_store::ValidatedAck,
+        live: &[(BrainName, Arc<OpenBrain>)],
+    ) -> Result<Session, StoreError> {
         for source in validated.sources() {
             let still_live = live
                 .iter()
                 .find(|(_, b)| &b.canonical == source)
-                .is_some_and(|(local, b)| open.get(local).is_some_and(|cur| Arc::ptr_eq(cur, b)));
+                .is_some_and(|pair| Self::handles_still_live(open, std::slice::from_ref(pair)));
             if !still_live {
                 return Err(StoreError::StaleCursor(id.to_string()));
             }
         }
-        let committed = self.ack_cursor_validated(id, expected, validated);
-        drop(open);
-        committed
+        self.ack_cursor_validated(id, expected, validated)
     }
 
     /// Replace one session's durable bus subscriptions (T3b, item

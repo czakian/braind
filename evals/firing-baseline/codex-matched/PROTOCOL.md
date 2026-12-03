@@ -233,6 +233,58 @@ sample rule or count changed, and no model arm reran.
    `insufficient-sample`, mirrored in `insufficient_sample_tasks`), so
    manifest and probe-home always agree.
 
+## Amendment 5 (2026-12-03, review codex-20261127-182803-4139 turn 5, before any AFTER arm)
+
+Runner mechanics only: no frozen prompt, fixture, task, margin,
+verdict, sample rule or count changed, and no model arm reran. The
+live-revert comparator question (Amendment 2 §1's matched control
+vs the margin section's BEFORE comparison) remains OPEN for the
+owner/Analyst and is untouched by this amendment.
+
+1. **Probe eligibility is joined at the runner.** Each rollout is
+   decoded by the unchanged frozen probe when the row is created,
+   when a prior cohort is loaded, and again at merge/selection;
+   the row records `probe_decode_status` and `probe_status`
+   (`eligible`/`ineligible`/`unknown`/`missing`). A prompt-only
+   rollout is therefore ineligible from birth: not binding,
+   replaceable by a retry, and never counted toward a complete
+   sample. `rollout_selection` keeps the two axes separate:
+   file-mapping validity (`valid_rollout_*`, `mapping_status`)
+   and probe eligibility (`probe_eligible_*`,
+   `probe_ineligible_tasks`, `tasks_without_eligible_rollout`);
+   `sample_status` is `complete` only when every frozen task is
+   both validly mapped and probe-eligible.
+2. **Rollout ownership.** Task/thread/file validation also reads
+   the identity recorded inside the rollout file (session-meta
+   session id, workspace cwd, user prompt). A file whose recorded
+   workspace or prompt belongs to a different frozen task does
+   not certify the task it is assigned to — including after a
+   duplicate collision is removed by replacing only the sibling —
+   and stays replaceable until that task itself gets a rollout
+   whose recorded identity matches (or records none).
+3. **Legacy fingerprints stay absent.** When a retry selects no
+   new row, `results.json` retains the prior cohort's pin,
+   active-layer and fingerprint values — including their absence
+   on legacy manifests — so a rejected retry cannot stamp its
+   fingerprint onto unfingerprinted rows, and a later retry next
+   to those rows still refuses for want of a verifiable
+   configuration (fresh cohort required).
+4. **Hook scripts are fingerprinted by content.** The execute
+   snapshot records the content digest of every absolute-path
+   executable referenced by the active `hooks.json` command(s),
+   and those digests feed the attempt fingerprint; editing the
+   SessionStart script at an unchanged installed path therefore
+   changes the fingerprint even when `hooks.json` is
+   byte-identical.
+5. **One publication point.** Each selection's probe view is an
+   immutable `probe-homes/<selection-digest>/` tree (digest over
+   the ordered valid ids, paths and file contents); staging it
+   touches no published view. `results.json` publishes that
+   immutable path through its own atomic replacement, and the
+   `probe-home` convenience link swings only after that write
+   succeeds, so an interrupted or failed manifest write leaves
+   the last published manifest measuring its own cohort.
+
 ## Metrics (per arm)
 
 Repo probe over the arm's selected rollouts (`HOME=<scratch

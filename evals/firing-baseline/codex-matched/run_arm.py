@@ -37,7 +37,7 @@ vs pinned 4364f700...), a live stage needs a separately recorded matched
 control under the changed instructions before it can be evaluated
 against this BEFORE. See PROTOCOL.md Amendment 2.
 """
-import argparse, hashlib, json, os, shutil, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, shlex, shutil, subprocess, sys, tempfile, time
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -175,6 +175,52 @@ def _fingerprint_value(v):
     return v
 
 
+def _hook_commands(obj):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "command" and isinstance(v, str):
+                yield v
+            else:
+                yield from _hook_commands(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _hook_commands(v)
+
+
+def hook_script_digests(codex_home):
+    """Content digests of executables the active hooks.json runs.
+
+    The staged installer writes an ABSOLUTE checkout script path
+    into hooks.json, so hashing hooks.json alone cannot see the
+    script that actually runs change between attempts (4139 t5).
+    Absolute path tokens in every hook `command` are hashed by
+    content; an unresolved ($BRAIND_REPO/...) or missing path is
+    recorded as a stable marker, never silently dropped."""
+    out = {}
+    hooks_json = os.path.join(codex_home, "hooks.json")
+    if not os.path.isfile(hooks_json):
+        return out
+    try:
+        with open(hooks_json) as f:
+            doc = json.load(f)
+    except Exception as e:
+        return {"hooks.json": f"UNPARSEABLE:{type(e).__name__}"}
+    for cmd in sorted(set(_hook_commands(doc))):
+        try:
+            toks = shlex.split(cmd)
+        except ValueError:
+            toks = [cmd]
+        for tok in toks:
+            if os.path.isabs(tok):
+                try:
+                    out[tok] = sha256_file(tok)
+                except Exception:
+                    out[tok] = "MISSING"
+            elif "/" in tok and ("$" in tok or tok.endswith(".sh")):
+                out[tok] = "UNRESOLVED"
+    return dict(sorted(out.items()))
+
+
 def _inputs_aggregate(files, prefix):
     rows = [f"{rel}\0{files[rel]}" for rel in sorted(files)
             if rel.startswith(prefix)]
@@ -193,12 +239,17 @@ def attempt_config_fingerprint(pin_verified, snapshot, arm, model, effort):
     provenance; it feeds the fingerprint only when no per-file
     snapshot is available."""
     files = (snapshot or {}).get("files")
+    hook_scripts = (snapshot or {}).get("hook_scripts") or {}
     if isinstance(files, dict):
         inputs = {
             "config_sha256": files.get("config.toml"),
             "agents_sha256": files.get("AGENTS.md"),
             "agents_override_sha256": files.get("AGENTS.override.md"),
             "hooks_json_sha256": files.get("hooks.json"),
+            # The script(s) hooks.json actually runs, by content
+            # (4139 t5): the definition can stay byte-identical
+            # while the absolute-path script changes underneath it.
+            "hook_script_sha256s": hook_scripts,
             "skills_aggregate_sha256": _inputs_aggregate(files, "skills/"),
             "agents_aggregate_sha256": _inputs_aggregate(files, "agents/"),
         }
@@ -206,11 +257,13 @@ def attempt_config_fingerprint(pin_verified, snapshot, arm, model, effort):
         inputs = {"snapshot_aggregate_sha256":
                       (snapshot or {}).get("aggregate_sha256"),
                   "snapshot_file_count":
-                      (snapshot or {}).get("file_count")}
+                      (snapshot or {}).get("file_count"),
+                  "hook_script_sha256s": hook_scripts}
     core = {"pin_verified": bool(pin_verified),
             "snapshot_aggregate_sha256":
                 (snapshot or {}).get("aggregate_sha256"),
             "snapshot_file_count": (snapshot or {}).get("file_count"),
+            "hook_scripts": hook_scripts,
             "effective_inputs": inputs,
             "arm": arm, "model": model, "effort": effort}
     hashed = {"pin_verified": core["pin_verified"],
@@ -219,6 +272,76 @@ def attempt_config_fingerprint(pin_verified, snapshot, arm, model, effort):
     core["fingerprint_sha256"] = sha256_bytes(
         json.dumps(hashed, sort_keys=True).encode())
     return core
+
+
+def _load_probe():
+    parent = os.path.dirname(HERE)
+    if parent not in sys.path:
+        sys.path.insert(0, parent)
+    import probe
+    return probe
+
+
+def probe_rollout_status(path):
+    """Frozen-probe decode/eligibility for one rollout file (4139 t5).
+
+    Uses the repo probe's own parse + session-row eligibility, so a
+    prompt-only rollout (decoded, no work call) is `ineligible`
+    here exactly as in the binding metric — never a known check
+    result alone."""
+    if not path or not os.path.isfile(path):
+        return {"eligible": False, "probe_eligible": False,
+                "probe_decode_status": None, "probe_status": "missing"}
+    try:
+        probe = _load_probe()
+        parsed = probe.parse_codex(probe._iter_file_lines(path))
+        status = "decoded" if parsed["calls"] or \
+            parsed["has_user_prompt"] else "unknown"
+        row = probe._session_row("codex", path, parsed, status, "stream")
+    except Exception as e:
+        return {"eligible": False, "probe_eligible": False,
+                "probe_decode_status": f"unknown:{type(e).__name__}",
+                "probe_status": "unknown"}
+    eligible = bool(row.get("eligible"))
+    if eligible:
+        probe_status = "eligible"
+    elif str(status).startswith("decoded"):
+        probe_status = "ineligible"
+    else:
+        probe_status = "unknown"
+    return {"eligible": eligible, "probe_eligible": eligible,
+            "probe_decode_status": status, "probe_status": probe_status}
+
+
+def annotate_probe_eligibility(rows):
+    """Stamp each row with the frozen probe's verdict on its file.
+
+    Rows whose rollout file does not exist keep any explicit
+    eligibility they already carry (synthetic/legacy rows are
+    taken at their recorded fields); existing files are always
+    re-decoded so stale stamps cannot certify a changed file."""
+    for row in (rows or []):
+        path = row.get("rollout")
+        if path and os.path.isfile(path):
+            row.update(probe_rollout_status(path))
+        elif "probe_status" not in row and "eligible" not in row:
+            continue
+    return rows
+
+
+def apply_cohort_manifest_config(results, prior, any_new_selected):
+    """Manifest config describes the cohort, not this attempt (t5).
+
+    When no new row entered the cohort (every retry row was
+    rejected), keep the prior manifest's pin/active-layer/
+    fingerprint — including a legacy prior's ABSENCE of them.
+    Copying only present keys once stamped the rejected retry's
+    fingerprint onto unfingerprinted legacy rows, which a later
+    retry then used as their fingerprint."""
+    if prior is not None and not any_new_selected:
+        for key in ("pin_verified", "active_layer", "config_fingerprint"):
+            results[key] = prior.get(key)
+    return results
 
 
 def row_is_binding(row):
@@ -258,6 +381,12 @@ def merge_attempt_rows(prior_rows, new_rows, order,
     legacy row with no fingerprint next to a fingerprinted retry —
     refuses instead of relabelling earlier observations with the
     retry's configuration."""
+    # Real rollout files are re-decoded by the frozen probe here
+    # too (4139 t5), so an unstamped prompt-only row cannot pose
+    # as binding at merge time. Non-existent (synthetic) paths
+    # keep their recorded fields.
+    annotate_probe_eligibility(prior_rows)
+    annotate_probe_eligibility(new_rows)
     by_id, superseded, rejected = {}, [], []
     for row in (prior_rows or []):
         by_id[row["id"]] = row
@@ -299,6 +428,73 @@ def merge_attempt_rows(prior_rows, new_rows, order,
                 "layer so its fingerprint matches.")
     return {"selected": selected, "superseded": superseded,
             "rejected": rejected}
+
+
+def _norm_ws(text):
+    return " ".join(str(text or "").split())
+
+
+def _rollout_ownership(path):
+    """Workspace, prompt and session identity recorded IN a rollout.
+
+    Removing a duplicate collision does not establish which task
+    owned the shared file (4139 t5); the file's own session_meta
+    cwd and user prompt do. Unparseable lines are skipped; a file
+    with no recorded identity proves nothing (neutral)."""
+    info = {"cwd": None, "session_id": None, "prompts": []}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except Exception:
+        return info
+    for line in lines:
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(o, dict):
+            continue
+        p = o.get("payload") or {}
+        if not isinstance(p, dict):
+            continue
+        if o.get("type") == "session_meta":
+            info["session_id"] = p.get("id") or p.get("session_id")
+            roots = p.get("runtime_workspace_roots") or []
+            info["cwd"] = p.get("cwd") or (roots[0] if roots else None)
+            continue
+        pt = p.get("type")
+        if o.get("type") == "event_msg" and pt == "user_message":
+            msg = p.get("message") or p.get("text")
+            if msg:
+                info["prompts"].append(str(msg))
+        elif pt == "message" and p.get("role") == "user":
+            for b in p.get("content") or []:
+                if isinstance(b, dict) and b.get("text"):
+                    txt = str(b["text"])
+                    if txt.startswith("# AGENTS.md"):
+                        continue
+                    # environment_context wrappers carry cwd too
+                    if info["cwd"] is None and "<cwd>" in txt:
+                        info["cwd"] = txt.split("<cwd>", 1)[1].split(
+                            "</cwd>", 1)[0].strip()
+                    info["prompts"].append(txt)
+    return info
+
+
+def _frozen_task_refs():
+    """{id: {"slug", "prompt"}} for the frozen set; {} if unreadable."""
+    refs = {}
+    try:
+        for t in list_tasks(None):
+            try:
+                with open(os.path.join(t["_dir"], "prompt.txt")) as f:
+                    prompt = f.read()
+            except Exception:
+                prompt = ""
+            refs[t["id"]] = {"slug": t.get("slug"), "prompt": prompt}
+    except Exception:
+        return {}
+    return refs
 
 
 def validate_rollout_mapping(selected_rows, order):
@@ -377,6 +573,48 @@ def validate_rollout_mapping(selected_rows, order):
         for i in ids:
             if i in group:
                 issues.append({"id": i, "reason": kind})
+    # Ownership (4139 t5): a file whose recorded session id,
+    # workspace or prompt belongs to a DIFFERENT frozen task does
+    # not certify the task it is assigned to — even once a
+    # duplicate collision is removed by replacing the sibling.
+    # Recorded identity matching the assigned task, or no recorded
+    # identity at all, is not flagged on this axis.
+    refs = _frozen_task_refs()
+    ownership_mismatches = []
+    for i in ids:
+        row = rows_by_id.get(i)
+        if row is None or i not in refs:
+            continue
+        src = row.get("rollout")
+        if not src or not os.path.isfile(src):
+            continue
+        info = _rollout_ownership(src)
+        reasons = []
+        thread = row.get("thread_id")
+        if info["session_id"] and thread and \
+                info["session_id"] != thread:
+            reasons.append("rollout_session_mismatch")
+        if info["cwd"]:
+            base = os.path.basename(str(info["cwd"]).rstrip("/"))
+            for oid, o in refs.items():
+                if oid != i and o.get("slug") and \
+                        base == f"{oid}-{o['slug']}":
+                    reasons.append("rollout_workspace_mismatch")
+        if info["prompts"]:
+            joined = _norm_ws("\n".join(info["prompts"]))
+            own = _norm_ws(refs[i].get("prompt"))
+            if own and own not in joined:
+                for oid, o in refs.items():
+                    oprompt = _norm_ws(o.get("prompt"))
+                    if oid != i and oprompt and oprompt in joined:
+                        reasons.append("rollout_prompt_mismatch")
+                        break
+        if reasons:
+            ownership_mismatches.append(i)
+            invalid.add(i)
+            for reason in reasons:
+                issues.append({"id": i, "reason": reason,
+                               "rollout": src})
     valid = {i: os.path.abspath(rows_by_id[i]["rollout"])
              for i in ids if i in rows_by_id and i not in invalid}
     in_order = lambda s: [i for i in ids if i in s]
@@ -388,7 +626,9 @@ def validate_rollout_mapping(selected_rows, order):
             "duplicate_thread_ids": in_order(dup_threads),
             "duplicate_rollout_files": in_order(dup_files),
             "duplicate_rollout_basenames": in_order(dup_basenames),
-            "thread_rollout_mismatches": in_order(set(mismatched))}
+            "thread_rollout_mismatches": in_order(set(mismatched)),
+            "rollout_ownership_mismatches":
+                in_order(set(ownership_mismatches))}
 
 
 def build_rollout_selection(selected_rows, order):
@@ -400,6 +640,28 @@ def build_rollout_selection(selected_rows, order):
     insufficient-sample (the PROTOCOL sample rule's input)."""
     v = validate_rollout_mapping(selected_rows, order)
     thread_ids = [r.get("thread_id") for r in (selected_rows or [])]
+    # Frozen-probe eligibility per VALID mapping (4139 t5): kept as
+    # its own axis NEXT TO file-mapping validity. A prompt-only
+    # rollout maps validly but is ineligible in the binding metric,
+    # so the sample is complete only when every frozen task maps
+    # validly AND is probe-eligible.
+    rows_by_id = {r["id"]: r for r in (selected_rows or [])}
+    probe_by_id = {}
+    for i in order:
+        if i in v["valid"]:
+            st = probe_rollout_status(v["valid"][i])
+            probe_by_id[i] = st
+            if i in rows_by_id:
+                rows_by_id[i].update(st)
+    probe_eligible = [i for i in order
+                       if probe_by_id.get(i, {}).get("eligible")]
+    probe_ineligible = [i for i in order
+                         if probe_by_id.get(i, {}).get("probe_status")
+                         == "ineligible"]
+    probe_unknown = [i for i in order
+                      if probe_by_id.get(i, {}).get("probe_status")
+                      in ("unknown", "missing")]
+    without_eligible = [i for i in order if i not in probe_eligible]
     return {
         "rule": "thread.started thread_id per task in frozen order, "
                 "binding-cohort selection across attempts; rollout "
@@ -419,66 +681,123 @@ def build_rollout_selection(selected_rows, order):
         "duplicate_rollout_basenames":
             v["duplicate_rollout_basenames"],
         "thread_rollout_mismatches": v["thread_rollout_mismatches"],
+        "rollout_ownership_mismatches":
+            v["rollout_ownership_mismatches"],
         "rollout_issues": v["issues"],
         "valid_rollout_tasks": [i for i in order if i in v["valid"]],
         "valid_rollout_count": sum(1 for i in order if i in v["valid"]),
         "valid_rollout_files": {i: v["valid"][i] for i in order
                                 if i in v["valid"]},
         "tasks_without_selected_rollout": v["invalid_ids"],
+        "mapping_status": ("complete" if not v["invalid_ids"]
+                           else "insufficient-sample"),
+        "probe_eligible_tasks": probe_eligible,
+        "probe_eligible_count": len(probe_eligible),
+        "probe_ineligible_tasks": probe_ineligible,
+        "probe_unknown_tasks": probe_unknown,
+        "probe_decode_status": {
+            i: probe_by_id[i]["probe_decode_status"]
+            for i in order if i in probe_by_id},
+        "tasks_without_eligible_rollout": without_eligible,
         "sample_status": ("complete" if not v["invalid_ids"]
+                          and not without_eligible
                           else "insufficient-sample"),
     }
 
 
-def build_probe_home(scratch, selected_rows, live_codex, order=None):
-    """A HOME whose sessions tree holds ONLY the valid selected rollouts.
+def publish_probe_home_link(scratch, immutable_home, live_codex):
+    """Point the convenience `probe-home` name at an immutable view.
 
-    The frozen probe selects by HOME + date window, so pointing it at
-    this probe-home (`HOME=<probe-home> python3 ../probe.py --harness
-    codex ...`) measures exactly the final task-to-rollout selection,
-    never both attempts of a retried task (4139 turn-2 F4).
+    Atomic symlink swing (temp link + rename over a symlink). A
+    legacy real-directory probe-home is removed only HERE, i.e.
+    at publication time, never while staging (4139 t5)."""
+    scratch_abs = os.path.abspath(scratch)
+    probe_home = os.path.join(scratch_abs, "probe-home")
+    assert_outside_live(probe_home, live_codex)
+    target = os.path.abspath(immutable_home)
+    assert_outside_live(target, live_codex)
+    if os.path.islink(probe_home) and \
+            os.path.realpath(probe_home) == os.path.realpath(target):
+        return probe_home
+    if os.path.lexists(probe_home) and not os.path.islink(probe_home):
+        # Legacy real tree: publication is the point of no return
+        # for it (the manifest being published supersedes it).
+        if os.path.isdir(probe_home):
+            shutil.rmtree(probe_home)
+        else:
+            os.unlink(probe_home)
+    tmp_link = probe_home + ".link-tmp"
+    if os.path.lexists(tmp_link):
+        os.unlink(tmp_link)
+    os.symlink(target, tmp_link)
+    os.replace(tmp_link, probe_home)
+    return probe_home
 
-    Task/thread/file mappings are validated BEFORE the existing
-    probe-home is touched (4139 turn-4): the new tree is built in a
-    staging sibling with only valid mappings — missing or duplicate
-    files are excluded, never a crash mid-rebuild — then swapped
-    in, so a previous manifest never points at a partial tree."""
+
+def build_probe_home(scratch, selected_rows, live_codex, order=None,
+                     defer_publish=False):
+    """An IMMUTABLE HOME holding ONLY the valid selected rollouts.
+
+    The frozen probe selects by HOME + date window, so pointing it
+    at this home measures exactly the final task-to-rollout
+    selection, never both attempts of a retried task (turn-2 F4).
+
+    Each selection is built once under
+    `probe-homes/<selection-digest>` (4139 t5): the digest covers
+    the ordered valid task ids, file paths and file contents, so
+    an existing directory of that name IS that selection and is
+    reused untouched. The manifest publishes this immutable path
+    through its own atomic `results.json` replacement — one
+    publication point. The `probe-home` convenience symlink swings
+    only at publication (`publish_probe_home_link`, or immediately
+    for direct callers passing defer_publish=False); with
+    defer_publish=True neither the symlink nor any previous
+    immutable view is touched, so a failed manifest write leaves
+    the last published manifest measuring its own cohort."""
     if order is None:
         order = [r["id"] for r in (selected_rows or [])]
     valid = validate_rollout_mapping(selected_rows, order)["valid"]
     scratch_abs = os.path.abspath(scratch)
-    probe_home = os.path.join(scratch_abs, "probe-home")
-    assert_outside_live(probe_home, live_codex)
+    assert_outside_live(os.path.join(scratch_abs, "probe-home"),
+                        live_codex)
     os.makedirs(scratch_abs, exist_ok=True)
-    staging = tempfile.mkdtemp(dir=scratch_abs, prefix=".probe-home-")
-    try:
-        sessions = os.path.join(staging, ".codex", "sessions")
-        os.makedirs(sessions)
-        assert_outside_live(sessions, live_codex)
-        for i in order:
-            if i in valid:
-                os.symlink(valid[i],
-                           os.path.join(sessions,
-                                        os.path.basename(valid[i])))
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    backup = None
-    if os.path.lexists(probe_home):
-        backup = staging + "-old"
-        os.rename(probe_home, backup)
-    try:
-        os.rename(staging, probe_home)
-    except BaseException:
-        if backup is not None:
-            os.rename(backup, probe_home)
-        raise
-    if backup is not None:
-        if os.path.islink(backup) or os.path.isfile(backup):
-            os.unlink(backup)
-        else:
-            shutil.rmtree(backup)
-    return probe_home
+    digest_rows = []
+    for i in order:
+        if i in valid:
+            try:
+                content = sha256_file(valid[i])
+            except Exception as e:
+                content = f"UNREADABLE:{type(e).__name__}"
+            digest_rows.append(f"{i}\0{valid[i]}\0{content}")
+    digest = sha256_bytes("\n".join(digest_rows).encode())[:24]
+    homes = os.path.join(scratch_abs, "probe-homes")
+    os.makedirs(homes, exist_ok=True)
+    immutable = os.path.join(homes, digest)
+    assert_outside_live(immutable, live_codex)
+    if not os.path.isdir(immutable):
+        staging = tempfile.mkdtemp(dir=homes, prefix=".staging-")
+        try:
+            sessions = os.path.join(staging, ".codex", "sessions")
+            os.makedirs(sessions)
+            assert_outside_live(sessions, live_codex)
+            for i in order:
+                if i in valid:
+                    os.symlink(valid[i],
+                               os.path.join(
+                                   sessions,
+                                   os.path.basename(valid[i])))
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        try:
+            os.rename(staging, immutable)
+        except OSError:
+            shutil.rmtree(staging, ignore_errors=True)
+            if not os.path.isdir(immutable):
+                raise
+    if not defer_publish:
+        publish_probe_home_link(scratch_abs, immutable, live_codex)
+    return immutable
 
 
 def load_pin(pin_file):
@@ -639,7 +958,8 @@ def snapshot_codex_home(codex_home):
     rows = [f"{rel}\0{files[rel]}" for rel in sorted(files)]
     return {"file_count": len(files),
             "aggregate_sha256": sha256_bytes("\n".join(rows).encode()),
-            "files": files}
+            "files": files,
+            "hook_scripts": hook_script_digests(codex_home)}
 
 
 def parse_codex_events(text):
@@ -858,14 +1178,20 @@ def run_one(task, repo, home, codex_home, model, effort, timeout, run_dir,
             for fn in files:
                 if parsed["thread_id"] in fn:
                     rollout = os.path.join(root, fn)
-    return {
+    row = {
         "id": task["id"], "slug": task["slug"], "stratum": task["stratum"],
         "family": task["family"], "thread_id": parsed["thread_id"],
-        "rollout": rollout, "codex_exit": rc, "seconds": seconds,
+        "rollout": rollout, "repo": os.path.abspath(repo),
+        "codex_exit": rc, "seconds": seconds,
         "check_pass": chk.returncode == 0,
         "check_tail": (chk.stdout + chk.stderr).strip()[-300:],
         "usage": parsed["usage"],
     }
+    # Join the frozen probe's decode/eligibility now (4139 t5):
+    # a prompt-only rollout carries probe_status=ineligible from
+    # birth, so it is never binding and never completes a sample.
+    row.update(probe_rollout_status(rollout))
+    return row
 
 
 def main():
@@ -983,6 +1309,10 @@ def main():
         settings["effort"])
     frozen_order = [t["id"] for t in list_tasks(None)]
     prior_tasks = (prior or {}).get("tasks") or []
+    # Join the frozen probe's verdict onto prior rows (4139 t5),
+    # including legacy rows that predate the stamp, BEFORE retry
+    # eligibility is decided.
+    annotate_probe_eligibility(prior_tasks)
     # Tasks a retry may replace: previously missing/unknown/
     # ineligible — non-binding rows, plus rows whose task/thread/
     # file mapping no longer validates (e.g. rollout file gone).
@@ -1034,6 +1364,8 @@ def main():
                        snapshot["files"].get("config.toml")
                        != manifest.get("config_sha256"),
                    "hooks_json_sha256": snapshot["files"].get("hooks.json"),
+                   "hook_script_sha256s":
+                       snapshot.get("hook_scripts") or {},
                    "agents_sha256": snapshot["files"].get("AGENTS.md"),
                    "agents_override_sha256":
                        snapshot["files"].get("AGENTS.override.md"),
@@ -1054,6 +1386,7 @@ def main():
         print(f"   exit={row['codex_exit']} check_pass={row['check_pass']} "
               f"thread={row['thread_id']} {row['seconds']}s", flush=True)
         new_rows.append(row)
+    annotate_probe_eligibility(new_rows)
     finished = datetime.now(timezone.utc).isoformat()
     attempt_rel = os.path.join("attempts", f"attempt-{attempt_no:03d}.json")
     safe_write_json(
@@ -1073,14 +1406,12 @@ def main():
         new_fingerprint=config_fp["fingerprint_sha256"],
         replaceable_ids=prior_replaceable)
     selected = merged["selected"]
-    if prior and not any(r is n for r in selected for n in new_rows):
-        # No new observation entered the cohort (every retry row was
-        # rejected): the manifest keeps describing the binding
-        # attempt's configuration, never this attempt's.
-        for key in ("pin_verified", "active_layer",
-                    "config_fingerprint"):
-            if prior.get(key) is not None:
-                results[key] = prior[key]
+    # No new observation entered the cohort: the manifest keeps
+    # describing the prior cohort's configuration — including a
+    # legacy prior's absence of one (4139 t5).
+    apply_cohort_manifest_config(
+        results, prior,
+        any_new_selected=any(r is n for r in selected for n in new_rows))
     results["tasks"] = selected
     results["attempt"] = attempt_no
     results["attempts"] = prior_attempts + [
@@ -1110,11 +1441,16 @@ def main():
     results["sample_status"] = \
         results["rollout_selection"]["sample_status"]
     results["insufficient_sample_tasks"] = (
-        results["rollout_selection"]["tasks_without_selected_rollout"]
+        results["rollout_selection"]["tasks_without_eligible_rollout"]
         if results["sample_status"] == "insufficient-sample" else [])
+    # One publication point (4139 t5): stage the immutable
+    # probe view, publish its path through the atomic
+    # results.json replacement, and only then swing the
+    # probe-home convenience link. A failed manifest write
+    # leaves the previous manifest measuring its own view.
     results["probe_home"] = build_probe_home(
         args.scratch, selected, args.live_codex_home,
-        order=frozen_order)
+        order=frozen_order, defer_publish=True)
     results["probe_command"] = (
         f"HOME={results['probe_home']} python3 "
         f"{os.path.join(HERE, '..', 'probe.py')} --harness codex "
@@ -1123,6 +1459,8 @@ def main():
     results["task_success"] = sum(1 for r in selected if r["check_pass"])
     out = os.path.join(args.scratch, "results.json")
     safe_write_json(out, results, args.live_codex_home)
+    publish_probe_home_link(args.scratch, results["probe_home"],
+                            args.live_codex_home)
     print(f"wrote {out}: {results['task_success']}/{len(selected)} passed "
           f"(attempt {attempt_no}; final selection over "
           f"{len(results['attempts'])} attempt(s))")

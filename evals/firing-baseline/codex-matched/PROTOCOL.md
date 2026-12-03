@@ -165,10 +165,42 @@ No frozen prompt, fixture or count changed; no model arm rerun.
    `PYTHONOPTIMIZE=1` cannot disable its asserts (regression-tested: a
    pristine fixture still fails under an optimizing parent).
 
+## Amendment 3 (2026-12-03, review codex-20261127-182803-4139 turn 2, before any AFTER arm)
+
+Runner mechanics only: no frozen prompt, fixture, task, margin or count
+changed, and no model arm reran. The decision record's margin text is
+untouched by this amendment.
+
+1. **Effective instructions.** A global `AGENTS.override.md` takes
+   precedence over `AGENTS.md` in Codex, so a pin-verified execute
+   REFUSES when one is present in the prepared home (even empty);
+   hashing `AGENTS.md` alone no longer claims the pinned instructions
+   were measured. `results.json` records the override's hash when a
+   `--no-pin` diagnostic snapshots one.
+2. **Execute inherits prepared settings.** `--execute` takes arm,
+   model and effort from `prepared.json`; a CLI value that disagrees
+   refuses before the first task, as do prepared settings that
+   disagree with the pin's model/effort. Skill provenance in
+   `results.json` comes from the manifest, not execute-phase flags.
+3. **Retries keep every attempt.** Each execute writes
+   `attempts/attempt-NNN.json`; `results.json` is the FINAL
+   task-to-rollout manifest selecting the latest attempt per frozen
+   task (superseded attempts retained and listed). The unchanged
+   frozen probe measures exactly that selection via the generated
+   `probe-home/` (`HOME=<probe-home>`, its sessions tree links only
+   the selected rollouts; the exact command is recorded in
+   `results.json`), never a bare date-window scan over all attempts.
+4. **File-level write guard.** Prepare requires a fresh scratch
+   destination. Every runner output file is written without following
+   an existing destination symlink (the link is replaced, its target
+   untouched), so a reused prepared home cannot redirect a write
+   into live `~/.codex` even when its parent directories are clean.
+
 ## Metrics (per arm)
 
-Repo probe over the arm's scratch rollouts (`HOME=<scratch home>`,
-`--harness codex`, window covering the run dates): eligible / decoded /
+Repo probe over the arm's selected rollouts (`HOME=<scratch
+probe-home>` per Amendment 3 §3, `--harness codex`, window covering
+the run dates): eligible / decoded /
 unknown, discovery-adjusted T, think-anywhere, L_proxy (HEADER rule), Z —
 overall and per stratum. Plus, from `run_arm.py` results: task-success
 (check.py) per task and summed Codex token usage (input/cached/output)

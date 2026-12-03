@@ -169,48 +169,315 @@ def resolve_execute_settings(manifest, arm=None, model=None, effort=None,
     return out
 
 
-def merge_attempt_rows(prior_rows, new_rows, order):
-    """Final task selection across attempts (4139 turn-2 F4).
+def _fingerprint_value(v):
+    if isinstance(v, dict):
+        return v.get("fingerprint_sha256")
+    return v
 
-    The latest attempt wins per task id; replaced rows are returned as
-    `superseded` (their attempt files are retained on disk). Selected
-    rows come back in frozen task order.
-    """
-    by_id, superseded = {}, []
+
+def _inputs_aggregate(files, prefix):
+    rows = [f"{rel}\0{files[rel]}" for rel in sorted(files)
+            if rel.startswith(prefix)]
+    return sha256_bytes("\n".join(rows).encode())
+
+
+def attempt_config_fingerprint(pin_verified, snapshot, arm, model, effort):
+    """Pin + effective-stage-input fingerprint of one attempt (4139 t4).
+
+    Effective inputs are read from the execute snapshot: config,
+    AGENTS(+override), hooks, the skills and agents trees. Mutable
+    runtime state Codex itself writes into CODEX_HOME during tasks
+    (sqlite state, caches, logs) is recorded in the snapshot but must
+    NOT move the fingerprint, or every same-config partial retry
+    would refuse. The whole-layer snapshot aggregate is kept for
+    provenance; it feeds the fingerprint only when no per-file
+    snapshot is available."""
+    files = (snapshot or {}).get("files")
+    if isinstance(files, dict):
+        inputs = {
+            "config_sha256": files.get("config.toml"),
+            "agents_sha256": files.get("AGENTS.md"),
+            "agents_override_sha256": files.get("AGENTS.override.md"),
+            "hooks_json_sha256": files.get("hooks.json"),
+            "skills_aggregate_sha256": _inputs_aggregate(files, "skills/"),
+            "agents_aggregate_sha256": _inputs_aggregate(files, "agents/"),
+        }
+    else:
+        inputs = {"snapshot_aggregate_sha256":
+                      (snapshot or {}).get("aggregate_sha256"),
+                  "snapshot_file_count":
+                      (snapshot or {}).get("file_count")}
+    core = {"pin_verified": bool(pin_verified),
+            "snapshot_aggregate_sha256":
+                (snapshot or {}).get("aggregate_sha256"),
+            "snapshot_file_count": (snapshot or {}).get("file_count"),
+            "effective_inputs": inputs,
+            "arm": arm, "model": model, "effort": effort}
+    hashed = {"pin_verified": core["pin_verified"],
+              "effective_inputs": inputs,
+              "arm": arm, "model": model, "effort": effort}
+    core["fingerprint_sha256"] = sha256_bytes(
+        json.dumps(hashed, sort_keys=True).encode())
+    return core
+
+
+def row_is_binding(row):
+    """A known observation in the binding cohort (4139 turn-4).
+
+    Binding = known check result plus a thread/rollout identity, and
+    not explicitly marked missing/unknown/ineligible. Real runner
+    rows always carry a `rollout` key (None when none was found);
+    rows without the key (synthetic/legacy) are taken at their
+    thread id. Anything else is missing/unknown/ineligible and may
+    be replaced by a retry."""
+    if row.get("eligible") is False:
+        return False
+    if row.get("probe_status") in ("missing", "unknown", "ineligible"):
+        return False
+    return (isinstance(row.get("check_pass"), bool)
+            and bool(row.get("thread_id"))
+            and bool(row.get("rollout", True)))
+
+
+def merge_attempt_rows(prior_rows, new_rows, order,
+                       prior_fingerprint=None, new_fingerprint=None,
+                       replaceable_ids=None):
+    """Final task selection across attempts (4139 turn-2 F4, turn-4).
+
+    A retry replaces ONLY tasks previously missing, unknown or
+    ineligible (non-binding rows, or ids in `replaceable_ids` — e.g.
+    a binding row whose rollout file no longer validates). A new row
+    for a binding task is returned as `rejected` and the prior
+    observation stays selected, so a full retry cannot erase a known
+    failure. Replaced prior rows are `superseded`.
+
+    Pin/layer guard: if any new row is selected alongside retained
+    binding rows, every binding selected row must carry the same
+    config fingerprint (per-row `config_fingerprint`, falling back
+    to the attempt-level fingerprints); a mismatch — including a
+    legacy row with no fingerprint next to a fingerprinted retry —
+    refuses instead of relabelling earlier observations with the
+    retry's configuration."""
+    by_id, superseded, rejected = {}, [], []
     for row in (prior_rows or []):
         by_id[row["id"]] = row
+    replaceable = set(replaceable_ids or ())
     for row in (new_rows or []):
-        if row["id"] in by_id:
-            superseded.append(by_id[row["id"]])
+        prev = by_id.get(row["id"])
+        if prev is not None:
+            if row["id"] not in replaceable and row_is_binding(prev):
+                rejected.append(row)
+                continue
+            superseded.append(prev)
         by_id[row["id"]] = row
     selected = [by_id[i] for i in order if i in by_id]
     selected += [by_id[i] for i in sorted(by_id) if i not in order]
-    return {"selected": selected, "superseded": superseded}
+    new_selected = [r for r in selected
+                    if any(r is n for n in (new_rows or []))]
+    if new_selected:
+        fps = {}
+        for r in selected:
+            if not row_is_binding(r):
+                continue
+            fp = _fingerprint_value(r.get("config_fingerprint"))
+            if fp is None:
+                fp = _fingerprint_value(
+                    new_fingerprint
+                    if any(r is n for n in (new_rows or []))
+                    else prior_fingerprint)
+            fps[r["id"]] = fp
+        if len(set(fps.values())) > 1:
+            detail = ", ".join(
+                f"{i}={str(fps[i])[:12]}" for i in order if i in fps)
+            raise SystemExit(
+                "refusing: retry config fingerprint does not match "
+                "the fingerprint of retained binding observations "
+                f"({detail}); combining them would assign the "
+                "retry's pin/layer configuration to earlier "
+                "observations. Re-run the arm in a fresh scratch "
+                "under one configuration, or restore the prepared "
+                "layer so its fingerprint matches.")
+    return {"selected": selected, "superseded": superseded,
+            "rejected": rejected}
 
 
-def build_probe_home(scratch, selected_rows, live_codex):
-    """A HOME whose sessions tree holds ONLY the selected rollouts.
+def validate_rollout_mapping(selected_rows, order):
+    """Validate task/thread/file together (4139 turn-4).
+
+    Per frozen task: a selected row must exist (once), carry a
+    thread id unique across tasks, and resolve to an existing
+    rollout file whose basename names that thread and which no
+    other task shares (by real path or by basename — probe-home is
+    a flat sessions dir). Returns {"valid": {id: abspath},
+    "invalid_ids": [...in order...], "issues": [...], and per-kind
+    id lists}; never raises on bad mappings."""
+    rows_by_id, duplicate_row_ids = {}, []
+    for row in (selected_rows or []):
+        if row["id"] in rows_by_id:
+            duplicate_row_ids.append(row["id"])
+        else:
+            rows_by_id[row["id"]] = row
+    ids = list(order) + [i for i in rows_by_id if i not in order]
+    issues = []
+
+    def owners(keyfn):
+        out = {}
+        for i in ids:
+            row = rows_by_id.get(i)
+            if row is None:
+                continue
+            k = keyfn(row)
+            if k:
+                out.setdefault(k, []).append(i)
+        return out
+
+    thread_owners = owners(lambda r: r.get("thread_id"))
+    file_owners = owners(
+        lambda r: os.path.realpath(r["rollout"])
+        if r.get("rollout") and os.path.isfile(r["rollout"]) else None)
+    base_owners = owners(
+        lambda r: os.path.basename(r["rollout"])
+        if r.get("rollout") and os.path.isfile(r["rollout"]) else None)
+    dup_threads = {i for v in thread_owners.values() if len(v) > 1
+                   for i in v}
+    dup_files = {i for v in file_owners.values() if len(v) > 1
+                 for i in v}
+    dup_basenames = {i for v in base_owners.values() if len(v) > 1
+                     for i in v}
+    missing_threads, missing_files, mismatched = [], [], []
+    invalid = set(duplicate_row_ids) | dup_threads | dup_files \
+        | dup_basenames
+    for i in duplicate_row_ids:
+        issues.append({"id": i, "reason": "duplicate_selected_row"})
+    for i in ids:
+        row = rows_by_id.get(i)
+        if row is None:
+            invalid.add(i)
+            issues.append({"id": i, "reason": "missing_selected_row"})
+            continue
+        thread, src = row.get("thread_id"), row.get("rollout")
+        if not thread:
+            missing_threads.append(i)
+            invalid.add(i)
+            issues.append({"id": i, "reason": "missing_thread_id"})
+        if not src or not os.path.isfile(src):
+            missing_files.append(i)
+            invalid.add(i)
+            issues.append({"id": i, "reason": "missing_rollout_file",
+                           "rollout": src})
+        elif thread and thread not in os.path.basename(src):
+            mismatched.append(i)
+            invalid.add(i)
+            issues.append({"id": i,
+                           "reason": "thread_not_in_rollout_filename",
+                           "rollout": src})
+    for kind, group in (("duplicate_thread_id", dup_threads),
+                        ("duplicate_rollout_file", dup_files),
+                        ("duplicate_rollout_basename", dup_basenames)):
+        for i in ids:
+            if i in group:
+                issues.append({"id": i, "reason": kind})
+    valid = {i: os.path.abspath(rows_by_id[i]["rollout"])
+             for i in ids if i in rows_by_id and i not in invalid}
+    in_order = lambda s: [i for i in ids if i in s]
+    return {"valid": valid,
+            "invalid_ids": [i for i in list(order) if i in invalid],
+            "issues": issues,
+            "missing_thread_ids": in_order(set(missing_threads)),
+            "missing_rollout_files": in_order(set(missing_files)),
+            "duplicate_thread_ids": in_order(dup_threads),
+            "duplicate_rollout_files": in_order(dup_files),
+            "duplicate_rollout_basenames": in_order(dup_basenames),
+            "thread_rollout_mismatches": in_order(set(mismatched))}
+
+
+def build_rollout_selection(selected_rows, order):
+    """The `rollout_selection` manifest block (4139 turn-4).
+
+    Counts only validated task/thread/file mappings, so the
+    manifest and probe-home always agree; any frozen task without
+    a valid mapping is named and the sample is reported
+    insufficient-sample (the PROTOCOL sample rule's input)."""
+    v = validate_rollout_mapping(selected_rows, order)
+    thread_ids = [r.get("thread_id") for r in (selected_rows or [])]
+    return {
+        "rule": "thread.started thread_id per task in frozen order, "
+                "binding-cohort selection across attempts; rollout "
+                "= sessions/**/rollout-*<thread_id>.jsonl under this "
+                "arm's CODEX_HOME (never date-window alone), "
+                "validated task/thread/file together; measure via "
+                "probe-home below, which links exactly the valid "
+                "mappings",
+        "thread_ids": thread_ids,
+        "unique_thread_ids": len({t for t in thread_ids if t}),
+        "missing_thread_ids": [
+            r["id"] for r in (selected_rows or [])
+            if not r.get("thread_id")],
+        "missing_rollout_files": v["missing_rollout_files"],
+        "duplicate_thread_ids": v["duplicate_thread_ids"],
+        "duplicate_rollout_files": v["duplicate_rollout_files"],
+        "duplicate_rollout_basenames":
+            v["duplicate_rollout_basenames"],
+        "thread_rollout_mismatches": v["thread_rollout_mismatches"],
+        "rollout_issues": v["issues"],
+        "valid_rollout_tasks": [i for i in order if i in v["valid"]],
+        "valid_rollout_count": sum(1 for i in order if i in v["valid"]),
+        "valid_rollout_files": {i: v["valid"][i] for i in order
+                                if i in v["valid"]},
+        "tasks_without_selected_rollout": v["invalid_ids"],
+        "sample_status": ("complete" if not v["invalid_ids"]
+                          else "insufficient-sample"),
+    }
+
+
+def build_probe_home(scratch, selected_rows, live_codex, order=None):
+    """A HOME whose sessions tree holds ONLY the valid selected rollouts.
 
     The frozen probe selects by HOME + date window, so pointing it at
     this probe-home (`HOME=<probe-home> python3 ../probe.py --harness
     codex ...`) measures exactly the final task-to-rollout selection,
     never both attempts of a retried task (4139 turn-2 F4).
-    """
-    probe_home = os.path.join(os.path.abspath(scratch), "probe-home")
+
+    Task/thread/file mappings are validated BEFORE the existing
+    probe-home is touched (4139 turn-4): the new tree is built in a
+    staging sibling with only valid mappings — missing or duplicate
+    files are excluded, never a crash mid-rebuild — then swapped
+    in, so a previous manifest never points at a partial tree."""
+    if order is None:
+        order = [r["id"] for r in (selected_rows or [])]
+    valid = validate_rollout_mapping(selected_rows, order)["valid"]
+    scratch_abs = os.path.abspath(scratch)
+    probe_home = os.path.join(scratch_abs, "probe-home")
     assert_outside_live(probe_home, live_codex)
-    if os.path.islink(probe_home):
-        os.unlink(probe_home)
-    elif os.path.isdir(probe_home):
-        shutil.rmtree(probe_home)
-    sessions = os.path.join(probe_home, ".codex", "sessions")
-    os.makedirs(sessions)
-    assert_outside_live(sessions, live_codex)
-    for row in selected_rows:
-        src = row.get("rollout")
-        if not src or not os.path.isfile(src):
-            continue
-        os.symlink(os.path.abspath(src),
-                   os.path.join(sessions, os.path.basename(src)))
+    os.makedirs(scratch_abs, exist_ok=True)
+    staging = tempfile.mkdtemp(dir=scratch_abs, prefix=".probe-home-")
+    try:
+        sessions = os.path.join(staging, ".codex", "sessions")
+        os.makedirs(sessions)
+        assert_outside_live(sessions, live_codex)
+        for i in order:
+            if i in valid:
+                os.symlink(valid[i],
+                           os.path.join(sessions,
+                                        os.path.basename(valid[i])))
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    backup = None
+    if os.path.lexists(probe_home):
+        backup = staging + "-old"
+        os.rename(probe_home, backup)
+    try:
+        os.rename(staging, probe_home)
+    except BaseException:
+        if backup is not None:
+            os.rename(backup, probe_home)
+        raise
+    if backup is not None:
+        if os.path.islink(backup) or os.path.isfile(backup):
+            os.unlink(backup)
+        else:
+            shutil.rmtree(backup)
     return probe_home
 
 
@@ -708,6 +975,45 @@ def main():
         prior_attempts = prior["attempts"]
     attempt_no = len(prior_attempts) + 1
     attempt_started = datetime.now(timezone.utc).isoformat()
+    # This attempt's pin+layer fingerprint (4139 turn-4): recorded in
+    # the attempt file, stamped on every new row, and required to
+    # match retained binding observations before any merge.
+    config_fp = attempt_config_fingerprint(
+        pin is not None, snapshot, settings["arm"], settings["model"],
+        settings["effort"])
+    frozen_order = [t["id"] for t in list_tasks(None)]
+    prior_tasks = (prior or {}).get("tasks") or []
+    # Tasks a retry may replace: previously missing/unknown/
+    # ineligible — non-binding rows, plus rows whose task/thread/
+    # file mapping no longer validates (e.g. rollout file gone).
+    prior_replaceable = {r["id"] for r in prior_tasks
+                         if not row_is_binding(r)}
+    if prior_tasks:
+        prior_replaceable |= set(
+            validate_rollout_mapping(prior_tasks, frozen_order)
+            ["invalid_ids"])
+    retained_binding = [r for r in prior_tasks
+                        if row_is_binding(r)
+                        and r["id"] not in prior_replaceable]
+    if retained_binding and any(
+            t["id"] not in {r["id"] for r in retained_binding}
+            for t in tasks):
+        prior_fp_top = _fingerprint_value(
+            (prior or {}).get("config_fingerprint"))
+        bad = [r["id"] for r in retained_binding
+               if (_fingerprint_value(r.get("config_fingerprint"))
+                   or prior_fp_top) != config_fp["fingerprint_sha256"]]
+        if bad:
+            raise SystemExit(
+                "refusing: this attempt's config fingerprint "
+                f"{config_fp['fingerprint_sha256'][:12]} (pin_verified="
+                f"{config_fp['pin_verified']}, layer "
+                f"{str(config_fp['snapshot_aggregate_sha256'])[:12]}) "
+                "does not match the fingerprint of retained binding "
+                f"observations for {', '.join(bad)}; running would "
+                "assign this configuration to earlier observations. "
+                "Restore the prepared layer/pin of the binding "
+                "attempt, or use a fresh scratch.")
     results = {"arm": settings["arm"], "model": settings["model"],
                "effort": settings["effort"],
                "scratch": os.path.abspath(args.scratch),
@@ -718,6 +1024,7 @@ def main():
                "skills_source": manifest.get("skills_source"),
                "skills_fingerprint": manifest.get("skills_fingerprint"),
                "pin_verified": pin is not None,
+               "config_fingerprint": config_fp,
                "active_layer": {
                    "snapshot_aggregate_sha256": snapshot["aggregate_sha256"],
                    "snapshot_file_count": snapshot["file_count"],
@@ -742,6 +1049,8 @@ def main():
                       os.path.join(args.scratch, "runs", t["id"]),
                       live_codex=args.live_codex_home)
         row["attempt"] = attempt_no
+        row["config_fingerprint"] = config_fp["fingerprint_sha256"]
+        row["pin_verified"] = pin is not None
         print(f"   exit={row['codex_exit']} check_pass={row['check_pass']} "
               f"thread={row['thread_id']} {row['seconds']}s", flush=True)
         new_rows.append(row)
@@ -751,48 +1060,61 @@ def main():
         os.path.join(args.scratch, attempt_rel),
         {"attempt": attempt_no, "arm": settings["arm"],
          "model": settings["model"], "effort": settings["effort"],
+         "pin_verified": pin is not None,
+         "config_fingerprint": config_fp,
          "started": attempt_started, "finished": finished,
          "task_ids": [r["id"] for r in new_rows], "tasks": new_rows},
         args.live_codex_home)
-    # Final selection: latest attempt per frozen task (4139 F4).
-    frozen_order = [t["id"] for t in list_tasks(None)]
-    merged = merge_attempt_rows((prior or {}).get("tasks") or [],
-                                new_rows, frozen_order)
+    # Final selection: binding cohort preserved; a retry fills only
+    # previously missing/unknown/ineligible tasks (4139 turn-4).
+    merged = merge_attempt_rows(
+        prior_tasks, new_rows, frozen_order,
+        prior_fingerprint=(prior or {}).get("config_fingerprint"),
+        new_fingerprint=config_fp["fingerprint_sha256"],
+        replaceable_ids=prior_replaceable)
     selected = merged["selected"]
+    if prior and not any(r is n for r in selected for n in new_rows):
+        # No new observation entered the cohort (every retry row was
+        # rejected): the manifest keeps describing the binding
+        # attempt's configuration, never this attempt's.
+        for key in ("pin_verified", "active_layer",
+                    "config_fingerprint"):
+            if prior.get(key) is not None:
+                results[key] = prior[key]
     results["tasks"] = selected
     results["attempt"] = attempt_no
     results["attempts"] = prior_attempts + [
         {"attempt": attempt_no, "file": attempt_rel,
          "task_ids": [r["id"] for r in new_rows],
+         "pin_verified": pin is not None,
+         "config_fingerprint": config_fp,
          "started": attempt_started, "finished": finished}]
     results["superseded_attempts"] = (
         ((prior or {}).get("superseded_attempts") or []) + [
             {"id": r["id"], "thread_id": r.get("thread_id"),
              "attempt": r.get("attempt")} for r in merged["superseded"]])
+    results["rejected_retry_rows"] = (
+        ((prior or {}).get("rejected_retry_rows") or []) + [
+            {"id": r["id"], "thread_id": r.get("thread_id"),
+             "attempt": r.get("attempt"),
+             "check_pass": r.get("check_pass"),
+             "reason": "binding observation already selected; retry "
+                       "may replace only missing/unknown/ineligible "
+                       "tasks"} for r in merged["rejected"]])
     results["final_selection"] = [
         {"id": r["id"], "thread_id": r.get("thread_id"),
          "rollout": r.get("rollout"), "attempt": r.get("attempt"),
          "check_pass": r.get("check_pass")} for r in selected]
-    thread_ids = [r["thread_id"] for r in selected]
-    selected_ids = {r["id"] for r in selected}
-    results["rollout_selection"] = {
-        "rule": "thread.started thread_id per task in frozen order, "
-                "latest attempt per task; rollout = "
-                "sessions/**/rollout-*<thread_id>.jsonl under this "
-                "arm's CODEX_HOME (never date-window alone); measure "
-                "via probe-home below so superseded attempts are "
-                "excluded",
-        "thread_ids": thread_ids,
-        "unique_thread_ids": len({t for t in thread_ids if t}),
-        "missing_thread_ids": [r["id"] for r in selected
-                               if not r["thread_id"]],
-        "tasks_without_selected_rollout": [
-            i for i in frozen_order
-            if i not in selected_ids
-            or not [r for r in selected if r["id"] == i][0]["thread_id"]],
-    }
+    results["rollout_selection"] = build_rollout_selection(
+        selected, frozen_order)
+    results["sample_status"] = \
+        results["rollout_selection"]["sample_status"]
+    results["insufficient_sample_tasks"] = (
+        results["rollout_selection"]["tasks_without_selected_rollout"]
+        if results["sample_status"] == "insufficient-sample" else [])
     results["probe_home"] = build_probe_home(
-        args.scratch, selected, args.live_codex_home)
+        args.scratch, selected, args.live_codex_home,
+        order=frozen_order)
     results["probe_command"] = (
         f"HOME={results['probe_home']} python3 "
         f"{os.path.join(HERE, '..', 'probe.py')} --harness codex "

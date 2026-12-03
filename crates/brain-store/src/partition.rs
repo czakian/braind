@@ -1031,6 +1031,9 @@ impl Partition {
             )),
         };
         p.write_manifest(manifest)?;
+        // The bus source incarnation (see `bus_source_id`): a fresh
+        // partition file is a fresh log, whatever name it carries.
+        p.manifest_set("bus_source_id", &ulid::Ulid::new().to_string())?;
         // Kind keys are OPTIONAL and written only for space/bundle:
         // a plain partition's manifest stays byte-identical to pre-D1.
         if let Some(k) = kind.as_str() {
@@ -1504,6 +1507,25 @@ impl Partition {
 
     pub fn set_pinned(&self, pinned: bool) -> Result<()> {
         self.manifest_set("pinned", if pinned { "1" } else { "0" })
+    }
+
+    /// This partition file's bus-source incarnation id: minted at
+    /// creation and stored in the manifest, so it travels with
+    /// the `state.sqlite` file itself. A cursor position earned
+    /// against one incarnation must never be spent against a
+    /// different log later recreated under the same canonical
+    /// name (its fresh sequence restarts at 1), while the file
+    /// that survives a failed delete — or a faithful copy of it —
+    /// keeps its positions. Partitions created before the key
+    /// existed derive a stable id from their manifest
+    /// `created_at`, which is equally file-bound.
+    pub fn bus_source_id(&self) -> Result<String> {
+        if let Some(id) = self.manifest_get("bus_source_id")? {
+            if !id.is_empty() {
+                return Ok(id);
+            }
+        }
+        Ok(format!("legacy:{}", self.manifest_require("created_at")?))
     }
 
     /// The partition's space/bundle kind (D1), from the OPTIONAL

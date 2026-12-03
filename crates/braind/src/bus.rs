@@ -944,8 +944,10 @@ impl BusSessionRegistry {
 
     /// A source's log lifetime ended (retirement): its delivered
     /// identity and sent evidence die with it in every session, so
-    /// a recreated source's fresh seqs start clean (the volatile
-    /// companion to the durable `Cursor::without_source`).
+    /// a recreated source's fresh seqs start clean. The durable
+    /// companion is brain-store's per-incarnation cursor binding,
+    /// enforced at delivery/ack time — checkpoints themselves are
+    /// never rewritten by a delete.
     pub(crate) fn forget_source(&self, source: &BrainName) {
         let mut map = self.inner.lock().unwrap();
         for d in map.values_mut() {
@@ -1142,8 +1144,9 @@ impl AppState {
     /// it is, on the inbox, stream, and ack paths alike. Seeding
     /// is idempotent, so every entry point runs it before it
     /// registers deliveries or validates an ack. Checkpoint
-    /// sources whose partition is gone seed nothing (retirement
-    /// drops their positions; anything else stays a later resync).
+    /// sources whose partition is gone seed nothing, and a source
+    /// recreated under the checkpoint's name seeds nothing either
+    /// (its incarnation no longer matches the binding).
     async fn seed_checkpoint_evidence(
         &self,
         session_id: &str,
@@ -1688,6 +1691,20 @@ impl AppState {
         let resolved = self
             .resolve_for_session(session_id, &session, event_ids, false, true)
             .await?;
+        // Settle against the incarnations actually resolved:
+        // brain-store reconciles the checkpoint per touched source
+        // IN MEMORY (a position earned against a dead log retires,
+        // a legacy position binds), and the token below carries
+        // the stored checkpoint as the only blob it may replace —
+        // so a refused ack still moves nothing, not even a rebind.
+        let mut reconciled = stored.clone();
+        for (_, brain, _) in &resolved {
+            reconciled = brain
+                .partition
+                .bus()
+                .reconciled_cursor(&reconciled)
+                .map_err(|e| map_store_err(e, &stored))?;
+        }
         let sourced: Vec<SourcedEvent> = resolved.iter().map(|(ev, _, _)| ev.clone()).collect();
         // Sent evidence for the boundary, refreshed from durable
         // presented rows (post-restart identity) under this key —
@@ -1700,7 +1717,7 @@ impl AppState {
             .bus_sessions()
             .with(session_id, &key, |d| d.sent.clone());
         let validated = stored
-            .validate_ack(&sourced, &sent)
+            .validate_ack_reconciled(&reconciled, &sourced, &sent)
             .map_err(|e| map_store_err(e, &stored))?;
         let by_source: HashMap<BrainName, Arc<OpenBrain>> = resolved
             .iter()

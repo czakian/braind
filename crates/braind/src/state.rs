@@ -200,21 +200,6 @@ fn rebuild_seed(r: &RestoredSession) -> Session {
     s
 }
 
-/// Drop one retired source's position from an opaque cursor blob,
-/// through brain-store's decoder/transform only (the daemon never
-/// interprets blob bytes). An undecodable blob rides verbatim: it
-/// already loud-resyncs on every use, and retirement must not be
-/// blocked — or silently "repaired" — by it.
-fn drop_cursor_source(blob: Option<Vec<u8>>, canonical: &BrainName) -> Option<Vec<u8>> {
-    let bytes = blob?;
-    match brain_store::Cursor::decode(&bytes) {
-        Ok(cursor) if cursor.positions().contains_key(canonical) => {
-            Some(cursor.without_source(canonical).encode())
-        }
-        _ => Some(bytes),
-    }
-}
-
 fn stored_state(id: &str, s: &Session, updated_at: DateTime<Utc>) -> brain_store::SessionState {
     brain_store::SessionState {
         session_id: id.to_string(),
@@ -944,14 +929,19 @@ impl AppState {
         // (below, under this same guard) — from then on the partition
         // is gone even if a later fallible step fails, and no lookup
         // may resolve it through the cache.
-        // The retiring source's canonical cursor key: the open
-        // handle's stamped identity, else its catalog row's origin,
-        // else — a local name — this host's origin (a name already
-        // at canonical depth with no row is taken as its own
-        // canonical path). Retirement drops exactly this key from
-        // every checkpoint (below), so a brain later recreated
-        // under the same name starts its subscribers at seq 0
-        // instead of silently skipping to the old position.
+        // The retiring source's canonical key: the open handle's
+        // stamped identity, else its catalog row's origin, else —
+        // a local name — this host's origin (a name already at
+        // canonical depth with no row is taken as its own
+        // canonical path). Only the VOLATILE delivery evidence is
+        // invalidated under this key, and only once the unlink
+        // below has actually landed. Durable checkpoints are NOT
+        // rewritten here: brain-store binds each cursor position
+        // to its source incarnation, so a brain later recreated
+        // under this name restarts its subscribers at seq 0 at
+        // delivery/ack time, while the original file — including
+        // one that survives a FAILED unlink — keeps every
+        // session's recovery position (675e turn-3).
         let canonical = open
             .get(name)
             .map(|b| b.canonical.clone())
@@ -985,24 +975,14 @@ impl AppState {
             let ids: Vec<String> = sessions.keys().cloned().collect();
             for id in &ids {
                 let mut proposed = sessions[id].clone();
-                let before = (
-                    proposed.attachments.len(),
-                    proposed.write_target.clone(),
-                    proposed.cursor_blob.clone(),
-                );
+                let before = (proposed.attachments.len(), proposed.write_target.clone());
                 proposed
                     .attachments
                     .retain(|a| !matches!(&a.spec, NameSpec::Exact(n) if n == name));
                 if proposed.write_target.as_ref() == Some(name) {
                     proposed.write_target = None;
                 }
-                proposed.cursor_blob = drop_cursor_source(proposed.cursor_blob, &canonical);
-                if (
-                    proposed.attachments.len(),
-                    proposed.write_target.clone(),
-                    proposed.cursor_blob.clone(),
-                ) != before
-                {
+                if (proposed.attachments.len(), proposed.write_target.clone()) != before {
                     // Not session activity: keep the stored activity
                     // time and skip the agent heartbeat.
                     let updated_at = proposed.last_heartbeat_at.unwrap_or_else(Utc::now);
@@ -1014,10 +994,12 @@ impl AppState {
             // memory but its registry row still names this brain, and
             // a later TTL raise would rehydrate the deleted target.
             // Live ids are handled above; this sweep is idempotent,
-            // so a failed delete retries cleanly. Subscriptions,
-            // prefixes, and the activity timestamp are preserved
-            // verbatim; the cursor keeps every source except the
-            // retiring one (its position dies with its log).
+            // so a failed delete retries cleanly. Cursor,
+            // subscriptions, prefixes, and the activity timestamp are
+            // preserved verbatim — the cursor's per-incarnation
+            // binding, not this sweep, retires a deleted source's
+            // position when (and only when) a new log actually
+            // appears under the name.
             for restored in self.registry.restore_all()? {
                 if sessions.contains_key(&restored.session_id) {
                     continue;
@@ -1025,23 +1007,13 @@ impl AppState {
                 let Some(mut st) = restored.state else {
                     continue;
                 };
-                let before = (
-                    st.attachments.len(),
-                    st.write_target.clone(),
-                    st.cursor_blob.clone(),
-                );
+                let before = (st.attachments.len(), st.write_target.clone());
                 st.attachments
                     .retain(|a| !matches!(&a.spec, NameSpec::Exact(n) if n == name));
                 if st.write_target.as_ref() == Some(name) {
                     st.write_target = None;
                 }
-                st.cursor_blob = drop_cursor_source(st.cursor_blob, &canonical);
-                if (
-                    st.attachments.len(),
-                    st.write_target.clone(),
-                    st.cursor_blob.clone(),
-                ) != before
-                {
+                if (st.attachments.len(), st.write_target.clone()) != before {
                     batch.push(st);
                 }
             }
@@ -1050,11 +1022,6 @@ impl AppState {
                 sessions.insert(id, proposed);
             }
         }
-        // The volatile half of the same invalidation, after the
-        // durable batch committed (a persist failure above left
-        // every session untouched): no session may ack or classify
-        // against the retired incarnation's delivery evidence.
-        self.bus_sessions.forget_source(&canonical);
         // The authoritative file goes FIRST, and the cached handle is
         // evicted under this same write guard immediately after —
         // before any later fallible step (sidecars, Lance, catalog)
@@ -1065,6 +1032,12 @@ impl AppState {
             Err(e) => return Err(e.into()),
         }
         open.remove(name);
+        // The volatile invalidation lands only now that the unlink
+        // has: a delete that failed above returns with the source
+        // still present and every session's delivery evidence —
+        // like its durable checkpoint — exactly as it was, so no
+        // session has to re-earn a position in a surviving log.
+        self.bus_sessions.forget_source(&canonical);
         for f in [format!("{STATE_DB}-wal"), format!("{STATE_DB}-shm")] {
             match std::fs::remove_file(dir.join(&f)) {
                 Ok(()) => {}
@@ -1247,9 +1220,11 @@ impl AppState {
     /// the token's bound session/agent must BE this checkpoint's
     /// target (B's sent evidence can never advance A's checkpoint,
     /// even when both started from equal blobs), `expected` must be
-    /// the blob the token's advance was computed from
-    /// ([`brain_store::ValidatedAck::base_cursor`]; `None` only for
-    /// an empty base), and the same opaque CAS as
+    /// the stored blob the token may replace
+    /// ([`brain_store::ValidatedAck::checkpoint_base`] — the
+    /// pre-reconciliation checkpoint when the token was validated
+    /// against an incarnation-reconciled base; `None` only for an
+    /// empty checkpoint), and the same opaque CAS as
     /// [`AppState::ack_cursor`] then applies. The daemon still owns
     /// no cursor semantics — it asks the token to check its target
     /// and compares bytes.
@@ -1262,11 +1237,11 @@ impl AppState {
         validated.check_checkpoint_target(id, None)?;
         match expected {
             Some(bytes) => {
-                if brain_store::Cursor::decode(bytes)? != *validated.base_cursor() {
+                if brain_store::Cursor::decode(bytes)? != *validated.checkpoint_base() {
                     return Err(StoreError::StaleCursor(id.to_string()));
                 }
             }
-            None if *validated.base_cursor() != brain_store::Cursor::new() => {
+            None if *validated.checkpoint_base() != brain_store::Cursor::new() => {
                 return Err(StoreError::StaleCursor(id.to_string()));
             }
             None => {}
@@ -2154,6 +2129,74 @@ mod tests {
         assert_eq!(s.attachments.len(), 1);
         assert_eq!(s.write_target, None);
         assert_eq!(s.cursor_blob.as_deref(), Some(&[1u8, 2][..]));
+    }
+
+    // Codex 675e turn-3 (items 20/25): a FAILED source deletion
+    // must not erase a retained (expired) session's recovery
+    // position. The checkpoint blob rides the delete sweep
+    // byte-identical — brain-store binds each position to its
+    // source incarnation, so a surviving original keeps its
+    // position and only a recreated source restarts at zero.
+    // Force the unlink itself to fail (read-only brain dir),
+    // reopen the daemon, and check the retained row.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_delete_preserves_retained_cursor_checkpoint() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let blob: Vec<u8> =
+            br#"{"v":1,"pos":{"tester/testhost/doomed":3,"tester/testhost/keeper":5}}"#.to_vec();
+        seed_state(
+            home.path(),
+            StoredState {
+                session_id: "sess-retained".into(),
+                attachments: vec![AttachmentState {
+                    spec: NameSpec::parse("doomed").unwrap(),
+                    window: None,
+                }],
+                write_target: Some(BrainName::parse("doomed").unwrap()),
+                subscriptions: vec![],
+                cursor_blob: Some(blob.clone()),
+                updated_at: Utc::now() - chrono::Duration::hours(25),
+            },
+        );
+        let doomed = BrainName::parse("doomed").unwrap();
+        let dir;
+        {
+            let st = open_state(home.path()); // 24h TTL: retained, not live
+            assert_eq!(
+                st.restore_status("sess-retained").unwrap(),
+                RestoreStatus::Expired
+            );
+            st.create_brain(&doomed, "x").await.unwrap();
+            dir = st.home.brain_dir(&doomed);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let err = st.delete_brain(&doomed).await.unwrap_err();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                dir.join(STATE_DB).is_file(),
+                "the unlink was forced to fail ({err}); the source survives"
+            );
+        }
+        // Reopen (the daemon restart in the finding): the retained
+        // row's checkpoint is byte-identical, doomed AND keeper.
+        let st = open_state(home.path());
+        let row = st
+            .registry
+            .restore("sess-retained")
+            .unwrap()
+            .unwrap()
+            .state
+            .unwrap();
+        assert_eq!(
+            row.cursor_blob.as_deref(),
+            Some(blob.as_slice()),
+            "a failed delete never erases the recovery checkpoint"
+        );
+        assert!(
+            dir.join(STATE_DB).is_file(),
+            "the original source is still present after reopen"
+        );
     }
 
     // D1 (item 27): the kind argument lands in the new partition's

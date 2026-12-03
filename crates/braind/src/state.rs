@@ -531,6 +531,11 @@ impl AppState {
             if !released.is_empty() {
                 tracing::info!(brain = %name, released = released.len(), "expired docket leases at open");
             }
+            // 2f7b turn-2 F4: the same fresh-open seam finishes
+            // journaled bus settlements whose checkpoint
+            // publish or retraction never landed before the
+            // daemon went away.
+            self.recover_pending_presented_for_brain(&brain);
         }
         Ok(brain)
     }
@@ -1965,6 +1970,14 @@ impl AppState {
             if let Some((session_id, _)) = &snapshot {
                 self.sessions.lock().unwrap().remove(session_id);
             }
+        }
+        // 2f7b turn-2 F4: agent end is a recovery boundary too
+        // — an incomplete settlement this agent left behind
+        // (failed retraction, daemon exit) finishes against
+        // the retained checkpoint instead of stranding a
+        // presented receipt past the end.
+        for (_, brain) in self.open_brains().await {
+            self.recover_pending_presented_for_brain(&brain);
         }
         match snapshot {
             Some((session_id, session)) => {
@@ -4553,6 +4566,7 @@ mod tests {
                 created_at: "2026-01-01T00:00:00Z".into(),
                 archived_at: None,
             },
+            incarnation: None,
         };
         let mut sent_b = brain_store::SentIds::new("sess-b", "agent-b");
         sent_b.mark_sent_events(std::slice::from_ref(&ev)).unwrap();

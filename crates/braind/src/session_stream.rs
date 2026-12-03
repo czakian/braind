@@ -29,7 +29,7 @@
 //! surfaces exactly one `Resync` frame, then replay continues
 //! from the resync point — never a silent skip.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,7 +41,8 @@ use tokio_stream::StreamExt as _;
 use tonic::{Status, Streaming};
 
 use crate::bus::{
-    BusDigest, BusError, BusEvent, EventClass, EventSource, OpaqueCursor, DIGEST_OLDEST_MAX,
+    BusDigest, BusError, BusEvent, DeliveredBusEvent, EventClass, EventSource, OpaqueCursor,
+    DIGEST_OLDEST_MAX,
 };
 use crate::grpc::pb::{client_frame, server_frame};
 use crate::grpc::{
@@ -105,6 +106,11 @@ fn droppable(class: EventClass) -> bool {
 pub struct OutboundQueue {
     capacity: usize,
     frames: VecDeque<QueuedFrame>,
+    /// Delivery tokens (2f7b turn-2 F2), parallel to `frames`:
+    /// the incarnation each queued EVENT was delivered from,
+    /// captured before the handoff and carried through the
+    /// queue to its `mark_sent`. Control frames carry `None`.
+    tokens: VecDeque<Option<String>>,
     event_count: usize,
     /// Coalesce-drops since the last gap Digest was POPPED (i.e.
     /// actually written): the digest frame riding the queue is
@@ -118,6 +124,7 @@ impl OutboundQueue {
         OutboundQueue {
             capacity: capacity.max(1),
             frames: VecDeque::new(),
+            tokens: VecDeque::new(),
             event_count: 0,
             dropped: Vec::new(),
         }
@@ -138,13 +145,31 @@ impl OutboundQueue {
     /// Queue a control frame: never counted, never dropped.
     pub fn push_frame(&mut self, frame: ServerFrame) {
         self.frames.push_back(QueuedFrame::Frame(frame));
+        self.tokens.push_back(None);
+    }
+
+    /// The delivery token riding the head frame, if it is an
+    /// event queued with one (2f7b turn-2 F2).
+    pub fn front_token(&self) -> Option<&str> {
+        self.tokens.front().and_then(|t| t.as_deref())
     }
 
     /// Offer one event under the frozen overflow policy.
     pub fn push_event(&mut self, event: BusEvent) -> PushOutcome {
+        self.push_delivered(event, None)
+    }
+
+    /// [`OutboundQueue::push_event`] carrying the event's
+    /// pre-handoff delivery token through the queue (2f7b
+    /// turn-2 F2): the token pops with exactly this queued
+    /// instance ([`OutboundQueue::pop_front_with_token`]), so
+    /// a same-id replacement queued later can never lend its
+    /// incarnation to this frame's `mark_sent`.
+    pub fn push_delivered(&mut self, event: BusEvent, token: Option<String>) -> PushOutcome {
         if self.event_count < self.capacity {
             self.event_count += 1;
             self.frames.push_back(QueuedFrame::Event(event));
+            self.tokens.push_back(token);
             return PushOutcome::Queued;
         }
         // Full: the oldest droppable event (if any) yields its
@@ -156,10 +181,12 @@ impl OutboundQueue {
             .position(|f| matches!(f, QueuedFrame::Event(e) if droppable(e.class)))
         {
             let evicted = self.frames.remove(idx).expect("position exists");
+            self.tokens.remove(idx);
             if let QueuedFrame::Event(old) = evicted {
                 self.record_drop(old.class, old.event_id);
             }
             self.frames.push_back(QueuedFrame::Event(event));
+            self.tokens.push_back(token);
             self.refresh_gap_digest();
             return PushOutcome::Queued;
         }
@@ -174,7 +201,14 @@ impl OutboundQueue {
     /// Remove the head frame (call only once its write succeeded:
     /// popping a gap Digest is what settles the drop accounting).
     pub fn pop_front(&mut self) -> Option<QueuedFrame> {
+        self.pop_front_with_token().map(|(frame, _)| frame)
+    }
+
+    /// [`OutboundQueue::pop_front`] with the popped frame's
+    /// delivery token (2f7b turn-2 F2).
+    pub fn pop_front_with_token(&mut self) -> Option<(QueuedFrame, Option<String>)> {
         let item = self.frames.pop_front()?;
+        let token = self.tokens.pop_front().flatten();
         match &item {
             QueuedFrame::Event(_) => self.event_count -= 1,
             QueuedFrame::Frame(frame) => {
@@ -183,7 +217,7 @@ impl OutboundQueue {
                 }
             }
         }
-        Some(item)
+        Some((item, token))
     }
 
     fn record_drop(&mut self, class: EventClass, event_id: String) {
@@ -218,7 +252,35 @@ impl OutboundQueue {
             *slot = QueuedFrame::Frame(frame);
         } else {
             self.frames.push_back(QueuedFrame::Frame(frame));
+            self.tokens.push_back(None);
         }
+    }
+}
+
+/// Deliveries this stream already took responsibility for,
+/// keyed by `(event_id, incarnation)` (2f7b turn-2 F2):
+/// re-subscriptions for the live tail re-offer everything
+/// unacked and none of it may be delivered twice on THIS
+/// stream — but the same id from a REPLACEMENT incarnation
+/// is a different delivery, so an open stream that already
+/// sent the old log's X still receives the replacement X
+/// after its Resync instead of suppressing it by bare id.
+#[derive(Debug, Default)]
+pub struct SeenDeliveries {
+    seen: HashSet<(String, Option<String>)>,
+}
+
+impl SeenDeliveries {
+    pub fn new() -> SeenDeliveries {
+        SeenDeliveries::default()
+    }
+
+    /// `true` the first time this exact delivery (id +
+    /// incarnation) is offered; `false` for a repeat offer of
+    /// the same delivery.
+    pub fn first_seen(&mut self, delivered: &DeliveredBusEvent) -> bool {
+        self.seen
+            .insert((delivered.event.event_id.clone(), delivered.incarnation.clone()))
     }
 }
 
@@ -401,14 +463,11 @@ async fn pump(
     // delivered twice on THIS stream. Dropped and unacked ids
     // still redeliver on the NEXT Register — the ack law is
     // untouched.
-    let mut seen: HashSet<String> = HashSet::new();
-    // Delivery tokens (2f7b t1 F2): the log incarnation each
-    // queued event was delivered from, captured at queue time
-    // and presented back when its frame is marked sent — a
-    // mark delayed across a source recreation cannot then
-    // authorize the replacement log's same-id event.
-    let mut delivery_tokens: HashMap<String, Option<String>> = HashMap::new();
-    let mut pending: Option<BusEvent> = None;
+    let mut seen = SeenDeliveries::new();
+    // Delivery tokens (2f7b turn-2 F2) travel WITH each frame
+    // (in `DeliveredBusEvent`, through the outbound queue):
+    // the pump never looks an incarnation up after handoff.
+    let mut pending: Option<DeliveredBusEvent> = None;
     let mut source_rx: Option<crate::bus::BusEventReceiver> = None;
     let mut need_subscribe = true;
     let mut resync_streak = 0u32;
@@ -419,9 +478,14 @@ async fn pump(
     loop {
         // A backpressured event retries before anything else:
         // slots free only via the writer branch below.
-        if let Some(event) = pending.take() {
-            if let PushOutcome::WouldBlock(event) = queue.push_event(event) {
-                pending = Some(event);
+        if let Some(delivered) = pending.take() {
+            let token = delivered.incarnation.clone();
+            if let PushOutcome::WouldBlock(event) = queue.push_delivered(delivered.event, token.clone())
+            {
+                pending = Some(DeliveredBusEvent {
+                    event,
+                    incarnation: token,
+                });
             }
         }
         if need_subscribe && source_rx.is_none() && finish.is_none() {
@@ -488,16 +552,17 @@ async fn pump(
                 match permit {
                     Ok(permit) => {
                         permit.send(Ok(frame));
-                        queue.pop_front();
+                        // The token pops with THIS queued frame
+                        // (2f7b turn-2 F2) — captured before the
+                        // handoff, never looked up after it.
+                        let (_, token) = queue
+                            .pop_front_with_token()
+                            .expect("the sent frame was the queue head");
                         if let Some(event_id) = sent_id {
                             // SENT evidence lands only now — after
                             // the write. A failure stays unmarked:
                             // the event is unackable and redelivers
                             // next Register, never half-settled.
-                            let token = delivery_tokens
-                                .get(&event_id)
-                                .cloned()
-                                .flatten();
                             if let Err(e) = app
                                 .mark_sent_incarnation(
                                     &session_id,
@@ -535,14 +600,16 @@ async fn pump(
                 }
             }, if source_open => {
                 match event {
-                    Some(Ok(event)) => {
-                        if seen.insert(event.event_id.clone()) {
-                            delivery_tokens.insert(
-                                event.event_id.clone(),
-                                app.delivery_incarnation(&session_id, &event.event_id),
-                            );
-                            if let PushOutcome::WouldBlock(event) = queue.push_event(event) {
-                                pending = Some(event);
+                    Some(Ok(delivered)) => {
+                        if seen.first_seen(&delivered) {
+                            let token = delivered.incarnation.clone();
+                            if let PushOutcome::WouldBlock(event) =
+                                queue.push_delivered(delivered.event, token.clone())
+                            {
+                                pending = Some(DeliveredBusEvent {
+                                    event,
+                                    incarnation: token,
+                                });
                             }
                         }
                     }
@@ -700,5 +767,63 @@ async fn set_subs(
         Err(e) => {
             *finish = Some(Finish::Failed(store_status("set subscriptions")(e)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::EventPreview;
+
+    fn delivered(id: &str, incarnation: Option<&str>) -> DeliveredBusEvent {
+        DeliveredBusEvent {
+            event: BusEvent {
+                event_id: id.into(),
+                class: EventClass::Chat,
+                tag: "team/alpha".into(),
+                preview: EventPreview::new("body"),
+                follow_ref: format!("team/alpha:events:{id}"),
+                at: "2026-12-03T00:00:00Z".into(),
+            },
+            incarnation: incarnation.map(str::to_string),
+        }
+    }
+
+    // 2f7b turn-2 F2: the pump's duplicate check is by
+    // (id, incarnation) — a replacement X is a new delivery
+    // on an open stream that already sent the old X.
+    #[test]
+    fn rev2f7bt2_seen_keys_on_incarnation() {
+        let mut seen = SeenDeliveries::new();
+        assert!(seen.first_seen(&delivered("x", Some("old"))));
+        assert!(!seen.first_seen(&delivered("x", Some("old"))), "same delivery suppressed");
+        assert!(
+            seen.first_seen(&delivered("x", Some("new"))),
+            "replacement incarnation is a new delivery"
+        );
+        assert!(!seen.first_seen(&delivered("x", Some("new"))));
+    }
+
+    // 2f7b turn-2 F2: the token queued with a frame pops with
+    // exactly that frame, even when a same-id frame with a
+    // different token queues behind it.
+    #[test]
+    fn rev2f7bt2_queue_token_travels_with_frame() {
+        let mut q = OutboundQueue::new(4);
+        let old = delivered("x", Some("old"));
+        let new = delivered("x", Some("new"));
+        assert_eq!(
+            q.push_delivered(old.event.clone(), old.incarnation.clone()),
+            PushOutcome::Queued
+        );
+        assert_eq!(
+            q.push_delivered(new.event, new.incarnation),
+            PushOutcome::Queued
+        );
+        let (frame, token) = q.pop_front_with_token().unwrap();
+        assert!(matches!(frame, QueuedFrame::Event(_)));
+        assert_eq!(token.as_deref(), Some("old"), "first frame keeps its own token");
+        let (_, token) = q.pop_front_with_token().unwrap();
+        assert_eq!(token.as_deref(), Some("new"));
     }
 }

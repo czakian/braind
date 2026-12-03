@@ -26,7 +26,37 @@ use tokio::sync::mpsc;
 /// One ordered delivery stream for one session: events in
 /// per-source order, as they become deliverable from the cursor
 /// given to [`EventSource::subscribe`].
-pub type BusEventReceiver = mpsc::Receiver<Result<BusEvent, BusError>>;
+pub type BusEventReceiver = mpsc::Receiver<Result<DeliveredBusEvent, BusError>>;
+
+/// A [`BusEvent`] plus the delivery token captured BEFORE the
+/// handoff (2f7b turn-2 F2): the log incarnation the event was
+/// delivered from, read under the same retirement guard that
+/// registered the delivery. The token TRAVELS with the frame
+/// through the source channel and the outbound queue, so the
+/// pump never looks an incarnation up after handing the event
+/// off — a same-id replacement registered in between can
+/// never lend its token to the old frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveredBusEvent {
+    pub event: BusEvent,
+    pub incarnation: Option<String>,
+}
+
+impl std::ops::Deref for DeliveredBusEvent {
+    type Target = BusEvent;
+    fn deref(&self) -> &BusEvent {
+        &self.event
+    }
+}
+
+impl From<BusEvent> for DeliveredBusEvent {
+    fn from(event: BusEvent) -> Self {
+        DeliveredBusEvent {
+            event,
+            incarnation: None,
+        }
+    }
+}
 
 /// The frozen preview cap (chars). An [`EventPreview`] never
 /// carries more; the full payload is reached via the event's
@@ -1403,7 +1433,22 @@ impl AppState {
             // neither copy. Conflict detection across eligible
             // rows — and against the session's sent evidence at
             // registration — is unchanged.
-            let mut page = all_after(&sb.brain, base, &eligible, &agents)
+            // Paging from a reconciled base (2f7b turn-2 F5):
+            // the store now resyncs EVERY direct replay of a
+            // retired/legacy-unproven position, but the
+            // daemon's own collection has already surfaced
+            // that discontinuity at the subscribe gate (for a
+            // supplied cursor) or owns the stored checkpoint
+            // it is collecting the unacked remainder for (the
+            // inbox) — so per source it reconciles first and
+            // pages from the usable recovery position.
+            let base_sb = sb
+                .brain
+                .partition
+                .bus()
+                .reconciled_cursor_for(base, &agents)
+                .map_err(|e| map_store_err(e, stored))?;
+            let mut page = all_after(&sb.brain, &base_sb, &eligible, &agents)
                 .map_err(|e| map_store_err(e, stored))?;
             page.retain(&eligible);
             pages.push(page);
@@ -1972,8 +2017,18 @@ impl EventSource for AppState {
             // keying on it would loop on the replay point.
             // The replay point resets only each affected
             // source (bound to the live incarnation at zero);
-            // every other source rides verbatim.
-            let mut replay = stored.clone();
+            // every other source rides verbatim. It is built
+            // from the validated SUPPLIED cursor (`base`),
+            // never the stored checkpoint (2f7b turn-2 F1):
+            // rebuilding from stored resurrects stored
+            // positions the client did not supply — over two
+            // recreated sources the refusals then alternate
+            // (reset A keeping stored B, reset B keeping
+            // stored A) until the stream gives up, and a
+            // surviving source jumps from the client's
+            // requested replay position to the newer stored
+            // one, losing requested redelivery.
+            let mut replay = base.clone();
             let mut discontinued: Vec<String> = Vec::new();
             for sb in &scanned {
                 let bus = sb.brain.partition.bus();
@@ -2049,14 +2104,34 @@ impl EventSource for AppState {
             .collect();
         self.bus_sessions()
             .register_delivered(session_id, &key, &pairs)?;
+        // Capture each frame's delivery token BEFORE the
+        // handoff, still under the retirement guard (2f7b
+        // turn-2 F2): the incarnation of the exact handle the
+        // event was registered from, carried with the frame
+        // through the channel. The pump must never look it up
+        // afterwards — a replacement registered before the
+        // pump consumes the old frame would lend it a fresh
+        // token.
+        let mut tokens: HashMap<String, String> = HashMap::new();
+        for (ev, brain) in &pairs {
+            let inc = brain
+                .partition
+                .bus()
+                .source_incarnation()
+                .map_err(|e| map_store_err(e, &stored))?;
+            tokens.insert(ev.event.event_id.clone(), inc);
+        }
         drop(open);
         let by_source: HashMap<&BrainName, &BrainName> = scanned
             .iter()
             .map(|sb| (&sb.brain.canonical, &sb.local))
             .collect();
-        let frames: Vec<BusEvent> = events
+        let frames: Vec<DeliveredBusEvent> = events
             .iter()
-            .map(|ev| bus_event(by_source[&ev.source], ev))
+            .map(|ev| DeliveredBusEvent {
+                event: bus_event(by_source[&ev.source], ev),
+                incarnation: tokens.get(&ev.event.event_id).cloned(),
+            })
             .collect();
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
@@ -2245,6 +2320,72 @@ async fn run_after_snapshot_pause(session_id: &str) {
 }
 
 impl AppState {
+    /// Finish every journaled settlement attempt in `brain`'s
+    /// partition (2f7b turn-2 F4): an attempt whose session
+    /// checkpoint (the durable registry blob, retained rows
+    /// included) stands at/past the attempt's next cursor for
+    /// this source published — its receipts stand and the
+    /// journal drops; behind it (or with no durable checkpoint
+    /// at all), the attempt failed and the receipts it
+    /// introduced retract. Runs at fresh brain open, before
+    /// each ack settles, and at agent end, so a retraction
+    /// that failed in-process (or a daemon exit between the
+    /// settlement and checkpoint commits) still converges.
+    /// Best-effort per attempt: failures log loudly and the
+    /// journal row stays for the next pass.
+    pub(crate) fn recover_pending_presented_for_brain(&self, brain: &OpenBrain) {
+        let bus = brain.partition.bus();
+        let pending = match bus.pending_presented() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(brain = %brain.canonical, error = %e, "pending settlement journal unreadable");
+                return;
+            }
+        };
+        for attempt in pending {
+            let blob = self
+                .registry
+                .restore(&attempt.session_id)
+                .ok()
+                .flatten()
+                .and_then(|r| r.state)
+                .and_then(|s| s.cursor_blob);
+            let checkpoint = match Cursor::decode_opt(blob.as_deref()) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::error!(session = %attempt.session_id, error = %e, "checkpoint undecodable during settlement recovery; journal kept");
+                    continue;
+                }
+            };
+            let legacy_key = format!("session:{}", attempt.session_id);
+            let agents = if legacy_key == attempt.agent_id {
+                vec![attempt.agent_id.clone()]
+            } else {
+                vec![attempt.agent_id.clone(), legacy_key]
+            };
+            let published = match (
+                bus.effective_position(&checkpoint, &agents),
+                bus.effective_position(&attempt.next_cursor, &agents),
+            ) {
+                (Ok(at), Ok(want)) => want >= 1 && at >= want,
+                _ => false,
+            };
+            match bus.settle_pending_presented(&attempt.attempt_id, published) {
+                Ok(()) => {
+                    tracing::warn!(
+                        session = %attempt.session_id,
+                        brain = %brain.canonical,
+                        published,
+                        "recovered incomplete bus settlement from journal"
+                    );
+                }
+                Err(e) => {
+                    tracing::error!(session = %attempt.session_id, error = %e, "settlement recovery failed; journal kept");
+                }
+            }
+        }
+    }
+
     /// One ack attempt: resolve, validate the WHOLE batch at the
     /// brain-store ack boundary, verify every source, settle every
     /// source, and only then persist the new cursor — a refusal
@@ -2272,6 +2413,19 @@ impl AppState {
         let resolved = self
             .resolve_for_session(session_id, &session, event_ids, false, true)
             .await?;
+        // Finish any journaled incomplete settlement in the
+        // resolved sources first (2f7b turn-2 F4): a prior
+        // attempt whose retraction failed converges against
+        // the durable checkpoint before this ack validates.
+        {
+            let mut recovered: Vec<BrainName> = Vec::new();
+            for (_, brain, _) in &resolved {
+                if !recovered.contains(&brain.canonical) {
+                    recovered.push(brain.canonical.clone());
+                    self.recover_pending_presented_for_brain(brain);
+                }
+            }
+        }
         // Settle against the incarnations actually resolved:
         // brain-store reconciles the checkpoint per touched source
         // IN MEMORY (a position earned against a dead log retires,
@@ -2438,6 +2592,19 @@ impl AppState {
                 }
             }
             return Err(err);
+        }
+        // The checkpoint is durable: confirm the journaled
+        // attempts (2f7b turn-2 F4). A failed confirm is not
+        // an ack failure — recovery sees the published
+        // checkpoint and drops the journal then.
+        for source in validated.sources() {
+            if let Err(e) = by_source[source]
+                .partition
+                .bus()
+                .confirm_presented(&validated)
+            {
+                tracing::error!(session = %session_id, source = %source, error = %e, "failed to confirm settlement journal after published ack");
+            }
         }
         Ok(OpaqueCursor(validated.next_cursor().encode()))
     }
@@ -3083,7 +3250,7 @@ mod tests {
             };
             let (tx, rx) = mpsc::channel(events.len().max(1));
             for e in events {
-                let _ = tx.send(Ok(e)).await;
+                let _ = tx.send(Ok(DeliveredBusEvent::from(e))).await;
             }
             Ok(rx)
         }
@@ -4161,7 +4328,7 @@ mod tests {
         .unwrap();
         let mut frames = Vec::new();
         while let Some(f) = rx.recv().await {
-            frames.push(f.unwrap().event_id);
+            frames.push(f.unwrap().event_id.clone());
         }
         assert_eq!(frames, vec![tagged], "tag-only stream subscription");
     }
@@ -5023,7 +5190,7 @@ mod tests {
             Ok(mut rx) => {
                 let mut frames = Vec::new();
                 while let Some(f) = rx.recv().await {
-                    frames.push(f.unwrap().event_id);
+                    frames.push(f.unwrap().event_id.clone());
                 }
                 panic!(
                     "resume from a foreign-incarnation cursor replayed {frames:?} \
@@ -5604,12 +5771,269 @@ mod tests {
         .unwrap();
         let mut frames = Vec::new();
         while let Some(f) = rx.recv().await {
-            frames.push(f.unwrap().event_id);
+            frames.push(f.unwrap().event_id.clone());
         }
         assert_eq!(
             frames,
             vec![fresh],
             "replacement seq 1 delivers after resync"
         );
+    }
+
+    // 2f7b turn-2 F1: an OLDER supplied cursor over TWO
+    // recreated sources must converge in ONE Resync: the
+    // recovery cursor is built from the SUPPLIED cursor
+    // (resetting only its discontinued sources), never from
+    // the stored checkpoint — rebuilding from stored
+    // alternates A/B resets forever and also jumps a
+    // surviving source past the client's requested replay
+    // position.
+    #[tokio::test]
+    async fn rev2f7bt2_older_cursor_two_recreated_sources_converges() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        let beta = BrainName::parse("team/beta").unwrap();
+        let gamma = BrainName::parse("team/gamma").unwrap();
+        let canon = |n: &str| BrainName::parse(&format!("tester/testhost/team/{n}")).unwrap();
+        st.create_brain(&alpha, "a").await.unwrap();
+        st.create_brain(&beta, "b").await.unwrap();
+        st.create_brain(&gamma, "g").await.unwrap();
+        b149_subscribe(&st, "sess-converge", &["team/"]);
+        b149_append(&st, "team/alpha", 6601, vec![]).await;
+        b149_append(&st, "team/beta", 6602, vec![]).await;
+        b149_append(&st, "team/gamma", 6603, vec![]).await;
+        let g2 = b149_append(&st, "team/gamma", 6604, vec![]).await;
+        let page = st.inbox_page("sess-converge", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(ids.len(), 4);
+        b149_ack(&st, "sess-converge", &ids).await.unwrap();
+        // Stored checkpoint downgraded to v1: A=1,B=1,G=2.
+        let stored_v1 = brain_store::Cursor::from_positions(std::collections::BTreeMap::from([
+            (canon("alpha"), 1),
+            (canon("beta"), 1),
+            (canon("gamma"), 2),
+        ]))
+        .unwrap()
+        .encode();
+        st.update_session("sess-converge", |s| s.cursor_blob = Some(stored_v1))
+            .unwrap();
+        // Recreate A and B; gamma survives.
+        st.delete_brain(&alpha).await.unwrap();
+        st.create_brain(&alpha, "a2").await.unwrap();
+        st.delete_brain(&beta).await.unwrap();
+        st.create_brain(&beta, "b2").await.unwrap();
+        let fresh_a = b149_append(&st, "team/alpha", 6605, vec![]).await;
+        let fresh_b = b149_append(&st, "team/beta", 6606, vec![]).await;
+        // The client resumes from an OLDER valid cursor: only
+        // A=1 (and G=1, trailing the stored G=2).
+        let older = brain_store::Cursor::from_positions(std::collections::BTreeMap::from([
+            (canon("alpha"), 1),
+            (canon("gamma"), 1),
+        ]))
+        .unwrap()
+        .encode();
+        let resumed = <crate::state::AppState as EventSource>::subscribe(
+            &st,
+            "sess-converge",
+            &["team/".into()],
+            Some(&OpaqueCursor(older)),
+        )
+        .await;
+        let resync_cursor = match resumed {
+            Err(BusError::ResyncRequired { cursor, .. }) => cursor,
+            Err(other) => panic!("expected ResyncRequired, got {other:?}"),
+            Ok(_) => panic!("expected ResyncRequired, got a subscription"),
+        };
+        let replay = brain_store::Cursor::decode(resync_cursor.as_bytes()).unwrap();
+        assert_eq!(replay.position(&canon("alpha")), 0, "discontinued A reset");
+        assert_eq!(
+            replay.position(&canon("beta")),
+            0,
+            "B was absent from the supplied cursor and stays at zero, \
+             never resurrected from the stored checkpoint"
+        );
+        assert_eq!(
+            replay.position(&canon("gamma")),
+            1,
+            "surviving gamma keeps the SUPPLIED position, not the stored one"
+        );
+        // ONE retry from the recovery cursor subscribes — no
+        // alternation — and delivers both replacement logs'
+        // seq 1 plus gamma's requested redelivery of seq 2.
+        let mut rx = <crate::state::AppState as EventSource>::subscribe(
+            &st,
+            "sess-converge",
+            &["team/".into()],
+            Some(&resync_cursor),
+        )
+        .await
+        .unwrap();
+        let mut frames = Vec::new();
+        while let Some(f) = rx.recv().await {
+            frames.push(f.unwrap().event_id.clone());
+        }
+        assert!(
+            frames.contains(&fresh_a) && frames.contains(&fresh_b) && frames.contains(&g2),
+            "converged replay delivers fresh A, fresh B and gamma seq2, got {frames:?}"
+        );
+    }
+
+    // 2f7b turn-2 F4: when the checkpoint write fails AND the
+    // receipt retraction also fails, the stranded receipt
+    // must still be recoverable after a restart: reopening
+    // (fresh brain open) and ending the agent leave the
+    // checkpoint unchanged and no presented receipt behind.
+    #[tokio::test]
+    async fn rev2f7bt2_failed_retraction_recovers_after_reopen() {
+        let home = tempfile::tempdir().unwrap();
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        let canon_a = BrainName::parse("tester/testhost/team/alpha").unwrap();
+        let (agent_id, a1, a2) = {
+            let st = open_state(home.path());
+            st.create_brain(&alpha, "a").await.unwrap();
+            b149_subscribe(&st, "sess-strand", &["team/"]);
+            let registered = st
+                .update_session_validated_with_registration(
+                    "sess-strand",
+                    &[],
+                    Some(&brain_store::RegisterAgent {
+                        session_id: "sess-strand".into(),
+                        ..Default::default()
+                    }),
+                    |_| Ok(()),
+                )
+                .await
+                .unwrap();
+            let agent_id = registered.agent_id.clone().expect("registered agent id");
+            let a1 = b149_append(&st, "team/alpha", 6701, vec![]).await;
+            let page = st.inbox_page("sess-strand", 10).await.unwrap();
+            assert_eq!(page.len(), 1);
+            b149_ack(&st, "sess-strand", std::slice::from_ref(&a1))
+                .await
+                .unwrap();
+            let a2 = b149_append(&st, "team/alpha", 6702, vec![]).await;
+            let page = st.inbox_page("sess-strand", 10).await.unwrap();
+            assert_eq!(page.len(), 1);
+            // Checkpoint write fails; retraction deletes fail too.
+            rev2f7b_fail_registry_writes(home.path(), true);
+            let alpha_db = home.path().join("brains/team/alpha/state.sqlite");
+            let conn = rusqlite::Connection::open(&alpha_db).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_ack_del BEFORE DELETE ON bus_acks \
+                 BEGIN SELECT RAISE(ABORT, 'injected retract failure'); END;",
+            )
+            .unwrap();
+            drop(conn);
+            let acked = b149_ack(&st, "sess-strand", std::slice::from_ref(&a2)).await;
+            assert!(acked.is_err(), "failed publish refuses the ack");
+            let conn = rusqlite::Connection::open(&alpha_db).unwrap();
+            conn.execute_batch("DROP TRIGGER IF EXISTS fail_ack_del;")
+                .unwrap();
+            drop(conn);
+            rev2f7b_fail_registry_writes(home.path(), false);
+            (agent_id, a1, a2)
+        };
+        // Restart: fresh AppState over the same home. Opening
+        // the brain runs settlement recovery; ending the agent
+        // afterwards must agree with it.
+        let st = open_state(home.path());
+        let alpha_b = st.brain(&alpha).await.unwrap();
+        st.end_agent(&agent_id).await.unwrap();
+        assert!(
+            alpha_b
+                .partition
+                .bus()
+                .acks(&a2, &agent_id)
+                .unwrap()
+                .is_empty(),
+            "stranded receipt recovered (retracted) after reopen"
+        );
+        assert_eq!(
+            alpha_b.partition.bus().acks(&a1, &agent_id).unwrap(),
+            vec![brain_store::AckState::Presented],
+            "the committed receipt survives recovery"
+        );
+        let row = st
+            .registry
+            .restore("sess-strand")
+            .unwrap()
+            .unwrap()
+            .state
+            .unwrap();
+        let cur = brain_store::Cursor::decode_opt(row.cursor_blob.as_deref()).unwrap();
+        assert_eq!(cur.position(&canon_a), 1, "checkpoint unchanged by recovery");
+    }
+
+    // 2f7b turn-2 F2: the delivery token is captured before
+    // the handoff and travels with the frame. Old X is
+    // subscribed but NOT yet consumed; the source is
+    // recreated and replacement X registered; only then is
+    // the old frame read. Its carried token is still the OLD
+    // incarnation, so marking it cannot authorize the
+    // replacement — and the replacement frame carries its
+    // own fresh token, which marks and acks cleanly.
+    #[tokio::test]
+    async fn rev2f7bt2_frame_token_captured_before_handoff() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        st.create_brain(&alpha, "a").await.unwrap();
+        b149_subscribe(&st, "sess-frame", &["team/"]);
+        let x = b149_append(&st, "team/alpha", 6801, vec![]).await;
+        let mut rx = <crate::state::AppState as EventSource>::subscribe(
+            &st,
+            "sess-frame",
+            &["team/".into()],
+            None,
+        )
+        .await
+        .unwrap();
+        // Recreate + register replacement X before the old
+        // frame is consumed.
+        st.delete_brain(&alpha).await.unwrap();
+        st.create_brain(&alpha, "a2").await.unwrap();
+        let x_new = b149_append(&st, "team/alpha", 6801, vec![]).await;
+        assert_eq!(x_new, x);
+        let mut rx2 = <crate::state::AppState as EventSource>::subscribe(
+            &st,
+            "sess-frame",
+            &["team/".into()],
+            None,
+        )
+        .await
+        .unwrap();
+        // Only now consume the old subscription's frame.
+        let old_frame = rx.recv().await.unwrap().unwrap();
+        assert_eq!(old_frame.event_id, x);
+        let fresh_frame = rx2.recv().await.unwrap().unwrap();
+        assert_eq!(fresh_frame.event_id, x);
+        assert!(
+            old_frame.incarnation.is_some() && fresh_frame.incarnation.is_some(),
+            "both frames carry tokens"
+        );
+        assert_ne!(
+            old_frame.incarnation, fresh_frame.incarnation,
+            "the old frame carries the OLD token, captured before handoff"
+        );
+        // Marking with the old frame's carried token refuses
+        // against the replacement registration, and X stays
+        // unackable on that evidence.
+        let stale = st
+            .mark_sent_incarnation("sess-frame", &x, old_frame.incarnation.as_deref())
+            .await;
+        assert!(
+            stale.is_err(),
+            "old frame's carried token cannot authorize replacement, got {stale:?}"
+        );
+        let acked = b149_ack(&st, "sess-frame", std::slice::from_ref(&x)).await;
+        assert!(acked.is_err(), "replacement X unackable on old evidence");
+        // The replacement frame's own token marks and acks.
+        st.mark_sent_incarnation("sess-frame", &x, fresh_frame.incarnation.as_deref())
+            .await
+            .unwrap();
+        b149_ack(&st, "sess-frame", std::slice::from_ref(&x))
+            .await
+            .unwrap();
     }
 }

@@ -170,10 +170,26 @@ impl AckState {
 /// source is the partition's CANONICAL name (§2): the same spelling
 /// a [`Cursor`] keys its positions by, so a cursor stays meaningful
 /// when the partition is copied to another host.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SourcedEvent {
     pub source: BrainName,
     pub event: Event,
+    /// The log incarnation this event was read/delivered from
+    /// (2f7b turn-2 F3), captured by every store read path
+    /// (`sourced`, `page_after*`, ack resolution). Sent
+    /// evidence and settlement tokens bind to it, so evidence
+    /// gathered against a retired log can never settle its
+    /// same-named replacement. `None` only for events built
+    /// in memory without a delivering partition. Provenance,
+    /// not event identity: equality is source+event.
+    #[serde(skip)]
+    pub incarnation: Option<String>,
+}
+
+impl PartialEq for SourcedEvent {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source && self.event == other.event
+    }
 }
 
 impl SourcedEvent {
@@ -861,7 +877,25 @@ impl Cursor {
                         e.event.event_id, sent_source, sent_seq, slot.0, slot.1
                     )));
                 }
-                Some(_) => {}
+                Some(_) => {
+                    // Bound sent evidence (2f7b turn-2 F3): the
+                    // incarnation the slot was DELIVERED from must
+                    // be the incarnation this ack resolves against.
+                    // Old evidence at the same (source, seq) in a
+                    // replacement log is a conflicting identity.
+                    if let (Some(sent_inc), Some(ev_inc)) = (
+                        sent.incarnation_for(&e.event.event_id),
+                        e.incarnation.as_deref(),
+                    ) {
+                        if sent_inc != ev_inc {
+                            return Err(StoreError::ConflictingEventPosition(format!(
+                                "event {} was sent from incarnation {sent_inc} of {} \
+                                 but is acked against incarnation {ev_inc}",
+                                e.event.event_id, e.source
+                            )));
+                        }
+                    }
+                }
                 // Already at/below this cursor: a committed-ack retry
                 // (the success reply was lost, the daemon restarted,
                 // the volatile sent set is empty). No volatile
@@ -906,19 +940,52 @@ impl Cursor {
                 legacy_predecessors.insert(e.source.clone(), pos);
             }
         }
-        // Incarnation-scope the token (2f7b t1 F3): every
-        // settleable source this cursor is bound to carries its
-        // binding into the token, so settlement on a replacement
-        // log (same name, different incarnation) refuses.
-        let source_incarnations: BTreeMap<BrainName, String> = per_source
-            .keys()
-            .filter_map(|s| {
-                self.inc
+        // Incarnation-scope the token (2f7b t1 F3, turn-2 F3):
+        // every settleable source carries a binding into the
+        // token — from the delivered events themselves, from
+        // the sent evidence captured at delivery, or from the
+        // cursor — so settlement on a replacement log (same
+        // name, different incarnation) refuses, and a source
+        // with NO binding from any of them is refused at
+        // settlement (`verify_token_in` requires one).
+        let mut source_incarnations: BTreeMap<BrainName, String> = BTreeMap::new();
+        for s in per_source.keys() {
+            let mut bound: Option<String> = None;
+            for e in acked.iter().filter(|e| &e.source == s) {
+                let candidates = [
+                    e.incarnation.clone(),
+                    sent.incarnation_for(&e.event.event_id).map(str::to_string),
+                ];
+                for cand in candidates.into_iter().flatten() {
+                    match &bound {
+                        Some(prev) if *prev != cand => {
+                            return Err(StoreError::ConflictingEventPosition(format!(
+                                "ack for {s} mixes incarnations {prev} and {cand}"
+                            )));
+                        }
+                        _ => bound = Some(cand),
+                    }
+                }
+            }
+            if let (Some(b), Some(cursor_inc)) = (&bound, self.inc.get(s)) {
+                if b != cursor_inc {
+                    return Err(StoreError::ConflictingEventPosition(format!(
+                        "ack for {s} is bound to incarnation {b} but the cursor \
+                         position was earned against {cursor_inc} (reconcile first)"
+                    )));
+                }
+            }
+            if bound.is_none() {
+                bound = self
+                    .inc
                     .get(s)
                     .or_else(|| next.inc.get(s))
-                    .map(|inc| (s.clone(), inc.clone()))
-            })
-            .collect();
+                    .cloned();
+            }
+            if let Some(inc) = bound {
+                source_incarnations.insert(s.clone(), inc);
+            }
+        }
         Ok(ValidatedAck {
             next,
             base: self.clone(),
@@ -1108,7 +1175,11 @@ pub struct SentIds {
     // session's rows; new advancement still requires fresh sent
     // evidence and settles under `agent_id` alone.
     legacy_agent_id: Option<String>,
-    slots: HashMap<String, (BrainName, i64)>,
+    // `(source, seq, incarnation)`: the incarnation is captured
+    // AT DELIVERY (2f7b turn-2 F3) from the delivered event, so
+    // evidence from a retired log can never satisfy an ack
+    // against its replacement at the same `(source, seq)`.
+    slots: HashMap<String, (BrainName, i64, Option<String>)>,
 }
 
 impl SentIds {
@@ -1151,12 +1222,14 @@ impl SentIds {
     /// event-id write path, so evidence always joins to the stored
     /// spelling.
     pub fn mark_sent_events(&mut self, events: &[SourcedEvent]) -> Result<()> {
-        let mut slots: Vec<(BrainName, i64, String)> = Vec::with_capacity(events.len());
+        let mut slots: Vec<(BrainName, i64, String, Option<String>)> =
+            Vec::with_capacity(events.len());
         for e in events {
             slots.push((
                 e.source.clone(),
                 e.event.seq,
                 canonical_event_id(&e.event.event_id)?,
+                e.incarnation.clone(),
             ));
         }
         self.insert_slots(&slots)
@@ -1176,14 +1249,19 @@ impl SentIds {
     /// recreated source's fresh seqs must not conflict with the
     /// retired incarnation's identity evidence.
     pub fn forget_source(&mut self, source: &BrainName) {
-        self.slots.retain(|_, (src, _)| src != source);
+        self.slots.retain(|_, (src, _, _)| src != source);
     }
 
-    // (source, seq, id) triples in, all-or-nothing.
-    pub(crate) fn insert_slots(&mut self, slots: &[(BrainName, i64, String)]) -> Result<()> {
-        let mut batch: HashMap<&str, (&BrainName, i64)> = HashMap::new();
-        for (source, seq, id) in slots {
-            let slot = (source, *seq);
+    // (source, seq, id, incarnation) tuples in, all-or-nothing.
+    // The same id at the same slot from a DIFFERENT incarnation
+    // is a conflicting identity too (2f7b turn-2 F3).
+    pub(crate) fn insert_slots(
+        &mut self,
+        slots: &[(BrainName, i64, String, Option<String>)],
+    ) -> Result<()> {
+        let mut batch: HashMap<&str, (&BrainName, i64, Option<&String>)> = HashMap::new();
+        for (source, seq, id, inc) in slots {
+            let slot = (source, *seq, inc.as_ref());
             if let Some(prev) = self.slots.get(id.as_str()) {
                 if (prev.0.clone(), prev.1) != (slot.0.clone(), slot.1) {
                     return Err(StoreError::ConflictingEventPosition(format!(
@@ -1191,9 +1269,21 @@ impl SentIds {
                         prev.0, prev.1, slot.0, slot.1
                     )));
                 }
+                if let (Some(prev_inc), Some(inc)) = (&prev.2, inc) {
+                    if prev_inc != inc {
+                        return Err(StoreError::ConflictingEventPosition(format!(
+                            "event {id} was sent from incarnation {prev_inc} of {} \
+                             but now appears from incarnation {inc}",
+                            prev.0
+                        )));
+                    }
+                }
             }
             if let Some(prev) = batch.insert(id.as_str(), slot) {
-                if prev != slot {
+                if prev.0 != slot.0
+                    || prev.1 != slot.1
+                    || matches!((prev.2, slot.2), (Some(a), Some(b)) if a != b)
+                {
                     return Err(StoreError::ConflictingEventPosition(format!(
                         "event {id} at {} seq {} and {} seq {}",
                         prev.0, prev.1, slot.0, slot.1
@@ -1201,10 +1291,14 @@ impl SentIds {
                 }
             }
         }
-        for (source, seq, id) in slots {
-            self.slots
+        for (source, seq, id, inc) in slots {
+            let entry = self
+                .slots
                 .entry(id.clone())
-                .or_insert_with(|| (source.clone(), *seq));
+                .or_insert_with(|| (source.clone(), *seq, inc.clone()));
+            if entry.2.is_none() && inc.is_some() {
+                entry.2 = inc.clone();
+            }
         }
         Ok(())
     }
@@ -1213,7 +1307,15 @@ impl SentIds {
     pub fn slot_for(&self, event_id: &str) -> Option<(&BrainName, i64)> {
         self.slots
             .get(&lookup_id(event_id))
-            .map(|(source, seq)| (source, *seq))
+            .map(|(source, seq, _)| (source, *seq))
+    }
+
+    /// The incarnation `event_id` was delivered from, when the
+    /// delivering read captured one (2f7b turn-2 F3).
+    pub fn incarnation_for(&self, event_id: &str) -> Option<&str> {
+        self.slots
+            .get(&lookup_id(event_id))
+            .and_then(|(_, _, inc)| inc.as_deref())
     }
 
     pub fn contains(&self, event_id: &str) -> bool {
@@ -1326,6 +1428,29 @@ impl ValidatedAck {
     /// registered, the agent) whose evidence validated it. The
     /// daemon calls this before the CAS publish; B's evidence can
     /// never advance A's checkpoint even when both started equal.
+    /// The stable settlement-attempt identity the durable
+    /// journal keys on (2f7b turn-2 F4): derived from the
+    /// bound session/agent, the base and next checkpoints,
+    /// and the exact slots, so a crash-retry of the same ack
+    /// re-journals as the SAME attempt (its original
+    /// preserve flags stand) while any different advance is
+    /// a different attempt.
+    pub fn attempt_id(&self) -> String {
+        let mut material = format!(
+            "presented:{}:{}:{}:{}",
+            self.session_id,
+            self.agent_id,
+            String::from_utf8_lossy(&self.checkpoint_base().encode()),
+            String::from_utf8_lossy(&self.next.encode()),
+        );
+        for (source, slots) in &self.per_source {
+            for (seq, id) in slots {
+                material.push_str(&format!(":{source}@{seq}={id}"));
+            }
+        }
+        source_event_id_for_version(&material)
+    }
+
     pub fn check_checkpoint_target(&self, session_id: &str, agent_id: Option<&str>) -> Result<()> {
         if session_id != self.session_id {
             return Err(StoreError::AckRefused(format!(
@@ -2020,6 +2145,7 @@ fn archived_any_eligible(
         let sourced = SourcedEvent {
             source: source.clone(),
             event: with_tags(conn, ev)?,
+            incarnation: None,
         };
         if pred(&sourced) {
             return Ok(true);
@@ -2132,6 +2258,7 @@ fn resolve_in(
         resolved.push(SourcedEvent {
             source: source.clone(),
             event,
+            incarnation: None,
         });
     }
     Ok((resolved, canon_ids))
@@ -2182,15 +2309,27 @@ fn verify_token_in(
     validated: &ValidatedAck,
     current_incarnation: &str,
 ) -> Result<Vec<String>> {
-    // 2f7b t1 F3: a token bound to another incarnation of this
-    // source refuses against this log, in preflight and in the
-    // settlement transaction alike (both run through here).
-    if let Some(bound) = validated.source_incarnations.get(source) {
-        if bound != current_incarnation {
-            return Err(StoreError::AckRefused(format!(
-                "validated ack for {source} is bound to retired incarnation {bound}, \
-                 not this log's {current_incarnation}"
-            )));
+    // 2f7b t1 F3 + turn-2 F3: settlement for this source
+    // REQUIRES a matching incarnation binding. A token bound
+    // to another incarnation refuses, and a token with NO
+    // binding for a source it would write refuses too —
+    // unbound sent evidence settles nothing, on every public
+    // path (both preflight and settlement run through here).
+    if !validated.slots_for(source).is_empty() {
+        match validated.source_incarnations.get(source) {
+            Some(bound) if bound == current_incarnation => {}
+            Some(bound) => {
+                return Err(StoreError::AckRefused(format!(
+                    "validated ack for {source} is bound to retired incarnation {bound}, \
+                     not this log's {current_incarnation}"
+                )));
+            }
+            None => {
+                return Err(StoreError::AckRefused(format!(
+                    "validated ack for {source} carries no incarnation binding: \
+                     sent evidence must be captured from the delivering log"
+                )));
+            }
         }
     }
     // Turn-7 F4: a legacy predecessor this advance spends is
@@ -2247,6 +2386,65 @@ fn verify_token_in(
         }
     }
     Ok(ids)
+}
+
+/// The durable settlement journal (2f7b turn-2 F4): one row
+/// per (attempt, event) a `record_presented` settlement is
+/// about to write, in the SAME transaction as the receipt —
+/// which rows the attempt introduced (`preserve = 0`) versus
+/// rows that predated it, the session/agent, and the cursor
+/// the attempt must publish. A failed checkpoint publish
+/// retracts through the journal; when the retraction itself
+/// fails (or the daemon dies between the commits), the
+/// journal survives in this partition and recovery
+/// ([`Bus::pending_presented`] +
+/// [`Bus::settle_pending_presented`]) finishes the decision
+/// after restart by comparing the session checkpoint against
+/// the journaled next cursor. Created lazily here: the table
+/// is bus-internal bookkeeping, absent on partitions that
+/// never settled through `record_presented`.
+fn ensure_pending_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS bus_pending_presented (\
+             attempt_id TEXT NOT NULL, \
+             event_id TEXT NOT NULL, \
+             agent_id TEXT NOT NULL, \
+             session_id TEXT NOT NULL, \
+             preserve INTEGER NOT NULL, \
+             next_cursor BLOB NOT NULL, \
+             at TEXT NOT NULL, \
+             PRIMARY KEY (attempt_id, event_id))",
+    )?;
+    Ok(())
+}
+
+fn pending_table_exists(conn: &Connection) -> Result<bool> {
+    let row: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' \
+             AND name = 'bus_pending_presented' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(row.is_some())
+}
+
+/// One incomplete settlement attempt journaled in a partition
+/// (2f7b turn-2 F4): receipts were written, but whether the
+/// checkpoint publish landed is not yet confirmed. Recovery
+/// compares the session's durable checkpoint against
+/// `next_cursor` for this source: at/past it, the attempt
+/// published and its receipts stand; behind it, the attempt
+/// failed and the rows it introduced retract.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingPresented {
+    pub attempt_id: String,
+    pub session_id: String,
+    pub agent_id: String,
+    pub next_cursor: Cursor,
+    /// Every event id the attempt settled in this source.
+    pub event_ids: Vec<String>,
 }
 
 fn write_ack_rows(
@@ -3071,9 +3269,12 @@ impl Bus<'_> {
     /// [`Bus::get`] wrapped with this partition's canonical source.
     pub fn sourced(&self, event_id: &str) -> Result<Option<SourcedEvent>> {
         let source = self.canonical_source()?;
-        Ok(self
-            .get(event_id)?
-            .map(|event| SourcedEvent { source, event }))
+        let incarnation = Some(self.source_incarnation()?);
+        Ok(self.get(event_id)?.map(|event| SourcedEvent {
+            source,
+            event,
+            incarnation,
+        }))
     }
 
     /// The next delivery page for `cursor` from this source: events
@@ -3150,6 +3351,10 @@ impl Bus<'_> {
         // scan below questions THIS log's window from the same
         // origin the live page replays from.
         let (source, pos) = self.effective_position_for(cursor, agents)?;
+        // Captured BEFORE the snapshot transaction opens:
+        // `source_incarnation` takes its own connection, which
+        // would deadlock against the held tx on a 1-conn pool.
+        let incarnation = Some(self.source_incarnation()?);
         // Floor, head, archived scan, and page from ONE SQLite
         // snapshot: an archive sweep committing between the floor
         // check and the page read would otherwise hand back a
@@ -3157,6 +3362,26 @@ impl Bus<'_> {
         // promised resync.
         let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        // 2f7b turn-2 F5: a recorded position this log cannot
+        // spend (bound to a retired incarnation, or a legacy
+        // v1 position its receipts do not prove for `agents`)
+        // is a source-history discontinuity: EVERY replay path
+        // — direct store calls included — surfaces an explicit
+        // Resync instead of a successful page from zero that
+        // looks like an ordinary replay. The usable recovery
+        // position is `reconciled_cursor_for` of the same
+        // cursor. In-memory asserted positions
+        // (`Cursor::from_positions`) spend as recorded, so
+        // chunked paging and resync points never trip this.
+        let recorded = cursor.position(&source);
+        if recorded > pos {
+            return Err(StoreError::ResyncRequired {
+                source_brain: source.to_string(),
+                your_seq: recorded,
+                floor_seq: pos,
+                head_seq: head_in(&tx)?,
+            });
+        }
         let floor_seq = floor_in(&tx)?;
         if pos < floor_seq {
             let blocked = match eligible {
@@ -3177,6 +3402,7 @@ impl Bus<'_> {
             .map(|event| SourcedEvent {
                 source: source.clone(),
                 event,
+                incarnation: incarnation.clone(),
             })
             .collect())
     }
@@ -3232,7 +3458,15 @@ impl Bus<'_> {
         let incarnation = self.source_incarnation()?;
         let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (resolved, _) = resolve_in(&tx, &source, event_ids)?;
+        let (mut resolved, _) = resolve_in(&tx, &source, event_ids)?;
+        // Resolution happened against THIS log: stamp it, so
+        // sent evidence captured from a retired incarnation
+        // conflicts at the ack boundary instead of this helper
+        // silently binding old evidence to the receiving
+        // partition (2f7b turn-2 F3).
+        for ev in &mut resolved {
+            ev.incarnation = Some(incarnation.clone());
+        }
         let validated = cursor.validate_ack(&resolved, sent)?;
         let ids = verify_token_in(&tx, &source, &validated, &incarnation)?;
         write_ack_rows(&tx, validated.agent_id(), &ids, AckState::Presented)?;
@@ -3277,7 +3511,133 @@ impl Bus<'_> {
         let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ids = verify_token_in(&tx, &source, validated, &incarnation)?;
+        // Journal the attempt in the SAME transaction as the
+        // receipts (2f7b turn-2 F4): which rows this attempt
+        // introduces is durable BEFORE any checkpoint publish
+        // is attempted, so a failed publish whose retraction
+        // also fails — or a daemon exit between the commits —
+        // is recoverable after restart. `INSERT OR IGNORE`: a
+        // crash-retry of the same attempt keeps the original
+        // preserve flags.
+        if !ids.is_empty() {
+            ensure_pending_table(&tx)?;
+            let attempt = validated.attempt_id();
+            let next_blob = validated.next_cursor().encode();
+            let now = Utc::now().to_rfc3339();
+            for id in &ids {
+                let existed: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM bus_acks WHERE event_id = ?1 AND agent_id = ?2 \
+                         AND state = 'presented' LIMIT 1",
+                        params![id, validated.agent_id()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO bus_pending_presented \
+                     (attempt_id, event_id, agent_id, session_id, preserve, next_cursor, at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        attempt,
+                        id,
+                        validated.agent_id(),
+                        validated.session_id(),
+                        existed.is_some() as i64,
+                        next_blob,
+                        now,
+                    ],
+                )?;
+            }
+        }
         write_ack_rows(&tx, validated.agent_id(), &ids, AckState::Presented)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Confirm a settled attempt published its checkpoint
+    /// (2f7b turn-2 F4): drop its journal rows in THIS source,
+    /// receipts stand. Called by the settling caller after
+    /// the durable checkpoint write; a confirm that fails or
+    /// never runs is healed by recovery, which sees the
+    /// checkpoint at/past the journaled next cursor.
+    pub fn confirm_presented(&self, validated: &ValidatedAck) -> Result<()> {
+        self.p.check_writable()?;
+        let mut conn = self.p.conn();
+        if !pending_table_exists(&conn)? {
+            return Ok(());
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM bus_pending_presented WHERE attempt_id = ?1",
+            params![validated.attempt_id()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every incomplete settlement attempt journaled in THIS
+    /// source (2f7b turn-2 F4), oldest first. Read-only; an
+    /// absent journal table is an empty list.
+    pub fn pending_presented(&self) -> Result<Vec<PendingPresented>> {
+        let conn = self.p.conn();
+        if !pending_table_exists(&conn)? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT attempt_id, session_id, agent_id, next_cursor, event_id \
+             FROM bus_pending_presented ORDER BY at ASC, attempt_id ASC, event_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out: Vec<PendingPresented> = Vec::new();
+        for row in rows {
+            let (attempt_id, session_id, agent_id, blob, event_id) = row?;
+            match out.last_mut().filter(|p| p.attempt_id == attempt_id) {
+                Some(p) => p.event_ids.push(event_id),
+                None => out.push(PendingPresented {
+                    attempt_id,
+                    session_id,
+                    agent_id,
+                    next_cursor: Cursor::decode(&blob)?,
+                    event_ids: vec![event_id],
+                }),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Finish one journaled attempt (2f7b turn-2 F4 recovery):
+    /// `published = true` keeps its receipts and drops the
+    /// journal; `false` retracts exactly the rows the attempt
+    /// introduced (its journaled preserve flags) and drops
+    /// the journal — atomically, so a recovery that itself
+    /// crashes simply runs again.
+    pub fn settle_pending_presented(&self, attempt_id: &str, published: bool) -> Result<()> {
+        self.p.check_writable()?;
+        let mut conn = self.p.conn();
+        if !pending_table_exists(&conn)? {
+            return Ok(());
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !published {
+            tx.execute(
+                "DELETE FROM bus_acks WHERE state = 'presented' AND (event_id, agent_id) IN \
+                 (SELECT event_id, agent_id FROM bus_pending_presented \
+                  WHERE attempt_id = ?1 AND preserve = 0)",
+                params![attempt_id],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM bus_pending_presented WHERE attempt_id = ?1",
+            params![attempt_id],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -3339,6 +3699,17 @@ impl Bus<'_> {
                 params![id, validated.agent_id()],
             )?;
         }
+        // The journal clears in the same transaction (2f7b
+        // turn-2 F4): a successful retraction leaves no
+        // pending recovery work; a FAILED one (this whole
+        // transaction rolls back) leaves receipts and journal
+        // together for post-restart recovery.
+        if pending_table_exists(&tx)? {
+            tx.execute(
+                "DELETE FROM bus_pending_presented WHERE attempt_id = ?1",
+                params![validated.attempt_id()],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -3352,8 +3723,13 @@ impl Bus<'_> {
     /// instead of redelivering it as if new.
     pub fn seed_sent_presented(&self, cursor: &Cursor, sent: &mut SentIds) -> Result<()> {
         let (source, pos) = self.effective_position_for(cursor, &sent.committed_agent_ids())?;
+        // Seeded identity was earned against THIS log: stamp
+        // its incarnation, so a committed-retry token seeded
+        // here is bound exactly like a freshly delivered one.
+        // Captured before `conn()` — it takes the same Mutex.
+        let incarnation = Some(self.source_incarnation()?);
         let conn = self.p.conn();
-        let mut slots: Vec<(BrainName, i64, String)> = Vec::new();
+        let mut slots: Vec<(BrainName, i64, String, Option<String>)> = Vec::new();
         // The session's own receipt keys (bound agent + its legacy
         // pre-registration key): identity earned before the session
         // registered still seeds.
@@ -3370,7 +3746,7 @@ impl Bus<'_> {
                 })?;
                 for row in rows {
                     let (seq, id) = row?;
-                    slots.push((source.clone(), seq, id));
+                    slots.push((source.clone(), seq, id, incarnation.clone()));
                 }
             }
         }
@@ -6217,6 +6593,7 @@ mod tests {
                 created_at: "2026-01-01T00:00:00Z".into(),
                 archived_at: None,
             },
+            incarnation: None,
         }
     }
 
@@ -9162,23 +9539,44 @@ mod tests {
         // turn-4). It restarts at zero: acked events redeliver
         // (at-least-once), never skip.
         let legacy = Cursor::decode(br#"{"v":1,"pos":{"tester/testhost/space":2}}"#).unwrap();
+        // 2f7b turn-2 F5: direct replay of the unproven v1
+        // cursor is an explicit Resync (never a silent page
+        // from zero); the reconciled recovery cursor restarts
+        // at zero, so acked events redeliver, never skip.
+        assert!(
+            matches!(
+                p1.bus().page_after(&legacy, 10).unwrap_err(),
+                StoreError::ResyncRequired { .. }
+            ),
+            "a v1 cursor resyncs on direct replay instead of spending unproven"
+        );
+        let recovery1 = p1.bus().reconciled_cursor_for(&legacy, &[]).unwrap();
         assert_eq!(
             p1.bus()
-                .page_after(&legacy, 10)
+                .page_after(&recovery1, 10)
                 .unwrap()
                 .iter()
                 .map(|e| e.event.seq)
                 .collect::<Vec<_>>(),
             [1, 2],
-            "a v1 cursor restarts the original source at zero instead of spending unproven"
+            "the recovery cursor restarts the original source at zero"
         );
 
         // The recreated source: same canonical name, a brand-new
-        // partition file. Its seq 1 must deliver, not skip.
+        // partition file. The stale-bound cursor resyncs once;
+        // its recovery cursor delivers seq 1, not skip.
         let (_d2, p2) = partition();
         assert_eq!(p2.bus().canonical_source().unwrap(), src);
         let fresh = append_n(&p2, 950, 1);
-        let page = p2.bus().page_after(&cursor, 10).unwrap();
+        assert!(
+            matches!(
+                p2.bus().page_after(&cursor, 10).unwrap_err(),
+                StoreError::ResyncRequired { .. }
+            ),
+            "a stale-bound cursor resyncs on the recreated source"
+        );
+        let recovery2 = p2.bus().reconciled_cursor_for(&cursor, &[]).unwrap();
+        let page = p2.bus().page_after(&recovery2, 10).unwrap();
         assert_eq!(
             page.iter().map(|e| e.event.seq).collect::<Vec<_>>(),
             [fresh[0].seq],
@@ -9267,7 +9665,14 @@ mod tests {
         // The recreated source: fresh log, one event at seq 1.
         let (_d2, p2) = partition();
         let fresh = append_n(&p2, 951, 1);
-        let page = p2.bus().page_after(&legacy, 10).unwrap();
+        // 2f7b turn-2 F5: the retired v1 cursor resyncs once
+        // on direct replay; its recovery cursor delivers.
+        assert!(matches!(
+            p2.bus().page_after(&legacy, 10).unwrap_err(),
+            StoreError::ResyncRequired { .. }
+        ));
+        let recovery = p2.bus().reconciled_cursor_for(&legacy, &[]).unwrap();
+        let page = p2.bus().page_after(&recovery, 10).unwrap();
         assert_eq!(
             page.iter().map(|e| e.event.seq).collect::<Vec<_>>(),
             [fresh[0].seq],
@@ -9881,5 +10286,108 @@ mod tests {
         );
         assert!(p.bus().record_presented(&token_s).is_err());
         assert!(p.bus().acks(ids[2], "agent-s").unwrap().is_empty());
+    }
+
+    // 2f7b turn-2 F3: the DIRECT public paths must require
+    // incarnation-bound sent evidence too. A token validated
+    // from a bare `Cursor::new()` against the OLD log's sent
+    // evidence (no reconciliation anywhere) must not settle
+    // the same id/seq in a replacement partition, and
+    // `replacement.ack_presented` with old `SentIds` must
+    // refuse instead of binding itself to the receiving log.
+    #[test]
+    fn rev2f7bt2_unbound_sent_evidence_cannot_settle_replacement() {
+        let (_d1, p1) = partition();
+        let (_d2, p2) = partition();
+        let evs = append_n(&p1, 740, 1);
+        let x = evs[0].event_id.clone();
+        p2.bus()
+            .append(&NewEvent::new(x.clone(), EventClass::Chat, "replacement"))
+            .unwrap();
+        let x1 = p1.bus().sourced(&x).unwrap().unwrap();
+        let mut sent_old = SentIds::new("sess-a", "agent-a");
+        sent_old.mark_sent_events(std::slice::from_ref(&x1)).unwrap();
+        // Direct path 1: validate_ack on an unbound cursor,
+        // then record_presented on the replacement.
+        let token = Cursor::new()
+            .validate_ack(std::slice::from_ref(&x1), &sent_old)
+            .unwrap();
+        assert!(
+            p2.bus().record_presented(&token).is_err(),
+            "unbound/replacement token must not settle on replacement"
+        );
+        assert!(
+            p2.bus().acks(&x, "agent-a").unwrap().is_empty(),
+            "no receipt in replacement from old evidence (direct token)"
+        );
+        // Direct path 2: the single-source helper on the
+        // replacement with the old sent evidence.
+        let acked = p2
+            .bus()
+            .ack_presented(&Cursor::new(), &[x.as_str()], &sent_old);
+        assert!(
+            acked.is_err(),
+            "ack_presented with old sent evidence must refuse, got {acked:?}"
+        );
+        assert!(
+            p2.bus().acks(&x, "agent-a").unwrap().is_empty(),
+            "no receipt in replacement from old evidence (ack_presented)"
+        );
+        // Control: the same evidence settles on the log that
+        // actually delivered it.
+        p1.bus().record_presented(&token).unwrap();
+        assert_eq!(p1.bus().acks(&x, "agent-a").unwrap(), vec![AckState::Presented]);
+    }
+
+    // 2f7b turn-2 F5: direct store replay of a retired v1 (or
+    // stale-bound) cursor is an explicit Resync, never a
+    // successful page from zero. The reconciled recovery
+    // cursor then delivers replacement seq 1, and a surviving
+    // source whose receipts prove the v1 position resumes in
+    // place through the receipt-keyed path.
+    #[test]
+    fn rev2f7bt2_direct_page_after_retired_v1_resyncs() {
+        let legacy = Cursor::decode(br#"{"v":1,"pos":{"tester/testhost/space":2}}"#).unwrap();
+        // Surviving source: agent-a's receipts prove seq 2.
+        let (_d1, p1) = partition();
+        let evs = append_n(&p1, 750, 2);
+        let ids: Vec<&str> = evs.iter().map(|e| e.event_id.as_str()).collect();
+        let mut sent = SentIds::new("sess-a", "agent-a");
+        mark(&mut sent, &p1, &ids);
+        p1.bus().ack_presented(&Cursor::new(), &ids, &sent).unwrap();
+        assert!(
+            p1.bus()
+                .page_after_for(&legacy, 10, &["agent-a".to_string()])
+                .unwrap()
+                .is_empty(),
+            "receipt-proven v1 position resumes in place on the survivor"
+        );
+        // Replacement source: fresh log, no receipts.
+        let (_d2, p2) = partition();
+        let fresh = append_n(&p2, 751, 1);
+        let err = p2.bus().page_after(&legacy, 10).unwrap_err();
+        assert!(
+            matches!(err, StoreError::ResyncRequired { .. }),
+            "retired v1 cursor resyncs on direct replay, got {err}"
+        );
+        let err = p2
+            .bus()
+            .page_after_for(&legacy, 10, &["agent-a".to_string()])
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::ResyncRequired { .. }),
+            "unproven v1 cursor resyncs even with receipt keys, got {err}"
+        );
+        // The usable recovery position delivers seq 1.
+        let recovery = p2
+            .bus()
+            .reconciled_cursor_for(&legacy, &["agent-a".to_string()])
+            .unwrap();
+        let page = p2.bus().page_after(&recovery, 10).unwrap();
+        assert_eq!(
+            page.iter().map(|e| e.event.seq).collect::<Vec<_>>(),
+            [fresh[0].seq],
+            "recovery cursor delivers replacement seq 1"
+        );
     }
 }

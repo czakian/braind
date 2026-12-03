@@ -1923,6 +1923,17 @@ impl Partition {
     /// current (stale replay), and for untagged versions (no topic
     /// parses as a tag in the one namespace) — ordinary untagged
     /// learns produce no bus traffic at all.
+    ///
+    /// Qualification is RECORDED, not re-derived (9605 turn-2 F1):
+    /// the first time a tagged version is seen current, a
+    /// `pending_emissions` row lands in this transaction BEFORE the
+    /// emit is attempted, and only the transaction whose outbox
+    /// insert lands deletes it. A failed insert therefore leaves
+    /// durable proof the version qualified while current, and a
+    /// heal that runs after a newer revision (or tombstone)
+    /// superseded it replays that obligation by version id —
+    /// `is_current` alone would silently erase the completion the
+    /// superseded learn is still owed.
     fn emit_publish_tx(
         &self,
         tx: &Connection,
@@ -1941,6 +1952,11 @@ impl Partition {
         if tags.is_empty() {
             return Ok(());
         }
+        let obligated: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_emissions WHERE version_id = ?1)",
+            params![meta.version_id],
+            |r| r.get(0),
+        )?;
         let is_current: bool = tx
             .query_row(
                 "SELECT current_version_id = ?2 FROM shadow WHERE entity_id = ?1",
@@ -1949,13 +1965,22 @@ impl Partition {
             )
             .optional()?
             .unwrap_or(false);
-        if !is_current {
+        if !is_current && !obligated {
             return Ok(());
         }
-        // Tagged and current: the source identity is REQUIRED. Its
-        // error propagates (the caller keeps the write intent), so
-        // an ambiguous handle defers the emit to a named heal rather
-        // than guessing from the manifest.
+        let now = Utc::now().to_rfc3339();
+        if !obligated {
+            tx.execute(
+                "INSERT INTO pending_emissions (version_id, entity_id, at) \
+                 VALUES (?1, ?2, ?3)",
+                params![meta.version_id, meta.entity_id, now],
+            )?;
+        }
+        // Tagged and qualified: the source identity is REQUIRED. Its
+        // error propagates (the caller keeps the write intent AND
+        // the obligation row above commits with it), so an ambiguous
+        // handle defers the emit to a named heal rather than
+        // guessing from the manifest.
         let brain = source_brain?;
         let record_ref = format!("{brain}:{}", meta.entity_id);
         let mut emit = OutboxEmit::new(
@@ -1965,15 +1990,22 @@ impl Partition {
             format!("record {record_ref} rev {} published", meta.rev),
         );
         emit.tags = tags;
+        // The routing topics ride `tags` only (9605 turn-2): a
+        // second copy in the body footer made the generated
+        // completion's size depend on the accepted topic list.
         emit.data = serde_json::json!({
             "transition": "record_published",
             "record_ref": record_ref,
             "entity_id": meta.entity_id,
             "version_id": meta.version_id,
             "rev": meta.rev,
-            "topics": meta.topics,
         });
-        insert_outbox_tx(tx, &emit, None, &Utc::now().to_rfc3339())
+        insert_outbox_tx(tx, &emit, None, &now)?;
+        tx.execute(
+            "DELETE FROM pending_emissions WHERE version_id = ?1",
+            params![meta.version_id],
+        )?;
+        Ok(())
     }
 
     /// Entities whose current version is a tombstone — heal() sweeps any
@@ -3185,7 +3217,7 @@ mod tests {
         let raw = Connection::open(path.join(STATE_DB)).unwrap();
         raw.execute_batch(
             "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks;
-             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins;
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; DROP TABLE pending_emissions;
              DROP TABLE link_index;
              CREATE TABLE link_index (from_entity TEXT NOT NULL, rel TEXT NOT NULL,
                to_ref TEXT NOT NULL, PRIMARY KEY (from_entity, rel, to_ref));

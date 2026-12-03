@@ -571,16 +571,24 @@ impl AppState {
                     .last()
                     .map(|r| (r.created_at.clone(), r.source_event_id.clone()));
                 for row in &rows {
-                    match self.publish_outbox_row(&source_name, &source, row).await {
-                        Ok((marked, target_name, target)) => {
+                    let (outcome, opened) =
+                        self.publish_outbox_row(&source_name, &source, row).await;
+                    // A target the attempt OPENED joins the worklist
+                    // even when this row's append or mark failed
+                    // (9605 turn-2): its own recovery sweep is owed
+                    // by the open, not by this row's success.
+                    if let Some((target_name, target)) = opened {
+                        if !visited.contains(&target_name) {
+                            queue.push_back((target_name, target));
+                        }
+                    }
+                    match outcome {
+                        Ok(marked) => {
                             // Only a successful mark transition is a
                             // publication: a racing sweep that lost
                             // the CAS appended nothing new.
                             if marked {
                                 report.published += 1;
-                            }
-                            if !visited.contains(&target_name) {
-                                queue.push_back((target_name, target));
                             }
                         }
                         Err(e) => report.failures.push(format!(
@@ -660,85 +668,110 @@ impl AppState {
     /// `source_event_id` as BOTH its event identity and its dedupe
     /// key, and the row's `created_at` as the event time — a
     /// re-drain after a crash between append and stamp re-appends
-    /// the identical event and gets the original back.
+    /// the identical event and gets the original back. Returns the
+    /// delivery outcome plus the opened target (whenever opening
+    /// succeeded, whatever the outcome) so the caller can sweep
+    /// the target's own outbox in the same pass.
     async fn publish_outbox_row(
         &self,
         source_name: &BrainName,
         source: &OpenBrain,
         row: &brain_store::OutboxRow,
-    ) -> Result<(bool, BrainName, Arc<OpenBrain>), String> {
+    ) -> (Result<bool, String>, Option<(BrainName, Arc<OpenBrain>)>) {
         let payload: serde_json::Value =
-            serde_json::from_str(&row.payload_json).map_err(|e| format!("payload: {e}"))?;
-        let body = payload["body"]
+            match serde_json::from_str(&row.payload_json).map_err(|e| format!("payload: {e}")) {
+                Ok(p) => p,
+                Err(e) => return (Err(e), None),
+            };
+        let body = match payload["body"]
             .as_str()
-            .ok_or_else(|| "payload carries no body".to_string())?;
+            .ok_or_else(|| "payload carries no body".to_string())
+        {
+            Ok(b) => b,
+            Err(e) => return (Err(e), None),
+        };
         // Outbox targets are canonical names; the open map is keyed
         // by LOCAL names. Localize against the daemon origin (the
         // same resolution every verb applies) before BOTH the lookup
         // and the same-partition check — a foreign-origin spelling
         // localizes to itself and keeps addressing its literal path.
-        let target_name = BrainName::parse(&row.target_brain)
-            .map_err(|e| e.to_string())?
-            .localize(&self.origin);
-        let (target, _) = self
+        let target_name = match BrainName::parse(&row.target_brain)
+            .map_err(|e| e.to_string())
+            .map(|n| n.localize(&self.origin))
+        {
+            Ok(n) => n,
+            Err(e) => return (Err(e), None),
+        };
+        let (target, _) = match self
             .open_brain(&target_name)
             .await
-            .map_err(|e| e.to_string())?;
-        let strings = |v: &serde_json::Value| -> Vec<String> {
-            v.as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|s| s.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default()
+            .map_err(|e| e.to_string())
+        {
+            Ok(t) => t,
+            Err(e) => return (Err(e), None),
         };
-        let text = |v: &serde_json::Value| v.as_str().map(str::to_string);
-        // The stored target event carries the payload's `data` (the
-        // source item/record reference, the request-time actor, the
-        // title) as the agreed body footer — the cross-brain
-        // replacement for the partition-local item_id below.
-        let body = brain_store::encode_outbox_body(body, &payload["data"]);
-        let mut event = brain_store::NewEvent::new(row.source_event_id.clone(), row.class, body);
-        event.source_event_id = Some(row.source_event_id.clone());
-        event.tags = strings(&payload["tags"]);
-        // Writer provenance on the event envelope too: the payload's
-        // own agent_id wins; otherwise the registered agent inside
-        // the request-time actor stamp.
-        event.agent_id = text(&payload["agent_id"]).or_else(|| {
-            let actor: serde_json::Value =
-                serde_json::from_str(payload["data"]["actor"].as_str()?).ok()?;
-            actor["agent"]["agent_id"].as_str().map(str::to_string)
-        });
-        event.recipient_agent_id = text(&payload["recipient_agent_id"]);
-        event.reply_to = text(&payload["reply_to"]);
-        event.created_at = Some(row.created_at.clone());
-        // `item_id` is a foreign key into the TARGET partition's own
-        // ledger: it names the same row only when target == source.
-        if target_name == *source_name {
-            event.item_id = payload["item_id"].as_i64();
-        }
-        // E4 capacity mapping: the append runs under the [bus] caps
-        // with the row's own emission time as its clock. A capacity
-        // refusal (BusRateLimited) is just another Err here — the
-        // caller counts it in the drain report and this row stays
-        // unpublished, so the plan/learn that emitted it remains a
-        // successful state write. State writes win; only new bus
-        // traffic is ever refused.
-        let now = chrono::DateTime::parse_from_rfc3339(&row.created_at)
-            .map(|t| t.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now());
-        let stored = target
-            .partition
-            .bus()
-            .append_with_caps(&event, &self.config.bus.caps(), now)
-            .map_err(|e| e.to_string())?;
-        let marked = source
-            .partition
-            .bus()
-            .mark_published(&row.source_event_id, &stored.event_id)
-            .map_err(|e| e.to_string())?;
-        Ok((marked, target_name, target))
+        let opened = Some((target_name.clone(), target.clone()));
+        let delivered = (|| -> Result<bool, String> {
+            let strings = |v: &serde_json::Value| -> Vec<String> {
+                v.as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|s| s.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let text = |v: &serde_json::Value| v.as_str().map(str::to_string);
+            // The stored target event carries the payload's `data` (the
+            // source item/record reference, the request-time actor, the
+            // title) as the agreed body footer — the cross-brain
+            // replacement for the partition-local item_id below.
+            let body = brain_store::encode_outbox_body(body, &payload["data"]);
+            let mut event =
+                brain_store::NewEvent::new(row.source_event_id.clone(), row.class, body);
+            event.source_event_id = Some(row.source_event_id.clone());
+            event.tags = strings(&payload["tags"]);
+            // Writer provenance on the event envelope too: the payload's
+            // own agent_id wins; otherwise the registered agent inside
+            // the request-time actor stamp.
+            event.agent_id = text(&payload["agent_id"]).or_else(|| {
+                let actor: serde_json::Value =
+                    serde_json::from_str(payload["data"]["actor"].as_str()?).ok()?;
+                actor["agent"]["agent_id"].as_str().map(str::to_string)
+            });
+            event.recipient_agent_id = text(&payload["recipient_agent_id"]);
+            event.reply_to = text(&payload["reply_to"]);
+            event.created_at = Some(row.created_at.clone());
+            // `item_id` is a foreign key into the TARGET partition's own
+            // ledger: it names the same row only when target == source.
+            if target_name == *source_name {
+                event.item_id = payload["item_id"].as_i64();
+            }
+            // E4 capacity mapping: the append runs under the [bus] caps
+            // with the DELIVERY time as its admission clock (9605
+            // turn-2) — the event keeps the row's source timestamp
+            // (`event.created_at` above) and its source identity, but
+            // a re-drain is charged to the CURRENT rate window, so a
+            // capacity refusal inside some long-expired burst window
+            // can never become permanent. A capacity refusal
+            // (BusRateLimited) is just another Err here — the caller
+            // counts it in the drain report and this row stays
+            // unpublished, so the plan/learn that emitted it remains a
+            // successful state write. State writes win; only new bus
+            // traffic is ever refused.
+            let stored = target
+                .partition
+                .bus()
+                .append_with_caps(&event, &self.config.bus.caps(), Utc::now())
+                .map_err(|e| e.to_string())?;
+            let marked = source
+                .partition
+                .bus()
+                .mark_published(&row.source_event_id, &stored.event_id)
+                .map_err(|e| e.to_string())?;
+            Ok(marked)
+        })();
+        (delivered, opened)
     }
 
     /// Create-and-open (attach {create: true}), stamping this host's
@@ -3861,5 +3894,134 @@ mod tests {
             "followable from the archive"
         );
         assert_eq!(space.partition.bus().count().unwrap(), 300);
+    }
+
+    // (9605 turn-2, rate clock) re-drain admission is charged to
+    // the DELIVERY window, never the row's frozen source time: a
+    // row emitted inside a burst that has long expired publishes
+    // on the next drain — keeping its source_event_id and its
+    // source timestamp on the delivered event.
+    #[tokio::test]
+    async fn rate_limited_row_publishes_once_its_burst_window_expires() {
+        let home = tempfile::tempdir().unwrap();
+        let plan = BrainName::parse("plan/x").unwrap();
+        let st = open_state(home.path());
+        st.create_brain(&plan, "x").await.unwrap();
+        let space = st
+            .create_brain(&BrainName::parse("space").unwrap(), "s")
+            .await
+            .unwrap();
+        // A 300-event burst two hours ago fills THAT window.
+        let generous = brain_store::bus::BusCaps {
+            burst: 1_000_000,
+            rate_per_min: 1_000_000,
+            ..Default::default()
+        };
+        let burst_at = Utc::now() - chrono::Duration::hours(2);
+        for i in 0..300u128 {
+            space
+                .partition
+                .bus()
+                .append_with_caps(
+                    &brain_store::NewEvent::new(
+                        ulid::Ulid::from(i + 1).to_string(),
+                        brain_store::EventClass::Chat,
+                        "m",
+                    ),
+                    &generous,
+                    burst_at,
+                )
+                .unwrap();
+        }
+        // The outbox row was emitted inside that same burst (and
+        // refused then): backdate it to the burst instant.
+        seed_done_item(&st, &plan, SRC1, "space").await;
+        {
+            let db = home.path().join("brains/plan/x/state.sqlite");
+            let raw = rusqlite::Connection::open(&db).unwrap();
+            raw.execute(
+                "UPDATE bus_outbox SET created_at = ?1",
+                [burst_at.to_rfc3339()],
+            )
+            .unwrap();
+        }
+        let report = st.publish_outbox_once().await;
+        assert_eq!(
+            report.published, 1,
+            "the expired burst no longer refuses delivery: {report:?}"
+        );
+        assert_eq!(report.unpublished, 0, "{report:?}");
+        let events = space.partition.bus().after(0, 400).unwrap();
+        let delivered = events
+            .iter()
+            .find(|e| e.source_event_id.as_deref() == Some(SRC1))
+            .expect("the row delivered into the target");
+        assert_eq!(
+            delivered.created_at,
+            burst_at.to_rfc3339(),
+            "the delivered event keeps its source timestamp"
+        );
+    }
+
+    // (9605 turn-2, cold target) a failing A->B append must not
+    // skip B's own recovery: B was opened by the attempt, so the
+    // SAME sweep still drains B's healthy B->C row. Counts are
+    // read through raw SQLite after the one sweep (opening C via
+    // the daemon would run a second sweep and mask the result).
+    #[tokio::test]
+    async fn failed_append_to_cold_target_still_drains_that_target() {
+        let home = tempfile::tempdir().unwrap();
+        let a = BrainName::parse("chain/a").unwrap();
+        let bname = BrainName::parse("chain/b").unwrap();
+        let c = BrainName::parse("chain/c").unwrap();
+        {
+            let st = open_state(home.path());
+            st.create_brain(&a, "a").await.unwrap();
+            st.create_brain(&bname, "b").await.unwrap();
+            st.create_brain(&c, "c").await.unwrap();
+            let ba = st.brain(&a).await.unwrap();
+            seed_outbox_row(&ba, 21, "chain/b", "test");
+            let bb = st.brain(&bname).await.unwrap();
+            seed_outbox_row(&bb, 22, "chain/c", "test");
+            // Break every append INTO b, then go cold.
+            let db = home.path().join("brains/chain/b/state.sqlite");
+            let raw = rusqlite::Connection::open(&db).unwrap();
+            raw.execute_batch(
+                "CREATE TRIGGER kill_append BEFORE INSERT ON bus_events \
+                 BEGIN SELECT RAISE(ABORT, 'b append down'); END;",
+            )
+            .unwrap();
+        }
+        let st = open_state(home.path());
+        // Opening A runs the one recovery sweep in question.
+        let _ba = st.brain(&a).await.unwrap();
+        let raw_count = |brain: &str, sql: &str| -> i64 {
+            let db = home.path().join("brains").join(brain).join("state.sqlite");
+            rusqlite::Connection::open(db)
+                .unwrap()
+                .query_row(sql, [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            raw_count(
+                "chain/a",
+                "SELECT COUNT(*) FROM bus_outbox WHERE published_event_id IS NULL"
+            ),
+            1,
+            "the failing A->B row stays unpublished and counted"
+        );
+        assert_eq!(
+            raw_count(
+                "chain/b",
+                "SELECT COUNT(*) FROM bus_outbox WHERE published_event_id IS NULL"
+            ),
+            0,
+            "B's healthy row was attempted in the same sweep"
+        );
+        assert_eq!(
+            raw_count("chain/c", "SELECT COUNT(*) FROM bus_events"),
+            1,
+            "B->C delivered end to end in that sweep"
+        );
     }
 }

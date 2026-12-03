@@ -662,3 +662,51 @@ async fn m2_pin_refusals_and_think_gate() {
     );
     assert!(after.iter().all(|r| !r.contains("events:")), "{after:?}");
 }
+
+/// (9605 turn-2) pinning a TAGGED event in an already-open brain
+/// queues a knowledge outbox row; the successful pin dispatch
+/// itself drains it, so the completion is readable immediately —
+/// before any unrelated write or reopen.
+#[tokio::test]
+async fn tagged_pin_drains_its_completion_before_replying() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-pin", &["room"], &["room"], None).await;
+    let room = BrainName::parse("room").unwrap();
+    let brain = st.brain(&room).await.unwrap();
+
+    let chat = dispatch(
+        &st,
+        "sess-pin",
+        "bus",
+        json!({ "op": "publish", "brain": "room", "class": "chat",
+                "body": "Tagged pin drains\ncompletion follows the pin",
+                "tags": ["topic/storage"] }),
+    )
+    .await;
+    let event_id = event_id_of(chat["ref"].as_str().unwrap());
+    let pinned = dispatch(
+        &st,
+        "sess-pin",
+        "bus",
+        json!({ "op": "pin", "brain": "room", "event_id": event_id }),
+    )
+    .await;
+    let decision_ref = pinned["ref"].as_str().unwrap().to_string();
+
+    // No further dispatch of any kind: the pin's own reply implies
+    // the drain already ran.
+    assert_eq!(
+        brain.partition.bus().outbox_backlog().unwrap().0,
+        0,
+        "the pin's outbox row is published, not pending"
+    );
+    let events = brain.partition.bus().after(0, 20).unwrap();
+    let completion = events
+        .iter()
+        .find(|e| e.class == brain_store::EventClass::Completion)
+        .unwrap_or_else(|| panic!("completion readable right after the pin: {events:?}"));
+    let data = brain_store::parse_outbox_data(&completion.body).unwrap();
+    assert_eq!(data["record_ref"], json!(decision_ref), "{data}");
+    assert_eq!(data["transition"], "record_published", "{data}");
+}

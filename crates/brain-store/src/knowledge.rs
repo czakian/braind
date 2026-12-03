@@ -1742,6 +1742,116 @@ mod tests {
         );
     }
 
+    // (9605 turn-2 F1) a failed outbox insert, then a RELEARN (or a
+    // tombstone) lands before heal: the superseded version WAS
+    // current when its learn succeeded, so its completion is still
+    // owed — heal must emit one event for EACH qualifying version,
+    // not drop the older intent because it is no longer current.
+    #[tokio::test]
+    async fn failed_insert_then_superseding_revision_still_emits_both() {
+        use crate::bus::source_event_id_for_version;
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let kill = |on: bool| {
+            let conn = p.conn();
+            conn.execute_batch(if on {
+                "CREATE TRIGGER e3_kill_outbox BEFORE INSERT ON bus_outbox \
+                 BEGIN SELECT RAISE(ABORT, 'outbox insert fault'); END;"
+            } else {
+                "DROP TRIGGER e3_kill_outbox;"
+            })
+            .unwrap();
+        };
+        kill(true);
+        publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+        publish(&p, &k, record("e2", "w1", "a"), vec![chunk("e2", "w1", 0)])
+            .await
+            .unwrap();
+        assert_eq!(p.bus().outbox_backlog().unwrap().0, 0, "inserts aborted");
+        assert_eq!(p.pending_writes().unwrap().len(), 2);
+        kill(false);
+        // Supersede BOTH before any heal runs: e1 by a relearn,
+        // e2 by a tombstone.
+        publish(&p, &k, record("e1", "v2", "b"), vec![chunk("e1", "v2", 0)])
+            .await
+            .unwrap();
+        let mut tomb = record("e2", "w2", "tomb");
+        tomb.tombstone = true;
+        tomb.links = vec![];
+        tomb.reason = Some("retire".into());
+        publish(&p, &k, tomb, vec![]).await.unwrap();
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap().0,
+            1,
+            "only v2's own emit has landed so far"
+        );
+        heal(&p, &k).await.unwrap();
+        heal(&p, &k).await.unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        let mut ids: Vec<&str> = rows.iter().map(|r| r.source_event_id.as_str()).collect();
+        ids.sort_unstable();
+        let mut want = vec![
+            source_event_id_for_version("v1"),
+            source_event_id_for_version("v2"),
+            source_event_id_for_version("w1"),
+        ];
+        want.sort();
+        assert_eq!(
+            ids,
+            want.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            "one event per qualifying version, superseded or not: {rows:?}"
+        );
+        assert!(
+            p.pending_writes().unwrap().is_empty(),
+            "every intent clears once its emit lands"
+        );
+    }
+
+    // (9605 turn-2, unbounded metadata) a tagged publish carrying
+    // 1,024 valid topics still succeeds AND queues its emit: the
+    // routing topics ride `tags`, never a second copy in the body
+    // footer, and the encoded target body stays within the bus cap.
+    #[tokio::test]
+    async fn wide_topic_list_publishes_and_emits_within_the_body_cap() {
+        use crate::bus::{encode_outbox_body, source_event_id_for_version, EVENT_BODY_MAX};
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let mut rec = record("e1", "v1", "a");
+        rec.topics = (0..1024)
+            .map(|i| format!("topic{i:04}/{}", "x".repeat(50)))
+            .collect();
+        publish(&p, &k, rec, vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+        assert!(
+            p.pending_writes().unwrap().is_empty(),
+            "the emit landed with the publication, no intent left behind"
+        );
+        let rows = p.bus().drain_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].source_event_id, source_event_id_for_version("v1"));
+        let payload: serde_json::Value = serde_json::from_str(&rows[0].payload_json).unwrap();
+        assert_eq!(
+            payload["tags"].as_array().unwrap().len(),
+            1024,
+            "routing topics still ride the tags"
+        );
+        assert!(
+            payload["data"].get("topics").is_none(),
+            "topics are not duplicated into the body footer: {}",
+            payload["data"]
+        );
+        assert_eq!(payload["data"]["record_ref"], "b:e1");
+        let encoded = encode_outbox_body(payload["body"].as_str().unwrap(), &payload["data"]);
+        assert!(
+            encoded.len() <= EVENT_BODY_MAX,
+            "encoded target body {} exceeds the cap",
+            encoded.len()
+        );
+    }
+
     // (E3 review F7) historical import emits NOTHING — a tagged
     // revision chain lands silently — while a subsequent LIVE
     // tagged publish on the same handle still emits exactly once.

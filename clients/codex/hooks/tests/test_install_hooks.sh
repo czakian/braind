@@ -1488,6 +1488,195 @@ CODEX_HOME="$CHR8B" bash "$INSTALL" >/dev/null 2>&1
 CODEX_HOME="$CHR8B" bash "$INSTALL" --uninstall --stage 1 >"$TMP/r8b.log" 2>&1; check "1de6t2-8 confirmed-create rollback exits 0" $?
 [[ ! -d "$CHR8B/agents" ]]; check "1de6t2-8 a directory the installer DID create (confirmed after its payload landed) is still pruned" $?
 
+# ---------- 1de6t3-1: protected exact definition wins over matcher fallback ----------
+# The user's PREPENDED resume hook (timeout 17) is recorded protected
+# on reinstall. The user then adds matcher resume to the INSTALLER's
+# group, so both groups share that base while their hook definitions
+# still differ (timeout 17 vs the shipped default). Rollback must
+# reserve the protected occurrence by its EXACT definition first and
+# remove the installer's default hook, never the protected one.
+CHS1="$TMP/chs1"
+CODEX_HOME="$CHS1" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHS1/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p)); cmd=s["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+s["hooks"]["SessionStart"].insert(0,{"matcher":"resume","hooks":[{"type":"command","command":cmd,"timeout":17}]})
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+CODEX_HOME="$CHS1" bash "$INSTALL" --hooks >"$TMP/s1t3.log" 2>&1; check "1de6t3-1 reinstall beside the prepended timeout-17 resume hook exits 0" $?
+python3 - "$CHS1/.braind-codex-hooks-state.json" <<'PY'
+import json,sys
+s=json.load(open(sys.argv[1]))
+assert any(e.get("group_base")=={"matcher":"resume"} and (e.get("hook") or {}).get("timeout")==17 for e in s.get("protected",[])), s
+PY
+check "1de6t3-1 setup: timeout-17 resume occurrence recorded protected with its exact definition" $?
+python3 - "$CHS1/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p))
+for g in s["hooks"]["SessionStart"]:
+    if "matcher" not in g and g.get("hooks") and "timeout" not in g["hooks"][0]:
+        g["matcher"]="resume"
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+CODEX_HOME="$CHS1" bash "$INSTALL" --uninstall --stage 2 >"$TMP/s1t3b.log" 2>&1; check "1de6t3-1 rollback after both groups acquire matcher resume exits 0" $?
+python3 - "$CHS1/hooks.json" <<'PY'
+import json,sys
+hooks=[h for g in json.load(open(sys.argv[1]))["hooks"]["SessionStart"] for h in g.get("hooks",[]) if "braind-session-start.sh" in h.get("command","")]
+assert len(hooks)==1 and hooks[0].get("timeout")==17, hooks
+PY
+check "1de6t3-1 rollback PRESERVED the protected timeout-17 hook and removed the installer's default hook" $?
+
+# ---------- 1de6t3-2: interrupted rollback keeps a distinct surviving hook owned ----------
+# An unfiltered timeout-17 copy is recorded protected beside the
+# owned default hook (same group base {}, distinct definition).
+# Rollback is interrupted after its intent write and only the
+# timeout-17 copy is removed. Recovery must compare the protected
+# DEFINITION: the surviving default hook is the owned one, so the
+# retry must remove it instead of settling empty ownership.
+CHS2="$TMP/chs2"
+CODEX_HOME="$CHS2" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHS2/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p)); cmd=s["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+s["hooks"]["SessionStart"].append({"hooks":[{"type":"command","command":cmd,"timeout":17}]})
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+CODEX_HOME="$CHS2" bash "$INSTALL" --hooks >"$TMP/s2t3.log" 2>&1; check "1de6t3-2 setup reinstall beside the unfiltered timeout-17 copy exits 0" $?
+python3 - "$CHS2" <<'PY'
+import hashlib,json,os,sys
+home=sys.argv[1]; hj=os.path.join(home,"hooks.json"); sp=os.path.join(home,".braind-codex-hooks-state.json")
+prior=json.load(open(sp))
+assert any((e.get("hook") or {}).get("timeout")==17 for e in prior.get("protected",[])), prior
+cur=hashlib.sha256(open(hj,"rb").read()).hexdigest()
+intent={"version":2,"created_hooks_json":prior["created_hooks_json"],"installed_sha256":hashlib.sha256(b"unpublished post-rollback bytes t3").hexdigest(),"intended_exists":True,"installed":[],"settled":False,"prior_state":prior,"prior_target_exists":True,"prior_target_sha256":cur,"legacy_v1":False,"backup_owed":False,"protected":prior.get("protected",[])}
+with open(sp,"w") as f: json.dump(intent,f,indent=2); f.write("\n")
+s=json.load(open(hj))
+s["hooks"]["SessionStart"]=[g for g in s["hooks"]["SessionStart"] if not any(h.get("timeout")==17 for h in g.get("hooks",[]))]
+json.dump(s,open(hj,"w"),indent=2); open(hj,"a").write("\n")
+PY
+check "1de6t3-2 setup: timeout-17 copy was protected and is now the only copy removed" $?
+CODEX_HOME="$CHS2" bash "$INSTALL" --uninstall --stage 2 >"$TMP/s2t3b.log" 2>&1; check "1de6t3-2 retry of the interrupted rollback exits 0" $?
+[[ ! -e "$CHS2/hooks.json" || $(managed_count "$CHS2/hooks.json" braind-session-start.sh) == 0 ]]; check "1de6t3-2 retry REMOVED the surviving owned default hook (no empty-ownership false success)" $?
+! grep -q "owns no recorded entries" "$TMP/s2t3b.log"; check "1de6t3-2 retry did not report an empty stage while its hook survived" $?
+
+# ---------- 1de6t3-3: exact intended hook still cannot prove an unpublished install ----------
+# Both histories converge on byte-identical hooks.json + intent:
+# (a) interrupted BEFORE publication, the user added the plain exact
+# hook and edited the description; (b) published, then the user
+# edited only the description. Neither whole-file digest matches,
+# so even an EXACT surviving definition cannot prove publication.
+for HIST in a b; do
+  CHS3="$TMP/chs3$HIST"; mkdir -p "$CHS3"
+  python3 - "$CHS3" "$CODEX_DIR" <<'PY'
+import hashlib,json,os,shlex,sys
+home,root=sys.argv[1:3]; hj=os.path.join(home,"hooks.json")
+cmd=shlex.quote(os.path.join(root,"hooks","scripts","braind-session-start.sh"))
+orig=(json.dumps({"hooks":{"SessionStart":[]}},indent=2)+"\n").encode()
+intended=(json.dumps({"description":"d","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":cmd}]}]}},indent=2)+"\n").encode()
+final=(json.dumps({"description":"user edited description","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":cmd}]}]}},indent=2)+"\n").encode()
+open(hj,"wb").write(final)
+entry={"script":"braind-session-start.sh","stage":"2","event":"SessionStart","command":cmd,"group_created":True,"group_base":{},"hook":{"type":"command","command":cmd},"event_created":False,"hooks_key_created":False,"description_added_sha256":hashlib.sha256(b"d").hexdigest()}
+intent={"version":2,"created_hooks_json":False,"installed_sha256":hashlib.sha256(intended).hexdigest(),"intended_exists":True,"installed":[entry],"settled":False,"prior_state":None,"prior_target_exists":True,"prior_target_sha256":hashlib.sha256(orig).hexdigest(),"legacy_v1":False,"backup_owed":False,"protected":[]}
+with open(os.path.join(home,".braind-codex-hooks-state.json"),"w") as f: json.dump(intent,f,indent=2); f.write("\n")
+PY
+  SUMS3=$(sha256sum "$CHS3/hooks.json" | cut -d' ' -f1); SUMS3S=$(sha256sum "$CHS3/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+  CODEX_HOME="$CHS3" bash "$INSTALL" --uninstall --stage 2 >"$TMP/s3t3$HIST.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t3-3 history $HIST rollback REFUSED (exact hook does not prove publication when neither digest matches)" $?
+  [[ $(sha256sum "$CHS3/hooks.json" | cut -d' ' -f1) == "$SUMS3" && $(sha256sum "$CHS3/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMS3S" && $(managed_count "$CHS3/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6t3-3 history $HIST plain hook preserved and pending intent retained byte-identical" $?
+done
+cmp -s "$TMP/chs3a/hooks.json" "$TMP/chs3b/hooks.json"; check "1de6t3-3 the two histories really are byte-identical on disk" $?
+
+# ---------- 1de6t3-4: first install refuses multiple plain registrations ----------
+# One unfiltered group carries checkout A's exact command, a user
+# audit hook, and checkout B's command, with NO ownership record.
+# A historical installer placed ONE hook: installing from A must
+# refuse before claiming or deleting either registration.
+CHS4="$TMP/chs4"; mkdir -p "$CHS4"
+python3 - "$CHS4/hooks.json" "$CODEX_DIR" "$COB" <<'PY'
+import json,os,shlex,sys
+p,root,repo_b=sys.argv[1:4]
+cmd_a=shlex.quote(os.path.join(root,"hooks","scripts","braind-session-start.sh"))
+cmd_b=shlex.quote(os.path.join(repo_b,"clients/codex/hooks/scripts/braind-session-start.sh"))
+doc={"hooks":{"SessionStart":[{"hooks":[
+ {"type":"command","command":cmd_a},
+ {"type":"command","command":"/tools/audit.sh"},
+ {"type":"command","command":cmd_b}]}]}}
+with open(p,"w") as f: json.dump(doc,f,indent=2); f.write("\n")
+PY
+SUMS4=$(sha256sum "$CHS4/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHS4" bash "$INSTALL" --hooks >"$TMP/s4t3.log" 2>&1; [[ $? -ne 0 ]]; check "1de6t3-4 first --hooks REFUSED over two plain registrations from different checkouts in one group" $?
+[[ $(sha256sum "$CHS4/hooks.json" | cut -d' ' -f1) == "$SUMS4" && $(managed_count "$CHS4/hooks.json" braind-session-start.sh) == 2 && $(has_cmd "$CHS4/hooks.json" "audit.sh") == yes ]]; check "1de6t3-4 refusal preserved BOTH checkout registrations and the audit hook byte-identical" $?
+[[ ! -e "$CHS4/.braind-codex-hooks-state.json" && ! -e "$CHS4/hooks.json.bak-braind-hooks" ]]; check "1de6t3-4 refusal recorded no hook ownership and minted no backup" $?
+
+# ---------- 1de6t3-5/6a: stage-1 ownership derives from installer acts ----------
+# A sitecustomize shim patches os.replace in the installer's own
+# python processes to inject a user act at the exact controlled
+# point: agent-edit appends after the agent payload lands but
+# before manifest settlement; agents-dir creates the agents dir
+# (mode 0700) after the intent manifest lands but before the
+# payload write. Both windows must never mint ownership.
+RACEPY="$TMP/racepy"; mkdir -p "$RACEPY"
+cat > "$RACEPY/sitecustomize.py" <<'PY'
+import os
+_mode = os.environ.get("BRAIND_TEST_RACE")
+if _mode:
+    _real_replace = os.replace
+    def _patched_replace(src, dst, *a, **k):
+        _r = _real_replace(src, dst, *a, **k)
+        try:
+            _d = str(dst)
+            if _mode == "agent-edit" and _d.endswith("agents/braind-agent.toml"):
+                with open(_d, "ab") as _f:
+                    _f.write(b"\n# user edit after publish\n")
+            elif _mode == "agents-dir" and os.path.basename(_d) == ".braind-codex-manifest.json":
+                _agents = os.path.join(os.path.dirname(_d), "agents")
+                if not os.path.lexists(_agents):
+                    os.mkdir(_agents, 0o700)
+        except OSError:
+            pass
+        return _r
+    os.replace = _patched_replace
+PY
+CHS5="$TMP/chs5"
+env CODEX_HOME="$CHS5" PYTHONPATH="$RACEPY" BRAIND_TEST_RACE=agent-edit bash "$INSTALL" >"$TMP/s5t3.log" 2>&1; check "1de6t3-5 install with an edit injected between agent publish and manifest settlement exits 0" $?
+grep -q "user edit after publish" "$CHS5/agents/braind-agent.toml"; check "1de6t3-5 injected user edit is present in the installed agent file" $?
+python3 - "$CHS5" "$CODEX_DIR" <<'PY'
+import hashlib,json,os,sys
+home,root=sys.argv[1:3]
+want=hashlib.sha256(open(os.path.join(root,"agents","braind-agent.toml"),"rb").read()).hexdigest()
+doc=json.load(open(os.path.join(home,".braind-codex-manifest.json")))
+assert doc["files"].get("agents/braind-agent.toml")==want, (doc, want)
+PY
+check "1de6t3-5 manifest settled with the INTENDED shipped digest, not the injected edit's digest" $?
+grep -qi "intervening edit" "$TMP/s5t3.log"; check "1de6t3-5 install reports the intervening edit" $?
+CODEX_HOME="$CHS5" bash "$INSTALL" --uninstall --stage 1 >"$TMP/s5t3b.log" 2>&1; check "1de6t3-5 stage-1 rollback exits 0" $?
+grep -q "user edit after publish" "$CHS5/agents/braind-agent.toml" 2>/dev/null; check "1de6t3-5 rollback PRESERVED the intervening user edit (agent not deleted as installer bytes)" $?
+CHS6A="$TMP/chs6a"
+env CODEX_HOME="$CHS6A" PYTHONPATH="$RACEPY" BRAIND_TEST_RACE=agents-dir bash "$INSTALL" >"$TMP/s6t3.log" 2>&1; check "1de6t3-6a install with a user agents dir created between intent and payload exits 0" $?
+[[ -f "$CHS6A/agents/braind-agent.toml" && $(stat -c %a "$CHS6A/agents") == 700 ]]; check "1de6t3-6a agent landed inside the user's mode-0700 agents dir" $?
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert "agents" not in (d.get("created_dirs") or []), d' "$CHS6A/.braind-codex-manifest.json"; check "1de6t3-6a manifest does NOT claim a directory the installer never created" $?
+CODEX_HOME="$CHS6A" bash "$INSTALL" --uninstall --stage 1 >"$TMP/s6t3b.log" 2>&1; check "1de6t3-6a stage-1 rollback exits 0" $?
+[[ -d "$CHS6A/agents" && $(stat -c %a "$CHS6A/agents") == 700 ]]; check "1de6t3-6a rollback KEPT the user-created agents dir (file removed, dir preserved)" $?
+
+# ---------- 1de6t3-6b: recovery keeps a confirmed parent under a later pending ----------
+# skills/ was confirmed by the settled attach copy; a LATER skill
+# copy (learn) was interrupted before its payload landed. Recovery
+# of that pending must not discard the already-confirmed skills
+# parent, or rollback leaves skills/ behind empty forever.
+CHS6B="$TMP/chs6b"; mkdir -p "$CHS6B/skills/attach"
+cp "$CODEX_DIR/skills/attach/SKILL.md" "$CHS6B/skills/attach/SKILL.md"
+python3 - "$CHS6B" "$CODEX_DIR" <<'PY'
+import hashlib,json,os,sys
+home,root=sys.argv[1:3]
+def sha(p): return hashlib.sha256(open(p,"rb").read()).hexdigest()
+doc={"files":{"skills/attach/SKILL.md":sha(os.path.join(root,"skills/attach/SKILL.md"))},
+     "created_dirs":["skills","skills/attach"],
+     "pending":{"skills/learn/SKILL.md":{"sha256":sha(os.path.join(root,"skills/learn/SKILL.md")),"prior_exists":False,"prior_sha256":None}}}
+with open(os.path.join(home,".braind-codex-manifest.json"),"w") as f: json.dump(doc,f,indent=2); f.write("\n")
+PY
+CODEX_HOME="$CHS6B" bash "$INSTALL" --uninstall --stage 1 >"$TMP/s6t3c.log" 2>&1; check "1de6t3-6b stage-1 rollback over a later interrupted skill copy exits 0" $?
+[[ ! -e "$CHS6B/skills/attach/SKILL.md" && ! -d "$CHS6B/skills/attach" ]]; check "1de6t3-6b settled attach copy and its directory removed" $?
+[[ ! -d "$CHS6B/skills" ]]; check "1de6t3-6b confirmed skills parent PRUNED (pending child did not discard confirmed ownership, no empty leftover)" $?
+
 # ---------- installer text invariants ----------
 grep -q "CODEX_HOME" "$INSTALL"; check "installer target is CODEX_HOME-overridable" $?
 ! grep -q "AGENTS.md" "$INSTALL" || grep -qi "no AGENTS\|never.*AGENTS\|does not write AGENTS\|writes no AGENTS" "$INSTALL"; check "installer writes no AGENTS.md (any mention is the no-write note)" $?

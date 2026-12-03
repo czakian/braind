@@ -8,6 +8,15 @@ import probe
 import run_arm
 
 
+def _control_pin_summary(agents):
+    # A complete control identity in summary shape for pinned
+    # fingerprint fixtures (b7f6 t7: pin_verified=True with
+    # pin=None produces a null control that must not certify).
+    return {"agents_sha256": agents,
+            "skills_aggregate_sha256": f"skills-{agents}",
+            "model": "gpt-6.2-sol", "effort": "xhigh"}
+
+
 def task_dirs():
     base = os.path.join(HERE, "tasks")
     return sorted(
@@ -1321,9 +1330,11 @@ class TestTurn7Findings(unittest.TestCase):
             # One verifiable pinned core; rows carry its digest
             # (b7f6 t6: a digest alone cannot certify the pin).
             core_same = run_arm.attempt_config_fingerprint(
-                True, {"aggregate_sha256": "agg", "file_count": 1,
-                       "files": {"config.toml": "cfg"}},
-                "before", "gpt-6.2-sol", "xhigh")
+                True, {"aggregate_sha256": "agg", "file_count": 2,
+                       "files": {"config.toml": "cfg",
+                                 "AGENTS.md": "agents"}},
+                "before", "gpt-6.2-sol", "xhigh",
+                pin=_control_pin_summary("agents"))
             fp_same = core_same["fingerprint_sha256"]
             prior_tasks = [
                 self._row("T09", u9, p9, attempt=1, check=False,
@@ -2542,9 +2553,11 @@ class TestB7f6Findings(unittest.TestCase):
         # A verifiable pinned core (b7f6 t6); rows carry its
         # digest as their stamp.
         core_pinned = run_arm.attempt_config_fingerprint(
-            True, {"aggregate_sha256": "agg", "file_count": 1,
-                   "files": {"config.toml": "cfg"}},
-            "before", "gpt-6.2-sol", "xhigh")
+            True, {"aggregate_sha256": "agg", "file_count": 2,
+                   "files": {"config.toml": "cfg",
+                             "AGENTS.md": "agents"}},
+            "before", "gpt-6.2-sol", "xhigh",
+            pin=_control_pin_summary("agents"))
         fp_pinned = core_pinned["fingerprint_sha256"]
 
         def manifest():
@@ -2659,7 +2672,8 @@ class TestB7f6Findings(unittest.TestCase):
                     True, {"aggregate_sha256": "agg", "file_count": 2,
                            "files": {"config.toml": cfg,
                                      "AGENTS.md": "agents"}},
-                    "before", "gpt-6.2-sol", "xhigh")
+                    "before", "gpt-6.2-sol", "xhigh",
+                    pin=_control_pin_summary("agents"))
             fp_a, fp_b = _core("cfg-A"), _core("cfg-B")
             u1 = "aaaaaaaa-0000-0000-0000-000000000001"
             u2 = "bbbbbbbb-0000-0000-0000-000000000002"
@@ -2704,7 +2718,8 @@ class TestB7f6Findings(unittest.TestCase):
                 True, {"aggregate_sha256": "aggB", "file_count": 2,
                        "files": {"config.toml": "cfg-B-hash",
                                  "AGENTS.md": "agents-B"}},
-                "before", "gpt-6.2-sol", "xhigh")
+                "before", "gpt-6.2-sol", "xhigh",
+                pin=_control_pin_summary("agents-B"))
             u1 = "aaaaaaaa-0000-0000-0000-000000000001"
             u2 = "bbbbbbbb-0000-0000-0000-000000000002"
             rows_b = [
@@ -2725,7 +2740,8 @@ class TestB7f6Findings(unittest.TestCase):
                 True, {"aggregate_sha256": "aggA", "file_count": 2,
                        "files": {"config.toml": "cfg-A-hash",
                                  "AGENTS.md": "agents-A"}},
-                "before", "gpt-6.2-sol", "xhigh")
+                "before", "gpt-6.2-sol", "xhigh",
+                pin=_control_pin_summary("agents-A"))
             prior = {"attempt": 1, "pin_verified": True,
                      "config_fingerprint": fp_a,
                      "active_layer": {"config_sha256": "cfg-A-hash",
@@ -2874,7 +2890,8 @@ class TestB7f6Turn5Findings(unittest.TestCase):
     # wholly rejected retry into a newly verified manifest.
     def test_stale_prior_active_layer_refused(self):
         fp_b = run_arm.attempt_config_fingerprint(
-            True, self.SNAP, "before", "gpt-6.2-sol", "xhigh")
+            True, self.SNAP, "before", "gpt-6.2-sol", "xhigh",
+            pin=_control_pin_summary("agents-B"))
         layer_a = {"config_sha256": "cfg-A",
                    "agents_sha256": "agents-A"}
         layer_b = {"config_sha256": "cfg-B",
@@ -3145,8 +3162,13 @@ class TestB7f6Turn6Findings(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             _pa, _pb, pin_a, _pin_b = self._pins(tmp)
             pin_low = dict(pin_a, effort="low")
+            # Measured AGENTS bytes are the control's own (b7f6
+            # t7), so only the effort identity is under test.
+            snap = {"aggregate_sha256": "agg", "file_count": 2,
+                    "files": {"config.toml": "cfg-B",
+                              "AGENTS.md": pin_a["agents_sha256"]}}
             fp = run_arm.attempt_config_fingerprint(
-                True, self.SNAP, "before", "gpt-6.2-sol", "xhigh",
+                True, snap, "before", "gpt-6.2-sol", "xhigh",
                 pin=pin_low)
             self.assertEqual(fp["control_pin"]["effort"], "low")
             row = {"id": "T01", "thread_id": "th-1",
@@ -3164,7 +3186,7 @@ class TestB7f6Turn6Findings(unittest.TestCase):
                     manifest, [row])
             # The same core under its own pinned effort verifies.
             fp_ok = run_arm.attempt_config_fingerprint(
-                True, self.SNAP, "before", "gpt-6.2-sol", "xhigh",
+                True, snap, "before", "gpt-6.2-sol", "xhigh",
                 pin=pin_a)
             run_arm.verify_manifest_config_matches_cohort(
                 dict(manifest, config_fingerprint=fp_ok),
@@ -3256,7 +3278,8 @@ class TestB7f6Turn6Findings(unittest.TestCase):
     # retained cohort's own provenance.
     def test_wholly_locked_cohort_validated_in_preflight(self):
         fp_cohort = run_arm.attempt_config_fingerprint(
-            True, self.SNAP, "before", "gpt-6.2-sol", "xhigh")
+            True, self.SNAP, "before", "gpt-6.2-sol", "xhigh",
+            pin=_control_pin_summary("agents-B"))
         cohort = {"pin_verified": True,
                   "config_fingerprint": fp_cohort,
                   "active_layer": None, "arm": "before",
@@ -3298,7 +3321,8 @@ class TestB7f6Turn6Findings(unittest.TestCase):
                 scratch, "home", ".codex", "sessions")
             os.makedirs(sessions, exist_ok=True)
             fp_cohort = run_arm.attempt_config_fingerprint(
-                True, self.SNAP, "before", "gpt-6.2-sol", "xhigh")
+                True, self.SNAP, "before", "gpt-6.2-sol", "xhigh",
+                pin=_control_pin_summary("agents-B"))
             rows = []
             for i, tid in enumerate(("T01", "T02"), 1):
                 u = f"aaaaaaaa-0000-0000-0000-00000000000{i}"
@@ -3328,6 +3352,260 @@ class TestB7f6Turn6Findings(unittest.TestCase):
                 os.path.join(scratch, "attempts")))
             self.assertFalse(os.path.exists(
                 os.path.join(scratch, "execute-snapshot.json")))
+
+
+class TestB7f6Turn7Findings(unittest.TestCase):
+    # b7f6 turn-7 (item 21). F1 comparator owner-blocked, untouched.
+    SNAP = {"aggregate_sha256": "agg", "file_count": 2,
+            "files": {"config.toml": "cfg-B", "AGENTS.md": "agents-B"}}
+
+    def _pins(self, tmp):
+        helper = TestPinnedInputs()
+        d_a, d_b = os.path.join(tmp, "pa"), os.path.join(tmp, "pb")
+        os.makedirs(d_a)
+        os.makedirs(d_b)
+        path_a = helper._pin(d_a, "A\n", {"s1/SKILL.md": "skill\n"})
+        path_b = helper._pin(d_b, "A\n", {})
+        return path_a, path_b, run_arm.load_pin(path_a), \
+            run_arm.load_pin(path_b)
+
+    def _recovery_scratch(self, tmp, core, claim=True):
+        helper = TestB7f6Findings()
+        scratch = os.path.join(tmp, "scratch")
+        attempts = os.path.join(scratch, "attempts")
+        os.makedirs(attempts)
+        u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+        rows = [helper._row(
+            "T01", u1, helper._rollout(tmp, u1, "T01"),
+            attempt=1, pin_verified=claim,
+            config_fingerprint=run_arm._fingerprint_value(core))]
+        doc = {"attempt": 1, "task_ids": ["T01"],
+               "pin_verified": claim,
+               "config_fingerprint": core, "tasks": rows}
+        with open(os.path.join(attempts, "attempt-001.json"),
+                  "w") as f:
+            json.dump(doc, f)
+        return scratch
+
+    # t7-1: the pin verifier and snapshot reader opened the
+    # prepared AGENTS.md separately; a replacement between the
+    # reads certified pin_verified over bytes that disagree
+    # with the control. Verification must consume the SAME
+    # captured file map that fingerprinting publishes, and a
+    # recovered/final core whose measured AGENTS contradicts
+    # its own control must refuse.
+    def test_measured_agents_contradicting_control_refused(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            _pa, _pb, pin_a, _pin_b = self._pins(tmp)
+            agents_b = hashlib.sha256(b"B\n").hexdigest()
+            snap_b = {"aggregate_sha256": "aggB", "file_count": 2,
+                      "files": {"config.toml": "cfg",
+                                "AGENTS.md": agents_b}}
+            core = run_arm.attempt_config_fingerprint(
+                True, snap_b, "before", "gpt-6.2-sol", "xhigh",
+                pin=pin_a)
+            self.assertNotEqual(
+                core["effective_inputs"]["agents_sha256"],
+                core["control_pin"]["agents_sha256"])
+            row = {"id": "T01", "thread_id": "th-1",
+                   "rollout": "/x/rollout-th-1.jsonl",
+                   "check_pass": True, "eligible": True,
+                   "pin_verified": True,
+                   "config_fingerprint": core["fingerprint_sha256"]}
+            manifest = {"pin_verified": True,
+                        "config_fingerprint": core, "arm": "before",
+                        "model": "gpt-6.2-sol", "effort": "xhigh",
+                        "rollout_selection":
+                            {"probe_eligible_tasks": ["T01"]}}
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.verify_manifest_config_matches_cohort(
+                    manifest, [row])
+            self.assertIn("agents", str(cm.exception).lower())
+            scratch = self._recovery_scratch(tmp, core)
+            with self.assertRaises(SystemExit):
+                run_arm.recover_unpublished_binding_cohort(
+                    scratch, None, ["T01"])
+            # The on-disk verifier judges the captured map it is
+            # given, not a second read: an intact on-disk home
+            # still refuses over a snapshot recording other bytes.
+            home = os.path.join(tmp, "home")
+            os.makedirs(os.path.join(home, "skills", "s1"))
+            open(os.path.join(home, "AGENTS.md"), "w").write("A\n")
+            open(os.path.join(home, "skills", "s1", "SKILL.md"),
+                 "w").write("skill\n")
+            tampered = run_arm.snapshot_codex_home(home)
+            tampered["files"]["AGENTS.md"] = agents_b
+            with self.assertRaises(SystemExit):
+                run_arm.verify_pinned_in_home(
+                    home, pin_a, snapshot=tampered)
+            # The untampered captured map verifies and reports
+            # stage additions from that same map.
+            clean = run_arm.snapshot_codex_home(home)
+            self.assertEqual(
+                run_arm.verify_pinned_in_home(
+                    home, pin_a, snapshot=clean), [])
+
+    # t7-2: a nested directory named sessions under a staged
+    # skill was pruned at ANY depth, so changing a skill
+    # resource it held left the cohort fingerprint unchanged.
+    # Only the CODEX_HOME-root session-output directories are
+    # excluded; nested skill/agent resources are inputs.
+    def test_nested_sessions_resource_moves_fingerprint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            nested = os.path.join(home, "skills", "s1", "sessions")
+            os.makedirs(nested)
+            os.makedirs(os.path.join(home, "sessions"))
+            os.makedirs(os.path.join(home, "archived_sessions"))
+            open(os.path.join(home, "config.toml"), "w").write("x\n")
+            open(os.path.join(home, "AGENTS.md"), "w").write("A\n")
+            open(os.path.join(home, "skills", "s1", "SKILL.md"),
+                 "w").write("see sessions/rules.txt\n")
+            rules = os.path.join(nested, "rules.txt")
+            open(rules, "w").write("rule one\n")
+            open(os.path.join(home, "sessions", "r.jsonl"),
+                 "w").write("{}\n")
+            open(os.path.join(home, "archived_sessions", "r.jsonl"),
+                 "w").write("{}\n")
+
+            def fp():
+                snap = run_arm.snapshot_codex_home(home)
+                return snap, \
+                    run_arm.attempt_config_fingerprint(
+                        False, snap, "before", "gpt-6.2-sol",
+                        "xhigh")["fingerprint_sha256"]
+
+            snap1, fp1 = fp()
+            self.assertIn("skills/s1/sessions/rules.txt",
+                          snap1["files"])
+            self.assertNotIn("sessions/r.jsonl", snap1["files"])
+            self.assertNotIn("archived_sessions/r.jsonl",
+                             snap1["files"])
+            open(rules, "w").write("rule two\n")
+            snap2, fp2 = fp()
+            self.assertNotEqual(
+                snap1["files"]["skills/s1/sessions/rules.txt"],
+                snap2["files"]["skills/s1/sessions/rules.txt"])
+            self.assertNotEqual(fp1, fp2)
+
+    # t7-3: omitting only the pin field from prepared.json
+    # (keeping its skills fingerprint) let an execute pin
+    # certify a different control than the intact manifest
+    # refuses. Execute-phase prepared metadata without a
+    # recorded control refuses; plain prepare settings (no
+    # prepared metadata) still pin the base themselves.
+    def test_missing_prepared_pin_field_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _pa, _pb, pin_a, pin_b = self._pins(tmp)
+            prepared = {
+                "arm": "before", "model": "gpt-6.2-sol",
+                "effort": "xhigh",
+                "home": os.path.join(tmp, "home"),
+                "codex_home": os.path.join(tmp, "home", ".codex"),
+                "scratch": tmp, "config_sha256": "cfg",
+                "skills_fingerprint": {
+                    "file_count": 1,
+                    "aggregate_sha256":
+                        pin_a["skills"]["aggregate_sha256"]}}
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.resolve_execute_settings(prepared, pin=pin_b)
+            self.assertIn("pin", str(cm.exception).lower())
+            # A recorded pin missing one identity field refuses
+            # too, never defaults that field.
+            partial = dict(prepared, pin={
+                "agents_sha256": pin_a["agents_sha256"]})
+            with self.assertRaises(SystemExit):
+                run_arm.resolve_execute_settings(partial, pin=pin_a)
+            # Plain prepare-phase settings carry no prepared
+            # metadata and still resolve against the pin.
+            plain = {"arm": "before", "model": "gpt-6.2-sol",
+                     "effort": "xhigh"}
+            self.assertEqual(
+                run_arm.resolve_execute_settings(plain, pin=pin_a)
+                ["effort"], "xhigh")
+
+    # t7-4: a current-format core (control fields present)
+    # with pin_verified=true and a null control identity
+    # rehashed cleanly and certified as pinned. Affirmative
+    # claims need a complete non-null control; genuine
+    # historical cores (no control fields) and unpinned cores
+    # keep their existing paths.
+    def test_null_control_identity_never_certifies(self):
+        import hashlib
+        null_core = run_arm.attempt_config_fingerprint(
+            True, self.SNAP, "before", "gpt-6.2-sol", "xhigh")
+        self.assertIsNone(null_core["control_pin"])
+        self.assertIsNone(null_core["control_pin_sha256"])
+        row = {"id": "T01", "thread_id": "th-1",
+               "rollout": "/x/rollout-th-1.jsonl",
+               "check_pass": True, "eligible": True,
+               "pin_verified": True,
+               "config_fingerprint":
+                   null_core["fingerprint_sha256"]}
+        manifest = {"pin_verified": True,
+                    "config_fingerprint": null_core,
+                    "arm": "before", "model": "gpt-6.2-sol",
+                    "effort": "xhigh",
+                    "rollout_selection":
+                        {"probe_eligible_tasks": ["T01"]}}
+        with self.assertRaises(SystemExit) as cm:
+            run_arm.verify_manifest_config_matches_cohort(
+                manifest, [row])
+        self.assertIn("control", str(cm.exception).lower())
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = self._recovery_scratch(tmp, null_core)
+            with self.assertRaises(SystemExit):
+                run_arm.recover_unpublished_binding_cohort(
+                    scratch, None, ["T01"])
+        # A dict control with null FIELDS, rehashed to match
+        # its own incomplete identity, refuses on the same terms.
+        incomplete = {"agents_sha256": None,
+                      "skills_aggregate_sha256": None,
+                      "model": "gpt-6.2-sol", "effort": "xhigh"}
+        cp_sha = run_arm._control_pin_sha256(incomplete)
+        hashed = {"pin_verified": True,
+                  "effective_inputs":
+                      null_core["effective_inputs"],
+                  "control_pin_sha256": cp_sha,
+                  "arm": "before", "model": "gpt-6.2-sol",
+                  "effort": "xhigh"}
+        forged = dict(null_core, control_pin=incomplete,
+                      control_pin_sha256=cp_sha,
+                      fingerprint_sha256=hashlib.sha256(
+                          json.dumps(hashed, sort_keys=True).encode()
+                      ).hexdigest())
+        with self.assertRaises(SystemExit):
+            run_arm.verify_manifest_config_matches_cohort(
+                dict(manifest, config_fingerprint=forged),
+                [dict(row, config_fingerprint=
+                      forged["fingerprint_sha256"])])
+        # Genuine historical core: no control fields at all,
+        # hashed under its own pre-control-pin shape.
+        hashed_legacy = {"pin_verified": True,
+                         "effective_inputs":
+                             null_core["effective_inputs"],
+                         "arm": "before", "model": "gpt-6.2-sol",
+                         "effort": "xhigh"}
+        legacy = dict(hashed_legacy, fingerprint_sha256=
+                      hashlib.sha256(json.dumps(
+                          hashed_legacy, sort_keys=True).encode()
+                      ).hexdigest())
+        run_arm.verify_manifest_config_matches_cohort(
+            dict(manifest, config_fingerprint=legacy),
+            [dict(row, config_fingerprint=
+                  legacy["fingerprint_sha256"])])
+        # An unpinned null-control core stays valid unpinned.
+        unpinned = run_arm.attempt_config_fingerprint(
+            False, self.SNAP, "before", "gpt-6.2-sol", "xhigh")
+        run_arm.verify_manifest_config_matches_cohort(
+            {"pin_verified": False,
+             "config_fingerprint": unpinned, "arm": "before",
+             "model": "gpt-6.2-sol", "effort": "xhigh",
+             "rollout_selection": {"probe_eligible_tasks": []}},
+            [dict(row, pin_verified=False,
+                  config_fingerprint=
+                  unpinned["fingerprint_sha256"])])
 
 
 if __name__ == "__main__":

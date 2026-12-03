@@ -684,7 +684,7 @@ def recover_unpublished_binding_cohort(scratch, prior, order):
 
 
 def resolve_execute_settings(manifest, arm=None, model=None, effort=None,
-                             pin=None):
+                             pin=None, require_recorded_pin=False):
     """Effective arm/model/effort for execute: the PREPARED values.
 
     A CLI value that disagrees with prepared.json refuses (4139 turn-2
@@ -732,10 +732,33 @@ def resolve_execute_settings(manifest, arm=None, model=None, effort=None,
         # control pins, so a retry could swap e.g. the committed
         # pin for an empty-skills pin over the same home and
         # re-attribute the whole stage layer as additions.
-        # `manifest` here is prepared.json whenever it records a
-        # pin key at all; the prepare-phase call passes plain
-        # settings (no pin key) and pins the base itself.
-        if isinstance(manifest, dict) and "pin" in manifest:
+        # Execute-phase prepared metadata is distinguished from
+        # the plain settings the prepare phase passes (b7f6
+        # t7): prepare_home always records prepared-only keys
+        # beside its pin, so a manifest carrying any of them is
+        # a prepared.json — and one whose pin field was omitted
+        # records NO control and must refuse, never fall through
+        # to certifying the execute pin by default. The CLI
+        # execute path also passes require_recorded_pin.
+        _prepared_keys = ("pin", "home", "codex_home", "scratch",
+                          "config_sha256", "prepared_at",
+                          "skills_fingerprint", "skills_source",
+                          "agents_sha256", "agents_source",
+                          "task_repos", "extra_config", "live_skills")
+        _is_prepared = require_recorded_pin or (
+            isinstance(manifest, dict)
+            and any(k in manifest for k in _prepared_keys))
+        if _is_prepared:
+            if not isinstance(manifest, dict) or "pin" not in manifest:
+                raise SystemExit(
+                    "refusing: prepared.json records no control "
+                    "pin field, so an execute pin cannot certify "
+                    "a base whose recorded control is absent; a "
+                    "restored manifest with less evidence must "
+                    "not certify a control the intact manifest "
+                    "rejects. Re-run --prepare-only with the "
+                    "pin, or run --no-pin for a non-comparable "
+                    "diagnostic.")
             if not manifest.get("pin"):
                 raise SystemExit(
                     "refusing: prepared.json records no control "
@@ -752,6 +775,21 @@ def resolve_execute_settings(manifest, arm=None, model=None, effort=None,
                     "not identify one control. Re-run "
                     "--prepare-only with a consistent pin.")
             prepared_id = _control_pin_identity(manifest["pin"])
+            # A recorded pin missing an identity field refuses
+            # (b7f6 t7): the absent field is never defaulted to
+            # the execute pin's value. The prepared summary
+            # records exactly these two digests.
+            _missing_id = [k for k in ("agents_sha256",
+                                       "skills_aggregate_sha256")
+                           if not _is_sha256(
+                               (prepared_id or {}).get(k))]
+            if _missing_id:
+                raise SystemExit(
+                    "refusing: pin recorded at prepare time in "
+                    "prepared.json is missing control identity "
+                    f"field(s) {', '.join(_missing_id)}; it "
+                    "does not identify one control. Re-run "
+                    "--prepare-only with a complete pin.")
             execute_id = _control_pin_identity(pin)
             changed = [k for k in ("agents_sha256",
                                    "skills_aggregate_sha256")
@@ -827,6 +865,25 @@ def _control_pin_sha256(pin):
         json.dumps(identity, sort_keys=True).encode())
 
 
+def _complete_control_identity(pin):
+    """Normalized identity iff every control field is present.
+
+    A current-format core produced with pin=None carries
+    control_pin=None (b7f6 t7); a dict carrying null fields is
+    the same absence one level down. Neither identifies a
+    control, so neither can support an affirmative pin claim.
+    Returns the canonical identity, or None when incomplete."""
+    identity = _control_pin_identity(pin)
+    if identity is None:
+        return None
+    for key in ("agents_sha256", "skills_aggregate_sha256",
+                "model", "effort"):
+        value = identity.get(key)
+        if not isinstance(value, str) or not value.strip():
+            return None
+    return identity
+
+
 def _pin_fingerprint_problem(pin_claim, fp):
     """Contradiction between a pin claim and its fingerprint.
 
@@ -845,7 +902,16 @@ def _pin_fingerprint_problem(pin_claim, fp):
     identity; complete pre-t5 cores (no control-pin fields)
     still verify under their own hashed shape as genuine legacy
     records — they can never merge with a new attempt anyway,
-    because their digest cannot equal a control-pin digest."""
+    because their digest cannot equal a control-pin digest.
+
+    Current-format cores (control fields present) claiming the
+    pin need a COMPLETE non-null control identity (b7f6 t7):
+    control_pin=None with a matching null digest rehashed
+    cleanly and certified no control at all. Their measured
+    AGENTS bytes must also equal that control's (and carry no
+    override): a core fingerprinted from different bytes than
+    the verifier checked once published pin_verified over
+    instructions its own manifest showed were not BEFORE's."""
     if not isinstance(fp, dict):
         return None
     if pin_claim is not None and "pin_verified" in fp and \
@@ -878,6 +944,38 @@ def _pin_fingerprint_problem(pin_claim, fp):
                 fp["control_pin_sha256"]:
             return ("control_pin does not hash to its own "
                     "control_pin_sha256")
+        _affirmative = bool(pin_claim) or bool(fp.get("pin_verified"))
+        if _affirmative:
+            _identity = _complete_control_identity(
+                fp["control_pin"])
+            if _identity is None or \
+                    not fp["control_pin_sha256"]:
+                return ("current-format fingerprint core claims "
+                        "pin_verified but carries no complete "
+                        "non-null control pin identity (control_pin="
+                        f"{fp['control_pin']!r}); a null control "
+                        "cannot certify a pinned cohort")
+            for _key in ("model", "effort"):
+                if fp.get(_key) is not None and \
+                        _identity[_key] != fp[_key]:
+                    return (f"control_pin {_key}="
+                            f"{_identity[_key]!r} != measured "
+                            f"{fp[_key]!r}")
+            _inputs = fp.get("effective_inputs")
+            _inputs = _inputs if isinstance(_inputs, dict) \
+                else {}
+            if _inputs.get("agents_sha256") != \
+                    _identity["agents_sha256"]:
+                return (f"measured agents_sha256="
+                        f"{_inputs.get('agents_sha256')!r} != "
+                        f"control_pin agents_sha256="
+                        f"{_identity['agents_sha256']!r}; the "
+                        "fingerprinted instructions are not the "
+                        "control's bytes")
+            if _inputs.get("agents_override_sha256") is not None:
+                return ("measured agents_override_sha256 is "
+                        "present, so the effective instructions "
+                        "are not the control_pin AGENTS.md bytes")
         hashed["control_pin_sha256"] = fp["control_pin_sha256"]
     if sha256_bytes(json.dumps(hashed, sort_keys=True).encode()) \
             != fp["fingerprint_sha256"]:
@@ -2718,84 +2816,123 @@ def verify_pinned_sources(agents_bytes, skills_dir, pin):
                     "Amendment 2).")
 
 
-def verify_pinned_in_home(codex_home, pin):
-    """Execute-time check: pinned base intact; stage additions reported.
+def verify_pinned_snapshot(files, pin):
+    """Pin check against ONE captured file map (b7f6 t7).
 
-    AGENTS must match the pin exactly (no stage owns that layer). Every
-    pinned skill file must be present and unchanged; additional skill
-    files are the stage layer and are returned, not refused.
+    The map is the execute snapshot's own `files` — the exact
+    bytes the attempt fingerprint and published active layer
+    are built from. Verifying AGENTS and the pinned skills
+    here, instead of re-opening them from disk, makes it
+    impossible to certify a measured hash that disagrees with
+    the control: checked bytes and fingerprinted bytes are
+    the same capture by construction.
     """
     additions = []
     if pin is None:
         return additions
     validate_pin(pin)
-    # Codex gives a global AGENTS.override.md precedence over AGENTS.md
-    # (instruction-loading record plan/braind-hooks:01M8DARWJF...), so
-    # ANY override in the prepared home — even empty — means the
-    # effective instructions are not the pinned AGENTS.md (4139 F2).
-    override = os.path.join(codex_home, "AGENTS.override.md")
-    if os.path.lexists(override):
+    if not isinstance(files, dict):
         raise SystemExit(
-            "refusing: AGENTS.override.md is present in the prepared "
-            f"home ({override}); Codex loads it INSTEAD of the pinned "
-            "AGENTS.md, so a pin-verified execute would measure "
-            "different instructions than BEFORE. Remove it (no stage "
-            "owns the instruction layer) or run --no-pin for a "
-            "non-comparable diagnostic.")
-    agents = os.path.join(codex_home, "AGENTS.md")
+            "refusing: captured execute snapshot has no file "
+            "map, so the pinned base cannot be verified "
+            "against the bytes that will be fingerprinted.")
+    norm = {str(rel).replace(os.sep, "/"): h
+            for rel, h in files.items()}
+    # Codex gives a global AGENTS.override.md precedence over
+    # AGENTS.md (instruction-loading record
+    # plan/braind-hooks:01M8DARWJF...), so ANY override in the
+    # captured home — even empty — means the effective
+    # instructions are not the pinned AGENTS.md (4139 F2).
+    if "AGENTS.override.md" in norm:
+        raise SystemExit(
+            "refusing: AGENTS.override.md is present in the "
+            "prepared home; Codex loads it INSTEAD of the "
+            "pinned AGENTS.md, so a pin-verified execute would "
+            "measure different instructions than BEFORE. Remove "
+            "it (no stage owns the instruction layer) or run "
+            "--no-pin for a non-comparable diagnostic.")
     if pin.get("agents_sha256"):
-        if not os.path.isfile(agents):
+        got = norm.get("AGENTS.md")
+        if got is None:
             raise SystemExit(
-                "refusing: pinned BEFORE AGENTS.md is missing in prepared "
-                f"home ({agents}); a pin-verified execute requires the "
-                "pinned base to be present, not only unchanged when "
-                "present (item-21 F1 residual: an empty CODEX_HOME once "
-                "verified clean). Re-prepare with the pinned input or "
+                "refusing: pinned BEFORE AGENTS.md is missing "
+                "in prepared home; a pin-verified execute "
+                "requires the pinned base to be present, not "
+                "only unchanged when present (item-21 F1 "
+                "residual: an empty CODEX_HOME once verified "
+                "clean). Re-prepare with the pinned input or "
                 "run --no-pin for a non-comparable diagnostic.")
-        got = sha256_file(agents)
         if got != pin["agents_sha256"]:
             raise SystemExit(
-                "refusing: prepared AGENTS.md does not match pinned BEFORE "
-                f"instructions (pinned {pin['agents_sha256']}, prepared "
-                f"{got}); a stage layer must not change that input in a "
+                "refusing: prepared AGENTS.md does not match "
+                "pinned BEFORE instructions (pinned "
+                f"{pin['agents_sha256']}, prepared {got}); a "
+                "stage layer must not change that input in a "
                 "scratch matched comparison.")
-    skills = os.path.join(codex_home, "skills")
     expected = pin.get("skills", {}).get("files") or {}
     # The actual tree is compared even when the expected map
     # is empty (b7f6 t4): an empty pin pins an empty tree, so
-    # every present skill is a stage addition — computing
-    # additions only for a non-empty map hid the whole stage
-    # layer of a matched control that started with no skills.
-    # An absent skills directory is an empty actual tree.
-    if not os.path.isdir(skills):
-        if expected:
-            raise SystemExit(
-                "refusing: pinned BEFORE skill files changed or missing "
-                "in prepared home (no skills directory): "
-                + ", ".join(sorted(expected)[:10]))
-        return additions
-    fp = fingerprint_tree(skills)
+    # every present skill is a stage addition. An absent
+    # skills directory is an empty actual tree in the capture.
+    actual = {rel[len("skills/"):]: h for rel, h in norm.items()
+              if rel.startswith("skills/")}
     bad = sorted(r for r in expected
-                 if fp["files"].get(r) != expected[r])
+                 if actual.get(r.replace(os.sep, "/")) != expected[r])
     if bad:
         raise SystemExit(
-            "refusing: pinned BEFORE skill files changed or missing "
-            "in prepared home: " + ", ".join(bad[:10]))
-    additions = sorted(r for r in fp["files"] if r not in expected)
+            "refusing: pinned BEFORE skill files changed or "
+            "missing in prepared home: " + ", ".join(bad[:10]))
+    expected_norm = {r.replace(os.sep, "/") for r in expected}
+    additions = sorted(r for r in actual if r not in expected_norm)
     return additions
 
 
+def verify_pinned_in_home(codex_home, pin, snapshot=None):
+    """Execute-time check: pinned base intact; additions reported.
+
+    AGENTS must match the pin exactly (no stage owns that
+    layer). Every pinned skill file must be present and
+    unchanged; additional skill files are the stage layer and
+    are returned, not refused. With no snapshot supplied, one
+    is captured here and verified as that single capture
+    (b7f6 t7) — never separate reads of the same files.
+    """
+    if pin is None:
+        return []
+    if snapshot is None:
+        snapshot = snapshot_codex_home(codex_home)
+    files = snapshot.get("files") if isinstance(snapshot, dict) \
+        else None
+    return verify_pinned_snapshot(files, pin)
+
+
 def snapshot_codex_home(codex_home):
-    """Active-layer snapshot: every file except auth + session output."""
+    """Active-layer snapshot: every file except auth + session output.
+
+    Session output is excluded ONLY at the CODEX_HOME root
+    (b7f6 t7): `sessions/` and `archived_sessions/` there are
+    Codex's rollout trees, but a directory named `sessions`
+    nested under a staged skill or agent holds that layer's
+    own resources — pruning it at any depth let two attempts
+    with different skill instructions share one fingerprint.
+    Nested resources are effective inputs and are captured."""
     files = {}
     for dirpath, dirnames, filenames in os.walk(codex_home, followlinks=True):
         dirnames.sort()
         rel_dir = os.path.relpath(dirpath, codex_home)
-        if rel_dir.split(os.sep)[0] in ("sessions", "__pycache__"):
+        _parts = [] if rel_dir == "." else rel_dir.split(os.sep)
+        if (_parts and _parts[0] in ("sessions", "archived_sessions")) \
+                or "__pycache__" in _parts:
             dirnames[:] = []
             continue
-        dirnames[:] = [d for d in dirnames
-                       if d not in ("sessions", "__pycache__")]
+        if rel_dir == ".":
+            dirnames[:] = [d for d in dirnames
+                           if d not in ("sessions",
+                                        "archived_sessions",
+                                        "__pycache__")]
+        else:
+            dirnames[:] = [d for d in dirnames
+                           if d != "__pycache__"]
         for fn in sorted(filenames):
             if fn == "auth.json" and rel_dir == ".":
                 continue
@@ -3233,7 +3370,7 @@ def main():
         # disagreeing CLI values or pin settings refuse pre-launch.
         settings = resolve_execute_settings(
             manifest, arm=args.arm, model=args.model, effort=args.effort,
-            pin=pin)
+            pin=pin, require_recorded_pin=True)
         print(f"executing prepared HOME={home} CODEX_HOME={codex_home} "
               f"arm={settings['arm']} model={settings['model']} "
               f"effort={settings['effort']}", flush=True)
@@ -3257,13 +3394,19 @@ def main():
             release_scratch_lock(scratch_lock)
             return 0
 
-    additions = verify_pinned_in_home(codex_home, pin)
+    # ONE capture of the measured home (b7f6 t7): the pin
+    # verifier, the attempt fingerprint and the published
+    # active layer all consume this snapshot's file map, so
+    # a file replaced between verification and fingerprinting
+    # can never certify bytes that disagree with the control.
+    snapshot = snapshot_codex_home(codex_home)
+    additions = verify_pinned_in_home(
+        codex_home, pin, snapshot=snapshot)
     # pin_verified is the OUTCOME of the verification above
     # (schema-valid pin, sources and in-home base checked,
     # settings matched), never merely "a pin object exists"
     # (b7f6 t3: `{}` was not None and certified unchecked).
     pin_verified = pin is not None
-    snapshot = snapshot_codex_home(codex_home)
     # The snapshot file is written only after the pre-launch
     # compatibility check below (b7f6 t5): a predictably
     # incompatible retry refuses before recording anything.

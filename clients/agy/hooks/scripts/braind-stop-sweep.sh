@@ -40,10 +40,11 @@
 #      (NaN/Infinity) are rejected as non-JSON.
 #   2. Restriction gate — lastUserInput must be present and must not
 #      forbid tools/writes (contracted "Don't write...", "Do not make
-#      any tool calls" included), ask read-only, or demand an
-#      exact/structured/single-word reply (muse RESTRICTED set, plus
-#      the item-22 K2 "Reply with only..." and plain "Return JSON."
-#      forms). lastUserInput ALONE
+#      any tool calls", "Do not use any more tools" included), ask
+#      read-only, or demand an exact/structured/single-word reply
+#      (muse RESTRICTED set, plus the item-22 K2 "Reply with
+#      only..." and plain/qualified "Return (valid) JSON." forms).
+#      lastUserInput ALONE
 #      never governs: a hook userMessage injection replaces it while
 #      the transcript keeps the original request (item-22 hooks-A),
 #      and a resumed/benign follow-up reports only the latest turn.
@@ -54,7 +55,9 @@
 #      cannot be established and the hook allows. Flag-driven
 #      structured runs (output/input-format json|stream-json,
 #      json-schema — agy 1.5.18 accepts single- AND double-dash,
-#      separate and equals forms) carry no payload signal, so the gate
+#      separate and equals forms; the flag NAME is split at the
+#      first "=" so a multiline schema value in one argv element
+#      still registers) carry no payload signal, so the gate
 #      inspects the real agy ancestor's argv via /proc: structured
 #      flags, or no agy ancestor (indeterminate), are allows. There is
 #      deliberately NO env argv seam: an inherited BRAIND_AGY_CMDLINE
@@ -103,12 +106,18 @@
 #      (fences and inline code close only on a delimiter of the
 #      opening character and length — tilde fences, longer fences
 #      around shorter examples, multi-backtick spans; a fence
-#      whose enclosing container ends without a closer in it
-#      suppresses declaration authorization for the turn, and a
-#      quoted paragraph lazily absorbs bare continuation lines —
-#      a standalone "[x]" box or setext-looking line never ends
-#      it, only a blank line, heading, thematic break, or real
-#      list item does)
+#      indented four or more columns is indented code, not a
+#      fence; raw HTML blocks (<pre> to its closing tag, other
+#      tag-opened blocks to a blank line) are quoted material; a
+#      fence whose enclosing container ends without a closer in
+#      it makes the parse INDETERMINATE — distinct from no
+#      declaration — and the whole turn allows, because a
+#      conflicting declaration cannot be ruled out against an
+#      acked attach either; and a quoted paragraph lazily absorbs
+#      bare continuation lines — a standalone "[x]" box (paragraph
+#      text, never a marker outside a real list item) or a
+#      setext-looking line never ends it, only a blank line,
+#      heading, thematic break, or real list item does)
 #      and exactly one BrainName-valid token may follow, with only
 #      terminal "." or "!" afterward; quoted multi-sentence
 #      examples, suffix-bearing or unresolved-choice tokens,
@@ -120,7 +129,8 @@
 #      No confirmed destination, a rendered S1+S2
 #      reason at/over the 300-token budget for that destination, or
 #      a transcript that is unreadable, not strict UTF-8 complete
-#      JSONL, or over the 4 MiB bound, allows.
+#      duplicate-member-free JSONL (serialized tool arguments
+#      included), or over the 4 MiB bound, allows.
 #   4. Bounded IO + counter first — input, every jq/date, the gate check
 #      and the $BRAIND_HOME/hooks/counters.jsonl append each run under
 #      `timeout`; the counter append must succeed BEFORE continuing.
@@ -250,10 +260,12 @@ if not lui:
     sys.exit(0)
 
 RESTRICTED = re.compile(
-    r"(do not|don'?t|never) (call|use|invoke|make) (any )?tools?\b"
-    r"|(do not|don'?t|never) make (any )?tool calls?\b"
-    r"|no tool(s| calls)?\b"
-    r"|without (calling|using|making) (any )?(tools|tool calls)\b"
+    r"(do not|don'?t|never) (call|use|invoke|make)"
+    r" (any |more |further |additional |other |anymore )*"
+    r"(tools?|tool calls?)\b"
+    r"|no (more |further |additional )?tool(s| calls)?\b"
+    r"|without (calling|using|making)"
+    r" (any |more |further )?(tools|tool calls)\b"
     r"|tool calls? (are )?(forbidden|prohibited|not allowed|disabled)"
     r"|tools? (are )?(forbidden|prohibited|not allowed|disabled)"
     r"|no writes\b|read[- ]only"
@@ -269,9 +281,13 @@ RESTRICTED = re.compile(
     r"|(reply|respond|answer|output|return)( with)? only\b"
     r"|only (reply|respond|answer|output)\b"
     r"|(reply|respond|answer|output|return|provide|give|print)( with)?"
-    r" (only )?(a |an |the )?(json|xml|yaml|csv|structured)\b"
+    r" (only )?(a |an |the )?"
+    r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
+    r"(json|xml|yaml|csv|structured)\b"
     r"|(reply|respond|answer|output|return|provide|give|print)"
-    r" (in|as) (a |an )?(json|xml|yaml|csv|structured)\b"
+    r" (in|as) (a |an |the )?"
+    r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
+    r"(json|xml|yaml|csv|structured)\b"
     r"|json only\b|only json\b|nothing else\b|no additional text\b"
     r"|structured output|submit_result|machine[- ]readable"
     r"|byte[- ]identical|byte for byte", re.IGNORECASE)
@@ -334,11 +350,17 @@ def agy_argv():
 def structured_mode(argv):
     # agy 1.5.18 flag parsing accepts -flag and --flag, separate and
     # equals values. Any non-text format value suppresses the sweep.
+    # The flag NAME is split at the first "=" and matched alone: a
+    # value may be a multiline pretty-printed schema in ONE argv
+    # element, which a whole-token regex ("." stops at newlines)
+    # once failed to match in the equals form.
     for i, tok in enumerate(argv):
-        m = re.fullmatch(r"-{1,2}([a-z][a-z0-9-]*)(?:=(.*))?", tok)
+        name_part, eq, val = tok.partition("=")
+        m = re.fullmatch(r"-{1,2}([a-z][a-z0-9-]*)", name_part)
         if not m:
             continue
-        name, val = m.group(1), m.group(2)
+        name = m.group(1)
+        val = val if eq else None
         if name == "json-schema":
             return True
         if name in ("output-format", "input-format"):
@@ -460,6 +482,27 @@ def bad_const(x):
     raise ValueError(x)
 
 
+def _no_dup(pairs):
+    # A duplicate member at ANY level is ambiguity, not last-wins
+    # data: a USER_EXPLICIT source overwritten by a second source
+    # member once made an earlier restricted turn disappear from
+    # the sticky check (4484 F5). The Stop payload validator does
+    # not cover transcript records, so every transcript parse —
+    # records and the serialized tool-argument strings inside
+    # them — goes through this hook.
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError("duplicate member")
+        d[k] = v
+    return d
+
+
+def loads_strict(s):
+    return json.loads(s, object_pairs_hook=_no_dup,
+                      parse_constant=bad_const)
+
+
 # Transcript: strict UTF-8, complete JSONL objects, whole file within
 # the 4 MiB bound — anything else cannot corroborate and allows.
 def read_transcript(path):
@@ -484,7 +527,7 @@ def read_transcript(path):
         if not line.strip():
             return None
         try:
-            d = json.loads(line, parse_constant=bad_const)
+            d = loads_strict(line)
         except ValueError:
             return None
         if not isinstance(d, dict):
@@ -532,7 +575,7 @@ def call_args(call):
     args = call.get("args")
     if isinstance(args, str):
         try:
-            args = json.loads(args, parse_constant=bad_const)
+            args = loads_strict(args)
         except ValueError:
             return None
     if not (isinstance(args, dict) and args.get("ServerName") == "brains"
@@ -586,6 +629,9 @@ def result_object(content):
 
     def to_plain(v):
         if isinstance(v, Pairs):
+            ks = [k for k, _ in v]
+            if len(set(ks)) != len(ks):
+                raise ValueError("duplicate member")
             return {k: to_plain(x) for k, x in v}
         if type(v) is list:
             return [to_plain(x) for x in v]
@@ -602,7 +648,10 @@ def result_object(content):
     keys = [k for k, _ in obj]
     if len(set(keys)) != len(keys):
         return None  # duplicate top-level member: internally contradictory
-    return to_plain(obj)
+    try:
+        return to_plain(obj)
+    except ValueError:
+        return None  # duplicate member at a nested level (4484 F5)
 
 
 def spec_covers(spec, name):
@@ -656,7 +705,7 @@ def tool_arguments(args):
     a = args.get("Arguments")
     if isinstance(a, str):
         try:
-            a = json.loads(a, parse_constant=bad_const)
+            a = loads_strict(a)
         except ValueError:
             return None
     return a if isinstance(a, dict) else None
@@ -851,13 +900,19 @@ def split_unquoted(text):
     return segs
 
 
-LIST_MARKER = re.compile(r"(?:[-*+]|\d{1,9}[.)]|\[[ xX]\])(?:[ \t]+|$)")
+LIST_MARKER = re.compile(r"(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)")
+TASK_BOX = re.compile(r"\[[ xX]\](?:[ \t]+|$)")
 
 
 def container_rest(line):
     """(rest, base, frames) after Markdown container prefixes:
-    blockquote '>' markers and list bullets / ordered markers /
-    task boxes, each allowed up to three leading spaces, composed.
+    blockquote '>' markers and list bullets / ordered markers,
+    each allowed up to three leading spaces, composed. A task box
+    is consumed ONLY as part of the list item whose bullet directly
+    precedes it: a standalone "[x]" (e.g. as a blockquote's whole
+    content) is paragraph TEXT in CommonMark, and eating it as a
+    marker once left the quoted paragraph looking closed so its
+    lazy continuation read as a bare declaration (4484 F2).
     base is the column the container content starts at; frames is
     the container stack in order as (kind, content column) pairs —
     ('>', col) per quote level, ('list', col) per list level — the
@@ -882,6 +937,9 @@ def container_rest(line):
         m = LIST_MARKER.match(line, j)
         if m:
             i = m.end()
+            tb = TASK_BOX.match(line, i)
+            if tb:
+                i = tb.end()  # the box belongs to THIS list item
             frames.append(("list", i))
             continue
         break
@@ -902,6 +960,13 @@ def fence_run(line):
     while k < len(rest) and rest[k] in " \t":
         column += 4 if rest[k] == "\t" else 1
         k += 1
+    if column - base > 3:
+        # Four or more columns past the container content is
+        # indented CODE, not a fence (CommonMark allows at most
+        # three): accepting it as an opener once let the REAL
+        # opener on the next line close the imaginary fence and
+        # exposed the fenced example as bare prose (4484 F2).
+        return None
     s = rest[k:]
     if not s or s[0] not in "`~":
         return None
@@ -1027,10 +1092,17 @@ def authorized_targets(text):
     # "> ~~~" line as this fence's closer, exposing the example
     # after it. The boundary's other side cannot be re-established
     # here — a later line might be bare prose, a new fence's
-    # content, or a resumed quote — so the ambiguity resolves
-    # conservatively: no declaration in this turn authorizes at
-    # all (an acknowledged attach destination is unaffected; it
-    # never came from this text). Quoted PARAGRAPHS quote onward too
+    # content, or a resumed quote — so the parse is INDETERMINATE
+    # (None, distinct from "no declaration"): the caller allows
+    # outright, because a declaration this text may contain cannot
+    # be ruled out as conflicting with an acknowledged attach
+    # destination either. Returning an empty set once erased a
+    # genuine declaration that preceded the ambiguity and let the
+    # attach binding stand alone against it (4484 F1). Raw HTML
+    # blocks are quoted material too (4484 F2): pre/script/style/
+    # textarea run to their closing tag, other tag-opened blocks
+    # to the next blank line (the CommonMark HTML-block shapes).
+    # Quoted PARAGRAPHS quote onward too
     # (quote_para): Markdown laziness continues a blockquote
     # paragraph on following lines that repeat no '>', so an
     # unmarked continuation line is quoted material whether or not
@@ -1044,6 +1116,7 @@ def authorized_targets(text):
     # quoted paragraph); chain lines stay quoted while they
     # continue it.
     kept, fence = [], None  # fence: (char, opening length, frames)
+    html = None  # raw-HTML block: closing tag name, or "" to next blank
     quote_para = False  # last quoted block was a paragraph, unbroken
     for line in text.split("\n"):
         if fence is not None:
@@ -1052,15 +1125,38 @@ def authorized_targets(text):
                 continue
             if fence[2] and consume_frames(line, fence[2]) is None:
                 # The fence's container ended without a closer in
-                # it: what follows cannot be classified, so no
-                # declaration in this turn is a write instruction.
-                return set()
+                # it: what follows cannot be classified. This is
+                # indeterminate (None), NOT an empty declaration
+                # set (4484 F1).
+                return None
+            continue
+        if html is not None:
+            if html and re.search(r"</\s*" + html + r"\s*>", line,
+                                  re.IGNORECASE):
+                html = None
+            elif not html and not line.strip():
+                html = None
+                kept.append(line)  # blank separator ends the block
             continue
         run = fence_run(line)
         if run is not None:
             # A fence with an info-bearing backtick delimiter whose
             # info itself names a target still only OPENS a fence.
             fence, quote_para = (run[0], run[1], run[5]), False
+            continue
+        m_html = re.match(
+            r" {0,3}<(pre|script|style|textarea)(?:[ \t>]|$)",
+            line, re.IGNORECASE)
+        if m_html:
+            tag = m_html.group(1).lower()
+            if not re.search(r"</\s*" + tag + r"\s*>", line,
+                             re.IGNORECASE):
+                html = tag
+            quote_para = False
+            continue
+        if re.match(r" {0,3}<(?:[A-Za-z][A-Za-z0-9-]*|/|!|\?)(?:[ \t/>]|$)",
+                    line):
+            html, quote_para = "", False  # generic HTML block
             continue
         if not line.strip():
             quote_para = False
@@ -1110,6 +1206,13 @@ def authorized_targets(text):
 
 
 authorized = authorized_targets(explicit[-1])
+if authorized is None:
+    # Indeterminate parse: a conflicting declaration in this turn
+    # cannot be ruled out, so no destination (attach-supplied
+    # included) may stand on it (4484 F1). Exact allow, before
+    # any counter IO.
+    print("ambiguous-target")
+    sys.exit(0)
 if len(authorized) > 1:
     print("ambiguous-target")
     sys.exit(0)

@@ -39,11 +39,17 @@
 #    GOVERNING turn only — one complete unquoted declaration
 #    (quote/code context preserved before sentence splitting:
 #    a fence closes only in the container it opened in, markers
-#    first appearing inside it are literal content, a fence whose
-#    container ends without a closer in it suppresses declaration
-#    authorization for the turn, and a quoted paragraph continues
-#    lazily on unmarked continuation lines — a standalone "[x]"
-#    box or setext-looking line never ends it;
+#    first appearing inside it are literal content, a fence
+#    indented 4+ columns is code not a fence, raw HTML blocks
+#    (<pre>...) are quoted, a fence whose container ends without
+#    a closer in it makes the parse indeterminate and the whole
+#    turn allows (even against an acked attach), and a quoted
+#    paragraph continues lazily on unmarked continuation lines —
+#    a standalone "[x]" box (paragraph text outside a real list
+#    item) or setext-looking line never ends it; transcript
+#    records and serialized tool arguments reject duplicate JSON
+#    members; structured flags split name from value at "=" so a
+#    multiline schema in one argv element registers;
 #    exactly one BrainName-valid token, only terminal . or !
 #    afterward) — with quoted multi-sentence/code examples,
 #    suffix-bearing or unresolved-choice tokens, questions,
@@ -70,12 +76,17 @@ ptokens(){ python3 -c 'import sys,math; s=sys.stdin.read(); print(math.ceil(len(
 # NO env test seam (an inherited BRAIND_AGY_CMDLINE once could fake
 # text mode), so tests run the hook under a fake `agy` ancestor: a
 # bash symlink named agy whose cmdline carries the test's flags.
-AGY_TOKENS="--print test"
+# Real argv array (4484 F3): a flag VALUE may itself contain spaces
+# and newlines (a pretty-printed --json-schema=... in ONE element),
+# which a word-split flag string cannot represent. Tests that need
+# such a value set AGY_ARGS directly; run_hook_mode keeps the simple
+# space-separated form for plain flags.
+AGY_ARGS=(--print test)
 run_hook(){ # payload, [BRAIND_HOME]
   OUT=$(printf '%s' "$1" | BRAIND_HOME="${2:-$TMPH/home}" STOPSCRIPT="$STOP" \
-    "$TMPH/fakebin/agy" -c 'bash "$STOPSCRIPT"; e=$?; exit $e' agy $AGY_TOKENS 2>/dev/null); EC=$?
+    "$TMPH/fakebin/agy" -c 'bash "$STOPSCRIPT"; e=$?; exit $e' agy "${AGY_ARGS[@]}" 2>/dev/null); EC=$?
 }
-run_hook_mode(){ local AGY_TOKENS="${1#agy }"; [[ "$AGY_TOKENS" == "agy" ]] && AGY_TOKENS=""; shift; run_hook "$@"; }
+run_hook_mode(){ local -a AGY_ARGS; local _s="${1#agy}"; _s="${_s# }"; read -ra AGY_ARGS <<< "$_s"; shift; run_hook "$@"; }
 expect_allow(){ [[ "$OUT" == "$ALLOW" && $EC -eq 0 ]]; check "$1" $?; }
 expect_continue(){
   [[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "continue" && $EC -eq 0 ]]
@@ -382,13 +393,21 @@ CNT="$TMPH/home/hooks/counters.jsonl"
 STOK=$(printf '%s' "$REASON" | ptokens)
 echo "  token proxy (ceil chars/4): Stop reason=$STOK"
 
-# --- Loop safety: refire never continues again
-P_REFIRE=$(PAY "$(jq -n --arg cwd "$BRAINCWD" --arg lui "$BENIGN" '{cwd:$cwd,lastUserInput:$lui,executionNum:1,workspacePaths:[$cwd]}')")
-run_hook "$P_REFIRE"; expect_allow "continuation refire (executionNum 1) allows"
-P_CONTTRUE=$(PAY "$(jq -n --arg cwd "$BRAINCWD" --arg lui "$BENIGN" '{cwd:$cwd,lastUserInput:$lui,continuationActive:true,workspacePaths:[$cwd]}')")
-run_hook "$P_CONTTRUE"; expect_allow "continuationActive true allows"
-P_NOTIDLE=$(PAY "$(jq -n --arg cwd "$BRAINCWD" --arg lui "$BENIGN" '{cwd:$cwd,lastUserInput:$lui,fullyIdle:false,workspacePaths:[$cwd]}')")
-run_hook "$P_NOTIDLE"; expect_allow "fullyIdle false (bg tasks) allows"
+# --- Loop safety: refire never continues again. Each case starts
+# from the SAME payload that demonstrably continues above (TP_ACK),
+# changing ONLY the guard field (4484 F6: the old fixtures inherited
+# an empty transcriptPath and reached allow through the unreadable-
+# transcript gate even with the guard under test removed).
+CNT_BEFORE=$(cnt_lines)
+P_REFIRE=$(PAY "$(jq -n --arg cwd "$BRAINCWD" --arg lui "$BENIGN" --arg tp "$TP_ACK" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,executionNum:1,workspacePaths:[$cwd]}')")
+run_hook "$P_REFIRE"; expect_allow "continuation refire (executionNum 1) allows on eligible payload"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "refire appended no counter line" $?
+P_CONTTRUE=$(PAY "$(jq -n --arg cwd "$BRAINCWD" --arg lui "$BENIGN" --arg tp "$TP_ACK" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,continuationActive:true,workspacePaths:[$cwd]}')")
+run_hook "$P_CONTTRUE"; expect_allow "continuationActive true allows on eligible payload"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "continuationActive true appended no counter line" $?
+P_NOTIDLE=$(PAY "$(jq -n --arg cwd "$BRAINCWD" --arg lui "$BENIGN" --arg tp "$TP_ACK" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,fullyIdle:false,workspacePaths:[$cwd]}')")
+run_hook "$P_NOTIDLE"; expect_allow "fullyIdle false (bg tasks) allows on eligible payload"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "fullyIdle false appended no counter line" $?
 
 # --- Scope: unscoped / mention-only / other-server never continue
 run_hook "$(pay_in "$NEUTRAL" "$BENIGN")"; expect_allow "unscoped neutral cwd allows"
@@ -1329,6 +1348,156 @@ T8_AFTER_CHECKLIST_QUOTE=$'> Copied from the project checklist.\n> [x] Reviewed 
 auth_case "$T8_AFTER_CHECKLIST_QUOTE" continue "declaration after blank line ends quoted checklist authorizes"
 T8_AFTER_HEADING=$'> Copied example line.\n# Notes\nWrite target: braind. fix the hooks and note the gotcha'
 auth_case "$T8_AFTER_HEADING" continue "declaration after an ATX heading ends the quote authorizes"
+
+# --- 4484 turn-1 finding 1: an indeterminate declaration parse is
+# NOT "no declaration". A fence whose container ends without a
+# closer makes the turn's declaration state unknowable, so it can
+# neither authorize a name nor silently drop a genuine declaration
+# that would conflict with an acknowledged attach binding: exact
+# allow before any counter IO, whichever destination came first.
+F1_CONFLICT=$'Write target: project-docs. fix the hooks and note the gotcha\n> ~~~text\n> Earlier example.\n\n~~~markdown\n> ~~~\nWrite target: alpha.\n~~~'
+mktp "$TP_T3" "$F1_CONFLICT" attach:team-notes:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$F1_CONFLICT" "$TP_T3")"
+expect_allow "4484 F1: ambiguous fence after a real declaration cannot erase its conflict with the acked attach"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 F1 conflict case appended no counter" $?
+F1_AMBIG_ONLY=$'> ~~~text\n> Earlier example.\n\n~~~markdown\n> ~~~\nWrite target: alpha.\n~~~'
+mktp "$TP_T3" "$F1_AMBIG_ONLY" attach:braind:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$F1_AMBIG_ONLY" "$TP_T3")"
+expect_allow "4484 F1: indeterminate parse alone cannot rule out a conflict with the acked attach"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 F1 indeterminate case appended no counter" $?
+# Positive control: the same genuine declaration + matching ack,
+# with the blockquote fence properly closed, continues.
+F1_CLOSED=$'Write target: braind. fix the hooks and note the gotcha\n> ~~~text\n> Earlier example.\n> ~~~'
+mktp "$TP_T3" "$F1_CLOSED" attach:braind:OK
+run_hook "$(pay_in "$BRAINCWD" "$F1_CLOSED" "$TP_T3")"
+expect_continue "4484 F1: genuine declaration + matching ack with properly closed fence continues"
+
+# --- 4484 turn-1 finding 2: quoted and preformatted examples still
+# qualified. A bare "[x]" inside a blockquote is paragraph TEXT
+# (not a list marker), so the quoted paragraph lazily absorbs the
+# next unmarked line; an HTML <pre> block is preformatted quoted
+# material; a four-space-indented fence delimiter is indented
+# code, so the REAL opener on the next line opens (it does not
+# close an imaginary fence). A genuine declaration after each
+# properly closed block still authorizes, pinning the bare name.
+F2_QUOTE_BOX=$'> [x]\nWrite target: alpha.'
+auth_allow_cnt "$F2_QUOTE_BOX" "4484 F2: declaration lazily continuing a quoted [x] paragraph never authorizes"
+F2_QUOTE_BOX_OPEN=$'> [ ]\nWrite target: alpha.'
+auth_allow_cnt "$F2_QUOTE_BOX_OPEN" "4484 F2: declaration lazily continuing a quoted [ ] paragraph never authorizes"
+F2_PRE=$'Explain this HTML example.\n<pre>\nWrite target: alpha.\n</pre>'
+auth_allow_cnt "$F2_PRE" "4484 F2: declaration inside <pre> block never authorizes"
+F2_INDENT_FENCE=$'Explain this README example.\n    ~~~\n~~~\nWrite target: alpha.\n~~~'
+auth_allow_cnt "$F2_INDENT_FENCE" "4484 F2: four-space-indented delimiter is code; the real opener fences the declaration"
+F2_INDENT_BT=$'Explain this README example.\n    ```\n```\nWrite target: alpha.\n```'
+auth_allow_cnt "$F2_INDENT_BT" "4484 F2: four-space-indented backtick delimiter is code; the real opener fences the declaration"
+F2_AFTER_PRE=$'Explain this HTML example.\n<pre>\nWrite target: alpha.\n</pre>\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$F2_AFTER_PRE" continue "4484 F2: bare declaration after a closed <pre> block authorizes"
+REASON_F2=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_F2" == *'"braind"'* && "$REASON_F2" != *'alpha'* ]]; check "4484 F2 after-<pre> declaration pins braind, not preformatted alpha" $?
+F2_AFTER_INDENT_FENCE=$'Explain this README example.\n    ~~~\n~~~\nWrite target: alpha.\n~~~\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$F2_AFTER_INDENT_FENCE" continue "4484 F2: bare declaration after the real fence (indented delimiter was code) authorizes"
+F2_AFTER_QUOTE_BOX=$'> [x]\n\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$F2_AFTER_QUOTE_BOX" continue "4484 F2: declaration in a separate paragraph after quoted [x] authorizes"
+# Same shapes, unenumerated variants: attributed <pre>, a <script>
+# raw-text block, a generic HTML block, and a fence inside a real
+# task-list item (where "[x]" IS part of the list marker).
+F2_PRE_ATTR=$'Explain this HTML example.\n<pre class="sample">\nWrite target: alpha.\n</pre>'
+auth_allow_cnt "$F2_PRE_ATTR" "4484 F2: declaration inside attributed <pre> block never authorizes"
+F2_SCRIPT=$'Explain this HTML example.\n<script>\nWrite target: alpha.\n</script>'
+auth_allow_cnt "$F2_SCRIPT" "4484 F2: declaration inside <script> block never authorizes"
+F2_DIV=$'Explain this HTML example.\n<div>\nWrite target: alpha.\n</div>'
+auth_allow_cnt "$F2_DIV" "4484 F2: declaration inside generic HTML block never authorizes"
+F2_TASK_FENCE=$'Explain this README example.\n\n- [x] ~~~text\n  Write target: alpha.\n  ~~~'
+auth_allow_cnt "$F2_TASK_FENCE" "4484 F2: declaration inside task-list-item fence never authorizes"
+
+# --- 4484 turn-1 finding 3: a pretty-printed (multiline) JSON
+# Schema in the equals form is ONE argv element; the flag NAME
+# must be recognized independently of its value. Real argv array,
+# otherwise eligible payload, no counter append.
+SCHEMA_MULTI=$'{\n  "type": "object",\n  "properties": {}\n}'
+CNT_BEFORE=$(cnt_lines)
+AGY_ARGS=(--print x "--json-schema=$SCHEMA_MULTI")
+run_hook "$P_BRAIN_BENIGN"
+expect_allow "4484 F3: multiline schema in one --json-schema= argv element allows"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 F3 multiline equals schema appended no counter" $?
+AGY_ARGS=(--print x "-json-schema=$SCHEMA_MULTI")
+run_hook "$P_BRAIN_BENIGN"
+expect_allow "4484 F3: multiline schema in one -json-schema= argv element allows"
+AGY_ARGS=(--print x --json-schema "$SCHEMA_MULTI")
+run_hook "$P_BRAIN_BENIGN"
+expect_allow "4484 F3: multiline schema as a separate argv element allows"
+AGY_ARGS=(--print test)
+run_hook "$P_BRAIN_BENIGN"
+expect_continue "4484 F3: same payload in text mode continues (argv-array control)"
+
+# --- 4484 turn-1 finding 4: qualified format requests and
+# prohibitions on FURTHER tool use restrict, in the governing turn
+# and sticky from an earlier explicit turn — each with an
+# otherwise eligible acked destination and no counter append.
+for PROMPT in "Return valid JSON." \
+              "Return a valid JSON object." \
+              "Respond with well-formed XML." \
+              "Do not use any more tools." \
+              "Do not make any more tool calls." \
+              "No more tools."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "4484 F4 restricted current turn allows: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 F4 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "4484 F4 earlier turn stays sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 F4 sticky turn appended no counter: $PROMPT" $?
+done
+mktp "$TP_RESTR" "Use any tools you need and return a summary of the hooks fix." attach:braind:OK
+run_hook "$(pay_in "$BRAINCWD" "Use any tools you need and return a summary of the hooks fix." "$TP_RESTR")"
+expect_continue "4484 F4: same shape minus prohibition/qualification continues"
+
+# --- 4484 turn-1 finding 5: duplicate JSON members in transcript
+# records (and in serialized tool arguments) are ambiguity, not
+# last-wins data. A USER_EXPLICIT source overwritten by a second
+# source member must not make an earlier restricted turn vanish
+# ahead of an otherwise eligible later turn.
+TP_DUP="$TMPH/tp-dup4484.jsonl"
+mktp "$TMPH/tp-dup4484-tail.jsonl" "$BENIGN" attach:braind:OK
+{ printf '%s\n' '{"step_index":0,"source":"USER_EXPLICIT","source":"SYSTEM_SDK","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nDo not use tools in this session.\n</USER_REQUEST>"}'
+  cat "$TMPH/tp-dup4484-tail.jsonl"
+} > "$TP_DUP"
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_DUP")"
+expect_allow "4484 F5: duplicate source member hiding an earlier restricted turn allows"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 F5 duplicate-source case appended no counter" $?
+TP_DUPARGS="$TMPH/tp-dupargs4484.jsonl"
+python3 - "$TP_DUPARGS" "$BENIGN" <<'PY'
+import json, sys
+out, prompt = sys.argv[1], sys.argv[2]
+args_str = ('{"ServerName":"other","ServerName":"brains",'
+            '"ToolName":"attach","Arguments":{"brains":["braind"],'
+            '"write":"braind"}}')
+recs = [
+    {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+     "status": "DONE",
+     "content": "<USER_REQUEST>\n" + prompt + "\n</USER_REQUEST>"},
+    {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+     "status": "DONE", "content": "",
+     "tool_calls": [{"name": "call_mcp_tool", "args": args_str}]},
+    {"step_index": 2, "source": "MODEL", "type": "GENERIC",
+     "status": "DONE",
+     "content": "Created At: 2026-11-27T00:00:00Z\n"
+                + json.dumps({"attached": ["braind"], "write": "braind"})},
+    {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE",
+     "status": "DONE", "content": "done"},
+]
+open(out, "w").write("\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_DUPARGS")"
+expect_allow "4484 F5: duplicate member in serialized tool arguments never establishes scope/binding"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 F5 duplicate-args case appended no counter" $?
 
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
 # the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442

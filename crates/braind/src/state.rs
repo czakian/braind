@@ -747,7 +747,7 @@ impl AppState {
             let stored = target
                 .partition
                 .bus()
-                .append_with_caps(&event, &self.config.bus.caps(), Utc::now())
+                .append_with_caps_now(&event, &self.config.bus.caps())
                 .map_err(|e| e.to_string())?;
             let marked = source
                 .partition
@@ -889,6 +889,23 @@ impl AppState {
             let (bundle, _) = self.open_brain(name).await?;
             let (space_brain, _) = self.open_brain(&space_local).await?;
             _bundle_write = Some(bundle.write_lock().await);
+            // Reconcile BEFORE the probe (9605 turn-7 F1): a
+            // cached bundle never re-runs open's heal, and a
+            // publish that crashed after its Lance records
+            // append but before `finish_publish` stamped its
+            // intent is invisible to the SQLite probe (no
+            // stamp, no shadow row) while still owing a bus
+            // completion. Under this writer lock no daemon
+            // publish can be in flight — every learn path
+            // takes the same lock — so reconciliation here is
+            // total: each surviving intent either completes
+            // its publication (stamp + owed emit land, and
+            // the probe below counts it) or is proven a
+            // never-published orphan and cleared. A reconcile
+            // error refuses the delete whole, bundle intact:
+            // closeout never discards a completion whose
+            // qualification stamp could still land.
+            brain_store::reconcile_pending_writes(&bundle.partition, &bundle.knowledge).await?;
             bundle_handles = Some((bundle, space_brain));
         }
         // Hold the map's write lock across removal + fs delete: a
@@ -937,11 +954,10 @@ impl AppState {
                         bus_probe.summary()
                     ),
                 );
-                space_brain.partition.bus().append_with_caps(
-                    &event,
-                    &self.config.bus.caps(),
-                    Utc::now(),
-                )?;
+                space_brain
+                    .partition
+                    .bus()
+                    .append_with_caps_now(&event, &self.config.bus.caps())?;
             }
             Some(PartitionKind::Space) => {
                 let bundles = self.bundles_naming_space(name)?;
@@ -2769,6 +2785,138 @@ mod tests {
         assert_eq!(delivered[0].class, brain_store::EventClass::Completion);
         st.delete_brain(&bundle).await.unwrap();
         assert!(!db.is_file());
+    }
+
+    /// The exact crash window of knowledge.rs's heal test,
+    /// built on an already-open bundle handle: intent + chunks
+    /// (+ optionally the records row) landed, `finish_publish`
+    /// never ran — no qualification stamp, no shadow row, no
+    /// outbox row. Returns (home, state, bundle, handle, db).
+    async fn d3_crashed_bundle(
+        topics: Vec<String>,
+        append_record: bool,
+    ) -> (
+        tempfile::TempDir,
+        Arc<AppState>,
+        BrainName,
+        Arc<OpenBrain>,
+        std::path::PathBuf,
+    ) {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let (_space, bundle) = d3_space_and_bundle(&st).await;
+        let b = st.brain(&bundle).await.unwrap();
+        let db = home.path().join("brains/plan/run/state.sqlite");
+        let dim = b.partition.manifest().unwrap().model_dim as usize;
+        let now = Utc::now().to_rfc3339();
+        let mut record = brain_store::RecordRow {
+            entity_id: "ecrash".into(),
+            version_id: "vcrash".into(),
+            rev: 0,
+            created_at: now.clone(),
+            kind: "insight".into(),
+            tier: "learned".into(),
+            title: "crashed".into(),
+            body: "crashed body".into(),
+            topics: topics.clone(),
+            tags: vec![],
+            confidence: 0.8,
+            needs_evidence: false,
+            evidence: "[]".into(),
+            links: vec![],
+            origin: "{}".into(),
+            tombstone: false,
+            reason: None,
+            query: None,
+        };
+        record.rev = b.knowledge.max_rev("ecrash").await.unwrap() + 1;
+        let chunk = brain_store::ChunkRow {
+            version_id: "vcrash".into(),
+            entity_id: "ecrash".into(),
+            chunk_index: 0,
+            breadcrumb: String::new(),
+            text: "chunk 0".into(),
+            dense: Some(vec![0.1; dim]),
+            colbert: Some(vec![0u8; 4]),
+            colbert_tokens: 1,
+            created_at: now,
+            tier: "learned".into(),
+            kind: "insight".into(),
+            topics,
+            tags: vec![],
+            confidence: 0.8,
+        };
+        b.partition.begin_pending("vcrash", "ecrash").unwrap();
+        b.knowledge.append_chunks(&[chunk]).await.unwrap();
+        if append_record {
+            b.knowledge.append_record(&record).await.unwrap();
+        }
+        (home, st, bundle, b, db)
+    }
+
+    // (9605 turn-7 F1) a tagged publish that crashed after its
+    // records append but before `finish_publish` stamped its
+    // intent is invisible to the SQLite closeout probe (no
+    // stamp, no shadow row) — yet heal against the
+    // authoritative Lance records proves it owes exactly one
+    // completion. Cached closeout must reconcile that intent
+    // under the bundle writer lock BEFORE probing, so the
+    // deletion refuses instead of discarding state.sqlite and
+    // the Lance records with the completion unrecoverable.
+    // Controls: the same crash shape with no records append
+    // (true orphan) or no bus tag (untagged) owes nothing and
+    // must still close out.
+    #[tokio::test]
+    async fn d3_cached_bundle_closeout_reconciles_unstamped_intents() {
+        // Tagged + published: refuses until delivered once.
+        let (_home, st, bundle, b, db) = d3_crashed_bundle(vec!["test/topic".into()], true).await;
+        assert_eq!(b.partition.pending_writes().unwrap().len(), 1);
+        assert_eq!(
+            b.partition.bus().outbox_backlog().unwrap().0,
+            0,
+            "the SQLite probe alone cannot see the unstamped intent"
+        );
+        let err = st.delete_brain(&bundle).await.unwrap_err().to_string();
+        assert!(err.contains("unpublished_outbox=1"), "{err}");
+        assert!(db.is_file(), "refused closeout keeps state.sqlite");
+        assert!(
+            _home
+                .path()
+                .join("brains/plan/run/knowledge.lance")
+                .is_dir(),
+            "refused closeout keeps the Lance records"
+        );
+        // The reconciled completion delivers exactly once;
+        // only then may deletion run.
+        let report = st.publish_outbox_once().await;
+        assert_eq!(report.unpublished, 0, "{report:?}");
+        let sid = brain_store::bus::source_event_id_for_version("vcrash");
+        let events = b.partition.bus().after(0, 100).unwrap();
+        let delivered: Vec<_> = events
+            .iter()
+            .filter(|e| e.source_event_id.as_deref() == Some(sid.as_str()))
+            .collect();
+        assert_eq!(delivered.len(), 1, "exactly one delivery: {events:?}");
+        assert_eq!(delivered[0].class, brain_store::EventClass::Completion);
+        st.delete_brain(&bundle).await.unwrap();
+        assert!(!db.is_file());
+
+        // Orphan control: intent + chunks, never published.
+        let (_home2, st2, bundle2, b2, db2) =
+            d3_crashed_bundle(vec!["test/topic".into()], false).await;
+        assert_eq!(b2.partition.pending_writes().unwrap().len(), 1);
+        st2.delete_brain(&bundle2)
+            .await
+            .expect("a never-published orphan owes no completion");
+        assert!(!db2.is_file());
+
+        // Untagged control: published, but no topic is a bus tag.
+        let (_home3, st3, bundle3, b3, db3) = d3_crashed_bundle(vec![], true).await;
+        assert_eq!(b3.partition.pending_writes().unwrap().len(), 1);
+        st3.delete_brain(&bundle3)
+            .await
+            .expect("an untagged publish owes no completion");
+        assert!(!db3.is_file());
     }
 
     // (d) A space refuses while a bundle names it; after that

@@ -2590,11 +2590,10 @@ impl AppState {
             // in-flight writer block — or, when the caller itself
             // holds that lock across a re-register, DEADLOCK — the
             // registration ack this emission follows.
-            if let Err(e) =
-                brain
-                    .partition
-                    .bus()
-                    .append_with_caps(&event, &self.config.bus.caps(), Utc::now())
+            if let Err(e) = brain
+                .partition
+                .bus()
+                .append_with_caps_now(&event, &self.config.bus.caps())
             {
                 tracing::error!(
                     session = %session_id,

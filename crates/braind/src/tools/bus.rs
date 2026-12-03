@@ -494,11 +494,10 @@ fn append_event_locked(
     ev.item_id = item_id;
     ev.reply_to = reply_to.map(str::to_string);
     ev.tags = tags.to_vec();
-    let stored = brain.partition.bus().append_with_caps(
-        &ev,
-        &state.config.bus.caps(),
-        chrono::Utc::now(),
-    )?;
+    let stored = brain
+        .partition
+        .bus()
+        .append_with_caps_now(&ev, &state.config.bus.caps())?;
     Ok(stored.event_id)
 }
 
@@ -794,7 +793,7 @@ fn append_delegation(
     brain
         .partition
         .bus()
-        .append_with_caps(&ev, &state.config.bus.caps(), chrono::Utc::now())?;
+        .append_with_caps_now(&ev, &state.config.bus.caps())?;
     Ok(())
 }
 

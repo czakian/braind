@@ -31,8 +31,8 @@ pub use collections::{
 };
 pub use error::{Result, StoreError};
 pub use knowledge::{
-    heal, publish, publish_historical, ChunkHit, ChunkRow, ChunkText, Knowledge, RecordRow,
-    SearchSpec, StateHit, StateRow,
+    heal, publish, publish_historical, reconcile_pending_writes, ChunkHit, ChunkRow, ChunkText,
+    Knowledge, RecordRow, SearchSpec, StateHit, StateRow,
 };
 pub use ledger::{Item, ItemDetail, ItemFilter, ItemUpdate, Ledger, LedgerCloseout, NewItem};
 pub use partition::{

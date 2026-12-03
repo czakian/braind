@@ -1330,7 +1330,31 @@ pub async fn heal(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
     heal_inner(partition, knowledge, true).await
 }
 
-async fn heal_inner(partition: &Partition, knowledge: &Knowledge, live: bool) -> Result<()> {
+/// Reconcile every surviving write intent against the
+/// authoritative records table — the first phase of [`heal`],
+/// exposed for callers that must resolve intents at a moment
+/// other than open (9605 turn-7 F1: bundle closeout, whose
+/// SQLite probe cannot see an unstamped intent whose version
+/// DID publish to Lance). A published version has its
+/// publication completed through `finish_publish` (which
+/// stamps qualification and lands any owed bus emit, exactly
+/// once); a never-published one is a true orphan and its
+/// chunks and intent are cleared. After this returns, every
+/// intent that could still produce a qualification stamp has
+/// either produced it or been proven an orphan. Callers that
+/// act on that proof must hold whatever writer exclusion
+/// keeps a new publish from starting mid-reconcile (the
+/// daemon's per-brain write lock). Any error leaves the
+/// intents it could not resolve in place for a later heal.
+pub async fn reconcile_pending_writes(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
+    reconcile_pending_writes_inner(partition, knowledge, true).await
+}
+
+async fn reconcile_pending_writes_inner(
+    partition: &Partition,
+    knowledge: &Knowledge,
+    live: bool,
+) -> Result<()> {
     for (version_id, entity_id) in partition.pending_writes()? {
         match knowledge.get_version_meta(&version_id).await? {
             Some(meta) => {
@@ -1360,6 +1384,11 @@ async fn heal_inner(partition: &Partition, knowledge: &Knowledge, live: bool) ->
             }
         }
     }
+    Ok(())
+}
+
+async fn heal_inner(partition: &Partition, knowledge: &Knowledge, live: bool) -> Result<()> {
+    reconcile_pending_writes_inner(partition, knowledge, live).await?;
 
     // Freshness: derived indexes must match the records-table version AND
     // this build's derivation of them.

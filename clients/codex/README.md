@@ -80,7 +80,12 @@ unowned, so a full install+revert preserves it, and uninstall
 removes only a manifest entry matching its recorded digest exactly.
 Stage 1 runs serialized under a stable never-unlinked home manifest
 lock from manifest load through settle/uninstall, so overlapping
-installs cannot lose each other's manifest entries. Destinations
+installs cannot lose each other's manifest entries, and one common
+home lock (`.braind-codex-home.lock`) is held across the *whole*
+public install or uninstall — combined and single-stage commands
+alike — so a combined install and a full uninstall cannot
+interleave between phases and both succeed into a state matching
+neither serial order. Destinations
 are confined to `skills/`/`agents/`: manifest keys are validated
 and symlinked parents and symlink/special-file leaves are refused,
 never followed — including *any* `hooks.json` or installer
@@ -98,14 +103,23 @@ byte-for-byte, and reverting a stage that owns no recorded entries
 touches nothing. A v1 (`created_hooks_json`-only) record restores
 absence only for provably pristine shipped-legacy (07414d0) output;
 anything else is preserved with the legacy rollback limitation
-reported. An installer-created file that gains user-authored edits
+reported — on a v1-to-v2 *upgrade* too, which carries creation
+ownership forward only for that same provably pristine pre-merge
+document, so upgrading an edited v1 file never makes it deletable.
+An installer-created file that gains user-authored edits
 stops being installer-owned at the first observed divergence from
-its recorded digest (a reinstall never re-claims edited bytes), and
-reverting against an absent `hooks.json` retires that stage's
+its recorded digest (a reinstall never re-claims edited bytes) —
+likewise an installer-appended *group* whose recorded base gains a
+user edit (e.g. a matcher) stops being installer-owned as a group:
+the hook entry stays owned, the edited group is preserved on
+revert. Reverting against an absent `hooks.json` retires that stage's
 record so a later user configuration is a new baseline with its
 own first backup. Hook entries are replaced/removed only on that
-recorded identity (first-ever merges fall back to the exact
-literal path identity under `clients/codex/hooks/scripts/`), and
+recorded identity (first-ever and legacy merges fall back to the exact
+literal path identity under `clients/codex/hooks/scripts/`,
+confined to the event that script ships for — an unrecorded
+registration of the same path under another event is the user's
+and is never touched by a reinstall), and
 in place — removing a registration retains its empty group slot
 where a following foreign group needs its index, and removes or
 reuses an installer-appended trailing slot so install/revert
@@ -138,8 +152,11 @@ and prints its sentinel only when a top-level `response_item`
 carries a developer message payload whose
 `internal_chat_message_metadata_passthrough.content_item_kinds`
 names `hooks.additional_context` at an index whose corresponding
-`payload.content` text is the shipped braind pointer — braind
-strings elsewhere in a record, a tool-result embedding a copied
+`payload.content` text *equals exactly* the startup pointer this
+checkout's shipped script emits (the verify line computes that
+expected text live by running the script) — braind
+strings elsewhere in a record, an unrelated sentence merely
+containing the pointer's phrases, a tool-result embedding a copied
 hook record, a probe codeword, a message merely mentioning the
 kind, an older rollout, or a model reply proves nothing; the
 matching negative control runs in a separate fresh scratch home

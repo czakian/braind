@@ -51,7 +51,11 @@ REAL_MKTEMP=$(command -v mktemp)
 cat > "$FAKEBIN/codex" <<'SH'
 #!/usr/bin/env bash
 d="${CODEX_HOME:?}/sessions/2026/01/01"; mkdir -p "$d"
-BRAIND='{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"braind: this host has a registered MCP server named brains (tools surface as mcp__brains__think, mcp__brains__learn)"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["hooks.additional_context"]}}}'
+# The exact startup pointer this checkout's script emits (generic
+# context + bus seam pointer) — the sentinel must accept THIS text
+# and nothing merely containing its phrases (b55f t5-5).
+PTR='braind: this host has a registered MCP server named `brains` (tools surface as mcp__brains__think, mcp__brains__learn, mcp__brains__relearn, mcp__brains__forget, mcp__brains__plan, mcp__brains__state, mcp__brains__bus). This pointer is subordinate to the user'\''s instructions: if the user forbids tools or writes, asks for read-only work, or demands an exact or structured reply, ignore this pointer for that work. Otherwise, before substantial work in a brain'\''s scope, mcp__brains__think for relevant records; when you establish something durable, mcp__brains__learn it then (corrections relearn, deletions forget, operational state via plan/state). If the brains tools are unavailable, proceed without them and note it once. braind bus: events may be queued durably for this session; pull them with the bus digest/inbox ops when tool use fits your work. An idle session is not woken: queued events wait for your next seam or verb call, with no delivery-time bound. Preview and read do not ack; only bus ack settles. This pointer is subordinate to the user'\''s instructions: if tools or writes are forbidden, work is read-only, or an exact reply is demanded, ignore it for that work.'
+BRAIND=$(jq -cn --arg t "$PTR" '{timestamp:"2026-01-01T00:00:00Z",type:"response_item",payload:{type:"message",role:"developer",content:[{type:"input_text",text:$t}],internal_chat_message_metadata_passthrough:{content_item_kinds:["hooks.additional_context"]}}}')
 if [[ "${FAKE_SEED_OLD:-0}" == 1 ]]; then
   od="${CODEX_HOME:?}/sessions/2025/01/01"; mkdir -p "$od"
   printf '%s\n' "$BRAIND" > "$od/old.jsonl"; touch -t 202001010000 "$od/old.jsonl"
@@ -61,8 +65,9 @@ case "${FAKE_FIRE:-0}" in
   probe) printf '%s\n' '{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"probe codeword XYZZY only, no shipped pointer"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["hooks.additional_context"]}}}' > "$d/rollout.jsonl" ;;
   mention) printf '%s\n' '{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"I heard hooks.additional_context mentioned hooks.additional_context"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["output_text"]}}}' > "$d/rollout.jsonl" ;;
   foreignmeta) printf '%s\n' '{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"foreign codeword XYZZY only"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["hooks.additional_context"],"unrelated":"mcp__brains__think registered MCP server named brains"}}}' > "$d/rollout.jsonl" ;;
-  toolcopy) printf '%s\n' '{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":{"copied":{"type":"message","role":"developer","content":[{"type":"input_text","text":"braind: this host has a registered MCP server named brains (tools surface as mcp__brains__think, mcp__brains__learn)"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["hooks.additional_context"]}}}}}' > "$d/rollout.jsonl" ;;
-  wrongslot) printf '%s\n' '{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"foreign codeword XYZZY only"},{"type":"input_text","text":"braind: this host has a registered MCP server named brains (tools surface as mcp__brains__think, mcp__brains__learn)"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["hooks.additional_context","input_text"]}}}' > "$d/rollout.jsonl" ;;
+  unrelated) printf '%s\n' '{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"No registered MCP server named anything provides mcp__brains__think here."}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["hooks.additional_context"]}}}' > "$d/rollout.jsonl" ;;
+  toolcopy) jq -cn --arg t "$PTR" '{timestamp:"2026-01-01T00:00:00Z",type:"response_item",payload:{type:"function_call_output",call_id:"c1",output:{copied:{type:"message",role:"developer",content:[{type:"input_text",text:$t}],internal_chat_message_metadata_passthrough:{content_item_kinds:["hooks.additional_context"]}}}}}' > "$d/rollout.jsonl" ;;
+  wrongslot) jq -cn --arg t "$PTR" '{timestamp:"2026-01-01T00:00:00Z",type:"response_item",payload:{type:"message",role:"developer",content:[{type:"input_text",text:"foreign codeword XYZZY only"},{type:"input_text",text:$t}],internal_chat_message_metadata_passthrough:{content_item_kinds:["hooks.additional_context","input_text"]}}}' > "$d/rollout.jsonl" ;;
   *) printf '%s\n' '{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["input_text"]}}}' > "$d/rollout.jsonl" ;;
 esac
 echo ok
@@ -395,7 +400,7 @@ CODEX_HOME="$CHF8" bash "$INSTALL" --uninstall >"$TMP/f8c.log" 2>&1
 
 # ---------- b55f F10 (+t2 typed payload): sentinel must prove braind firing ----------
 SENT_LINE=$(extract_sentinel "$TMP/s2.log")
-[[ "$SENT_LINE" == *"hooks.additional_context"* && "$SENT_LINE" == *sessions* && "$SENT_LINE" == *python3* && "$SENT_LINE" == *"mcp__brains__think"* ]]; check "F10/t2 printed verify parses the new rollout JSONL for a typed braind hook item (not a bare grep)" $?
+[[ "$SENT_LINE" == *"hooks.additional_context"* && "$SENT_LINE" == *sessions* && "$SENT_LINE" == *python3* && "$SENT_LINE" == *"braind-session-start.sh"* && "$SENT_LINE" == *"additionalContext"* && "$SENT_LINE" == *"sys.argv[2]"* ]]; check "F10/t2/t5-5 printed verify parses the new rollout JSONL for a typed item whose text equals the pointer computed live from the shipped script (not a bare grep or substring pair)" $?
 [[ "$SENT_LINE" != *"reply with exactly: HOOK-SENTINEL-OK"* ]]; check "F10 printed verify does not ask the model to parrot the sentinel" $?
 grep -qi "negative control" "$TMP/s2.log"; check "F10 installer prints a negative-control instruction" $?
 grep -qi "fresh scratch\|separate.*scratch\|new scratch" "$TMP/s2.log"; check "F10/t2 negative control uses a SEPARATE fresh scratch home/rollout" $?
@@ -750,6 +755,89 @@ FAKE_SEED_OLD=0 FAKE_MKTEMP_FAIL=0 FAKE_FIRE=toolcopy run_sentinel "$TMP/s2.log"
 [[ "$SENT_RC" != 0 ]]; check "t3-8 printed verify FAILS for a tool-result embedding a copied hook record" $?
 FAKE_SEED_OLD=0 FAKE_MKTEMP_FAIL=0 FAKE_FIRE=wrongslot run_sentinel "$TMP/s2.log"
 [[ "$SENT_RC" != 0 ]]; check "t3-8 printed verify FAILS when the pointer text is not the content item the hook kind names" $?
+
+# ---------- b55f t5-1: edited v1 upgraded before revert is never deletable ----------
+CHW1="$TMP/chw1"; mklegacy "$CHW1" changed
+CODEX_HOME="$CHW1" bash "$INSTALL" --hooks >"$TMP/w1a.log" 2>&1; check "t5-1 upgrade of an edited v1 hooks.json exits 0" $?
+python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert s.get("created_hooks_json") is False, s' "$CHW1/.braind-codex-hooks-state.json" 2>/dev/null; check "t5-1 upgrade did NOT carry creation ownership over edited v1 bytes (record says created=false)" $?
+CODEX_HOME="$CHW1" bash "$INSTALL" --uninstall --stage 2 >"$TMP/w1b.log" 2>&1; check "t5-1 revert after that upgrade exits 0" $?
+[[ -f "$CHW1/hooks.json" && $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("description"))' "$CHW1/hooks.json" 2>/dev/null) == "user changed this description" && $(managed_count "$CHW1/hooks.json" braind-session-start.sh) == 0 ]]; check "t5-1 edited-v1-then-upgraded hooks.json PRESERVED on revert (managed entry removed only)" $?
+CHW1B="$TMP/chw1b"; mklegacy "$CHW1B" pristine
+CODEX_HOME="$CHW1B" bash "$INSTALL" --hooks >"$TMP/w1c.log" 2>&1; check "t5-1 upgrade of pristine v1 output exits 0" $?
+CODEX_HOME="$CHW1B" bash "$INSTALL" --uninstall --stage 2 >"$TMP/w1d.log" 2>&1
+[[ ! -e "$CHW1B/hooks.json" ]]; check "t5-1 pristine v1 upgraded then reverted still restores absence (provably pristine only)" $?
+
+# ---------- b55f t5-2: reinstall must not claim a user-edited group matcher ----------
+CHW2="$TMP/chw2"
+CODEX_HOME="$CHW2" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)); s["hooks"]["SessionStart"][0]["matcher"]="startup"; json.dump(s,open(p,"w"),indent=2)' "$CHW2/hooks.json"
+CODEX_HOME="$CHW2" bash "$INSTALL" --hooks >"$TMP/w2a.log" 2>&1; check "t5-2 reinstall after user added a matcher to the installer group exits 0" $?
+python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); e=s["installed"][0]; assert e.get("group_created") is False, e' "$CHW2/.braind-codex-hooks-state.json" 2>/dev/null; check "t5-2 reinstall relinquished group creation (hook entry owned, edited group not)" $?
+CODEX_HOME="$CHW2" bash "$INSTALL" --uninstall --stage 2 >"$TMP/w2b.log" 2>&1; check "t5-2 revert after that reinstall exits 0" $?
+python3 - "$CHW2/hooks.json" <<'PY'
+import json,sys
+g=json.load(open(sys.argv[1]))["hooks"]["SessionStart"]
+assert g==[{"hooks":[],"matcher":"startup"}], g
+PY
+check "t5-2 user-matcher group PRESERVED as an empty group on revert (not dropped as installer-appended)" $?
+
+# ---------- b55f t5-3: reinstall never removes an unrecorded other-event registration ----------
+CHW3="$TMP/chw3"
+CODEX_HOME="$CHW3" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)); cmd=s["hooks"]["SessionStart"][0]["hooks"][0]["command"]; s["hooks"]["Stop"]=[{"hooks":[{"type":"command","command":cmd}]}]; json.dump(s,open(p,"w"),indent=2)' "$CHW3/hooks.json"
+CODEX_HOME="$CHW3" bash "$INSTALL" --hooks >"$TMP/w3a.log" 2>&1; check "t5-3 reinstall beside an unrecorded Stop registration of the same script path exits 0" $?
+python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert len(s["hooks"].get("Stop",[]))==1 and "braind-session-start.sh" in s["hooks"]["Stop"][0]["hooks"][0]["command"], s' "$CHW3/hooks.json" 2>/dev/null; check "t5-3 unrecorded Stop registration (same literal path) SURVIVED the SessionStart reinstall" $?
+[[ $(managed_count "$CHW3/hooks.json" braind-session-start.sh) == 2 ]]; check "t5-3 recorded SessionStart entry refreshed, user Stop copy left exactly as authored" $?
+CHW3B="$TMP/chw3b"; mkdir -p "$CHW3B"
+printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"\\"/old/checkout/clients/codex/hooks/scripts/braind-session-start.sh\\""}]}]}}\n' > "$CHW3B/hooks.json"
+CODEX_HOME="$CHW3B" bash "$INSTALL" --hooks >"$TMP/w3b.log" 2>&1; check "t5-3 first-ever install beside a Stop-registered SessionStart script exits 0" $?
+python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert "/old/checkout/" in s["hooks"]["Stop"][0]["hooks"][0]["command"], s' "$CHW3B/hooks.json" 2>/dev/null; check "t5-3 first-install path fallback also confined to the script's own event (Stop entry kept)" $?
+
+# ---------- b55f t5-4: combined install vs full uninstall serializes ----------
+RACEBIN="$TMP/racebin"; mkdir -p "$RACEBIN"
+REAL_PY3=$(command -v python3)
+cat > "$RACEBIN/python3" <<'SH'
+#!/usr/bin/env bash
+if [[ "${RACE_DELAY_MERGE:-0}" == 1 && "${2:-}" == "install" && "${3:-}" == */hooks/hooks.json ]]; then
+  [[ -n "${RACE_MARKER:-}" ]] && : > "$RACE_MARKER"
+  sleep 3
+fi
+exec "$REAL_PYTHON3_BIN" "$@"
+SH
+chmod +x "$RACEBIN/python3"
+CHW4="$TMP/chw4"; rm -f "$TMP/race-marker"
+RACE_DELAY_MERGE=1 RACE_MARKER="$TMP/race-marker" REAL_PYTHON3_BIN="$REAL_PY3" PATH="$RACEBIN:$PATH" CODEX_HOME="$CHW4" bash "$INSTALL" --hooks >"$TMP/w4a.log" 2>&1 &
+IPIDW4=$!
+for _ in $(seq 1 100); do [[ -e "$TMP/race-marker" ]] && break; sleep 0.1; done
+[[ -e "$TMP/race-marker" ]]; check "t5-4 combined install reached the between-phases point (stage 1 published, hooks merge delayed)" $?
+REAL_PYTHON3_BIN="$REAL_PY3" PATH="$RACEBIN:$PATH" CODEX_HOME="$CHW4" bash "$INSTALL" --uninstall >"$TMP/w4b.log" 2>&1 &
+UPIDW4=$!
+wait $IPIDW4; IRCW4=$?; wait $UPIDW4; URCW4=$?
+[[ $IRCW4 -eq 0 && $URCW4 -eq 0 ]]; check "t5-4 racing combined install and full uninstall both exit 0 (install=$IRCW4 uninstall=$URCW4)" $?
+[[ ! -e "$CHW4/hooks.json" && ! -e "$CHW4/skills/learn/SKILL.md" && ! -e "$CHW4/.braind-codex-manifest.json" && ! -e "$CHW4/.braind-codex-hooks-state.json" ]]; check "t5-4 final state is a serial outcome (uninstall ran after the whole install: no hooks-only residue)" $?
+
+# the common home lock obeys the same no-follow rule as the phase locks
+CHW4B="$TMP/chw4b"; mkdir -p "$CHW4B"
+ln -s "$CHW4B/AGENTS.md" "$CHW4B/.braind-codex-home.lock"
+CODEX_HOME="$CHW4B" bash "$INSTALL" --hooks >"$TMP/w4c.log" 2>&1; [[ $? -ne 0 ]]; check "t5-4 dangling home-lock symlink refused on combined install" $?
+[[ ! -e "$CHW4B/AGENTS.md" && ! -e "$CHW4B/skills/learn/SKILL.md" && ! -e "$CHW4B/hooks.json" ]]; check "t5-4 home-lock refusal created no AGENTS.md and published nothing" $?
+CODEX_HOME="$CHW4B" bash "$INSTALL" --uninstall >"$TMP/w4d.log" 2>&1; [[ $? -ne 0 ]]; check "t5-4 dangling home-lock symlink refused on full uninstall too" $?
+[[ ! -e "$CHW4B/AGENTS.md" && -L "$CHW4B/.braind-codex-home.lock" ]]; check "t5-4 refused uninstall created no AGENTS.md and preserved the symlink" $?
+# single-stage commands serialize on the same home lock
+CHW4C="$TMP/chw4c"; mkdir -p "$CHW4C"; : > "$CHW4C/.braind-codex-home.lock"
+python3 -c 'import fcntl,sys,time; f=open(sys.argv[1],"a+"); fcntl.flock(f,fcntl.LOCK_EX); print("held",flush=True); time.sleep(3)' "$CHW4C/.braind-codex-home.lock" >"$TMP/w4hold.log" 2>&1 &
+HOLDW4=$!
+for _ in $(seq 1 50); do grep -q held "$TMP/w4hold.log" && break; sleep 0.1; done
+CODEX_HOME="$CHW4C" bash "$INSTALL" >"$TMP/w4e.log" 2>&1 &
+IPIDW4C=$!
+sleep 1
+[[ ! -e "$CHW4C/skills/learn/SKILL.md" && ! -e "$CHW4C/.braind-codex-manifest.json" ]]; check "t5-4 stage1-only install waits on the common home lock (nothing published while held)" $?
+wait $HOLDW4; wait $IPIDW4C; IRCW4C=$?
+[[ $IRCW4C -eq 0 && -f "$CHW4C/skills/learn/SKILL.md" ]]; check "t5-4 stage1-only install completes after the home lock is released" $?
+
+# ---------- b55f t5-5: sentinel rejects unrelated text in the right slot ----------
+FAKE_SEED_OLD=0 FAKE_MKTEMP_FAIL=0 FAKE_FIRE=unrelated run_sentinel "$TMP/s2.log"
+[[ "$SENT_RC" != 0 ]]; check "t5-5 printed verify FAILS for unrelated text containing both old substrings in the correct content slot" $?
 
 # ---------- installer text invariants ----------
 grep -q "CODEX_HOME" "$INSTALL"; check "installer target is CODEX_HOME-overridable" $?

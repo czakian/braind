@@ -31,8 +31,8 @@
 # retry or revert; uninstall removes ONLY a manifest entry whose
 # bytes match its recorded digest exactly, so unowned copies survive;
 # the whole load-through-settle/uninstall sequence is serialized by a
-# stable never-unlinked home manifest lock, so two successful
-# overlapping installs cannot republish stale manifest snapshots),
+# stable never-unlinked home manifest lock (plus a common home lock
+# held across the full public operation, so phases cannot interleave),
 # destinations are confined to skills//agents/ (manifest keys are
 # validated; symlinked parents, dangling/symlink leaves and special
 # files are refused by type, never followed or read), hook entries
@@ -54,12 +54,13 @@
 # pending prior state included — is validated WHOLE before any
 # mutation, script/stage/event/literal-command consistency included)
 # — never from the current checkout's snippet — so cross-version
-# revert works (a v1 marker only for provably pristine shipped-legacy
-# output; otherwise the file is preserved and the legacy limitation
-# reported), a user replacement is kept, and reverting a stage that
-# owns nothing is a true no-op. An installer-created file that gains
+# revert works (a v1 marker carries creation ownership — direct
+# rollback and v1-to-v2 upgrade alike — only for provably pristine
+# shipped-legacy output; otherwise preserved, limitation reported),
+# a user replacement is kept, and reverting a stage that owns
+# nothing is a true no-op. An installer-created file or group with
 # user-authored edits stops being installer-owned at the first
-# observed divergence from its recorded digest, and an absent target
+# divergence from its recorded digest/group base; an absent target
 # retires the reverted stage's record so a later user file starts a
 # new baseline. The first pre-hooks backup
 # (hooks.json.bak-braind-hooks) is published atomically (complete temp
@@ -102,7 +103,7 @@ while [ $# -gt 0 ]; do
     --stop-hook) STOP_HOOK=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --stage) STAGE="${2:?--stage needs a number}"; shift 2 ;;
-    -h|--help) sed -n '2,86p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,87p' "$0"; exit 0 ;;
     *) echo "codex install: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -157,6 +158,50 @@ if os.path.lexists(lock) and not stat.S_ISREG(os.lstat(lock).st_mode):
     print(f"codex install: {lock} is not a regular file; refusing", file=sys.stderr)
     raise SystemExit(1)
 PY
+}
+
+# Whole-operation home lock (b55f t5-4): each phase already holds its
+# own lock (manifest / hooks), but a combined install and a full
+# uninstall could still interleave BETWEEN phases and both succeed
+# with a hooks-only residue matching neither serial order. One
+# common lock is therefore held on fd 9 from before the first phase
+# until this script exits — for combined AND single-stage commands
+# alike, so every public operation on a home serializes as a whole.
+# The lock file is created without following symlinks and verified
+# regular (same rule as the phase locks); it is never unlinked.
+# --dry-run takes no lock, and an uninstall against a home that does
+# not exist stays a no-op that creates nothing.
+acquire_home_lock() {
+  [ "$DRY" = 1 ] && return 0
+  if [ "$UNINSTALL" = 1 ] && [ ! -d "$CODEX_HOME" ]; then
+    return 0
+  fi
+  # Refuse before any phase publishes if the home path is unusable.
+  if [ -e "$CODEX_HOME" ] && [ ! -d "$CODEX_HOME" ]; then
+    echo "codex install: $CODEX_HOME exists and is not a directory" >&2
+    exit 1
+  fi
+  mkdir -p "$CODEX_HOME" 2>/dev/null || true
+  local lock_path="$CODEX_HOME/.braind-codex-home.lock"
+  python3 - "$lock_path" <<'PY'
+import os, stat, sys
+p = sys.argv[1]
+try:
+    fd = os.open(p, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o644)
+except OSError as e:
+    print(f"codex install: {p} cannot be opened safely ({e}); refusing "
+          "to acquire the home lock through a symlink or special file",
+          file=sys.stderr)
+    raise SystemExit(1)
+if not stat.S_ISREG(os.fstat(fd).st_mode):
+    os.close(fd)
+    print(f"codex install: {p} is not a regular file; refusing to use it "
+          "as the home lock", file=sys.stderr)
+    raise SystemExit(1)
+os.close(fd)
+PY
+  exec 9<>"$lock_path"
+  flock -x 9
 }
 
 # ---- stage 1: digest-safe skill/agent copies -------------------------
@@ -873,6 +918,16 @@ try:
                 and managed_name(_h.get("command", "")) == "braind-session-start.sh"
     legacy_limit = legacy and created_flag and mode == "uninstall" \
         and not legacy_pristine
+    # Upgrading an edited v1 installation must not launder it into a
+    # deletable v2 one (b55f t5-1): a v1 marker carries creation
+    # ownership into the v2 record ONLY when the pre-merge document
+    # is provably pristine shipped-legacy output. Edited legacy
+    # bytes are the user's — the upgrade records created=false, so a
+    # later revert removes the managed entry and keeps the file,
+    # exactly as a direct v1 rollback does.
+    if mode == "install" and legacy and created_flag \
+            and not legacy_pristine:
+        created_flag = False
     # Ownership for stripping (b55f t2-3): with a v2 record, ONLY the
     # exact recorded (event, command) entries of the selected stage
     # are ours — the current checkout's snippet proves nothing, and
@@ -904,6 +959,15 @@ try:
     else:
         strip_recorded = {(e["event"], e["command"]): e for e in recorded
                           if e.get("script") in add}
+        if use_recorded:
+            # With a v2 record, ownership on reinstall is ONLY the
+            # recorded (event, command) identities (b55f t5-3): a
+            # literal path match must not reach an unrecorded
+            # registration the user authored under another event.
+            # The path-shape fallback below is for first-ever and
+            # legacy merges only, and is confined to each script's
+            # own event there too.
+            strip_scripts = set()
     # Merge in place (b55f F7/t2-6): Codex trust keys carry positional
     # indices, so a managed entry is updated at its existing position
     # and a group emptied by removing OUR entry RETAINS its empty
@@ -936,7 +1000,9 @@ try:
                 cmd = h.get("command", "") if isinstance(h, dict) else ""
                 rec = strip_recorded.get((event, cmd))
                 name = managed_name(cmd) if isinstance(h, dict) else None
-                owned = rec is not None or (name is not None and name in strip_scripts)
+                owned = rec is not None or (name is not None
+                                            and name in strip_scripts
+                                            and EVENT_OF[name] == event)
                 if owned:
                     eff = (rec or {}).get("script") or name
                     if rec is not None:
@@ -946,9 +1012,18 @@ try:
                         kept.append({**h, **desired[eff][2]})
                         placed.add(eff)
                         # An in-place placement inherits group creation
-                        # only from the install-time record it replaced.
+                        # only from the install-time record it replaced
+                        # AND only while the group's base is still the
+                        # recorded one (b55f t5-2): a matcher (or any
+                        # non-hooks key) the user added to an
+                        # installer-appended group is user-authored, so
+                        # a differing base relinquishes group ownership
+                        # — the hook entry stays owned, the edited
+                        # group is preserved (as an empty slot) on
+                        # revert rather than dropped.
                         placed_group_created[eff] = bool(
-                            rec and rec.get("group_created"))
+                            rec and rec.get("group_created")
+                            and rec.get("group_base", {}) == base)
                         placed_group_base[eff] = base
                     else:
                         removed_count += 1
@@ -1248,9 +1323,10 @@ PY
   then
     say "WARNING: $CODEX_HOME/config.toml has inline [hooks] event definitions — Codex treats them as equivalent to hooks.json and fires BOTH, so hooks would run twice; remove one form"
   fi
-  local q_lifecycle q_install
+  local q_lifecycle q_install q_script
   q_lifecycle=$(printf '%q' "$ROOT/hooks/tests/test_lifecycle_hooks.sh")
   q_install=$(printf '%q' "$ROOT/install.sh")
+  q_script=$(printf '%q' "$ROOT/hooks/scripts/braind-session-start.sh")
   cat <<EOF
 $(say "hooks merged but INACTIVE until trusted — they will NOT fire yet")
   Human trust step (never done by this installer): start Codex
@@ -1267,13 +1343,15 @@ $(say "hooks merged but INACTIVE until trusted — they will NOT fire yet")
   a TOP-LEVEL response_item carries a developer message payload
   whose payload.internal_chat_message_metadata_passthrough
   content_item_kinds names hooks.additional_context at an index
-  whose CORRESPONDING payload.content text is the shipped braind
-  pointer (braind strings elsewhere in the record, a nested or
-  tool-result copy of a hook record, a probe codeword, an assistant
-  message merely mentioning the kind, an older rollout, or the
-  model's reply prove nothing):
+  whose CORRESPONDING payload.content text EQUALS EXACTLY the
+  startup pointer this checkout's shipped script emits (computed
+  live below by running that script — braind strings elsewhere in
+  the record, an unrelated sentence that merely contains its
+  phrases, a nested or tool-result copy of a hook record, a probe
+  codeword, an assistant message merely mentioning the kind, an
+  older rollout, or the model's reply prove nothing):
     bash $q_lifecycle
-    tmp=\$(mktemp -d) && [ -n "\$tmp" ] && CODEX_HOME="\$tmp" bash $q_install --hooks >/dev/null && touch "\$tmp/.braind-sentinel-marker" && sleep 1 && CODEX_HOME="\$tmp" codex exec --dangerously-bypass-hook-trust 'reply with exactly: ok' >/dev/null && python3 -c 'import glob,json,os,sys; root=os.path.join(sys.argv[1],"sessions"); mark=os.path.getmtime(os.path.join(sys.argv[1],".braind-sentinel-marker")); files=[p for p in glob.glob(root+"/**/*.jsonl",recursive=True) if os.path.getmtime(p)>=mark]; hit=lambda e: isinstance(e,dict) and e.get("type")=="response_item" and isinstance(e.get("payload"),dict) and e["payload"].get("type")=="message" and e["payload"].get("role")=="developer" and isinstance(e["payload"].get("internal_chat_message_metadata_passthrough"),dict) and isinstance(e["payload"].get("content"),list) and any(k=="hooks.additional_context" and i<len(e["payload"]["content"]) and isinstance(e["payload"]["content"][i],dict) and "registered MCP server named" in (e["payload"]["content"][i].get("text") or "") and "mcp__brains__think" in (e["payload"]["content"][i].get("text") or "") for i,k in enumerate(e["payload"]["internal_chat_message_metadata_passthrough"].get("content_item_kinds") or [])); found=any(hit(e) for p in files for line in open(p) for e in [json.loads(line)] if line.strip()); sys.exit(0 if found else 1)' "\$tmp" && echo HOOK-SENTINEL-OK # scratch CODEX_HOME only, never live
+    tmp=\$(mktemp -d) && [ -n "\$tmp" ] && CODEX_HOME="\$tmp" bash $q_install --hooks >/dev/null && touch "\$tmp/.braind-sentinel-marker" && sleep 1 && CODEX_HOME="\$tmp" codex exec --dangerously-bypass-hook-trust 'reply with exactly: ok' >/dev/null && exp=\$(printf '%s' '{"hook_event_name":"SessionStart","source":"startup"}' | bash $q_script | python3 -c 'import json,sys; print(json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"],end="")') && [ -n "\$exp" ] && python3 -c 'import glob,json,os,sys; root=os.path.join(sys.argv[1],"sessions"); mark=os.path.getmtime(os.path.join(sys.argv[1],".braind-sentinel-marker")); files=[p for p in glob.glob(root+"/**/*.jsonl",recursive=True) if os.path.getmtime(p)>=mark]; hit=lambda e: isinstance(e,dict) and e.get("type")=="response_item" and isinstance(e.get("payload"),dict) and e["payload"].get("type")=="message" and e["payload"].get("role")=="developer" and isinstance(e["payload"].get("internal_chat_message_metadata_passthrough"),dict) and isinstance(e["payload"].get("content"),list) and any(k=="hooks.additional_context" and i<len(e["payload"]["content"]) and isinstance(e["payload"]["content"][i],dict) and (e["payload"]["content"][i].get("text") or "")==sys.argv[2] for i,k in enumerate(e["payload"]["internal_chat_message_metadata_passthrough"].get("content_item_kinds") or [])); found=any(hit(e) for p in files for line in open(p) for e in [json.loads(line)] if line.strip()); sys.exit(0 if found else 1)' "\$tmp" "\$exp" && echo HOOK-SENTINEL-OK # scratch CODEX_HOME only, never live
   Negative control: run it in a SEPARATE fresh scratch home
   (a new mktemp -d, a fresh rollout) WITHOUT --hooks:
   HOOK-SENTINEL-OK must NOT print there. Never reuse the positive
@@ -1283,6 +1361,7 @@ EOF
 }
 
 if [ "$UNINSTALL" = 1 ]; then
+  acquire_home_lock
   case "$STAGE" in
     "") merge_hooks uninstall all-hooks; stage1 uninstall ;;
     1) stage1 uninstall ;;
@@ -1293,6 +1372,7 @@ if [ "$UNINSTALL" = 1 ]; then
 fi
 
 [ "$WANT_STAGE" -ge 2 ] && hooks_target_preflight
+acquire_home_lock
 stage1 install
 if [ "$WANT_STAGE" -ge 2 ]; then
   merge_hooks install "$WANT_STAGE"

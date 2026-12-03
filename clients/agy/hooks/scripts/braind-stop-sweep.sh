@@ -124,9 +124,10 @@
 #      starts with no write target and leaves no transport marker,
 #      so binding state resets at each explicit user turn and
 #      only a governing-turn ack counts; supersession is
-#      monotonic in step_index — every record's integer index
-#      must strictly increase, so a moved or replayed older ack
-#      pair can never revive its destination (7778 F1) — or a narrow explicit
+#      monotonic in step_index with COMPLETE coverage — indices
+#      must run 0,1,2,... without a gap, so a moved or replayed
+#      older ack pair, or an omitted detach pair, can never
+#      revive its destination (7778 F1, t2 F1) — or a narrow explicit
 #      user authorization (a documented "Write target: <brain>"
 #      declaration as its own line/sentence in the GOVERNING
 #      USER_EXPLICIT turn — one complete unquoted declaration:
@@ -325,14 +326,23 @@ if not lui:
     sys.exit(0)
 
 RESTRICTED = re.compile(
-    r"(do not|don'?t|never) (call|use|invoke|make|run|execute)"
+    r"(do not|don'?t|never|must not|shall not|should not|may not"
+    r"|cannot|can'?t) (call|use|invoke|make|run|execute)"
     r" (any |more |further |additional |other |anymore )*"
     r"(tools?|tool calls?)\b"
+    # Passive register of the same prohibition (7778 t2 F7):
+    # "Tools must not be used.", "Tool calls must not be made."
+    r"|tools? (must not|shall not|should not|may not|must never"
+    r"|are not to|is not to) be (used|called|invoked|run|executed)\b"
+    r"|tool calls? (must not|shall not|should not|may not|must never"
+    r"|are not to|is not to) be (made|used|called|invoked|run"
+    r"|executed)\b"
     r"|no (more |further |additional )?tool(s| calls)?\b"
     r"|without (calling|using|making|running|executing)"
     r" (any |more |further )?(tools|tool calls)\b"
     r"|tool calls? (are )?(forbidden|prohibited|not allowed|disabled)"
     r"|tools? (are )?(forbidden|prohibited|not allowed|disabled)"
+    r"|tool use (is )?(forbidden|prohibited|not allowed|disabled)"
     r"|no writes\b|read[- ]only"
     r"|(do not|don'?t|never) (write|learn|record|save|store|modify)\b"
     r"|no memory\b"
@@ -393,12 +403,38 @@ RESTRICTED = re.compile(
     r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+ "
     r"(as )?(the |a |an )?(output |response |result )?"
     r"(format|media type|content type)\b"
+    # The same assignment naming a format instead of spelling a
+    # media type (7778 t2 F7): "Use JSON as the output format."
+    # restricts exactly like "Use application/json as ...". The
+    # assigned token is read generically — the assignment
+    # structure, not a format-name list, is what restricts.
+    r"|\b(use|using|set|setting|choose|select) "
+    r"(only )?(a |an |the )?"
+    r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
+    r"[a-z][a-z0-9.+-]* (as )?(the |a |an )?"
+    r"(output |response |result )?(format|media type|content type)\b"
+    # Assigned with "in" and a named format: "The output must be
+    # in JSON format." — the in-register twin of "must be JSON".
+    r"|\b(response|output|result|answer|reply) "
+    r"(must be|should be|shall be|needs to be|has to be|is|be) "
+    r"in (a |an |the )?"
+    r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
+    r"(json|xml|yaml|csv|structured)\b"
     r"|\b(media|content)[- ]type ?[:=] ?"
     r"(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
     r"|\bin (a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+ format\b"
     r"|\b(output |response |result )?format "
     r"(must be|should be|shall be|needs to be|has to be|is|to) "
     r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
+    # Named-format twin: "Set the output format to JSON.", "The
+    # output format must be YAML." (7778 t2 F7).
+    r"|\b(output |response |result )?format "
+    r"(must be|should be|shall be|needs to be|has to be|is|to) "
+    r"(only )?(a |an |the )?"
+    r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
+    r"(json|xml|yaml|csv|structured)\b"
+    r"|\b(output |response |result )?format to "
+    r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*\b"
     r"|\b(media|content)[- ]type "
     r"(must be|should be|shall be|needs to be|has to be|is|to) "
     r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
@@ -459,9 +495,21 @@ def omit_hidden_content(text):
     tools.", and leaving "draft" in place once masked exactly
     that visible prohibition (4484 t7 F5). Nested opens of the
     hidden element's own tag nest; other tags inside it are
-    content and drop with it."""
+    content and drop with it. Comments are OPAQUE (7778 t2 F6): a
+    tag token inside "<!-- ... -->" is comment text, never a tag
+    event — counting a commented "</span>" once ended the hidden
+    scope early and put the invisible word back between "Do" and
+    "not", masking the visible prohibition; a commented opening
+    tag likewise opens nothing."""
     out, pos, skipping = [], 0, []
-    for m in _TAG_TOKEN.finditer(text):
+    for m in re.finditer(
+            r"<!--(?:.*?)-->|<!--.*\Z|" + _TAG_TOKEN.pattern,
+            text, re.S):
+        if m.group(0).startswith("<!--"):
+            if not skipping:
+                out.append(text[pos:m.end()])
+            pos = m.end()
+            continue
         name = m.group(1).lower()
         closing = m.group(0).startswith("</")
         if skipping:
@@ -821,19 +869,59 @@ if records is None:
 # an integer step_index (the observed Agy shape) and the sequence
 # must strictly increase; a repeated, backwards, missing, or
 # non-integer index makes call/result pairing unprovable.
+# Coverage must also be COMPLETE (7778 t2 F1): monotonicity alone
+# accepted 0,1,2,5 — an omitted detach pair (3,4) revived the
+# destination it had cleared. A gap is positive evidence that
+# steps which could move the binding (or state a restriction)
+# are missing, so any unexplained jump makes the whole binding
+# history indeterminate and the transcript cannot corroborate.
+# The observed transcript runs from step 0, so a first index
+# above 0 is the same gap at the head: earlier turns are missing.
 _steps = [d.get("step_index") for d in records]
-if any(type(s) is not int for s in _steps) or any(
-        b <= a for a, b in zip(_steps, _steps[1:])):
+if any(type(s) is not int for s in _steps) or _steps[0] != 0 \
+        or any(b != a + 1 for a, b in zip(_steps, _steps[1:])):
     print("uncorroborated")
     sys.exit(0)
 
 
 def user_request(content):
+    """The prompt inside the ONE outer USER_REQUEST envelope, or
+    None. The envelope is PARSED, never string-truncated (7778 t2
+    F5): a closing delimiter counts as the envelope's close only
+    when everything after it is a permitted suffix — whitespace
+    and at most one ADDITIONAL_METADATA block holding no
+    USER_REQUEST delimiter of its own. Non-greedy search once
+    stopped at a LITERAL "</USER_REQUEST>" the user was merely
+    discussing and discarded the rest of that turn, including a
+    session-wide restriction after it. Exactly one candidate
+    close may validate: none, or more than one, leaves the
+    user-content boundary uncertain and the transcript cannot
+    corroborate."""
     if not isinstance(content, str):
         return None
-    m = re.search(r"<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>",
-                  content, re.S)
-    return m.group(1) if m else None
+    m_open = re.match(r"\s*<USER_REQUEST>", content)
+    if not m_open:
+        return None
+    body_start = m_open.end()
+    suffix_re = re.compile(
+        r"\s*(?:<ADDITIONAL_METADATA>"
+        r"((?:(?!</?USER_REQUEST>).)*)</ADDITIONAL_METADATA>\s*)?\Z",
+        re.S)
+    found = []
+    for m_close in re.finditer(r"</USER_REQUEST>", content):
+        if m_close.start() < body_start:
+            continue
+        if suffix_re.match(content, m_close.end()):
+            found.append((body_start, m_close.start()))
+    if len(found) != 1:
+        return None
+    start, end = found[0]
+    body = content[start:end]
+    if body.startswith("\n"):
+        body = body[1:]
+    if body.endswith("\n"):
+        body = body[:-1]
+    return body
 
 
 explicit = []
@@ -1226,14 +1314,30 @@ def split_unquoted(text, coord_possessive=False):
                 if want in ("'", "’") and _prev.isalnum():
                     if _next.isalnum():
                         apostrophe = True
+                    elif _prev in "sS" and text[i + 1:].lstrip(
+                            " \t\r\n\x02").startswith("\x01"):
+                        # The classifying following word itself
+                        # sits in removed element content ("users’
+                        # <em>guide</em>"): the boundary cannot be
+                        # established from the kept text, so it
+                        # resolves to the possessive reading and
+                        # the quotation stays shut (7778 t2 F3).
+                        apostrophe = True
                     elif _prev in "sS":
                         # \x01 (removed element content) is
                         # transparent to this lookahead: the word
                         # that classifies the candidate may sit on
                         # either side of the mark (4484 t8 F1).
-                        nxt = text[i + 1:].lstrip(" \t\r\n\x01\x02")
+                        # Emphasis wrapping that FOLLOWING word is
+                        # transparent the same way (7778 t2 F3):
+                        # "users’ *guide*" classifies by "guide",
+                        # not by the "*" the lookahead once read as
+                        # a non-letter and took for a closing quote.
+                        nxt = text[i + 1:].lstrip(
+                            " \t\r\n\x01\x02*_~`")
                         word = nxt.split(None, 1)[0] if nxt else ""
-                        word = word.strip(".,;:!?()[]\x01\x02").lower()
+                        word = word.strip(
+                            ".,;:!?()[]\x01\x02*_~`").lower()
                         function = word in {
                             "and", "or", "but", "then", "than",
                             "is", "are", "was", "were", "be", "to",
@@ -1300,10 +1404,25 @@ def split_unquoted(text, coord_possessive=False):
         elif ch in "\n;":
             segs.append(("".join(cur), quoted))
             cur, quoted = [], False
-        elif ch in ".!?" and (i + 1 == n or text[i + 1] in " \t\n\x02"):
-            cur.append(ch)
-            segs.append(("".join(cur), quoted))
-            cur, quoted = [], False
+        elif ch in ".!?":
+            # A sentence boundary must be supported by the
+            # VISIBLE text (7778 t2 F2): tag sentinels and other
+            # zero-width marks render as nothing, so the boundary
+            # is read from the first visible character past them.
+            # Treating the sentinel itself as whitespace once
+            # ended "Write target: team.<wbr>alpha." at the first
+            # period and authorized the valid prefix "team" of a
+            # token the user never wrote.
+            _j = i + 1
+            while _j < n and text[_j] in (
+                    "\x01\x02\u200b\u200c\u200d\ufeff\u00ad"):
+                _j += 1
+            if _j == n or text[_j] in " \t\n":
+                cur.append(ch)
+                segs.append(("".join(cur), quoted))
+                cur, quoted = [], False
+            else:
+                cur.append(ch)
         else:
             cur.append(ch)
         i += 1
@@ -2427,14 +2546,35 @@ def authorized_targets(text):
             # trimming Unicode spaces here once let a
             # U+00A0-joined segment read as one (4484 t3 F2).
             seg = seg.strip(" \t\r" + TAG_GAP)
-            if not seg or quoted or "?" in seg or any(
-                    q in seg for q in "'\"‘’“”«»‹›`"):
-                continue  # a question or quoted/code example
+            if not seg or "?" in seg:
+                continue  # empty, or a question
             # A TAG_GAP may separate words the markup separated,
             # but it is not source whitespace (7778 F4): match on
             # the spaced reading, then prove below that no gap
             # stands inside the declaration keyword's own span.
             plain = seg.replace(TAG_GAP, " ")
+            if quoted or any(
+                    q in seg for q in "'\"‘’“”«»‹›`"):
+                # Quotation scope is tracked at the declaration
+                # LABEL separately from its VALUE (7778 t2 F4): a
+                # segment that opens with an unquoted label is a
+                # live declaration attempt even when a quotation
+                # in its value flags the segment quoted. Quoting
+                # one alternative ("beta or \"gamma\"") or the
+                # whole value leaves it unresolved, and an
+                # unresolved declaration supersedes every earlier
+                # destination — skipping the segment whole once
+                # left a superseded alpha (or attach) active.
+                # A label carrying a quote of its own, or reached
+                # only inside quoted text, attempts nothing: the
+                # segment cannot open with the label then (split
+                # boundaries never fall inside a quote/code span).
+                m_label = AUTHRE.match(plain)
+                if m_label and not any(
+                        q in seg[:m_label.start(1)]
+                        for q in "'\"‘’“”«»‹›`"):
+                    return None
+                continue  # a quoted/code example
             if REMOVED_CONTENT in seg:
                 # The candidate sentence is not intact in the
                 # original text: removed element content sits

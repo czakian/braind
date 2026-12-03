@@ -1413,6 +1413,25 @@ async fn reconcile_pending_writes_inner(
     live: bool,
 ) -> Result<()> {
     for (version_id, entity_id) in partition.pending_writes()? {
+        // Check the delivery receipt BEFORE any fallible
+        // cleanup for this version (64a6 turn-2 F3): a durably
+        // receipted completion is terminal, so its remaining
+        // intent/obligation cleanup is never re-attempted
+        // here — a cleanup fault (the `pending_writes` DELETE
+        // inside `finish_publish` propagates, outside its
+        // emit-error preserve path) can neither fail
+        // reconciliation nor resurrect the obligation.
+        // Versions without a receipt reconcile exactly as
+        // before, and a receipt-lookup error still propagates:
+        // it prevents the delivery state from being
+        // established at all.
+        if live
+            && partition
+                .bus()
+                .has_published_receipt(&crate::bus::source_event_id_for_version(&version_id))?
+        {
+            continue;
+        }
         match knowledge.get_version_meta(&version_id).await? {
             Some(meta) => {
                 // Published. Only newest-for-its-entity may claim the
@@ -1890,6 +1909,66 @@ mod tests {
             unresolved_published_intents(&p, &k).await.unwrap(),
             Vec::<String>::new(),
             "a delivered completion must not block closeout over a cleanup fault"
+        );
+    }
+
+    // (64a6 turn-2 F3) the same delivered state, but now the
+    // `pending_writes` DELETE is the cleanup that faults: it
+    // propagates out of `finish_publish` itself (outside the
+    // emit-error preserve path), so reconciliation used to fail
+    // before closeout ever reached its receipt check — a
+    // delivered completion blocked every closeout retry while
+    // its write-intent cleanup kept failing. The receipt must
+    // be consulted BEFORE any fallible cleanup for that
+    // version: reconciliation succeeds, the intent may stand,
+    // and the version owes nothing.
+    #[tokio::test]
+    async fn delivered_completion_terminal_despite_pending_write_cleanup_fault() {
+        use crate::bus::source_event_id_for_version;
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        {
+            let conn = p.conn();
+            conn.execute_batch(
+                "CREATE TRIGGER kill_marker_delete BEFORE DELETE ON pending_emissions \
+                 BEGIN SELECT RAISE(ABORT, 'marker cleanup fault'); END;",
+            )
+            .unwrap();
+        }
+        publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1, "the outbox row landed: {rows:?}");
+        let sid = source_event_id_for_version("v1");
+        assert!(p
+            .bus()
+            .mark_published(&sid, &source_event_id_for_version("delivery-v1"))
+            .unwrap());
+        assert_eq!(p.bus().outbox_backlog().unwrap().0, 0);
+        // Clear the marker fault; fault the write-intent cleanup
+        // instead — the remaining fallible cleanup for v1.
+        {
+            let conn = p.conn();
+            conn.execute_batch(
+                "DROP TRIGGER kill_marker_delete; \
+                 CREATE TRIGGER kill_intent_delete BEFORE DELETE ON pending_writes \
+                 BEGIN SELECT RAISE(ABORT, 'intent cleanup fault'); END;",
+            )
+            .unwrap();
+        }
+        reconcile_pending_writes(&p, &k)
+            .await
+            .expect("a receipted completion reconciles past its cleanup fault");
+        assert_eq!(
+            p.pending_writes().unwrap().len(),
+            1,
+            "the cleanup fault still holds the intent"
+        );
+        assert_eq!(
+            unresolved_published_intents(&p, &k).await.unwrap(),
+            Vec::<String>::new(),
+            "the cleanup fault never resurrects the delivered obligation"
         );
     }
 

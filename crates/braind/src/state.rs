@@ -82,21 +82,52 @@ async fn run_after_classify_pause(brain: &BrainName) {
 struct DiskPartition {
     kind: Option<PartitionKind>,
     identity: Option<String>,
+    identity_error: Option<String>,
     open_error: Option<String>,
     broken_kind: Option<String>,
 }
 
 impl DiskPartition {
     /// The refusal this classification imposes on a delete, if
-    /// any: broken kind keys, or a proven bundle/space whose
-    /// partition cannot be opened for its closeout gate. A
-    /// proven-plain partition (even under an open failure) and
-    /// a foreign file impose none.
+    /// any. Deletion requires POSITIVE proof from successful
+    /// reads (64a6 turn-2 F1/F2): a proven kind AND a bound
+    /// file identity. Broken kind keys, an indeterminate kind
+    /// (the open failed and the read-only manifest lookup
+    /// returned nothing — two failed reads never compose into
+    /// authorization), an unreadable identity, or a proven
+    /// bundle/space that cannot be opened for its closeout
+    /// gate all refuse. Only a positively classified
+    /// partition — proven plain included, even under an open
+    /// failure — imposes none.
     fn refusal(&self, name: &BrainName) -> Option<StoreError> {
         if let Some(broken) = &self.broken_kind {
             return Some(StoreError::CloseoutRefused {
                 brain: name.to_string(),
                 detail: format!("partition kind cannot be established: {broken}"),
+            });
+        }
+        if self.kind.is_none() {
+            return Some(StoreError::CloseoutRefused {
+                brain: name.to_string(),
+                detail: format!(
+                    "partition kind cannot be established: open failed ({}) and \
+                     the read-only manifest lookup returned no kind",
+                    self.open_error.as_deref().unwrap_or("unknown")
+                ),
+            });
+        }
+        if let Some(err) = &self.identity_error {
+            return Some(StoreError::CloseoutRefused {
+                brain: name.to_string(),
+                detail: format!("partition identity cannot be established: {err}"),
+            });
+        }
+        if self.identity.is_none() {
+            return Some(StoreError::CloseoutRefused {
+                brain: name.to_string(),
+                detail: "partition identity cannot be established: no readable \
+                         bus_source_id or legacy created_at identity"
+                    .into(),
             });
         }
         if let (Some(err), Some(kind)) = (&self.open_error, &self.kind) {
@@ -115,15 +146,18 @@ impl DiskPartition {
 
     /// Whether `other` still describes the SAME partition file
     /// this classification was taken from: same proven kind,
-    /// and no identity change where an identity was bound.
+    /// and the SAME bound identity. A missing initial identity
+    /// matches nothing (64a6 turn-2 F2) — absence on either
+    /// side is never a match, so a same-kind replacement can
+    /// never be unlinked by a delete issued against its
+    /// predecessor.
     fn same_partition(&self, other: &DiskPartition) -> bool {
         if self.kind != other.kind {
             return false;
         }
         match (&self.identity, &other.identity) {
             (Some(a), Some(b)) => a == b,
-            (Some(_), None) => false,
-            _ => true,
+            _ => false,
         }
     }
 }
@@ -915,9 +949,11 @@ impl AppState {
     /// directory itself is removed only once it is empty.
     /// The on-disk space/bundle kind of `name` (D3 gate input),
     /// read through a plain partition open like the catalog scan.
-    /// `None` = no manifest evidence at all (a foreign file at
-    /// the partition path): such a file deletes exactly as it
-    /// did before D3, when delete never opened anything.
+    /// No manifest evidence at all (a foreign file at the
+    /// partition path, or a file neither read can read) leaves
+    /// the kind indeterminate, and an indeterminate kind
+    /// REFUSES the delete (64a6 turn-2 F1): only a positively
+    /// classified partition may be unlinked.
     ///
     /// A failed partition OPEN never degrades to `None` when
     /// the kind keys are still readable (64a6 F1): the open can
@@ -937,38 +973,58 @@ impl AppState {
     fn classify_partition_on_disk(&self, name: &BrainName) -> DiskPartition {
         let dir = self.home.brain_dir(name);
         match Partition::open_in(&self.home.brains_dir(), &dir) {
-            Ok(p) => match p.partition_kind() {
-                Ok(kind) => DiskPartition {
-                    kind: Some(kind),
-                    identity: p.bus_source_id().ok(),
-                    open_error: None,
-                    broken_kind: None,
-                },
-                Err(e) => DiskPartition {
-                    kind: None,
-                    identity: p.bus_source_id().ok(),
-                    open_error: None,
-                    broken_kind: Some(e.to_string()),
-                },
-            },
+            Ok(p) => {
+                // Identity-read errors are PRESERVED, never
+                // discarded into an unbound classification
+                // (64a6 turn-2 F2): a BLOB `bus_source_id`
+                // leaves the kind readable but the identity
+                // undecodable, and that classification must
+                // refuse rather than match any replacement.
+                let (identity, identity_error) = match p.bus_source_id() {
+                    Ok(id) => (Some(id), None),
+                    Err(e) => (None, Some(e.to_string())),
+                };
+                match p.partition_kind() {
+                    Ok(kind) => DiskPartition {
+                        kind: Some(kind),
+                        identity,
+                        identity_error,
+                        open_error: None,
+                        broken_kind: None,
+                    },
+                    Err(e) => DiskPartition {
+                        kind: None,
+                        identity,
+                        identity_error,
+                        open_error: None,
+                        broken_kind: Some(e.to_string()),
+                    },
+                }
+            }
             Err(e) => {
                 let open_error = Some(e.to_string());
                 match brain_store::bus::read_only_partition_kind(&dir.join(STATE_DB)) {
                     Some((Ok(kind), identity)) => DiskPartition {
                         kind: Some(kind),
                         identity,
+                        identity_error: None,
                         open_error,
                         broken_kind: None,
                     },
                     Some((Err(broken), identity)) => DiskPartition {
                         kind: None,
                         identity,
+                        identity_error: None,
                         open_error,
                         broken_kind: Some(broken),
                     },
+                    // Both reads failed: kind and identity stay
+                    // unbound and `refusal()` refuses the
+                    // delete as indeterminate (64a6 turn-2 F1).
                     None => DiskPartition {
                         kind: None,
                         identity: None,
+                        identity_error: None,
                         open_error,
                         broken_kind: None,
                     },
@@ -1133,8 +1189,10 @@ impl AppState {
         // D3 closeout gate, decision half — INSIDE the delete
         // protocol and BEFORE any registry retained-row clearing,
         // so a refusal leaves sessions byte-identical and the
-        // bundle intact. Plain (and kind-unreadable) partitions
-        // skip both arms and delete exactly as before.
+        // bundle intact. Proven-plain partitions skip both
+        // arms and delete exactly as before (a kind that could
+        // not be established refused above and never reaches
+        // this point).
         match &kind {
             Some(PartitionKind::Bundle { .. }) => {
                 let (bundle, space_brain) = bundle_handles
@@ -3452,6 +3510,106 @@ mod tests {
         );
     }
 
+    // (64a6 turn-2 F1) BOTH reads fail: the full open cannot
+    // read the file and the read-only manifest lookup cannot
+    // either (the SQLite header is unreadable for the whole
+    // delete, across both classifications). Two failed reads
+    // must never compose into deletion authorization — the
+    // delete refuses as indeterminate, and once the header is
+    // restored the bundle's unpublished completion is still
+    // there. Before the fix, kind=None/identity=None passed
+    // refusal() and same_partition() and reached the unlink.
+    #[tokio::test]
+    async fn d3_two_failed_reads_never_authorize_delete() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let home = tempfile::tempdir().unwrap();
+        let bundle_db = home.path().join("brains/plan/run/state.sqlite");
+        let bundle;
+        {
+            let st = open_state(home.path());
+            let (_space, b) = d3_space_and_bundle(&st).await;
+            bundle = b;
+            let bh = st.brain(&bundle).await.unwrap();
+            bh.partition
+                .ledger()
+                .add(
+                    &brain_store::NewItem {
+                        item_type: "task".into(),
+                        title: "emitter".into(),
+                        emit: Some(brain_store::OutboxEmit::new(
+                            d3_ulid("d3-two-failed-reads-1"),
+                            "team",
+                            brain_store::EventClass::Chat,
+                            "queued chat",
+                        )),
+                        ..Default::default()
+                    },
+                    "tester",
+                )
+                .unwrap();
+            assert_eq!(bh.partition.bus().outbox_backlog().unwrap().0, 1);
+            // The bundle goes cold: the whole AppState drops.
+        }
+        // Make the main file self-contained, then make it
+        // unreadable AS SQLITE for the duration of the delete.
+        {
+            let conn = rusqlite::Connection::open(&bundle_db).unwrap();
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap();
+            conn.query_row("PRAGMA journal_mode = DELETE", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap();
+        }
+        let saved_header: Vec<u8> = {
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&bundle_db)
+                .unwrap();
+            let mut hdr = vec![0u8; 100];
+            f.read_exact(&mut hdr).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(b"unreadable for this delete, not sqlite")
+                .unwrap();
+            hdr
+        };
+
+        let st = open_state(home.path());
+        let err = st.delete_brain(&bundle).await.unwrap_err().to_string();
+        assert!(
+            err.contains("cannot be established"),
+            "two failed reads refuse as indeterminate: {err}"
+        );
+        assert!(
+            bundle_db.is_file(),
+            "state.sqlite survives both failed reads"
+        );
+        // Restore the header: the unpublished completion survived.
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&bundle_db)
+                .unwrap();
+            f.write_all(&saved_header).unwrap();
+        }
+        let conn = rusqlite::Connection::open_with_flags(
+            &bundle_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let unpublished: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bus_outbox WHERE published_event_id IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unpublished, 1, "the unpublished completion survives");
+    }
+
     // (64a6 turn-1 F2) a delete paused after classifying a PLAIN
     // partition must not unlink a REPLACEMENT created under the
     // same name while it paused: a second delete retires the
@@ -3522,6 +3680,72 @@ mod tests {
             1,
             "the replacement bundle's unpublished completion survives"
         );
+    }
+
+    // (64a6 turn-2 F2) the SAME-KIND replacement: the original
+    // is a plain partition whose `bus_source_id` is stored as
+    // a BLOB — the kind still reads plain and manifest
+    // validation passes, but the identity cannot be decoded
+    // as text, so the initial classification binds NO
+    // identity. A delete paused there must never resume onto
+    // a plain REPLACEMENT created under the same name: a
+    // missing initial identity matches nothing.
+    #[tokio::test]
+    async fn d3_missing_identity_never_matches_same_kind_replacement() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        // A brain name no parallel test uses (pause map keying).
+        let name = BrainName::parse("stale64a6t2/run").unwrap();
+        st.create_brain(&name, "plain first").await.unwrap();
+        let db = home.path().join("brains/stale64a6t2/run/state.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE manifest SET value = CAST(value AS BLOB) \
+                 WHERE key = 'bus_source_id'",
+                [],
+            )
+            .unwrap();
+            let ty: String = conn
+                .query_row(
+                    "SELECT typeof(value) FROM manifest WHERE key = 'bus_source_id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(ty, "blob", "setup: the identity really is a BLOB");
+        }
+
+        let (paused_rx, resume_tx) = install_after_classify_pause("stale64a6t2/run");
+        let st2 = st.clone();
+        let name2 = name.clone();
+        let first_delete = tokio::spawn(async move { st2.delete_brain(&name2).await });
+        paused_rx
+            .await
+            .expect("first delete paused after classifying");
+
+        // Retire the original (with its identity readable
+        // again, so THIS delete is fully proven) and create a
+        // plain replacement under the same name.
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE manifest SET value = CAST(value AS TEXT) \
+                 WHERE key = 'bus_source_id'",
+                [],
+            )
+            .unwrap();
+        }
+        st.delete_brain(&name).await.unwrap();
+        st.create_brain(&name, "plain replacement").await.unwrap();
+
+        let _ = resume_tx.send(());
+        let first = first_delete.await.unwrap();
+        assert!(
+            first.is_err(),
+            "a delete with no bound identity must refuse, got {first:?}"
+        );
+        assert!(db.is_file(), "the same-kind replacement survives");
     }
 
     // (d) A space refuses while a bundle names it; after that

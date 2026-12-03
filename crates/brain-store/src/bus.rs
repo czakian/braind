@@ -2271,17 +2271,171 @@ fn write_ack_rows(
 /// window, bounded by the wall clock so a future source time
 /// can never become a future admission; a LIVE append is
 /// admitted at the wall clock sampled inside the append
-/// transaction (production — `None`, never settled against
-/// stored stamps), or at a caller-supplied sample (`Some` —
-/// tests and other injectable-clock callers), whose stamp may
-/// settle up to an already-committed admission within
-/// busy_timeout-scale jitter ahead of it. On every path the
-/// rate windows start at the append's own clock, never at a
-/// settled future stamp: a future admission frees nothing
-/// before its time.
+/// transaction (production — `None`), or at a
+/// caller-supplied sample (`Some` — tests and other
+/// injectable-clock callers), under the partition's single
+/// monotonic admission clock (`LiveAdmissionClock`): stamps
+/// never settle against stored future stamps, but genuinely
+/// committed live admissions ahead of the sample still spend
+/// capacity. On every path the stored rate windows run on
+/// the append's own clock: a future admission counts only in
+/// its own window and frees nothing before its time.
 enum AdmissionClock {
     Historical(DateTime<Utc>),
     Live(Option<DateTime<Utc>>),
+}
+
+/// One LIVE admission genuinely committed through
+/// [`Bus::append_inner`] in this process (64a6 turn-2 F4):
+/// its stored stamp, and where it sits on the partition's
+/// monotonic virtual admission timeline.
+struct TrackedAdmission {
+    stamp: DateTime<Utc>,
+    virtual_at: DateTime<Utc>,
+}
+
+/// The per-partition monotonic live-admission clock. The
+/// virtual timeline only moves forward: it advances by the
+/// forward movement of successive live samples (and, on the
+/// production clock, by real elapsed time when the wall
+/// sample moved backward), and is pulled up to a sample
+/// that is ahead of it. A backward wall step of ANY size
+/// therefore never moves it back, and a genuinely committed
+/// admission ages on this timeline — never on the distance
+/// between its stored wall stamp and a later wall sample.
+struct LiveAdmissionClock {
+    last_sample: DateTime<Utc>,
+    virtual_now: DateTime<Utc>,
+    last_instant: std::time::Instant,
+    admissions: Vec<TrackedAdmission>,
+}
+
+/// Genuinely recent live admissions, per partition file
+/// (directory + file-bound source identity). This is the
+/// ONLY source of "a stored stamp ahead of the current
+/// sample still spends capacity": a pre-existing future
+/// row (seeded, poisoned, or stamped by an older build)
+/// was never committed through this process's live path,
+/// so it is not tracked here and simply defers to its own
+/// window. The daemon is the single writer process on the
+/// host, so process-lifetime tracking covers every genuine
+/// live admission; across a restart, a prior process's
+/// stamps are ordinary stored rows counted in their own
+/// windows.
+static LIVE_ADMISSION_CLOCKS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, LiveAdmissionClock>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// What one live append needs from the monotonic clock: the
+/// virtual "now" its admission will be recorded at, the
+/// tracked admissions ahead of its sample still spending
+/// burst / sustained capacity, and the newest tracked stamp
+/// (admission stamps stay monotonic in commit order).
+struct LiveClockSnapshot {
+    key: String,
+    virtual_now: DateTime<Utc>,
+    burst_extra: i64,
+    sustained_extra: i64,
+    newest_tracked: Option<DateTime<Utc>>,
+}
+
+/// The live-clock registry key for one partition file: its
+/// directory plus its file-bound `bus_source_id` (legacy:
+/// `created_at`), read inside the append transaction.
+fn live_admission_key(tx: &Connection, dir: &std::path::Path) -> String {
+    let get = |key: &str| -> Option<String> {
+        tx.query_row(
+            "SELECT value FROM manifest WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .filter(|s: &String| !s.is_empty())
+    };
+    let source = get("bus_source_id")
+        .or_else(|| get("created_at"))
+        .unwrap_or_default();
+    format!("{}|{source}", dir.display())
+}
+
+/// Advance the partition's monotonic clock to this live
+/// sample and snapshot the tracked admissions ahead of it.
+/// `injected` samples define their own timeline (tests):
+/// only their forward movement ages tracked admissions.
+/// Production samples also age by real elapsed time, so a
+/// backward wall step followed by real passage still
+/// expires a tracked admission on schedule.
+fn advance_live_admission_clock(
+    key: String,
+    sample: DateTime<Utc>,
+    injected: bool,
+) -> LiveClockSnapshot {
+    let mut clocks = LIVE_ADMISSION_CLOCKS.lock().unwrap();
+    let instant = std::time::Instant::now();
+    let clock = clocks
+        .entry(key.clone())
+        .or_insert_with(|| LiveAdmissionClock {
+            last_sample: sample,
+            virtual_now: sample,
+            last_instant: instant,
+            admissions: Vec::new(),
+        });
+    if clock.last_sample != sample || !clock.admissions.is_empty() {
+        let forward = sample.signed_duration_since(clock.last_sample);
+        let forward = if forward > chrono::Duration::zero() {
+            forward
+        } else {
+            chrono::Duration::zero()
+        };
+        let elapsed = if injected {
+            forward
+        } else {
+            let real = chrono::Duration::microseconds(
+                instant
+                    .saturating_duration_since(clock.last_instant)
+                    .as_micros() as i64,
+            );
+            forward.max(real)
+        };
+        clock.virtual_now = (clock.virtual_now + elapsed).max(sample);
+        clock.last_sample = sample;
+        clock.last_instant = instant;
+        let cutoff = clock.virtual_now - chrono::Duration::seconds(600);
+        clock.admissions.retain(|a| a.virtual_at > cutoff);
+    }
+    let burst_cutoff = clock.virtual_now - chrono::Duration::seconds(60);
+    let sustained_cutoff = clock.virtual_now - chrono::Duration::seconds(600);
+    let burst_extra = clock
+        .admissions
+        .iter()
+        .filter(|a| a.stamp > sample && a.virtual_at > burst_cutoff)
+        .count() as i64;
+    let sustained_extra = clock
+        .admissions
+        .iter()
+        .filter(|a| a.stamp > sample && a.virtual_at > sustained_cutoff)
+        .count() as i64;
+    LiveClockSnapshot {
+        key,
+        virtual_now: clock.virtual_now,
+        burst_extra,
+        sustained_extra,
+        newest_tracked: clock.admissions.iter().map(|a| a.stamp).max(),
+    }
+}
+
+/// Record one live admission that has COMMITTED, so the
+/// next live append charges it even if the wall clock has
+/// since stepped behind its stamp.
+fn record_live_admission(key: &str, stamp: DateTime<Utc>, virtual_at: DateTime<Utc>) {
+    let mut clocks = LIVE_ADMISSION_CLOCKS.lock().unwrap();
+    if let Some(clock) = clocks.get_mut(key) {
+        clock
+            .admissions
+            .push(TrackedAdmission { stamp, virtual_at });
+    }
 }
 
 /// The exact-plane event log of one partition, borrowing the
@@ -2330,12 +2484,15 @@ impl Bus<'_> {
     /// admission clock (9605 turn-7 F2, turn-8 F2): the wall
     /// clock is sampled INSIDE the append transaction, under
     /// the write lock SQLite serializes with. The windows run
-    /// on that sample with the SAME bounded settle as the
-    /// injected clock (64a6 F5): a committed admission within
-    /// the 5s horizon ahead of the sample — the shape a genuine
-    /// delivery takes after a backward wall-clock step — is
-    /// counted, so its burst slot is never re-spent; anything
-    /// further ahead advances nothing and frees nothing early.
+    /// on that sample under the SAME single monotonic rule as
+    /// the injected clock (64a6 turn-2 F4): a genuinely
+    /// committed live admission ahead of the sample — the
+    /// shape a genuine delivery takes after a backward
+    /// wall-clock step of any size — is counted from the
+    /// partition's monotonic admission clock, so its burst
+    /// slot is never re-spent; a stored future stamp that no
+    /// live append in this process committed advances nothing,
+    /// stalls nothing, and frees nothing early.
     /// Production callers use
     /// this form; the injectable sample lives on
     /// [`Bus::append_with_caps`].
@@ -2351,28 +2508,23 @@ impl Bus<'_> {
     /// instead of sleeping. An injected sample may still have
     /// been taken before this append's transaction (or a wall
     /// clock may step back between serialized transactions),
-    /// so the EFFECTIVE admission time is settled inside the
-    /// transaction (9605 turn-4 F2, bounded turn-7 F2): never
-    /// earlier than the newest committed admission within
-    /// busy_timeout-scale jitter (5s) ahead of `now` — the
-    /// bound applied IN the settle query, so a far-future
-    /// outlier can never shadow that concurrent stamp — and
-    /// never advanced by anything further ahead: historical
-    /// and legacy source timestamps and future admission
-    /// stamps alike count only in their own windows, so one
-    /// future-dated row can never stall delivery until wall
-    /// time catches up with it. SQLite serializes the inserts;
-    /// without the settle, an earlier-sampled writer committing
-    /// second would assess its `<= now` window without the row
-    /// that beat it, and both would spend the last burst slot.
-    /// The settled time stamps `admitted_at`, timestamps an
-    /// event that carries no `created_at`, and ends the rate
-    /// windows, so admission stamps are monotonic in commit
-    /// order and a just-committed row is visible to the check —
-    /// but the windows START at `now`, never at the settled
-    /// time (9605 turn-8 F2): a stamp ahead of `now` can only
-    /// add counted admissions, never push genuine ones off the
-    /// trailing edge and free their burst capacity early.
+    /// so genuinely committed live admissions are tracked on
+    /// the partition's monotonic admission clock inside the
+    /// transaction (64a6 turn-2 F4): a tracked admission ahead
+    /// of `now` — a reversed sample, or a backward step of any
+    /// size — still spends its capacity until it ages off that
+    /// timeline, and the new stamp is never earlier than the
+    /// newest tracked stamp, so admission stamps are monotonic
+    /// in commit order. Stored future stamps no live append in
+    /// this process committed (historical and legacy rows,
+    /// poisoned stamps) are never tracked and never adopted:
+    /// they count only in their own windows when the sample
+    /// reaches them, so one future-dated row can never stall
+    /// delivery, shadow a tracked concurrent admission, push
+    /// genuine admissions off the trailing edge, or free their
+    /// capacity early. The stored windows run on `now` itself;
+    /// tracked admissions ahead of it are added from the
+    /// monotonic clock's snapshot.
     /// The rate check runs INSIDE the append transaction, after
     /// idempotency resolves (a duplicate re-append returns the
     /// original even at capacity — a crash retry is not new traffic
@@ -2527,93 +2679,56 @@ impl Bus<'_> {
         // Settle the effective admission time INSIDE this immediate
         // transaction (9605 turn-4 F2), after idempotency resolved
         // (a duplicate never reaches the clock). The wall clock is
-        // sampled HERE, with the write transaction held (9605
-        // turn-5 F1, turn-7 F2): it bounds a historical append's
-        // admission (a future SOURCE time stays the row's
-        // created_at but can never become a future admission
-        // stamp) and supplies the production live clock
-        // ([`Bus::append_with_caps_now`] passes no sample, so a
-        // caller's pre-transaction `Utc::now()` can never be
-        // overtaken by a later-sampled writer committing first).
+        // sampled HERE, with the write transaction held: it bounds
+        // a historical append's admission (a future SOURCE time
+        // stays the row's created_at but can never become a future
+        // admission stamp) and supplies the production live clock.
         //
-        // The settle exists for jitter-scale reversal against
-        // a live sample — an injectable clock sampled before
-        // its transaction, or a production wall reading taken
-        // after a backward clock step (64a6 F5): raising the
-        // effective time to the newest committed admission JUST
-        // ahead of the sample makes that row visible to this
-        // append's check and keeps stored stamps monotonic in
-        // commit order. "Just ahead" is bounded by the
-        // partition's 5-second busy_timeout — the longest a
-        // writer can wait to enter its transaction after
-        // sampling. A committed stamp further ahead than that is
-        // not a concurrent writer; it is a FUTURE admission (an
-        // older build's clock, a poisoned stamp), and future
-        // admissions never advance this append's clock: they
-        // count only in their OWN windows when the live clock
-        // reaches them, so a stamp five minutes — or a day —
-        // ahead cannot stall a healthy retry. The bound lives
-        // IN the settle query (9605 turn-7 F2), never as a
-        // discard after a global MAX: a far-future outlier must
-        // not shadow the concurrent stamp just ahead of the
-        // base, or the reversed pair spends the last burst slot
-        // twice. The settle reads `admitted_at` only — a pre-v9
-        // row's `created_at` is a source timestamp, and source
-        // timestamps never advance the live clock.
-        //
-        // The production clock (`Live(None)`) settles by the
-        // same bounded rule (64a6 F5, superseding turn-8's
-        // no-settle production path): its sample is taken HERE,
-        // inside the serialized transaction, so no caller sample
-        // can be reversed against it — but the WALL clock itself
-        // can step backward between transactions, and that is
-        // the same reversal shape, so both live clocks raise
-        // their window END to a committed admission within the
-        // horizon ahead of the sample. On either path the settle
-        // may raise only the window's END (visibility + stamp);
-        // the window's START
-        // stays anchored at the caller's sample — `window_anchor`
-        // below — never at the settled time. Sliding both bounds
-        // to a stamp four seconds ahead used to drop genuine
-        // admissions off the trailing edge and free burst
-        // capacity before its time: a future stamp frees nothing
-        // early, on either clock.
-        const SETTLE_HORIZON_SECS: i64 = 5;
+        // The live rule is a single monotonic clock per partition
+        // (64a6 turn-2 F4, superseding the five-second settle
+        // horizon): genuinely committed live admissions are
+        // tracked on a virtual timeline that never moves backward
+        // (see `LiveAdmissionClock`). A tracked admission ahead of
+        // this append's sample — the shape of a reversed sample
+        // or a backward wall step of ANY size — still spends its
+        // capacity until it ages off that timeline, and the new
+        // stamp is no earlier than the newest tracked stamp, so
+        // stamps stay monotonic in commit order. A stored future
+        // stamp that was never committed through this process's
+        // live path is NOT tracked: timestamp proximity cannot
+        // tell it apart from a just-committed admission, so no
+        // horizon may count it — it defers, counting only in its
+        // own window when the sample reaches it, and it never
+        // advances this append's clock, stalls a healthy retry,
+        // or frees genuine capacity early.
         let wall_now = Utc::now();
+        // Tracked genuinely-committed live admissions ahead of
+        // this append's sample (64a6 turn-2 F4), and the
+        // recording handle for THIS admission once it commits.
+        let mut tracked_burst_extra: i64 = 0;
+        let mut tracked_sustained_extra: i64 = 0;
+        let mut live_track: Option<(String, DateTime<Utc>)> = None;
         let (effective_now, window_anchor) = match clock {
             AdmissionClock::Historical(source) => {
                 let t = source.min(wall_now);
                 (t, t)
             }
             AdmissionClock::Live(sample) => {
-                // ONE live-clock semantics (64a6 F5): the
+                // ONE monotonic live-clock rule for the
                 // production sample (taken here, in-transaction)
-                // and an injected sample settle identically. A
-                // wall clock can step BACK between serialized
-                // transactions, so a genuine admission committed
-                // just before the step sits a second or few AHEAD
-                // of the next sample; without the settle on the
-                // production path that row fell outside the
-                // `<= now` window and its burst slot was spent
-                // twice, while the injected path counted it.
+                // and an injected sample alike: advance the
+                // partition's virtual admission timeline, count
+                // TRACKED genuine admissions ahead of the sample
+                // on that timeline, and stamp no earlier than
+                // the newest tracked admission. No stored future
+                // stamp — however near — is ever adopted here.
                 let base = sample.unwrap_or(wall_now);
-                let horizon = base + chrono::Duration::seconds(SETTLE_HORIZON_SECS);
-                let committed: Option<String> = tx.query_row(
-                    "SELECT MAX(admitted_at) FROM ( \
-                         SELECT admitted_at FROM bus_events \
-                         WHERE admitted_at > ?1 AND admitted_at <= ?2 \
-                         UNION ALL SELECT admitted_at FROM bus_events_archive \
-                         WHERE admitted_at > ?1 AND admitted_at <= ?2)",
-                    params![base.to_rfc3339(), horizon.to_rfc3339()],
-                    |r| r.get(0),
-                )?;
-                let effective = match committed
-                    .as_deref()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                {
-                    Some(t) => t.with_timezone(&Utc),
-                    _ => base,
-                };
+                let key = live_admission_key(&tx, self.p.dir());
+                let snap = advance_live_admission_clock(key, base, sample.is_some());
+                tracked_burst_extra = snap.burst_extra;
+                tracked_sustained_extra = snap.sustained_extra;
+                let effective = base.max(snap.newest_tracked.unwrap_or(base));
+                live_track = Some((snap.key, snap.virtual_now));
                 (effective, base)
             }
         };
@@ -2625,16 +2740,15 @@ impl Bus<'_> {
         // hand back ingest budget. The counted instant is the row's
         // ADMISSION time (9605 turn-3 F3): `admitted_at` as stamped
         // in its own append transaction, falling back to `created_at`
-        // only for pre-v9 rows that never recorded one. The windows
-        // end at the settled effective admission time, the same
-        // clock this append is stamped with — but they START at
-        // the window anchor (the caller's own sample, or the
-        // in-transaction wall reading), never at the settled
-        // time: raising the end only ever ADDS counted admissions,
-        // so a stamp ahead of the anchor can make a concurrent
-        // row visible but can never push genuine admissions off
-        // the trailing edge and free their capacity early
-        // (9605 turn-8 F2).
+        // only for pre-v9 rows that never recorded one. The stored
+        // windows run (anchor - window, anchor] on the sample
+        // itself: a stored stamp ahead of the anchor is simply not
+        // in them yet. Genuinely committed live admissions ahead
+        // of the anchor are counted separately from the monotonic
+        // clock's snapshot (below), never by raising the stored
+        // window's end — that is what keeps a future stamp from
+        // pushing genuine admissions off the trailing edge or
+        // freeing their capacity early.
         {
             let in_window = |since: DateTime<Utc>| -> Result<i64> {
                 Ok(tx.query_row(
@@ -2644,12 +2758,21 @@ impl Bus<'_> {
                           + (SELECT COUNT(*) FROM bus_events_archive \
                              WHERE COALESCE(admitted_at, created_at) > ?1 \
                                AND COALESCE(admitted_at, created_at) <= ?2)",
-                    params![since.to_rfc3339(), effective_now.to_rfc3339()],
+                    params![since.to_rfc3339(), window_anchor.to_rfc3339()],
                     |r| r.get(0),
                 )?)
             };
-            let in_last_minute = in_window(window_anchor - chrono::Duration::seconds(60))?;
-            let in_last_ten_minutes = in_window(window_anchor - chrono::Duration::seconds(600))?;
+            // Stored rows count in the sample's own windows
+            // (a future stored stamp is excluded by the
+            // `<= anchor` end and defers to its own window);
+            // genuinely committed live admissions ahead of the
+            // sample — visible only through the monotonic
+            // clock — are added on top, so no clock step of
+            // any size or direction re-spends their capacity.
+            let in_last_minute =
+                in_window(window_anchor - chrono::Duration::seconds(60))? + tracked_burst_extra;
+            let in_last_ten_minutes = in_window(window_anchor - chrono::Duration::seconds(600))?
+                + tracked_sustained_extra;
             let sustained_max = caps.rate_per_min.saturating_mul(10);
             if in_last_minute >= caps.burst as i64 || in_last_ten_minutes >= sustained_max as i64 {
                 return Err(StoreError::BusRateLimited {
@@ -2702,6 +2825,11 @@ impl Bus<'_> {
         let ev = get_from(&tx, "bus_events", &event_id)?
             .expect("the row just inserted is readable in its own transaction");
         tx.commit()?;
+        // Only a committed live admission is tracked: a
+        // refused or rolled-back append spends nothing.
+        if let Some((key, virtual_at)) = &live_track {
+            record_live_admission(key, effective_now, *virtual_at);
+        }
         Ok(ev)
     }
 
@@ -8475,13 +8603,18 @@ mod tests {
         assert_eq!(p2.bus().count().unwrap(), 3, "the refusal wrote nothing");
     }
 
-    // (64a6 turn-1 F5) ONE live admission-clock semantics: with
-    // burst=1 and ONLY a stored admission four seconds ahead of
-    // the append's clock, the injected-clock path and the
-    // production in-transaction wall clock must decide the same
-    // way. The row four seconds ahead is inside the bounded
-    // settle horizon, so it is a committed admission this append
-    // can see: both clocks count it and refuse.
+    // (64a6 turn-1 F5, corrected turn-2 F4) ONE live
+    // admission-clock semantics: with burst=1 and ONLY a
+    // stored admission four seconds ahead of the append's
+    // clock — seeded directly, never committed through this
+    // process's live path — the injected-clock path and the
+    // production in-transaction wall clock must decide the
+    // same way: both DEFER the future row to its own window
+    // and admit the live delivery now. (Turn-1 expected both
+    // to refuse under the five-second horizon; turn-2 showed
+    // timestamp proximity cannot tell this row from a
+    // just-committed admission, and the two cases require
+    // different decisions — see the turn-2 tests below.)
     #[test]
     fn live_clocks_agree_on_four_second_future_admission() {
         let caps = BusCaps {
@@ -8503,41 +8636,40 @@ mod tests {
         let t0 = e4_t0();
         let (_d, p) = partition();
         seed_one(&p, t0 + chrono::Duration::seconds(4));
-        let next = NewEvent::new(e4_id(212), EventClass::Completion, "second spend");
-        let err = p.bus().append_with_caps(&next, &caps, t0).unwrap_err();
-        assert!(
-            matches!(err, StoreError::BusRateLimited { .. }),
-            "injected clock must count the +4s admission: {err}"
-        );
-        assert_eq!(p.bus().count().unwrap(), 1, "the refusal wrote nothing");
+        p.bus()
+            .append_with_caps(
+                &NewEvent::new(e4_id(212), EventClass::Completion, "live now"),
+                &caps,
+                t0,
+            )
+            .expect("injected clock defers the isolated +4s row");
+        assert_eq!(p.bus().count().unwrap(), 2);
 
         // Production clock: stored admission four seconds ahead of
         // the wall clock the transaction is about to sample.
         let (_d2, p2) = partition();
         seed_one(&p2, Utc::now() + chrono::Duration::seconds(4));
-        let err = p2
-            .bus()
+        p2.bus()
             .append_with_caps_now(
                 &NewEvent::new(e4_id(212), EventClass::Completion, "x"),
                 &caps,
             )
-            .unwrap_err();
-        assert!(
-            matches!(err, StoreError::BusRateLimited { .. }),
-            "production clock must decide the +4s row identically: {err}"
-        );
-        assert_eq!(p2.bus().count().unwrap(), 1, "the refusal wrote nothing");
+            .expect("production clock decides the +4s row identically");
+        assert_eq!(p2.bus().count().unwrap(), 2);
     }
 
-    // (64a6 turn-1 F5) a genuine production delivery commits, then
-    // the wall clock steps BACK one second before the next
-    // transaction samples it: the committed row now sits one
-    // second ahead of the sampled clock, and it must still spend
-    // its burst slot — a backward step never re-spends the last
-    // slot. From the second transaction's seat the committed row
-    // is stamped +1s ahead of `Utc::now()`, which is exactly the
-    // shape seeded here; the injected clock at the stepped-back
-    // sample decides the same state the same way.
+    // (64a6 turn-1 F5, corrected turn-2 F4) a GENUINE live
+    // delivery commits through the append path, then the
+    // clock steps BACK one second before the next writer
+    // samples it: the committed row sits one second ahead of
+    // the stepped-back sample, and it must still spend its
+    // burst slot — a backward step never re-spends the last
+    // slot. The genuine commit goes through `append_with_caps`
+    // itself (a directly seeded row is indistinguishable from
+    // a pre-existing future row and defers — turn-2 above);
+    // the production form is the same `Live` clock with its
+    // sample taken in-transaction, so its just-committed
+    // admission is tracked identically and also refuses.
     #[test]
     fn backward_clock_step_never_respends_the_last_burst_slot() {
         let caps = BusCaps {
@@ -8545,19 +8677,18 @@ mod tests {
             rate_per_min: 1_000_000,
             ..Default::default()
         };
-        let seed_one = |p: &Partition, at: DateTime<Utc>| {
-            let conn = p.conn();
-            conn.execute(
-                "INSERT INTO bus_events (event_id, class, body, created_at, admitted_at) \
-                 VALUES (?1, 'chat', 'committed before the step', ?2, ?2)",
-                params![e4_id(221), at.to_rfc3339()],
+
+        // Production path: a genuine commit, then the next
+        // production writer at the (stepped-back) wall clock.
+        // The committed row is tracked, so it spends the slot
+        // whatever the wall sample says.
+        let (_d, p) = partition();
+        p.bus()
+            .append_with_caps_now(
+                &NewEvent::new(e4_id(221), EventClass::Completion, "genuine"),
+                &caps,
             )
             .unwrap();
-        };
-
-        // Production path at the stepped-back wall clock.
-        let (_d, p) = partition();
-        seed_one(&p, Utc::now() + chrono::Duration::seconds(1));
         let err = p
             .bus()
             .append_with_caps_now(
@@ -8567,15 +8698,21 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(err, StoreError::BusRateLimited { .. }),
-            "the step back must not hide the committed admission: {err}"
+            "the committed admission must spend its slot: {err}"
         );
         assert_eq!(p.bus().count().unwrap(), 1, "the refusal wrote nothing");
 
-        // Injected path at the stepped-back sample (commit at
-        // t0+1s, next writer samples t0): identical decision.
+        // Injected path at the stepped-back sample (genuine
+        // commit at t0+1s, next writer samples t0): identical.
         let t0 = e4_t0();
         let (_d2, p2) = partition();
-        seed_one(&p2, t0 + chrono::Duration::seconds(1));
+        p2.bus()
+            .append_with_caps(
+                &NewEvent::new(e4_id(221), EventClass::Completion, "genuine"),
+                &caps,
+                t0 + chrono::Duration::seconds(1),
+            )
+            .unwrap();
         let err = p2
             .bus()
             .append_with_caps(
@@ -8589,6 +8726,89 @@ mod tests {
             "injected clock must agree across the step: {err}"
         );
         assert_eq!(p2.bus().count().unwrap(), 1, "the refusal wrote nothing");
+    }
+
+    // (64a6 turn-2 F4a) an ISOLATED stored admission four
+    // seconds ahead (seeded directly — no live append in this
+    // process ever committed it) is a future row, not spent
+    // capacity: it defers to its own window and must not stall
+    // a live delivery now. The five-second settle horizon
+    // counted it and refused.
+    #[test]
+    fn isolated_future_row_defers_without_stalling() {
+        let caps = BusCaps {
+            burst: 1,
+            rate_per_min: 1_000_000,
+            ..Default::default()
+        };
+        let t0 = e4_t0();
+        let (_d, p) = partition();
+        {
+            let conn = p.conn();
+            conn.execute(
+                "INSERT INTO bus_events (event_id, class, body, created_at, admitted_at) \
+                 VALUES (?1, 'chat', 'seeded admission', ?2, ?2)",
+                params![e4_id(231), (t0 + chrono::Duration::seconds(4)).to_rfc3339()],
+            )
+            .unwrap();
+        }
+        let ev = p
+            .bus()
+            .append_with_caps(
+                &NewEvent::new(e4_id(232), EventClass::Completion, "live now"),
+                &caps,
+                t0,
+            )
+            .expect("an isolated +4s row allows delivery now");
+        assert_eq!(ev.created_at, t0.to_rfc3339());
+        assert_eq!(p.bus().count().unwrap(), 2);
+    }
+
+    // (64a6 turn-2 F4b) a GENUINE admission committed through
+    // the live append path, then the clock steps BACK six
+    // seconds (or any amount): the committed row sits ahead
+    // of the next sample, beyond any fixed horizon, and must
+    // still consume its burst slot. The five-second lookup
+    // counted zero after a six-second step and spent it twice.
+    #[test]
+    fn genuine_admission_consumes_slot_across_any_backstep() {
+        let caps = BusCaps {
+            burst: 1,
+            rate_per_min: 1_000_000,
+            ..Default::default()
+        };
+        let t0 = e4_t0();
+        let (_d, p) = partition();
+        p.bus()
+            .append_with_caps(
+                &NewEvent::new(e4_id(241), EventClass::Completion, "genuine"),
+                &caps,
+                t0,
+            )
+            .unwrap();
+        for back in [6i64, 3600] {
+            let err = p
+                .bus()
+                .append_with_caps(
+                    &NewEvent::new(e4_id(242), EventClass::Completion, "second spend"),
+                    &caps,
+                    t0 - chrono::Duration::seconds(back),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, StoreError::BusRateLimited { .. }),
+                "a {back}s backstep must not re-spend the slot: {err}"
+            );
+        }
+        assert_eq!(p.bus().count().unwrap(), 1, "the refusals wrote nothing");
+        // Forward past the genuine admission's window, delivery resumes.
+        p.bus()
+            .append_with_caps(
+                &NewEvent::new(e4_id(242), EventClass::Completion, "after window"),
+                &caps,
+                t0 + chrono::Duration::seconds(61),
+            )
+            .unwrap();
     }
 
     // (9605 turn-5 F1, the Bus::append shape) an event carrying a

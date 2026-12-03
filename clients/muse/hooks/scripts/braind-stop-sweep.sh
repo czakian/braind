@@ -158,7 +158,19 @@
 #      and undecodable transcript bytes are unverifiable; and
 #      the raw Stop input bytes are validated (no NUL, no
 #      duplicate keys) before any shell-string conversion
-#      (53ca). A
+#      (53ca). Turn 2 of 53ca collapses the rest into the same
+#      rule: a known delivery identity with an unproven receiver
+#      retires nothing (unresolved drains and causation-linked
+#      queued steers stay pending, transferred by queue/drain
+#      ID); a run-ID-less empty start either proves its receiver
+#      and runs the full ownership transition or merely inspects
+#      retained texts without consuming them; repeated
+#      confirmations merge compatible start aliases; intent and
+#      envelope IDs naming different accepted records consume
+#      neither; falsy payloads, explicit-null events and
+#      duplicate transcript members are unverifiable; and the
+#      validated Stop JSON is decoded inside the gate so shell
+#      strings can never trim a transcript path. A
 #      repeated start confirmation never clears
 #      that run's later steers; a recognized user event (by
 #      payload_type) with a malformed non-object payload, and a
@@ -228,16 +240,32 @@ ok=$(printf '%s' "$input" | timeout 3 jq -se '
 ' 2>/dev/null) || exit 0
 [[ "$ok" == "true" ]] || exit 0
 
-cwd=$(printf '%s' "$input" | timeout 3 jq -r '.cwd // empty | if type=="string" then . else empty end' 2>/dev/null) || exit 0
 sid=$(printf '%s' "$input" | timeout 3 jq -r '.session_id // empty | if type=="string" then . else empty end' 2>/dev/null) || exit 0
-tp=$(printf '%s' "$input" | timeout 3 jq -r '.transcript_path // empty | if type=="string" then . else empty end' 2>/dev/null) || exit 0
 
 # 0+2+3. Opt-in, restriction and scope gates (bounded; any failure or
-# uncertainty is a silent no-block).
+# uncertainty is a silent no-block). The validated JSON itself goes
+# to the gate (53ca t2 #7): extracting cwd/transcript_path through
+# shell strings would drop a decoded NUL or trailing newline, so
+# eligibility could be established from a different path than the
+# one supplied. The gate decodes the fields itself, rejects NULs,
+# and preserves every other path character through lookup. (sid
+# above is only the counter label, gated after the verdict.)
 command -v python3 >/dev/null 2>&1 || exit 0
-verdict=$(timeout 4 python3 - "$cwd" "$sid" "$tp" 2>/dev/null <<'PY'
+verdict=$(timeout 4 python3 - "$input" 2>/dev/null <<'PY'
 import glob, json, os, re, sys
-cwd, sid, tp = sys.argv[1:4]
+try:
+    _stop = json.loads(sys.argv[1])
+except Exception:
+    print("unverifiable")
+    sys.exit(0)
+def _field(name):
+    v = _stop.get(name) if isinstance(_stop, dict) else None
+    return v if isinstance(v, str) else ""
+cwd, sid, tp = _field("cwd"), _field("session_id"), _field(
+    "transcript_path")
+if any("\x00" in v for v in (cwd, sid, tp)):
+    print("unverifiable")
+    sys.exit(0)
 
 def session_file():
     if tp and os.path.isfile(tp):
@@ -349,6 +377,11 @@ confirmed_runs = set()  # runs whose FIRST associated start confirmation
 # was processed: that first one must retain every decoded block of its
 # turn even when the started line already ran (74cd turn 7)
 decoded_ids = {}  # intent/delivery/record id -> decoded instruction texts
+accepted_owner = {}  # accepted intent/record id -> canonical id of
+# the ONE accepted record it names (53ca t2 #5): a materialization
+# whose intent_id and envelope_record_id name DIFFERENT accepted
+# records is contradictory and consumes neither
+accepted_conflicts = set()  # ids claimed by two accepted records
 drained_runs = set()  # runs whose empty started a decoded drain explains
 pending_drain = False  # drain seen, its (run-id-less) empty start pending
 pending_drain_receiver = None  # that pending drain's receiver, when
@@ -432,12 +465,25 @@ def apply_run_texts(run):
         if t not in seg_prompts:
             seg_add(t)
 
-def unresolved_resolve(ids):
-    # A materialization naming an unresolved drain by ID assigns
-    # its texts through the normal receiver paths (53ca #1): the
-    # pool entry leaves, whichever run the assignment proved.
-    unresolved[:] = [e for e in unresolved if not any(
-        isinstance(i, str) and i and i in e["ids"] for i in ids)]
+def inspect_run_texts(run):
+    # Weigh a run's retained texts in the segment WITHOUT removing
+    # them (53ca t2 #3): when no record proves who an empty start
+    # belongs to, the eventual receiver still needs its texts at
+    # ITS start, so inspecting must preserve them.
+    for t in run_texts.get(run, []):
+        if t not in seg_prompts:
+            seg_add(t)
+
+def unresolved_resolve(ids, texts):
+    # An unresolved drain retires only after a VALIDATED receiver
+    # has taken ownership of its COMPLETE text set (53ca t2 #1):
+    # callers invoke this only on receiver-proven paths, and an
+    # entry leaves only when every one of its texts is in the set
+    # that receiver was assigned — naming the delivery ID alone
+    # proves nothing about who received it.
+    unresolved[:] = [e for e in unresolved if not (
+        any(isinstance(i, str) and i and i in e["ids"] for i in ids)
+        and all(t in texts for t in e["texts"]))]
 
 def apply_receiver_text(text, targets):
     # Apply a user text recovered by queue item id to its RECEIVING
@@ -481,6 +527,20 @@ def unbound_consume_text(text, ids=()):
             hits[0]["texts"].remove(text)
         if not hits[0]["texts"]:
             unbound.remove(hits[0])
+
+def unbound_link(text, ids, new_ids):
+    # Transfer, don't retire (53ca t2 #2): a queue/drain line that
+    # proves WHICH accepted instruction it carries (causation/id
+    # link) but not WHO receives it must not consume the pending
+    # entry. Instead the entry gains this line's own record/item
+    # IDs, so a later receiver-proven materialization naming the
+    # queue/drain record can still release exactly this entry.
+    hits = [e for e in unbound if text in e["texts"] and any(
+        isinstance(i, str) and i and i in e["ids"] for i in ids)]
+    if len(hits) == 1:
+        for i in new_ids:
+            if isinstance(i, str) and i:
+                hits[0]["ids"].add(i)
 
 def unbound_bind_id(matched_id):
     # Associate the pending accepted entry the materialization NAMES
@@ -699,11 +759,21 @@ if path:
         text, complete = "", False
     if not complete:
         verifiable = False
+    def no_dup(pairs):
+        # Reject duplicate members anywhere in a transcript record
+        # (53ca t2 #6), as for Stop input: last-wins decoding would
+        # silently discard a restriction in the earlier member.
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError("duplicate key")
+            obj[k] = v
+        return obj
     for line in text.splitlines():
         if not line.strip():
             continue
         try:
-            d = json.loads(line)
+            d = json.loads(line, object_pairs_hook=no_dup)
         except ValueError:
             # A malformed line could hide a prompt: eligibility unknown.
             verifiable = False
@@ -716,7 +786,10 @@ if path:
             continue
         cur_seq += 1
         ptype = d.get("payload_type")
-        payload = d.get("payload") or {}
+        # Validate the ORIGINAL payload shape before any default
+        # (53ca t2 #6): `or {}` turned falsy payloads ([]/false/
+        # null) into an empty object that dispatched as benign.
+        payload = d.get("payload")
         if not isinstance(payload, dict):
             # Identify recognized user events by payload_type BEFORE
             # skipping a malformed payload (74cd turn 6): the type
@@ -729,16 +802,16 @@ if path:
                 verifiable = False
             continue
         raw_event = payload.get("event")
-        if raw_event is not None and not isinstance(raw_event, dict):
+        if "event" in payload and not isinstance(raw_event, dict):
             # A present but non-object event on the session carrier
-            # (53ca #7) could hide a started/steer record: the
-            # delivered instructions are unverifiable. Other
-            # payload types carry no event-dispatched instruction.
+            # — explicit null included (53ca t2 #6) — could hide a
+            # started/steer record: unverifiable. Other payload
+            # types carry no event-dispatched instruction.
             if ptype == "runtime.session":
                 verifiable = False
             event = {}
         else:
-            event = raw_event or {}
+            event = raw_event if isinstance(raw_event, dict) else {}
         kind = event.get("kind")
         if kind == "assistant_tool_calls_committed":
             calls = event.get("tool_calls")
@@ -761,6 +834,20 @@ if path:
                 verifiable = False  # user delivery we cannot decode
             else:
                 register([payload.get("intent_id"), rec_id], texts)
+                # Both IDs name THIS accepted record (53ca t2 #5);
+                # an id already claimed by another is a conflict.
+                _owner = rec_id if isinstance(rec_id, str) and rec_id \
+                    else payload.get("intent_id") if isinstance(
+                        payload.get("intent_id"), str) \
+                    and payload.get("intent_id") \
+                    else f"\x00acc:{cur_seq}"
+                for _aid in (payload.get("intent_id"), rec_id):
+                    if isinstance(_aid, str) and _aid:
+                        if _aid in accepted_owner \
+                                and accepted_owner[_aid] != _owner:
+                            accepted_conflicts.add(_aid)
+                        else:
+                            accepted_owner.setdefault(_aid, _owner)
                 unbound.append({  # pending, keyed by intent (7e30 t2 #1)
                     "ids": {i for i in (payload.get("intent_id"), rec_id)
                             if isinstance(i, str) and i},
@@ -785,6 +872,19 @@ if path:
                               outcome.get("delivery_record_id"),
                               outcome.get("run_started_session_record_id"),
                               outcome.get("run_started_source_record_id")]
+                # intent_id and envelope_record_id must identify
+                # the SAME accepted record (53ca t2 #5): when each
+                # is known and they name different intents — or
+                # either id is claimed by two accepted records —
+                # the pair is contradictory, so this delivery
+                # establishes nothing and consumes neither entry.
+                _owners = {accepted_owner[c] for c in candidates[:2]
+                           if isinstance(c, str) and c in accepted_owner}
+                if len(_owners) > 1 or any(
+                        isinstance(c, str) and c in accepted_conflicts
+                        for c in candidates[:2]):
+                    verifiable = False
+                    continue
                 # Resolve ALL supplied references and take the
                 # union of their decoded texts (53ca #2): stopping
                 # at the first known ID hid additional instructions
@@ -801,10 +901,8 @@ if path:
                                 matched = []
                             if t not in matched:
                                 matched.append(t)
-                if matched is not None:
-                    if not matched:
-                        matched = []
-                    unresolved_resolve(matched_ids)
+                if matched is not None and not matched:
+                    matched = []
                 matched_id = matched_ids[0] if matched_ids else None
                 if matched is None:
                     verifiable = False  # unmatched user delivery
@@ -834,8 +932,12 @@ if path:
                     if isinstance(orun, str) and orun:
                         # Consume only entries this confirmation's
                         # associating ids name (7e30 t2 #1, 53ca #2).
+                        # The named run is a validated receiver, so
+                        # an unresolved drain fully assigned here
+                        # retires (53ca t2 #1).
                         for _mid in matched_ids:
                             unbound_bind_id(_mid)
+                        unresolved_resolve(matched_ids, matched)
                     # A confirmation may reference its start record
                     # directly (7e30 t6 #1): when that record was
                     # already observed — its start omitted the run
@@ -988,19 +1090,38 @@ if path:
                                     orun)
                             apply_run_texts(orun)
                             pending_drain = False  # distinct turn (7e30 #3)
-                        # Record the start IDs this first
-                        # confirmation supplied even when no start
-                        # row has been seen under them yet (53ca
-                        # #3): on the current/record-only branches
-                        # they were previously dropped, so the
-                        # run's late start row looked like a new
-                        # turn and cleared a later segment. Both
-                        # supplied IDs alias one canonical start
-                        # whose prompt is this turn's first decoded
-                        # block, so a late row carrying either ID
-                        # replay-resolves to this same start.
-                        if raw_refs and not ref_conflict and not any(
+                    # Record the start IDs this confirmation
+                    # supplied even when no start row has been seen
+                    # under them yet (53ca #3): on the current/
+                    # record-only branches they were previously
+                    # dropped, so the run's late start row looked
+                    # like a new turn and cleared a later segment.
+                    # This runs for REPEATED confirmations too
+                    # (53ca t2 #4): the segment effects above stay
+                    # first-confirmation-only, but a repeat that
+                    # first supplies compatible start aliases
+                    # merges them into the confirmed run's history
+                    # — preferably its already-established start —
+                    # so the late row replay-resolves instead of
+                    # reopening. Conflicting references were
+                    # rejected above (ref_conflict / bound-run
+                    # mismatch) and register nothing.
+                    if isinstance(orun, str) and orun and raw_refs \
+                            and not ref_conflict and not any(
                                 resolve_start_ref(c) for c in raw_refs):
+                        _known = started_identity.get(orun, (None,))[0]
+                        if _known and _known in start_records:
+                            _prompt0 = start_records[_known][0]
+                            if _prompt0 and matched \
+                                    and matched[0] != _prompt0:
+                                # The supplied IDs would bind this
+                                # delivery to a start carrying a
+                                # different prompt: conflicting.
+                                verifiable = False
+                            else:
+                                for c in raw_refs:
+                                    start_alias.setdefault(c, _known)
+                        else:
                             _canon = f"\x00conf-alias:{cur_seq}"
                             for c in raw_refs:
                                 start_alias.setdefault(c, _canon)
@@ -1021,6 +1142,11 @@ if path:
                     if receiver:
                         for _mid in matched_ids:
                             unbound_bind_id(_mid)  # own entries (t2 #1)
+                        # Receiver validated: an unresolved drain
+                        # whose complete set was just assigned to
+                        # it retires (53ca t2 #1). With no receiver
+                        # the entry stays pending untouched below.
+                        unresolved_resolve(matched_ids, matched)
                         if receiver == current_run or current_run is None:
                             for t in matched:
                                 if t not in seg_prompts:
@@ -1060,9 +1186,23 @@ if path:
                     register([rec_id, event.get("item_id")], qtexts)
                     for text in qtexts:
                         queue_note(sname, text, event.get("item_id"))
-                        unbound_consume_text(
-                            text, ids=[rec_id, event.get("item_id"),
-                                       caus_id])
+                        if run_id:
+                            # This line itself proves the receiver:
+                            # the pending entry may retire into
+                            # run_texts below (7e30 t4 #1).
+                            unbound_consume_text(
+                                text, ids=[rec_id, event.get("item_id"),
+                                           caus_id])
+                        else:
+                            # The causation/ID link proves WHICH
+                            # instruction queued, never WHO receives
+                            # it (53ca t2 #2): transfer the pending
+                            # entry to this queue record/item instead
+                            # of retiring it before any run owns it.
+                            unbound_link(
+                                text, ids=[rec_id, event.get("item_id"),
+                                           caus_id],
+                                new_ids=[rec_id, event.get("item_id")])
                         add_instruction(text)
                     if run_id:
                         for text in qtexts:
@@ -1296,7 +1436,15 @@ if path:
                     drain_ids = [rec_id, iid, caus_id, run_id, tgt_id]
                     for snap_text in snap_texts:
                         register([rec_id, event.get("item_id")], [snap_text])
-                        unbound_consume_text(snap_text, ids=drain_ids)
+                        if targets:
+                            unbound_consume_text(snap_text, ids=drain_ids)
+                        else:
+                            # Receiver unproven (53ca t2 #2 rule):
+                            # transfer by drain identity, retire
+                            # nothing — the unresolved pool below
+                            # also holds these texts.
+                            unbound_link(snap_text, ids=drain_ids,
+                                         new_ids=[rec_id, iid])
                         add_instruction(snap_text)
                         # BOTH decoded texts apply to the RECEIVING
                         # run (7e30 t4 #2): the snapshot text alone
@@ -1317,8 +1465,12 @@ if path:
                         # applies once.
                         register([rec_id, iid], [stored_text])
                         if stored_text not in snap_texts:
-                            unbound_consume_text(
-                                stored_text, ids=drain_ids)
+                            if targets:
+                                unbound_consume_text(
+                                    stored_text, ids=drain_ids)
+                            else:
+                                unbound_link(stored_text, ids=drain_ids,
+                                             new_ids=[rec_id, iid])
                         apply_receiver_text(stored_text, targets)
                     if not targets and (snap_texts or stored_texts):
                         # No record on this drain proves a receiver
@@ -1571,17 +1723,33 @@ if path:
                             apply_run_texts(run_id)
                     elif pending_drain_receiver:
                         # The pending drain itself proved its
-                        # receiver (53ca #5): apply that receiver's
-                        # retained texts exactly as the explicit
-                        # run_id form above does, instead of
-                        # accepting the start on the bare boolean.
-                        apply_run_texts(pending_drain_receiver)
+                        # receiver (53ca #5): run the SAME
+                        # ownership + start-history transition as
+                        # the explicit run_id form above (53ca
+                        # t2 #3) — merely popping the receiver's
+                        # texts let its own later start clear them
+                        # from the segment as a "new" turn.
+                        _recv = pending_drain_receiver
+                        started_runs.add(_recv)
+                        started_identity.setdefault(_recv, (rec_id, prompt))
+                        if _recv in drained_user_runs \
+                                or current_run is None \
+                                or _recv == current_run:
+                            current_run = _recv
+                            current_provisional = False
+                            apply_run_texts(_recv)
+                        else:
+                            inspect_run_texts(_recv)
                     else:
                         # Receiver unproven: no single run's texts
                         # can be credited, so every retained text
-                        # joins the segment check (53ca #5).
+                        # joins the segment check WITHOUT leaving
+                        # its run (53ca #5, t2 #3): an intervening
+                        # turn may clear the segment copy, but the
+                        # retained original still applies at its
+                        # receiver's own start.
                         for _r in list(run_texts):
-                            apply_run_texts(_r)
+                            inspect_run_texts(_r)
                     pending_drain = False
                     pending_drain_receiver = None
                 else:

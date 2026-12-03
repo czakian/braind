@@ -43,7 +43,10 @@
 #      any tool calls", "Do not use any more tools" included), ask
 #      read-only, or demand an exact/structured/single-word reply
 #      (muse RESTRICTED set, plus the item-22 K2 "Reply with
-#      only..." and plain/qualified "Return (valid) JSON." forms).
+#      only..." and plain/qualified "Return (valid) JSON." forms,
+#      format labels ("Output format: JSON."), result-as-format
+#      ("Return the result as JSON."), and make-phrased write
+#      prohibitions ("Do not make any writes.")).
 #      lastUserInput ALONE
 #      never governs: a hook userMessage injection replaces it while
 #      the transcript keeps the original request (item-22 hooks-A),
@@ -107,8 +110,13 @@
 #      opening character and length — tilde fences, longer fences
 #      around shorter examples, multi-backtick spans; a fence
 #      indented four or more columns is indented code, not a
-#      fence; raw HTML blocks (<pre> to its closing tag, other
-#      tag-opened blocks to a blank line) are quoted material; a
+#      fence; established top-level raw HTML blocks are quoted
+#      material (<pre> to its closing tag, a comment to "-->",
+#      a block-tag block to a blank line), while raw HTML in any
+#      other context (an inline-tag line, a tag inside a list or
+#      quote container, a mid-line comment/raw-text opener) and
+#      indented code measured in visual columns (space+tab = 4)
+#      are quoted-or-indeterminate — never a plain declaration; a
 #      fence whose enclosing container ends without a closer in
 #      it makes the parse INDETERMINATE — distinct from no
 #      declaration — and the whole turn allows, because a
@@ -130,7 +138,9 @@
 #      reason at/over the 300-token budget for that destination, or
 #      a transcript that is unreadable, not strict UTF-8 complete
 #      duplicate-member-free JSONL (serialized tool arguments
-#      included), or over the 4 MiB bound, allows.
+#      included — an unparseable serialized MCP call is ambiguous,
+#      not a recognized unrelated call, and no earlier binding
+#      survives it), or over the 4 MiB bound, allows.
 #   4. Bounded IO + counter first — input, every jq/date, the gate check
 #      and the $BRAIND_HOME/hooks/counters.jsonl append each run under
 #      `timeout`; the counter append must succeed BEFORE continuing.
@@ -288,6 +298,18 @@ RESTRICTED = re.compile(
     r" (in|as) (a |an |the )?"
     r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
     r"(json|xml|yaml|csv|structured)\b"
+    r"|(reply|respond|answer|output|return|provide|give|print)"
+    r" (the |a |an )?(result|answer|response|output) (as|in)"
+    r" (a |an |the )?"
+    r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
+    r"(json|xml|yaml|csv|structured)\b"
+    r"|\b(output|response|result|answer|reply)? ?format ?[:=] ?"
+    r"(a |an |the )?"
+    r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
+    r"(json|xml|yaml|csv|structured)\b"
+    r"|(do not|don'?t|never) (make|perform)"
+    r" (any |more |further |additional |other )*"
+    r"(writes?|changes?|modifications?)\b"
     r"|json only\b|only json\b|nothing else\b|no additional text\b"
     r"|structured output|submit_result|machine[- ]readable"
     r"|byte[- ]identical|byte for byte", re.IGNORECASE)
@@ -569,7 +591,18 @@ if explicit[-1].strip() != lui.strip():
     sys.exit(0)
 
 
+AMBIGUOUS_CALL = object()
+
+
 def call_args(call):
+    # None means a RECOGNIZED unrelated call (another tool, or a
+    # call_mcp_tool whose arguments parse cleanly and name another
+    # server). A call_mcp_tool whose SERIALIZED arguments cannot be
+    # parsed strictly (duplicate members included) is a different
+    # thing: its effect — a detach? — cannot be established, so it
+    # returns AMBIGUOUS_CALL and the transcript allows outright.
+    # Folding it into None once skipped its result and left an
+    # earlier acked binding in force across it (4484 t2 F4).
     if not isinstance(call, dict) or call.get("name") != "call_mcp_tool":
         return None
     args = call.get("args")
@@ -577,7 +610,9 @@ def call_args(call):
         try:
             args = loads_strict(args)
         except ValueError:
-            return None
+            return AMBIGUOUS_CALL
+        if not isinstance(args, dict):
+            return AMBIGUOUS_CALL
     if not (isinstance(args, dict) and args.get("ServerName") == "brains"
             and isinstance(args.get("ToolName"), str)
             and args.get("ToolName")):
@@ -755,6 +790,11 @@ for d in records:
             print("uncorroborated")
             sys.exit(0)
         parsed = [call_args(c) for c in calls]
+        if any(p is AMBIGUOUS_CALL for p in parsed):
+            # Serialized-ambiguous MCP call: no earlier binding is
+            # provable across an effect that cannot be established.
+            print("uncorroborated")
+            sys.exit(0)
         if any(p is not None for p in parsed):
             brains_use = True
         ambiguous = len(calls) != 1 and any(
@@ -1071,6 +1111,48 @@ def leaves_para_open(rest):
         HEADING_RE.match(rest) or THEMATIC_RE.match(rest))
 
 
+# CommonMark HTML-block condition-6 tag names: a top-level line
+# opened by one of these (or its closing tag) is an established raw
+# block running to the next blank line. A line opened by any OTHER
+# tag (<kbd>, <span>, ...) is inline HTML in paragraph content —
+# treating it as a block once discarded the genuine declaration
+# after it and erased its conflict with an acked attach (4484 t2
+# F1). Raw HTML the parser does not establish at top level —
+# inline-tag lines, raw tags inside containers, mid-line comment
+# or raw-text openers — is indeterminate (None), never empty-set:
+# destination binding requires an unambiguous plain declaration.
+HTML_BLOCK_TAGS = {
+    "address", "article", "aside", "base", "basefont", "blockquote",
+    "body", "caption", "center", "col", "colgroup", "dd", "details",
+    "dialog", "dir", "div", "dl", "dt", "fieldset", "figcaption",
+    "figure", "footer", "form", "frame", "frameset", "h1", "h2",
+    "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "iframe",
+    "legend", "li", "link", "main", "menu", "menuitem", "nav",
+    "noframes", "ol", "p", "param", "search", "section", "summary",
+    "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr",
+    "track", "ul"}
+HTML_TAG_OPEN = re.compile(
+    r" {0,3}</?([A-Za-z][A-Za-z0-9-]*)(?:[ \t/>]|$)")
+HTML_RAW_OPEN = re.compile(
+    r"<(pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE)
+
+
+def indent_columns(line):
+    """Visual column after the leading whitespace run: a tab
+    advances to the next multiple of four, so a space followed by
+    a tab is four columns (an indented code block) even though it
+    is neither four literal spaces nor a leading tab (4484 t2 F2)."""
+    col = 0
+    for ch in line:
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col += 4 - col % 4
+        else:
+            break
+    return col
+
+
 def authorized_targets(text):
     # Fenced/indented code and blockquoted material are quoted. A
     # fence is opaque in the container it opened in: it closes only
@@ -1098,10 +1180,16 @@ def authorized_targets(text):
     # be ruled out as conflicting with an acknowledged attach
     # destination either. Returning an empty set once erased a
     # genuine declaration that preceded the ambiguity and let the
-    # attach binding stand alone against it (4484 F1). Raw HTML
-    # blocks are quoted material too (4484 F2): pre/script/style/
-    # textarea run to their closing tag, other tag-opened blocks
-    # to the next blank line (the CommonMark HTML-block shapes).
+    # attach binding stand alone against it (4484 F1). Established
+    # top-level raw HTML blocks are quoted material too (4484 F2):
+    # pre/script/style/textarea run to their closing tag, a
+    # comment to "-->", a block-tag-opened block to the next blank
+    # line. Raw HTML in ANY other context is indeterminate the
+    # same way (4484 t2 F1/F2, see HTML_BLOCK_TAGS): one
+    # conservative rule — destination binding requires an
+    # unambiguous PLAIN declaration, and anything HTML-wrapped,
+    # hidden, or preformatted in a context this parser does not
+    # establish resolves to allow, never to an empty set.
     # Quoted PARAGRAPHS quote onward too
     # (quote_para): Markdown laziness continues a blockquote
     # paragraph on following lines that repeat no '>', so an
@@ -1131,8 +1219,14 @@ def authorized_targets(text):
                 return None
             continue
         if html is not None:
-            if html and re.search(r"</\s*" + html + r"\s*>", line,
-                                  re.IGNORECASE):
+            if html == "comment":
+                # A comment block runs to "-->", across any blank
+                # lines — ending it at a blank once exposed a
+                # hidden declaration after it (4484 t2 F2).
+                if "-->" in line:
+                    html = None
+            elif html and re.search(r"</\s*" + html + r"\s*>", line,
+                                    re.IGNORECASE):
                 html = None
             elif not html and not line.strip():
                 html = None
@@ -1144,6 +1238,13 @@ def authorized_targets(text):
             # info itself names a target still only OPENS a fence.
             fence, quote_para = (run[0], run[1], run[5]), False
             continue
+        if re.match(r" {0,3}<!--", line):
+            # Established top-level comment block: hidden material
+            # to its "-->" (or this line alone when it closes here).
+            if "-->" not in line:
+                html = "comment"
+            quote_para = False
+            continue
         m_html = re.match(
             r" {0,3}<(pre|script|style|textarea)(?:[ \t>]|$)",
             line, re.IGNORECASE)
@@ -1154,20 +1255,32 @@ def authorized_targets(text):
                 html = tag
             quote_para = False
             continue
-        if re.match(r" {0,3}<(?:[A-Za-z][A-Za-z0-9-]*|/|!|\?)(?:[ \t/>]|$)",
-                    line):
-            html, quote_para = "", False  # generic HTML block
+        m_gen = HTML_TAG_OPEN.match(line)
+        if m_gen and m_gen.group(1).lower() in HTML_BLOCK_TAGS:
+            html, quote_para = "", False  # established HTML block
             continue
         if not line.strip():
             quote_para = False
             kept.append(line)
             continue
-        if line.startswith(("    ", "\t")):
+        if indent_columns(line) >= 4:
             # Indented code where no paragraph is open; inside an
             # unbroken quoted paragraph it is lazy paragraph text.
             # Either way quoted, and it neither opens nor ends one.
             continue
         rest, _base, frames = container_rest(line)
+        if (rest.lstrip(" \t").startswith("<") or "<!--" in line
+                or HTML_RAW_OPEN.search(line)):
+            # Raw HTML outside an established top-level block: an
+            # inline-tag line (paragraph content the old generic
+            # match mistook for a block start, discarding the
+            # genuine declaration after it — 4484 t2 F1), a raw tag
+            # inside a list/quote container (<pre> in a list item
+            # supplied a destination — 4484 t2 F2), or a mid-line
+            # comment/raw-text opener. None of these contexts is
+            # established here, so the parse is INDETERMINATE —
+            # never an empty set an acked attach could stand on.
+            return None
         if any(kind == ">" for kind, _col in frames):
             # Quoted material. The paragraph it leaves open (if its
             # innermost content is paragraph text) lazily absorbs

@@ -1884,6 +1884,193 @@ impl AppState {
     }
 }
 
+// ── M4 presence_delta (item 43) ─────────────────────────────────────
+//
+// The ONE new behavior of the epic-13 closing gate. On a successful
+// registry register/end the daemon appends ONE `presence_delta`
+// event to each SPACE brain the session is attached to at that
+// moment: a plain brain is its own space; a bundle attachment emits
+// to its `bundle_space` instead (exactly one hop, deduped against a
+// direct attachment to that space). Presence truth stays DERIVED
+// (`AgentRow::is_present`) — deltas are notifications, never truth.
+//
+// Deltas are NOT routed through `bus_outbox`: the registry and the
+// partitions are different databases, so there is no shared
+// transaction to queue in. The registry commit lands FIRST (the
+// caller's transaction), deltas append directly afterwards; a crash
+// (or a failed append) between the two loses deltas while the
+// roster remains correct. Every failure here is logged loudly and
+// swallowed: a delta failure never fails a registration or an end.
+// Heartbeats emit no deltas — nothing on the heartbeat path calls
+// this.
+
+/// Which registry lifecycle edge a presence delta reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresenceChange {
+    Registered,
+    Ended,
+}
+
+impl PresenceChange {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PresenceChange::Registered => "registered",
+            PresenceChange::Ended => "ended",
+        }
+    }
+}
+
+impl AppState {
+    /// Append the `presence_delta` for one committed register/end
+    /// to every space `session` is attached to right now (see the
+    /// module note above). Fire-after-commit: the caller invokes
+    /// this only after the registry transaction landed. Infallible
+    /// by contract — per-space failures log at error level and the
+    /// remaining spaces still get their delta.
+    pub async fn emit_presence_delta(
+        &self,
+        session_id: &str,
+        session: &Session,
+        change: PresenceChange,
+    ) {
+        let Some(agent_id) = session.agent_id.clone() else {
+            tracing::error!(
+                session = %session_id,
+                change = change.as_str(),
+                "presence_delta: session has no agent_id; delta not emitted"
+            );
+            return;
+        };
+        // Attached candidates: exact brains plus every brain a
+        // prefix attachment currently covers.
+        let mut candidates: Vec<BrainName> = Vec::new();
+        for att in &session.attachments {
+            match &att.spec {
+                NameSpec::Exact(name) => candidates.push(name.clone()),
+                NameSpec::Prefix(prefix) => match self.catalog.expand_prefix(prefix) {
+                    Ok(names) => candidates.extend(names),
+                    Err(e) => tracing::error!(
+                        session = %session_id,
+                        prefix = %prefix,
+                        error = %e,
+                        "presence_delta: prefix expansion failed; its spaces get no delta"
+                    ),
+                },
+            }
+        }
+        // Resolve each candidate to its ONE space (bundle -> its
+        // bundle_space, one hop only; plain/space -> itself),
+        // deduped in attachment order.
+        let mut spaces: Vec<BrainName> = Vec::new();
+        for name in candidates {
+            let brain = match self.brain(&name).await {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::error!(
+                        session = %session_id,
+                        brain = %name,
+                        error = %e,
+                        "presence_delta: cannot open attached brain; delta lost for it"
+                    );
+                    continue;
+                }
+            };
+            let target = match brain.partition.partition_kind() {
+                Ok(brain_store::partition::PartitionKind::Bundle { space }) => {
+                    space.localize(&self.origin)
+                }
+                Ok(_) => name.clone(),
+                Err(e) => {
+                    tracing::error!(
+                        session = %session_id,
+                        brain = %name,
+                        error = %e,
+                        "presence_delta: partition kind unreadable; delta lost for it"
+                    );
+                    continue;
+                }
+            };
+            if !spaces.contains(&target) {
+                spaces.push(target);
+            }
+        }
+        if spaces.is_empty() {
+            return;
+        }
+        // Labels ride as provenance on the ONE body line (present
+        // labels only, JSON-quoted so the line stays parseable and
+        // preview-sized); the sender column carries the agent_id
+        // like every other event. NOT the outbox data footer —
+        // presence is a direct append, never outbox-published, and
+        // must not masquerade as one.
+        let mut body = format!("presence {}: {}", change.as_str(), agent_id);
+        for (key, value) in [
+            ("harness", &session.harness),
+            ("model", &session.model),
+            ("harness_session", &session.harness_session),
+            ("cwd", &session.cwd),
+            ("persona", &session.persona),
+            ("parent_agent_id", &session.parent_agent_id),
+        ] {
+            if let Some(value) = value {
+                body.push_str(&format!(
+                    " {key}={}",
+                    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into())
+                ));
+            }
+        }
+        body.push_str(&format!(
+            " session_id={}",
+            serde_json::to_string(session_id).unwrap_or_else(|_| "\"\"".into())
+        ));
+        for space in spaces {
+            let brain = match self.brain(&space).await {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::error!(
+                        session = %session_id,
+                        space = %space,
+                        agent = %agent_id,
+                        change = change.as_str(),
+                        error = %e,
+                        "presence_delta: cannot open space; delta lost (roster remains authoritative)"
+                    );
+                    continue;
+                }
+            };
+            let mut event = brain_store::NewEvent::new(
+                ulid::Ulid::new().to_string(),
+                brain_store::EventClass::PresenceDelta,
+                body.clone(),
+            );
+            event.agent_id = Some(agent_id.clone());
+            // Deliberately NO brain write lock: a bus append is one
+            // atomic store transaction (the partition connection
+            // serializes it, exactly like the D3 closeout append),
+            // while the daemon write lock exists for multi-step
+            // invariants. Taking it here would let an unrelated
+            // in-flight writer block — or, when the caller itself
+            // holds that lock across a re-register, DEADLOCK — the
+            // registration ack this emission follows.
+            if let Err(e) =
+                brain
+                    .partition
+                    .bus()
+                    .append_with_caps(&event, &self.config.bus.caps(), Utc::now())
+            {
+                tracing::error!(
+                    session = %session_id,
+                    space = %space,
+                    agent = %agent_id,
+                    change = change.as_str(),
+                    error = %e,
+                    "presence_delta append failed; delta lost (roster remains authoritative)"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

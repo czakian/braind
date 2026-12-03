@@ -59,6 +59,7 @@ async fn raw_chunks(
         "relearn" => client.relearn(req()).await,
         "forget" => client.forget(req()).await,
         "plan" => client.plan(req()).await,
+        "bus" => client.bus(req()).await,
         "state" => client.state(req()).await,
         "query" => client.query(req()).await,
         other => panic!("test bug: unknown verb {other}"),
@@ -859,5 +860,190 @@ async fn emitting_writes_keep_g1_bytes_while_delivery_fails() {
             1,
             "{brain}: the emit is queued behind the failed delivery"
         );
+    }
+}
+
+/// One registered-session verb over real gRPC, parsed (M4): unlike
+/// `call`, the terminal envelope here may carry the session's
+/// agent_id + rendered digest (T3c), so only the error flag gates.
+async fn registered_grpc_ok(client: &mut Client, session: &str, verb: &str, args: Value) -> Value {
+    let (chunks, _id) = raw_chunks(client, session, verb, args.to_string()).await;
+    let (bytes, terminal) = reassemble(&chunks).unwrap_or_else(|e| panic!("{verb}: {e}"));
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(!terminal.is_error, "{verb} refused over gRPC: {body}");
+    body
+}
+
+/// One registered-session verb over real MCP-HTTP, parsed (M4).
+async fn registered_mcp_ok(
+    http_addr: std::net::SocketAddr,
+    session: &str,
+    tool: &str,
+    args: Value,
+) -> Value {
+    let (bytes, is_error) = mcp_call(http_addr, session, tool, args).await;
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(!is_error, "{tool} refused over MCP-HTTP: {body}");
+    body
+}
+
+/// (b) M4 cross-transport delegation: one daemon, the delegator on
+/// gRPC and the worker on MCP-HTTP (differently labeled) — delegate
+/// -> inbox -> claim -> propose -> accept across the transport seam,
+/// ending with exactly one completion addressed to the delegator.
+#[tokio::test]
+async fn m4_delegated_walk_grpc_delegator_http_worker() {
+    let home = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.origin.user = Some("tester".into());
+    config.origin.host = Some("testhost".into());
+    config.bus.burst = 1_000_000;
+    config.bus.rate_per_min = 1_000_000;
+    let e = Arc::new(HashEmbedder::new(64));
+    let state = AppState::open(BraindHome::new(home.path()), config, e.clone(), e).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serve_state = state.clone();
+    tokio::spawn(async move { serve_with(serve_state, listener, BUDGET).await.unwrap() });
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_router = braind::mcp::router(state.clone(), HTTP_TOKEN.to_string());
+    tokio::spawn(async move {
+        axum::serve(http_listener, http_router).await.unwrap();
+    });
+    let mut client = connect(&format!("http://{addr}")).await.unwrap();
+
+    // Delegator on gRPC, worker on MCP-HTTP — differently labeled.
+    let a = registered_grpc_ok(
+        &mut client,
+        "m4-grpc-a",
+        "attach",
+        json!({ "brains": ["room"], "create": true,
+                "agent": { "harness": "muse", "persona": "orchestrator",
+                           "subscriptions": ["room"] } }),
+    )
+    .await;
+    let agent_a = a["agent"]["agent_id"].as_str().unwrap().to_string();
+    let b = registered_mcp_ok(
+        http_addr,
+        "m4-http-b",
+        "attach",
+        json!({ "brains": ["room"],
+                "agent": { "harness": "codex", "persona": "implementer",
+                           "subscriptions": ["room"] } }),
+    )
+    .await;
+    let agent_b = b["agent"]["agent_id"].as_str().unwrap().to_string();
+    assert_ne!(agent_a, agent_b);
+
+    // Presence is visible on the wire too: each registration left
+    // exactly one presence_delta for its own agent in the room.
+    let brain = state
+        .brain(&brain_core::BrainName::parse("room").unwrap())
+        .await
+        .unwrap();
+    for agent in [&agent_a, &agent_b] {
+        let deltas: Vec<_> = brain
+            .partition
+            .bus()
+            .after(0, 1000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                e.class == brain_store::EventClass::PresenceDelta
+                    && e.agent_id.as_deref() == Some(agent.as_str())
+            })
+            .collect();
+        assert_eq!(deltas.len(), 1, "one registered delta for {agent}");
+    }
+
+    // A delegates over gRPC; B sees it over HTTP.
+    let delegated = registered_grpc_ok(
+        &mut client,
+        "m4-grpc-a",
+        "bus",
+        json!({ "op": "delegate", "brain": "room", "to_agent_id": agent_b,
+                "title": "cross-transport investigation",
+                "description": "claim me over http, propose, wait for the gate",
+                "mode": "read", "request_id": "m4-walk-1" }),
+    )
+    .await;
+    let item_id = delegated["item_id"].as_i64().unwrap();
+    let event_id = delegated["event_id"].as_str().unwrap().to_string();
+
+    let page = registered_mcp_ok(http_addr, "m4-http-b", "bus", json!({ "op": "inbox" })).await;
+    let seen = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["event_id"] == json!(event_id))
+        .unwrap_or_else(|| panic!("delegation visible to the HTTP worker: {page}"));
+    assert_eq!(seen["class"], "delegation");
+    assert_eq!(seen["from"], json!(agent_a));
+
+    // B claims + proposes over HTTP.
+    let claimed = registered_mcp_ok(
+        http_addr,
+        "m4-http-b",
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": item_id, "lease_secs": 3600 }),
+    )
+    .await;
+    assert_eq!(claimed["status"], "in_progress", "{claimed}");
+    assert_eq!(claimed["claim_agent_id"], json!(agent_b));
+    assert_eq!(claimed["claim_epoch"], 1);
+    let proposed = registered_mcp_ok(
+        http_addr,
+        "m4-http-b",
+        "plan",
+        json!({ "brain": "room", "op": "propose", "id": item_id,
+                "evidence": [format!("room:items:{item_id}")],
+                "checklist": [{ "text": "crossed transports", "done": true }] }),
+    )
+    .await;
+    assert_eq!(proposed["status"], "awaiting_review", "{proposed}");
+
+    // Gate A reads the proposal and accepts over gRPC.
+    let got = registered_grpc_ok(
+        &mut client,
+        "m4-grpc-a",
+        "plan",
+        json!({ "brain": "room", "op": "get", "id": item_id, "related": false }),
+    )
+    .await;
+    assert_eq!(got["claim"]["agent_id"], json!(agent_b), "{got}");
+    assert_eq!(got["proposal"]["epoch"], 1, "{got}");
+    let accepted = registered_grpc_ok(
+        &mut client,
+        "m4-grpc-a",
+        "plan",
+        json!({ "brain": "room", "op": "accept", "id": item_id }),
+    )
+    .await;
+    assert_eq!(accepted["status"], "done", "{accepted}");
+
+    // Exactly one completion, addressed to the delegator; both
+    // transports pull the same event.
+    let events = brain.partition.bus().after(0, 1000).unwrap();
+    let completions: Vec<_> = events
+        .iter()
+        .filter(|e| e.class == brain_store::EventClass::Completion && e.item_id == Some(item_id))
+        .collect();
+    assert_eq!(completions.len(), 1, "events: {events:?}");
+    assert_eq!(
+        completions[0].recipient_agent_id.as_deref(),
+        Some(agent_a.as_str())
+    );
+    let page_a =
+        registered_grpc_ok(&mut client, "m4-grpc-a", "bus", json!({ "op": "inbox" })).await;
+    let page_b = registered_mcp_ok(http_addr, "m4-http-b", "bus", json!({ "op": "inbox" })).await;
+    for page in [&page_a, &page_b] {
+        let hits: Vec<_> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["event_id"] == json!(completions[0].event_id))
+            .collect();
+        assert_eq!(hits.len(), 1, "same completion on both transports: {page}");
     }
 }

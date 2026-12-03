@@ -5390,7 +5390,19 @@ async fn e5_two_space_overlap_once_only_page_never_acks() {
     }
     let cursor_before = st.session(s).cursor_blob.clone();
     let page = st.inbox_page(s, 10).await.unwrap();
-    let ids: Vec<&str> = page.iter().map(|i| i.event_id.as_str()).collect();
+    // M4: the registration also left ONE presence_delta in EACH
+    // attached space (seq 1 of both logs, ahead of the seeded chats).
+    let presence_ids: Vec<String> = page
+        .iter()
+        .filter(|i| i.class == BusClass::PresenceDelta)
+        .map(|i| i.event_id.clone())
+        .collect();
+    assert_eq!(presence_ids.len(), 2, "one delta per space: {page:?}");
+    let ids: Vec<&str> = page
+        .iter()
+        .filter(|i| i.class == BusClass::Chat)
+        .map(|i| i.event_id.as_str())
+        .collect();
     assert_eq!(ids.len(), 5, "overlap delivers once only: {ids:?}");
     let mut unique = ids.clone();
     unique.sort_unstable();
@@ -5404,8 +5416,11 @@ async fn e5_two_space_overlap_once_only_page_never_acks() {
         cursor_before,
         "a page NEVER advances the cursor"
     );
-    // Ack alpha's first two + beta's first (the page was the handoff).
-    let acked = vec![alpha[0].clone(), alpha[1].clone(), beta[0].clone()];
+    // Ack alpha's first two + beta's first (the page was the
+    // handoff) — plus both presence deltas ahead of them: the
+    // contiguous-cursor ack law settles the whole handed-out run.
+    let mut acked = presence_ids.clone();
+    acked.extend([alpha[0].clone(), alpha[1].clone(), beta[0].clone()]);
     let cursor = EventSource::ack(&*st, s, &acked).await.unwrap();
     assert!(!cursor.as_bytes().is_empty());
     assert_eq!(
@@ -5629,8 +5644,9 @@ async fn e5_pre_window_cursor_resyncs_not_empty() {
     pos.insert(canonical, 4i64);
     let cursor = brain_store::Cursor::from_positions(pos).unwrap();
     st.ack_cursor(s, None, cursor.encode()).unwrap();
-    // Move seqs 1..=5 to the archive: the stored position (4) now
-    // precedes the window floor (5).
+    // Move seqs 1..=6 to the archive (the M4 registration
+    // presence_delta is seq 1, ahead of the ten seeded chats): the
+    // stored position (4) now precedes the window floor (6).
     let caps = brain_store::bus::BusCaps {
         live_max_events: 5,
         ..Default::default()
@@ -5640,7 +5656,7 @@ async fn e5_pre_window_cursor_resyncs_not_empty() {
             .bus()
             .archive_sweep(chrono::Utc::now(), &caps)
             .unwrap(),
-        5
+        6
     );
     match st.inbox_page(s, 10).await {
         Err(BusError::ResyncRequired { reason, .. }) => {
@@ -5690,15 +5706,19 @@ async fn e5_event_source_consumer_mapping_and_ack_law() {
     while let Some(ev) = rx.recv().await {
         got.push(ev.unwrap());
     }
-    assert_eq!(got.len(), 2);
-    assert_eq!(got[0].event_id, long);
-    assert_eq!(got[0].class, BusClass::Chat);
-    assert_eq!(got[0].preview.text().chars().count(), 200);
-    assert!(got[0].preview.truncated());
-    assert_eq!(got[0].follow_ref, format!("team/alpha:events:{long}"));
-    assert_eq!(got[1].class, BusClass::Blocker);
+    // M4: the registration's presence_delta (seq 1) streams ahead
+    // of the two seeded events.
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0].class, BusClass::PresenceDelta);
+    let presence_id = got[0].event_id.clone();
+    assert_eq!(got[1].event_id, long);
+    assert_eq!(got[1].class, BusClass::Chat);
+    assert_eq!(got[1].preview.text().chars().count(), 200);
+    assert!(got[1].preview.truncated());
+    assert_eq!(got[1].follow_ref, format!("team/alpha:events:{long}"));
+    assert_eq!(got[2].class, BusClass::Blocker);
     assert_eq!(
-        BusClass::from_wire_value(got[1].class.to_wire_value()).unwrap(),
+        BusClass::from_wire_value(got[2].class.to_wire_value()).unwrap(),
         BusClass::Blocker
     );
     // Unknown classes refuse, never default to chat.
@@ -5729,11 +5749,16 @@ async fn e5_event_source_consumer_mapping_and_ack_law() {
     let bitem = page.iter().find(|i| i.event_id == blocker).unwrap();
     assert_eq!(bitem.state, InboxState::Read);
 
-    // The pump reports the writes; only now the ack lands.
-    EventSource::mark_sent(&*st, s, &[long.clone(), blocker.clone()])
-        .await
-        .unwrap();
-    let cursor = EventSource::ack(&*st, s, &[long.clone(), blocker.clone()])
+    // The pump reports the writes; only now the ack lands (the
+    // presence delta at seq 1 rides the batch — contiguous ack law).
+    EventSource::mark_sent(
+        &*st,
+        s,
+        &[presence_id.clone(), long.clone(), blocker.clone()],
+    )
+    .await
+    .unwrap();
+    let cursor = EventSource::ack(&*st, s, &[presence_id, long.clone(), blocker.clone()])
         .await
         .unwrap();
     assert_eq!(
@@ -5867,6 +5892,9 @@ async fn p1_presentation_state_vocabulary_restart_walk() {
         let mut rx = EventSource::subscribe(&*st, s, &["team/".into()], None)
             .await
             .unwrap();
+        // M4: the registration's presence_delta (seq 1) streams first.
+        let first = rx.recv().await.unwrap().unwrap();
+        assert_eq!(first.class, BusClass::PresenceDelta);
         let got = rx.recv().await.unwrap().unwrap();
         assert_eq!(got.event_id, blocker, "stream received the event");
         // Received is not sent, not acked: an ack now refuses whole.
@@ -5934,9 +5962,16 @@ async fn p1_presentation_state_vocabulary_restart_walk() {
         );
         assert!(st.session(s).cursor_blob.is_none(), "restart acks nothing");
         let page = st.inbox_page(s, 10).await.unwrap();
-        assert_eq!(page.len(), 1, "still unacked after restart");
-        assert_eq!(page[0].state, InboxState::Read);
-        let cursor = EventSource::ack(&*st, s, std::slice::from_ref(&blocker))
+        // Still unacked after restart: the blocker (Read) plus the
+        // M4 registration presence_delta ahead of it (Unread).
+        assert_eq!(page.len(), 2, "still unacked after restart: {page:?}");
+        let presence = page
+            .iter()
+            .find(|i| i.class == BusClass::PresenceDelta)
+            .expect("presence delta unacked");
+        let bitem = page.iter().find(|i| i.event_id == blocker).unwrap();
+        assert_eq!(bitem.state, InboxState::Read);
+        let cursor = EventSource::ack(&*st, s, &[presence.event_id.clone(), blocker.clone()])
             .await
             .unwrap();
         assert_eq!(
@@ -6753,5 +6788,519 @@ async fn t3d_shim_and_legacy_content1_are_byte_identical() {
         t3d_c0(&legacy_reply),
         t3d_c0(&legacy_base),
         "content[0] invariant vs bare run"
+    );
+}
+
+// ── M4 (item 43): epic-13 integration gate ──────────────────────────
+
+#[allow(clippy::too_many_arguments)]
+async fn m4_register(
+    h: &Harness,
+    session: &str,
+    brains: &[&str],
+    subs: &[&str],
+    harness_label: &str,
+    persona: &str,
+    create: bool,
+) -> String {
+    let out = call(
+        h,
+        session,
+        "attach",
+        json!({
+            "brains": brains, "create": create,
+            "agent": {
+                "harness": harness_label, "model": "m4-model",
+                "persona": persona, "subscriptions": subs,
+            },
+        }),
+    )
+    .await;
+    out["agent"]["agent_id"].as_str().unwrap().to_string()
+}
+
+async fn m4_events(h: &Harness, brain: &str) -> Vec<brain_store::bus::Event> {
+    let b = h
+        .state
+        .brain(&BrainName::parse(brain).unwrap())
+        .await
+        .unwrap();
+    b.partition.bus().after(0, 1000).unwrap()
+}
+
+fn m4_presence<'a>(
+    events: &'a [brain_store::bus::Event],
+    agent: &str,
+) -> Vec<&'a brain_store::bus::Event> {
+    events
+        .iter()
+        .filter(|e| {
+            e.class == brain_store::EventClass::PresenceDelta
+                && e.agent_id.as_deref() == Some(agent)
+        })
+        .collect()
+}
+
+fn m4_roster_entry<'a>(disc: &'a Value, agent: &str) -> &'a Value {
+    disc["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["agent_id"] == json!(agent))
+        .unwrap_or_else(|| panic!("agent {agent} in roster: {disc}"))
+}
+
+/// (d) Presence deltas: one per attached SPACE on register/end —
+/// a plain brain is its own space, a bundle attachment lands in its
+/// bundle_space (one hop, deduped against a direct space attach),
+/// heartbeats emit none, and with delta appends fault-blocked the
+/// registration still succeeds and the DERIVED roster stays correct
+/// (deltas are notifications, never truth; never via bus_outbox).
+#[tokio::test]
+async fn m4_presence_deltas_register_end_only_per_space() {
+    let h = harness();
+    let admin = "sess-m4-admin";
+    call(
+        &h,
+        admin,
+        "attach",
+        json!({ "brains": ["plan/space"], "create": true, "kind": "space" }),
+    )
+    .await;
+    call(
+        &h,
+        admin,
+        "attach",
+        json!({ "brains": ["plan/run"], "create": true, "kind": "bundle",
+                "space": "plan/space" }),
+    )
+    .await;
+    call(
+        &h,
+        admin,
+        "attach",
+        json!({ "brains": ["room"], "create": true }),
+    )
+    .await;
+
+    // Register attached to plain + space + its bundle at once.
+    let agent_a = m4_register(
+        &h,
+        "sess-m4-a",
+        &["room", "plan/space", "plan/run"],
+        &["room", "plan/space"],
+        "muse",
+        "implementer",
+        false,
+    )
+    .await;
+
+    let room = m4_events(&h, "room").await;
+    let deltas = m4_presence(&room, &agent_a);
+    assert_eq!(deltas.len(), 1, "one registered delta in room: {room:?}");
+    assert!(deltas[0].body.contains("registered"), "{}", deltas[0].body);
+    assert!(
+        deltas[0].body.contains("implementer") && deltas[0].body.contains("muse"),
+        "labels ride as provenance: {}",
+        deltas[0].body
+    );
+    let space = m4_events(&h, "plan/space").await;
+    assert_eq!(
+        m4_presence(&space, &agent_a).len(),
+        1,
+        "bundle attachment deduped into its space: {space:?}"
+    );
+    let bundle = m4_events(&h, "plan/run").await;
+    assert!(
+        m4_presence(&bundle, &agent_a).is_empty(),
+        "no delta lands in the bundle itself: {bundle:?}"
+    );
+    // Direct appends, never the outbox.
+    for brain in ["room", "plan/space"] {
+        let b = h
+            .state
+            .brain(&BrainName::parse(brain).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            b.partition.bus().outbox_backlog().unwrap().0,
+            0,
+            "{brain}: presence deltas are not routed through bus_outbox"
+        );
+    }
+
+    // Heartbeats (dispatch touches + an explicit registry heartbeat)
+    // emit NO deltas.
+    call(&h, "sess-m4-a", "discover", json!({})).await;
+    call(
+        &h,
+        "sess-m4-a",
+        "think",
+        json!({ "query": "anything", "brains": ["room"] }),
+    )
+    .await;
+    h.state
+        .registry
+        .heartbeat(&agent_a, chrono::Utc::now())
+        .unwrap();
+    assert_eq!(
+        m4_presence(&m4_events(&h, "room").await, &agent_a).len(),
+        1,
+        "heartbeat emits no presence_delta"
+    );
+
+    // End: exactly one more delta per space; roster derives ended.
+    assert!(
+        h.state.end_agent(&agent_a).await.unwrap(),
+        "first end lands"
+    );
+    let room = m4_events(&h, "room").await;
+    let deltas = m4_presence(&room, &agent_a);
+    assert_eq!(deltas.len(), 2, "registered + ended: {room:?}");
+    assert!(deltas[1].body.contains("ended"), "{}", deltas[1].body);
+    assert_eq!(
+        m4_presence(&m4_events(&h, "plan/space").await, &agent_a).len(),
+        2,
+        "ended delta also lands in the bundle's space"
+    );
+    let disc = call(&h, admin, "discover", json!({ "agents": true })).await;
+    let entry = m4_roster_entry(&disc, &agent_a);
+    assert_eq!(entry["present"], false, "{entry}");
+    assert_ne!(entry["ended_at"], Value::Null, "{entry}");
+    // A second end is not a delta.
+    assert!(!h.state.end_agent(&agent_a).await.unwrap());
+    assert_eq!(
+        m4_presence(&m4_events(&h, "room").await, &agent_a).len(),
+        2,
+        "already-ended end emits nothing"
+    );
+
+    // Fault-blocked delta appends: registration still succeeds and
+    // the roster (the truth) is correct; the delta is simply lost.
+    let db = h.home.path().join("brains/room/state.sqlite");
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER m4_kill_append BEFORE INSERT ON bus_events \
+         BEGIN SELECT RAISE(ABORT, 'delta append down'); END;",
+    )
+    .unwrap();
+    drop(raw);
+    let room_before = m4_events(&h, "room").await.len();
+    let agent_c = m4_register(
+        &h,
+        "sess-m4-c",
+        &["room"],
+        &["room"],
+        "codex",
+        "orchestrator",
+        false,
+    )
+    .await;
+    let disc = call(&h, admin, "discover", json!({ "agents": true })).await;
+    assert_eq!(
+        m4_roster_entry(&disc, &agent_c)["present"],
+        true,
+        "roster stays correct with delta appends fault-blocked: {disc}"
+    );
+    assert_eq!(
+        m4_events(&h, "room").await.len(),
+        room_before,
+        "the blocked delta is lost, not queued"
+    );
+    assert!(
+        h.state.end_agent(&agent_c).await.unwrap(),
+        "end also succeeds while its delta append is blocked"
+    );
+    let disc = call(&h, admin, "discover", json!({ "agents": true })).await;
+    assert_eq!(m4_roster_entry(&disc, &agent_c)["present"], false);
+    assert_eq!(m4_events(&h, "room").await.len(), room_before);
+}
+
+/// (a) Blocker later-seam round-trip across a daemon restart: the
+/// blocking daemon is gone before a differently-labeled session on
+/// a fresh daemon pulls, sees, and resolves the blocker; the
+/// original session (rehydrated) pulls the threaded reply.
+#[tokio::test]
+async fn m4_blocker_later_seam_across_daemon_restart() {
+    let home = Arc::new(tempfile::tempdir().unwrap());
+    let (blocker_id, item_id, worker_agent);
+    {
+        let embedder = Arc::new(HashEmbedder::new(64));
+        let h = harness_at(home.clone(), embedder.clone(), embedder);
+        worker_agent = m4_register(
+            &h,
+            "sess-m4-worker",
+            &["room"],
+            &["room"],
+            "muse",
+            "implementer",
+            true,
+        )
+        .await;
+        let added = call(
+            &h,
+            "sess-m4-worker",
+            "plan",
+            json!({ "brain": "room", "op": "add", "item_type": "task",
+                    "title": "ship the release" }),
+        )
+        .await;
+        item_id = added["id"].as_i64().unwrap();
+        let published = call(
+            &h,
+            "sess-m4-worker",
+            "bus",
+            json!({ "op": "publish", "brain": "room", "class": "blocker",
+                    "body": "waiting on signing credentials", "item_id": item_id }),
+        )
+        .await;
+        blocker_id = published["ref"]
+            .as_str()
+            .unwrap()
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .to_string();
+    } // daemon 1 gone with the blocker still open.
+
+    let embedder = Arc::new(HashEmbedder::new(64));
+    let h2 = harness_at(home, embedder.clone(), embedder);
+    // A differently-labeled gate session on the fresh daemon.
+    m4_register(
+        &h2,
+        "sess-m4-gate",
+        &["room"],
+        &["room"],
+        "codex",
+        "orchestrator",
+        false,
+    )
+    .await;
+    let page = call(&h2, "sess-m4-gate", "bus", json!({ "op": "inbox" })).await;
+    let seen = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["event_id"] == json!(blocker_id))
+        .unwrap_or_else(|| panic!("blocker pulled unacked after restart: {page}"));
+    assert_eq!(seen["class"], "blocker");
+    assert_eq!(seen["from"], json!(worker_agent));
+    let brain = h2
+        .state
+        .brain(&BrainName::parse("room").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        brain
+            .partition
+            .ledger()
+            .unresolved_blockers(item_id)
+            .unwrap(),
+        vec![blocker_id.clone()],
+        "the gate row survived the restart"
+    );
+
+    let resolved = call(
+        &h2,
+        "sess-m4-gate",
+        "bus",
+        json!({ "op": "resolve", "brain": "room", "event_id": blocker_id,
+                "body": "credentials landed" }),
+    )
+    .await;
+    assert_eq!(resolved["resolved"], true, "{resolved}");
+    assert!(brain
+        .partition
+        .ledger()
+        .unresolved_blockers(item_id)
+        .unwrap()
+        .is_empty());
+
+    // The worker's rehydrated session pulls the threaded reply.
+    let page = call(&h2, "sess-m4-worker", "bus", json!({ "op": "inbox" })).await;
+    let reply = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["preview"] == "credentials landed")
+        .unwrap_or_else(|| panic!("worker pulls the resolve reply: {page}"));
+    let followed = call(
+        &h2,
+        "sess-m4-worker",
+        "think",
+        json!({ "ref": reply["ref"].as_str().unwrap() }),
+    )
+    .await;
+    assert!(
+        followed.to_string().contains(&blocker_id),
+        "the reply threads onto the pre-restart blocker: {followed}"
+    );
+}
+
+/// (c) PIN SURVIVES BUNDLE DELETION: a space thread referenced from
+/// a bundle item is pinned in the space; the bundle closes out and
+/// is deleted; a fresh space-only session still finds the decision
+/// by think, its evidence still follows to the space event, and a
+/// post-deletion re-pin returns the ONE original decision.
+#[tokio::test]
+async fn m4_pin_survives_bundle_deletion() {
+    let h = harness();
+    let s = "sess-m4-pin";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/space"], "create": true, "kind": "space" }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/run"], "create": true, "kind": "bundle",
+                "space": "plan/space" }),
+    )
+    .await;
+    m4_register(
+        &h,
+        s,
+        &["plan/space", "plan/run"],
+        &["plan/space"],
+        "muse",
+        "implementer",
+        false,
+    )
+    .await;
+
+    // The space-owned thread the bundle will reference.
+    let chat = call(
+        &h,
+        s,
+        "bus",
+        json!({ "op": "publish", "brain": "plan/space", "class": "chat",
+                "body": "Keep pins in the space\nbundle deletion must not lose decisions" }),
+    )
+    .await;
+    let event_ref = chat["ref"].as_str().unwrap().to_string();
+    let event_id = event_ref.rsplit(':').next().unwrap().to_string();
+
+    // Bundle-local item referencing the space thread, then closed.
+    let bundle_item = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/run", "op": "add", "item_type": "task",
+                "title": "run-local follow-up" }),
+    )
+    .await;
+    let bundle_item_id = bundle_item["id"].as_i64().unwrap();
+    call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/run", "op": "update", "id": bundle_item_id,
+                "add_refs": [["record", event_ref.clone()]] }),
+    )
+    .await;
+
+    // Pin in the SPACE (the only lawful home).
+    let pinned = call(
+        &h,
+        s,
+        "bus",
+        json!({ "op": "pin", "brain": "plan/space", "event_id": event_id }),
+    )
+    .await;
+    let decision_ref = pinned["ref"].as_str().unwrap().to_string();
+    assert!(decision_ref.starts_with("plan/space:"), "{pinned}");
+
+    // Close out the bundle item and delete the bundle.
+    call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/run", "op": "update", "id": bundle_item_id,
+                "status": "done" }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "delete",
+        json!({ "brain": "plan/run", "confirm": "plan/run" }),
+    )
+    .await;
+    assert!(!h.home.path().join("brains/plan/run/state.sqlite").is_file());
+
+    // Fresh session, attached to the space ONLY.
+    let fresh = "sess-m4-pin-fresh";
+    m4_register(
+        &h,
+        fresh,
+        &["plan/space"],
+        &["plan/space"],
+        "codex",
+        "orchestrator",
+        false,
+    )
+    .await;
+    let out = call(
+        &h,
+        fresh,
+        "think",
+        json!({ "query": "Keep pins in the space", "brains": ["plan/space"] }),
+    )
+    .await;
+    assert!(
+        out["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["record"] == json!(decision_ref)),
+        "decision discoverable after bundle deletion: {out}"
+    );
+    let evidence = call(
+        &h,
+        fresh,
+        "think",
+        json!({ "ref": decision_ref, "view": "evidence" }),
+    )
+    .await;
+    assert!(
+        evidence.to_string().contains(&event_id),
+        "evidence still cites the space event: {evidence}"
+    );
+    let followed = call(&h, fresh, "think", json!({ "ref": event_ref })).await;
+    assert!(
+        followed
+            .to_string()
+            .contains("bundle deletion must not lose decisions"),
+        "the space event body still follows: {followed}"
+    );
+
+    // Post-deletion re-pin: still exactly one decision.
+    let repinned = call(
+        &h,
+        fresh,
+        "bus",
+        json!({ "op": "pin", "brain": "plan/space", "event_id": event_id,
+                "title": "a second title must not mint a second decision" }),
+    )
+    .await;
+    assert_eq!(repinned["ref"], json!(decision_ref), "{repinned}");
+    let space_brain = h
+        .state
+        .brain(&BrainName::parse("plan/space").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        space_brain
+            .knowledge
+            .find_by_title("Keep pins in the space")
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "exactly one decision after bundle deletion + re-pin"
     );
 }

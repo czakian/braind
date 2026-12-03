@@ -179,14 +179,21 @@ async fn m3_full_delegate_claim_propose_accept_walk() {
     assert_eq!(dels.len(), 1, "read_ack must not advance: {page}");
     assert_eq!(dels[0]["state"], "read");
 
-    // ack is the cursor advance: gone afterwards.
-    dispatch(
-        &st,
-        b,
-        "bus",
-        json!({ "op": "ack", "event_ids": [event_id] }),
-    )
-    .await;
+    // ack is the cursor advance: gone afterwards. The batch is the
+    // whole handed-out page — the three M4 registration presence
+    // deltas sit ahead of the delegation in seq order, and the
+    // contiguous-cursor ack law settles the full run.
+    let ack_ids: Vec<Value> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["event_id"].clone())
+        .collect();
+    assert!(
+        ack_ids.contains(&json!(event_id)),
+        "page hands out the delegation: {page}"
+    );
+    dispatch(&st, b, "bus", json!({ "op": "ack", "event_ids": ack_ids })).await;
     let page = inbox(&st, b).await;
     assert_eq!(items_of(&page, "delegation").len(), 0, "{page}");
 

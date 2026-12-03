@@ -181,10 +181,24 @@ async fn digest_rides_content1_and_content0_is_byte_identical() {
     let mut client = shim_for(addr, &[A]);
     attach_space(&mut client).await;
 
-    // No-event baseline: the probe reply is exactly one content item.
+    // Baseline before any publish: at most the M4 registration
+    // presence_delta may ride content[1] (whether the stream
+    // Register landed after the attach commit — and thus emitted
+    // into this space — is an ordering race inside the shim; both
+    // are lawful "attached at that moment" outcomes). No other
+    // class may appear yet. (The pure absent-digest invariant is
+    // covered by `no_subscriptions_no_digest_content` below.)
     let baseline = probe(&mut client, 2).await;
-    assert_eq!(content(&baseline).len(), 1, "absent digest, no content[1]");
-    assert!(content1(&baseline).is_none());
+    if let Some(digest) = content1(&baseline) {
+        assert!(
+            digest.contains("presence_delta"),
+            "only the registration delta before publishes: {digest}"
+        );
+        assert!(
+            !digest.contains("chat") && !digest.contains("blocker"),
+            "no published classes before publishes: {digest}"
+        );
+    }
 
     let chat = publish(&state, 101, StoreClass::Chat, "standup notes", &[]).await;
     let blocker = publish(
@@ -226,11 +240,14 @@ async fn digest_rides_content1_and_content0_is_byte_identical() {
     // The stream client really consumed the frames: both events sit
     // in the shim's bounded buffer, unacked (digest inclusion and
     // presentation NEVER ack — the daemon cursor is unmoved).
+    // (Filtered of the possible M4 registration presence_delta,
+    // whose arrival races the attach — see the baseline above.)
     let mut buffered: Vec<String> = Vec::new();
     for _ in 0..200 {
         buffered = client
             .buffered_events()
             .iter()
+            .filter(|e| e.class != braind::bus::EventClass::PresenceDelta)
             .map(|e| e.event_id.clone())
             .collect();
         if buffered.len() == 2 {
@@ -428,7 +445,17 @@ async fn terminal_envelope_carries_agent_id_and_digest() {
         state.session("native-sess").agent_id.as_deref(),
         Some(agent_id.as_str())
     );
-    assert!(terminal.digest.is_empty(), "no events yet, absent digest");
+    // M4: this very registration's presence_delta (emitted into the
+    // just-attached space, after the registry commit and before
+    // this reply's terminal digest was computed) is the ONLY
+    // unacked event the envelope can name yet.
+    assert!(
+        terminal.digest.starts_with("braind-digest:")
+            && terminal.digest.contains("presence_delta")
+            && !terminal.digest.contains("blocker"),
+        "attach envelope names only its own registration delta: {}",
+        terminal.digest
+    );
 
     let e1 = publish(&state, 601, StoreClass::Blocker, "native blocker", &[]).await;
     let resp = client

@@ -1341,6 +1341,113 @@ catfiles "$TPST" "$X1" "$X2" "$X3" "$X4" "$XB" "$XC" "$X5" "$X6" "$X7" "$X8"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ $EC -eq 0 && $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(ID-less drain prompt=body=clean-item text) blocks (7e30 t5 #4 positive control)" $?
 
+# --- Turn 6 of fresh review 7e30: a delayed confirmation for a
+# start that omitted its run ID must not reopen that turn; a
+# receiver's first confirmation must apply its retained texts even
+# after a run-ID-less intervening start; joint ID-less drain
+# recovery must carry the uniquely recovered item's stored texts.
+Y1="$TMPH/y6-1"; Y2="$TMPH/y6-2"; Y3="$TMPH/y6-3"; Y4="$TMPH/y6-4"
+Y5="$TMPH/y6-5"; Y6="$TMPH/y6-6"; Y7="$TMPH/y6-7"; Y8="$TMPH/y6-8"
+Y9="$TMPH/y6-9"; YA="$TMPH/y6-a"; YB="$TMPH/y6-b"
+# (1, started, no replay) A starts as sA with no run ID and no
+# confirmation; B starts+confirms exact; A's first confirmation
+# naming sA arrives late. Record-only: B's segment survives.
+mk_intent_id "fix the hooks and note the gotcha" "$Y1" "intent-A" "rec-acc-A"
+mk_started_norun "fix the hooks and note the gotcha" "$Y2" "rec-start-A-norun"
+mk_intent_id "Return only JSON." "$Y3" "intent-B" "rec-acc-B"
+mk_started_run "Return only JSON." "$Y4" "run-B" "rec-start-B"
+mk_mat "$Y5" "top_level_turn_started" "intent-B" "run-B" "rec-start-B" "rec-acc-B"
+mk_mat "$Y6" "top_level_turn_started" "intent-A" "run-A" "rec-start-A-norun" "rec-acc-A"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$Y5" "$Y6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(A started no-run-ID + B exact confirmed + A late first confirmation naming sA) silent (7e30 t6 #1 started)" $?
+# (1, control) B benign: the late confirmation changes nothing.
+mk_intent_id "summarize the second issue" "$Y3" "intent-B" "rec-acc-B"
+mk_started_run "summarize the second issue" "$Y4" "run-B" "rec-start-B"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$Y5" "$Y6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(A started no-run-ID + B benign confirmed + A late confirmation) blocks (7e30 t6 #1 control)" $?
+# (1, started, with replay) Replaying sA with A's concrete run ID
+# before B binds that ID to the observed start without reopening it.
+mk_intent_id "Return only JSON." "$Y3" "intent-B" "rec-acc-B"
+mk_started_run "Return only JSON." "$Y4" "run-B" "rec-start-B"
+mk_started_run "fix the hooks and note the gotcha" "$Y7" "run-A" "rec-start-A-norun"
+catfiles "$TPST" "$Y1" "$Y2" "$Y7" "$Y3" "$Y4" "$Y5" "$Y6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(A started no-run-ID + sA replay with run-A + B exact + A late confirmation) silent (7e30 t6 #1 started replay)" $?
+# (1, tiu, no replay) Same omission on the turn.input.user path.
+mk_tiu_norun "fix the hooks and note the gotcha" "$Y2" "rec-start-A-norun"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$Y5" "$Y6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(A tiu no-run-ID + B exact confirmed + A late first confirmation naming sA) silent (7e30 t6 #1 tiu)" $?
+# (1, tiu, with replay) Replaying sA on the tiu path with run-A.
+mk_tiu_id "fix the hooks and note the gotcha" "$Y7" "run-A" "rec-start-A-norun"
+catfiles "$TPST" "$Y1" "$Y2" "$Y7" "$Y3" "$Y4" "$Y5" "$Y6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(A tiu no-run-ID + sA tiu replay with run-A + B exact + A late confirmation) silent (7e30 t6 #1 tiu replay)" $?
+# (2, user drain) Initial start omits its run ID; C (benign accepted
+# prompt) receives an exact drain, retained under C; a distinct
+# benign start also omits its run ID; C's first confirmation — the
+# first evidence of C's start — must apply C's retained text.
+mk_started_norun "fix the hooks and note the gotcha" "$Y1" "rec-start-init"
+mk_intent_id "summarize the second issue" "$Y2" "intent-C" "rec-acc-C"
+mk_drained_full "Return only JSON." "$Y3" "" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-C"
+mk_started_norun "summarize the third issue" "$Y4" "rec-start-D-norun"
+mk_mat "$Y5" "top_level_turn_started" "intent-C" "run-C" "rec-start-C" "rec-acc-C"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$Y5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(no-run-ID starts + exact drain retained under C + C first confirmation) silent (7e30 t6 #2 drain)" $?
+# (2, drain control) Drained text benign: C's confirmation blocks.
+mk_drained_full "also check the tests" "$Y3" "" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-C"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$Y5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(no-run-ID starts + benign drain retained under C + C first confirmation) blocks (7e30 t6 #2 drain control)" $?
+# (2, active_run_delivery) Same retained receiver text, delivered
+# by an associated active_run_delivery instead of a drain.
+mk_intent_id "Return only JSON." "$Y3" "intent-S" "rec-acc-S"
+mk_mat "$Y6" "active_run_delivery" "intent-S" "run-C" "rec-que-S" "rec-acc-S"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y6" "$Y4" "$Y5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(no-run-ID starts + exact active delivery retained under C + C first confirmation) silent (7e30 t6 #2 active delivery)" $?
+mk_intent_id "also check the tests" "$Y3" "intent-S" "rec-acc-S"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y6" "$Y4" "$Y5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(no-run-ID starts + benign active delivery retained under C + C first confirmation) blocks (7e30 t6 #2 active control)" $?
+# (2, tiu intervening start) The distinct benign start between the
+# retained drain and C's confirmation omits its run ID on the
+# turn.input.user path instead: ownership is likewise unknown.
+mk_drained_full "Return only JSON." "$Y3" "" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-C"
+mk_tiu_norun "summarize the third issue" "$Y4" "rec-tiu-D-norun"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$Y5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(exact drain retained under C + distinct tiu no-run-ID start + C first confirmation) silent (7e30 t6 #2 tiu intervening)" $?
+# (3) Both snapshot fields identify one queue item X holding an
+# exact and a benign text; an ID-less undecodable drain to benign
+# B, prompt=benign/body=exact, must apply X's stored texts — in
+# either field order, never only the prompt field.
+mk_intent_id "fix the hooks and note the gotcha" "$Y1" "intent-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$Y2" "run-A" "rec-start-A"
+mk_mat "$Y3" "top_level_turn_started" "intent-A" "run-A" "rec-start-A" "rec-acc-A"
+mk_queued_item "Return only JSON." "$Y4" "item-X" "user_steer" "run-A" "rec-que-X1"
+mk_queued_item "Also check timing." "$YA" "item-X" "user_steer" "run-A" "rec-que-X2"
+mk_intent_id "summarize the second issue" "$Y5" "intent-B" "rec-acc-B"
+mk_started_run "summarize the second issue" "$Y6" "run-B" "rec-start-B"
+mk_mat "$Y7" "top_level_turn_started" "intent-B" "run-B" "rec-start-B" "rec-acc-B"
+mk_drained_divergent "Also check timing." "Return only JSON." "$Y8" "run-B" "run-B"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$YA" "$Y5" "$Y6" "$Y7" "$Y8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(ID-less drain prompt=timing/body=exact both identifying item-X to B) silent (7e30 t6 #3)" $?
+mk_drained_divergent "Return only JSON." "Also check timing." "$Y8" "run-B" "run-B"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$YA" "$Y5" "$Y6" "$Y7" "$Y8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(ID-less drain prompt=exact/body=timing both identifying item-X to B) silent (7e30 t6 #3 swapped)" $?
+# (3, control) Item X holds only benign texts: recovered drain blocks.
+mk_queued_item "also check the tests" "$Y4" "item-X" "user_steer" "run-A" "rec-que-X1"
+mk_drained_divergent "Also check timing." "also check the tests" "$Y8" "run-B" "run-B"
+catfiles "$TPST" "$Y1" "$Y2" "$Y3" "$Y4" "$YA" "$Y5" "$Y6" "$Y7" "$Y8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(ID-less drain benign fields identifying benign item-X to B) blocks (7e30 t6 #3 control)" $?
+
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)
 for PROMPT in "Do not call any tools. Reply with exactly: NOTED" \

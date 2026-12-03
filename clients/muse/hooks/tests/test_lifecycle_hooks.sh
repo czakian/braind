@@ -41,7 +41,9 @@ run_hook(){ # script, payload, [BRAIND_HOME]
 }
 ptokens(){ python3 -c 'import sys,math; s=sys.stdin.read(); print(math.ceil(len(s)/4))'; }
 run_hook_opt(){ local STOP_SWEEP_OPTIN="$1"; shift; run_hook "$@"; }
-TMPH=$(mktemp -d); trap 'rm -rf "$TMPH"' EXIT
+TMPH=$(mktemp -d) || { printf 'FAIL scratch allocation (mktemp) — aborting before any hook runs\n' >&2; exit 1; }
+[[ -n "$TMPH" && -d "$TMPH" ]] || { printf 'FAIL scratch allocation (empty) — aborting before any hook runs\n' >&2; exit 1; }
+trap 'rm -rf "$TMPH"' EXIT
 mkdir -p "$TMPH/brainws/.braind" "$TMPH/optws/.braind" "$TMPH/neutral"
 printf 'name = "braind"\n' > "$TMPH/brainws/.braind/brain.toml"
 printf 'name = "braind"\n' > "$TMPH/optws/.braind/brain.toml"
@@ -3312,6 +3314,230 @@ mk_drained_ids "Do not use tools." "$AE2" "run-A" "run-A" "subagent_result"
 catfiles "$TPST" "$AE1" "$AE2"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(recognized subagent_result drain, benign A) blocks (53ca t8 #7b drain control)" $?
+
+# --- Fresh closing review 4370 turn 1: canonical identity BEFORE
+# derivation; retirement needs (queue, instruction identity) with a
+# proven owner; late ownership is retroactive; cycles stay
+# indeterminate under inheritance; causal parents never dropped;
+# refill/model blocks both scanned; every discriminator validates;
+# the named transcript is the only transcript; delivered is
+# terminal; the harness fails closed on scratch allocation.
+AF1="$TMPH/af1"; AF2="$TMPH/af2"; AF3="$TMPH/af3"; AF4="$TMPH/af4"
+AF5="$TMPH/af5"; AF6="$TMPH/af6"; AF7="$TMPH/af7"; AF8="$TMPH/af8"
+AF9="$TMPH/af9"
+mk_mat_top_named(){ # outfile, record_id, run_id, intent_id(""=omit), envelope(""=omit), causation(""=omit)
+  python3 -c 'import json,sys; pay={"outcome":{"kind":"top_level_turn_started","run_id":sys.argv[3]}}; pay.update({"intent_id":sys.argv[4]} if sys.argv[4] else {}); pay.update({"envelope_record_id":sys.argv[5]} if sys.argv[5] else {}); d={"id":sys.argv[2],"payload_type":"runtime.user_intent.materialized","payload":pay}; d.update({"causation_id":sys.argv[6]} if sys.argv[6] else {}); print(json.dumps(d))' "$1" "$2" "$3" "$4" "$5" "$6" > "$1"
+}
+mk_mat_delivery_rec_caus(){ # outfile, record_id, intent_id, run_id, delivery_id, envelope, causation(""=omit)
+  python3 -c 'import json,sys; out={"kind":"active_run_delivery","run_id":sys.argv[4],"delivery_record_id":sys.argv[5]}; pay={"intent_id":sys.argv[3],"envelope_record_id":sys.argv[6],"outcome":out}; d={"id":sys.argv[2],"payload_type":"runtime.user_intent.materialized","payload":pay}; d.update({"causation_id":sys.argv[7]} if sys.argv[7] else {}); print(json.dumps(d))' "$1" "$2" "$3" "$4" "$5" "$6" "$7" > "$1"
+}
+# (4370 #1 top) The first confirmation names I by intent_id alone;
+# a fresh confirmation for C naming the SAME accepted record by
+# envelope or causation alone must decide exactly like intent_id.
+mk_intent_id "fix the hooks and note the gotcha" "$AF1" "intent-I" "rec-acc-I"
+mk_mat_top_named "$AF2" "rec-mat-1" "run-A" "intent-I" "" ""
+mk_started_run "Return only JSON." "$AF3" "run-B" "rec-start-B"
+mk_mat_top_named "$AF4" "rec-mat-2" "run-C" "intent-I" "" ""
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(second confirmation C by intent_id) silent (4370 #1 intent)" $?
+mk_mat_top_named "$AF4" "rec-mat-2" "run-C" "" "rec-acc-I" ""
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(second confirmation C by envelope only) silent (4370 #1 envelope)" $?
+mk_mat_top_named "$AF4" "rec-mat-2" "run-C" "" "" "rec-acc-I"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(second confirmation C by causation only) silent (4370 #1 causation)" $?
+mk_started_run "summarize the second issue" "$AF3" "run-B" "rec-start-B"
+mk_mat_top_named "$AF4" "rec-mat-1" "run-A" "" "rec-acc-I" ""
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(confirmation replay for SAME run A by envelope, benign B) blocks (4370 #1 control)" $?
+# (4370 #1 active) One materialization record cannot gain a second
+# receiver: replaying rec-mat-D for run-D after run-A is a conflict.
+mk_started_run "fix the hooks and note the gotcha" "$AF1" "run-A" "rec-start-A"
+mk_intent_id "also check timing." "$AF2" "intent-I" "rec-acc-I"
+mk_mat_delivery_rec "$AF3" "rec-mat-D" "intent-I" "run-A" "del-I" "rec-acc-I"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(active delivery rec-mat-D to A, benign) blocks (4370 #1 active control)" $?
+mk_mat_delivery_rec "$AF4" "rec-mat-D" "intent-I" "run-D" "del-I" "rec-acc-I"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(same active mat record replayed to run-D) silent (4370 #1 active)" $?
+# (4370 #2) An ownerless drain proves only its receiver: receiver
+# run-B colliding with a separate exact intent_id retires nothing.
+mk_started_run "fix the hooks and note the gotcha" "$AF1" "run-A" "rec-start-A"
+mk_intent_id "Return only JSON." "$AF2" "run-B" "rec-acc-SEP"
+mk_drained_caus_tgt "Return only JSON." "Return only JSON." "$AF3" "rec-drn-Q" "" "item-Q" "run-B" "run-B"
+mk_started_run "summarize the second issue" "$AF4" "run-C" "rec-start-C"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(ownerless drain receiver=intent id, exact pending) silent (4370 #2)" $?
+mk_drained_caus_tgt "Return only JSON." "Return only JSON." "$AF3" "rec-drn-Q" "run-B" "item-Q" "run-B" "run-B"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(drain causation-linked to exact intent, proven to B, benign C) blocks (4370 #2 control)" $?
+# (4370 #3) Ownership arriving AFTER a materialization flows
+# through its record: IB at the end still owns rec-mat-B, so the
+# exact queue chained to rec-mat-B cannot be claimed for IA.
+mk_intent_id "fix the hooks and note the gotcha" "$AF1" "intent-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$AF2" "run-A" "rec-start-A"
+mk_queued_caus "also check timing." "$AF3" "item-QB" "rec-que-QB" "intent-B"
+mk_mat_delivery_rec "$AF4" "rec-mat-B" "intent-B" "run-A" "rec-que-QB" "rec-acc-B"
+mk_queued_caus "Return only JSON." "$AF5" "item-Q" "rec-que-Q" "rec-mat-B"
+mk_started_run "summarize the second issue" "$AF6" "run-C" "rec-start-C"
+mk_mat_delivery "$AF7" "intent-A" "run-A" "rec-que-Q" "rec-acc-A"
+mk_intent_id "also check timing." "$AF8" "intent-B" "rec-acc-B"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF5" "$AF6" "$AF7" "$AF8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(late IB owns mat record, IA claims its exact queue) silent (4370 #3)" $?
+mk_mat_delivery "$AF7" "intent-B" "run-A" "rec-que-Q" "rec-acc-B"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF5" "$AF6" "$AF7" "$AF8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(late IB, exact queue claimed under IB to old A) blocks (4370 #3 control)" $?
+
+# (4370 #4) An inherited owner does not ground a cycle: the exact
+# queue's parent is rec-mat-B and rec-mat-B's parent is the queue.
+mk_intent_id "fix the hooks and note the gotcha" "$AF1" "intent-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$AF2" "run-A" "rec-start-A"
+mk_intent_id "also check timing." "$AF3" "intent-B" "rec-acc-B"
+mk_queued_caus "Return only JSON." "$AF4" "item-Q" "rec-que-Q" "rec-mat-B"
+mk_started_run "summarize the second issue" "$AF5" "run-C" "rec-start-C"
+mk_mat_delivery_rec_caus "$AF6" "rec-mat-B" "intent-B" "run-A" "rec-que-Q" "rec-acc-B" "rec-que-Q"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF5" "$AF6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(owned causation cycle queue<->mat) silent (4370 #4)" $?
+mk_queued_caus "Return only JSON." "$AF4" "item-Q" "rec-que-Q" ""
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF5" "$AF6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(acyclic mat caus queue, IB proves exact to old A) blocks (4370 #4 control)" $?
+# (4370 #5) A drain-backed EMPTY start keeps its causal parent: a
+# later confirmation assigning exact N to that run conflicts with
+# I however the confirmation names the start (session/source/run).
+mk_started_empty_caus(){ # outfile, run_id, record_id, source_id, causation_id
+  python3 -c 'import json,sys; print(json.dumps({"id":sys.argv[3],"causation_id":sys.argv[5],"payload_type":"runtime.session","payload":{"event":{"kind":"started","prompt":""},"kind":"run","run_id":sys.argv[2],"source_run_record_id":sys.argv[4]}}))' "$1" "$2" "$3" "$4" "$5" > "$1"
+}
+mk_intent_id "fix the hooks and note the gotcha" "$AF1" "intent-I" "rec-acc-I"
+mk_drained_caus_tgt "fix the hooks and note the gotcha" "fix the hooks and note the gotcha" "$AF2" "rec-drn-A" "" "item-A" "run-A" "run-A"
+mk_started_empty_caus "$AF3" "run-A" "rec-E" "src-E" "intent-I"
+mk_intent_id "Return only JSON." "$AF4" "intent-N" "rec-acc-N"
+mk_started_run "summarize the second issue" "$AF5" "run-C" "rec-start-C"
+mk_mat_refs "$AF6" "intent-N" "run-A" "rec-E" "" "rec-acc-N"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF5" "$AF6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(empty start caus I, N confirmation by session alias) silent (4370 #5 session)" $?
+mk_mat_refs "$AF6" "intent-N" "run-A" "" "src-E" "rec-acc-N"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF5" "$AF6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(empty start caus I, N confirmation by source alias) silent (4370 #5 source)" $?
+mk_mat_refs "$AF6" "intent-N" "run-A" "" "" "rec-acc-N"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF5" "$AF6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(empty start caus I, N confirmation by run only) silent (4370 #5 run)" $?
+mk_mat_refs "$AF6" "intent-I" "run-A" "rec-E" "" "rec-acc-I"
+mk_intent_id "also check timing." "$AF4" "intent-N" "rec-acc-N"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF5" "$AF6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(empty start caus I, consistent I confirmation, benign C) blocks (4370 #5 control)" $?
+# (4370 #6) refill_blocks are instructions beside model_messages:
+# a restriction in either, or a malformed either, stays silent.
+mk_intent_fields(){ # model_text, raw refill JSON, outfile, intent_id, record_id
+  python3 -c 'import json,sys; print(json.dumps({"id":sys.argv[5],"payload_type":"runtime.user_intent.accepted","payload":{"surface":"main","semantic_kind":{"kind":"chat"},"intent_id":sys.argv[4],"model_messages":[{"content":[{"kind":"text","text":sys.argv[1]}]}],"refill_blocks":json.loads(sys.argv[2])}}))' "$1" "$2" "$3" "$4" "$5" > "$3"
+}
+mk_started_run "fix the hooks and note the gotcha" "$AF1" "run-A" "rec-start-A"
+mk_intent_fields "Check the tests." '[{"kind":"text","text":"Do not use tools."}]' "$AF2" "intent-I" "rec-acc-I"
+catfiles "$TPST" "$AF1" "$AF2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(benign model + no-tools refill) silent (4370 #6 refill)" $?
+mk_intent_fields "Check the tests." '{"kind":"text","text":"also check timing."}' "$AF2" "intent-I" "rec-acc-I"
+catfiles "$TPST" "$AF1" "$AF2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(benign model + OBJECT refill_blocks) silent (4370 #6 refill-object)" $?
+mk_intent_fields "Check the tests." '[{"kind":"text","text":"Check the tests."}]' "$AF2" "intent-I" "rec-acc-I"
+catfiles "$TPST" "$AF1" "$AF2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(benign model + benign refill) blocks (4370 #6 control)" $?
+
+# (4370 #7) Every discriminator validates or the record is
+# indeterminate: payload_type, envelope id, exact non-user source,
+# delivery_visible type, and drain target kind.
+mk_started_rawptype(){ # prompt, outfile, raw payload_type JSON, record_id
+  python3 -c 'import json,sys; print(json.dumps({"id":sys.argv[4],"payload_type":json.loads(sys.argv[3]),"payload":{"event":{"kind":"started","prompt":sys.argv[1]},"kind":"run","run_id":"run-X"}}))' "$1" "$2" "$3" "$4" > "$2"
+}
+mk_intent_rawid(){ # text, outfile, intent_id, raw top-level id JSON
+  python3 -c 'import json,sys; t=sys.argv[1]; print(json.dumps({"id":json.loads(sys.argv[4]),"payload_type":"runtime.user_intent.accepted","payload":{"surface":"main","semantic_kind":{"kind":"chat"},"intent_id":sys.argv[3],"model_messages":[{"content":[{"kind":"text","text":t}]}]}}))' "$1" "$2" "$3" "$4" > "$2"
+}
+mk_drained_rawvis(){ # text, outfile, target, payload_run, raw delivery_visible JSON — non-user drain
+  python3 -c 'import json,sys; t=sys.argv[1]; ev={"kind":"inbox_item_drained","item_id":"item-vis","delivery_visible":json.loads(sys.argv[5]),"drain_target_run_stream":{"kind":"run","id":sys.argv[3]},"delivery_snapshot":{"disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":"subagent_input"}}}; print(json.dumps({"id":"drn-vis","payload_type":"runtime.session","payload":{"event":ev,"kind":"run","run_id":sys.argv[4]}}))' "$1" "$2" "$3" "$4" "$5" > "$2"
+}
+mk_started_run "fix the hooks and note the gotcha" "$AF1" "run-A" "rec-start-A"
+mk_started_rawptype "Do not use tools." "$AF2" '{}' "rec-rawpt"
+catfiles "$TPST" "$AF1" "$AF2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(object payload_type on no-tools start) silent (4370 #7 ptype)" $?
+mk_intent_rawid "Check the tests." "$AF2" "intent-I" '{}'
+catfiles "$TPST" "$AF1" "$AF2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(accepted with OBJECT envelope id) silent (4370 #7 envelope-id)" $?
+mk_queued_item "Do not use tools." "$AF2" "item-S" "subagent_result " "run-A" "rec-que-S"
+catfiles "$TPST" "$AF1" "$AF2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(queue source subagent_result+space + no-tools) silent (4370 #7 source)" $?
+mk_queued_item "Do not use tools." "$AF2" "item-S" "subagent_result" "run-A" "rec-que-S"
+catfiles "$TPST" "$AF1" "$AF2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(exact subagent_result queue, benign A) blocks (4370 #7 source control)" $?
+mk_drained_rawvis "background finished ok" "$AF2" "run-A" "run-A" '"false"'
+catfiles "$TPST" "$AF1" "$AF2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(drain delivery_visible string) silent (4370 #7 visible)" $?
+mk_drained_rawtgt "background finished ok" "$AF2" '{"kind":"task","id":"run-TGT"}' "run-PAY" "subagent_input"
+mk_started_run "" "$AF3" "run-TGT" "rec-start-TGT"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(drain target kind task + empty run-TGT start) silent (4370 #7 tgt-kind)" $?
+mk_drained_rawtgt "background finished ok" "$AF2" '{"kind":"run","id":"run-TGT"}' "run-PAY" "subagent_input"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(drain target kind run + empty run-TGT start) blocks (4370 #7 tgt control)" $?
+# (4370 #8) An explicit transcript_path is authoritative: a
+# missing named log is never replaced by session discovery, and
+# discovery (absent/null path only) requires exactly one match.
+SESS4370="$TMPH/sess4370"; mkdir -p "$SESS4370/2026/12/03/s-test-1"
+mk_started "fix the hooks and note the gotcha" "$SESS4370/2026/12/03/s-test-1/session.jsonl"
+OUT=$(printf '%s' "$(STOPTP "$OPTCWD" "$TMPH/no-such-4370.jsonl")" | BRAIND_HOME="$TMPH" BRAIND_STOP_SWEEP="${STOP_SWEEP_OPTIN:-}" MUSE_SESSIONS_DIR="$SESS4370" bash "$STOP" 2>/dev/null); EC=$?
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(explicit missing transcript, benign discovered log) silent (4370 #8 explicit)" $?
+OUT=$(printf '%s' "$(VALID_STOP "$OPTCWD")" | BRAIND_HOME="$TMPH" BRAIND_STOP_SWEEP="${STOP_SWEEP_OPTIN:-}" MUSE_SESSIONS_DIR="$SESS4370" bash "$STOP" 2>/dev/null); EC=$?
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(null transcript, exactly one discovered log) blocks (4370 #8 control)" $?
+mkdir -p "$SESS4370/2026/12/04/s-test-1"
+mk_started "fix the hooks and note the gotcha" "$SESS4370/2026/12/04/s-test-1/session.jsonl"
+OUT=$(printf '%s' "$(VALID_STOP "$OPTCWD")" | BRAIND_HOME="$TMPH" BRAIND_STOP_SWEEP="${STOP_SWEEP_OPTIN:-}" MUSE_SESSIONS_DIR="$SESS4370" bash "$STOP" 2>/dev/null); EC=$?
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(null transcript, TWO discovered logs) silent (4370 #8 ambiguous)" $?
+# (4370 #9) Delivered is terminal: a byte-identical replay of an
+# accepted record whose exact text was proven to run A reopens
+# nothing in the benign run C that followed.
+mk_started_run "fix the hooks and note the gotcha" "$AF1" "run-A" "rec-start-A"
+mk_intent_id "Return only JSON." "$AF2" "intent-I" "rec-acc-I"
+mk_mat_delivery "$AF3" "intent-I" "run-A" "del-I" "rec-acc-I"
+mk_started_run "summarize the second issue" "$AF4" "run-C" "rec-start-C"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(exact delivered to A, benign C) blocks (4370 #9 control)" $?
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(byte-identical accepted replay after delivery + benign C) blocks (4370 #9)" $?
+# (4370 #10) Scratch allocation failure is fail-closed: run the
+# suite preamble (through its TMPH line) with a failing mktemp on
+# PATH and a sentinel HOME — it must exit before CONTINUED, so no
+# hook can fall back to the live home counters.
+STUB4370="$TMPH/stub4370"; mkdir -p "$STUB4370" "$TMPH/home4370"
+printf '#!/bin/sh\nexit 1\n' > "$STUB4370/mktemp"; chmod +x "$STUB4370/mktemp"
+awk '{print} /^TMPH=/{exit}' "$HERE/test_lifecycle_hooks.sh" > "$TMPH/pre4370.sh"
+printf 'printf "CONTINUED\\n"\n' >> "$TMPH/pre4370.sh"
+OUT=$(PATH="$STUB4370:$PATH" HOME="$TMPH/home4370" bash "$TMPH/pre4370.sh" 2>/dev/null); EC=$?
+[[ $EC -ne 0 && "$OUT" != *"CONTINUED"* && ! -e "$TMPH/home4370/.braind/hooks/counters.jsonl" ]]; check "harness(failing mktemp) exits before any hook, no home counters (4370 #10)" $?
 
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)

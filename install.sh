@@ -258,9 +258,9 @@ fi
 
 command -v cargo >/dev/null || die "cargo not found — install Rust first: https://rustup.rs"
 
-FEATURES=candle
+FEATURES=grpc,candle
 if [ "$GPU" = auto ] && command -v nvcc >/dev/null && command -v nvidia-smi >/dev/null; then
-  FEATURES=candle,cuda
+  FEATURES=grpc,candle,cuda
 fi
 say "plan: $NAME → $BIN/$NAME, home $HOME_DIR, port $PORT, features $FEATURES"
 [ "$DRY" = 1 ] && say "dry run — nothing will change"
@@ -354,7 +354,7 @@ fi
 # --- config: written once, never overwritten ------------------------------
 if [ ! -f "$HOME_DIR/config.toml" ]; then
   DEVICE_LINE=""
-  [ "$FEATURES" = candle,cuda ] && DEVICE_LINE='device = "cuda:0"'
+  case ",$FEATURES," in (*,cuda,*) DEVICE_LINE='device = "cuda:0"' ;; esac
   if [ "$DRY" = 1 ]; then
     echo "  would write $HOME_DIR/config.toml (port $PORT${DEVICE_LINE:+, $DEVICE_LINE})"
   else

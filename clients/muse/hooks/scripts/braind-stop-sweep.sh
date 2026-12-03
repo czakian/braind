@@ -409,6 +409,9 @@ started_runs = set()  # runs whose top-level start was already processed:
 confirmed_runs = set()  # runs whose FIRST associated start confirmation
 # was processed: that first one must retain every decoded block of its
 # turn even when the started line already ran (74cd turn 7)
+seen_ids = set()  # every top-level record id observed (53ca t7 #1):
+# a causation target in this set resolved to a real record,
+# however it classified; one absent everywhere is unresolved.
 decoded_ids = {}  # intent/delivery/record id -> decoded instruction texts
 accepted_owner = {}  # accepted intent/record id -> canonical id of
 # the ONE accepted record it names (53ca t2 #5): a materialization
@@ -559,7 +562,16 @@ def apply_receiver_text(text, targets):
         if text not in run_texts.get(recv, []):
             run_texts.setdefault(recv, []).append(text)
 
-def unbound_consume_text(text, ids=()):
+def expand_ids(ids):
+    # Canonical expansion of an id set (53ca t7 #2): every alias
+    # of ONE start, decided before any text or ownership use.
+    out = set()
+    for i in ids:
+        if isinstance(i, str) and i:
+            out.update(canonical_ids(i) or {i})
+    return out
+
+def unbound_consume_text(text, ids=(), owner=None):
     # One delivery logged twice (accepted + queued/drained line): the
     # re-logged text leaves its pending entry ONLY when an intent /
     # delivery / record identity on the consuming line names that
@@ -567,8 +579,15 @@ def unbound_consume_text(text, ids=()):
     # is never identity — being already pending when another
     # delivery queued does not make this delivery its owner — so a
     # text-only match stays pending on queue and drain lines.
-    hits = [e for e in unbound if text in e["texts"] and any(
-        isinstance(i, str) and i and i in e["ids"] for i in ids)]
+    # When the consuming line's own instruction owner is proven
+    # (53ca t7 #4), an entry owned by a DIFFERENT accepted record
+    # never retires here — in particular not through a receiver
+    # run id that merely collides with that entry's intent id:
+    # retirement keys on (queue, instruction identity).
+    xids = expand_ids(ids)
+    hits = [e for e in unbound if text in e["texts"]
+            and any(i in e["ids"] for i in xids)
+            and (owner is None or e.get("owner") in (None, owner))]
     if len(hits) == 1:
         while text in hits[0]["texts"]:
             hits[0]["texts"].remove(text)
@@ -599,11 +618,22 @@ def propagate_causation(seeds):
     work = [i for i in seeds if isinstance(i, str) and i]
     while work:
         cur = work.pop()
-        owner = accepted_owner.get(cur)
-        conflicted = cur in accepted_conflicts
+        # Canonicalize FIRST (53ca t7 #2): the owner, conflict
+        # state and dependent edges of ONE start live on whichever
+        # alias each record happened to use, so all of them decide
+        # together — including an alias a replay supplied only
+        # after dependent records had already arrived.
+        expanded = canonical_ids(cur) or {cur}
+        _ows, conflicted = owners_for(sorted(expanded))
+        owner = next(iter(_ows)) if len(_ows) == 1 else None
+        if len(_ows) > 1:
+            conflicted = True
         if owner is None and not conflicted:
             continue
-        for dep in list(pending_causation.get(cur, ())):
+        _deps = set()
+        for _e in expanded:
+            _deps.update(pending_causation.get(_e, ()))
+        for dep in list(_deps):
             changed = False
             if conflicted and dep not in accepted_conflicts:
                 accepted_conflicts.add(dep)
@@ -623,10 +653,9 @@ def inherit_accepted_owner(ids, new_ids):
     # A supplied id claimed by two accepted records (or naming
     # two owners) taints the new ids instead (53ca t6 #2).
     new_ids = [i for i in new_ids if isinstance(i, str) and i]
-    owners = {accepted_owner[i] for i in ids
-              if isinstance(i, str) and i and i in accepted_owner}
-    if any(isinstance(i, str) and i in accepted_conflicts
-           for i in ids) or len(owners) > 1:
+    owners, _ic = owners_for([i for i in ids
+                              if isinstance(i, str) and i])
+    if _ic or len(owners) > 1:
         for i in new_ids:
             accepted_conflicts.add(i)
         propagate_causation(new_ids)
@@ -667,7 +696,7 @@ def unbound_link(text, ids, new_ids):
     # different intent is the same contradiction as a mismatched
     # envelope. Returns whether the link landed (53ca t3 #3).
     hits = [e for e in unbound if text in e["texts"] and any(
-        isinstance(i, str) and i and i in e["ids"] for i in ids)]
+        i in e["ids"] for i in expand_ids(ids))]
     if len(hits) == 1:
         for i in new_ids:
             if isinstance(i, str) and i:
@@ -708,7 +737,7 @@ def unbound_matches(prompt, ids=()):
     # no identity: a delayed start for an already-established run
     # must not consume it (7e30 t3 #1).
     by_id = [e for e in unbound
-             if any(isinstance(i, str) and i and i in e["ids"] for i in ids)]
+             if any(i in e["ids"] for i in expand_ids(ids))]
     if by_id:
         return by_id, True
     return [e for e in unbound if any(
@@ -1039,11 +1068,38 @@ if path:
                                 ("mcp__brains__", "mcp__brains.")):
                             brains_use = True
         rec_id = d.get("id")
+        if isinstance(rec_id, str) and rec_id:
+            seen_ids.add(rec_id)
         caus_id = d.get("causation_id")  # native logs chain each
         # delivery line to its intent by causation (7e30 t4 #1)
         run_id_present = "run_id" in payload
         run_id = payload.get("run_id") if isinstance(
             payload.get("run_id"), str) and payload.get("run_id") else None
+        if ptype == "runtime.session" and "kind" in event \
+                and not (isinstance(kind, str) and kind):
+            # A present malformed inner discriminator (53ca
+            # t7 #5) on a prompt-bearing run event is
+            # indeterminate: every identifier field validates
+            # structurally or the record proves nothing — the
+            # prompt it carries must never just fall through
+            # dispatch as a non-user record.
+            _inner = event.get("payload")
+            _prompt_bearing = "prompt" in event \
+                or "prompt" in payload or "body" in event \
+                or "delivery_snapshot" in event or (
+                    isinstance(_inner, dict) and "prompt" in _inner)
+            if _prompt_bearing:
+                verifiable = False
+                continue
+        if run_id_present and run_id is None and (
+                ptype == "turn.input.user"
+                or (ptype == "runtime.session" and kind == "started")):
+            # A present malformed run id on a user start (53ca
+            # t7 #5) never normalizes to absence: normalized, it
+            # read as a distinct new turn and cleared the exact
+            # segment without establishing any run at all.
+            verifiable = False
+            continue
         if ptype == "runtime.user_intent.accepted":
             texts = intent_texts(payload)
             if texts is None:
@@ -1117,8 +1173,31 @@ if path:
                 # Canonicalize first (53ca t6 #3): a start
                 # reference resolves through every alias of its
                 # one start, so the owner recorded on any alias
-                # decides for all of them.
-                _owners, _cand_conflict = owners_for(candidates)
+                # decides for all of them. Flush the durable
+                # causation graph first (53ca t7 #2): an alias a
+                # replay supplied after dependent records arrived
+                # retroactively resolves their provenance.
+                propagate_causation(list(pending_causation))
+                _owner_check = list(candidates)
+                if okind == "top_level_turn_started":
+                    # A top-level confirmation is also checked
+                    # against the start ALREADY established for
+                    # its explicitly named run (53ca t7 #3):
+                    # omitting the redundant start reference
+                    # inherits no linkage and bypasses nothing —
+                    # the run's proven start owner decides with
+                    # the supplied references before any entry
+                    # is consumed.
+                    _orun0 = outcome.get("run_id")
+                    if isinstance(_orun0, str) and _orun0:
+                        _est = started_identity.get(
+                            _orun0, (None,))[0]
+                        if _est:
+                            _owner_check.append(_est)
+                        _owner_check.extend(
+                            _k for _k, _v in start_records.items()
+                            if _v[1] == _orun0)
+                _owners, _cand_conflict = owners_for(_owner_check)
                 if len(_owners) > 1 or _cand_conflict:
                     verifiable = False
                     continue
@@ -1129,15 +1208,20 @@ if path:
                 # intent ID in front of an exact drain record).
                 matched = None
                 matched_ids = []  # every id that associated (t2 #1)
+                # Text derives through the SAME canonical start
+                # as ownership (53ca t7 #2): a reference naming
+                # any alias of one start recovers the texts every
+                # alias decoded, never just the literal id's.
                 for c in candidates:
-                    if isinstance(c, str) and c in decoded_ids \
-                            and c not in matched_ids:
-                        matched_ids.append(c)
-                        for t in decoded_ids[c]:
-                            if matched is None:
-                                matched = []
-                            if t not in matched:
-                                matched.append(t)
+                    for _xc in sorted(expand_ids([c])):
+                        if _xc in decoded_ids \
+                                and _xc not in matched_ids:
+                            matched_ids.append(_xc)
+                            for t in decoded_ids[_xc]:
+                                if matched is None:
+                                    matched = []
+                                if t not in matched:
+                                    matched.append(t)
                 if matched is not None and not matched:
                     matched = []
                 if matched is not None:
@@ -1161,7 +1245,7 @@ if path:
                     # later can still invalidate that — the claim
                     # is revalidated at transcript end.
                     provisional_claims.append(
-                        {c for c in candidates
+                        {c for c in candidates + _owner_check
                          if isinstance(c, str) and c})
                 if matched is None:
                     verifiable = False  # unmatched user delivery
@@ -1478,11 +1562,27 @@ if path:
                 verifiable = False  # cannot tell whose delivery this is
             elif sname == "user_steer":
                 inner = event.get("payload")
+                # Every present instruction field validates
+                # INDEPENDENTLY (53ca t7 #6): a benign body never
+                # launders a present-but-undecodable prompt (or
+                # payload container). An ABSENT prompt keeps the
+                # supported body-only case eligible below.
+                if ("payload" in event and inner is not None
+                        and not isinstance(inner, dict)) or (
+                            isinstance(inner, dict)
+                            and "prompt" in inner
+                            and inner.get("prompt") is not None
+                            and not isinstance(
+                                inner.get("prompt"), str)) or (
+                            "body" in event
+                            and event.get("body") is not None
+                            and not isinstance(event.get("body"), str)):
+                    verifiable = False
+                qtexts = []
                 # BOTH fields are decoded user texts (7e30 t8 #5,
                 # as for drains in t7 #5): preferring the prompt
                 # must never hide a distinct body instruction,
                 # here or in the item's stored texts.
-                qtexts = []
                 for cand in (inner.get("prompt") if isinstance(
                         inner, dict) else None, event.get("body")):
                     if isinstance(cand, str) and cand \
@@ -1737,14 +1837,31 @@ if path:
             # owner — makes the transcript unverifiable and
             # this drain consumes nothing.
             _drain_ids = [caus_id, rec_id, iid]
-            _downers = {accepted_owner[i] for i in _drain_ids
-                        if isinstance(i, str) and i
-                        and i in accepted_owner}
-            drain_conflict = len(_downers) > 1 or any(
-                isinstance(i, str) and i in accepted_conflicts
-                for i in _drain_ids) or (
+            propagate_causation(list(pending_causation))
+            _downers, _dc0 = owners_for(_drain_ids)
+            drain_conflict = len(_downers) > 1 or _dc0 or (
                 isinstance(caus_id, str) and caus_id and _downers
-                and accepted_owner.get(caus_id) not in _downers)
+                and not (owners_for([caus_id])[0] & _downers))
+            _drain_owner = next(iter(_downers)) \
+                if len(_downers) == 1 else None
+            if sname == "user_steer" and isinstance(snap, dict):
+                # Every present snapshot instruction field
+                # validates independently (53ca t7 #6): a benign
+                # body never launders a malformed prompt. An
+                # absent prompt keeps body-only drains eligible.
+                _sinner0 = snap.get("payload")
+                if ("payload" in snap and _sinner0 is not None
+                        and not isinstance(_sinner0, dict)) or (
+                            isinstance(_sinner0, dict)
+                            and "prompt" in _sinner0
+                            and _sinner0.get("prompt") is not None
+                            and not isinstance(
+                                _sinner0.get("prompt"), str)) or (
+                            "body" in snap
+                            and snap.get("body") is not None
+                            and not isinstance(snap.get("body"), str)):
+                    verifiable = False
+                    drain_conflict = True
             if drain_conflict:
                 verifiable = False
             elif sname == "user_steer":
@@ -1832,7 +1949,9 @@ if path:
                     for snap_text in snap_texts:
                         register([rec_id, event.get("item_id")], [snap_text])
                         if targets:
-                            unbound_consume_text(snap_text, ids=drain_ids)
+                            unbound_consume_text(
+                                snap_text, ids=drain_ids,
+                                owner=_drain_owner)
                         else:
                             # Receiver unproven (53ca t2 #2 rule):
                             # transfer by drain identity, retire
@@ -1862,7 +1981,8 @@ if path:
                         if stored_text not in snap_texts:
                             if targets:
                                 unbound_consume_text(
-                                    stored_text, ids=drain_ids)
+                                    stored_text, ids=drain_ids,
+                                    owner=_drain_owner)
                             else:
                                 unbound_link(stored_text, ids=drain_ids,
                                              new_ids=[rec_id, iid])
@@ -2262,9 +2382,58 @@ if path:
 # complete ownership evidence. A claim whose ids now name two
 # accepted owners — or an id two records claimed — was never a
 # valid retirement, whatever order the records arrived in.
+# Claims sharing a delivery identity reconcile TOGETHER (53ca
+# t7 #1): two materializations each consistent alone can claim
+# one ownerless queue for incompatible intents. And a claim
+# resting on an explicit causation link whose target never
+# resolved to any record stays pending at this boundary —
+# reaching the end of the log is not ownership evidence.
+propagate_causation(list(pending_causation))
+_merged = []
 for _claim in provisional_claims:
+    _cur = expand_ids(sorted(_claim))
+    _rest = []
+    for _m in _merged:
+        if _m & _cur:
+            _cur |= _m
+        else:
+            _rest.append(_m)
+    _rest.append(_cur)
+    _merged = _rest
+_rev_caus = {}
+for _ca, _deps in pending_causation.items():
+    for _dep in _deps:
+        _rev_caus.setdefault(_dep, set()).add(_ca)
+_known_ids = seen_ids | set(decoded_ids) | set(start_records) \
+    | set(start_alias) | set(queued_items)
+for _claim in _merged:
     _co, _cc = owners_for(sorted(_claim))
     if len(_co) > 1 or _cc:
+        verifiable = False
+        break
+    _frontier = set(_claim)
+    _seen_deps = set()
+    _unresolved = False
+    while _frontier and not _unresolved:
+        _next = set()
+        for _dep in _frontier:
+            if _dep in _seen_deps:
+                continue
+            _seen_deps.add(_dep)
+            for _ca in _rev_caus.get(_dep, ()):
+                _xca = expand_ids([_ca])
+                _cows, _cconf = owners_for(sorted(_xca))
+                if _cows or _cconf:
+                    continue  # resolved (or conflict above)
+                if _xca & _known_ids:
+                    _next |= _xca  # real record: walk its link
+                else:
+                    _unresolved = True
+                    break
+            if _unresolved:
+                break
+        _frontier = _next - _seen_deps
+    if _unresolved:
         verifiable = False
         break
 

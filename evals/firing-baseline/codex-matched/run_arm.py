@@ -407,6 +407,7 @@ def rebind_published_rollout_copies(prior, scratch=None):
                .get("probe_home_rollout_files") or {})
     if not mapping:
         return prior
+    _digest_cache = {}
     for row in (prior.get("tasks") or []):
         if not isinstance(row, dict):
             continue
@@ -431,6 +432,20 @@ def rebind_published_rollout_copies(prior, scratch=None):
                             prior, mapping,
                             substitute_id=row.get("id")) \
                         == digest_name:
+                    # The verified surviving bytes become the
+                    # row's evidence (0126 t2-1): on a second
+                    # retry the row may already name the lost
+                    # published copy, and leaving it pointing
+                    # there made the known outcome replaceable
+                    # even though verification had just passed
+                    # on the recorded source.
+                    survivor = row.get("rollout_source") or \
+                        row.get("rollout")
+                    if survivor and os.path.isfile(survivor):
+                        if "rollout_source" not in row:
+                            row["rollout_source"] = survivor
+                        row["rollout"] = survivor
+                        row["rollout_from_published_copy"] = True
                     continue
                 raise SystemExit(
                     "refusing: published rollout copy for "
@@ -457,21 +472,24 @@ def rebind_published_rollout_copies(prior, scratch=None):
         # (0126-2), judged once per manifest here.
         digest_name = _published_digest_name(copy)
         if digest_name is not None:
-            if "_digest_ok" not in locals():
-                computed = _published_selection_digest(
-                    prior, mapping)
-                _digest_ok = computed is None or \
-                    computed == digest_name
-                if computed is not None and not _digest_ok:
-                    raise SystemExit(
-                        "refusing: published rollout copies under "
-                        f"probe-homes/{digest_name} do not "
-                        f"reproduce their published selection "
-                        f"digest (recomputed {computed}); a "
-                        "changed published copy cannot certify "
-                        "the outcome the manifest published. "
-                        "Restore the published probe view or "
-                        "use a fresh scratch.")
+            if digest_name not in _digest_cache:
+                _digest_cache[digest_name] = \
+                    _published_selection_digest(prior, mapping)
+            computed = _digest_cache[digest_name]
+            # A digest that cannot be ESTABLISHED (recomputed
+            # None — a missing or unreadable copy) refuses
+            # exactly as a mismatching one (0126 t2-1):
+            # unverified bytes are no row's evidence.
+            if computed != digest_name:
+                raise SystemExit(
+                    "refusing: published rollout copies under "
+                    f"probe-homes/{digest_name} do not "
+                    f"reproduce their published selection "
+                    f"digest (recomputed {computed!r}); a "
+                    "changed or unverifiable published copy "
+                    "cannot certify the outcome the manifest "
+                    "published. Restore the published probe "
+                    "view or use a fresh scratch.")
         if src and os.path.realpath(src) == os.path.realpath(copy):
             continue
         if "rollout_source" not in row:
@@ -578,6 +596,12 @@ def discover_attempt_records(scratch):
         if n is None:
             continue
         rec = {"attempt": n, "file": os.path.join("attempts", name)}
+        # Each record FILE is validated like its directory
+        # (0126 t2-6): a linked record resolving outside the
+        # locked scratch must refuse before it is opened, not
+        # supply another arm's attempt history.
+        _require_within_locked_scratch(
+            os.path.join(d, name), scratch, "attempt record")
         try:
             with open(os.path.join(d, name)) as f:
                 doc = json.load(f)
@@ -702,6 +726,9 @@ def recover_unpublished_binding_cohort(scratch, prior, order,
         if n is None or n <= published_no:
             continue
         path = os.path.join(d, name)
+        # File-level containment (0126 t2-6), before opening.
+        _require_within_locked_scratch(path, scratch,
+                                       "attempt record")
         try:
             with open(path) as f:
                 doc = json.load(f)
@@ -1318,9 +1345,14 @@ def _recovered_pinned_skills_problem(fp, scratch, pin=None):
         return None  # compared by _pin_fingerprint_problem
     snap = None
     if scratch:
+        # File-level containment (0126 t2-6): a linked retained
+        # snapshot resolving outside the locked scratch refuses
+        # before it is opened.
+        _snap_path = os.path.join(scratch, "execute-snapshot.json")
+        _require_within_locked_scratch(
+            _snap_path, scratch, "retained execute snapshot")
         try:
-            with open(os.path.join(
-                    scratch, "execute-snapshot.json")) as f:
+            with open(_snap_path) as f:
                 snap = json.load(f)
         except Exception:
             snap = None
@@ -1360,13 +1392,25 @@ def _recovered_pinned_skills_problem(fp, scratch, pin=None):
                 "snapshot this attempt measured")
     recomputed_agg = _skills_inputs_aggregate(files)
     if recomputed_agg != expected_agg:
-        return ("retained execute snapshot is not the "
-                "snapshot this attempt measured: its file "
-                "map recomputes to skills aggregate "
-                f"{recomputed_agg}, but the attempt's hashed "
-                f"effective inputs record {expected_agg!r}; "
-                "skill evidence must come from the same "
-                "snapshot it certifies")
+        # Historical cores (0126 t2-5): a pre-0126-3 writer
+        # hashed only the skills/ prefix, so its unchanged
+        # retained snapshot — plugin skill files included —
+        # cannot reproduce the expanded aggregate. Such a
+        # core (no scope marker) ties to its snapshot under
+        # the WRITER'S definition; the pinned subset is still
+        # verified below, and the legacy tie certifies
+        # nothing about the broader roots it never hashed.
+        # A marked new core keeps the expanded check alone.
+        legacy_agg = _inputs_aggregate(files, "skills/")
+        if "skills_aggregate_scope" in inputs or \
+                legacy_agg != expected_agg:
+            return ("retained execute snapshot is not the "
+                    "snapshot this attempt measured: its file "
+                    "map recomputes to skills aggregate "
+                    f"{recomputed_agg}, but the attempt's hashed "
+                    f"effective inputs record {expected_agg!r}; "
+                    "skill evidence must come from the same "
+                    "snapshot it certifies")
     if "agents_sha256" in inputs and \
             norm.get("AGENTS.md") != inputs["agents_sha256"]:
         return ("retained execute snapshot AGENTS.md != "
@@ -1572,8 +1616,14 @@ def attempt_config_fingerprint(pin_verified, snapshot, arm, model, effort,
             # while the absolute-path script changes underneath it.
             "hook_script_sha256s": hook_scripts,
             # Every skill root the launcher loads (0126-3),
-            # as captured — see `_is_skill_input`.
+            # as captured — see `_is_skill_input`. The scope
+            # marker distinguishes this expanded aggregate from
+            # a historical core's skills/-prefix aggregate
+            # (0126 t2-5), so legacy recovery can verify a
+            # historical snapshot under its writer's definition
+            # without mistaking it for broader coverage.
             "skills_aggregate_sha256": _skills_inputs_aggregate(files),
+            "skills_aggregate_scope": "all-skill-roots-v2",
             "agents_aggregate_sha256": _inputs_aggregate(files, "agents/"),
         }
         # Pinned-subset evidence (b7f6 t8): the aggregate of
@@ -1848,7 +1898,12 @@ def verify_manifest_config_matches_cohort(results, selected_rows,
             # result — a rollout that itself recorded
             # contradicting sandbox/approval settings must
             # refuse the pinned manifest here too.
-            _launch_problem = _row_launch_settings_problem(row)
+            # One evidence rule, fresh and in recovery
+            # (0126 t2-2): affirmative evidence of both
+            # mandatory settings, from the rollout or the
+            # attempt's persisted verified settings.
+            _launch_problem = _row_launch_settings_problem(
+                row, require_evidence=True)
             if _launch_problem:
                 bad.append(f"{row['id']} {_launch_problem}")
         if bool(manifest_pin) and (eligible or known_checker):
@@ -2214,6 +2269,15 @@ def refuse_incompatible_retained_contributors(
             continue  # this retry replaces it; nothing retained
         row_fp = _fingerprint_value(r.get("config_fingerprint"))
         effective = row_fp if row_fp is not None else prior_top
+        # Publication checks apply to retained rows HERE, in
+        # preflight (0126 t2-3): a retained known checker whose
+        # launch settings contradict — or do not affirmatively
+        # evidence — the protocol can never publish under a
+        # pinned attempt, so discovering that after the retry
+        # recorded its attempt only spends the retry.
+        launch_problem = _row_launch_settings_problem(
+            r, require_evidence=True) \
+            if bool(new_pin) and known_checker else None
         reason = None
         if "pin_verified" in r and new_pin is not None and \
                 bool(r["pin_verified"]) != bool(new_pin):
@@ -2222,6 +2286,8 @@ def refuse_incompatible_retained_contributors(
             reason = f"fingerprint {str(effective)[:12]}"
         elif binding and effective != new_hash:
             reason = "no config fingerprint"
+        elif launch_problem:
+            reason = launch_problem
         elif bool(new_pin) and (eligible or known_checker) and \
                 (r.get("pin_verified") is not True
                  or row_fp is None):
@@ -2310,37 +2376,100 @@ def _rollout_ownership(path):
     return info
 
 
-def _row_launch_settings_problem(row, require_evidence=False):
-    """Observed launch settings contradicting the protocol (0126-5).
+def _row_launch_settings_evidence(row):
+    """All launch-settings evidence a row carries (0126 t2-2).
 
-    A rollout whose own turn_context recorded any sandbox
-    other than danger-full-access, or any approval policy
-    other than never, was collected where brains access is
-    not functional — the invalidated pilot — and its checker
-    result can never count as a pinned observation, even
-    though selection already keeps it out of the firing
-    denominator. With `require_evidence`, a missing rollout
-    is itself the problem: a pinned checker result with no
-    rollout records nothing about the settings it ran
-    under."""
+    Two independent sources, unioned so a contradiction in
+    either is seen: settings PERSISTED with the attempt when
+    it was recorded (`launch_settings`, stamped from the
+    per-launch verified config and the rollout itself), and
+    the rollout file's own turn_context records when the
+    file still exists. Returns (sandbox_values,
+    approval_values) as lists of strings; empty means that
+    setting is unevidenced — absence, never affirmation."""
+    sandboxes, approvals = [], []
+
+    def _add(dst, value):
+        if isinstance(value, (list, tuple)):
+            dst.extend(str(v) for v in value if v is not None)
+        elif value is not None:
+            dst.append(str(value))
+
+    persisted = (row or {}).get("launch_settings")
+    if isinstance(persisted, dict):
+        for key in ("sandbox_policies", "sandbox_policy",
+                    "sandbox_mode", "sandbox"):
+            _add(sandboxes, persisted.get(key))
+        for key in ("approval_policies", "approval_policy",
+                    "approval"):
+            _add(approvals, persisted.get(key))
     path = (row or {}).get("rollout")
-    if not path or not os.path.isfile(path):
-        if require_evidence:
-            return ("no rollout file records the sandbox/"
-                    "approval settings this checker result "
-                    "was measured under")
-        return None
-    info = _rollout_ownership(path)
-    bad_sandbox = [s for s in (info.get("sandbox_policies") or ())
+    if path and os.path.isfile(path):
+        info = _rollout_ownership(path)
+        _add(sandboxes, info.get("sandbox_policies"))
+        _add(approvals, info.get("approval_policies"))
+    return sandboxes, approvals
+
+
+def stamp_row_launch_settings(row, verified_sandbox=None,
+                              verified_approval=None):
+    """Persist a new row's verified per-launch settings.
+
+    Written with the attempt record (0126 t2-2) so fresh
+    publication and later recovery apply ONE evidence rule:
+    a known checker whose rollout is later lost still
+    carries the settings verified at its launch, instead of
+    passing fresh verification and failing recovery (or the
+    reverse). Settings observed in the rollout itself win;
+    a setting it never recorded falls back to the value the
+    per-launch check verified in the prepared config."""
+    sandboxes, approvals = _row_launch_settings_evidence(row)
+    if not sandboxes and verified_sandbox is not None:
+        sandboxes = [str(verified_sandbox)]
+    if not approvals and verified_approval is not None:
+        approvals = [str(verified_approval)]
+    if sandboxes or approvals:
+        row["launch_settings"] = {
+            "sandbox_policies": sandboxes,
+            "approval_policies": approvals}
+    return row
+
+
+def _row_launch_settings_problem(row, require_evidence=False):
+    """Launch settings contradicting — or not evidencing —
+    the protocol (0126-5, t2-2).
+
+    Any evidenced sandbox other than danger-full-access, or
+    approval policy other than never, was collected where
+    brains access is not functional — the invalidated pilot
+    — and its checker result can never count as a pinned
+    observation. With `require_evidence`, ABSENCE is itself
+    the problem: a rollout stripped of its turn_context
+    records, or a missing rollout with no persisted verified
+    settings, evidences nothing about the settings the
+    checker ran under, and absence of evidence is never
+    affirmative evidence of either mandatory setting."""
+    sandboxes, approvals = _row_launch_settings_evidence(row)
+    bad_sandbox = [s for s in sandboxes
                    if s != "danger-full-access"]
-    bad_approval = [a for a in (info.get("approval_policies") or ())
-                    if a != "never"]
+    bad_approval = [a for a in approvals if a != "never"]
     if bad_sandbox or bad_approval:
-        return (f"rollout recorded sandbox policies "
+        return (f"recorded sandbox policies "
                 f"{bad_sandbox!r} / approval policies "
                 f"{bad_approval!r}, contradicting the "
                 "protocol sandbox_mode=danger-full-access "
                 "with approval_policy=never")
+    if require_evidence and (not sandboxes or not approvals):
+        missing = [name for name, vals in (
+            ("sandbox_mode=danger-full-access", sandboxes),
+            ("approval_policy=never", approvals)) if not vals]
+        return ("no affirmative evidence of "
+                + " and ".join(missing)
+                + " for this checker result (no turn_context "
+                "or persisted verified launch settings record "
+                "them); absence of launch settings is not "
+                "evidence of the protocol sandbox/approval "
+                "settings")
     return None
 
 
@@ -3724,6 +3853,32 @@ def resolve_prepare_inputs(live_codex, live_skills, pin_file=None,
             "extra": extra}
 
 
+def freeze_plugin_skill_roots(codex_home, live_codex):
+    """Freeze the plugin skill set at scratch creation (0126 t2-4).
+
+    Historical note: the retained genuine BEFORE arm was
+    measured cold — its T01 developer instructions list zero
+    plugin skill roots while T02–T10 each list five, because
+    Codex populated `plugins/cache` DURING T01. Those ten
+    tasks therefore did not all see one skill set, and a
+    cold scratch today would trip the per-launch drift check
+    only after spending its first measured task. The live
+    plugin tree is materialized into the scratch CODEX_HOME
+    BEFORE the first measured task (links dereferenced, so
+    later live changes cannot move the frozen bytes), the
+    execute snapshot fingerprints exactly that state, and
+    the drift check then holds it fixed through the last
+    task. An already-present plugin tree is never
+    overwritten: it is the state earlier tasks measured."""
+    src = os.path.join(live_codex, "plugins")
+    dst = os.path.join(codex_home, "plugins")
+    if os.path.lexists(dst) or not os.path.isdir(src):
+        return False
+    shutil.copytree(src, dst, symlinks=False,
+                    ignore_dangling_symlinks=True)
+    return True
+
+
 def prepare_home(scratch, live_codex, braind_home, braind_bin, model, effort,
                  live_skills, task_repos, pin_file=None, extra_config=None,
                  agents_file=None, skills_dir=None, arm="before",
@@ -3775,6 +3930,10 @@ def prepare_home(scratch, live_codex, braind_home, braind_bin, model, effort,
                         dirs_exist_ok=True, symlinks=True,
                         ignore_dangling_symlinks=True)
         skills_fp = fingerprint_tree(os.path.join(codex_home, "skills"))
+    # Freeze plugin skill roots with the rest of the skill
+    # input set, at creation (0126 t2-4) — never first
+    # populated by a measured task.
+    freeze_plugin_skill_roots(codex_home, live_codex)
     lines = [
         f'model = "{model}"',
         f'model_reasoning_effort = "{effort}"',
@@ -4129,6 +4288,16 @@ def main():
             release_scratch_lock(scratch_lock)
             return 0
 
+    # Freeze before capture (0126 t2-4): a cold prepared
+    # home with NO measured state yet (e.g. prepared by an
+    # older runner) materializes its plugin skill roots now,
+    # so the snapshot below fingerprints the skill set the
+    # first task will see. A home with prior attempts keeps
+    # exactly the tree its earlier tasks measured.
+    _attempts_dir = os.path.join(args.scratch, "attempts")
+    if not os.path.exists(os.path.join(args.scratch, "results.json")) \
+            and not _listdir_refusing(_attempts_dir, "attempt records"):
+        freeze_plugin_skill_roots(codex_home, args.live_codex_home)
     # ONE capture of the measured home (b7f6 t7): the pin
     # verifier, the attempt fingerprint and the published
     # active layer all consume this snapshot's file map, so
@@ -4276,6 +4445,17 @@ def main():
         row["attempt"] = attempt_no
         row["config_fingerprint"] = config_fp["fingerprint_sha256"]
         row["pin_verified"] = pin_verified
+        # Persist this launch's verified settings with the
+        # row (0126 t2-2): the per-launch check above verified
+        # the protocol sandbox/approval in the fingerprinted
+        # config for a pinned attempt, so that verification —
+        # unioned with whatever the rollout itself recorded —
+        # is the independent evidence recovery later applies.
+        stamp_row_launch_settings(
+            row,
+            verified_sandbox=("danger-full-access"
+                              if pin_verified else None),
+            verified_approval=("never" if pin_verified else None))
         print(f"   exit={row['codex_exit']} check_pass={row['check_pass']} "
               f"thread={row['thread_id']} {row['seconds']}s", flush=True)
         new_rows.append(row)

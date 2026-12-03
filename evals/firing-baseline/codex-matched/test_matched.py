@@ -28,6 +28,26 @@ def _control_pin_summary(agents):
             "model": "gpt-6.2-sol", "effort": "xhigh"}
 
 
+def _good_launch_settings():
+    # Persisted verified per-launch settings (0126 t2-2): the
+    # independent evidence a pinned known checker carries when
+    # no rollout file survives to record its turn_context.
+    return {"sandbox_policies": ["danger-full-access"],
+            "approval_policies": ["never"]}
+
+
+def _protocol_ctx():
+    # The turn_context a genuine protocol launch records in
+    # every rollout (0126 t2-2): affirmative evidence of both
+    # mandatory settings. Fixture rollouts carry it by
+    # default, exactly as real Codex rollouts do.
+    return {"timestamp": "2026-11-27T09:00:01Z",
+            "type": "turn_context",
+            "payload": {"approval_policy": "never",
+                        "sandbox_policy":
+                            {"type": "danger-full-access"}}}
+
+
 def task_dirs():
     base = os.path.join(HERE, "tasks")
     return sorted(
@@ -837,6 +857,7 @@ class TestTurn5Findings(unittest.TestCase):
                          "cwd": f"/scratch/repos/{tid}-{slug}",
                          "runtime_workspace_roots":
                              [f"/scratch/repos/{tid}-{slug}"]}},
+            _protocol_ctx(),
             {"timestamp": "2026-11-27T09:00:01Z", "type": "event_msg",
              "payload": {"type": "user_message", "message": prompt}},
         ]
@@ -1039,6 +1060,7 @@ class TestTurn6Findings(unittest.TestCase):
         lines = [
             {"timestamp": "2026-11-27T09:00:00Z",
              "type": "session_meta", "payload": meta},
+            _protocol_ctx(),
             {"timestamp": "2026-11-27T09:00:01Z", "type": "event_msg",
              "payload": {"type": "user_message",
                          "message": frozen if prompt is None else prompt}},
@@ -1284,6 +1306,7 @@ class TestTurn7Findings(unittest.TestCase):
         lines = [
             {"timestamp": "2026-11-27T09:00:00Z",
              "type": "session_meta", "payload": meta},
+            _protocol_ctx(),
             {"timestamp": "2026-11-27T09:00:01Z", "type": "event_msg",
              "payload": {"type": "user_message",
                          "message": frozen if prompt is None else prompt}},
@@ -1586,6 +1609,7 @@ class TestTurn8Findings(unittest.TestCase):
         lines = [
             {"timestamp": "2026-11-27T09:00:00Z",
              "type": "session_meta", "payload": meta},
+            _protocol_ctx(),
             {"timestamp": "2026-11-27T09:00:01Z", "type": "event_msg",
              "payload": {"type": "user_message",
                          "message": frozen if prompt is None else prompt}},
@@ -1892,6 +1916,7 @@ class TestB7f6Findings(unittest.TestCase):
         lines = [
             {"timestamp": "2026-11-27T09:00:00Z",
              "type": "session_meta", "payload": meta},
+            _protocol_ctx(),
             {"timestamp": "2026-11-27T09:00:01Z", "type": "event_msg",
              "payload": {"type": "user_message",
                          "message": frozen if prompt is None else prompt}},
@@ -2596,10 +2621,13 @@ class TestB7f6Findings(unittest.TestCase):
             run_arm.verify_manifest_config_matches_cohort(
                 manifest(), [unstamped])
         # A pinned checker output with a missing rollout is a
-        # legitimate known paired result and still counts.
+        # legitimate known paired result and still counts —
+        # with the attempt's persisted verified launch
+        # settings as its independent evidence (0126 t2-2).
         pinned = {"id": "T01", "thread_id": "th-1",
                   "rollout": None, "check_pass": True,
                   "pin_verified": True,
+                  "launch_settings": _good_launch_settings(),
                   "config_fingerprint": fp_pinned}
         run_arm.verify_manifest_config_matches_cohort(
             manifest(), [pinned])
@@ -3022,7 +3050,8 @@ class TestB7f6Turn5Findings(unittest.TestCase):
         # A retained contributor under the SAME fingerprint/pin is
         # compatible.
         same = dict(t01, pin_verified=True,
-                    config_fingerprint=new_fp["fingerprint_sha256"])
+                    config_fingerprint=new_fp["fingerprint_sha256"],
+                    launch_settings=_good_launch_settings())
         run_arm.refuse_incompatible_retained_contributors(
             [same], order[1:], new_fp,
             prior_fingerprint=new_fp, replaceable_ids={"T01"})
@@ -3191,6 +3220,7 @@ class TestB7f6Turn6Findings(unittest.TestCase):
                    "rollout": "/x/rollout-th-1.jsonl",
                    "check_pass": True, "eligible": True,
                    "pin_verified": True,
+                   "launch_settings": _good_launch_settings(),
                    "config_fingerprint": fp["fingerprint_sha256"]}
             manifest = {"pin_verified": True,
                         "config_fingerprint": fp, "arm": "before",
@@ -3315,6 +3345,7 @@ class TestB7f6Turn6Findings(unittest.TestCase):
         # A valid wholly rejected retry keeps working: stamped
         # rows under the cohort's own complete core pass.
         stamped = [dict(r, pin_verified=True,
+                        launch_settings=_good_launch_settings(),
                         config_fingerprint=
                         fp_cohort["fingerprint_sha256"])
                    for r in unstamped]
@@ -3557,6 +3588,7 @@ class TestB7f6Turn7Findings(unittest.TestCase):
                "rollout": "/x/rollout-th-1.jsonl",
                "check_pass": True, "eligible": True,
                "pin_verified": True,
+               "launch_settings": _good_launch_settings(),
                "config_fingerprint":
                    null_core["fingerprint_sha256"]}
         manifest = {"pin_verified": True,
@@ -4302,6 +4334,454 @@ class TestClosing0126Findings(unittest.TestCase):
                                ("approval_policy", "on-request")):
                 with self.assertRaises(SystemExit):
                     run_arm.validate_pin(dict(pin, **{key: value}))
+
+
+class TestClosing0126Turn2Findings(unittest.TestCase):
+    # Review 0126 turn-2 (item 21). Each test below was written
+    # to FAIL on c24397b. F1 comparator stays owner-blocked.
+
+    def _ctx(self, sandbox, approval="never"):
+        return [{"timestamp": "2026-11-27T09:00:03Z",
+                 "type": "turn_context",
+                 "payload": {"approval_policy": approval,
+                             "sandbox_policy": {"type": sandbox}}}]
+
+    def _good_settings(self):
+        return {"sandbox_policies": ["danger-full-access"],
+                "approval_policies": ["never"]}
+
+    def _pin_core(self, tmp):
+        import hashlib
+        helper_pin = TestPinnedInputs()
+
+        def sha(text):
+            return hashlib.sha256(text.encode()).hexdigest()
+
+        d = os.path.join(tmp, "pin")
+        os.makedirs(d, exist_ok=True)
+        pin = run_arm.load_pin(helper_pin._pin(
+            d, "A\n", {"router/SKILL.md": "skill\n"}))
+        files = {"config.toml": sha("cfg\n"),
+                 "AGENTS.md": pin["agents_sha256"],
+                 "skills/router/SKILL.md": sha("skill\n")}
+        snap = {"aggregate_sha256": "agg-good", "file_count": 3,
+                "files": files}
+        core = run_arm.attempt_config_fingerprint(
+            True, snap, "before", "gpt-6.2-sol", "xhigh", pin=pin)
+        return pin, core, snap, sha
+
+    def _rehash(self, core):
+        import hashlib
+        hashed = {"pin_verified": bool(core["pin_verified"]),
+                  "effective_inputs": core["effective_inputs"],
+                  "control_pin_sha256": core["control_pin_sha256"],
+                  "arm": core["arm"], "model": core["model"],
+                  "effort": core["effort"]}
+        return dict(core, fingerprint_sha256=hashlib.sha256(
+            json.dumps(hashed, sort_keys=True).encode()).hexdigest())
+
+    def _recovery(self, tmp, core, row, snapshot=None):
+        scratch = os.path.join(tmp, "scratch")
+        attempts = os.path.join(scratch, "attempts")
+        os.makedirs(attempts)
+        doc = {"attempt": 1, "task_ids": [row["id"]],
+               "pin_verified": True, "config_fingerprint": core,
+               "tasks": [row]}
+        with open(os.path.join(attempts, "attempt-001.json"),
+                  "w") as f:
+            json.dump(doc, f)
+        if snapshot is not None:
+            with open(os.path.join(
+                    scratch, "execute-snapshot.json"), "w") as f:
+                json.dump(snapshot, f)
+        return scratch
+
+    def _published(self, tmp, scratch, helper, check=False):
+        u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+        src = helper._rollout(os.path.join(tmp, "src"), u1, "T01")
+        probe_row = helper._row("T01", u1, src, check=check)
+        digest = run_arm._published_selection_digest(
+            {"tasks": [probe_row]}, {"T01": src})
+        self.assertIsNotNone(digest)
+        pub = os.path.join(scratch, "probe-homes", digest,
+                           ".codex", "sessions",
+                           os.path.basename(src))
+        os.makedirs(os.path.dirname(pub))
+        shutil.copyfile(src, pub)
+        return u1, src, pub
+
+    # 0126t2-1a: on a SECOND retry the row already names the
+    # published copy (its source is provenance). Losing that
+    # copy while the recorded source survives with the exact
+    # published bytes must rebind the row to the VERIFIED
+    # surviving bytes — never leave it pointing at the missing
+    # copy, where it becomes replaceable and an attempt-3 pass
+    # erases the published attempt-1 failure.
+    def test_second_retry_surviving_copy_rebinds_and_stays_terminal(self):
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(os.path.join(scratch, "attempts"))
+            u1, src, pub = self._published(tmp, scratch, helper)
+            row = helper._row(
+                "T01", u1, pub, check=False, rollout_source=src,
+                rollout_from_published_copy=True)
+            prior = {"attempt": 2, "tasks": [row],
+                     "rollout_selection": {
+                         "probe_home_rollout_files": {"T01": pub}}}
+            os.unlink(pub)
+            run_arm.rebind_published_rollout_copies(
+                prior, scratch=scratch)
+            self.assertEqual(row["rollout"], src)
+            self.assertTrue(os.path.isfile(row["rollout"]))
+            replaceable = run_arm.retry_replaceable_ids(
+                [row], ["T01"])
+            self.assertNotIn("T01", replaceable)
+            u3 = "cccccccc-0000-0000-0000-000000000001"
+            p3 = helper._rollout(tmp, u3, "T01")
+            merged = run_arm.merge_attempt_rows(
+                [row], [helper._row("T01", u3, p3, attempt=3,
+                                     check=True)],
+                ["T01"], replaceable_ids=replaceable)
+            self.assertEqual(
+                [(r["attempt"], r["check_pass"])
+                 for r in merged["selected"]], [(1, False)])
+
+    # 0126t2-1b: a hash-read failure while recomputing the
+    # published selection digest is absence of verification,
+    # never acceptance of the existing copy.
+    def test_published_copy_hash_failure_refuses(self):
+        from unittest import mock
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(os.path.join(scratch, "attempts"))
+            u1, src, pub = self._published(tmp, scratch, helper)
+            row = helper._row("T01", u1, src, check=False)
+            prior = {"attempt": 1, "tasks": [row],
+                     "rollout_selection": {
+                         "probe_home_rollout_files": {"T01": pub}}}
+            real = run_arm.sha256_file
+
+            def flaky(path):
+                if os.path.realpath(path) == os.path.realpath(pub):
+                    raise OSError("hash read denied")
+                return real(path)
+
+            with mock.patch.object(run_arm, "sha256_file", flaky):
+                with self.assertRaises(SystemExit) as cm:
+                    run_arm.rebind_published_rollout_copies(
+                        prior, scratch=scratch)
+            self.assertIn("digest", str(cm.exception).lower())
+
+    # 0126t2-2: a rollout with NO turn_context records is
+    # absence of launch-settings evidence, never affirmative
+    # evidence: the intact pilot refuses, and stripping its
+    # turn_context must refuse identically in recovery AND in
+    # fresh manifest verification. A known checker with no
+    # rollout but independent PERSISTED verified launch
+    # settings keeps the protocol's treatment in both paths.
+    def test_no_launch_settings_evidence_never_certifies_checker(self):
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            pin, core, _snap, _sha = self._pin_core(tmp)
+            fp = core["fingerprint_sha256"]
+            u_none = "aaaaaaaa-0000-0000-0000-000000000001"
+            u_ok = "bbbbbbbb-0000-0000-0000-000000000002"
+            def stripped_rollout(uuid, drop, extra_lines=()):
+                # The reviewer's replay: a genuine rollout with
+                # its evidence records omitted.
+                p = helper._rollout(tmp, uuid, "T01",
+                                    extra_lines=extra_lines)
+                keep = [ln for ln in open(p).read().splitlines()
+                        if drop not in ln]
+                with open(p, "w") as f:
+                    f.write("\n".join(keep) + "\n")
+                return p
+
+            noev_row = helper._row(
+                "T01", u_none,
+                stripped_rollout(u_none, '"turn_context"'),
+                attempt=1, check=True, pin_verified=True,
+                config_fingerprint=fp)
+            manifest = {"pin_verified": True,
+                        "config_fingerprint": core, "arm": "before",
+                        "model": "gpt-6.2-sol", "effort": "xhigh",
+                        "rollout_selection":
+                            {"probe_eligible_tasks": []}}
+            with self.assertRaises(SystemExit):
+                run_arm.verify_manifest_config_matches_cohort(
+                    manifest, [dict(noev_row)])
+            with tempfile.TemporaryDirectory() as t2:
+                with self.assertRaises(SystemExit):
+                    run_arm.recover_unpublished_binding_cohort(
+                        self._recovery(t2, core, dict(noev_row)),
+                        None, ["T01"], pin=pin)
+            # Only one of the two mandatory settings evidenced
+            # is still absence of evidence for the other.
+            half_row = helper._row(
+                "T01", u_ok,
+                stripped_rollout(u_ok, '"approval_policy"',
+                                 extra_lines=[{
+                                     "timestamp":
+                                         "2026-11-27T09:00:03Z",
+                                     "type": "turn_context",
+                                     "payload": {"sandbox_policy":
+                                                 {"type":
+                                                  "danger-full-"
+                                                  "access"}}}]),
+                attempt=1, check=True, pin_verified=True,
+                config_fingerprint=fp)
+            with self.assertRaises(SystemExit):
+                run_arm.verify_manifest_config_matches_cohort(
+                    manifest, [dict(half_row)])
+            # Positive control: affirmative rollout evidence.
+            ok_row = helper._row(
+                "T01", u_ok,
+                helper._rollout(
+                    tmp, u_ok, "T01",
+                    extra_lines=self._ctx("danger-full-access")),
+                attempt=1, check=True, pin_verified=True,
+                config_fingerprint=fp)
+            run_arm.verify_manifest_config_matches_cohort(
+                manifest, [dict(ok_row)])
+            with tempfile.TemporaryDirectory() as t2:
+                got = run_arm.recover_unpublished_binding_cohort(
+                    self._recovery(t2, core, dict(ok_row)),
+                    None, ["T01"], pin=pin)
+            self.assertIs(got["pin_verified"], True)
+            # Known checker, rollout gone, but the attempt
+            # persisted its verified per-launch settings:
+            # accepted identically fresh and in recovery.
+            kept_row = helper._row(
+                "T01", u_ok, None, attempt=1, check=True,
+                pin_verified=True, config_fingerprint=fp,
+                launch_settings=self._good_settings())
+            run_arm.verify_manifest_config_matches_cohort(
+                manifest, [dict(kept_row)])
+            with tempfile.TemporaryDirectory() as t2:
+                got = run_arm.recover_unpublished_binding_cohort(
+                    self._recovery(t2, core, dict(kept_row)),
+                    None, ["T01"], pin=pin)
+            self.assertIs(got["pin_verified"], True)
+            # Persisted settings that CONTRADICT the protocol
+            # refuse even with no rollout to contradict them.
+            badkept_row = dict(
+                kept_row, launch_settings={
+                    "sandbox_policies": ["workspace-write"],
+                    "approval_policies": ["never"]})
+            with self.assertRaises(SystemExit):
+                run_arm.verify_manifest_config_matches_cohort(
+                    manifest, [dict(badkept_row)])
+            with tempfile.TemporaryDirectory() as t2:
+                with self.assertRaises(SystemExit):
+                    run_arm.recover_unpublished_binding_cohort(
+                        self._recovery(t2, core, dict(badkept_row)),
+                        None, ["T01"], pin=pin)
+
+    # 0126t2-3: a partial retry must discover a retained
+    # sandbox contradiction in PREFLIGHT — the retained pilot
+    # T01 row carries matching pin/fingerprint stamps, so a
+    # T02-only retry once passed preflight, recorded its
+    # attempt, and only then failed final verification.
+    def test_partial_retry_preflight_refuses_retained_sandbox(self):
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            _pin, core, _snap, _sha = self._pin_core(tmp)
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            bad = helper._row(
+                "T01", u1,
+                helper._rollout(
+                    tmp, u1, "T01",
+                    extra_lines=self._ctx("workspace-write")),
+                attempt=1, check=True, pin_verified=True,
+                config_fingerprint=core["fingerprint_sha256"])
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.refuse_incompatible_retained_contributors(
+                    [bad], ["T02"], core,
+                    prior_fingerprint=core, replaceable_ids=set())
+            self.assertIn("sandbox", str(cm.exception).lower())
+            # Positive control: the same retained row measured
+            # under protocol settings does not block preflight.
+            u2 = "bbbbbbbb-0000-0000-0000-000000000002"
+            good = helper._row(
+                "T01", u2,
+                helper._rollout(
+                    tmp, u2, "T01",
+                    extra_lines=self._ctx("danger-full-access")),
+                attempt=1, check=True, pin_verified=True,
+                config_fingerprint=core["fingerprint_sha256"])
+            run_arm.refuse_incompatible_retained_contributors(
+                [good], ["T02"], core, prior_fingerprint=core,
+                replaceable_ids=set())
+
+    # 0126t2-4: the skill set is frozen at scratch creation.
+    # The retained BEFORE arm's T01 saw zero plugin skill
+    # roots and T02-T10 five, because the plugin cache
+    # populated DURING T01. Prepare must materialize the
+    # plugin skill roots before the first measured task so
+    # the fingerprinted state is the state every task sees.
+    def test_prepare_freezes_plugin_skill_roots_before_first_task(self):
+        helper_pin = TestPinnedInputs()
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = helper_pin._pin(tmp, "A\n",
+                                  {"s1/SKILL.md": "skill\n"})
+            live = os.path.join(tmp, "live")
+            os.makedirs(os.path.join(live, "skills", "s1"))
+            open(os.path.join(live, "AGENTS.md"), "w").write("A\n")
+            open(os.path.join(live, "skills", "s1", "SKILL.md"),
+                 "w").write("skill\n")
+            pskill = os.path.join(
+                live, "plugins", "cache", "mkt", "plug", "1.0",
+                "skills", "pskill")
+            os.makedirs(pskill)
+            open(os.path.join(pskill, "SKILL.md"), "w").write(
+                "plugin skill frozen\n")
+            scratch = os.path.join(tmp, "scratch")
+            _h, codex_home = run_arm.prepare_home(
+                scratch, live, "/braind", "/bin/braind",
+                "gpt-6.2-sol", "xhigh", True, [], pin_file=pin)
+            frozen = os.path.join(
+                codex_home, "plugins", "cache", "mkt", "plug",
+                "1.0", "skills", "pskill", "SKILL.md")
+            self.assertTrue(
+                os.path.isfile(frozen),
+                "plugin skill roots must exist at scratch "
+                "creation, before any measured task runs")
+            self.assertEqual(open(frozen).read(),
+                             "plugin skill frozen\n")
+
+            def fp():
+                return run_arm.attempt_config_fingerprint(
+                    False, run_arm.snapshot_codex_home(codex_home),
+                    "before", "gpt-6.2-sol",
+                    "xhigh")["fingerprint_sha256"]
+
+            base = fp()
+            self.assertEqual(base, fp(),
+                             "frozen set fingerprints stably with "
+                             "no task having run")
+            open(frozen, "w").write("plugin skill drifted\n")
+            self.assertNotEqual(base, fp(),
+                                "drift after freezing still moves "
+                                "the fingerprint (drift check kept)")
+
+    # 0126t2-5: a genuine HISTORICAL core hashed only the
+    # skills/ prefix; its unchanged retained snapshot (whose
+    # plugin skill files the writer never hashed) must still
+    # tie to it under the WRITER'S aggregate definition, with
+    # the pinned subset then verified as before. A NEW core's
+    # expanded aggregate stays distinct: plugin additions to
+    # its snapshot refuse.
+    def test_historical_snapshot_accepted_under_writer_aggregate(self):
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            pin, _core, _snap, sha = self._pin_core(tmp)
+            plugin_rel = ("plugins/cache/mkt/plug/1.0/skills/"
+                          "pskill/SKILL.md")
+            files_hist = {
+                "config.toml": sha("cfg\n"),
+                "AGENTS.md": pin["agents_sha256"],
+                "skills/router/SKILL.md": sha("skill\n"),
+                plugin_rel: sha("plugin\n")}
+            snap_hist = {"aggregate_sha256": "agg-same",
+                         "file_count": len(files_hist),
+                         "files": files_hist}
+            base = run_arm.attempt_config_fingerprint(
+                True, snap_hist, "before", "gpt-6.2-sol", "xhigh",
+                pin=pin)
+            legacy_inputs = {
+                k: v for k, v in base["effective_inputs"].items()
+                if k not in ("pinned_skills_aggregate_sha256",
+                             "skills_aggregate_scope")}
+            legacy_inputs["skills_aggregate_sha256"] = \
+                run_arm._inputs_aggregate(files_hist, "skills/")
+            core_hist = self._rehash(
+                dict(base, effective_inputs=legacy_inputs))
+            self.assertNotEqual(
+                legacy_inputs["skills_aggregate_sha256"],
+                run_arm._skills_inputs_aggregate(files_hist))
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            row = helper._row(
+                "T01", u1,
+                helper._rollout(
+                    tmp, u1, "T01",
+                    extra_lines=self._ctx("danger-full-access")),
+                attempt=1, pin_verified=True,
+                config_fingerprint=core_hist["fingerprint_sha256"])
+            with tempfile.TemporaryDirectory() as t2:
+                got = run_arm.recover_unpublished_binding_cohort(
+                    self._recovery(t2, core_hist, dict(row),
+                                   snapshot=snap_hist),
+                    None, ["T01"], pin=pin)
+            self.assertIs(got["pin_verified"], True)
+            # A new-format core keeps its expanded distinct
+            # scope: a snapshot that gained a plugin skill file
+            # after measurement refuses even though its legacy
+            # prefix aggregate is unchanged.
+            files_clean = {k: v for k, v in files_hist.items()
+                           if not k.startswith("plugins/")}
+            snap_clean = {"aggregate_sha256": "agg-same",
+                          "file_count": len(files_clean),
+                          "files": files_clean}
+            new_base = run_arm.attempt_config_fingerprint(
+                True, snap_clean, "before", "gpt-6.2-sol",
+                "xhigh", pin=pin)
+            new_inputs = {
+                k: v for k, v in new_base["effective_inputs"].items()
+                if k != "pinned_skills_aggregate_sha256"}
+            core_new = self._rehash(
+                dict(new_base, effective_inputs=new_inputs))
+            row_new = dict(
+                row, config_fingerprint=core_new["fingerprint_sha256"])
+            with tempfile.TemporaryDirectory() as t2:
+                with self.assertRaises(SystemExit):
+                    run_arm.recover_unpublished_binding_cohort(
+                        self._recovery(t2, core_new, dict(row_new),
+                                       snapshot=snap_hist),
+                        None, ["T01"], pin=pin)
+
+    # 0126t2-6: every FILE recovery follows is validated like
+    # the attempts directory was: a linked attempt record or
+    # a linked retained execute snapshot resolving outside
+    # the locked scratch refuses before it is opened.
+    def test_linked_attempt_record_and_snapshot_refuse(self):
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            attempts = os.path.join(scratch, "attempts")
+            os.makedirs(attempts)
+            outside_doc = os.path.join(tmp, "other-arm-attempt.json")
+            with open(outside_doc, "w") as f:
+                json.dump({"attempt": 1, "task_ids": []}, f)
+            os.symlink(outside_doc,
+                       os.path.join(attempts, "attempt-001.json"))
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.discover_attempt_records(scratch)
+            self.assertIn("outside", str(cm.exception).lower())
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.recover_unpublished_binding_cohort(
+                    scratch, None, ["T01"])
+            self.assertIn("outside", str(cm.exception).lower())
+            # Linked retained snapshot in legacy recovery: the
+            # outside map WOULD certify the core if followed.
+            pin, core, snap, _sha = self._pin_core(tmp)
+            inputs = {
+                k: v for k, v in core["effective_inputs"].items()
+                if k != "pinned_skills_aggregate_sha256"}
+            core_old = self._rehash(
+                dict(core, effective_inputs=inputs))
+            outside_snap = os.path.join(tmp, "outside-snap.json")
+            with open(outside_snap, "w") as f:
+                json.dump(snap, f)
+            scratch2 = os.path.join(tmp, "scratch2")
+            os.makedirs(scratch2)
+            os.symlink(outside_snap, os.path.join(
+                scratch2, "execute-snapshot.json"))
+            with self.assertRaises(SystemExit) as cm:
+                run_arm._recovered_pinned_skills_problem(
+                    core_old, scratch2, pin=pin)
+            self.assertIn("outside", str(cm.exception).lower())
 
 
 if __name__ == "__main__":

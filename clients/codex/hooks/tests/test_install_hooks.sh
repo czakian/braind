@@ -2806,8 +2806,10 @@ CODEX_HOME="$CHN93" bash "$INSTALL" --hooks >"$TMP/n93a.log" 2>&1; [[ $? -ne 0 ]
 [[ $(sha256sum "$CHN93/hooks.json" | cut -d' ' -f1) == "$SUMN93" && $(has_cmd "$CHN93/hooks.json" "/prev/checkout/") == yes && ! -e "$CHN93/.braind-codex-hooks-state.json" && ! -e "$CHN93/hooks.json.bak-braind-hooks" ]]; check "9f8c-3 refusal preserved the previous-checkout registration and recorded nothing" $?
 CHN93B="$TMP/chn93b"; mklegacy "$CHN93B" pristine
 python3 -c 'import sys; p=sys.argv[1]; b=open(p,"rb").read(); assert b.endswith(b"\n"); open(p,"wb").write(b[:-1])' "$CHN93B/hooks.json"
+SUMN93B=$(sha256sum "$CHN93B/hooks.json" | cut -d' ' -f1)
 CODEX_HOME="$CHN93B" bash "$INSTALL" --uninstall --stage 2 >"$TMP/n93b.log" 2>&1
 [[ -f "$CHN93B/hooks.json" ]]; check "9f8c-3 v1 document missing its final newline is NOT pristine historical output: file preserved, absence not restored" $?
+[[ $(sha256sum "$CHN93B/hooks.json" | cut -d' ' -f1) == "$SUMN93B" && $(managed_count "$CHN93B/hooks.json" braind-session-start.sh) == 1 ]]; check "9f8ct3-3 edited legacy document preserved IN FULL (newline-stripped bytes byte-identical, hook NOT removed either)" $?
 
 # ---------- 9f8c-4: settled ownership must not transfer to a byte-identical replacement ----------
 CHN94="$TMP/chn94"
@@ -2815,9 +2817,10 @@ CODEX_HOME="$CHN94" bash "$INSTALL" --hooks >/dev/null 2>&1
 INO94=$(stat -c %i "$CHN94/hooks.json")
 cp "$CHN94/hooks.json" "$CHN94/.replacement-9.tmp"; mv "$CHN94/.replacement-9.tmp" "$CHN94/hooks.json"
 [[ $(stat -c %i "$CHN94/hooks.json") != "$INO94" ]]; check "9f8c-4 setup: byte-identical replacement really is a different inode" $?
-CODEX_HOME="$CHN94" bash "$INSTALL" --uninstall --stage 2 >"$TMP/n94.log" 2>&1
+SUMN94=$(sha256sum "$CHN94/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHN94" bash "$INSTALL" --uninstall --stage 2 >"$TMP/n94.log" 2>&1; [[ $? -ne 0 ]]; check "9f8ct3-1 rollback REFUSED over the byte-identical replacement (its registration is its own, byte equality transfers no ownership)" $?
 [[ -f "$CHN94/hooks.json" ]]; check "9f8c-4 rollback PRESERVED the byte-identical replacement file (no whole-file deletion by digest alone)" $?
-[[ $(managed_count "$CHN94/hooks.json" braind-session-start.sh) == 0 ]]; check "9f8c-4 rollback still removed only the recorded registration from it" $?
+[[ $(sha256sum "$CHN94/hooks.json" | cut -d' ' -f1) == "$SUMN94" && $(managed_count "$CHN94/hooks.json" braind-session-start.sh) == 1 ]]; check "9f8ct3-1 replacement remains BYTE-FOR-BYTE intact (registration kept, no merged removal)" $?
 
 # ---------- 9f8c-5: ambiguous duplicates never select the first occurrence ----------
 CHN95="$TMP/chn95"
@@ -2898,6 +2901,248 @@ CHN910B="$TMP/chn910b"; mkdir -p "$CHN910B/agents"
 printf '%s\n' '{"files":{},"created_dirs":["agents"]}' > "$CHN910B/.braind-codex-manifest.json"
 CODEX_HOME="$CHN910B" bash "$INSTALL" --uninstall --stage 1 >"$TMP/n910b.log" 2>&1
 [[ -d "$CHN910B/agents" ]]; check "9f8c-10 historical pathname-only created_dirs record grants NO pruning (directory preserved)" $?
+
+# ---------- 9f8c turn-3 shims ----------
+RACEPY93="$TMP/racepy93"; mkdir -p "$RACEPY93"
+cat > "$RACEPY93/sitecustomize.py" <<'PY'
+import json, os
+_m93 = os.environ.get("BRAIND_TEST_RACE93")
+if _m93 == "settle-save":
+    _r_rep = os.replace; _n = []
+    def _w_rep(src, dst, *a, **k):
+        if os.path.basename(str(dst)) == ".braind-codex-hooks-state.json":
+            _n.append(1)
+            if len(_n) == 2 and os.environ.get("BRAIND_T93_SAVED"):
+                with open(os.environ["BRAIND_T93_SAVED"], "rb") as f:
+                    _b = f.read()
+                _t = os.path.join(os.path.dirname(str(dst)), "hooks.json")
+                _tm = _t + ".editor93.tmp"
+                with open(_tm, "wb") as f: f.write(_b)
+                _r_rep(_tm, _t)
+        return _r_rep(src, dst, *a, **k)
+    os.replace = _w_rep
+elif _m93 == "delete-save":
+    _r_un = os.unlink; _d = []
+    def _w_un(path, *a, **k):
+        if not _d and os.path.basename(str(path)) == ".braind-codex-hooks-state.json" and os.environ.get("BRAIND_T93_SAVED"):
+            _d.append(1)
+            with open(os.environ["BRAIND_T93_SAVED"], "rb") as f:
+                _b = f.read()
+            with open(os.path.join(os.path.dirname(str(path)), "hooks.json"), "wb") as f:
+                f.write(_b)
+        return _r_un(path, *a, **k)
+    os.unlink = _w_un
+elif _m93 == "exchange-back-fail":
+    import ctypes
+    _rc = ctypes.CDLL; _libc = _rc(None, use_errno=True)
+    _libc.syscall.restype = ctypes.c_long; _cnt = []
+    def _sc(num, a1, a2, a3, a4, flags):
+        try: _b = os.fsdecode(a4)
+        except Exception: _b = ""
+        if flags == 2 and _b.endswith("hooks.json"):
+            _cnt.append(1)
+            if len(_cnt) == 1:
+                _tm = _b + ".editor93.tmp"
+                with open(_tm, "w") as f:
+                    json.dump({"description": "user save 93", "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "/tools/editor-save-93.sh"}]}]}}, f, indent=2)
+                    f.write("\n")
+                os.replace(_tm, _b)
+            elif len(_cnt) == 2:
+                ctypes.set_errno(95); return -1
+        return _libc.syscall(num, a1, a2, a3, a4, flags)
+    class _P93: pass
+    def _fake93(*a, **k):
+        p = _P93(); p.syscall = _sc; return p
+    ctypes.CDLL = _fake93
+elif _m93 == "restore-link-fail":
+    import ctypes
+    _tgt = "skills/learn/SKILL.md"
+    _r_ren, _r_link = os.rename, os.link
+    _done = set()
+    def _save(p):
+        with open(str(p), "w") as f: f.write("concurrent save bytes\n")
+    def _w_ren(src, dst, *a, **k):
+        if str(src).replace("\\", "/").endswith(_tgt) and ".braind-displaced-" in str(dst) and "d" not in _done:
+            _done.add("d")
+            with open(str(src), "w") as f: f.write("edited displaced bytes\n")
+        elif ".braind-displaced-" in str(src) and str(dst).replace("\\", "/").endswith(_tgt) and "r" not in _done:
+            _done.add("r"); _save(dst)
+        return _r_ren(src, dst, *a, **k)
+    def _w_link(src, dst, *a, **k):
+        if ".braind-displaced-" in str(src) and str(dst).replace("\\", "/").endswith(_tgt):
+            raise OSError(28, "No space left on device (injected t93)")
+        return _r_link(src, dst, *a, **k)
+    os.rename, os.link = _w_ren, _w_link
+    _rc = ctypes.CDLL; _libc = _rc(None, use_errno=True)
+    _libc.syscall.restype = ctypes.c_long
+    def _sc(num, a1, a2, a3, a4, flags):
+        try: _b = os.fsdecode(a4)
+        except Exception: _b = ""
+        if flags == 1 and _b.replace("\\", "/").endswith(_tgt) and "r" not in _done:
+            _done.add("r"); _save(_b)
+        return _libc.syscall(num, a1, a2, a3, a4, flags)
+    class _P93: pass
+    def _fake93(*a, **k):
+        p = _P93(); p.syscall = _sc; return p
+    ctypes.CDLL = _fake93
+elif _m93 == "prune-swap":
+    _r_rmdir, _r_ren, _r_mkdir = os.rmdir, os.rename, os.mkdir
+    _d = []
+    def _inject(p):
+        _r_mkdir(p); os.chmod(p, 0o700)
+        with open(os.environ["BRAIND_T93_MARKER"], "w") as f:
+            f.write(str(os.lstat(p).st_ino))
+    def _w_rmdir(path, *a, **k):
+        if not _d and str(path).endswith("/skills/learn"):
+            _d.append(1); _r_ren(str(path), str(path) + ".orig-aside93"); _inject(str(path))
+        return _r_rmdir(path, *a, **k)
+    def _w_ren(src, dst, *a, **k):
+        if not _d and str(src).endswith("/skills/learn") and "displaced" in str(dst):
+            _d.append(1); _r = _r_ren(src, dst, *a, **k); _inject(str(src)); return _r
+        return _r_ren(src, dst, *a, **k)
+    os.rmdir, os.rename = _w_rmdir, _w_ren
+elif _m93 == "mkdir-swap":
+    import ctypes
+    _r_mkdir, _r_lstat, _r_ren = os.mkdir, os.lstat, os.rename
+    _pend = []; _sw = []
+    def _swap(p):
+        if _sw: return
+        _sw.append(1); _r_ren(p, p + "-aside93"); _r_mkdir(p); os.chmod(p, 0o700)
+        with open(os.environ["BRAIND_T93_MARKER"], "w") as f:
+            f.write(str(_r_lstat(p).st_ino))
+    def _w_mkdir(path, *a, **k):
+        _r = _r_mkdir(path, *a, **k)
+        if str(path).endswith("/agents"): _pend.append(1)
+        return _r
+    def _w_lstat(path, *a, **k):
+        if _pend and str(path).endswith("/agents"):
+            _pend.clear(); _swap(str(path))
+        return _r_lstat(path, *a, **k)
+    os.mkdir, os.lstat = _w_mkdir, _w_lstat
+    _rc = ctypes.CDLL; _libc = _rc(None, use_errno=True)
+    _libc.syscall.restype = ctypes.c_long
+    def _sc(num, a1, a2, a3, a4, flags):
+        _r = _libc.syscall(num, a1, a2, a3, a4, flags)
+        try: _b = os.fsdecode(a4)
+        except Exception: _b = ""
+        if _r == 0 and flags == 1 and _b.endswith("/agents"):
+            _swap(_b)
+        return _r
+    class _P93: pass
+    def _fake93(*a, **k):
+        p = _P93(); p.syscall = _sc; return p
+    ctypes.CDLL = _fake93
+PY
+
+# ---------- 9f8ct3-2: missing identity fields never authorize removal ----------
+CHN932="$TMP/chn932"
+CODEX_HOME="$CHN932" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHN932" <<'PY'
+import json,os,sys
+home=sys.argv[1]; sp=os.path.join(home,".braind-codex-hooks-state.json"); hp=os.path.join(home,"hooks.json")
+s=json.load(open(sp)); e=s["installed"][0]; e.pop("group_base",None); e.pop("hook",None)
+json.dump(s,open(sp,"w"),indent=2); open(sp,"a").write("\n")
+d=json.load(open(hp)); g=d["hooks"]["SessionStart"][0]; g["matcher"]="resume"; g["hooks"][0]["timeout"]=17
+json.dump(d,open(hp,"w"),indent=2); open(hp,"a").write("\n")
+PY
+SUM932=$(sha256sum "$CHN932/hooks.json" | cut -d' ' -f1); SUM932S=$(sha256sum "$CHN932/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+CODEX_HOME="$CHN932" bash "$INSTALL" --uninstall --stage 2 >"$TMP/n932u.log" 2>&1; [[ $? -ne 0 ]]; check "9f8ct3-2 rollback REFUSED: entry missing group_base+hook cannot authorize removing the matcher/timeout-edited hook" $?
+CODEX_HOME="$CHN932" bash "$INSTALL" --hooks >"$TMP/n932i.log" 2>&1; [[ $? -ne 0 ]]; check "9f8ct3-2 reinstall REFUSED over the incomplete identity record too" $?
+[[ $(sha256sum "$CHN932/hooks.json" | cut -d' ' -f1) == "$SUM932" && $(sha256sum "$CHN932/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUM932S" && $(managed_count "$CHN932/hooks.json" braind-session-start.sh) == 1 ]]; check "9f8ct3-2 edited hook and record preserved byte-identical (absent fields are not wildcards)" $?
+
+# ---------- 9f8ct3-3: legacy rollback obeys modern ownership rules ----------
+CHN933="$TMP/chn933"; mklegacy "$CHN933" pristine
+python3 - "$CHN933/hooks.json" <<'PY'
+import json,shlex,sys
+p=sys.argv[1]; s=json.load(open(p)); tok=shlex.split(s["hooks"]["SessionStart"][0]["hooks"][0]["command"])[0]
+s["hooks"]["SessionStart"][0]["hooks"][0]["command"]='"'+tok+'"'
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+SUM933=$(sha256sum "$CHN933/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHN933" bash "$INSTALL" --uninstall --stage 2 >"$TMP/n933a.log" 2>&1
+[[ $(sha256sum "$CHN933/hooks.json" | cut -d' ' -f1) == "$SUM933" && $(managed_count "$CHN933/hooks.json" braind-session-start.sh) == 1 ]]; check "9f8ct3-3 double-quoted command spelling is NOT historical shlex.quote output: document preserved in full, not whole-file deleted" $?
+CHN933B="$TMP/chn933b"; mklegacy "$CHN933B" pristine
+python3 -c 'import copy,json,sys; p=sys.argv[1]; s=json.load(open(p)); s["hooks"]["SessionStart"].append(copy.deepcopy(s["hooks"]["SessionStart"][0])); json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")' "$CHN933B/hooks.json"
+SUM933B=$(sha256sum "$CHN933B/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHN933B" bash "$INSTALL" --uninstall --stage 2 >"$TMP/n933b.log" 2>&1; [[ $? -ne 0 ]]; check "9f8ct3-3 ambiguous legacy duplicates REFUSED (not a successful 'no managed entries' no-op)" $?
+[[ $(sha256sum "$CHN933B/hooks.json" | cut -d' ' -f1) == "$SUM933B" && $(managed_count "$CHN933B/hooks.json" braind-session-start.sh) == 2 ]]; check "9f8ct3-3 both legacy duplicates preserved byte-identical on the refusal" $?
+
+# ---------- 9f8ct3-4: settlement re-verifies the surviving target ----------
+CHN934="$TMP/chn934"; mkdir -p "$CHN934"
+printf '%s\n' '{"description":"user 93","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/keep-93.sh"}]}]}}' > "$CHN934/hooks.json"
+CODEX_HOME="$CHN934" bash "$INSTALL" --hooks >/dev/null 2>&1
+cp "$CHN934/hooks.json" "$TMP/n934-saved.json"
+env CODEX_HOME="$CHN934" PYTHONPATH="$RACEPY93" BRAIND_TEST_RACE93=settle-save BRAIND_T93_SAVED="$TMP/n934-saved.json" bash "$INSTALL" --uninstall --stage 2 >"$TMP/n934a.log" 2>&1; [[ $? -ne 0 ]]; check "9f8ct3-4 replacement rollback REFUSED when an editor save lands during write_state_obj settlement" $?
+[[ $(managed_count "$CHN934/hooks.json" braind-session-start.sh) == 1 ]] && python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert s.get("settled") is False, s' "$CHN934/.braind-codex-hooks-state.json" 2>/dev/null; check "9f8ct3-4 surviving hook stays registered and ownership was NOT retired to a settled record" $?
+CODEX_HOME="$CHN934" bash "$INSTALL" --uninstall --stage 2 >"$TMP/n934b.log" 2>&1; check "9f8ct3-4 retry rollback exits 0" $?
+[[ $(managed_count "$CHN934/hooks.json" braind-session-start.sh) == 0 && $(has_cmd "$CHN934/hooks.json" "/tools/keep-93.sh") == yes ]]; check "9f8ct3-4 retry removed only the managed hook, foreign kept" $?
+CHN934B="$TMP/chn934b"
+CODEX_HOME="$CHN934B" bash "$INSTALL" --hooks >/dev/null 2>&1
+cp "$CHN934B/hooks.json" "$TMP/n934b-saved.json"
+env CODEX_HOME="$CHN934B" PYTHONPATH="$RACEPY93" BRAIND_TEST_RACE93=delete-save BRAIND_T93_SAVED="$TMP/n934b-saved.json" bash "$INSTALL" --uninstall --stage 2 >"$TMP/n934c.log" 2>&1; [[ $? -ne 0 ]]; check "9f8ct3-4 whole-file deletion rollback REFUSED when a save lands at delete_state" $?
+[[ $(managed_count "$CHN934B/hooks.json" braind-session-start.sh) == 1 && -f "$CHN934B/.braind-codex-hooks-state.json" ]]; check "9f8ct3-4 deletion path: surviving hook and a retained ownership record (not a silent settled absence)" $?
+CODEX_HOME="$CHN934B" bash "$INSTALL" --uninstall --stage 2 >"$TMP/n934d.log" 2>&1; check "9f8ct3-4 deletion retry exits 0" $?
+[[ -f "$CHN934B/hooks.json" && $(managed_count "$CHN934B/hooks.json" braind-session-start.sh) == 0 ]]; check "9f8ct3-4 deletion retry removed the managed hook and kept the editor-saved replacement file (whole-file absence only for the very published inode)" $?
+
+# ---------- 9f8ct3-5: a failed exchange never settles on retry ----------
+CHN935="$TMP/chn935"; mkdir -p "$CHN935"
+printf '%s\n' '{"description":"prior 93","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/prior-93.sh"}]}]}}' > "$CHN935/hooks.json"
+env CODEX_HOME="$CHN935" PYTHONPATH="$RACEPY93" BRAIND_TEST_RACE93=exchange-back-fail bash "$INSTALL" --hooks >"$TMP/n935a.log" 2>&1; [[ $? -ne 0 ]]; check "9f8ct3-5 install REFUSED when the comparison fails and exchange-back also fails" $?
+grep -lq "editor-save-93" "$CHN935"/hooks.json.braind-recovered* 2>/dev/null; check "9f8ct3-5 displaced editor save preserved at the recovery copy" $?
+CODEX_HOME="$CHN935" bash "$INSTALL" --hooks >"$TMP/n935b.log" 2>&1; [[ $? -ne 0 ]]; check "9f8ct3-5 retry REFUSED while the recorded recovery copy is unreconciled (failed exchange does not settle)" $?
+python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert s.get("settled") is False, s' "$CHN935/.braind-codex-hooks-state.json" 2>/dev/null && grep -lq "editor-save-93" "$CHN935"/hooks.json.braind-recovered* 2>/dev/null; check "9f8ct3-5 pending intent retained unsettled and the recovery copy still holds the editor save" $?
+mv "$CHN935/hooks.json.braind-recovered" "$CHN935/hooks.json"
+CODEX_HOME="$CHN935" bash "$INSTALL" --hooks >"$TMP/n935c.log" 2>&1; check "9f8ct3-5 after reconciling the recovery copy back to hooks.json, retry exits 0" $?
+[[ $(managed_count "$CHN935/hooks.json" braind-session-start.sh) == 1 && $(has_cmd "$CHN935/hooks.json" "/tools/editor-save-93.sh") == yes ]]; check "9f8ct3-5 reconciled install kept the editor save's hook and installed the managed one" $?
+
+# ---------- 9f8ct3-6: recovery enforces the staged identity at unlink ----------
+CHN936="$TMP/chn936"; mkdir -p "$CHN936"
+printf '%s\n' '{"description":"prior 93","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/prior93.sh"}]}]}}' > "$CHN936/hooks.json"
+python3 - "$CHN936" "$CODEX_DIR" <<'PY'
+import hashlib,json,os,shlex,sys
+home,root=sys.argv[1:3]; hj=os.path.join(home,"hooks.json"); prior=open(hj,"rb").read()
+cmd=shlex.quote(os.path.join(root,"hooks","scripts","braind-session-start.sh"))
+doc=json.loads(prior); doc["hooks"]["SessionStart"].append({"hooks":[{"type":"command","command":cmd}]})
+intended=(json.dumps(doc,indent=2)+"\n").encode()
+name=".hooks.braind-stage93.tmp"; open(os.path.join(home,name),"wb").write(intended)
+entry={"script":"braind-session-start.sh","stage":"2","event":"SessionStart","command":cmd,"group_created":True,"group_base":{},"hook":{"type":"command","command":cmd}}
+dst=os.lstat(hj)
+intent={"version":2,"created_hooks_json":False,"installed_sha256":hashlib.sha256(intended).hexdigest(),"intended_exists":True,"installed":[entry],"settled":False,"prior_state":None,"prior_target_exists":True,"prior_target_sha256":hashlib.sha256(prior).hexdigest(),"legacy_v1":False,"backup_owed":False,"protected":[],"staged_target_id":[dst.st_dev,424242424],"staged_target_name":name,"displaced_target_name":None,"displaced_target_id":None}
+json.dump(intent,open(os.path.join(home,".braind-codex-hooks-state.json"),"w"),indent=2)
+PY
+INO936=$(stat -c %i "$CHN936/.hooks.braind-stage93.tmp"); SUM936=$(sha256sum "$CHN936/hooks.json" | cut -d' ' -f1); SUM936T=$(sha256sum "$CHN936/.hooks.braind-stage93.tmp" | cut -d' ' -f1)
+CODEX_HOME="$CHN936" bash "$INSTALL" --hooks >"$TMP/n936.log" 2>&1; [[ $? -ne 0 ]]; check "9f8ct3-6 recovery REFUSED: file at the staged name is not the recorded staged inode" $?
+[[ -f "$CHN936/.hooks.braind-stage93.tmp" && $(stat -c %i "$CHN936/.hooks.braind-stage93.tmp") == "$INO936" && $(sha256sum "$CHN936/.hooks.braind-stage93.tmp" | cut -d' ' -f1) == "$SUM936T" && $(sha256sum "$CHN936/hooks.json" | cut -d' ' -f1) == "$SUM936" && -f "$CHN936/.braind-codex-hooks-state.json" ]]; check "9f8ct3-6 independent file at the temp name preserved (same inode+bytes), hooks and intent untouched" $?
+
+# ---------- 9f8ct3-7: stage-1 restore is no-replace ----------
+CHN937="$TMP/chn937"
+CODEX_HOME="$CHN937" bash "$INSTALL" >/dev/null 2>&1
+env CODEX_HOME="$CHN937" PYTHONPATH="$RACEPY93" BRAIND_TEST_RACE93=restore-link-fail bash "$INSTALL" --uninstall --stage 1 >"$TMP/n937.log" 2>&1
+[[ $(cat "$CHN937/skills/learn/SKILL.md" 2>/dev/null) == "concurrent save bytes" ]]; check "9f8ct3-7 concurrent save at the restore destination WON (no overwrite by the displaced-file rename)" $?
+grep -lq "edited displaced bytes" "$CHN937/skills/learn"/SKILL.md.braind-recovered* 2>/dev/null; check "9f8ct3-7 displaced edited bytes kept at a named recovery copy beside the destination" $?
+
+# ---------- 9f8ct3-8: a refused install does not spend the one-time backup ----------
+CHN938="$TMP/chn938"; mkdir -p "$CHN938"
+printf '%s\n' '{"description":"seed 93","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/seed93.sh"}]}]}}' > "$CHN938/hooks.json"
+env CODEX_HOME="$CHN938" PYTHONPATH="$RACEPY9" BRAIND_TEST_RACE9=fallback-unlink-save bash "$INSTALL" --hooks >"$TMP/n938a.log" 2>&1; [[ $? -ne 0 ]]; check "9f8ct3-8 refused install (no safe exchange) exits nonzero" $?
+[[ ! -e "$CHN938/hooks.json.bak-braind-hooks" ]]; check "9f8ct3-8 refused install did NOT consume the one-time backup name" $?
+python3 -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)); s["hooks"]["SessionStart"].append({"hooks":[{"type":"command","command":"/tools/edited93.sh"}]}); json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")' "$CHN938/hooks.json"
+SUM938=$(sha256sum "$CHN938/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHN938" bash "$INSTALL" --hooks >"$TMP/n938b.log" 2>&1; check "9f8ct3-8 retry after the user edit exits 0" $?
+[[ -f "$CHN938/hooks.json.bak-braind-hooks" && $(sha256sum "$CHN938/hooks.json.bak-braind-hooks" | cut -d' ' -f1) == "$SUM938" ]]; check "9f8ct3-8 backup == the edited document the successful retry actually replaced" $?
+
+# ---------- 9f8ct3-9: directory prune/mkdir identities are atomic ----------
+CHN939="$TMP/chn939"
+CODEX_HOME="$CHN939" bash "$INSTALL" >/dev/null 2>&1
+rm -f "$TMP/n939.marker"
+env CODEX_HOME="$CHN939" PYTHONPATH="$RACEPY93" BRAIND_TEST_RACE93=prune-swap BRAIND_T93_MARKER="$TMP/n939.marker" bash "$INSTALL" --uninstall --stage 1 >"$TMP/n939a.log" 2>&1
+[[ -f "$TMP/n939.marker" && -d "$CHN939/skills/learn" && $(stat -c %i "$CHN939/skills/learn") == "$(cat "$TMP/n939.marker")" && $(stat -c %a "$CHN939/skills/learn") == 700 ]]; check "9f8ct3-9 empty replacement directory arriving at prune time PRESERVED (prune displaced the recorded inode atomically)" $?
+CHN939B="$TMP/chn939b"
+rm -f "$TMP/n939b.marker"
+env CODEX_HOME="$CHN939B" PYTHONPATH="$RACEPY93" BRAIND_TEST_RACE93=mkdir-swap BRAIND_T93_MARKER="$TMP/n939b.marker" bash "$INSTALL" >"$TMP/n939b.log" 2>&1; check "9f8ct3-9 install with a directory swap at creation time exits 0" $?
+[[ -f "$CHN939B/agents/braind-agent.toml" && -f "$TMP/n939b.marker" ]]; check "9f8ct3-9 setup: agent landed and the creation-time swap fired" $?
+CODEX_HOME="$CHN939B" bash "$INSTALL" --uninstall --stage 1 >"$TMP/n939c.log" 2>&1
+[[ -d "$CHN939B/agents" && $(stat -c %i "$CHN939B/agents") == "$(cat "$TMP/n939b.marker")" && $(stat -c %a "$CHN939B/agents") == 700 ]]; check "9f8ct3-9 swapped-in user agents dir was never recorded as installer-created and survives rollback" $?
 
 # ---------- installer text invariants ----------
 grep -q "CODEX_HOME" "$INSTALL"; check "installer target is CODEX_HOME-overridable" $?

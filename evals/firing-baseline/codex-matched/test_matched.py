@@ -8,12 +8,23 @@ import probe
 import run_arm
 
 
+def _sha_label(label):
+    import hashlib
+    return hashlib.sha256(str(label).encode()).hexdigest()
+
+
 def _control_pin_summary(agents):
-    # A complete control identity in summary shape for pinned
-    # fingerprint fixtures (b7f6 t7: pin_verified=True with
-    # pin=None produces a null control that must not certify).
-    return {"agents_sha256": agents,
-            "skills_aggregate_sha256": f"skills-{agents}",
+    # A complete control identity for pinned fingerprint
+    # fixtures (b7f6 t7: pin_verified=True with pin=None
+    # produces a null control that must not certify; b7f6
+    # t8: stored control digests must be SHA-256 values and
+    # a full pin carries the file map its pinned subset is
+    # taken against — here an empty skills tree).
+    empty_agg = _sha_label("")
+    return {"agents_sha256": _sha_label(f"agents:{agents}"),
+            "skills_aggregate_sha256": empty_agg,
+            "skills": {"file_count": 0,
+                       "aggregate_sha256": empty_agg, "files": {}},
             "model": "gpt-6.2-sol", "effort": "xhigh"}
 
 
@@ -1332,7 +1343,7 @@ class TestTurn7Findings(unittest.TestCase):
             core_same = run_arm.attempt_config_fingerprint(
                 True, {"aggregate_sha256": "agg", "file_count": 2,
                        "files": {"config.toml": "cfg",
-                                 "AGENTS.md": "agents"}},
+                                 "AGENTS.md": _control_pin_summary("agents")["agents_sha256"]}},
                 "before", "gpt-6.2-sol", "xhigh",
                 pin=_control_pin_summary("agents"))
             fp_same = core_same["fingerprint_sha256"]
@@ -2555,7 +2566,7 @@ class TestB7f6Findings(unittest.TestCase):
         core_pinned = run_arm.attempt_config_fingerprint(
             True, {"aggregate_sha256": "agg", "file_count": 2,
                    "files": {"config.toml": "cfg",
-                             "AGENTS.md": "agents"}},
+                             "AGENTS.md": _control_pin_summary("agents")["agents_sha256"]}},
             "before", "gpt-6.2-sol", "xhigh",
             pin=_control_pin_summary("agents"))
         fp_pinned = core_pinned["fingerprint_sha256"]
@@ -2671,7 +2682,7 @@ class TestB7f6Findings(unittest.TestCase):
                 return run_arm.attempt_config_fingerprint(
                     True, {"aggregate_sha256": "agg", "file_count": 2,
                            "files": {"config.toml": cfg,
-                                     "AGENTS.md": "agents"}},
+                                     "AGENTS.md": _control_pin_summary("agents")["agents_sha256"]}},
                     "before", "gpt-6.2-sol", "xhigh",
                     pin=_control_pin_summary("agents"))
             fp_a, fp_b = _core("cfg-A"), _core("cfg-B")
@@ -2717,7 +2728,7 @@ class TestB7f6Findings(unittest.TestCase):
             fp_b = run_arm.attempt_config_fingerprint(
                 True, {"aggregate_sha256": "aggB", "file_count": 2,
                        "files": {"config.toml": "cfg-B-hash",
-                                 "AGENTS.md": "agents-B"}},
+                                 "AGENTS.md": _control_pin_summary("agents-B")["agents_sha256"]}},
                 "before", "gpt-6.2-sol", "xhigh",
                 pin=_control_pin_summary("agents-B"))
             u1 = "aaaaaaaa-0000-0000-0000-000000000001"
@@ -2739,7 +2750,7 @@ class TestB7f6Findings(unittest.TestCase):
             fp_a = run_arm.attempt_config_fingerprint(
                 True, {"aggregate_sha256": "aggA", "file_count": 2,
                        "files": {"config.toml": "cfg-A-hash",
-                                 "AGENTS.md": "agents-A"}},
+                                 "AGENTS.md": _control_pin_summary("agents-A")["agents_sha256"]}},
                 "before", "gpt-6.2-sol", "xhigh",
                 pin=_control_pin_summary("agents-A"))
             prior = {"attempt": 1, "pin_verified": True,
@@ -2831,7 +2842,7 @@ class TestB7f6Findings(unittest.TestCase):
 class TestB7f6Turn5Findings(unittest.TestCase):
     # b7f6 turn-5 (item 21). F1 comparator owner-blocked, untouched.
     SNAP = {"aggregate_sha256": "agg", "file_count": 2,
-            "files": {"config.toml": "cfg-B", "AGENTS.md": "agents-B"}}
+            "files": {"config.toml": "cfg-B", "AGENTS.md": _control_pin_summary("agents-B")["agents_sha256"]}}
 
     def _pins(self, tmp):
         helper = TestPinnedInputs()
@@ -2893,9 +2904,9 @@ class TestB7f6Turn5Findings(unittest.TestCase):
             True, self.SNAP, "before", "gpt-6.2-sol", "xhigh",
             pin=_control_pin_summary("agents-B"))
         layer_a = {"config_sha256": "cfg-A",
-                   "agents_sha256": "agents-A"}
+                   "agents_sha256": _control_pin_summary("agents-A")["agents_sha256"]}
         layer_b = {"config_sha256": "cfg-B",
-                   "agents_sha256": "agents-B",
+                   "agents_sha256": _control_pin_summary("agents-B")["agents_sha256"],
                    "hooks_json_sha256": None,
                    "hook_script_sha256s": {}}
         helper = TestB7f6Findings()
@@ -3055,7 +3066,7 @@ class TestB7f6Turn5Findings(unittest.TestCase):
 class TestB7f6Turn6Findings(unittest.TestCase):
     # b7f6 turn-6 (item 21). F1 comparator owner-blocked, untouched.
     SNAP = {"aggregate_sha256": "agg", "file_count": 2,
-            "files": {"config.toml": "cfg-B", "AGENTS.md": "agents-B"}}
+            "files": {"config.toml": "cfg-B", "AGENTS.md": _control_pin_summary("agents-B")["agents_sha256"]}}
 
     def _pins(self, tmp):
         helper = TestPinnedInputs()
@@ -3164,9 +3175,14 @@ class TestB7f6Turn6Findings(unittest.TestCase):
             pin_low = dict(pin_a, effort="low")
             # Measured AGENTS bytes are the control's own (b7f6
             # t7), so only the effort identity is under test.
-            snap = {"aggregate_sha256": "agg", "file_count": 2,
+            # The pinned skill file is the control's too (b7f6
+            # t8 measured pinned-subset check).
+            snap = {"aggregate_sha256": "agg", "file_count": 3,
                     "files": {"config.toml": "cfg-B",
-                              "AGENTS.md": pin_a["agents_sha256"]}}
+                              "AGENTS.md": pin_a["agents_sha256"],
+                              "skills/s1/SKILL.md":
+                                  pin_a["skills"]["files"]
+                                  ["s1/SKILL.md"]}}
             fp = run_arm.attempt_config_fingerprint(
                 True, snap, "before", "gpt-6.2-sol", "xhigh",
                 pin=pin_low)
@@ -3357,7 +3373,7 @@ class TestB7f6Turn6Findings(unittest.TestCase):
 class TestB7f6Turn7Findings(unittest.TestCase):
     # b7f6 turn-7 (item 21). F1 comparator owner-blocked, untouched.
     SNAP = {"aggregate_sha256": "agg", "file_count": 2,
-            "files": {"config.toml": "cfg-B", "AGENTS.md": "agents-B"}}
+            "files": {"config.toml": "cfg-B", "AGENTS.md": _control_pin_summary("agents-B")["agents_sha256"]}}
 
     def _pins(self, tmp):
         helper = TestPinnedInputs()
@@ -3606,6 +3622,298 @@ class TestB7f6Turn7Findings(unittest.TestCase):
             [dict(row, pin_verified=False,
                   config_fingerprint=
                   unpinned["fingerprint_sha256"])])
+
+
+class TestB7f6Turn8Findings(unittest.TestCase):
+    # b7f6 turn-8 (item 21). F1 comparator owner-blocked, untouched.
+    def _prepare_pinned(self, tmp):
+        helper = TestPinnedInputs()
+        pin_dir = os.path.join(tmp, "pin")
+        os.makedirs(pin_dir)
+        pin_path = helper._pin(
+            pin_dir, "A\n", {"s1/SKILL.md": "skill\n"})
+        live = os.path.join(tmp, "live")
+        os.makedirs(os.path.join(live, "skills", "s1"))
+        open(os.path.join(live, "AGENTS.md"), "w").write("A\n")
+        open(os.path.join(live, "skills", "s1", "SKILL.md"),
+             "w").write("skill\n")
+        scratch = os.path.join(tmp, "scratch")
+        _h, codex_home = run_arm.prepare_home(
+            scratch, live, "/braind", "/bin/braind",
+            "gpt-6.2-sol", "xhigh", True, [], pin_file=pin_path)
+        return pin_path, live, scratch, codex_home
+
+    def _mock_row(self, tid):
+        return {"id": tid, "thread_id": None, "rollout": None,
+                "codex_exit": 0, "check_pass": False, "seconds": 0}
+
+    # t8-1: the explicitly invalid pilot (workspace-write)
+    # still qualified as a pinned BEFORE arm. Pilot validity
+    # is a pinned-arm precondition: the effective sandbox /
+    # approval settings refuse before launch, and a rollout
+    # whose own turn_context records workspace-write can
+    # never certify in selection or recovery.
+    def test_invalid_pilot_sandbox_never_certifies_pinned(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            pin_path, live, scratch, codex_home = \
+                self._prepare_pinned(tmp)
+            cfg = os.path.join(codex_home, "config.toml")
+            text = open(cfg).read().replace(
+                'sandbox_mode = "danger-full-access"',
+                'sandbox_mode = "workspace-write"')
+            open(cfg, "w").write(text)
+            argv = ["run_arm.py", "--scratch", scratch, "--execute",
+                    "--pin-file", pin_path,
+                    "--live-codex-home", live, "--only", "T01"]
+            with mock.patch.object(
+                    run_arm, "run_one",
+                    side_effect=lambda t, *a, **k:
+                    self._mock_row(t["id"])) as run_one, \
+                    mock.patch.object(sys, "argv", argv):
+                with self.assertRaises(SystemExit) as cm:
+                    run_arm.main()
+            self.assertIn("sandbox", str(cm.exception).lower())
+            run_one.assert_not_called()
+        # Rollout-level: recorded turn_context distinguishes the
+        # retained pilot from the genuine BEFORE arm.
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            def ctx(sandbox):
+                return [{"timestamp": "2026-11-27T09:00:03Z",
+                         "type": "turn_context",
+                         "payload": {"approval_policy": "never",
+                                     "sandbox_policy":
+                                         {"type": sandbox}}}]
+
+            u_bad = "aaaaaaaa-0000-0000-0000-000000000001"
+            u_ok = "bbbbbbbb-0000-0000-0000-000000000002"
+            bad = helper._row(
+                "T01", u_bad,
+                helper._rollout(tmp, u_bad, "T01",
+                                extra_lines=ctx("workspace-write")))
+            sel_bad = run_arm.build_rollout_selection(
+                [bad], ["T01"])
+            self.assertEqual(
+                sel_bad.get("rollout_sandbox_mismatches"), ["T01"])
+            self.assertEqual(sel_bad["sample_status"],
+                             "insufficient-sample")
+            ok = helper._row(
+                "T01", u_ok,
+                helper._rollout(tmp, u_ok, "T01", cwd=None,
+                                extra_lines=ctx(
+                                    "danger-full-access")))
+            # Distinct path: reuse tmp but the ok rollout file
+            # name carries u_ok, so no basename collision.
+            sel_ok = run_arm.build_rollout_selection(
+                [ok], ["T01"])
+            self.assertEqual(
+                sel_ok.get("rollout_sandbox_mismatches"), [])
+            self.assertEqual(sel_ok["valid_rollout_tasks"],
+                             ["T01"])
+
+    # t8-2: one pre-run fingerprint certified tasks launched
+    # under different instructions when AGENTS.md changed
+    # between launches. Certification is per-launch: drift
+    # discovered at a task boundary refuses before that task
+    # runs or anything is recorded for it.
+    def test_instruction_drift_between_launches_refused(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            pin_path, live, scratch, codex_home = \
+                self._prepare_pinned(tmp)
+            agents = os.path.join(codex_home, "AGENTS.md")
+
+            def launch(task, *a, **k):
+                if task["id"] == "T01":
+                    open(agents, "w").write("B\n")
+                return self._mock_row(task["id"])
+
+            argv = ["run_arm.py", "--scratch", scratch, "--execute",
+                    "--pin-file", pin_path,
+                    "--live-codex-home", live,
+                    "--only", "T01", "--only", "T02"]
+            with mock.patch.object(run_arm, "run_one",
+                                   side_effect=launch) as run_one, \
+                    mock.patch.object(sys, "argv", argv):
+                with self.assertRaises(SystemExit) as cm:
+                    run_arm.main()
+            self.assertEqual(run_one.call_count, 1)
+            self.assertTrue(any(w in str(cm.exception).lower()
+                                for w in ("changed", "drift",
+                                          "fingerprint", "agents")))
+            self.assertFalse(os.path.exists(
+                os.path.join(scratch, "attempts")))
+            self.assertFalse(os.path.exists(
+                os.path.join(scratch, "results.json")))
+
+    # t8-3: recovery certified pinned skill bytes that fresh
+    # verification rejects, and accepted "unknown" as a
+    # stored skills digest. Recovery applies exactly the
+    # fresh verification: control digests are SHA-256 values
+    # and the measured PINNED SUBSET of the skills tree must
+    # equal the control (stage additions outside it are
+    # allowed). An older record without that evidence needs
+    # a matching retained execute snapshot, never trust.
+    def test_recovery_verifies_pinned_skills_subset(self):
+        import hashlib
+        helper_pin = TestPinnedInputs()
+        helper = TestB7f6Findings()
+
+        def sha(text):
+            return hashlib.sha256(text.encode()).hexdigest()
+
+        def recovery(tmp, core, snapshot=None):
+            scratch = os.path.join(tmp, "scratch")
+            attempts = os.path.join(scratch, "attempts")
+            os.makedirs(attempts)
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            rows = [helper._row(
+                "T01", u1, helper._rollout(tmp, u1, "T01"),
+                attempt=1, pin_verified=True,
+                config_fingerprint=core["fingerprint_sha256"])]
+            doc = {"attempt": 1, "task_ids": ["T01"],
+                   "pin_verified": True,
+                   "config_fingerprint": core, "tasks": rows}
+            with open(os.path.join(attempts, "attempt-001.json"),
+                      "w") as f:
+                json.dump(doc, f)
+            if snapshot is not None:
+                with open(os.path.join(
+                        scratch, "execute-snapshot.json"), "w") as f:
+                    json.dump(snapshot, f)
+            return scratch
+
+        def rehash(core):
+            hashed = {"pin_verified": bool(core["pin_verified"]),
+                      "effective_inputs": core["effective_inputs"],
+                      "control_pin_sha256":
+                          core["control_pin_sha256"],
+                      "arm": core["arm"], "model": core["model"],
+                      "effort": core["effort"]}
+            core = dict(core, fingerprint_sha256=hashlib.sha256(
+                json.dumps(hashed, sort_keys=True).encode()
+            ).hexdigest())
+            return core
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.join(tmp, "pin")
+            os.makedirs(d)
+            pin = run_arm.load_pin(helper_pin._pin(
+                d, "A\n", {"router/SKILL.md": "skill\n"}))
+            snap_changed = {
+                "aggregate_sha256": "agg-changed", "file_count": 3,
+                "files": {"config.toml": sha("cfg\n"),
+                          "AGENTS.md": pin["agents_sha256"],
+                          "skills/router/SKILL.md":
+                              sha("changed skill\n")}}
+            core_changed = run_arm.attempt_config_fingerprint(
+                True, snap_changed, "before", "gpt-6.2-sol",
+                "xhigh", pin=pin)
+            with tempfile.TemporaryDirectory() as t2:
+                with self.assertRaises(SystemExit) as cm:
+                    run_arm.recover_unpublished_binding_cohort(
+                        recovery(t2, core_changed), None, ["T01"])
+            self.assertIn("skill", str(cm.exception).lower())
+            # Positive control: pinned subset intact, with a
+            # stage addition outside the pinned subset.
+            snap_good = {
+                "aggregate_sha256": "agg-good", "file_count": 4,
+                "files": {"config.toml": sha("cfg\n"),
+                          "AGENTS.md": pin["agents_sha256"],
+                          "skills/router/SKILL.md": sha("skill\n"),
+                          "skills/stage/SKILL.md": sha("stage\n")}}
+            core_good = run_arm.attempt_config_fingerprint(
+                True, snap_good, "before", "gpt-6.2-sol", "xhigh",
+                pin=pin)
+            with tempfile.TemporaryDirectory() as t2:
+                got = run_arm.recover_unpublished_binding_cohort(
+                    recovery(t2, core_good), None, ["T01"])
+            self.assertIs(got["pin_verified"], True)
+            # Older record: same core hashed WITHOUT any
+            # pinned-skills evidence. No retained snapshot ->
+            # pinned certification withheld; a matching
+            # retained snapshot proves the pinned subset
+            # exactly (no additions in it) -> recovers.
+            inputs_old = {k: v for k, v in
+                          core_good["effective_inputs"].items()
+                          if k != "pinned_skills_aggregate_sha256"}
+            snap_exact = {
+                "aggregate_sha256": "agg-good", "file_count": 3,
+                "files": {"config.toml": sha("cfg\n"),
+                          "AGENTS.md": pin["agents_sha256"],
+                          "skills/router/SKILL.md":
+                              sha("skill\n")}}
+            core_old = run_arm.attempt_config_fingerprint(
+                True, snap_exact, "before", "gpt-6.2-sol",
+                "xhigh", pin=pin)
+            core_old = rehash(dict(
+                core_old,
+                effective_inputs={k: v for k, v in
+                                  core_old["effective_inputs"]
+                                  .items()
+                                  if k != "pinned_skills_"
+                                          "aggregate_sha256"}))
+            self.assertNotIn("pinned_skills_aggregate_sha256",
+                             core_old["effective_inputs"])
+            with tempfile.TemporaryDirectory() as t2:
+                with self.assertRaises(SystemExit):
+                    run_arm.recover_unpublished_binding_cohort(
+                        recovery(t2, core_old), None, ["T01"])
+            with tempfile.TemporaryDirectory() as t2:
+                got = run_arm.recover_unpublished_binding_cohort(
+                    recovery(t2, core_old, snapshot=snap_exact),
+                    None, ["T01"])
+            self.assertIs(got["pin_verified"], True)
+            # "unknown" is not a SHA-256 control digest.
+            bad_identity = dict(
+                core_old["control_pin"],
+                skills_aggregate_sha256="unknown")
+            core_unknown = rehash(dict(
+                core_old, control_pin=bad_identity,
+                control_pin_sha256=run_arm._control_pin_sha256(
+                    bad_identity)))
+            with tempfile.TemporaryDirectory() as t2:
+                with self.assertRaises(SystemExit):
+                    run_arm.recover_unpublished_binding_cohort(
+                        recovery(t2, core_unknown,
+                                 snapshot=snap_exact),
+                        None, ["T01"])
+
+    # t8-4: a directory enumeration failure silently omitted
+    # a staged skill whose files stayed directly readable,
+    # so the snapshot fingerprinted fewer inputs than the
+    # task could read. Enumeration failures are loud
+    # refusals, never silent omissions.
+    def test_enumeration_failure_refused_not_omitted(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            router = os.path.join(home, "skills", "router")
+            os.makedirs(router)
+            open(os.path.join(home, "config.toml"), "w").write("x\n")
+            skill = os.path.join(router, "SKILL.md")
+            open(skill, "w").write("router skill\n")
+            clean = run_arm.snapshot_codex_home(home)
+            self.assertIn("skills/router/SKILL.md", clean["files"])
+            self.assertTrue(open(skill).read())
+            real_scandir = os.scandir
+
+            def flaky(path="."):
+                if str(path).rstrip(os.sep).endswith(
+                        os.path.join("skills", "router")):
+                    raise PermissionError("listing denied")
+                return real_scandir(path)
+
+            with mock.patch.object(os, "scandir", flaky):
+                with self.assertRaises(SystemExit) as cm:
+                    run_arm.snapshot_codex_home(home)
+                with self.assertRaises(SystemExit):
+                    run_arm.fingerprint_tree(
+                        os.path.join(home, "skills"))
+            self.assertTrue(any(w in str(cm.exception).lower()
+                                for w in ("enumerat", "list",
+                                          "scandir", "walk")))
 
 
 if __name__ == "__main__":

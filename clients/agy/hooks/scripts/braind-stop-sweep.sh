@@ -19,7 +19,11 @@
 #
 #   1. Strict guard — continue only on exactly one JSON object with
 #      hookEventName=="Stop", continuationActive === boolean false,
-#      executionNum === number 0, fullyIdle === boolean true. Every
+#      executionNum === number 0, fullyIdle === boolean true, and
+#      error === "" on the decoded JSON (shell capture strips
+#      trailing newlines; extracted strings are carried losslessly,
+#      so a newline-only error or a newline-suffixed transcriptPath
+#      is never read as its stripped twin). Every
 #      other shape emits the exact allow (a missing/malformed guard can
 #      never authorize a re-entry loop). The payload is validated on
 #      the raw bytes BEFORE Bash variable storage: Bash drops NUL
@@ -35,9 +39,11 @@
 #      once authorized a continue) and nonstandard constants
 #      (NaN/Infinity) are rejected as non-JSON.
 #   2. Restriction gate — lastUserInput must be present and must not
-#      forbid tools/writes, ask read-only, or demand an exact/structured
-#      reply (muse RESTRICTED set, plus the item-22 K2 "Reply with
-#      only..." and plain "Return JSON." forms). lastUserInput ALONE
+#      forbid tools/writes (contracted "Don't write...", "Do not make
+#      any tool calls" included), ask read-only, or demand an
+#      exact/structured/single-word reply (muse RESTRICTED set, plus
+#      the item-22 K2 "Reply with only..." and plain "Return JSON."
+#      forms). lastUserInput ALONE
 #      never governs: a hook userMessage injection replaces it while
 #      the transcript keeps the original request (item-22 hooks-A),
 #      and a resumed/benign follow-up reports only the latest turn.
@@ -65,7 +71,10 @@
 #      malformed lines never count). The marker is scope/conflict
 #      ONLY (its value parsed exactly as the daemon does — TOML,
 #      top-level brain= over legacy name= with plan--x→plan/x,
-#      BrainName grammar) and never itself a destination: the named-
+#      BrainName grammar; a marker whose value cannot be established
+#      at all — no tomllib, unreadable file — is unknown, not
+#      nameless, and distinct markers that cannot be compared allow)
+#      and never itself a destination: the named-
 #      marker I4 session had no confirmed target. Destination: an
 #      ACKNOWLEDGED, still-applicable attach write binding (the
 #      MODEL/GENERIC result record carries the daemon's
@@ -74,7 +83,10 @@
 #      At:"/"Completed At:" + ISO timestamp, complete lines) may
 #      precede it and only whitespace may follow, parsed whole in
 #      any member order; other prose before the body, nested or
-#      trailing data never confirms; an agent-registering attach
+#      trailing data, a duplicate top-level member, or a write no
+#      returned attachment covers (exact, or a prefix covering
+#      itself/nested names — the daemon's covers()) never confirms;
+#      an agent-registering attach
 #      adds an agent member; a failed or
 #      unacked request, a one-off learn brain:, an unparsable ack,
 #      a later detach/supersede, or a confirmed delete of the
@@ -88,6 +100,9 @@
 #      declaration as its own line/sentence in the GOVERNING
 #      USER_EXPLICIT turn — one complete unquoted declaration:
 #      quote/code context is preserved before sentence splitting
+#      (fences and inline code close only on a delimiter of the
+#      opening character and length — tilde fences, longer fences
+#      around shorter examples, multi-backtick spans)
 #      and exactly one BrainName-valid token may follow, with only
 #      terminal "." or "!" afterward; quoted multi-sentence
 #      examples, suffix-bearing or unresolved-choice tokens,
@@ -167,7 +182,14 @@ sys.stdout.buffer.write(raw)
 ' 2>/dev/null) || allow
 [[ -n "$input" ]] || allow
 
-# 1. Strict guard: exactly one value, an object, a Stop, first idle stop.
+# 1. Strict guard: exactly one value, an object, a Stop, first idle
+# stop, and — checked on the DECODED JSON — an empty error: shell
+# capture of `jq -r` output strips trailing newlines, so a
+# newline-only error once read as error-free downstream (and a
+# newline-suffixed transcriptPath as the unsuffixed file). String
+# extraction below is lossless for the same reason: jq -j (no
+# terminator of its own) plus a one-char sentinel that command
+# substitution cannot strip, removed exactly once.
 ok=$(printf '%s' "$input" | timeout 3 jq -se '
   length == 1
   and (.[0] | type == "object")
@@ -175,14 +197,24 @@ ok=$(printf '%s' "$input" | timeout 3 jq -se '
   and (.[0].continuationActive | type == "boolean" and . == false)
   and (.[0].executionNum | type == "number" and . == 0)
   and (.[0].fullyIdle | type == "boolean" and . == true)
+  and (.[0].error == "")
 ' 2>/dev/null) || allow
 [[ "$ok" == "true" ]] || allow
 
-cwd=$(printf '%s' "$input" | timeout 3 jq -r '.cwd // empty | if type=="string" then . else empty end' 2>/dev/null) || allow
-lui=$(printf '%s' "$input" | timeout 3 jq -r '.lastUserInput // empty | if type=="string" then . else empty end' 2>/dev/null) || allow
-tp=$(printf '%s' "$input" | timeout 3 jq -r '.transcriptPath // empty | if type=="string" then . else empty end' 2>/dev/null) || allow
-conv=$(printf '%s' "$input" | timeout 3 jq -r '.conversationId // empty | if type=="string" then . else empty end' 2>/dev/null) || allow
-err=$(printf '%s' "$input" | timeout 3 jq -r '.error // empty | if type=="string" then . else empty end' 2>/dev/null) || allow
+jstr(){ # field — decoded string in $JSTR, trailing newlines preserved
+  # (the result travels in a variable, never through another command
+  # substitution, which would strip the very newlines kept here)
+  local v
+  v=$(printf '%s' "$input" | timeout 3 jq -j --arg f "$1" \
+    '.[$f] // empty | if type=="string" then . else empty end' \
+    2>/dev/null && printf 'x') || return 1
+  JSTR="${v%x}"
+}
+jstr cwd || allow; cwd="$JSTR"
+jstr lastUserInput || allow; lui="$JSTR"
+jstr transcriptPath || allow; tp="$JSTR"
+jstr conversationId || allow; conv="$JSTR"
+jstr error || allow; err="$JSTR"
 # workspacePaths stay a JSON array end-to-end (raw validator proved
 # list-of-strings): a newline inside a path is never a separator.
 wsp=$(printf '%s' "$input" | timeout 3 jq -c '.workspacePaths // []' 2>/dev/null) || allow
@@ -212,13 +244,19 @@ if not lui:
     sys.exit(0)
 
 RESTRICTED = re.compile(
-    r"do not (call|use|invoke) (any )?tools|don'?t (call|use|invoke) (any )?tools"
-    r"|never (call|use|invoke) (any )?tools|no tool(s| calls)?\b"
-    r"|without (calling|using) (any )?tools"
+    r"(do not|don'?t|never) (call|use|invoke|make) (any )?tools?\b"
+    r"|(do not|don'?t|never) make (any )?tool calls?\b"
+    r"|no tool(s| calls)?\b"
+    r"|without (calling|using|making) (any )?(tools|tool calls)\b"
     r"|tool calls? (are )?(forbidden|prohibited|not allowed|disabled)"
     r"|tools? (are )?(forbidden|prohibited|not allowed|disabled)"
-    r"|do not write|no writes\b|read[- ]only|do not (learn|record|save|store|modify)"
+    r"|no writes\b|read[- ]only"
+    r"|(do not|don'?t|never) (write|learn|record|save|store|modify)\b"
     r"|no memory\b"
+    r"|(reply|respond|answer|output|return|provide|give)( with| in)?"
+    r" (just |only )?(one word|a single word|a word)\b"
+    r"|\b(one|single)[- ]word (answer|reply|response|output)\b"
+    r"|\bin one word\b|\bone word only\b"
     r"|(reply|respond|answer|output|return|provide|give|print)( with)? exactly\b"
     r"|exactly:|just (reply|respond|answer|output|return)\b"
     r"|(reply|respond|answer|output|return) just\b"
@@ -313,21 +351,27 @@ def valid_brain(n):
 
 
 def toml_name(path):
-    """Marker value parsed as the daemon parses it (attach.rs
-    discover_cwd_brain): real TOML, top-level brain= preferred, else
-    legacy name= through the migration mapping plan--x -> plan/x.
-    Scope/conflict ONLY — never a destination."""
+    """(known, name): marker value parsed as the daemon parses it
+    (attach.rs discover_cwd_brain): real TOML, top-level brain=
+    preferred, else legacy name= through the migration mapping
+    plan--x -> plan/x. Scope/conflict ONLY — never a destination.
+    known is False when the value cannot be established at all (no
+    tomllib, an unreadable/oversized/unparseable file) — NOT the
+    same as a successfully parsed marker that carries no valid name
+    (known, None): two markers that cannot be compared might
+    disagree, and reading both as nameless once hid exactly the
+    multi-root conflict this check exists to catch."""
     try:
         import tomllib
     except ImportError:
-        return None
+        return False, None
     try:
         if os.path.getsize(path) > 65536:
-            return None
+            return False, None
         with open(path, "rb") as f:
             data = tomllib.load(f)
     except (OSError, ValueError):
-        return None
+        return False, None
 
     def field(k):
         v = data.get(k)
@@ -339,24 +383,31 @@ def toml_name(path):
         if legacy is not None:
             name = ("plan/" + legacy[len("plan--"):]
                     if legacy.startswith("plan--") else legacy)
-    return name if valid_brain(name) else None
+    return True, (name if valid_brain(name) else None)
 
 
 brain_cwd = False
 toml_targets = set()
 toml_bad = False
+toml_markers = set()  # distinct marker FILES (roots often repeat one)
+toml_unknown = False
 for root in roots:
     for a in ancestors(root):
         p = os.path.join(a, ".braind", "brain.toml")
         if os.path.isfile(p):
             brain_cwd = True
-            n = toml_name(p)
-            if n:
-                toml_targets.add(n)
-            else:
-                toml_bad = True
+            if p not in toml_markers:
+                toml_markers.add(p)
+                known, n = toml_name(p)
+                if not known:
+                    toml_unknown = True
+                elif n:
+                    toml_targets.add(n)
+                else:
+                    toml_bad = True
             break  # nearest marker per root governs that root
-if len(toml_targets) > 1 or (toml_bad and toml_targets):
+if (len(toml_targets) > 1 or (toml_bad and toml_targets)
+        or (toml_unknown and len(toml_markers) > 1)):
     print("ambiguous-target")
     sys.exit(0)
 
@@ -469,7 +520,10 @@ def result_object(content):
     ({"details": {...}}), trailing non-JSON text, or a second JSON
     value never establish a binding or a clearing. Member order on
     that one object stays free (an agent-registering attach
-    serializes "agent" alongside attached/write)."""
+    serializes "agent" alongside attached/write). A DUPLICATE
+    top-level member refuses outright: the daemon never emits one,
+    and last-wins decoding once turned {"write":null,"write":"x"}
+    into a binding its first member contradicted."""
     if not isinstance(content, str):
         return None
     start = content.find("{")
@@ -483,26 +537,66 @@ def result_object(content):
         for line in prefix[:nl + 1].splitlines():
             if line.strip() and not META_LINE.match(line.rstrip("\r")):
                 return None
+    class Pairs(list):
+        pass
+
+    def to_plain(v):
+        if isinstance(v, Pairs):
+            return {k: to_plain(x) for k, x in v}
+        if type(v) is list:
+            return [to_plain(x) for x in v]
+        return v
+
     try:
         obj, end = json.JSONDecoder(
+            object_pairs_hook=Pairs,
             parse_constant=bad_const).raw_decode(content, start)
     except ValueError:
         return None
-    if not isinstance(obj, dict) or content[end:].strip():
+    if not isinstance(obj, Pairs) or content[end:].strip():
         return None
-    return obj
+    keys = [k for k, _ in obj]
+    if len(set(keys)) != len(keys):
+        return None  # duplicate top-level member: internally contradictory
+    return to_plain(obj)
+
+
+def spec_covers(spec, name):
+    """Daemon covers() for one returned attachment spec (state.rs /
+    name.rs): an exact spec covers itself; a trailing-slash prefix
+    covers itself and everything nested under it. A malformed spec
+    covers nothing and is reported by the caller as unprovable."""
+    if not isinstance(spec, str) or not isinstance(name, str):
+        return False
+    if spec.endswith("/"):
+        p = spec[:-1]
+        return valid_brain(p) and (name == p or name.startswith(p + "/"))
+    return valid_brain(spec) and spec == name
 
 
 def ack_write(content):
     """(found, write) from a MODEL/GENERIC result record: the daemon's
     attach/detach reply is attachment_json {"attached":[...],
     "write":...} (plus "agent" on agent-registering attaches) as the
-    result body's single top-level JSON object, any member order."""
+    result body's single top-level JSON object, any member order.
+    The daemon refuses a write target its final scope does not cover
+    (attach.rs), so an ack whose non-null write is covered by NO
+    returned attachment — or whose attached list carries a malformed
+    spec — is internally contradictory and confirms nothing."""
     obj = result_object(content)
-    if (obj is not None and isinstance(obj.get("attached"), list)
-            and "write" in obj):
-        return True, obj["write"]
-    return False, None
+    if obj is None or "write" not in obj:
+        return False, None
+    attached = obj.get("attached")
+    if not isinstance(attached, list) or any(
+            not isinstance(s, str)
+            or not valid_brain(s[:-1] if s.endswith("/") else s)
+            for s in attached):
+        return False, None
+    write = obj["write"]
+    if write is not None and not any(
+            spec_covers(s, write) for s in attached):
+        return False, None
+    return True, write
 
 
 def ack_deleted(content):
@@ -651,22 +745,43 @@ def split_unquoted(text):
     not a quote opener; an unterminated quote quotes the rest."""
     close = {'"': '"', "“": "”", "‘": "’", "'": "'"}
     segs, cur = [], []
-    want, code, quoted = None, False, False
+    want, code, quoted = None, 0, False  # code: opening backtick-run length
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
-        if want is not None or code:
+        if code:
+            # Inline code closes only on a backtick run of EXACTLY the
+            # opening length: a single backtick inside a double-
+            # backtick span is content, and toggling on it once left
+            # the rest of the span looking bare.
+            quoted = True
+            if ch == "`":
+                j = i
+                while j < n and text[j] == "`":
+                    j += 1
+                cur.append(text[i:j])
+                if j - i == code:
+                    code = 0
+                i = j
+            else:
+                cur.append(ch)
+                i += 1
+            continue
+        if want is not None:
             cur.append(ch)
             quoted = True
-            if want is not None and ch == want:
+            if ch == want:
                 want = None
-            elif code and ch == "`":
-                code = False
             i += 1
             continue
         if ch == "`":
-            code, quoted = True, True
-            cur.append(ch)
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            code, quoted = j - i, True
+            cur.append(text[i:j])
+            i = j
+            continue
         elif ch in close:
             if ch == "'" and 0 < i < n - 1 \
                     and text[i - 1].isalnum() and text[i + 1].isalnum():
@@ -692,14 +807,38 @@ def split_unquoted(text):
     return segs
 
 
+def fence_run(line):
+    """(char, length, rest) of a fence delimiter at the line start —
+    a run of >=3 backticks or tildes — or None."""
+    s = line.lstrip()
+    if not s or s[0] not in "`~":
+        return None
+    j = 0
+    while j < len(s) and s[j] == s[0]:
+        j += 1
+    return (s[0], j, s[j:]) if j >= 3 else None
+
+
 def authorized_targets(text):
     # Fenced/indented code and blockquote lines are quoted material.
-    kept, in_fence = [], False
+    # A fence closes only on the SAME character with a run at least
+    # as long as the opener and nothing but whitespace after it:
+    # toggling on any triple-backtick prefix once let a tilde fence
+    # through entirely and closed a four-backtick fence at the
+    # triple-backtick example inside it. An unterminated fence
+    # quotes the rest of the turn.
+    kept, fence = [], None  # fence: (char, opening length)
     for line in text.split("\n"):
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
+        run = fence_run(line)
+        if fence is not None:
+            if (run is not None and run[0] == fence[0]
+                    and run[1] >= fence[1] and not run[2].strip()):
+                fence = None
             continue
-        if in_fence or line.startswith(("    ", "\t")):
+        if run is not None:
+            fence = (run[0], run[1])
+            continue
+        if line.startswith(("    ", "\t")):
             continue
         if line.lstrip().startswith(">"):
             continue

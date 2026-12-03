@@ -56,10 +56,15 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   `hooks/scripts/braind-stop-sweep.sh`. It continues the model once
   (exact `{"decision":"allow"}` otherwise — Stop requires a decision)
   only when every shell-side gate passes: strict payload (consumed
-  types, duplicates, NUL, `NaN`/`Infinity` all rejected pre-extraction);
+  types, duplicates, NUL, `NaN`/`Infinity` all rejected pre-extraction;
+  `error` must be empty on the decoded JSON and extracted strings keep
+  trailing newlines, so a newline-only error or newline-suffixed
+  `transcriptPath` is never read as its stripped twin);
   restrictions corroborated against the transcript's `USER_EXPLICIT`
-  turns (any explicit no-tools/read-only/exact/structured turn —
-  including "Reply with only…" and "Return JSON." — is sticky, the
+  turns (any explicit no-tools/no-writes/read-only/exact/structured/
+  single-word turn — including "Reply with only…", "Return JSON.",
+  "Don't write anything to memory.", "Do not make any tool calls."
+  and "Answer in one word." — is sticky, the
   last explicit turn must equal `lastUserInput`, and the real agy
   ancestor argv in `/proc` must not be structured in any spelling
   agy accepts: `-`/`--` × output/input-format/json-schema, separate
@@ -87,21 +92,31 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   JSON value after the Agy metadata lines — only whitespace may
   follow it, so a nested `{"details": …}` object or trailing text
   never confirms an attach or a delete — parsed whole in any
-  member order, `agent` member included; parallel read batches
+  member order, `agent` member included; a duplicate top-level
+  member, a malformed `attached` spec, or a `write` no returned
+  attachment covers (exact match, or a `prefix/` spec covering
+  itself and nested names, as the daemon's `covers()` requires)
+  is contradictory and confirms nothing; parallel read batches
   create no pairing uncertainty). The documented authorization is
   one complete unquoted declaration as its own line or sentence in
   the governing turn — `Write target: <brain>` (also
   `Destination brain:` / `Target brain:`, `=` spelling) — carrying
   exactly one destination token, validated whole against the
   BrainName grammar, with only a terminal `.` or `!` afterward;
-  quote/code context is preserved before sentence splitting, so
+  quote/code context is preserved before sentence splitting —
+  fences and inline code close only on a delimiter of the opening
+  character and length (tilde fences, a longer fence around a
+  shorter example, multi-backtick spans) — so
   quoted multi-sentence or code-fenced examples, questions,
   negations, invalid or suffix-bearing tokens (`team.alpha`,
   `team@staging`), unresolved choices (`alpha or beta`), and
   declarations from earlier turns never authorize. The
   brain.toml marker (parsed as the daemon parses it: TOML, `brain=`
   over legacy `name=`, `plan--x`→`plan/x`, BrainName grammar) is
-  scope/conflict only, never a destination and never a veto. The
+  scope/conflict only, never a destination and never a veto; a
+  marker whose value cannot be established at all (no `tomllib`,
+  unreadable file) is unknown rather than nameless, and distinct
+  markers that cannot be compared allow. The
   rendered reason must keep S1+S2 <300 proxy tokens for that
   destination or the hook allows before any counter IO. The
   transcript bound is enforced on the bytes the bounded read

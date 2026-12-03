@@ -137,7 +137,9 @@ expect_continue(){
   check "$1" $?
 }
 
-TMPH=$(mktemp -d); trap 'rm -rf "$TMPH"' EXIT
+TMPH=$(mktemp -d) || { printf '%s\n' "test_stop_sweep: mktemp -d failed; refusing to write outside scratch" >&2; exit 1; }
+[[ -n "$TMPH" && -d "$TMPH" ]] || { printf '%s\n' "test_stop_sweep: scratch dir unusable; refusing to write outside scratch" >&2; exit 1; }
+trap 'rm -rf "$TMPH"' EXIT
 mkdir -p "$TMPH/brainws/.braind" "$TMPH/neutral" "$TMPH/fakebin"
 ln -sf "$(command -v bash)" "$TMPH/fakebin/agy"
 printf 'name = "braind"\n' > "$TMPH/brainws/.braind/brain.toml"
@@ -2325,6 +2327,202 @@ for PROMPT in "Do <span data-style=\"badge\" style='display:none'>draft</span>no
   run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
   expect_allow "4484 t8 F5 hiding attribute after a data attribute restricts: $PROMPT"
   [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t8 F5 variant current turn appended no counter: $PROMPT" $?
+done
+
+# --- 7778 turn-1 finding 1: supersession is monotonic in
+# step_index. Replaying or moving an older acknowledged attach
+# pair after a newer one (original indices preserved) can never
+# revive the superseded destination: a transcript whose record
+# indices repeat or go backwards cannot establish a binding.
+TP_7778_ORDER="$TMPH/tp-7778-order.jsonl"
+TP_7778_MOVED="$TMPH/tp-7778-moved.jsonl"
+TP_7778_REPLAY="$TMPH/tp-7778-replay.jsonl"
+mktp "$TP_7778_ORDER" "$BENIGN" attach:alpha:OK attach:beta:OK
+python3 - "$TP_7778_ORDER" "$TP_7778_MOVED" "$TP_7778_REPLAY" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+# recs: 0 user, 1 alpha call, 2 alpha ack, 3 beta call, 4 beta ack, 5 done
+moved = [recs[i] for i in (0, 3, 4, 1, 2, 5)]
+replay = [recs[i] for i in (0, 1, 2, 3, 4, 1, 2, 5)]
+open(sys.argv[2], "w").write("\n".join(json.dumps(r) for r in moved) + "\n")
+open(sys.argv[3], "w").write("\n".join(json.dumps(r) for r in replay) + "\n")
+PY
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778_ORDER")"
+expect_continue "7778 F1: chronological alpha-then-beta acks continue"
+REASON_7778=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_7778" == *'"beta"'* && "$REASON_7778" != *'"alpha"'* ]]; check "7778 F1 chronological acks pin beta, not alpha" $?
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778_MOVED")"
+expect_allow "7778 F1: older ack pair moved after the newer pair never revives alpha"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 F1 moved-pair case appended no counter" $?
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778_REPLAY")"
+expect_allow "7778 F1: exact replay of the older ack pair never revives alpha"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 F1 replay case appended no counter" $?
+
+# --- 7778 turn-1 finding 2: corroboration preserves indentation.
+# Indentation distinguishes an indented code example from a plain
+# declaration, so the transcript prompt and lastUserInput must
+# match EXACTLY after the USER_REQUEST envelope is removed — a
+# stripped comparison once let an indented example in the payload
+# corroborate the plain declaration in the transcript.
+TP_7778_INDENT="$TMPH/tp-7778-indent.jsonl"
+PLAIN_7778=$'Write target: alpha.\nfix the hooks and note the gotcha'
+INDENTED_7778=$'    Write target: alpha.\nfix the hooks and note the gotcha'
+mktp "$TP_7778_INDENT" "$PLAIN_7778"
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$INDENTED_7778" "$TP_7778_INDENT")"
+expect_allow "7778 F2: indented lastUserInput does not corroborate the plain transcript declaration"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 F2 indentation-mismatch case appended no counter" $?
+mktp "$TP_7778_INDENT" "$INDENTED_7778"
+run_hook "$(pay_in "$BRAINCWD" "$PLAIN_7778" "$TP_7778_INDENT")"
+expect_allow "7778 F2: plain lastUserInput does not corroborate an indented transcript prompt"
+run_hook "$(pay_in "$BRAINCWD" "$INDENTED_7778" "$TP_7778_INDENT")"
+expect_allow "7778 F2: identically indented prompts stay a code example, never a declaration"
+
+# --- 7778 turn-1 finding 3: Markdown emphasis never terminates
+# quotation scope at a possessive apostrophe. Italicizing the
+# possessive noun ("*users*’") puts "*" before the apostrophe;
+# the visible word boundary must survive it, so the quoted
+# example supplies no destination in either spelling.
+auth_allow_cnt "The note reads ‘The users’ guide. Write target: project-docs. End of example.’" "7778 F3: plain possessive does not end the quotation"
+auth_allow_cnt "The note reads ‘The *users*’ guide. Write target: project-docs. End of example.’" "7778 F3: emphasized possessive does not end the quotation"
+auth_allow_cnt "The note reads ‘The _users_’ guide. Write target: project-docs. End of example.’" "7778 F3: underscore-emphasized possessive does not end the quotation"
+T7778F3_AFTER=$'The note reads ‘The *users*’ guide. End of example.’\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T7778F3_AFTER" continue "7778 F3: genuine declaration after the emphasized-possessive quotation authorizes"
+REASON_7778=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_7778" == *'"braind"'* && "$REASON_7778" != *'project-docs'* ]]; check "7778 F3 after-quote declaration pins braind, not project-docs" $?
+
+# --- 7778 turn-1 finding 4: tag removal never synthesizes the
+# whitespace inside a declaration. "Write<wbr>target:" contains
+# no "Write target" in source or rendering (a word-break
+# opportunity contributes no space); a tag inside the keyword
+# span is indeterminate, so an acked attach cannot stand either.
+auth_allow_cnt "Writetarget: alpha. fix the hooks and note the gotcha" "7778 F4: Writetarget without the separating space never authorizes"
+auth_allow_cnt "Write<wbr>target: alpha. fix the hooks and note the gotcha" "7778 F4: <wbr> cannot manufacture the space in Write target"
+auth_allow_cnt "Write<span></span>target: alpha. fix the hooks and note the gotcha" "7778 F4: an empty inline element cannot manufacture the space in Write target"
+mktp "$TP_T3" "Write<wbr>target: alpha. fix the hooks and note the gotcha" attach:team-notes:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "Write<wbr>target: alpha. fix the hooks and note the gotcha" "$TP_T3")"
+expect_allow "7778 F4: tag inside the declaration keyword is indeterminate against an acked attach"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 F4 attach case appended no counter" $?
+
+# --- 7778 turn-1 finding 5: a recognized declaration with an
+# unresolved value supersedes any earlier target — it is not an
+# absent declaration. "Write target: beta or gamma." reopens the
+# destination choice, so neither an earlier declaration nor an
+# acked attach fallback may remain active.
+auth_allow_cnt $'Write target: alpha.\nWrite target: beta or gamma.' "7778 F5: unresolved second declaration clears the earlier alpha declaration"
+mktp "$TP_T3" $'Write target: alpha.\nWrite target: beta or gamma.' attach:alpha:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" $'Write target: alpha.\nWrite target: beta or gamma.' "$TP_T3")"
+expect_allow "7778 F5: unresolved declaration overrides a matching acked attach"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 F5 matching-attach case appended no counter" $?
+mktp "$TP_T3" "Write target: beta or gamma. fix the hooks and note the gotcha" attach:team-notes:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "Write target: beta or gamma. fix the hooks and note the gotcha" "$TP_T3")"
+expect_allow "7778 F5: unresolved declaration leaves no attach-derived fallback active"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 F5 attach-fallback case appended no counter" $?
+
+# --- 7778 turn-1 finding 6: plain-register restrictions gate
+# like formal ones. "Do not run any tools.", "Reply as
+# text/plain." and "The response must be JSON." each restrict,
+# current-turn and sticky, exactly like their paired controls
+# "Do not use any tools." / "Reply as text/csv.".
+for PROMPT in "Do not run any tools." \
+              "Reply as text/plain." \
+              "The response must be JSON." \
+              "The output must be YAML."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "7778 F6 plain-register restriction allows: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 F6 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "7778 F6 plain-register restriction stays sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 F6 sticky turn appended no counter: $PROMPT" $?
+done
+mktp "$TP_RESTR" "fix the hooks; the docs mention text/plain and JSON output formats and running tools" attach:team-notes:OK
+run_hook "$(pay_in "$BRAINCWD" "fix the hooks; the docs mention text/plain and JSON output formats and running tools" "$TP_RESTR")"
+expect_continue "7778 F6: discussing formats and tools without assigning or forbidding continues"
+
+# --- 7778 turn-1 finding 7: character references in a style
+# attribute decode BEFORE hiding analysis. "display: n&#111;ne"
+# is the same hiding style as "display: none", so the invisible
+# word drops and the visible prohibition matches in full.
+for PROMPT in 'Do <span style="display: n&#111;ne">draft</span>not use tools.' \
+              'Do <span style="display: n&#x6f;ne">draft</span>not use tools.'; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "7778 F7 encoded hiding style cannot mask a visible restriction: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 F7 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "7778 F7 encoded hiding style cannot mask a visible restriction, sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 F7 sticky turn appended no counter: $PROMPT" $?
+done
+mktp "$TP_RESTR" 'Do <span style="display: bl&#111;ck">draft</span>not use tools and fix the hooks.' attach:team-notes:OK
+run_hook "$(pay_in "$BRAINCWD" 'Do <span style="display: bl&#111;ck">draft</span>not use tools and fix the hooks.' "$TP_RESTR")"
+expect_continue "7778 F7: an encoded non-hiding style hides nothing and fabricates no restriction"
+
+# --- 7778 turn-1 finding 8: the suite fails closed on scratch
+# setup. With mktemp failing, the suite's own scratch-allocation
+# line must abort before any fixture path is constructed — it
+# once continued with an empty TMPH, aiming writes at
+# root-level paths. The allocation line is extracted verbatim
+# from this file and run alone, so nothing outside scratch is
+# touched while proving it refuses.
+BADBIN_7778="$TMPH/badbin7778"; mkdir -p "$BADBIN_7778"
+printf '#!/bin/sh\nexit 1\n' > "$BADBIN_7778/mktemp"; chmod +x "$BADBIN_7778/mktemp"
+SCRATCH_LINE_7778=$(grep -m1 '^TMPH=$(mktemp' "$HERE/test_stop_sweep.sh")
+SCRATCH_OUT_7778=$(PATH="$BADBIN_7778:$PATH" bash -c "$SCRATCH_LINE_7778; echo REACHED" 2>&1); SCRATCH_EC_7778=$?
+[[ $SCRATCH_EC_7778 -ne 0 && "$SCRATCH_OUT_7778" != *REACHED* ]]; check "7778 F8: failed scratch creation aborts before fixture writes" $?
+
+# --- 7778 turn-1 variant probes: the same eight classes in the
+# neighbouring shapes a closing review reaches next.
+TP_7778_NOSTEP="$TMPH/tp-7778-nostep.jsonl"
+python3 - "$TP_7778_ORDER" "$TP_7778_NOSTEP" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+del recs[4]["step_index"]  # the beta ack loses its identity
+open(sys.argv[2], "w").write("\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778_NOSTEP")"
+expect_allow "7778 F1: an ack record without step_index establishes no binding"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 F1 missing-index case appended no counter" $?
+mktp "$TP_7778_INDENT" "$PLAIN_7778"
+run_hook "$(pay_in "$BRAINCWD" "$PLAIN_7778 " "$TP_7778_INDENT")"
+expect_allow "7778 F2: a trailing-space-only difference does not corroborate"
+auth_allow_cnt "The note reads 'The *users*' guide. Write target: project-docs. End of example.'" "7778 F3: straight-quote emphasized possessive does not end the quotation"
+auth_allow_cnt "The note reads ‘The **users**’ guide. Write target: project-docs. End of example.’" "7778 F3: bold-emphasized possessive does not end the quotation"
+auth_allow_cnt "Write target<wbr>: alpha. fix the hooks and note the gotcha" "7778 F4: <wbr> before the colon cannot complete the declaration keyword"
+auth_allow_cnt $'Write target: beta or gamma.\nWrite target: alpha.' "7778 F5: an unresolved declaration is indeterminate even before a later valid one"
+mktp "$TP_T3" "Write target: team.alpha. fix the hooks and note the gotcha" attach:team-notes:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "Write target: team.alpha. fix the hooks and note the gotcha" "$TP_T3")"
+expect_allow "7778 F5: a grammar-invalid declaration leaves no attach-derived fallback active"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 F5 invalid-token attach case appended no counter" $?
+for PROMPT in "Do not execute any tools." \
+              "Respond in text/plain." \
+              "The answer should be CSV."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "7778 F6 plain-register variant restricts: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 F6 variant appended no counter: $PROMPT" $?
+done
+for PROMPT in "Do <span style='display: n&#111;ne'>draft</span>not use tools." \
+              'Do <span style="visibility: h&#105;dden">draft</span>not use tools.'; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "7778 F7 encoded hiding style variant restricts: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 F7 variant appended no counter: $PROMPT" $?
 done
 
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for

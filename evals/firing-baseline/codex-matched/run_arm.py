@@ -483,21 +483,26 @@ def recover_unpublished_binding_cohort(scratch, prior, order):
                 published_no = max(published_no, a["attempt"])
     current_fp = (prior or {}).get("config_fingerprint")
     current_pin = (prior or {}).get("pin_verified")
-    # The prior manifest's pin claim must verify against its
-    # own fingerprint before either is used as cohort
-    # provenance (b7f6 t4).
-    _prior_problem = _pin_fingerprint_problem(current_pin, current_fp)
-    if _prior_problem:
-        raise SystemExit(
-            "refusing: previously published manifest pin claim "
-            f"contradicts its own fingerprint ({_prior_problem}); "
-            "its configuration provenance cannot be "
-            "reconstructed. Restore the manifest or use a "
-            "fresh scratch.")
     # The cohort's active layer travels with its fingerprint
     # (b7f6 t4): a recovered attempt whose rows supersede the
     # prior cohort supersedes its layer too (see below).
     current_active_layer = (prior or {}).get("active_layer")
+    # The prior manifest's pin claim AND its published active
+    # layer must verify against its own fingerprint before any
+    # of them is used as cohort provenance (b7f6 t4/t5): a
+    # manifest whose rows and fingerprint describe B while its
+    # layer still describes A otherwise republishes A's layer
+    # unchanged through every rejected retry.
+    _prior_problem = _pin_fingerprint_problem(current_pin, current_fp) \
+        or _active_layer_fingerprint_problem(current_active_layer,
+                                             current_fp)
+    if _prior_problem:
+        raise SystemExit(
+            "refusing: previously published manifest pin/layer "
+            f"claim contradicts its own fingerprint "
+            f"({_prior_problem}); its configuration provenance "
+            "cannot be reconstructed. Restore the manifest or "
+            "use a fresh scratch.")
     # Cohort label provenance (b7f6-4): arm/model/effort and the
     # measurement start of the selected observations, so a wholly
     # rejected retry cannot relabel them with its own.
@@ -704,6 +709,37 @@ def resolve_execute_settings(manifest, arm=None, model=None, effort=None,
                     f"with the pin {key} {pin[key]!r} in "
                     "pinned-before-inputs.json; a pin-verified run must "
                     "measure the pinned model/effort.")
+        # The execute pin must be the pin recorded at prepare
+        # time (b7f6 t5): model/effort agree across different
+        # control pins, so a retry could swap e.g. the committed
+        # pin for an empty-skills pin over the same home and
+        # re-attribute the whole stage layer as additions.
+        # `manifest` here is prepared.json whenever it records a
+        # pin key at all; the prepare-phase call passes plain
+        # settings (no pin key) and pins the base itself.
+        if isinstance(manifest, dict) and "pin" in manifest:
+            if not manifest.get("pin"):
+                raise SystemExit(
+                    "refusing: prepared.json records no control "
+                    "pin, so an execute pin cannot certify a base "
+                    "prepared without it. Re-run --prepare-only "
+                    "with the pin, or run --no-pin for a "
+                    "non-comparable diagnostic.")
+            prepared_id = _control_pin_identity(manifest["pin"])
+            execute_id = _control_pin_identity(pin)
+            changed = [k for k in ("agents_sha256",
+                                   "skills_aggregate_sha256")
+                       if (prepared_id or {}).get(k) !=
+                       (execute_id or {}).get(k)]
+            if changed:
+                raise SystemExit(
+                    "refusing: execute control pin disagrees "
+                    "with the pin recorded at prepare time in "
+                    f"prepared.json ({', '.join(changed)}); a "
+                    "retry under a different control pin measures "
+                    "against a different BEFORE control. Restore "
+                    "the prepared pin, or re-prepare under the "
+                    "new pin in a fresh scratch.")
     return out
 
 
@@ -711,6 +747,33 @@ def _fingerprint_value(v):
     if isinstance(v, dict):
         return v.get("fingerprint_sha256")
     return v
+
+
+def _control_pin_identity(pin):
+    """Canonical identity of one BEFORE control pin (b7f6 t5).
+
+    Accepts a full pin document, the summary `prepare_home`
+    records in prepared.json, or an already-canonical identity.
+    The skills aggregate is itself a hash of the pin's file map
+    (`validate_pin`), so these four fields identify the control
+    a pin-verified run was compared against."""
+    if not isinstance(pin, dict) or not pin:
+        return None
+    skills = pin.get("skills")
+    aggregate = pin.get("skills_aggregate_sha256")
+    if aggregate is None and isinstance(skills, dict):
+        aggregate = skills.get("aggregate_sha256")
+    return {"agents_sha256": pin.get("agents_sha256"),
+            "skills_aggregate_sha256": aggregate,
+            "model": pin.get("model"), "effort": pin.get("effort")}
+
+
+def _control_pin_sha256(pin):
+    identity = _control_pin_identity(pin)
+    if identity is None:
+        return None
+    return sha256_bytes(
+        json.dumps(identity, sort_keys=True).encode())
 
 
 def _pin_fingerprint_problem(pin_claim, fp):
@@ -721,25 +784,51 @@ def _pin_fingerprint_problem(pin_claim, fp):
     edited to claim the pin while keeping the unpinned hash —
     is direct evidence the record does not describe the run
     it certifies. Bare fingerprint strings (legacy/synthetic
-    stamps) carry no core and make no claim here; the hash is
-    recomputed whenever the full hashed core is present."""
+    stamps) carry no core and make no claim here.
+
+    A STRUCTURED core (one carrying any hashed field) must be
+    complete and rehash to its own digest before it can support
+    a pin claim (b7f6 t5): deleting only `pin_verified` from a
+    full unpinned core once skipped both the pin comparison and
+    the digest check. New cores also hash the control pin's
+    identity; complete pre-t5 cores (no control-pin fields)
+    still verify under their own hashed shape as genuine legacy
+    records — they can never merge with a new attempt anyway,
+    because their digest cannot equal a control-pin digest."""
     if not isinstance(fp, dict):
         return None
     if pin_claim is not None and "pin_verified" in fp and \
             bool(pin_claim) != bool(fp["pin_verified"]):
         return (f"pin_verified={pin_claim!r} != fingerprint "
                 f"pin_verified={fp['pin_verified']!r}")
-    if all(k in fp for k in ("pin_verified", "effective_inputs",
-                              "arm", "model", "effort",
-                              "fingerprint_sha256")):
-        hashed = {"pin_verified": bool(fp["pin_verified"]),
-                  "effective_inputs": fp["effective_inputs"],
-                  "arm": fp["arm"], "model": fp["model"],
-                  "effort": fp["effort"]}
-        if sha256_bytes(json.dumps(hashed, sort_keys=True).encode()) \
-                != fp["fingerprint_sha256"]:
-            return ("fingerprint core does not hash to its own "
-                    "fingerprint_sha256")
+    if not any(k in fp for k in ("effective_inputs", "arm", "model",
+                                  "effort", "control_pin",
+                                  "control_pin_sha256")):
+        return None
+    missing = [k for k in ("pin_verified", "effective_inputs",
+                           "arm", "model", "effort",
+                           "fingerprint_sha256") if k not in fp]
+    if missing:
+        return (f"incomplete fingerprint core (missing "
+                f"{', '.join(missing)}) cannot support a pin claim")
+    hashed = {"pin_verified": bool(fp["pin_verified"]),
+              "effective_inputs": fp["effective_inputs"],
+              "arm": fp["arm"], "model": fp["model"],
+              "effort": fp["effort"]}
+    if "control_pin" in fp or "control_pin_sha256" in fp:
+        if "control_pin" not in fp or \
+                "control_pin_sha256" not in fp:
+            return ("incomplete fingerprint core (missing control "
+                    "pin identity) cannot support a pin claim")
+        if _control_pin_sha256(fp["control_pin"]) != \
+                fp["control_pin_sha256"]:
+            return ("control_pin does not hash to its own "
+                    "control_pin_sha256")
+        hashed["control_pin_sha256"] = fp["control_pin_sha256"]
+    if sha256_bytes(json.dumps(hashed, sort_keys=True).encode()) \
+            != fp["fingerprint_sha256"]:
+        return ("fingerprint core does not hash to its own "
+                "fingerprint_sha256")
     return None
 
 
@@ -779,20 +868,38 @@ def _active_layer_from_fingerprint(fp):
 
 
 def _active_layer_fingerprint_problem(layer, fp):
-    """A stored layer contradicting its own fingerprint core."""
+    """A stored layer contradicting its own fingerprint core.
+
+    Every overlapping measured field is compared, INCLUDING
+    explicit absence (b7f6 t5): a fingerprint whose effective
+    inputs record `hooks_json_sha256=None` measured a home with
+    no hooks.json, so a layer claiming one contradicts it — the
+    earlier both-non-None comparison let exactly that through.
+    Fields the fingerprint does not record make no claim."""
     if not isinstance(layer, dict) or not isinstance(fp, dict):
         return None
-    inputs = fp.get("effective_inputs") or {}
-    pairs = (("config_sha256", inputs.get("config_sha256")),
-             ("agents_sha256", inputs.get("agents_sha256")),
-             ("hooks_json_sha256", inputs.get("hooks_json_sha256")),
-             ("snapshot_aggregate_sha256",
-              fp.get("snapshot_aggregate_sha256")),
-             ("snapshot_file_count", fp.get("snapshot_file_count")))
-    for key, expected in pairs:
-        if layer.get(key) is not None and expected is not None \
-                and layer[key] != expected:
-            return (f"active_layer {key}={layer[key]!r} != "
+    inputs = fp.get("effective_inputs")
+    inputs = inputs if isinstance(inputs, dict) else {}
+    checks = [(k, inputs[k]) for k in
+              ("config_sha256", "agents_sha256",
+               "agents_override_sha256", "hooks_json_sha256")
+              if k in inputs]
+    if "hook_script_sha256s" in inputs:
+        checks.append(("hook_script_sha256s",
+                       inputs["hook_script_sha256s"]))
+    elif "hook_scripts" in fp:
+        checks.append(("hook_script_sha256s", fp["hook_scripts"]))
+    checks += [(k, fp[k]) for k in
+               ("snapshot_aggregate_sha256", "snapshot_file_count")
+               if k in fp]
+    for key, expected in checks:
+        if key not in layer:
+            continue
+        got = layer[key]
+        if key == "hook_script_sha256s":
+            got, expected = got or {}, expected or {}
+        if got != expected:
+            return (f"active_layer {key}={got!r} != "
                     f"fingerprint {expected!r}")
     return None
 
@@ -849,7 +956,8 @@ def _inputs_aggregate(files, prefix):
     return sha256_bytes("\n".join(rows).encode())
 
 
-def attempt_config_fingerprint(pin_verified, snapshot, arm, model, effort):
+def attempt_config_fingerprint(pin_verified, snapshot, arm, model, effort,
+                               pin=None):
     """Pin + effective-stage-input fingerprint of one attempt (4139 t4).
 
     Effective inputs are read from the execute snapshot: config,
@@ -881,7 +989,15 @@ def attempt_config_fingerprint(pin_verified, snapshot, arm, model, effort):
                   "snapshot_file_count":
                       (snapshot or {}).get("file_count"),
                   "hook_script_sha256s": hook_scripts}
+    # The verified control pin's identity is part of the hashed
+    # core (b7f6 t5): the same prepared home under two different
+    # pins is two different controls (stage additions are counted
+    # against the pin), so any pin change must move the cohort
+    # fingerprint and refuse a mixed merge.
+    control_pin = _control_pin_identity(pin)
     core = {"pin_verified": bool(pin_verified),
+            "control_pin": control_pin,
+            "control_pin_sha256": _control_pin_sha256(control_pin),
             "snapshot_aggregate_sha256":
                 (snapshot or {}).get("aggregate_sha256"),
             "snapshot_file_count": (snapshot or {}).get("file_count"),
@@ -890,6 +1006,7 @@ def attempt_config_fingerprint(pin_verified, snapshot, arm, model, effort):
             "arm": arm, "model": model, "effort": effort}
     hashed = {"pin_verified": core["pin_verified"],
               "effective_inputs": inputs,
+              "control_pin_sha256": core["control_pin_sha256"],
               "arm": arm, "model": model, "effort": effort}
     core["fingerprint_sha256"] = sha256_bytes(
         json.dumps(hashed, sort_keys=True).encode())
@@ -1049,6 +1166,16 @@ def verify_manifest_config_matches_cohort(results, selected_rows,
     _pin_problem = _pin_fingerprint_problem(manifest_pin, fp_core)
     if _pin_problem:
         bad.append(f"manifest {_pin_problem}")
+    # The published active layer verifies against the same
+    # fingerprint (b7f6 t5): prior manifests and recovered
+    # attempts are checked where they are read, so the final
+    # publication check must use it too — otherwise a stale
+    # layer copied forward by a wholly rejected retry is
+    # certified against another configuration's rows.
+    _layer_problem = _active_layer_fingerprint_problem(
+        (results or {}).get("active_layer"), fp_core)
+    if _layer_problem:
+        bad.append(f"manifest {_layer_problem}")
     if isinstance(fp_core, dict):
         for key in ("arm", "model", "effort"):
             if key in fp_core and (results or {}).get(key) is not None \
@@ -1376,6 +1503,79 @@ def retry_replaceable_ids(prior_rows, order, sessions_tree=None):
                 continue
             replaceable.add(i)
     return replaceable
+
+
+def refuse_incompatible_retained_contributors(
+        prior_rows, requested_ids, config_fingerprint,
+        prior_fingerprint=None, replaceable_ids=None):
+    """Refuse a KNOWN-incompatible partial retry before launch.
+
+    Final verification refuses when any retained measured
+    contributor — binding, probe-eligible, or known checker
+    outcome (b7f6 t4) — was measured under another pin or
+    fingerprint than the new rows. Checking only binding rows
+    pre-launch (b7f6 t5) let a retry that excluded an unpinned
+    checker failure with a missing rollout run and RECORD nine
+    new binding rows before that refusal, constraining every
+    later retry. The same contributor set is checked here, for
+    every row the requested retry must retain (unrequested, or
+    binding-and-not-replaceable), so a provably incompatible
+    retry runs and records nothing. A retry whose every
+    requested task is already binding selects no new row and
+    keeps the prior configuration, so it is not incompatible."""
+    requested = list(requested_ids or [])
+    rows = [r for r in (prior_rows or [])
+            if isinstance(r, dict) and "id" in r]
+    if not requested or not rows:
+        return
+    annotate_probe_eligibility(rows)
+    replaceable = set(replaceable_ids or ())
+    locked = {r["id"] for r in rows
+              if row_is_binding(r) and r["id"] not in replaceable}
+    if all(t in locked for t in requested):
+        return
+    new_hash = _fingerprint_value(config_fingerprint)
+    new_pin = config_fingerprint.get("pin_verified") \
+        if isinstance(config_fingerprint, dict) else None
+    prior_top = _fingerprint_value(prior_fingerprint)
+    bad = []
+    for r in rows:
+        binding = row_is_binding(r)
+        known_checker = isinstance(r.get("check_pass"), bool)
+        eligible = bool(r.get("eligible") or r.get("probe_eligible")
+                        or r.get("probe_status") == "eligible")
+        if not binding and not known_checker and not eligible:
+            continue
+        if r["id"] in requested and r["id"] not in locked:
+            continue  # this retry replaces it; nothing retained
+        row_fp = _fingerprint_value(r.get("config_fingerprint"))
+        effective = row_fp if row_fp is not None else prior_top
+        reason = None
+        if "pin_verified" in r and new_pin is not None and \
+                bool(r["pin_verified"]) != bool(new_pin):
+            reason = f"pin_verified={r['pin_verified']!r}"
+        elif effective is not None and effective != new_hash:
+            reason = f"fingerprint {str(effective)[:12]}"
+        elif binding and effective != new_hash:
+            reason = "no config fingerprint"
+        elif bool(new_pin) and (eligible or known_checker) and \
+                (r.get("pin_verified") is not True
+                 or row_fp is None):
+            reason = "no affirmative pin provenance"
+        if reason:
+            bad.append(f"{r['id']} ({reason})")
+    if bad:
+        raise SystemExit(
+            "refusing: this attempt's config fingerprint "
+            f"{str(new_hash)[:12]} (pin_verified={new_pin!r}) "
+            "does not match retained measured observations for "
+            f"{', '.join(bad)}; running would assign this "
+            "configuration to earlier observations and record "
+            "rows a later merge must retain. Restore the "
+            "prepared layer/pin of the retained attempt, "
+            "re-run the retained tasks under this configuration "
+            "in the same retry where replaceable, or use a "
+            "fresh scratch.")
 
 
 def _rollout_ownership(path):
@@ -2909,8 +3109,9 @@ def main():
     # (b7f6 t3: `{}` was not None and certified unchecked).
     pin_verified = pin is not None
     snapshot = snapshot_codex_home(codex_home)
-    safe_write_json(os.path.join(args.scratch, "execute-snapshot.json"),
-                    snapshot, args.live_codex_home)
+    # The snapshot file is written only after the pre-launch
+    # compatibility check below (b7f6 t5): a predictably
+    # incompatible retry refuses before recording anything.
     # Prior attempts (partial retries, 4139 F4): results.json is the
     # FINAL selection manifest, merged below; never overwritten blind.
     prior = None
@@ -2940,7 +3141,7 @@ def main():
     # match retained binding observations before any merge.
     config_fp = attempt_config_fingerprint(
         pin_verified, snapshot, settings["arm"], settings["model"],
-        settings["effort"])
+        settings["effort"], pin=pin)
     frozen_order = [t["id"] for t in list_tasks(None)]
     # Published copies are the authoritative evidence for
     # already-published rows on every retry (b7f6-2, t2: a
@@ -2971,28 +3172,20 @@ def main():
     # claim stays binding (4139 t6); only the claimant replaces.
     prior_replaceable = retry_replaceable_ids(
         prior_tasks, frozen_order, sessions_tree=trusted_trees)
-    retained_binding = [r for r in prior_tasks
-                        if row_is_binding(r)
-                        and r["id"] not in prior_replaceable]
-    if retained_binding and any(
-            t["id"] not in {r["id"] for r in retained_binding}
-            for t in tasks):
-        prior_fp_top = _fingerprint_value(
-            (prior or {}).get("config_fingerprint"))
-        bad = [r["id"] for r in retained_binding
-               if (_fingerprint_value(r.get("config_fingerprint"))
-                   or prior_fp_top) != config_fp["fingerprint_sha256"]]
-        if bad:
-            raise SystemExit(
-                "refusing: this attempt's config fingerprint "
-                f"{config_fp['fingerprint_sha256'][:12]} (pin_verified="
-                f"{config_fp['pin_verified']}, layer "
-                f"{str(config_fp['snapshot_aggregate_sha256'])[:12]}) "
-                "does not match the fingerprint of retained binding "
-                f"observations for {', '.join(bad)}; running would "
-                "assign this configuration to earlier observations. "
-                "Restore the prepared layer/pin of the binding "
-                "attempt, or use a fresh scratch.")
+    # Pre-launch compatibility covers EVERY measured contributor
+    # this retry must retain (b7f6 t5) — binding rows, probe-
+    # eligible rows and known checker outcomes with missing
+    # rollouts — so a predictably incompatible partial retry
+    # refuses here, before any task runs or is recorded, instead
+    # of after its rows have become binding on later retries.
+    refuse_incompatible_retained_contributors(
+        prior_tasks, [t["id"] for t in tasks], config_fp,
+        prior_fingerprint=(
+            cohort_manifest_config_source(prior, recovered_cohort)
+            or {}).get("config_fingerprint"),
+        replaceable_ids=prior_replaceable)
+    safe_write_json(os.path.join(args.scratch, "execute-snapshot.json"),
+                    snapshot, args.live_codex_home)
     results = {"arm": settings["arm"], "model": settings["model"],
                "effort": settings["effort"],
                "scratch": os.path.abspath(args.scratch),

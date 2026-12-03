@@ -2785,5 +2785,228 @@ class TestB7f6Findings(unittest.TestCase):
                 run_arm.verify_pinned_in_home(bare, pin), [])
 
 
+class TestB7f6Turn5Findings(unittest.TestCase):
+    # b7f6 turn-5 (item 21). F1 comparator owner-blocked, untouched.
+    SNAP = {"aggregate_sha256": "agg", "file_count": 2,
+            "files": {"config.toml": "cfg-B", "AGENTS.md": "agents-B"}}
+
+    def _pins(self, tmp):
+        helper = TestPinnedInputs()
+        d_a, d_b = os.path.join(tmp, "pa"), os.path.join(tmp, "pb")
+        os.makedirs(d_a)
+        os.makedirs(d_b)
+        pin_a = run_arm.load_pin(helper._pin(
+            d_a, "A\n", {"s1/SKILL.md": "skill\n"}))
+        pin_b = run_arm.load_pin(helper._pin(d_b, "A\n", {}))
+        return pin_a, pin_b
+
+    # t5-1: the cohort fingerprint covers the control pin. Two
+    # valid pins (committed-style vs empty-skills) over the SAME
+    # prepared home once produced one fingerprint, so five tasks
+    # verified against each merged as a single cohort.
+    def test_fingerprint_covers_control_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pin_a, pin_b = self._pins(tmp)
+            fp_a = run_arm.attempt_config_fingerprint(
+                True, self.SNAP, "before", "gpt-6.2-sol", "xhigh",
+                pin=pin_a)
+            fp_b = run_arm.attempt_config_fingerprint(
+                True, self.SNAP, "before", "gpt-6.2-sol", "xhigh",
+                pin=pin_b)
+            self.assertNotEqual(fp_a["fingerprint_sha256"],
+                                fp_b["fingerprint_sha256"])
+            self.assertEqual(
+                fp_a["fingerprint_sha256"],
+                run_arm.attempt_config_fingerprint(
+                    True, self.SNAP, "before", "gpt-6.2-sol",
+                    "xhigh", pin=pin_a)["fingerprint_sha256"])
+            self.assertEqual(
+                fp_a["control_pin"]["skills_aggregate_sha256"],
+                pin_a["skills"]["aggregate_sha256"])
+            self.assertEqual(
+                fp_b["control_pin"]["skills_aggregate_sha256"],
+                pin_b["skills"]["aggregate_sha256"])
+
+    def test_execute_refuses_pin_changed_since_prepare(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pin_a, pin_b = self._pins(tmp)
+            manifest = {
+                "arm": "before", "model": "gpt-6.2-sol",
+                "effort": "xhigh",
+                "pin": {"agents_sha256": pin_a["agents_sha256"],
+                        "skills_aggregate_sha256":
+                            pin_a["skills"]["aggregate_sha256"]}}
+            got = run_arm.resolve_execute_settings(manifest, pin=pin_a)
+            self.assertEqual(got["model"], "gpt-6.2-sol")
+            with self.assertRaises(SystemExit) as cm:
+                run_arm.resolve_execute_settings(manifest, pin=pin_b)
+            self.assertIn("pin", str(cm.exception).lower())
+
+    # t5-2: a previously published stale active layer (fingerprint
+    # and rows describe B, layer describes A) must not survive a
+    # wholly rejected retry into a newly verified manifest.
+    def test_stale_prior_active_layer_refused(self):
+        fp_b = run_arm.attempt_config_fingerprint(
+            True, self.SNAP, "before", "gpt-6.2-sol", "xhigh")
+        layer_a = {"config_sha256": "cfg-A",
+                   "agents_sha256": "agents-A"}
+        layer_b = {"config_sha256": "cfg-B",
+                   "agents_sha256": "agents-B",
+                   "hooks_json_sha256": None,
+                   "hook_script_sha256s": {}}
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(scratch)
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            row = helper._row(
+                "T01", u1, helper._rollout(tmp, u1, "T01"), attempt=1,
+                pin_verified=True,
+                config_fingerprint=fp_b["fingerprint_sha256"])
+            prior = {"attempt": 1, "pin_verified": True,
+                     "config_fingerprint": fp_b,
+                     "active_layer": layer_a, "tasks": [dict(row)]}
+            with self.assertRaises(SystemExit):
+                run_arm.recover_unpublished_binding_cohort(
+                    scratch, prior, ["T01"])
+            manifest = {"pin_verified": True,
+                        "config_fingerprint": fp_b,
+                        "active_layer": layer_a, "arm": "before",
+                        "model": "gpt-6.2-sol", "effort": "xhigh",
+                        "rollout_selection":
+                            {"probe_eligible_tasks": ["T01"]}}
+            with self.assertRaises(SystemExit):
+                run_arm.verify_manifest_config_matches_cohort(
+                    manifest, [dict(row, eligible=True)])
+            run_arm.verify_manifest_config_matches_cohort(
+                dict(manifest, active_layer=layer_b),
+                [dict(row, eligible=True)])
+
+    def test_layer_contradicting_explicit_absence_refused(self):
+        # Fingerprint explicitly records NO hooks.json (None) and
+        # no hook scripts; a nonempty layer claim contradicts it.
+        fp_b = run_arm.attempt_config_fingerprint(
+            True, self.SNAP, "before", "gpt-6.2-sol", "xhigh")
+        self.assertIsNone(
+            fp_b["effective_inputs"]["hooks_json_sha256"])
+        self.assertIsNotNone(
+            run_arm._active_layer_fingerprint_problem(
+                {"hooks_json_sha256": "deadbeef"}, fp_b))
+        self.assertIsNotNone(
+            run_arm._active_layer_fingerprint_problem(
+                {"hook_script_sha256s": {"/x.sh": "abc"}}, fp_b))
+        self.assertIsNone(
+            run_arm._active_layer_fingerprint_problem(
+                {"hooks_json_sha256": None,
+                 "hook_script_sha256s": {}}, fp_b))
+
+    # t5-3: deleting pin_verified from a full fingerprint must
+    # not certify an unpinned attempt as pinned; a structured
+    # fingerprint must be complete to support a pinned claim.
+    def test_incomplete_fingerprint_cannot_certify_pinned(self):
+        fp_false = run_arm.attempt_config_fingerprint(
+            False, self.SNAP, "before", "gpt-6.2-sol", "xhigh")
+        row = {"id": "T01", "thread_id": "th-1",
+               "rollout": "/x/rollout-th-1.jsonl",
+               "check_pass": True, "eligible": True,
+               "pin_verified": True,
+               "config_fingerprint": fp_false["fingerprint_sha256"]}
+        base = {"pin_verified": True, "arm": "before",
+                "model": "gpt-6.2-sol", "effort": "xhigh",
+                "rollout_selection": {"probe_eligible_tasks": ["T01"]}}
+        for dropped in ("pin_verified", "effective_inputs"):
+            incomplete = {k: v for k, v in fp_false.items()
+                          if k != dropped}
+            with self.assertRaises(SystemExit, msg=dropped):
+                run_arm.verify_manifest_config_matches_cohort(
+                    dict(base, config_fingerprint=incomplete), [row])
+        helper = TestB7f6Findings()
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            attempts = os.path.join(scratch, "attempts")
+            os.makedirs(attempts)
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            rows = [helper._row(
+                "T01", u1, helper._rollout(tmp, u1, "T01"), attempt=1,
+                pin_verified=True,
+                config_fingerprint=fp_false["fingerprint_sha256"])]
+            incomplete = {k: v for k, v in fp_false.items()
+                          if k != "pin_verified"}
+            doc = {"attempt": 1, "task_ids": ["T01"],
+                   "pin_verified": True,
+                   "config_fingerprint": incomplete, "tasks": rows}
+            with open(os.path.join(attempts, "attempt-001.json"),
+                      "w") as f:
+                json.dump(doc, f)
+            with self.assertRaises(SystemExit):
+                run_arm.recover_unpublished_binding_cohort(
+                    scratch, None, ["T01"])
+
+    # t5-4: a partial retry that must RETAIN an incompatible
+    # measured contributor (known checker outcome, missing
+    # rollout) refuses before any task runs or is recorded.
+    def test_incompatible_retained_contributor_refused_prelaunch(self):
+        new_fp = run_arm.attempt_config_fingerprint(
+            True, self.SNAP, "before", "gpt-6.2-sol", "xhigh")
+        t01 = {"id": "T01", "thread_id": "th-T01", "rollout": None,
+               "attempt": 1, "check_pass": False,
+               "probe_status": "missing", "pin_verified": False,
+               "config_fingerprint": "fp-unpinned"}
+        order = [f"T{i:02d}" for i in range(1, 11)]
+        with self.assertRaises(SystemExit) as cm:
+            run_arm.refuse_incompatible_retained_contributors(
+                [dict(t01)], order[1:], new_fp,
+                prior_fingerprint="fp-unpinned",
+                replaceable_ids={"T01"})
+        self.assertIn("T01", str(cm.exception))
+        # Requesting T01 itself replaces it: no retained conflict.
+        run_arm.refuse_incompatible_retained_contributors(
+            [dict(t01)], order, new_fp,
+            prior_fingerprint="fp-unpinned",
+            replaceable_ids={"T01"})
+        # A retained contributor under the SAME fingerprint/pin is
+        # compatible.
+        same = dict(t01, pin_verified=True,
+                    config_fingerprint=new_fp["fingerprint_sha256"])
+        run_arm.refuse_incompatible_retained_contributors(
+            [same], order[1:], new_fp,
+            prior_fingerprint=new_fp, replaceable_ids={"T01"})
+
+    def test_main_refuses_incompatible_partial_retry_before_launch(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            run_arm.prepare_home(
+                scratch, live, "/braind", "/bin/braind",
+                "gpt-6.2-sol", "xhigh", False, [], pin_file=False)
+            prior = {"attempt": 1, "attempts": [],
+                     "pin_verified": True,
+                     "config_fingerprint": "fp-unpinned",
+                     "arm": "before", "model": "gpt-6.2-sol",
+                     "effort": "xhigh",
+                     "tasks": [{"id": "T01", "thread_id": "th-T01",
+                                "rollout": None, "attempt": 1,
+                                "check_pass": False,
+                                "probe_status": "missing",
+                                "pin_verified": False,
+                                "config_fingerprint": "fp-unpinned"}]}
+            json.dump(prior, open(
+                os.path.join(scratch, "results.json"), "w"))
+            argv = ["run_arm.py", "--scratch", scratch, "--execute",
+                    "--no-pin", "--live-codex-home", live,
+                    "--only", "T02"]
+            with mock.patch.object(run_arm, "run_one") as run_one, \
+                    mock.patch.object(sys, "argv", argv):
+                with self.assertRaises(SystemExit):
+                    run_arm.main()
+            run_one.assert_not_called()
+            self.assertFalse(os.path.exists(
+                os.path.join(scratch, "attempts")))
+            self.assertFalse(os.path.exists(
+                os.path.join(scratch, "execute-snapshot.json")))
+
+
 if __name__ == "__main__":
     unittest.main()

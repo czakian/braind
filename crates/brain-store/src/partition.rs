@@ -2027,6 +2027,22 @@ impl Partition {
             .flatten()
             .min()
             .unwrap_or_else(|| Utc::now().to_rfc3339());
+        // Durably mark THIS version's write intent qualified
+        // (9605 turn-5 F2) BEFORE the obligation/outbox inserts
+        // below are attempted: if either faults, the intent the
+        // caller keeps already proves the version owes a bus
+        // event, and the mark — keyed by version — survives a
+        // later revision replacing this version in shadow and
+        // topic_index. Without it the backlog could not tell
+        // this owed completion from an ordinary in-flight or
+        // never-published intent, which owes nothing. A version
+        // reached without an intent row (a direct finish_publish
+        // replay) simply marks nothing; its obligation/outbox
+        // rows below are its proof.
+        tx.execute(
+            "UPDATE pending_writes SET bus_qualified = 1 WHERE version_id = ?1",
+            params![meta.version_id],
+        )?;
         if !obligated {
             tx.execute(
                 "INSERT INTO pending_emissions (version_id, entity_id, at) \
@@ -3389,7 +3405,7 @@ mod tests {
         let raw = Connection::open(path.join(STATE_DB)).unwrap();
         raw.execute_batch(
             "DROP TABLE bus_legacy_keys; DROP TABLE bus_outbox; DROP TABLE bus_acks;
-             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; DROP TABLE pending_emissions;
+             DROP TABLE bus_event_tags; DROP TABLE bus_events_archive; DROP TABLE bus_events; DROP TABLE item_checklist; DROP TABLE item_blockers; DROP TABLE bus_pins; DROP TABLE pending_emissions; ALTER TABLE pending_writes DROP COLUMN bus_qualified;
              DROP TABLE link_index;
              CREATE TABLE link_index (from_entity TEXT NOT NULL, rel TEXT NOT NULL,
                to_ref TEXT NOT NULL, PRIMARY KEY (from_entity, rel, to_ref));

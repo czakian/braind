@@ -12,7 +12,7 @@ use crate::error::{Result, StoreError};
 /// Bumped whenever the DDL changes. Pre-launch there is no migration:
 /// an owned partition behind this version is refused (SchemaBehind) and
 /// recreated, never silently reinterpreted.
-pub const STATE_SCHEMA_VERSION: i32 = 9;
+pub const STATE_SCHEMA_VERSION: i32 = 10;
 pub const CATALOG_SCHEMA_VERSION: i32 = 2;
 
 /// SQLite `application_id` magics: ownership markers checked read-only
@@ -66,6 +66,11 @@ const STATE_MIGRATIONS: &[Option<&str>] = &[
     // the rate windows charge when an event was ADMITTED to the
     // log, never its (possibly long-delayed) source timestamp.
     Some(ADMISSIONS_DDL),
+    // v9 → v10 (9605 turn-5 F2): a write intent records whether
+    // its version was ever PROVEN to owe a bus emission, so the
+    // backlog can tell a qualified completion from an ordinary
+    // in-flight or never-published intent.
+    Some(QUALIFIED_INTENTS_DDL),
 ];
 const CATALOG_MIGRATIONS: &[Option<&str>] = &[None];
 
@@ -303,6 +308,29 @@ ALTER TABLE main.bus_events ADD COLUMN admitted_at TEXT;
 ALTER TABLE main.bus_events_archive ADD COLUMN admitted_at TEXT;
 "#;
 
+/// Qualified write intents (state schema v10, 9605 turn-5 F2):
+/// `pending_writes.bus_qualified` is stamped by `finish_publish`
+/// in the transaction that folds a published version into the
+/// derived indexes, BEFORE the pending_emissions obligation or
+/// the outbox row is attempted — durable proof that THIS version
+/// qualified for an E3 emission (tagged, non-tombstone, became
+/// current) even when both of those later inserts fault. The
+/// stamp is keyed by version, so it survives a later revision
+/// superseding the version in `shadow`/`topic_index` (which
+/// thereafter describe the successor, not this version). The
+/// outbox backlog counts an intent as an owed bus event only
+/// with this stamp, or with equivalent proof still visible in
+/// `shadow`/`topic_index` for a current version (pre-v10
+/// intents migrate unstamped): every learn writes an intent
+/// before its appends, so a bare intent — an in-flight untagged
+/// learn, a never-published orphan heal will clear — must never
+/// read as undelivered bus traffic. One text serves fresh init
+/// and the v9→v10 step, like `ADMISSIONS_DDL`; `main`-qualified
+/// for the same TEMP-shadow reason.
+const QUALIFIED_INTENTS_DDL: &str = r#"
+ALTER TABLE main.pending_writes ADD COLUMN bus_qualified INTEGER NOT NULL DEFAULT 0;
+"#;
+
 /// Per-brain state.sqlite: the exact plane plus derived indexes.
 /// (`BUS_DDL` is appended at init — see `STATE_SPEC` — so the fresh
 /// schema and the v3→v4 migration execute the very same text.)
@@ -528,6 +556,7 @@ const STATE_SPEC: DbSpec = DbSpec {
         PINS_DDL,
         PENDING_EMISSIONS_DDL,
         ADMISSIONS_DDL,
+        QUALIFIED_INTENTS_DDL,
     ],
     migrations: STATE_MIGRATIONS,
     supported: STATE_SCHEMA_VERSION,

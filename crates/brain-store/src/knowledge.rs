@@ -1913,6 +1913,7 @@ mod tests {
             "DROP TABLE pending_emissions; \
              ALTER TABLE bus_events DROP COLUMN admitted_at; \
              ALTER TABLE bus_events_archive DROP COLUMN admitted_at; \
+             ALTER TABLE pending_writes DROP COLUMN bus_qualified; \
              UPDATE manifest SET value = '7' WHERE key = 'schema_version'; \
              PRAGMA user_version = 7;",
         )

@@ -305,8 +305,11 @@ sid=$(printf '%s' "$input" | timeout 3 jq -r '.session_id // empty | if type=="s
 # argument and E2BIG silenced eligible sweeps on large replies.
 # jq -c re-encodes them as JSON, so decoded NULs and trailing
 # newlines in paths survive exactly as with the whole object.
+# Values cross UNCHANGED (4370 t2 #8): `//null` rewrote a supplied
+# false transcript_path to null, re-enabling session discovery the
+# gate reserves for absent/null paths.
 command -v python3 >/dev/null 2>&1 || exit 0
-small=$(printf '%s' "$input" | timeout 3 jq -c '{cwd:(.cwd//null),session_id:(.session_id//null),transcript_path:(.transcript_path//null)}' 2>/dev/null) || exit 0
+small=$(printf '%s' "$input" | timeout 3 jq -c '{cwd:(if has("cwd") then .cwd else null end),session_id:(if has("session_id") then .session_id else null end),transcript_path:(if has("transcript_path") then .transcript_path else null end)}' 2>/dev/null) || exit 0
 [[ -n "$small" ]] || exit 0
 verdict=$(timeout 4 python3 - "$small" 2>/dev/null <<'PY'
 import glob, json, os, re, sys
@@ -451,6 +454,15 @@ accepted_owner = {}  # accepted intent/record id -> canonical id of
 # whose intent_id and envelope_record_id name DIFFERENT accepted
 # records is contradictory and consumes neither
 accepted_conflicts = set()  # ids claimed by two accepted records
+owner_dep_edges = {}  # unresolved reference id -> {materialization
+# record ids that named it} (4370 t2 #4): explicit intent/envelope/
+# delivery references are retained even while unresolved, so an
+# acceptance arriving late propagates its owner through the
+# materialization. Propagation-only: these are not causation
+# parents and never enter the grounding graph.
+drain_sources = {}  # item id -> {snapshot sources a drain decoded
+# for it} (4370 t2 #6): reconciled against the queue's source for
+# the same item at transcript end, in either arrival order.
 pending_causation = {}  # causation id -> {ids first seen chaining
 # to it}: provenance is durable at first sight (53ca t5 #3) — the
 # link is recorded when the queue/drain/start record is read and
@@ -699,6 +711,7 @@ def propagate_causation(seeds):
         _deps = set()
         for _e in expanded:
             _deps.update(pending_causation.get(_e, ()))
+            _deps.update(owner_dep_edges.get(_e, ()))
         for dep in list(_deps):
             changed = False
             if conflicted and dep not in accepted_conflicts:
@@ -874,9 +887,9 @@ def owners_for(ids):
             any(i in accepted_conflicts for i in expanded))
 
 def persist_start_owner(entry, rec_id, source_id):
-    # A start that consumes an accepted entry by identity — any
-    # identity, including run_id equal to the intent id with no
-    # causation at all (53ca t6 #3b) — persists that entry's
+    # A start that consumes an accepted entry by an
+    # instruction-bearing identity (53ca t6 #3b; a receiver run id
+    # alone is never such an identity, 4370 t2 #2) persists that entry's
     # owner on the CANONICAL start and every known alias, so a
     # later confirmation naming any of them beside a different
     # intent reads as the conflict it is.
@@ -1210,6 +1223,39 @@ if path:
             # segment without establishing any run at all.
             verifiable = False
             continue
+        if ptype not in ("runtime.session", "turn.input.user",
+                         "runtime.user_intent.accepted",
+                         "runtime.user_intent.materialized"):
+            # An instruction-bearing record on an UNCLASSIFIED
+            # carrier (4370 t2 #7) — payload_type missing, or a
+            # near-miss spelling like "runtime.session " — is
+            # indeterminate: falling through dispatch would hide
+            # the instruction it carries as a non-user record.
+            _inner2 = event.get("payload")
+            if kind in ("started", "inbox_item_queued",
+                        "inbox_item_drained") \
+                    or "prompt" in payload or "prompt" in event \
+                    or "body" in event \
+                    or "delivery_snapshot" in event \
+                    or (isinstance(_inner2, dict)
+                        and "prompt" in _inner2) \
+                    or any(k in payload for k in (
+                        "intent_id", "model_messages",
+                        "refill_blocks", "outcome")):
+                verifiable = False
+            continue
+        if ptype == "turn.input.user" \
+                or (ptype == "runtime.session" and kind == "started"):
+            # Every SUPPLIED start alias validates (4370 t2 #7): a
+            # malformed source_run_record_id never normalizes to
+            # absence, which would let the remaining fields appear
+            # to prove a distinct new turn.
+            if any(k in c and c.get(k) is not None
+                   and not isinstance(c.get(k), str)
+                   for c in (payload, event)
+                   for k in ("source_run_record_id",)):
+                verifiable = False
+                continue
         if ptype == "runtime.user_intent.accepted":
             if "intent_id" in payload \
                     and payload.get("intent_id") is not None \
@@ -1241,6 +1287,12 @@ if path:
                 # TRANSITIVELY from either of its IDs through
                 # every dependent queue/drain id, however long
                 # the chain sat pending.
+                # The acceptance's OWN explicit causal parent is
+                # an edge too (4370 t2 #5): an acceptance naming
+                # its materialization as parent closes a cycle
+                # the final graph check must see.
+                note_causation(
+                    caus_id, [payload.get("intent_id"), rec_id])
                 propagate_causation(
                     [payload.get("intent_id"), rec_id])
                 # Delivered is terminal (4370 #9): a compatible
@@ -1387,8 +1439,10 @@ if path:
                     if isinstance(rec_id, str) and rec_id:
                         _mkeys.append("rec:" + rec_id)
                     if len(_owners) == 1:
-                        _mkeys.append("owner:" + okind + ":"
-                                      + next(iter(_owners)))
+                        # One accepted owner, ONE receiver across
+                        # outcome kinds (4370 t2 #3): the kind is
+                        # not part of the identity.
+                        _mkeys.append("owner:" + next(iter(_owners)))
                     if okind == "top_level_turn_started":
                         _mkeys.extend(p + k for p, k in (
                             ("env:", payload.get(
@@ -1449,9 +1503,14 @@ if path:
                     # instruction. An owner that arrives only
                     # later can still invalidate that — the claim
                     # is revalidated at transcript end.
+                    # The claim includes THIS record's own id
+                    # (4370 t2 #5): the final graph check starts
+                    # from the record performing the retirement,
+                    # so its missing parent or cycle is seen even
+                    # when no later record references it.
                     provisional_claims.append(
                         {c for c in candidates + _owner_check
-                         if isinstance(c, str) and c})
+                         + [rec_id] if isinstance(c, str) and c})
                     if okind == "top_level_turn_started":
                         # Resolve this run's start ownership AGAIN
                         # at transcript end (53ca t8 #3): evidence
@@ -1481,6 +1540,21 @@ if path:
                         if isinstance(_dep_src, str) and _dep_src \
                                 and _dep_src != rec_id:
                             note_causation(_dep_src, [rec_id])
+                    # Explicit references that did NOT resolve yet
+                    # are retained too (4370 t2 #4): when this
+                    # record itself names an intent whose
+                    # acceptance arrives later, that owner (and
+                    # any conflict) propagates through this record
+                    # before downstream claims are validated.
+                    if isinstance(rec_id, str) and rec_id:
+                        for _cand in candidates:
+                            if isinstance(_cand, str) and _cand \
+                                    and _cand != rec_id:
+                                owner_dep_edges.setdefault(
+                                    _cand, set()).add(rec_id)
+                        propagate_causation(
+                            [c for c in candidates
+                             if isinstance(c, str) and c])
                     if len(_owners) == 1 \
                             and isinstance(rec_id, str) and rec_id:
                         assign_accepted_owner(
@@ -1943,6 +2017,12 @@ if path:
             iid = iid if isinstance(iid, str) and iid else None
             stored_item = queued_items.get(iid) if iid else None
             snap_decoded = isinstance(sname, str) and bool(sname)
+            # The snapshot's OWN decoded source observation for
+            # this item (4370 t2 #6), captured before any recovery
+            # overwrites sname: reconciled against the queue's
+            # source at transcript end, in either arrival order.
+            _snap_src0 = sname if snap_present and snap_decoded \
+                else None
             if not snap_present and iid and iid in queued_conflicts:
                 # No snapshot and a source-conflicted item: the
                 # queue and drain evidence together prove nothing.
@@ -2085,6 +2165,8 @@ if path:
                         stored_item = rec_item
                         if iid is None:
                             iid = recovered
+            if _snap_src0 and iid:
+                drain_sources.setdefault(iid, set()).add(_snap_src0)
             # Joint identity check BEFORE any consumption or
             # drain credit (53ca t5 #1): this drain's causation,
             # record and item ids must name at most ONE accepted
@@ -2147,6 +2229,21 @@ if path:
             tgt_id = tgt.get("id") if isinstance(tgt, dict) \
                 and tgt.get("kind") == "run" else None
             tgt_id = tgt_id if isinstance(tgt_id, str) and tgt_id else None
+            _tgt_sid = tgt.get("id") if isinstance(tgt, dict) \
+                else None
+            if tgt_present and not tgt_id \
+                    and isinstance(_tgt_sid, str) and _tgt_sid:
+                # A supplied target naming a DECODABLE stream
+                # identity under a non-run kind (4370 t2 #7) is
+                # indeterminate on every path, user-steer
+                # included: discarding it and falling back to
+                # the recording run would let the remaining
+                # fields prove a receiver the supplied target
+                # contradicts. An UNDECODABLE id supplies no
+                # identity and keeps the scoped fallback rules
+                # below (74cd turn 8 #2).
+                verifiable = False
+                drain_conflict = True
             # The receiver is the explicit drain target when named;
             # the recording (payload) run is only a fallback when
             # the target key is ABSENT (74cd turn 7): native non-user
@@ -2316,7 +2413,11 @@ if path:
                       else []) + ([event.get("prompt")]
                                   if "prompt" in event else [])
             _pstrs = {v for v in _pvals if isinstance(v, str) and v}
-            if len(_pstrs) > 1 or (_pstrs and any(
+            # Both supplied fields weigh even when one is EMPTY
+            # (4370 t2 #1): an empty string beside a different
+            # text is the same disagreement as two texts.
+            _pall = {v for v in _pvals if isinstance(v, str)}
+            if len(_pstrs) > 1 or len(_pall) > 1 or (_pstrs and any(
                     not isinstance(v, str) and v is not None
                     for v in _pvals)):
                 # The start's supported prompt locations disagree
@@ -2342,8 +2443,12 @@ if path:
                 continue
             if isinstance(prompt, str) and prompt:
                 register([rec_id], [prompt])
+                # Only instruction-bearing references bind a
+                # pending acceptance (4370 t2 #2): the receiver
+                # run id is where this start lands, never proof
+                # of which accepted instruction it delivers.
                 entries, matched_by_id = unbound_matches(
-                    prompt, ids=[rec_id, caus_id, run_id])
+                    prompt, ids=[rec_id, caus_id])
                 if run_id and (run_id in started_runs
                                or run_id in confirmed_runs
                                or run_id == current_run):
@@ -2451,7 +2556,11 @@ if path:
                       else []) + ([payload.get("prompt")]
                                   if "prompt" in payload else [])
             _pstrs = {v for v in _pvals if isinstance(v, str) and v}
-            if len(_pstrs) > 1 or (_pstrs and any(
+            # Both supplied fields weigh even when one is EMPTY
+            # (4370 t2 #1): selecting the empty event field must
+            # never dispatch past a restriction in the other.
+            _pall = {v for v in _pvals if isinstance(v, str)}
+            if len(_pstrs) > 1 or len(_pall) > 1 or (_pstrs and any(
                     not isinstance(v, str) and v is not None
                     for v in _pvals)):
                 # Conflicting prompt locations on one start (53ca
@@ -2485,9 +2594,11 @@ if path:
             if isinstance(prompt, str) and prompt:
                 register([rec_id, payload.get("source_run_record_id")],
                          [prompt])
+                # Instruction-bearing references only (4370
+                # t2 #2, as on the tiu path): run_id excluded.
                 entries, matched_by_id = unbound_matches(
                     prompt, ids=[rec_id, payload.get("source_run_record_id"),
-                                 caus_id, run_id])
+                                 caus_id])
                 if run_id and (run_id in started_runs
                                or run_id == current_run):
                     # Replay/re-log of an already-started run (its
@@ -2685,7 +2796,18 @@ if path:
 # resting on an explicit causation link whose target never
 # resolved to any record stays pending at this boundary —
 # reaching the end of the log is not ownership evidence.
-propagate_causation(list(pending_causation))
+propagate_causation(list(pending_causation) + list(owner_dep_edges))
+# Reconcile drain snapshot sources against queue sources by item
+# (4370 t2 #6): the in-stream comparison only saw whichever record
+# arrived first, so a later queue contradicting an earlier drain
+# (or two drains disagreeing) is decided here, order-free.
+for _iid, _dsrcs in drain_sources.items():
+    _q = queued_items.get(_iid)
+    if len(_dsrcs) > 1 or _iid in queued_conflicts or (
+            _q is not None and _q[0] is not None
+            and _q[0] not in _dsrcs):
+        verifiable = False
+        break
 # Revalidate materialization receivers against COMPLETE owner
 # evidence (4370 #1/#3): two sightings that named the same
 # accepted record differently (or replayed one record) keep one
@@ -2698,7 +2820,8 @@ for _sids, _srec, _skind, _srun in mat_sightings:
         break
     _skeys = ["rec:" + _srec] if _srec else []
     if len(_so) == 1:
-        _skeys.append("owner:" + _skind + ":" + next(iter(_so)))
+        # Across outcome kinds (4370 t2 #3), as at first sight.
+        _skeys.append("owner:" + next(iter(_so)))
     if any(_final_mat_runs.get(k) not in (None, _srun)
            for k in _skeys):
         verifiable = False

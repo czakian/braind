@@ -425,8 +425,17 @@ class TestAttemptMerge(unittest.TestCase):
                  "attempt": attempt, "check_pass": True} for i in ids]
 
     def test_partial_retry_keeps_all_ten_selected(self):
+        # 4139 turn-4: a retry may only fill a previously
+        # missing/unknown/ineligible task (here T09 unknown in
+        # attempt 1); binding rows are preserved (see
+        # TestBindingCohortReplacement).
         order = [f"T{i:02d}" for i in range(1, 11)]
         prior = self._rows(order, 1)
+        for r in prior:
+            if r["id"] == "T09":
+                r["thread_id"] = None
+                r["check_pass"] = None
+                r["rollout"] = None
         retry = self._rows(["T09"], 2)
         merged = run_arm.merge_attempt_rows(prior, retry, order)
         self.assertEqual([r["id"] for r in merged["selected"]], order)
@@ -483,6 +492,220 @@ class TestAttemptMerge(unittest.TestCase):
             sids = [r["session_id"] for r in found]
             self.assertEqual(
                 sids, ["aaaaaaaa-0000-0000-0000-000000000001"])
+
+
+class TestAttemptConfigFingerprint(unittest.TestCase):
+    # 4139 turn-4 F2: a retry must not assign its pin/layer
+    # configuration to earlier observations. Each attempt records a
+    # pin+layer fingerprint; merging rows across fingerprints refuses.
+    SNAP = {"aggregate_sha256": "aaa", "file_count": 2}
+
+    def _fp(self, **kw):
+        base = dict(pin_verified=True, snapshot=self.SNAP,
+                    arm="before", model="gpt-6.2-sol", effort="xhigh")
+        base.update(kw)
+        return run_arm.attempt_config_fingerprint(**base)
+
+    def _binding(self, tid, attempt, fp, check=True):
+        return {"id": tid, "thread_id": f"th-{tid}-a{attempt}",
+                "attempt": attempt, "check_pass": check,
+                "rollout": f"/r/rollout-th-{tid}-a{attempt}.jsonl",
+                "config_fingerprint": fp}
+
+    def test_fingerprint_covers_pin_and_layer(self):
+        fp = self._fp()
+        self.assertTrue(fp["pin_verified"])
+        self.assertEqual(fp["snapshot_aggregate_sha256"], "aaa")
+        self.assertTrue(fp["fingerprint_sha256"])
+        self.assertEqual(fp["fingerprint_sha256"],
+                         self._fp()["fingerprint_sha256"])
+        self.assertNotEqual(
+            fp["fingerprint_sha256"],
+            self._fp(pin_verified=False)["fingerprint_sha256"])
+        self.assertNotEqual(
+            fp["fingerprint_sha256"],
+            self._fp(snapshot={"aggregate_sha256": "bbb",
+                               "file_count": 3})["fingerprint_sha256"])
+
+    def test_fingerprint_ignores_codex_runtime_state(self):
+        # Codex writes mutable runtime state (sqlite, caches, logs)
+        # into CODEX_HOME during tasks; only effective stage inputs
+        # (config/AGENTS/hooks/skills/agents) may move the fingerprint,
+        # or every same-config partial retry would refuse.
+        files = {"config.toml": "c1", "AGENTS.md": "a1",
+                 "hooks.json": "h1", "skills/s/SKILL.md": "s1",
+                 "state_5.sqlite": "run1", "logs_2.sqlite-wal": "w1"}
+        snap = {"aggregate_sha256": "agg1", "file_count": len(files),
+                "files": files}
+        files2 = dict(files, **{"state_5.sqlite": "run2",
+                                 "logs_2.sqlite-wal": "w2",
+                                 "models_cache.json": "m1"})
+        snap2 = {"aggregate_sha256": "agg2",
+                 "file_count": len(files2), "files": files2}
+        self.assertEqual(self._fp(snapshot=snap)["fingerprint_sha256"],
+                         self._fp(snapshot=snap2)["fingerprint_sha256"])
+        files3 = dict(files, **{"skills/s/SKILL.md": "s2"})
+        snap3 = {"aggregate_sha256": "agg3",
+                 "file_count": len(files3), "files": files3}
+        self.assertNotEqual(
+            self._fp(snapshot=snap)["fingerprint_sha256"],
+            self._fp(snapshot=snap3)["fingerprint_sha256"])
+
+    def test_merge_refuses_mixing_config_fingerprints(self):
+        order = ["T01", "T02", "T03"]
+        prior = [self._binding("T01", 1, "fp-old"),
+                 self._binding("T02", 1, "fp-old")]
+        new = [self._binding("T03", 2, "fp-new")]
+        with self.assertRaises(SystemExit) as cm:
+            run_arm.merge_attempt_rows(prior, new, order)
+        msg = str(cm.exception).lower()
+        self.assertIn("fingerprint", msg)
+
+    def test_merge_allows_same_fingerprint(self):
+        order = ["T01", "T02", "T03"]
+        prior = [self._binding("T01", 1, "fp-same"),
+                 self._binding("T02", 1, "fp-same")]
+        new = [self._binding("T03", 2, "fp-same")]
+        merged = run_arm.merge_attempt_rows(prior, new, order)
+        self.assertEqual([r["id"] for r in merged["selected"]], order)
+
+
+class TestBindingCohortReplacement(unittest.TestCase):
+    # 4139 turn-4 F3: a full retry must not erase a known failure.
+    # Replacement is restricted to previously missing/unknown/
+    # ineligible task ids; binding (known check + thread/rollout)
+    # observations stay in the cohort.
+    def _binding(self, tid, attempt, check=True):
+        return {"id": tid, "thread_id": f"th-{tid}-a{attempt}",
+                "attempt": attempt, "check_pass": check,
+                "rollout": f"/r/rollout-th-{tid}-a{attempt}.jsonl"}
+
+    def test_full_retry_cannot_erase_known_failure(self):
+        order = [f"T{i:02d}" for i in range(1, 11)]
+        prior = [self._binding("T01", 1, check=False)]
+        prior += [self._binding(f"T{i:02d}", 1) for i in range(2, 10)]
+        # T10 previously missing. Full retry: T01 now passes, T10 fails.
+        new = [self._binding(f"T{i:02d}", 2) for i in range(1, 10)]
+        new += [self._binding("T10", 2, check=False)]
+        merged = run_arm.merge_attempt_rows(prior, new, order)
+        self.assertEqual([r["id"] for r in merged["selected"]], order)
+        fails = {r["id"]: r["attempt"] for r in merged["selected"]
+                 if r["check_pass"] is False}
+        self.assertEqual(fails, {"T01": 1, "T10": 2})
+        rejected = {(r["id"], r["attempt"]) for r in merged["rejected"]}
+        self.assertIn(("T01", 2), rejected)
+
+    def test_retry_replaces_only_missing_unknown_ineligible(self):
+        order = ["T01", "T02", "T03", "T04"]
+        prior = [self._binding("T01", 1, check=False),
+                 {"id": "T02", "thread_id": None, "attempt": 1,
+                  "check_pass": None, "rollout": None},
+                 {"id": "T03", "thread_id": "th-T03-a1", "attempt": 1,
+                  "check_pass": True, "rollout": None}]
+        # T04 absent from prior.
+        new = [self._binding(t, 2) for t in order]
+        merged = run_arm.merge_attempt_rows(prior, new, order)
+        by_id = {r["id"]: r for r in merged["selected"]}
+        self.assertEqual(by_id["T01"]["attempt"], 1)   # binding failure kept
+        self.assertFalse(by_id["T01"]["check_pass"])
+        self.assertEqual(by_id["T02"]["attempt"], 2)   # unknown replaced
+        self.assertEqual(by_id["T03"]["attempt"], 2)   # ineligible (no rollout)
+        self.assertEqual(by_id["T04"]["attempt"], 2)   # missing filled
+        self.assertEqual({r["id"] for r in merged["superseded"]},
+                         {"T02", "T03"})
+
+
+class TestRolloutMappingValidation(unittest.TestCase):
+    # 4139 turn-4 F4: task/thread/file are validated together before
+    # probe-home is touched; missing/duplicate files publish a
+    # consistent insufficient-sample selection naming the tasks.
+    def _rollout(self, root, name):
+        p = os.path.join(root, name)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w").write("{}\n")
+        return p
+
+    def test_missing_file_and_absent_task_named_insufficient(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = self._rollout(tmp, "s/rollout-th-T01.jsonl")
+            rows = [
+                {"id": "T01", "thread_id": "th-T01", "rollout": good,
+                 "check_pass": True},
+                {"id": "T02", "thread_id": "th-T02",
+                 "rollout": os.path.join(tmp, "s/rollout-th-T02.jsonl"),
+                 "check_pass": True},
+            ]
+            sel = run_arm.build_rollout_selection(rows, ["T01", "T02", "T03"])
+            self.assertEqual(sel["tasks_without_selected_rollout"],
+                             ["T02", "T03"])
+            self.assertEqual(sel["missing_rollout_files"], ["T02"])
+            self.assertEqual(sel["valid_rollout_tasks"], ["T01"])
+            self.assertEqual(sel["valid_rollout_count"], 1)
+            self.assertEqual(sel["sample_status"], "insufficient-sample")
+
+    def test_thread_not_in_rollout_filename_flagged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            other = self._rollout(tmp, "s/rollout-th-OTHER.jsonl")
+            rows = [{"id": "T01", "thread_id": "th-T01",
+                     "rollout": other, "check_pass": True}]
+            sel = run_arm.build_rollout_selection(rows, ["T01"])
+            self.assertEqual(sel["tasks_without_selected_rollout"], ["T01"])
+            self.assertEqual(sel["sample_status"], "insufficient-sample")
+
+    def test_duplicate_rollout_file_flags_both_and_probe_home_consistent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            shared = self._rollout(tmp, "s/rollout-th-aaa-th-bbb.jsonl")
+            good = self._rollout(tmp, "s/rollout-th-T03.jsonl")
+            rows = [
+                {"id": "T01", "thread_id": "th-aaa", "rollout": shared,
+                 "check_pass": True},
+                {"id": "T02", "thread_id": "th-bbb", "rollout": shared,
+                 "check_pass": True},
+                {"id": "T03", "thread_id": "th-T03", "rollout": good,
+                 "check_pass": True},
+            ]
+            order = ["T01", "T02", "T03"]
+            sel = run_arm.build_rollout_selection(rows, order)
+            self.assertEqual(sel["duplicate_rollout_files"], ["T01", "T02"])
+            self.assertEqual(sel["tasks_without_selected_rollout"],
+                             ["T01", "T02"])
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(os.path.join(scratch, "probe-home", ".codex",
+                                     "sessions"))
+            sentinel = os.path.join(scratch, "probe-home", ".codex",
+                                    "sessions", "old.jsonl")
+            open(sentinel, "w").write("old\n")
+            probe_home = run_arm.build_probe_home(scratch, rows, live,
+                                                  order=order)
+            got = []
+            for dp, _ds, fs in os.walk(probe_home):
+                got += fs
+            self.assertEqual(got, [os.path.basename(good)])
+
+    def test_duplicate_basename_does_not_crash_probe_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            a = self._rollout(tmp, "a/rollout-th-aaa-th-bbb.jsonl")
+            b = self._rollout(tmp, "b/rollout-th-aaa-th-bbb.jsonl")
+            rows = [
+                {"id": "T01", "thread_id": "th-aaa", "rollout": a,
+                 "check_pass": True},
+                {"id": "T02", "thread_id": "th-bbb", "rollout": b,
+                 "check_pass": True},
+            ]
+            sel = run_arm.build_rollout_selection(rows, ["T01", "T02"])
+            self.assertEqual(sel["tasks_without_selected_rollout"],
+                             ["T01", "T02"])
+            probe_home = run_arm.build_probe_home(
+                os.path.join(tmp, "scratch"), rows, live,
+                order=["T01", "T02"])
+            got = []
+            for dp, _ds, fs in os.walk(probe_home):
+                got += fs
+            self.assertEqual(got, [])
 
 
 class TestWriteGuardFiles(unittest.TestCase):

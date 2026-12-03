@@ -196,6 +196,43 @@ untouched by this amendment.
    untouched), so a reused prepared home cannot redirect a write
    into live `~/.codex` even when its parent directories are clean.
 
+## Amendment 4 (2026-12-03, review codex-20261127-182803-4139 turn 4, before any AFTER arm)
+
+Runner mechanics only, superseding Amendment 3 §3's "latest attempt per
+frozen task" selection wording: no frozen prompt, fixture, task, margin,
+sample rule or count changed, and no model arm reran.
+
+1. **Attempt config fingerprint.** Each attempt records a pin+layer
+   fingerprint (pin_verified; the effective stage inputs from the
+   execute snapshot — config, AGENTS(+override), hooks, skills and
+   agents trees — and arm/model/effort; mutable runtime state Codex
+   writes into CODEX_HOME during tasks does not move it) in its
+   attempt file, and
+   every row it produces is stamped with it. Combining a retry row with
+   retained binding observations under a different fingerprint (or with
+   legacy unfingerprinted rows) REFUSES — pre-launch when the mismatch
+   is already provable, and again at merge — so a retry never relabels
+   earlier observations with its own pin/layer configuration. If no new
+   row enters the cohort, `results.json` keeps describing the binding
+   attempt's configuration.
+2. **Binding-cohort replacement.** A retry replaces only tasks
+   previously missing, unknown or ineligible (no known check result, no
+   thread/rollout identity, or a task/thread/file mapping that no
+   longer validates, §3 below). A new row for a binding task — pass or
+   fail — is rejected from the selection and listed in
+   `rejected_retry_rows` (its attempt file is retained), so a full
+   retry cannot erase a known failure or otherwise move the verdict.
+3. **Rollout accounting.** Task, thread and file are validated together
+   before `probe-home/` is touched: the rollout file must exist, its
+   basename must name the recorded thread, and thread id, real path
+   and basename must be unique across tasks. The new probe-home is
+   built in a staging sibling from exactly the valid mappings and
+   swapped in, and `rollout_selection` reports the valid count, every
+   affected task id by failure kind, and `sample_status`
+   (`complete` only when all ten mappings validate, else
+   `insufficient-sample`, mirrored in `insufficient_sample_tasks`), so
+   manifest and probe-home always agree.
+
 ## Metrics (per arm)
 
 Repo probe over the arm's selected rollouts (`HOME=<scratch

@@ -78,27 +78,44 @@ its record is recoverable by the next run's retry or revert. A
 pre-existing byte-identical unowned copy is left in place and
 unowned, so a full install+revert preserves it, and uninstall
 removes only a manifest entry matching its recorded digest exactly.
-Destinations are confined to `skills/`/`agents/`: manifest keys are
-validated and symlinked parents and symlink/special-file leaves are
-refused, never followed — including *any* `hooks.json` symlink,
-refused before stage 1 publishes, so it can never create or alias
-`AGENTS.md` or the installer's own records. Hook rollback reads the
-install-time record in `.braind-codex-hooks-state.json` (original
-presence, published digest, recorded commands), never the current
-checkout's snippet: cross-version revert restores the original
-absence, a user-replaced `hooks.json` is kept byte-for-byte, and
-reverting a stage that owns no recorded entries touches nothing.
-Hook entries are replaced/removed only on that recorded identity
-(first-ever merges fall back to the exact literal path identity
-under `clients/codex/hooks/scripts/`), and in place — removing a
-registration retains its empty group slot so foreign groups keep
-their trust indices, and an unavoidable in-group index shift names
-the affected foreign hook plus the `/hooks` re-review step; shell
-expressions (`$vars`, globs), wrappers and near-miss lookalikes are
-kept. `hooks.json` writes are atomic with mode preserved under a
-stable never-unlinked advisory lock (rollback state is read only
-after the lock is held; nothing is ever deleted by filename
-pattern), the first pre-hooks backup
+Stage 1 runs serialized under a stable never-unlinked home manifest
+lock from manifest load through settle/uninstall, so overlapping
+installs cannot lose each other's manifest entries. Destinations
+are confined to `skills/`/`agents/`: manifest keys are validated
+and symlinked parents and symlink/special-file leaves are refused,
+never followed — including *any* `hooks.json` or installer
+lock-path symlink, refused before stage 1 publishes (locks are
+opened without following symlinks and verified regular), so no
+path can ever create or alias `AGENTS.md` or the installer's own
+records. Hook rollback reads the install-time record in
+`.braind-codex-hooks-state.json` (original presence, published
+digest, recorded commands, installer-appended groups) — validated
+whole before any mutation, pending prior state included, with
+script/stage/event/literal-command consistency required — never
+the current checkout's snippet: cross-version revert restores the
+original absence, a user-replaced `hooks.json` is kept
+byte-for-byte, and reverting a stage that owns no recorded entries
+touches nothing. A v1 (`created_hooks_json`-only) record restores
+absence only for provably pristine shipped-legacy (07414d0) output;
+anything else is preserved with the legacy rollback limitation
+reported. An installer-created file that gains user-authored edits
+stops being installer-owned at the first observed divergence from
+its recorded digest (a reinstall never re-claims edited bytes), and
+reverting against an absent `hooks.json` retires that stage's
+record so a later user configuration is a new baseline with its
+own first backup. Hook entries are replaced/removed only on that
+recorded identity (first-ever merges fall back to the exact
+literal path identity under `clients/codex/hooks/scripts/`), and
+in place — removing a registration retains its empty group slot
+where a following foreign group needs its index, and removes or
+reuses an installer-appended trailing slot so install/revert
+cycles do not accumulate empty groups; an unavoidable in-group
+index shift names the affected foreign hook plus the `/hooks`
+re-review step; shell expressions (`$vars`, globs), wrappers and
+near-miss lookalikes are kept. `hooks.json` writes are atomic with
+mode preserved under a stable never-unlinked advisory lock
+(rollback state is read only after the lock is held; nothing is
+ever deleted by filename pattern), the first pre-hooks backup
 (`hooks.json.bak-braind-hooks`) is published atomically once and
 never overwritten — only when first modifying a pre-existing user
 configuration, never for an installer-created file — and reverting
@@ -117,12 +134,16 @@ different checkout path) requires `/hooks` re-review. Never use
 `--dangerously-bypass-hook-trust` for live use; it is for scratch
 probes only (the installer's own closing verify command runs it
 against a scratch `CODEX_HOME`, parses that run's rollout JSONL,
-and prints its sentinel only when a typed developer item
-(`content_item_kinds` carrying `hooks.additional_context`) carries
-the expected braind pointer payload — a probe codeword, a message
-merely mentioning the kind, an older rollout, or a model reply
-proves nothing; the matching negative control runs in a separate
-fresh scratch home with a fresh rollout).
+and prints its sentinel only when a top-level `response_item`
+carries a developer message payload whose
+`internal_chat_message_metadata_passthrough.content_item_kinds`
+names `hooks.additional_context` at an index whose corresponding
+`payload.content` text is the shipped braind pointer — braind
+strings elsewhere in a record, a tool-result embedding a copied
+hook record, a probe codeword, a message merely mentioning the
+kind, an older rollout, or a model reply proves nothing; the
+matching negative control runs in a separate fresh scratch home
+with a fresh rollout).
 
 ## Smoke check
 

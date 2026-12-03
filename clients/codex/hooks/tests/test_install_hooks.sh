@@ -60,6 +60,9 @@ case "${FAKE_FIRE:-0}" in
   1) printf '%s\n' "$BRAIND" > "$d/rollout.jsonl" ;;
   probe) printf '%s\n' '{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"probe codeword XYZZY only, no shipped pointer"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["hooks.additional_context"]}}}' > "$d/rollout.jsonl" ;;
   mention) printf '%s\n' '{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"I heard hooks.additional_context mentioned hooks.additional_context"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["output_text"]}}}' > "$d/rollout.jsonl" ;;
+  foreignmeta) printf '%s\n' '{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"foreign codeword XYZZY only"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["hooks.additional_context"],"unrelated":"mcp__brains__think registered MCP server named brains"}}}' > "$d/rollout.jsonl" ;;
+  toolcopy) printf '%s\n' '{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":{"copied":{"type":"message","role":"developer","content":[{"type":"input_text","text":"braind: this host has a registered MCP server named brains (tools surface as mcp__brains__think, mcp__brains__learn)"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["hooks.additional_context"]}}}}}' > "$d/rollout.jsonl" ;;
+  wrongslot) printf '%s\n' '{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"foreign codeword XYZZY only"},{"type":"input_text","text":"braind: this host has a registered MCP server named brains (tools surface as mcp__brains__think, mcp__brains__learn)"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["hooks.additional_context","input_text"]}}}' > "$d/rollout.jsonl" ;;
   *) printf '%s\n' '{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["input_text"]}}}' > "$d/rollout.jsonl" ;;
 esac
 echo ok
@@ -612,6 +615,141 @@ CODEX_HOME="$CHT10" bash "$INSTALL" --uninstall --stage 1 >/dev/null 2>&1
 grep -q "braind-agent" "$CODEX_DIR/README.md" && ! grep -qi "does not ship yet" "$CODEX_DIR/README.md"; check "t2-10 README names the shipped braind-agent (no stale not-yet wording)" $?
 bash "$INSTALL" --help >"$TMP/t10help.log" 2>&1
 grep -q "braind-agent" "$TMP/t10help.log" && ! grep -qi "none ship yet" "$TMP/t10help.log"; check "t2-10 installer help names the shipped braind-agent (no stale none-yet wording)" $?
+
+# ---------- b55f t3-1: reinstall must not claim user-authored edits ----------
+# (a) description-only edit to an installer-created file, then reinstall
+CHV1="$TMP/chv1"
+CODEX_HOME="$CHV1" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)); s["description"]="user description xyz"; json.dump(s,open(p,"w"),indent=2)' "$CHV1/hooks.json"
+CODEX_HOME="$CHV1" bash "$INSTALL" --hooks >"$TMP/v1a.log" 2>&1; check "t3-1 reinstall after description-only user edit exits 0" $?
+CODEX_HOME="$CHV1" bash "$INSTALL" --uninstall --stage 2 >"$TMP/v1b.log" 2>&1; check "t3-1 revert after that reinstall exits 0" $?
+[[ -f "$CHV1/hooks.json" ]]; check "t3-1 description-edited hooks.json NOT deleted on revert" $?
+[[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("description"))' "$CHV1/hooks.json" 2>/dev/null) == "user description xyz" && $(managed_count "$CHV1/hooks.json" braind-session-start.sh) == 0 ]]; check "t3-1 user description kept, managed entry removed" $?
+# (b) empty foreign matcher group added, then reinstall
+CHV1B="$TMP/chv1b"
+CODEX_HOME="$CHV1B" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)); s["hooks"]["Stop"]=[{"matcher":"user-stop","hooks":[]}]; json.dump(s,open(p,"w"),indent=2)' "$CHV1B/hooks.json"
+CODEX_HOME="$CHV1B" bash "$INSTALL" --hooks >/dev/null 2>&1
+CODEX_HOME="$CHV1B" bash "$INSTALL" --uninstall --stage 2 >"$TMP/v1c.log" 2>&1; check "t3-1 revert after reinstall absorbed an empty foreign group exits 0" $?
+[[ -f "$CHV1B/hooks.json" ]]; check "t3-1 hooks.json with empty foreign Stop group NOT deleted on revert" $?
+python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert s["hooks"]["Stop"]==[{"matcher":"user-stop","hooks":[]}], s' "$CHV1B/hooks.json" 2>/dev/null; check "t3-1 empty foreign matcher group kept byte-for-value" $?
+
+# ---------- b55f t3-2: stage 1 serialized from manifest load to settle ----------
+CHV2="$TMP/chv2"; mkdir -p "$CHV2"; : > "$CHV2/.braind-codex-manifest.lock"
+python3 -c 'import fcntl,sys,time; f=open(sys.argv[1],"a+"); fcntl.flock(f,fcntl.LOCK_EX); print("held",flush=True); time.sleep(4)' "$CHV2/.braind-codex-manifest.lock" >"$TMP/v2hold.log" 2>&1 &
+HOLDV2=$!
+for _ in $(seq 1 50); do grep -q held "$TMP/v2hold.log" && break; sleep 0.1; done
+CODEX_HOME="$CHV2" bash "$INSTALL" >"$TMP/v2a.log" 2>&1 &
+IPIDV2=$!
+sleep 1
+[[ ! -e "$CHV2/skills/learn/SKILL.md" && ! -e "$CHV2/.braind-codex-manifest.json" ]]; check "t3-2 stage1 install waits on the home manifest lock (nothing published while held)" $?
+wait $HOLDV2; wait $IPIDV2; IRCV2=$?
+[[ $IRCV2 -eq 0 && -f "$CHV2/skills/learn/SKILL.md" ]]; check "t3-2 stage1 install completes after the lock is released" $?
+CHV2B="$TMP/chv2b"
+CODEX_HOME="$CHV2B" bash "$INSTALL" >"$TMP/v2b1.log" 2>&1 & P2A=$!
+CODEX_HOME="$CHV2B" bash "$INSTALL" >"$TMP/v2b2.log" 2>&1 & P2B=$!
+wait $P2A; RCA=$?; wait $P2B; RCB=$?
+[[ $RCA -eq 0 && $RCB -eq 0 ]]; check "t3-2 two concurrent stage1 installs both exit 0" $?
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert len(d.get("files",{}))==10, sorted(d.get("files",{}))' "$CHV2B/.braind-codex-manifest.json" 2>/dev/null; check "t3-2 concurrent installs left a COMPLETE manifest (9 skills + agent, no lost entries)" $?
+CODEX_HOME="$CHV2B" bash "$INSTALL" --uninstall --stage 1 >"$TMP/v2c.log" 2>&1
+GONE=0; for s in $SKILLS; do [[ ! -e "$CHV2B/skills/$s/SKILL.md" ]] || GONE=1; done; [[ ! -e "$CHV2B/agents/braind-agent.toml" ]] || GONE=1
+check "t3-2 revert after concurrent installs removed every installed file" $GONE
+
+# ---------- b55f t3-3: lock paths never create through a symlink ----------
+CHV3="$TMP/chv3"; mkdir -p "$CHV3"
+ln -s "$CHV3/AGENTS.md" "$CHV3/hooks.json.braind-lock"
+CODEX_HOME="$CHV3" bash "$INSTALL" --hooks >"$TMP/v3a.log" 2>&1; [[ $? -ne 0 ]]; check "t3-3 dangling hook-lock symlink refused on install" $?
+[[ ! -e "$CHV3/AGENTS.md" ]]; check "t3-3 hook lock created NO AGENTS.md through the dangling symlink" $?
+[[ -L "$CHV3/hooks.json.braind-lock" ]]; check "t3-3 hook-lock symlink itself preserved" $?
+[[ ! -e "$CHV3/skills/learn/SKILL.md" ]]; check "t3-3 refusal happened BEFORE stage 1 published (combined install)" $?
+CHV3B="$TMP/chv3b"; mkdir -p "$CHV3B"; printf '{"hooks":{}}\n' > "$CHV3B/hooks.json"
+ln -s "$CHV3B/AGENTS.md" "$CHV3B/hooks.json.braind-lock"
+CODEX_HOME="$CHV3B" bash "$INSTALL" --uninstall --stage 2 >"$TMP/v3b.log" 2>&1; [[ $? -ne 0 ]]; check "t3-3 dangling hook-lock symlink refused on UNINSTALL too" $?
+[[ ! -e "$CHV3B/AGENTS.md" && $(cat "$CHV3B/hooks.json") == '{"hooks":{}}' ]]; check "t3-3 refused uninstall created no AGENTS.md and left hooks.json untouched" $?
+CHV3C="$TMP/chv3c"; mkdir -p "$CHV3C"
+ln -s "$CHV3C/AGENTS.md" "$CHV3C/.braind-codex-manifest.lock"
+CODEX_HOME="$CHV3C" bash "$INSTALL" >"$TMP/v3c.log" 2>&1; [[ $? -ne 0 ]]; check "t3-3 dangling stage1-lock symlink refused" $?
+[[ ! -e "$CHV3C/AGENTS.md" ]]; check "t3-3 stage1 lock created NO AGENTS.md through the dangling symlink" $?
+
+# ---------- b55f t3-4: ownership records validated whole ----------
+CHV4="$TMP/chv4"
+CODEX_HOME="$CHV4" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHV4" <<'PY'
+import json,os,sys
+home=sys.argv[1]; hj=os.path.join(home,"hooks.json"); sp=os.path.join(home,".braind-codex-hooks-state.json")
+s=json.load(open(hj)); s["hooks"]["Stop"]=[{"hooks":[{"type":"command","command":"/tools/foreign-stop.sh"}]}]; json.dump(s,open(hj,"w"),indent=2)
+st=json.load(open(sp)); st["installed"]=[{"script":"braind-session-start.sh","stage":"2","event":"Stop","command":"/tools/foreign-stop.sh"}]; json.dump(st,open(sp,"w"),indent=2)
+PY
+SUMV4=$(sha256sum "$CHV4/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHV4" bash "$INSTALL" --uninstall --stage 2 >"$TMP/v4a.log" 2>&1; [[ $? -ne 0 ]]; check "t3-4 record naming SessionStart script but a foreign Stop command is REFUSED" $?
+[[ $(sha256sum "$CHV4/hooks.json" | cut -d' ' -f1) == "$SUMV4" && $(has_cmd "$CHV4/hooks.json" "foreign-stop.sh") == yes ]]; check "t3-4 refusal left hooks.json untouched and the foreign hook in place" $?
+CHV4B="$TMP/chv4b"
+CODEX_HOME="$CHV4B" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHV4B" <<'PY'
+import copy,json,os,sys
+sp=os.path.join(sys.argv[1],".braind-codex-hooks-state.json"); st=json.load(open(sp))
+prior=copy.deepcopy(st); prior["installed"]=[{"script":"braind-session-start.sh","stage":"3","event":"Stop","command":"/tools/foreign-stop.sh"}]; prior["settled"]=True; prior["prior_state"]=None
+st["settled"]=False; st["prior_state"]=prior; json.dump(st,open(sp,"w"),indent=2)
+PY
+SUMV4B=$(sha256sum "$CHV4B/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHV4B" bash "$INSTALL" --uninstall --stage 2 >"$TMP/v4b.log" 2>&1; [[ $? -ne 0 ]]; check "t3-4 inconsistent record inside a pending prior_state is REFUSED" $?
+[[ $(sha256sum "$CHV4B/hooks.json" | cut -d' ' -f1) == "$SUMV4B" ]]; check "t3-4 pending-record refusal mutated nothing" $?
+
+# ---------- b55f t3-5: absent target retires the creation marker ----------
+CHV5="$TMP/chv5"
+CODEX_HOME="$CHV5" bash "$INSTALL" --hooks >/dev/null 2>&1
+rm "$CHV5/hooks.json"
+CODEX_HOME="$CHV5" bash "$INSTALL" --uninstall --stage 2 >"$TMP/v5a.log" 2>&1; check "t3-5 stage2 uninstall with hooks.json already absent exits 0" $?
+[[ ! -e "$CHV5/.braind-codex-hooks-state.json" ]]; check "t3-5 absent-target uninstall RETIRED the settled ownership record" $?
+printf '{"description":"new user config","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/new-user.sh"}]}]}}\n' > "$CHV5/hooks.json"
+SUMV5=$(sha256sum "$CHV5/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHV5" bash "$INSTALL" --hooks >"$TMP/v5b.log" 2>&1; check "t3-5 install over the later user configuration exits 0" $?
+[[ -f "$CHV5/hooks.json.bak-braind-hooks" && $(sha256sum "$CHV5/hooks.json.bak-braind-hooks" | cut -d' ' -f1) == "$SUMV5" ]]; check "t3-5 later user configuration got its first pre-hooks backup (stale marker did not suppress it)" $?
+
+# ---------- b55f t3-6: actual v1 (07414d0) cross-version rollback ----------
+mklegacy(){ # $1=home $2=description-mode(pristine|changed)
+  mkdir -p "$1"
+  python3 - "$1" "$CODEX_DIR" "$2" <<'PY'
+import json,os,shlex,sys
+home,root,mode=sys.argv[1:4]
+DESC="braind Codex hooks — install as $CODEX_HOME/hooks.json (or a trusted repo .codex/hooks.json); $BRAIND_REPO in the command names the braind checkout root and must be replaced with the shell-quoted absolute script path (checkout paths may contain spaces/$/quotes). This hooks.json is the ONE canonical form: Codex treats hooks.json and an inline [hooks] TOML table as equivalent, and having BOTH makes every hook fire twice (C1 probe, codex-cli 0.171.0) — never ship both. HOOK TRUST: non-managed hooks are silently SKIPPED until the user reviews and trusts the hook definition via /hooks; trust persists a per-hook hash of the definition (editing the script does not invalidate it, editing this definition does). Until that review this hook does not fire at all — NEVER use --dangerously-bypass-hook-trust for live use; it is for scratch probes only, and the live trust step is the user's own /hooks review. SessionStart additionalContext delivery verified against Codex 0.171.0 fired output (developer hooks.additional_context items in rollouts; salience 3/3 hook-only codewords in the C1 scratch probe — claim effectiveness only at that measured rate). No PreCompact/PostCompact hooks: Codex gives them no additionalContext channel. SessionStart sources startup and compact fired in scratch; resume is documented and handled identically to startup by the script, not fired-proven in scratch; compact gets a distinct re-injection pointer from the script."
+if mode=="changed": DESC="user changed this description"
+cmd=shlex.quote(os.path.join(root,"hooks","scripts","braind-session-start.sh"))
+doc={"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":cmd}]}]},"description":DESC}
+with open(os.path.join(home,"hooks.json"),"w") as f: json.dump(doc,f,indent=2); f.write("\n")
+with open(os.path.join(home,".braind-codex-hooks-state.json"),"w") as f: json.dump({"created_hooks_json":True},f); f.write("\n")
+PY
+}
+CHV6="$TMP/chv6"; mklegacy "$CHV6" pristine
+CODEX_HOME="$CHV6" bash "$INSTALL" --uninstall --stage 2 >"$TMP/v6a.log" 2>&1; check "t3-6 current revert of pristine 07414d0 v1 output exits 0" $?
+[[ ! -e "$CHV6/hooks.json" ]]; check "t3-6 pristine legacy v1 hooks.json removed (absence restored, actual v1 marker+bytes)" $?
+CHV6B="$TMP/chv6b"; mklegacy "$CHV6B" changed
+CODEX_HOME="$CHV6B" bash "$INSTALL" --uninstall --stage 2 >"$TMP/v6b.log" 2>&1; check "t3-6 current revert of non-pristine legacy output exits 0" $?
+[[ -f "$CHV6B/hooks.json" ]]; check "t3-6 non-pristine legacy hooks.json PRESERVED (ownership unprovable)" $?
+grep -qi "legacy" "$TMP/v6b.log" && grep -qi "preserved\|kept\|limitation" "$TMP/v6b.log"; check "t3-6 legacy rollback limitation explicitly reported" $?
+
+# ---------- b55f t3-7: stage2 cycles do not accumulate empty groups ----------
+grp_count(){ python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["hooks"]["SessionStart"]))' "$1"; }
+CHV7="$TMP/chv7"; mkdir -p "$CHV7"
+printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/foreign-cycle.sh"}]}]}}\n' > "$CHV7/hooks.json"
+CYC_OK=0
+for i in 1 2 3; do
+  CODEX_HOME="$CHV7" bash "$INSTALL" --hooks >/dev/null 2>&1 || CYC_OK=1
+  [[ $(grp_count "$CHV7/hooks.json") == 2 && $(grp_index "$CHV7/hooks.json" foreign-cycle.sh) == 0 && $(grp_index "$CHV7/hooks.json" braind-session-start.sh) == 1 ]] || CYC_OK=1
+  CODEX_HOME="$CHV7" bash "$INSTALL" --uninstall --stage 2 >/dev/null 2>&1 || CYC_OK=1
+  [[ $(grp_count "$CHV7/hooks.json") == 1 && $(grp_index "$CHV7/hooks.json" foreign-cycle.sh) == 0 ]] || CYC_OK=1
+done
+check "t3-7 repeated install/revert cycles keep 1 foreign group (no empty-group accumulation)" $CYC_OK
+
+# ---------- b55f t3-8: sentinel requires braind developer hook delivery ----------
+SENT_LINE=$(extract_sentinel "$TMP/s2.log")
+[[ "$SENT_LINE" == *response_item* && "$SENT_LINE" == *developer* && "$SENT_LINE" == *content_item_kinds* ]]; check "t3-8 printed verify keys on a developer response_item and its content_item_kinds" $?
+FAKE_SEED_OLD=0 FAKE_MKTEMP_FAIL=0 FAKE_FIRE=foreignmeta run_sentinel "$TMP/s2.log"
+[[ "$SENT_RC" != 0 ]]; check "t3-8 printed verify FAILS when braind strings sit only in unrelated metadata beside a codeword hook" $?
+FAKE_SEED_OLD=0 FAKE_MKTEMP_FAIL=0 FAKE_FIRE=toolcopy run_sentinel "$TMP/s2.log"
+[[ "$SENT_RC" != 0 ]]; check "t3-8 printed verify FAILS for a tool-result embedding a copied hook record" $?
+FAKE_SEED_OLD=0 FAKE_MKTEMP_FAIL=0 FAKE_FIRE=wrongslot run_sentinel "$TMP/s2.log"
+[[ "$SENT_RC" != 0 ]]; check "t3-8 printed verify FAILS when the pointer text is not the content item the hook kind names" $?
 
 # ---------- installer text invariants ----------
 grep -q "CODEX_HOME" "$INSTALL"; check "installer target is CODEX_HOME-overridable" $?

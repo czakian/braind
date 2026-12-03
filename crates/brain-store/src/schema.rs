@@ -12,7 +12,7 @@ use crate::error::{Result, StoreError};
 /// Bumped whenever the DDL changes. Pre-launch there is no migration:
 /// an owned partition behind this version is refused (SchemaBehind) and
 /// recreated, never silently reinterpreted.
-pub const STATE_SCHEMA_VERSION: i32 = 8;
+pub const STATE_SCHEMA_VERSION: i32 = 9;
 pub const CATALOG_SCHEMA_VERSION: i32 = 2;
 
 /// SQLite `application_id` magics: ownership markers checked read-only
@@ -62,6 +62,10 @@ const STATE_MIGRATIONS: &[Option<&str>] = &[
     // v7 → v8 (9605 turn-2 F1): the durable record that a live
     // version qualified for a bus emission while current.
     Some(PENDING_EMISSIONS_DDL),
+    // v8 → v9 (9605 turn-3 F3): per-event admission accounting —
+    // the rate windows charge when an event was ADMITTED to the
+    // log, never its (possibly long-delayed) source timestamp.
+    Some(ADMISSIONS_DDL),
 ];
 const CATALOG_MIGRATIONS: &[Option<&str>] = &[None];
 
@@ -275,6 +279,28 @@ CREATE TABLE main.pending_emissions (
   entity_id  TEXT NOT NULL,
   at         TEXT NOT NULL
 );
+"#;
+
+/// Admission accounting (state schema v9, 9605 turn-3 F3): every
+/// append stamps `admitted_at` — the admission clock the caller
+/// supplied (delivery time for the outbox publisher) — in the
+/// append transaction, next to the event's own `created_at`
+/// (its source timestamp, preserved verbatim for identity and
+/// dedupe). The E4 rate windows count `admitted_at`, so a target
+/// that recovers and drains a long-delayed backlog is charged
+/// for the drain as it happens and can never blow through both
+/// caps in one minute on stale timestamps; a duplicate retry
+/// writes no row and consumes no budget. Pre-v9 rows carry NULL
+/// and count by `created_at` (their admission time was never
+/// recorded — the only honest reading left). The archive sweep
+/// carries the stamp over verbatim, so sweeping never refunds
+/// budget. One text serves fresh init and the v8→v9 step, like
+/// `BUS_DDL`; `main`-qualified for the same TEMP-shadow reason.
+/// It is deliberately NOT folded into `BUS_DDL`: a v3 database
+/// walking every step must meet each object exactly once.
+const ADMISSIONS_DDL: &str = r#"
+ALTER TABLE main.bus_events ADD COLUMN admitted_at TEXT;
+ALTER TABLE main.bus_events_archive ADD COLUMN admitted_at TEXT;
 "#;
 
 /// Per-brain state.sqlite: the exact plane plus derived indexes.
@@ -501,6 +527,7 @@ const STATE_SPEC: DbSpec = DbSpec {
         DOCKET_DDL,
         PINS_DDL,
         PENDING_EMISSIONS_DDL,
+        ADMISSIONS_DDL,
     ],
     migrations: STATE_MIGRATIONS,
     supported: STATE_SCHEMA_VERSION,

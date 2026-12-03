@@ -1721,7 +1721,11 @@ mod tests {
         publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
             .await
             .unwrap();
-        assert_eq!(p.bus().outbox_backlog().unwrap().0, 0, "insert aborted");
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap().0,
+            1,
+            "insert aborted, but the durable obligation counts as owed (9605 turn-3 F2)"
+        );
         assert_eq!(
             p.pending_writes().unwrap().len(),
             1,
@@ -1769,7 +1773,11 @@ mod tests {
         publish(&p, &k, record("e2", "w1", "a"), vec![chunk("e2", "w1", 0)])
             .await
             .unwrap();
-        assert_eq!(p.bus().outbox_backlog().unwrap().0, 0, "inserts aborted");
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap().0,
+            2,
+            "inserts aborted, but both obligations count as owed (9605 turn-3 F2)"
+        );
         assert_eq!(p.pending_writes().unwrap().len(), 2);
         kill(false);
         // Supersede BOTH before any heal runs: e1 by a relearn,
@@ -1784,15 +1792,15 @@ mod tests {
         publish(&p, &k, tomb, vec![]).await.unwrap();
         assert_eq!(
             p.bus().outbox_backlog().unwrap().0,
-            1,
-            "only v2's own emit has landed so far"
+            3,
+            "v2's landed emit plus the two superseded versions' obligations"
         );
         heal(&p, &k).await.unwrap();
         heal(&p, &k).await.unwrap();
         let rows = p.bus().drain_outbox(10).unwrap();
         let mut ids: Vec<&str> = rows.iter().map(|r| r.source_event_id.as_str()).collect();
         ids.sort_unstable();
-        let mut want = vec![
+        let mut want = [
             source_event_id_for_version("v1"),
             source_event_id_for_version("v2"),
             source_event_id_for_version("w1"),
@@ -1807,6 +1815,130 @@ mod tests {
             p.pending_writes().unwrap().is_empty(),
             "every intent clears once its emit lands"
         );
+    }
+
+    // (9605 turn-3 F1a) failure to RECORD the qualification — the
+    // pending_emissions INSERT itself faults — must be just as
+    // recoverable as failure to enqueue: the version's write
+    // intent (recorded before its records append, cleared only
+    // when the emit lands) is itself durable proof the tagged
+    // publish qualified, so a superseding revision landing before
+    // heal cannot erase the superseded version's completion.
+    #[tokio::test]
+    async fn failed_obligation_insert_then_supersession_still_emits_both() {
+        use crate::bus::source_event_id_for_version;
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        {
+            let conn = p.conn();
+            conn.execute_batch(
+                "CREATE TRIGGER kill_obligation BEFORE INSERT ON pending_emissions \
+                 BEGIN SELECT RAISE(ABORT, 'obligation fault'); END;",
+            )
+            .unwrap();
+        }
+        publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+        assert_eq!(p.pending_writes().unwrap().len(), 1, "the intent survives");
+        assert_eq!(
+            p.bus().drain_outbox(10).unwrap().len(),
+            0,
+            "nothing was enqueued"
+        );
+        {
+            let conn = p.conn();
+            conn.execute_batch("DROP TRIGGER kill_obligation;").unwrap();
+        }
+        // Supersede v1 before any heal runs.
+        publish(&p, &k, record("e1", "v2", "b"), vec![chunk("e1", "v2", 0)])
+            .await
+            .unwrap();
+        heal(&p, &k).await.unwrap();
+        heal(&p, &k).await.unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        let mut ids: Vec<&str> = rows.iter().map(|r| r.source_event_id.as_str()).collect();
+        ids.sort_unstable();
+        let mut want = [
+            source_event_id_for_version("v1"),
+            source_event_id_for_version("v2"),
+        ];
+        want.sort();
+        assert_eq!(
+            ids,
+            want.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            "one completion per qualifying version: {rows:?}"
+        );
+        assert!(p.pending_writes().unwrap().is_empty());
+    }
+
+    // (9605 turn-3 F1b) a genuine v7 partition: v1's outbox insert
+    // failed before the v8 obligation table existed, v2 superseded
+    // it, and the upgrade creates pending_emissions EMPTY. Heal —
+    // the upgrade recovery — reconciles the outstanding intent
+    // against the authoritative version metadata (v1's own record
+    // topics) and still emits its completion exactly once.
+    #[tokio::test]
+    async fn v7_pending_intent_reconciles_after_upgrade() {
+        use crate::bus::source_event_id_for_version;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b");
+        let (p, k) = setup(&path).await;
+        {
+            let conn = p.conn();
+            conn.execute_batch(
+                "CREATE TRIGGER e3_kill_outbox BEFORE INSERT ON bus_outbox \
+                 BEGIN SELECT RAISE(ABORT, 'outbox insert fault'); END;",
+            )
+            .unwrap();
+        }
+        publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+        {
+            let conn = p.conn();
+            conn.execute_batch("DROP TRIGGER e3_kill_outbox;").unwrap();
+        }
+        publish(&p, &k, record("e1", "v2", "b"), vec![chunk("e1", "v2", 0)])
+            .await
+            .unwrap();
+        assert_eq!(p.pending_writes().unwrap().len(), 1, "v1's intent is owed");
+        drop(k);
+        drop(p);
+        // Rewind state.sqlite to the genuine v7 shape: no
+        // pending_emissions table, no v9 admission columns,
+        // stamped owned at v7.
+        let raw = rusqlite::Connection::open(path.join(crate::partition::STATE_DB)).unwrap();
+        raw.execute_batch(
+            "DROP TABLE pending_emissions; \
+             ALTER TABLE bus_events DROP COLUMN admitted_at; \
+             ALTER TABLE bus_events_archive DROP COLUMN admitted_at; \
+             UPDATE manifest SET value = '7' WHERE key = 'schema_version'; \
+             PRAGMA user_version = 7;",
+        )
+        .unwrap();
+        drop(raw);
+        // Reopen (the upgrade runs) and heal: v1's completion survives.
+        let p = Partition::open(&path).unwrap();
+        let k = Knowledge::open_or_create(&p.lance_dir(), DIM)
+            .await
+            .unwrap();
+        heal(&p, &k).await.unwrap();
+        heal(&p, &k).await.unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        let mut ids: Vec<&str> = rows.iter().map(|r| r.source_event_id.as_str()).collect();
+        ids.sort_unstable();
+        let mut want = [
+            source_event_id_for_version("v1"),
+            source_event_id_for_version("v2"),
+        ];
+        want.sort();
+        assert_eq!(
+            ids,
+            want.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            "the upgraded partition still owes v1 exactly once: {rows:?}"
+        );
+        assert!(p.pending_writes().unwrap().is_empty());
     }
 
     // (9605 turn-2, unbounded metadata) a tagged publish carrying

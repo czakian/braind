@@ -1956,6 +1956,19 @@ impl Partition {
     /// superseded it replays that obligation by version id —
     /// `is_current` alone would silently erase the completion the
     /// superseded learn is still owed.
+    ///
+    /// The obligation row is not the only durable proof (9605
+    /// turn-3 F1): the version's `pending_writes` intent is
+    /// recorded BEFORE its records append and cleared only when
+    /// the emit lands, so a tagged version reached through heal
+    /// (which supplies `meta` from the authoritative records
+    /// table) qualifies on its surviving intent alone. That
+    /// reconciles the two states where no obligation row can
+    /// exist: a v7 partition whose outbox insert failed before
+    /// the v8 table existed (the upgrade creates it empty), and a
+    /// v8 publish whose obligation INSERT itself faulted — in both
+    /// the intent survives, and heal emits against the version's
+    /// OWN recorded topics, never against whoever is current now.
     fn emit_publish_tx(
         &self,
         tx: &Connection,
@@ -1979,6 +1992,11 @@ impl Partition {
             params![meta.version_id],
             |r| r.get(0),
         )?;
+        let has_intent: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_writes WHERE version_id = ?1)",
+            params![meta.version_id],
+            |r| r.get(0),
+        )?;
         let is_current: bool = tx
             .query_row(
                 "SELECT current_version_id = ?2 FROM shadow WHERE entity_id = ?1",
@@ -1987,7 +2005,7 @@ impl Partition {
             )
             .optional()?
             .unwrap_or(false);
-        if !is_current && !obligated {
+        if !is_current && !obligated && !has_intent {
             return Ok(());
         }
         let now = Utc::now().to_rfc3339();
@@ -2908,10 +2926,14 @@ mod tests {
         m.topics = vec!["test/topic".to_string()];
         p.begin_pending("v1", "e1").unwrap();
         p.finish_publish(&m, 1).unwrap();
+        assert!(
+            p.bus().drain_outbox(10).unwrap().is_empty(),
+            "no emit to a guessed (manifest) brain"
+        );
         assert_eq!(
             p.bus().outbox_backlog().unwrap().0,
-            0,
-            "no emit to a guessed (manifest) brain"
+            1,
+            "the deferred obligation still counts as owed (9605 turn-3 F2)"
         );
         assert_eq!(
             p.pending_writes().unwrap().len(),

@@ -1255,7 +1255,11 @@ pub struct BusCloseout {
     /// partition's own log (live + archive) with no `presented` ack
     /// from any agent.
     pub unacked_blocking_events: usize,
-    /// `bus_outbox` rows not yet stamped published.
+    /// Logical events not yet published: `bus_outbox` rows not yet
+    /// stamped published, plus durable `pending_emissions`
+    /// obligations whose outbox row has not landed (9605 turn-3 F2,
+    /// via [`Bus::outbox_backlog`]) — either kind is unresolved
+    /// bundle-local work a closeout must not delete over.
     pub unpublished_outbox: usize,
     /// The log's head seq at probe time (0 when empty).
     pub head_seq: i64,
@@ -1392,18 +1396,40 @@ fn raw_encoded_len(body: &str, data: &serde_json::Value) -> usize {
     }
 }
 
+/// The reference/identity keys bounding must never damage (9605
+/// turn-3 F4): the complete typed source references and the
+/// writer identity ride verbatim (the actor stamp is bounded
+/// FIELD-WISE inside [`bound_actor_value`], before it is ever
+/// serialized) — generic string shrinking applies only to keys
+/// outside this set, so a valid brain name longer than the old
+/// 256-char cut keeps its item suffix and the actor stamp stays
+/// parseable JSON the publisher can lift the agent_id from.
+const OUTBOX_REQUIRED_DATA_KEYS: &[&str] = &[
+    "transition",
+    "item_ref",
+    "item_id",
+    "record_ref",
+    "entity_id",
+    "version_id",
+    "rev",
+    "actor",
+    "agent_id",
+    "title",
+];
+
 /// Bound `data` so the encoded target body fits [`EVENT_BODY_MAX`]
 /// whenever `body` alone does (9605 turn-2): generated completion
 /// bodies must never depend on unbounded accepted source data (an
 /// unrestricted registration label in the actor stamp, a thousand
 /// topics). Data that already fits rides BYTE-IDENTICAL. Oversized
 /// data sheds, in order: the routing-topics copy (the tags carry
-/// them), actor label bulk (the stamp shrinks to its identity
-/// fields — host/user/session/agent_id; the full stamp stays in
-/// `item_events`, reachable through `item_ref`), over-long title
-/// and string values; then, only if still oversized, every key
-/// outside the required reference/identity set; the last resort is
-/// no footer at all (the body itself already spells the refs).
+/// them), actor bulk (the stamp shrinks field-wise to bounded
+/// identity scalars plus the complete agent_id; the full stamp
+/// stays in `item_events`, reachable through `item_ref`), and an
+/// over-long title; then generic shrinking of every NON-required
+/// value; then, only if still oversized, every key outside the
+/// required reference/identity set; the last resort is no footer
+/// at all (the body itself already spells the refs).
 /// Deterministic in (body, data), so a healed or re-drained emit
 /// re-derives the identical row.
 fn bound_outbox_data(body: &str, data: &serde_json::Value) -> serde_json::Value {
@@ -1424,26 +1450,31 @@ fn bound_outbox_data(body: &str, data: &serde_json::Value) -> serde_json::Value 
     if raw_encoded_len(body, &bounded) <= EVENT_BODY_MAX {
         return bounded;
     }
-    let bounded = shrink_json(&bounded);
+    // Generic shrink reaches only optional metadata: required
+    // references and the (already field-bounded) actor stamp are
+    // never cut mid-value.
+    let bounded = match &bounded {
+        serde_json::Value::Object(obj) => serde_json::Value::Object(
+            obj.iter()
+                .map(|(k, v)| {
+                    let v = if OUTBOX_REQUIRED_DATA_KEYS.contains(&k.as_str()) {
+                        v.clone()
+                    } else {
+                        shrink_json(v)
+                    };
+                    (k.clone(), v)
+                })
+                .collect(),
+        ),
+        other => shrink_json(other),
+    };
     if raw_encoded_len(body, &bounded) <= EVENT_BODY_MAX {
         return bounded;
     }
     if let Some(obj) = bounded.as_object() {
-        const REQUIRED: &[&str] = &[
-            "transition",
-            "item_ref",
-            "item_id",
-            "record_ref",
-            "entity_id",
-            "version_id",
-            "rev",
-            "actor",
-            "agent_id",
-            "title",
-        ];
         let kept: serde_json::Map<String, serde_json::Value> = obj
             .iter()
-            .filter(|(k, _)| REQUIRED.contains(&k.as_str()))
+            .filter(|(k, _)| OUTBOX_REQUIRED_DATA_KEYS.contains(&k.as_str()))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let kept = serde_json::Value::Object(kept);
@@ -1458,8 +1489,14 @@ fn bound_outbox_data(body: &str, data: &serde_json::Value) -> serde_json::Value 
 /// origin-JSON stamp, the origin scalars and the agent's
 /// `agent_id` — every free-text registration label (harness,
 /// model, persona, …) is provenance bulk that stays in the source
-/// `item_events` row. A non-JSON actor is a 200-char preview, the
-/// same bound item titles already ride.
+/// `item_events` row. The scalars themselves are bounded HERE,
+/// field-wise, before the stamp is re-serialized (9605 turn-3
+/// F4): the registry accepts any nonempty session id, so the
+/// identity fields can be arbitrarily long on their own — each
+/// rides as at most a 256-char preview (the full stamp stays in
+/// `item_events`), while the registered `agent_id` the publisher
+/// lifts onto the envelope rides COMPLETE. A non-JSON actor is a
+/// 200-char preview, the same bound item titles already ride.
 fn bound_actor_value(actor: &serde_json::Value) -> serde_json::Value {
     let stamp = match actor {
         serde_json::Value::String(s) => match serde_json::from_str::<serde_json::Value>(s) {
@@ -1475,10 +1512,16 @@ fn bound_actor_value(actor: &serde_json::Value) -> serde_json::Value {
         return actor.clone();
     };
     let scalar = |v: &serde_json::Value| !v.is_array() && !v.is_object();
+    let bounded_scalar = |v: &serde_json::Value| match v {
+        serde_json::Value::String(s) => {
+            serde_json::json!(s.chars().take(256).collect::<String>())
+        }
+        other => other.clone(),
+    };
     let mut kept = serde_json::Map::new();
     for key in ["host", "user", "session", "actor"] {
         if let Some(v) = stamp.get(key).filter(|v| scalar(v)) {
-            kept.insert(key.into(), v.clone());
+            kept.insert(key.into(), bounded_scalar(v));
         }
     }
     if let Some(agent_id) = stamp
@@ -1829,17 +1872,24 @@ impl Bus<'_> {
     }
 
     /// [`Bus::append`] under explicit caps and a caller-supplied clock
-    /// (E4): `now` timestamps the event when it carries none and
-    /// anchors the rate windows, so tests inject time instead of
-    /// sleeping. The rate check runs INSIDE the append transaction,
-    /// after idempotency resolves (a duplicate re-append returns the
-    /// original even at capacity — a crash retry is not new traffic)
-    /// and counts stored `created_at`s, live and archived together:
-    /// more than `caps.burst` events in the last 60 seconds, or more
-    /// than `caps.rate_per_min` sustained over the last 10 minutes,
-    /// refuses with [`StoreError::BusRateLimited`] and writes nothing.
-    /// Ledger/knowledge writes never pass through here, so a refusal
-    /// can only ever stop new bus traffic.
+    /// (E4): `now` timestamps the event when it carries none, anchors
+    /// the rate windows, and is STORED as the row's `admitted_at`
+    /// (9605 turn-3 F3), so tests inject time instead of sleeping.
+    /// The rate check runs INSIDE the append transaction, after
+    /// idempotency resolves (a duplicate re-append returns the
+    /// original even at capacity — a crash retry is not new traffic
+    /// and consumes no budget) and counts stored admission times,
+    /// live and archived together: more than `caps.burst` events in
+    /// the last 60 seconds, or more than `caps.rate_per_min`
+    /// sustained over the last 10 minutes, refuses with
+    /// [`StoreError::BusRateLimited`] and writes nothing. Counting
+    /// ADMISSION time (pre-v9 rows, which recorded none, count by
+    /// `created_at`) is what charges a delayed delivery to the
+    /// window it is delivered in: the event keeps its source
+    /// `created_at` and dedupe identity, but a recovered target
+    /// draining hours of backlog cannot spend hours of budget in
+    /// one minute. Ledger/knowledge writes never pass through here,
+    /// so a refusal can only ever stop new bus traffic.
     pub fn append_with_caps(
         &self,
         new: &NewEvent,
@@ -1972,15 +2022,20 @@ impl Bus<'_> {
         // counts cannot race a concurrent append): stored timestamps
         // are all normalized UTC RFC 3339, so window bounds compare as
         // text. Live and archive count together — sweeping must never
-        // hand back ingest budget. The new event would land at the
-        // `created_at` resolved above; the windows end at `now`.
+        // hand back ingest budget. The counted instant is the row's
+        // ADMISSION time (9605 turn-3 F3): `admitted_at` as stamped
+        // in its own append transaction, falling back to `created_at`
+        // only for pre-v9 rows that never recorded one. The windows
+        // end at `now`, the same clock this append is stamped with.
         {
             let in_window = |since: DateTime<Utc>| -> Result<i64> {
                 Ok(tx.query_row(
                     "SELECT (SELECT COUNT(*) FROM bus_events \
-                             WHERE created_at > ?1 AND created_at <= ?2) \
+                             WHERE COALESCE(admitted_at, created_at) > ?1 \
+                               AND COALESCE(admitted_at, created_at) <= ?2) \
                           + (SELECT COUNT(*) FROM bus_events_archive \
-                             WHERE created_at > ?1 AND created_at <= ?2)",
+                             WHERE COALESCE(admitted_at, created_at) > ?1 \
+                               AND COALESCE(admitted_at, created_at) <= ?2)",
                     params![since.to_rfc3339(), now.to_rfc3339()],
                     |r| r.get(0),
                 )?)
@@ -1999,8 +2054,8 @@ impl Bus<'_> {
         }
         tx.execute(
             "INSERT INTO bus_events (event_id, source_event_id, class, agent_id, \
-             recipient_agent_id, item_id, reply_to, body, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             recipient_agent_id, item_id, reply_to, body, created_at, admitted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 event_id,
                 new.source_event_id,
@@ -2011,6 +2066,7 @@ impl Bus<'_> {
                 reply_to,
                 new.body,
                 created_at,
+                now.to_rfc3339(),
             ],
         )?;
         // M2 publish-link: a NEW blocker (not a threaded reply — a
@@ -2099,9 +2155,9 @@ impl Bus<'_> {
         let moved = tx.execute(
             "INSERT INTO bus_events_archive \
              (seq, event_id, source_event_id, class, agent_id, recipient_agent_id, \
-              item_id, reply_to, body, created_at, archived_at) \
+              item_id, reply_to, body, created_at, archived_at, admitted_at) \
              SELECT seq, event_id, source_event_id, class, agent_id, recipient_agent_id, \
-                    item_id, reply_to, body, created_at, ?2 \
+                    item_id, reply_to, body, created_at, ?2, admitted_at \
              FROM bus_events \
              WHERE created_at < ?1 \
                 OR seq IN (SELECT seq FROM bus_events ORDER BY seq DESC \
@@ -2543,15 +2599,45 @@ impl Bus<'_> {
     /// The unpublished backlog, for the publisher's loud report:
     /// `(count, oldest created_at)`. Rows are never dropped for
     /// being unpublishable — this is how they stay counted.
+    ///
+    /// The count is in LOGICAL events still owed (9605 turn-3 F2):
+    /// unpublished `bus_outbox` rows PLUS durable
+    /// `pending_emissions` obligations whose outbox row has not
+    /// landed yet (a qualified knowledge emission whose insert
+    /// faulted). An obligation whose row exists under its
+    /// deterministic `ULID(version_id)` is that row's count, never
+    /// a second one. The D3 closeout probe reads this same count,
+    /// so a bundle can never delete the only durable evidence of
+    /// a completion it still owes.
     pub fn outbox_backlog(&self) -> Result<(usize, Option<String>)> {
         let conn = self.p.conn();
-        let (count, oldest): (i64, Option<String>) = conn.query_row(
+        let (count, mut oldest): (i64, Option<String>) = conn.query_row(
             "SELECT COUNT(*), MIN(created_at) FROM bus_outbox \
              WHERE published_event_id IS NULL",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok((count as usize, oldest))
+        let mut count = count as usize;
+        let obligations: Vec<(String, String)> = {
+            let mut stmt =
+                conn.prepare("SELECT version_id, at FROM pending_emissions ORDER BY at")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.map(|r| Ok(r?)).collect::<Result<Vec<_>>>()?
+        };
+        for (version_id, at) in obligations {
+            let owed: bool = conn.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM bus_outbox WHERE source_event_id = ?1)",
+                params![source_event_id_for_version(&version_id)],
+                |r| r.get(0),
+            )?;
+            if owed {
+                count += 1;
+                if oldest.as_deref().is_none_or(|cur| at.as_str() < cur) {
+                    oldest = Some(at);
+                }
+            }
+        }
+        Ok((count, oldest))
     }
 }
 
@@ -2888,7 +2974,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, schema::STATE_SCHEMA_VERSION);
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         // The manifest self-description migrates in the same transaction:
         // fresh and upgraded partitions answer schema version alike.
         let manifest_version: String = p
@@ -2899,7 +2985,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(manifest_version, "8");
+        assert_eq!(manifest_version, "9");
         assert_eq!(p.ledger().get(item.id).unwrap().item.title, "survives");
         assert_eq!(p.bus().count().unwrap(), 0);
         assert_eq!(p.bus().head_seq().unwrap(), 0);
@@ -5961,6 +6047,66 @@ mod tests {
         assert!(p.bus().drain_outbox(10).unwrap().is_empty());
     }
 
+    // (9605 turn-3 F2) a qualified emission whose outbox insert has
+    // not landed yet is still owed work: the backlog count, the
+    // oldest age, and the D3 closeout probe must all see the
+    // durable `pending_emissions` obligation — a bundle must never
+    // close over (and delete) the only evidence of a completion it
+    // still owes. Each logical event counts ONCE: an obligation
+    // whose outbox row has landed is that row's count, not a second.
+    #[test]
+    fn pending_emission_obligation_counts_in_backlog_and_closeout() {
+        let (_d, p) = partition();
+        let at = "2026-01-01T00:00:00+00:00";
+        {
+            let conn = p.conn();
+            conn.execute(
+                "INSERT INTO pending_emissions (version_id, entity_id, at) \
+                 VALUES ('v1', 'e1', ?1)",
+                params![at],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap(),
+            (1, Some(at.to_string())),
+            "the owed emission is unpublished bundle-local work"
+        );
+        let probe = p.bus().closeout_probe().unwrap();
+        assert_eq!(probe.unpublished_outbox, 1, "{probe:?}");
+        assert!(probe.blocks(), "closeout must refuse: {probe:?}");
+
+        // The obligation's own outbox row lands (heal inserts it
+        // under ULID(version) and clears the obligation in the same
+        // transaction; simulate the row landing first): still one
+        // logical event owed, never two.
+        let sid = source_event_id_for_version("v1");
+        {
+            let conn = p.conn();
+            conn.execute(
+                "INSERT INTO bus_outbox \
+                 (source_event_id, target_brain, class, payload_json, created_at) \
+                 VALUES (?1, 'space', 'completion', '{}', ?2)",
+                params![sid, at],
+            )
+            .unwrap();
+        }
+        assert_eq!(p.bus().outbox_backlog().unwrap().0, 1, "counted once");
+
+        // Heal + drain complete: obligation cleared, row published.
+        {
+            let conn = p.conn();
+            conn.execute("DELETE FROM pending_emissions WHERE version_id = 'v1'", [])
+                .unwrap();
+        }
+        assert!(p.bus().mark_published(&sid, E1).unwrap());
+        assert_eq!(p.bus().outbox_backlog().unwrap(), (0, None));
+        assert!(
+            !p.bus().closeout_probe().unwrap().blocks(),
+            "nothing owed, closeout may proceed"
+        );
+    }
+
     // (E3-c) a rolled-back update (CAS failure) leaves NO outbox row;
     // an emit rides only a REAL status transition, never a same-status
     // rewrite.
@@ -6190,6 +6336,88 @@ mod tests {
             bounded_actor["agent"].get("persona").is_none(),
             "label bulk is dropped, reachable via the item instead: {bounded_actor}"
         );
+    }
+
+    // (9605 turn-3 F4) bounding must preserve COMPLETE typed
+    // references and the registered writer even when an ACCEPTED
+    // session id alone busts the body cap: oversized fields inside
+    // the actor object shrink BEFORE the stamp is serialized (so
+    // the stamp stays parseable JSON and the envelope agent_id
+    // extraction works), and the generic shrink never cuts a
+    // required reference — a valid brain name can exceed the old
+    // 256-char cut and lose its item suffix.
+    #[test]
+    fn oversized_session_and_long_refs_survive_bounding() {
+        let agent_id = "01M8E3000000000000000AGENT";
+        let actor = serde_json::json!({
+            "host": "h", "user": "u", "session": "s".repeat(70_000), "actor": "agent",
+            "agent": { "agent_id": agent_id }
+        })
+        .to_string();
+        let long_brain: String = (0..5)
+            .map(|i| format!("seg{i}-{}", "x".repeat(56)))
+            .collect::<Vec<_>>()
+            .join("/");
+        assert!(
+            BrainName::parse(&long_brain).is_ok() && long_brain.len() > 256,
+            "a valid five-segment name past the old cut: {} chars",
+            long_brain.len()
+        );
+        let item_ref = format!("{long_brain}:items:7");
+        let record_ref = format!("{long_brain}:01M8E300000000000000ENTITY");
+        let data = serde_json::json!({
+            "transition": "status_done", "actor": actor.clone(), "title": "t",
+            "item_ref": item_ref, "record_ref": record_ref,
+            "note": "n".repeat(70_000)
+        });
+        let encoded = encode_outbox_body("plan item done", &data);
+        assert!(encoded.len() <= EVENT_BODY_MAX, "{}", encoded.len());
+        let bounded = parse_outbox_data(&encoded).expect("bounded footer decodes");
+        assert_eq!(
+            bounded["item_ref"], item_ref,
+            "the complete source reference survives bounding"
+        );
+        assert_eq!(bounded["record_ref"], record_ref);
+        let stamp: serde_json::Value = serde_json::from_str(
+            bounded["actor"]
+                .as_str()
+                .expect("actor rides as its stamp string"),
+        )
+        .expect("the bounded actor stamp stays valid JSON");
+        assert_eq!(
+            stamp["agent"]["agent_id"], agent_id,
+            "the registered writer survives bounding"
+        );
+
+        // The same stamp through the stored-payload path: the ledger
+        // write lands, the emit queues, and the payload the
+        // publisher parses for the envelope agent_id is intact.
+        let (_d, p) = partition();
+        let mut e = emit(S1, "space");
+        e.data = serde_json::json!({
+            "transition": "delegation_created", "actor": actor, "title": "t"
+        });
+        p.ledger()
+            .add(
+                &NewItem {
+                    item_type: "delegation".into(),
+                    title: "hand off the thing".into(),
+                    emit: Some(e),
+                    ..Default::default()
+                },
+                &actor,
+            )
+            .expect("a long accepted session must not refuse the source write");
+        let rows = p.bus().drain_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1, "the emit queued with the write");
+        let payload: serde_json::Value = serde_json::from_str(&rows[0].payload_json).unwrap();
+        let stamp: serde_json::Value = serde_json::from_str(
+            payload["data"]["actor"]
+                .as_str()
+                .expect("actor rides as its stamp string"),
+        )
+        .expect("the stored actor stamp stays valid JSON");
+        assert_eq!(stamp["agent"]["agent_id"], agent_id);
     }
 
     // (9605 turn-2 F3) the footer marker inside the DATA itself (a
@@ -6447,6 +6675,66 @@ mod tests {
             .append_with_caps(&NewEvent::new(e4_id(1), EventClass::Chat, "dup"), &caps, t0)
             .unwrap();
         assert_eq!(again.event_id, e4_id(1));
+    }
+
+    // (9605 turn-3 F3) delayed deliveries are charged to the
+    // ADMISSION window, never their source timestamp: two events
+    // carrying a two-hour-old `created_at` under burst=1 (the
+    // publisher's shape — source time on the event, delivery time
+    // as the admission clock). The first publishes, keeping its
+    // source time and dedupe key; the second is refused inside the
+    // same admission minute; a duplicate retry of the first
+    // consumes no budget; sweeping the first into the archive
+    // hands no budget back; the second lands once the window slides.
+    #[test]
+    fn delayed_deliveries_consume_admission_budget() {
+        let caps = BusCaps {
+            burst: 1,
+            rate_per_min: 1_000_000,
+            ..Default::default()
+        };
+        let (_d, p) = partition();
+        let now = e4_t0();
+        let old = (now - chrono::Duration::hours(2)).to_rfc3339();
+        let mut first = NewEvent::new(e4_id(41), EventClass::Completion, "old one");
+        first.created_at = Some(old.clone());
+        first.source_event_id = Some(e4_id(41));
+        let stored = p.bus().append_with_caps(&first, &caps, now).unwrap();
+        assert_eq!(stored.created_at, old, "the source timestamp is preserved");
+
+        // A duplicate retry returns the original and consumes nothing.
+        let again = p.bus().append_with_caps(&first, &caps, now).unwrap();
+        assert_eq!(again.event_id, stored.event_id);
+        assert_eq!(p.bus().count().unwrap(), 1);
+
+        let mut second = NewEvent::new(e4_id(42), EventClass::Completion, "old two");
+        second.created_at = Some(old.clone());
+        second.source_event_id = Some(e4_id(42));
+        let err = p.bus().append_with_caps(&second, &caps, now).unwrap_err();
+        assert!(
+            matches!(err, StoreError::BusRateLimited { .. }),
+            "the first delayed delivery consumed the burst budget: {err}"
+        );
+        assert_eq!(p.bus().count().unwrap(), 1, "the refusal wrote nothing");
+
+        // Archiving the admitted event must not refund its budget.
+        let sweep_caps = BusCaps {
+            live_days: 0,
+            ..caps
+        };
+        assert_eq!(p.bus().archive_sweep(now, &sweep_caps).unwrap(), 1);
+        let err = p.bus().append_with_caps(&second, &caps, now).unwrap_err();
+        assert!(
+            matches!(err, StoreError::BusRateLimited { .. }),
+            "the sweep hands no admission budget back: {err}"
+        );
+
+        // Once the admission window slides, the queued delivery lands.
+        let landed = p
+            .bus()
+            .append_with_caps(&second, &caps, now + chrono::Duration::seconds(61))
+            .unwrap();
+        assert_eq!(landed.created_at, old, "still its source timestamp");
     }
 
     // (b) sweep at the frozen window: 100k+5 events plus one 91-day-old

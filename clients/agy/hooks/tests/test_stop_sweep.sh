@@ -3272,6 +3272,23 @@ expect_allow "7778 t6 F1: text-mode replay of the no-receipt transcript allows"
 # different transcript instance and still sweep.
 run_hook "$(printf '%s' "$P_T6F1" | jq -c '.conversationId="conv-t6f1-fresh"')"
 expect_continue "7778 t6 F1 control: same bytes, fresh conversation continues"
+# Variant: consumption is across ALL Stop invocations, including
+# ones the strict guard itself turns away. A continuation refire
+# (executionNum 1) and a not-yet-idle Stop (fullyIdle false) each
+# see their transcript's endpoint; neither writes a receipt, and
+# neither may leave the transcript eligible for a later Stop.
+mktp "$TP_7778T6" "$Q_T6" attach:alpha:OK
+for PATCH_T6 in '{"executionNum":1}' '{"fullyIdle":false}' '{"error":"boom"}'; do
+  CONV_T6="conv-t6f1-guard-$RANDOM-$RANDOM"
+  P_T6G=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$Q_T6" --arg tp "$TP_7778T6" --arg c "$CONV_T6" --argjson patch "$PATCH_T6" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$cwd],conversationId:$c} + $patch')")
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$P_T6G"
+  expect_allow "7778 t6 F1 variant: guard-turned Stop ($PATCH_T6) allows"
+  P_T6G0=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$Q_T6" --arg tp "$TP_7778T6" --arg c "$CONV_T6" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$cwd],conversationId:$c}')")
+  run_hook "$P_T6G0"
+  expect_allow "7778 t6 F1 variant: transcript consumed by the guard-turned Stop ($PATCH_T6) stays consumed"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t6 F1 variant ($PATCH_T6) wrote no counter either time" $?
+done
 # Advance control: the consumed conversation grows a genuine second
 # turn (new prompt, fresh governing-turn ack) and sweeps again.
 Q_T6B="Check the deployment status today."

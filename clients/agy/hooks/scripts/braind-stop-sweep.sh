@@ -290,25 +290,15 @@ sys.stdout.buffer.write(raw)
 ' 2>/dev/null) || allow
 [[ -n "$input" ]] || allow
 
-# 1. Strict guard: exactly one value, an object, a Stop, first idle
-# stop, and — checked on the DECODED JSON — an empty error: shell
-# capture of `jq -r` output strips trailing newlines, so a
-# newline-only error once read as error-free downstream (and a
-# newline-suffixed transcriptPath as the unsuffixed file). String
-# extraction below is lossless for the same reason: jq -j (no
-# terminator of its own) plus a one-char sentinel that command
-# substitution cannot strip, removed exactly once.
-ok=$(printf '%s' "$input" | timeout 3 jq -se '
-  length == 1
-  and (.[0] | type == "object")
-  and (.[0].hookEventName == "Stop")
-  and (.[0].continuationActive | type == "boolean" and . == false)
-  and (.[0].executionNum | type == "number" and . == 0)
-  and (.[0].fullyIdle | type == "boolean" and . == true)
-  and (.[0].error == "")
-' 2>/dev/null) || allow
-[[ "$ok" == "true" ]] || allow
-
+# Field extraction, lossless: shell capture of `jq -r` output
+# strips trailing newlines, so a newline-only error once read as
+# error-free downstream (and a newline-suffixed transcriptPath as
+# the unsuffixed file). jq -j (no terminator of its own) plus a
+# one-char sentinel that command substitution cannot strip,
+# removed exactly once. The raw validator above already proved
+# every consumed field present and strictly typed, so extraction
+# is safe BEFORE the guard verdict below — which the consumption
+# claim needs, because it must precede even a guard-turned allow.
 jstr(){ # field — decoded string in $JSTR, trailing newlines preserved
   # (the result travels in a variable, never through another command
   # substitution, which would strip the very newlines kept here)
@@ -327,10 +317,88 @@ jstr error || allow; err="$JSTR"
 # list-of-strings): a newline inside a path is never a separator.
 wsp=$(printf '%s' "$input" | timeout 3 jq -c '.workspacePaths // []' 2>/dev/null) || allow
 
+# Consumption claim, shell half (7778 t6 F1): a transcript is
+# consumed at most once across ALL Stop invocations, including
+# ones the strict guard below turns away on values alone (a
+# continuation refire, a not-yet-idle stop, an errored session) —
+# those write no receipt either, and gate-only claiming left
+# their endpoints eligible for a later Stop. The established
+# (conversation, transcript) pair is claimed HERE under an
+# exclusive lock (check + append + fsync as one unit); the fresh
+# per-invocation token it returns is handed to the gate, which
+# recognizes THIS invocation's claim as its own and claims
+# afresh only the exact bytes it parsed if the file moved in
+# between. The token is generated here, never inherited: the
+# gate invocation sets it explicitly, overwriting any inherited
+# value. Any claim failure (unreadable transcript, unwritable
+# home, prior claim) is the exact allow.
+claim_token=$(timeout 3 python3 -c '
+import hashlib, json, os, secrets, sys
+try:
+    import fcntl
+except ImportError:
+    sys.exit(1)
+conv, tp = sys.argv[1:3]
+home = os.environ.get("BRAIND_HOME") \
+    or os.path.join(os.path.expanduser("~"), ".braind")
+hooks_dir = os.path.join(home, "hooks")
+path = os.path.join(hooks_dir, "stop-claims.jsonl")
+try:
+    if not tp or not os.path.isfile(tp):
+        sys.exit(1)
+    if os.path.getsize(tp) == 0 \
+            or os.path.getsize(tp) > 4 * 1024 * 1024:
+        sys.exit(1)
+    with open(tp, "rb") as f:
+        raw = f.read(4 * 1024 * 1024 + 1)
+    if not raw or len(raw) > 4 * 1024 * 1024:
+        sys.exit(1)
+    dig = hashlib.sha256(raw).hexdigest()
+    os.makedirs(hooks_dir, exist_ok=True)
+    if os.path.exists(path) and not os.path.isfile(path):
+        sys.exit(1)
+    token = secrets.token_hex(16)
+    with open(path, "a+", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        for line in f:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(e, dict) and e.get("event") == "StopClaim" \
+                    and e.get("conversation_id") == conv \
+                    and e.get("transcript_sha256") == dig:
+                sys.exit(1)
+        f.write(json.dumps({
+            "event": "StopClaim", "conversation_id": conv,
+            "transcript_path": tp, "transcript_sha256": dig,
+            "token": token}) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    print(token)
+except (OSError, UnicodeDecodeError):
+    sys.exit(1)
+' "$conv" "$tp" 2>/dev/null) || allow
+[[ "$claim_token" =~ ^[0-9a-f]{32}$ ]] || allow
+
+# 1. Strict guard: exactly one value, an object, a Stop, first idle
+# stop, and — checked on the DECODED JSON — an empty error.
+ok=$(printf '%s' "$input" | timeout 3 jq -se '
+  length == 1
+  and (.[0] | type == "object")
+  and (.[0].hookEventName == "Stop")
+  and (.[0].continuationActive | type == "boolean" and . == false)
+  and (.[0].executionNum | type == "number" and . == 0)
+  and (.[0].fullyIdle | type == "boolean" and . == true)
+  and (.[0].error == "")
+' 2>/dev/null) || allow
+[[ "$ok" == "true" ]] || allow
+
 # 2+3. Restriction and scope gates (bounded; any failure or uncertainty
 # is an allow).
 command -v python3 >/dev/null 2>&1 || allow
-verdict=$(WSP_JSON="$wsp" timeout 4 python3 - "$cwd" "$lui" "$tp" "$err" "$conv" 2>/dev/null <<'PY'
+verdict=$(BRAIND_STOP_CLAIM_TOKEN="$claim_token" WSP_JSON="$wsp" timeout 4 python3 - "$cwd" "$lui" "$tp" "$err" "$conv" 2>/dev/null <<'PY'
 import hashlib, json, os, re, sys
 
 cwd, lui, tp, err = sys.argv[1:5]
@@ -345,23 +413,29 @@ if not isinstance(wsp, list) or any(not isinstance(p, str) for p in wsp):
     sys.exit(0)
 roots = [cwd] + [p for p in wsp if p]
 
-# Consumption claim FIRST (7778 t6 F1/F5): a transcript is consumed
-# at most once across ALL Stop invocations — receipt or not. The
-# t5 sequence evidence lived only in counter (continue) receipts,
-# so a first Stop that allowed without one (structured mode)
-# left its completed transcript indistinguishable from a fresh
-# one at a later Stop, and two concurrent Stops could both pass
-# the separate duplicate check before either appended. Read the
-# transcript bytes ONCE here and claim (conversation, SHA-256 of
-# those exact bytes) — check, append, fsync as one atomic unit
-# under an exclusive file lock, before any verdict. Every later
-# presentation of the same coverage for this conversation, and
-# every concurrent loser, is uncorroborated; no durable claim
-# means no eligibility, so any claim IO failure is the no-op.
-# Claims live apart from counters.jsonl, whose StopSweep lines
-# stay continue-only receipts. All parsing below works on these
-# same bytes, so the digest an eligible verdict carries is the
-# digest of the bytes that passed the gate (7778 t6 F2).
+# Consumption claim, gate half (7778 t6 F1/F5): a transcript is
+# consumed at most once across ALL Stop invocations — receipt or
+# not. The t5 sequence evidence lived only in counter (continue)
+# receipts, so a first Stop that allowed without one (structured
+# mode) left its completed transcript indistinguishable from a
+# fresh one at a later Stop, and two concurrent Stops could both
+# pass the separate duplicate check before either appended. The
+# shell already claimed the bytes IT read, before the guard
+# verdict; here the transcript bytes are read ONCE for parsing
+# and claimed under the same rule — check, append, fsync as one
+# atomic unit under an exclusive file lock, before any gate
+# verdict. This invocation's own shell-half claim carries the
+# per-invocation token the shell generated and is honored as
+# ours; any other invocation's claim on these bytes, and every
+# concurrent loser, is uncorroborated. If the file moved between
+# the shell read and this one, the bytes parsed here are claimed
+# afresh — both snapshots stay consumed. No durable claim means
+# no eligibility, so any claim IO failure is the no-op. Claims
+# live apart from counters.jsonl, whose StopSweep lines stay
+# continue-only receipts. All parsing below works on these same
+# bytes, so the digest an eligible verdict carries is the digest
+# of the bytes that passed the gate (7778 t6 F2).
+_claim_token = os.environ.get("BRAIND_STOP_CLAIM_TOKEN", "")
 def _read_raw(path):
     if not path or not os.path.isfile(path):
         return None
@@ -408,11 +482,17 @@ def _claim_transcript(digest):
                         and e.get("event") == "StopClaim" \
                         and e.get("conversation_id") == conv \
                         and e.get("transcript_sha256") == digest:
-                    return False
+                    # Ours only when the shell half of THIS
+                    # invocation made it (matching fresh token);
+                    # any earlier invocation's claim — tokenless
+                    # or another token — is a prior consumption.
+                    return bool(_claim_token) \
+                        and e.get("token") == _claim_token
             f.write(json.dumps({
                 "event": "StopClaim", "conversation_id": conv,
                 "transcript_path": tp,
-                "transcript_sha256": digest}) + "\n")
+                "transcript_sha256": digest,
+                "token": _claim_token}) + "\n")
             f.flush()
             os.fsync(f.fileno())
             return True

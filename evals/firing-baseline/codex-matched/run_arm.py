@@ -198,17 +198,14 @@ def trusted_sessions_trees(scratch, prior=None, codex_home=None):
             "probe-homes root")
         trees.append(os.path.abspath(
             os.path.join(scratch, "probe-homes")))
-    # A stored `probe_home` path is trusted only when it names
-    # a published view of THIS scratch (under its probe-homes,
-    # b7f6 t2): the allowed roots derive from the locked
-    # scratch, never from a copied or restored manifest, whose
-    # stale absolute path once admitted another arm's rollouts.
-    pub = (prior or {}).get("probe_home")
-    if pub and scratch and _is_within(
-            pub, os.path.join(scratch, "probe-homes")):
-        p = os.path.abspath(os.path.join(pub, ".codex", "sessions"))
-        if p not in trees:
-            trees.append(p)
+    # No separate trust root is derived from a stored
+    # `probe_home` path (b7f6 t4): this scratch's probe-homes
+    # root above already covers every published view, judged
+    # by real path against the locked scratch. A nested root
+    # (the stored view's `.codex/sessions`) followed a link
+    # inside the view for BOTH the tree and the file, so a
+    # restored view pointing its sessions dir at another arm
+    # admitted that arm's rollouts as this arm's evidence.
     return trees
 
 
@@ -486,6 +483,21 @@ def recover_unpublished_binding_cohort(scratch, prior, order):
                 published_no = max(published_no, a["attempt"])
     current_fp = (prior or {}).get("config_fingerprint")
     current_pin = (prior or {}).get("pin_verified")
+    # The prior manifest's pin claim must verify against its
+    # own fingerprint before either is used as cohort
+    # provenance (b7f6 t4).
+    _prior_problem = _pin_fingerprint_problem(current_pin, current_fp)
+    if _prior_problem:
+        raise SystemExit(
+            "refusing: previously published manifest pin claim "
+            f"contradicts its own fingerprint ({_prior_problem}); "
+            "its configuration provenance cannot be "
+            "reconstructed. Restore the manifest or use a "
+            "fresh scratch.")
+    # The cohort's active layer travels with its fingerprint
+    # (b7f6 t4): a recovered attempt whose rows supersede the
+    # prior cohort supersedes its layer too (see below).
+    current_active_layer = (prior or {}).get("active_layer")
     # Cohort label provenance (b7f6-4): arm/model/effort and the
     # measurement start of the selected observations, so a wholly
     # rejected retry cannot relabel them with its own.
@@ -567,6 +579,23 @@ def recover_unpublished_binding_cohort(scratch, prior, order):
         # under a different configuration than its record
         # asserts has no reconstructable provenance.
         doc_fp = _fingerprint_value(doc.get("config_fingerprint"))
+        # The record's pin claim — and any stored active
+        # layer — must verify against its own fingerprint
+        # before its rows are used (b7f6 t4): a record
+        # claiming pin_verified over an unpinned fingerprint
+        # contains direct evidence against its own claim.
+        _doc_problem = _pin_fingerprint_problem(
+            doc.get("pin_verified"), doc.get("config_fingerprint")) \
+            or _active_layer_fingerprint_problem(
+                doc.get("active_layer"),
+                doc.get("config_fingerprint"))
+        if _doc_problem:
+            raise SystemExit(
+                f"refusing: unpublished attempt record {path} "
+                f"contradicts its own fingerprint ({_doc_problem}); "
+                "its configuration provenance cannot be "
+                "reconstructed. Restore the record or use a "
+                "fresh scratch.")
         for r in doc_tasks:
             row_fp = _fingerprint_value(r.get("config_fingerprint"))
             if row_fp is not None and doc_fp is not None \
@@ -601,6 +630,14 @@ def recover_unpublished_binding_cohort(scratch, prior, order):
         if any(r is t for r in merged["selected"] for t in doc_tasks):
             current_fp = doc.get("config_fingerprint", current_fp)
             current_pin = doc.get("pin_verified", current_pin)
+            # Only THIS configuration's layer may be
+            # republished with its fingerprint (b7f6 t4): the
+            # attempt's own measured layer when it stored one,
+            # else only the fields its fingerprint supports.
+            current_active_layer = doc.get("active_layer") \
+                if isinstance(doc.get("active_layer"), dict) \
+                else _active_layer_from_fingerprint(
+                    doc.get("config_fingerprint"))
             for k in ("arm", "model", "effort"):
                 if doc.get(k) is not None:
                     current_labels[k] = doc[k]
@@ -618,11 +655,12 @@ def recover_unpublished_binding_cohort(scratch, prior, order):
             # the selected rows were actually measured under —
             # the prior manifest's values, superseded by a
             # recovered attempt's only when its rows entered
-            # the cohort. `active_layer` detail beyond the
-            # fingerprint core exists only in a prior manifest.
+            # the cohort. `active_layer` follows the same rule
+            # (b7f6 t4): the selected fingerprint's own layer,
+            # never an earlier configuration's.
             "pin_verified": current_pin,
             "config_fingerprint": current_fp,
-            "active_layer": (prior or {}).get("active_layer"),
+            "active_layer": current_active_layer,
             # Cohort labels (b7f6-4), same provenance rule.
             "arm": current_labels.get("arm"),
             "model": current_labels.get("model"),
@@ -673,6 +711,90 @@ def _fingerprint_value(v):
     if isinstance(v, dict):
         return v.get("fingerprint_sha256")
     return v
+
+
+def _pin_fingerprint_problem(pin_claim, fp):
+    """Contradiction between a pin claim and its fingerprint.
+
+    A fingerprint core is computed over `pin_verified` itself
+    (b7f6 t4): a claim that disagrees with the core — or a core
+    edited to claim the pin while keeping the unpinned hash —
+    is direct evidence the record does not describe the run
+    it certifies. Bare fingerprint strings (legacy/synthetic
+    stamps) carry no core and make no claim here; the hash is
+    recomputed whenever the full hashed core is present."""
+    if not isinstance(fp, dict):
+        return None
+    if pin_claim is not None and "pin_verified" in fp and \
+            bool(pin_claim) != bool(fp["pin_verified"]):
+        return (f"pin_verified={pin_claim!r} != fingerprint "
+                f"pin_verified={fp['pin_verified']!r}")
+    if all(k in fp for k in ("pin_verified", "effective_inputs",
+                              "arm", "model", "effort",
+                              "fingerprint_sha256")):
+        hashed = {"pin_verified": bool(fp["pin_verified"]),
+                  "effective_inputs": fp["effective_inputs"],
+                  "arm": fp["arm"], "model": fp["model"],
+                  "effort": fp["effort"]}
+        if sha256_bytes(json.dumps(hashed, sort_keys=True).encode()) \
+                != fp["fingerprint_sha256"]:
+            return ("fingerprint core does not hash to its own "
+                    "fingerprint_sha256")
+    return None
+
+
+def _active_layer_from_fingerprint(fp):
+    """Active layer supported by a fingerprint core alone.
+
+    Legacy attempt records predate a stored `active_layer`
+    (b7f6 t4): recover only the fields the fingerprint core
+    itself measured and mark the rest unknown, never the
+    layer of an earlier configuration."""
+    if not isinstance(fp, dict):
+        return None
+    inputs = fp.get("effective_inputs") or {}
+    return {
+        "snapshot_aggregate_sha256":
+            fp.get("snapshot_aggregate_sha256")
+            or inputs.get("snapshot_aggregate_sha256"),
+        "snapshot_file_count":
+            fp.get("snapshot_file_count")
+            if fp.get("snapshot_file_count") is not None
+            else inputs.get("snapshot_file_count"),
+        "config_sha256": inputs.get("config_sha256"),
+        "prepared_config_sha256": None,
+        "config_changed_by_layer": None,
+        "hooks_json_sha256": inputs.get("hooks_json_sha256"),
+        "hook_script_sha256s":
+            inputs.get("hook_script_sha256s")
+            or fp.get("hook_scripts") or {},
+        "agents_sha256": inputs.get("agents_sha256"),
+        "agents_override_sha256":
+            inputs.get("agents_override_sha256"),
+        "skills_additions_vs_pin": None,
+        "recovered_from_fingerprint_only": True,
+        "unknown_fields": ["prepared_config_sha256",
+                           "config_changed_by_layer",
+                           "skills_additions_vs_pin"]}
+
+
+def _active_layer_fingerprint_problem(layer, fp):
+    """A stored layer contradicting its own fingerprint core."""
+    if not isinstance(layer, dict) or not isinstance(fp, dict):
+        return None
+    inputs = fp.get("effective_inputs") or {}
+    pairs = (("config_sha256", inputs.get("config_sha256")),
+             ("agents_sha256", inputs.get("agents_sha256")),
+             ("hooks_json_sha256", inputs.get("hooks_json_sha256")),
+             ("snapshot_aggregate_sha256",
+              fp.get("snapshot_aggregate_sha256")),
+             ("snapshot_file_count", fp.get("snapshot_file_count")))
+    for key, expected in pairs:
+        if layer.get(key) is not None and expected is not None \
+                and layer[key] != expected:
+            return (f"active_layer {key}={layer[key]!r} != "
+                    f"fingerprint {expected!r}")
+    return None
 
 
 def _hook_commands(obj):
@@ -903,7 +1025,15 @@ def verify_manifest_config_matches_cohort(results, selected_rows,
     them — an unstamped legacy row cannot join a pinned cohort
     silently. A manifest claiming no pin (absent/False) imposes
     no affirmative requirement, preserving wholly legacy and
-    explicitly unpinned results."""
+    explicitly unpinned results.
+
+    Known checker outputs are contributors too (b7f6 t4):
+    `task_success` counts every boolean `check_pass` on the
+    roster, including rows whose rollout is missing — the
+    protocol uses known paired results even when the probe
+    sample is insufficient — so pinned counting may consume
+    only pinned checker outputs. The manifest's own pin claim
+    must likewise verify against its fingerprint core."""
     manifest_fp = _fingerprint_value(
         (results or {}).get("config_fingerprint"))
     manifest_pin = (results or {}).get("pin_verified")
@@ -914,6 +1044,11 @@ def verify_manifest_config_matches_cohort(results, selected_rows,
     # fingerprint says before/xhigh misattributes the cohort
     # even when no binding row carries a stamp to catch it.
     fp_core = (results or {}).get("config_fingerprint")
+    # The pin claim verifies against its own fingerprint
+    # before any row is judged by it (b7f6 t4).
+    _pin_problem = _pin_fingerprint_problem(manifest_pin, fp_core)
+    if _pin_problem:
+        bad.append(f"manifest {_pin_problem}")
     if isinstance(fp_core, dict):
         for key in ("arm", "model", "effort"):
             if key in fp_core and (results or {}).get(key) is not None \
@@ -938,7 +1073,12 @@ def verify_manifest_config_matches_cohort(results, selected_rows,
             continue
         binding = row_is_binding(row)
         eligible = row["id"] in eligible_ids
-        if not binding and not eligible:
+        # A known checker output counts toward task_success
+        # even without a rollout (b7f6 t4): it is a measured
+        # contributor on the same terms as a binding or
+        # probe-eligible row.
+        known_checker = isinstance(row.get("check_pass"), bool)
+        if not binding and not eligible and not known_checker:
             continue
         row_fp = _fingerprint_value(row.get("config_fingerprint"))
         if row_fp is not None and row_fp != manifest_fp:
@@ -950,26 +1090,26 @@ def verify_manifest_config_matches_cohort(results, selected_rows,
             bad.append(
                 f"{row['id']} pin_verified={row['pin_verified']!r} "
                 f"!= manifest {manifest_pin!r}")
-        if bool(manifest_pin) and eligible:
+        if bool(manifest_pin) and (eligible or known_checker):
             if row.get("pin_verified") is not True and \
                     not any(b.startswith(f"{row['id']} pin_verified")
                             for b in bad):
                 bad.append(
-                    f"{row['id']} is probe-eligible (in the "
-                    "measured denominator) but carries no "
-                    f"affirmative pin provenance (pin_verified="
-                    f"{row.get('pin_verified')!r}) for a "
-                    "pin-verified manifest")
+                    f"{row['id']} is a measured contributor "
+                    "(probe-eligible or known checker output) "
+                    "but carries no affirmative pin provenance "
+                    f"(pin_verified={row.get('pin_verified')!r}) "
+                    "for a pin-verified manifest")
             if manifest_fp is not None and row_fp is None:
                 bad.append(
-                    f"{row['id']} is probe-eligible but carries "
-                    "no config fingerprint for a pin-verified "
-                    f"manifest ({str(manifest_fp)[:12]})")
+                    f"{row['id']} is a measured contributor but "
+                    "carries no config fingerprint for a "
+                    f"pin-verified manifest ({str(manifest_fp)[:12]})")
     if bad:
         raise SystemExit(
             "refusing: manifest pin/config fingerprint does not "
-            "describe every selected binding or probe-eligible "
-            "observation (" +
+            "describe every selected binding, probe-eligible or "
+            "known-checker observation (" +
             "; ".join(bad) + "); publishing it would assign this "
             "attempt's configuration to observations measured "
             "under another. Restore the cohort attempt's "
@@ -1759,7 +1899,35 @@ def build_probe_home(scratch, selected_rows, live_codex, order=None,
                             os.path.join(dirpath, fn), codex))
         return out
 
+    def _view_contained(tree):
+        # A reused published view must be physically inside
+        # this scratch's probe-homes with link-free scanner
+        # roots (b7f6 t4): a `.codex/sessions` link to another
+        # arm made the agreement checks measure that arm's
+        # files while naming this view. Links deeper in the
+        # scanner trees may resolve only inside the view.
+        if os.path.islink(tree) or not _is_within(tree, homes):
+            return False
+        codex = os.path.join(tree, ".codex")
+        for p in (codex, os.path.join(codex, "sessions"),
+                  os.path.join(codex, "archived_sessions")):
+            if os.path.lexists(p) and (os.path.islink(p)
+                                       or not _is_within(p, tree)):
+                return False
+        for sub in ("sessions", "archived_sessions"):
+            base = os.path.join(codex, sub)
+            if not os.path.isdir(base):
+                continue
+            for dirpath, dirnames, filenames in os.walk(base):
+                for name in dirnames + filenames:
+                    p = os.path.join(dirpath, name)
+                    if os.path.islink(p) and not _is_within(p, tree):
+                        return False
+        return True
+
     def _published_matches(tree):
+        if not _view_contained(tree):
+            return False
         staged = os.path.join(staging, ".codex", "sessions")
         live_tree = os.path.join(tree, ".codex", "sessions")
         if not os.path.isdir(live_tree):
@@ -2250,20 +2418,27 @@ def verify_pinned_in_home(codex_home, pin):
                 "scratch matched comparison.")
     skills = os.path.join(codex_home, "skills")
     expected = pin.get("skills", {}).get("files") or {}
-    if expected:
-        if not os.path.isdir(skills):
+    # The actual tree is compared even when the expected map
+    # is empty (b7f6 t4): an empty pin pins an empty tree, so
+    # every present skill is a stage addition — computing
+    # additions only for a non-empty map hid the whole stage
+    # layer of a matched control that started with no skills.
+    # An absent skills directory is an empty actual tree.
+    if not os.path.isdir(skills):
+        if expected:
             raise SystemExit(
                 "refusing: pinned BEFORE skill files changed or missing "
                 "in prepared home (no skills directory): "
                 + ", ".join(sorted(expected)[:10]))
-        fp = fingerprint_tree(skills)
-        bad = sorted(r for r in expected
-                     if fp["files"].get(r) != expected[r])
-        if bad:
-            raise SystemExit(
-                "refusing: pinned BEFORE skill files changed or missing "
-                "in prepared home: " + ", ".join(bad[:10]))
-        additions = sorted(r for r in fp["files"] if r not in expected)
+        return additions
+    fp = fingerprint_tree(skills)
+    bad = sorted(r for r in expected
+                 if fp["files"].get(r) != expected[r])
+    if bad:
+        raise SystemExit(
+            "refusing: pinned BEFORE skill files changed or missing "
+            "in prepared home: " + ", ".join(bad[:10]))
+    additions = sorted(r for r in fp["files"] if r not in expected)
     return additions
 
 
@@ -2869,6 +3044,10 @@ def main():
          "model": settings["model"], "effort": settings["effort"],
          "pin_verified": pin_verified,
          "config_fingerprint": config_fp,
+         # The measured layer travels with the attempt (b7f6
+         # t4) so recovery republishes THIS configuration's
+         # layer with its fingerprint, never an earlier one.
+         "active_layer": results["active_layer"],
          "started": attempt_started, "finished": finished,
          "task_ids": [r["id"] for r in new_rows], "tasks": new_rows},
         args.live_codex_home)

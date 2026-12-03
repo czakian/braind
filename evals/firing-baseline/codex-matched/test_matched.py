@@ -2184,7 +2184,11 @@ class TestB7f6Findings(unittest.TestCase):
             staged_sessions = os.path.join(
                 staged_home, ".codex", "sessions")
             self._rollout(staged_sessions, u1, "T01", work=True)
-            rows = [self._row("T01", u1, src, check=True,
+            # check=None: with a known checker result the row
+            # is a measured contributor already at merge time
+            # (b7f6 t4-1); this t2 case isolates the ELIGIBILITY
+            # transition at staging.
+            rows = [self._row("T01", u1, src, check=None,
                               pin_verified=False)]
             run_arm.annotate_probe_eligibility(rows)
             self.assertEqual(rows[0]["probe_status"], "ineligible")
@@ -2517,6 +2521,268 @@ class TestB7f6Findings(unittest.TestCase):
                 os.path.join(scratch, "probe-homes"))
                 if not d.startswith(".staging-")]
             self.assertEqual(len(views), 1, views)
+
+    # --- b7f6 turn-4 (item 21): each test below was written to
+    # FAIL on the code reviewed in turn-04.
+
+    # b7f6 t4-1: pinned counting only consumes pinned checker
+    # outputs. A row with a KNOWN checker result but a missing
+    # rollout is neither binding nor probe-eligible, yet
+    # task_success counts it (PROTOCOL uses known paired
+    # results even when the probe sample is insufficient) —
+    # its pin/fingerprint provenance must verify like any
+    # other contributor's, for passes and failures alike.
+    def test_pinned_manifest_refuses_unpinned_checker_rows(self):
+        def manifest():
+            return {"pin_verified": True,
+                    "config_fingerprint":
+                        {"fingerprint_sha256": "fp-pinned"},
+                    "rollout_selection":
+                        {"probe_eligible_tasks": []}}
+        for check in (True, False):
+            with self.subTest(check_pass=check):
+                row = {"id": "T01", "thread_id": "th-1",
+                       "rollout": None, "check_pass": check,
+                       "pin_verified": False,
+                       "config_fingerprint": "fp-unpinned"}
+                self.assertFalse(run_arm.row_is_binding(row))
+                with self.assertRaises(SystemExit):
+                    run_arm.verify_manifest_config_matches_cohort(
+                        manifest(), [row])
+        # Unstamped known checker output has no affirmative
+        # provenance for a pinned manifest either.
+        unstamped = {"id": "T01", "thread_id": "th-1",
+                     "rollout": None, "check_pass": True}
+        with self.assertRaises(SystemExit):
+            run_arm.verify_manifest_config_matches_cohort(
+                manifest(), [unstamped])
+        # A pinned checker output with a missing rollout is a
+        # legitimate known paired result and still counts.
+        pinned = {"id": "T01", "thread_id": "th-1",
+                  "rollout": None, "check_pass": True,
+                  "pin_verified": True,
+                  "config_fingerprint": "fp-pinned"}
+        run_arm.verify_manifest_config_matches_cohort(
+            manifest(), [pinned])
+
+    # b7f6 t4-2: a link inside a published view (.codex/
+    # sessions -> another arm) must not extend trust to that
+    # arm's rollouts: published views resolve only inside this
+    # scratch's probe-homes.
+    def test_nested_link_in_published_view_not_trusted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(os.path.join(
+                scratch, "home", ".codex", "sessions"))
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            pilot_sessions = os.path.join(tmp, "pilot", "sessions")
+            pilot = self._rollout(pilot_sessions, u1, "T01")
+            view = os.path.join(scratch, "probe-homes", "digest1")
+            os.makedirs(os.path.join(view, ".codex"))
+            os.symlink(pilot_sessions,
+                       os.path.join(view, ".codex", "sessions"))
+            via_view = os.path.join(
+                view, ".codex", "sessions", os.path.basename(pilot))
+            prior = {"probe_home": view}
+            trees = run_arm.trusted_sessions_trees(scratch, prior)
+            self.assertNotIn(
+                os.path.realpath(pilot_sessions),
+                [os.path.realpath(t) for t in trees])
+            rows = [self._row("T01", u1, via_view)]
+            _home, sel = run_arm.build_probe_home_and_selection(
+                scratch, rows, live, order=["T01"],
+                source_sessions_tree=trees)
+            self.assertEqual(sel["valid_rollout_tasks"], [])
+            self.assertIn("T01", sel["rollout_ownership_mismatches"])
+
+    # b7f6 t4-2b: an existing digest view whose scanner
+    # directory is a link out of the view is not reused as
+    # that selection, even when the linked bytes match.
+    def test_linked_existing_probe_view_not_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            src = self._rollout(os.path.join(tmp, "src"), u1, "T01")
+            rows = [self._row("T01", u1, src)]
+            home1 = run_arm.build_probe_home(
+                scratch, rows, live, order=["T01"])
+            sessions1 = os.path.join(home1, ".codex", "sessions")
+            external = os.path.join(tmp, "external-sessions")
+            os.makedirs(external)
+            shutil.copyfile(
+                os.path.join(sessions1, os.path.basename(src)),
+                os.path.join(external, os.path.basename(src)))
+            shutil.rmtree(sessions1)
+            os.symlink(external, sessions1)
+            home2 = run_arm.build_probe_home(
+                scratch, rows, live, order=["T01"])
+            self.assertNotEqual(os.path.realpath(home2),
+                                os.path.realpath(home1))
+            self.assertFalse(os.path.islink(os.path.join(
+                home2, ".codex", "sessions")))
+
+    # b7f6 t4-3: recovery republishes only the CURRENT
+    # configuration's layer. When a recovered attempt's rows
+    # supersede the prior cohort, its own measured
+    # active_layer travels with its fingerprint; a legacy
+    # attempt without one yields only fingerprint-supported
+    # fields, never the earlier configuration's layer.
+    def test_recovery_publishes_recovered_attempts_active_layer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            attempts = os.path.join(scratch, "attempts")
+            os.makedirs(attempts)
+            order = ["T01", "T02"]
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            u2 = "bbbbbbbb-0000-0000-0000-000000000002"
+            rows_b = [
+                self._row("T01", u1, self._rollout(tmp, u1, "T01"),
+                          attempt=2, pin_verified=True,
+                          config_fingerprint="fp-B"),
+                self._row("T02", u2, self._rollout(tmp, u2, "T02"),
+                          attempt=2, pin_verified=True,
+                          config_fingerprint="fp-B"),
+            ]
+            doc = {"attempt": 2, "task_ids": order,
+                   "pin_verified": True,
+                   "config_fingerprint":
+                       {"fingerprint_sha256": "fp-B",
+                        "pin_verified": True},
+                   "active_layer": {"config_sha256": "cfg-B"},
+                   "tasks": rows_b}
+            with open(os.path.join(attempts, "attempt-002.json"),
+                      "w") as f:
+                json.dump(doc, f)
+            prior = {"attempt": 1, "pin_verified": True,
+                     "config_fingerprint":
+                         {"fingerprint_sha256": "fp-A",
+                          "pin_verified": True},
+                     "active_layer": {"config_sha256": "cfg-A"},
+                     "tasks": [{"id": "T01", "thread_id": None,
+                                "rollout": None, "attempt": 1,
+                                "check_pass": None}]}
+            recovered = run_arm.recover_unpublished_binding_cohort(
+                scratch, prior, order)
+            self.assertEqual(
+                run_arm._fingerprint_value(
+                    recovered["config_fingerprint"]), "fp-B")
+            self.assertEqual(
+                recovered["active_layer"]["config_sha256"], "cfg-B")
+
+    def test_recovery_legacy_attempt_layer_from_fingerprint_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            attempts = os.path.join(scratch, "attempts")
+            os.makedirs(attempts)
+            order = ["T01", "T02"]
+            fp_b = run_arm.attempt_config_fingerprint(
+                True, {"aggregate_sha256": "aggB", "file_count": 2,
+                       "files": {"config.toml": "cfg-B-hash",
+                                 "AGENTS.md": "agents-B"}},
+                "before", "gpt-6.2-sol", "xhigh")
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            u2 = "bbbbbbbb-0000-0000-0000-000000000002"
+            rows_b = [
+                self._row("T01", u1, self._rollout(tmp, u1, "T01"),
+                          attempt=2, pin_verified=True,
+                          config_fingerprint=fp_b["fingerprint_sha256"]),
+                self._row("T02", u2, self._rollout(tmp, u2, "T02"),
+                          attempt=2, pin_verified=True,
+                          config_fingerprint=fp_b["fingerprint_sha256"]),
+            ]
+            doc = {"attempt": 2, "task_ids": order,
+                   "pin_verified": True, "config_fingerprint": fp_b,
+                   "tasks": rows_b}  # legacy: no active_layer
+            with open(os.path.join(attempts, "attempt-002.json"),
+                      "w") as f:
+                json.dump(doc, f)
+            prior = {"attempt": 1, "pin_verified": True,
+                     "active_layer": {"config_sha256": "cfg-A-hash",
+                                      "skills_additions_vs_pin": ["x"]},
+                     "tasks": [{"id": "T01", "thread_id": None,
+                                "rollout": None, "attempt": 1,
+                                "check_pass": None}]}
+            recovered = run_arm.recover_unpublished_binding_cohort(
+                scratch, prior, order)
+            layer = recovered["active_layer"]
+            self.assertEqual(layer["config_sha256"], "cfg-B-hash")
+            self.assertIsNone(layer["skills_additions_vs_pin"])
+
+    # b7f6 t4-4: a pin claim must verify against its own
+    # fingerprint before any use. A record claiming
+    # pin_verified=true over a fingerprint computed with
+    # pin_verified=false — or a core edited to claim the pin
+    # while keeping the unpinned hash — refuses.
+    def test_pin_claim_contradicting_fingerprint_refused(self):
+        fp_false = run_arm.attempt_config_fingerprint(
+            False, {"aggregate_sha256": "agg", "file_count": 2,
+                    "files": {"config.toml": "c", "AGENTS.md": "a"}},
+            "before", "gpt-6.2-sol", "xhigh")
+        row = {"id": "T01", "thread_id": "th-1",
+               "rollout": "/x/rollout-th-1.jsonl",
+               "check_pass": True, "eligible": True,
+               "pin_verified": True,
+               "config_fingerprint": fp_false["fingerprint_sha256"]}
+        manifest = {"pin_verified": True,
+                    "config_fingerprint": fp_false,
+                    "arm": "before", "model": "gpt-6.2-sol",
+                    "effort": "xhigh",
+                    "rollout_selection":
+                        {"probe_eligible_tasks": ["T01"]}}
+        with self.assertRaises(SystemExit):
+            run_arm.verify_manifest_config_matches_cohort(
+                manifest, [row])
+        tampered = dict(fp_false, pin_verified=True)
+        with self.assertRaises(SystemExit):
+            run_arm.verify_manifest_config_matches_cohort(
+                dict(manifest, config_fingerprint=tampered), [row])
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            attempts = os.path.join(scratch, "attempts")
+            os.makedirs(attempts)
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            rows = [self._row(
+                "T01", u1, self._rollout(tmp, u1, "T01"), attempt=1,
+                pin_verified=True,
+                config_fingerprint=fp_false["fingerprint_sha256"])]
+            doc = {"attempt": 1, "task_ids": ["T01"],
+                   "pin_verified": True,
+                   "config_fingerprint": fp_false, "tasks": rows}
+            with open(os.path.join(attempts, "attempt-001.json"),
+                      "w") as f:
+                json.dump(doc, f)
+            with self.assertRaises(SystemExit):
+                run_arm.recover_unpublished_binding_cohort(
+                    scratch, None, ["T01"])
+
+    # b7f6 t4-5: an empty skills pin is compared against the
+    # actual tree like any other: every stage-added skill is
+    # an addition; an absent skills directory is an empty
+    # actual tree, not an error and not a skip.
+    def test_empty_skills_pin_reports_all_stage_additions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = run_arm.load_pin(TestPinnedInputs()._pin(
+                tmp, "A\n", {}))
+            codex_home = os.path.join(tmp, "home")
+            os.makedirs(os.path.join(codex_home, "skills", "s1"))
+            os.makedirs(os.path.join(codex_home, "skills", "s2"))
+            open(os.path.join(codex_home, "AGENTS.md"), "w").write("A\n")
+            open(os.path.join(codex_home, "skills", "s1", "SKILL.md"),
+                 "w").write("one\n")
+            open(os.path.join(codex_home, "skills", "s2", "SKILL.md"),
+                 "w").write("two\n")
+            self.assertEqual(
+                run_arm.verify_pinned_in_home(codex_home, pin),
+                ["s1/SKILL.md", "s2/SKILL.md"])
+            bare = os.path.join(tmp, "bare")
+            os.makedirs(bare)
+            open(os.path.join(bare, "AGENTS.md"), "w").write("A\n")
+            self.assertEqual(
+                run_arm.verify_pinned_in_home(bare, pin), [])
 
 
 if __name__ == "__main__":

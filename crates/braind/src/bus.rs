@@ -942,6 +942,18 @@ impl BusSessionRegistry {
         self.with(session_id, agent_key, |d| d.delivered.clone())
     }
 
+    /// A source's log lifetime ended (retirement): its delivered
+    /// identity and sent evidence die with it in every session, so
+    /// a recreated source's fresh seqs start clean (the volatile
+    /// companion to the durable `Cursor::without_source`).
+    pub(crate) fn forget_source(&self, source: &BrainName) {
+        let mut map = self.inner.lock().unwrap();
+        for d in map.values_mut() {
+            d.sent.forget_source(source);
+            d.delivered.retain(|_, e| &e.source != source);
+        }
+    }
+
     fn register_delivered(
         &self,
         session_id: &str,
@@ -1121,12 +1133,65 @@ fn inbox_item(
 }
 
 impl AppState {
+    /// Restore cross-restart identity evidence for a cold session:
+    /// seed its volatile sent slots from the durable `presented`
+    /// rows of EVERY source in its checkpoint — not just the
+    /// sources the current request happens to scan or resolve — so
+    /// the first delivery or ack after a restart meets a later
+    /// copy of a committed id at a different slot as the conflict
+    /// it is, on the inbox, stream, and ack paths alike. Seeding
+    /// is idempotent, so every entry point runs it before it
+    /// registers deliveries or validates an ack. Checkpoint
+    /// sources whose partition is gone seed nothing (retirement
+    /// drops their positions; anything else stays a later resync).
+    async fn seed_checkpoint_evidence(
+        &self,
+        session_id: &str,
+        key: &str,
+        stored: &Cursor,
+    ) -> Result<(), BusError> {
+        if stored.positions().is_empty() {
+            return Ok(());
+        }
+        let mut brains: Vec<Arc<OpenBrain>> = Vec::new();
+        for source in stored.positions().keys() {
+            let local = source.localize(&self.origin);
+            if !self.partition_exists(&local).await {
+                continue;
+            }
+            let brain = self
+                .brain(&local)
+                .await
+                .map_err(|e| BusError::Internal(e.to_string()))?;
+            if !brains.iter().any(|b| Arc::ptr_eq(b, &brain)) {
+                brains.push(brain);
+            }
+        }
+        self.bus_sessions().with(session_id, key, |d| {
+            for brain in &brains {
+                brain
+                    .partition
+                    .bus()
+                    .seed_sent_presented(stored, &mut d.sent)
+                    .map_err(|e| map_store_err(e, stored))?;
+            }
+            Ok::<(), BusError>(())
+        })
+    }
+
     /// Expand `specs` into open source brains: exact names that
     /// exist, prefixes through the catalog at read time (a brain
     /// created after the subscription joins the next page, like
-    /// think's read set). A spec naming no partition yet (a topic
-    /// subscription) expands to nothing — its tag matches are still
-    /// found in any other scanned brain.
+    /// think's read set). Catalog lookup uses the spec's LOCAL
+    /// spelling on this host — a canonical-spelled subscription
+    /// (`<user>/<host>/team/`) names the same local partitions —
+    /// while the original specs still drive source/tag matching.
+    /// Every catalog brain is ALSO a candidate source: matching is
+    /// one namespace, so a tag-only subscription (`737_sim/`) can
+    /// match an event in a differently named brain, and only
+    /// scanning it lets the matcher see it. Candidates that fail
+    /// to open are skipped loudly, never fatal to the specs that
+    /// did expand.
     async fn scanned_brains(
         &self,
         session: &Session,
@@ -1136,15 +1201,16 @@ impl AppState {
         for spec in specs {
             let expanded = match spec {
                 NameSpec::Exact(n) => {
-                    if self.partition_exists(n).await {
-                        vec![n.clone()]
+                    let local = n.localize(&self.origin);
+                    if self.partition_exists(&local).await {
+                        vec![local]
                     } else {
                         Vec::new()
                     }
                 }
                 NameSpec::Prefix(p) => self
                     .catalog
-                    .expand_prefix(p)
+                    .expand_prefix(&p.localize(&self.origin))
                     .map_err(|e| BusError::Internal(e.to_string()))?,
             };
             for n in expanded {
@@ -1153,13 +1219,27 @@ impl AppState {
                 }
             }
         }
+        let primary_len = names.len();
+        for entry in self
+            .catalog
+            .list()
+            .map_err(|e| BusError::Internal(e.to_string()))?
+        {
+            if !names.contains(&entry.name) {
+                names.push(entry.name);
+            }
+        }
         let mut out = Vec::with_capacity(names.len());
-        for local in names {
+        for (i, local) in names.into_iter().enumerate() {
             let attached = session.covers(&local);
-            let brain = self
-                .brain(&local)
-                .await
-                .map_err(|e| BusError::Internal(e.to_string()))?;
+            let brain = match self.brain(&local).await {
+                Ok(b) => b,
+                Err(e) if i >= primary_len => {
+                    tracing::warn!(brain = %local, error = %e, "bus scan: skipping unopenable tag-candidate brain");
+                    continue;
+                }
+                Err(e) => return Err(BusError::Internal(e.to_string())),
+            };
             out.push(ScannedBrain {
                 local,
                 brain,
@@ -1228,6 +1308,13 @@ impl AppState {
     ) -> Result<Vec<InboxItem>, BusError> {
         let session = self.session(session_id);
         let key = agent_key(session_id, &session);
+        // Cold-session identity first: the page is registered
+        // against evidence seeded from the WHOLE checkpoint, so a
+        // restarted session's first pull cannot deliver (and then
+        // ack) a second copy of a committed id.
+        let stored = stored_cursor(&session)?;
+        self.seed_checkpoint_evidence(session_id, &key, &stored)
+            .await?;
         let collected = self.collect_inbox(session_id, &session).await?;
         let page: Vec<(SourcedEvent, InboxItem)> = collected.into_iter().take(limit).collect();
         let sourced: Vec<SourcedEvent> = page.iter().map(|(ev, _)| ev.clone()).collect();
@@ -1358,12 +1445,22 @@ impl AppState {
     /// subscription-matched, nor addressed-to-this-agent is
     /// `ForeignEvent`. Returns sourced events + their local brains
     /// in input order, plus the scanned set for settlement.
+    ///
+    /// `committed_retry` (the ack path only) first resolves
+    /// already-committed ids against the durable checkpoint: its
+    /// sources join the scan even when unsubscribed and unopened,
+    /// and an id at/below its source position skips CURRENT
+    /// delivery eligibility — settlement still verifies its
+    /// durable `presented` row, so a committed ack whose reply was
+    /// lost retries after an unsubscribe + restart, while every
+    /// newly advancing slot keeps needing current sent evidence.
     async fn resolve_for_session(
         &self,
         session_id: &str,
         session: &Session,
         event_ids: &[String],
         require_delivered: bool,
+        committed_retry: bool,
     ) -> Result<Vec<(SourcedEvent, Arc<OpenBrain>, BrainName)>, BusError> {
         let key = agent_key(session_id, session);
         let delivered = self.bus_sessions().delivered(session_id, &key);
@@ -1371,6 +1468,15 @@ impl AppState {
         for name in self.open_brain_names().await {
             expand.push(NameSpec::Exact(name));
         }
+        let checkpoint = if committed_retry {
+            let stored = stored_cursor(session)?;
+            for source in stored.positions().keys() {
+                expand.push(NameSpec::Exact(source.localize(&self.origin)));
+            }
+            Some(stored)
+        } else {
+            None
+        };
         let scanned = self.scanned_brains(session, &expand).await?;
         let by_source: HashMap<BrainName, (Arc<OpenBrain>, BrainName, bool)> = scanned
             .iter()
@@ -1400,7 +1506,15 @@ impl AppState {
                     .get(&ev.source)
                     .map(|(_, _, attached)| *attached)
                     .unwrap_or(false);
-                let eligible = ev.matches_any_on_host(&subs, &self.origin)
+                // Already committed at/below the checkpoint: its
+                // eligibility was settled when it first acked, and
+                // settlement re-verifies the durable row — current
+                // subscriptions must not veto the retry.
+                let committed = checkpoint
+                    .as_ref()
+                    .is_some_and(|c| ev.event.seq >= 1 && ev.event.seq <= c.position(&ev.source));
+                let eligible = committed
+                    || ev.matches_any_on_host(&subs, &self.origin)
                     || (addressed_to(session, ev.event.recipient_agent_id.as_deref()) && attached);
                 if !eligible {
                     return Err(BusError::ForeignEvent(id.clone()));
@@ -1425,9 +1539,11 @@ impl AppState {
         let session = self.session(session_id);
         let key = agent_key(session_id, &session);
         let resolved = self
-            .resolve_for_session(session_id, &session, event_ids, false)
+            .resolve_for_session(session_id, &session, event_ids, false, false)
             .await?;
         let stored = stored_cursor(&session)?;
+        self.seed_checkpoint_evidence(session_id, &key, &stored)
+            .await?;
         for (ev, brain, _) in &resolved {
             brain
                 .partition
@@ -1485,18 +1601,11 @@ impl EventSource for AppState {
         };
         let specs = parse_specs(prefixes)?;
         let scanned = self.scanned_brains(&session, &specs).await?;
-        // Cross-restart identity: seed sent evidence from durable
-        // presented rows at/below the checkpoint before delivery.
-        self.bus_sessions().with(session_id, &key, |d| {
-            for sb in &scanned {
-                sb.brain
-                    .partition
-                    .bus()
-                    .seed_sent_presented(&stored, &mut d.sent)
-                    .map_err(|e| map_store_err(e, &stored))?;
-            }
-            Ok::<(), BusError>(())
-        })?;
+        // Cross-restart identity: seed sent evidence from the
+        // durable rows of EVERY checkpoint source before delivery
+        // (shared with the inbox path).
+        self.seed_checkpoint_evidence(session_id, &key, &stored)
+            .await?;
         let events = self.collect_unacked(&session, &scanned, &base, &stored, &specs, false)?;
         self.bus_sessions()
             .register_delivered(session_id, &key, &events)?;
@@ -1525,7 +1634,7 @@ impl EventSource for AppState {
         // Only what this session was actually delivered (subscribe /
         // inbox handoff) can be reported sent.
         let resolved = self
-            .resolve_for_session(session_id, &session, event_ids, true)
+            .resolve_for_session(session_id, &session, event_ids, true, false)
             .await?;
         let sourced: Vec<SourcedEvent> = resolved.into_iter().map(|(ev, _, _)| ev).collect();
         self.bus_sessions().with(session_id, &key, |d| {
@@ -1577,27 +1686,19 @@ impl AppState {
         let expected = session.cursor_blob.clone();
         let stored = stored_cursor(&session)?;
         let resolved = self
-            .resolve_for_session(session_id, &session, event_ids, false)
+            .resolve_for_session(session_id, &session, event_ids, false, true)
             .await?;
         let sourced: Vec<SourcedEvent> = resolved.iter().map(|(ev, _, _)| ev.clone()).collect();
         // Sent evidence for the boundary, refreshed from durable
-        // presented rows (post-restart identity) under this key.
-        let sent = self.bus_sessions().with(session_id, &key, |d| {
-            let mut brains: Vec<&Arc<OpenBrain>> = Vec::new();
-            for (_, brain, _) in &resolved {
-                if !brains.iter().any(|b| Arc::ptr_eq(b, brain)) {
-                    brains.push(brain);
-                }
-            }
-            for brain in brains {
-                brain
-                    .partition
-                    .bus()
-                    .seed_sent_presented(&stored, &mut d.sent)
-                    .map_err(|e| map_store_err(e, &stored))?;
-            }
-            Ok::<SentIds, BusError>(d.sent.clone())
-        })?;
+        // presented rows (post-restart identity) under this key —
+        // from EVERY checkpoint source, not only the resolved
+        // ones: an id committed in A must conflict here when it
+        // reappears in B.
+        self.seed_checkpoint_evidence(session_id, &key, &stored)
+            .await?;
+        let sent = self
+            .bus_sessions()
+            .with(session_id, &key, |d| d.sent.clone());
         let validated = stored
             .validate_ack(&sourced, &sent)
             .map_err(|e| map_store_err(e, &stored))?;
@@ -3200,5 +3301,195 @@ mod tests {
         assert_eq!(reclaimed.claim_agent_id.as_deref(), Some("agent-2"));
         assert_eq!(reclaimed.claim_epoch, 3, "expiry bumped, claim bumped");
         assert!(st.expire_dockets_once().await.is_empty());
+    }
+
+    // ── b149 turn-3 (item 25): cold-session identity, source
+    // discovery, committed retry, recreated brains ────────────────
+
+    fn b149_id(n: u32) -> String {
+        format!("01M8D00000000000000000{n:04}")
+    }
+
+    async fn b149_append(
+        st: &std::sync::Arc<crate::state::AppState>,
+        brain: &str,
+        n: u32,
+        tags: Vec<String>,
+    ) -> String {
+        let b = st.brain(&BrainName::parse(brain).unwrap()).await.unwrap();
+        let mut ev = brain_store::NewEvent::new(
+            b149_id(n),
+            brain_store::EventClass::Chat,
+            format!("body {n}"),
+        );
+        ev.tags = tags;
+        b.partition.bus().append(&ev).unwrap().event_id
+    }
+
+    fn b149_subscribe(st: &std::sync::Arc<crate::state::AppState>, s: &str, subs: &[&str]) {
+        st.set_subscriptions(s, subs.iter().map(|x| x.to_string()).collect())
+            .unwrap();
+    }
+
+    async fn b149_ack(
+        st: &std::sync::Arc<crate::state::AppState>,
+        s: &str,
+        ids: &[String],
+    ) -> Result<OpaqueCursor, BusError> {
+        <crate::state::AppState as EventSource>::ack(st, s, ids).await
+    }
+
+    // F1: ack A1=X and B1=Y, append B2=X, restart, FIRST op is an
+    // inbox pull: the conflicting X must refuse before delivery,
+    // and no ack of it may advance B.
+    #[tokio::test]
+    async fn b149t3_cold_inbox_first_pull_refuses_conflicting_id() {
+        let home = tempfile::tempdir().unwrap();
+        let x = b149_id(8001);
+        let (page_ids, acked) = {
+            let st = open_state(home.path());
+            st.create_brain(&BrainName::parse("team/alpha").unwrap(), "a")
+                .await
+                .unwrap();
+            st.create_brain(&BrainName::parse("team/beta").unwrap(), "b")
+                .await
+                .unwrap();
+            b149_subscribe(&st, "sess-cold", &["team/"]);
+            let ax = b149_append(&st, "team/alpha", 8001, vec![]).await;
+            let by = b149_append(&st, "team/beta", 8002, vec![]).await;
+            assert_eq!(ax, x);
+            let page = st.inbox_page("sess-cold", 10).await.unwrap();
+            let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+            assert_eq!(ids.len(), 2, "both sources deliver");
+            let acked = b149_ack(&st, "sess-cold", &[ax, by]).await.unwrap();
+            // The same ULID lands at B seq 2 — a crossed identity.
+            b149_append(&st, "team/beta", 8001, vec![]).await;
+            (ids, acked)
+        };
+        let _ = page_ids;
+        // Restart: volatile evidence gone, checkpoint retained.
+        let st = open_state(home.path());
+        let err = st.inbox_page("sess-cold", 10).await.unwrap_err();
+        assert!(
+            matches!(err, BusError::Internal(ref m) if m.contains("conflicting")),
+            "first cold pull must refuse the conflict, got {err:?}"
+        );
+        // And acking X can never advance B to 2 on A's identity:
+        // it either refuses as B's conflicting copy or retries A's
+        // committed slot idempotently — never a new checkpoint.
+        if let Ok(cur) = b149_ack(&st, "sess-cold", std::slice::from_ref(&x)).await {
+            assert_eq!(cur, acked, "an X ack may only retry A's committed slot");
+        }
+        let stored = st.session_snapshot("sess-cold").cursor_blob.unwrap();
+        assert_eq!(stored, acked.0, "the checkpoint never moved");
+    }
+
+    // F2: a retained prefix subscription across delete + recreate +
+    // restart receives the NEW brain's first event; a failed delete
+    // leaves the checkpoint untouched.
+    #[tokio::test]
+    async fn b149t3_recreated_brain_delivers_first_events() {
+        let home = tempfile::tempdir().unwrap();
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        let fresh_id = {
+            let st = open_state(home.path());
+            st.create_brain(&alpha, "a").await.unwrap();
+            b149_subscribe(&st, "sess-rec", &["team/"]);
+            let a1 = b149_append(&st, "team/alpha", 8101, vec![]).await;
+            let page = st.inbox_page("sess-rec", 10).await.unwrap();
+            assert_eq!(page.len(), 1);
+            b149_ack(&st, "sess-rec", std::slice::from_ref(&a1))
+                .await
+                .unwrap();
+            // Failed delete (no such brain): checkpoint untouched.
+            assert!(st
+                .delete_brain(&BrainName::parse("team/gamma").unwrap())
+                .await
+                .is_err());
+            assert!(
+                st.inbox_page("sess-rec", 10).await.unwrap().is_empty(),
+                "acked event does not redeliver after a failed delete"
+            );
+            st.delete_brain(&alpha).await.unwrap();
+            st.create_brain(&alpha, "a2").await.unwrap();
+            b149_append(&st, "team/alpha", 8102, vec![]).await
+        };
+        let st = open_state(home.path());
+        let page = st.inbox_page("sess-rec", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(
+            ids,
+            vec![fresh_id],
+            "the recreated brain's seq 1 is delivered, not skipped"
+        );
+    }
+
+    // F3: a canonical-spelled subscription and a tag-only
+    // subscription both reach the matcher through the real daemon
+    // paths (inbox + EventSource subscribe).
+    #[tokio::test]
+    async fn b149t3_canonical_and_tag_subscriptions_reach_matcher() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        st.create_brain(&BrainName::parse("team/alpha").unwrap(), "a")
+            .await
+            .unwrap();
+        let tagged = b149_append(&st, "team/alpha", 8201, vec!["737_sim/overhead".into()]).await;
+
+        // Canonical exact spelling of a local brain.
+        b149_subscribe(&st, "sess-canon", &["tester/testhost/team/alpha"]);
+        let page = st.inbox_page("sess-canon", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(ids, vec![tagged.clone()], "canonical inbox subscription");
+
+        // Tag-only subscription: no brain is named 737_sim*.
+        let mut rx = <crate::state::AppState as EventSource>::subscribe(
+            &st,
+            "sess-tag",
+            &["737_sim/".into()],
+            None,
+        )
+        .await
+        .unwrap();
+        let mut frames = Vec::new();
+        while let Some(f) = rx.recv().await {
+            frames.push(f.unwrap().event_id);
+        }
+        assert_eq!(frames, vec![tagged], "tag-only stream subscription");
+    }
+
+    // F4 (daemon half): a committed ack retries after unsubscribe +
+    // restart (source not open, not subscribed); a NEW id still
+    // refuses without delivery.
+    #[tokio::test]
+    async fn b149t3_committed_retry_after_unsubscribe_and_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let (a1, a2, acked) = {
+            let st = open_state(home.path());
+            st.create_brain(&BrainName::parse("team/alpha").unwrap(), "a")
+                .await
+                .unwrap();
+            b149_subscribe(&st, "sess-retry", &["team/"]);
+            let a1 = b149_append(&st, "team/alpha", 8301, vec![]).await;
+            let a2 = b149_append(&st, "team/alpha", 8302, vec![]).await;
+            let page = st.inbox_page("sess-retry", 1).await.unwrap();
+            assert_eq!(page.len(), 1, "page of one hands off only A1");
+            let acked = b149_ack(&st, "sess-retry", std::slice::from_ref(&a1))
+                .await
+                .unwrap();
+            b149_subscribe(&st, "sess-retry", &[]);
+            (a1, a2, acked)
+        };
+        let st = open_state(home.path());
+        let again = b149_ack(&st, "sess-retry", std::slice::from_ref(&a1))
+            .await
+            .unwrap();
+        assert_eq!(again, acked, "committed retry is idempotent");
+        assert!(
+            b149_ack(&st, "sess-retry", std::slice::from_ref(&a2))
+                .await
+                .is_err(),
+            "a never-delivered new id still refuses"
+        );
     }
 }

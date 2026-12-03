@@ -200,6 +200,21 @@ fn rebuild_seed(r: &RestoredSession) -> Session {
     s
 }
 
+/// Drop one retired source's position from an opaque cursor blob,
+/// through brain-store's decoder/transform only (the daemon never
+/// interprets blob bytes). An undecodable blob rides verbatim: it
+/// already loud-resyncs on every use, and retirement must not be
+/// blocked — or silently "repaired" — by it.
+fn drop_cursor_source(blob: Option<Vec<u8>>, canonical: &BrainName) -> Option<Vec<u8>> {
+    let bytes = blob?;
+    match brain_store::Cursor::decode(&bytes) {
+        Ok(cursor) if cursor.positions().contains_key(canonical) => {
+            Some(cursor.without_source(canonical).encode())
+        }
+        _ => Some(bytes),
+    }
+}
+
 fn stored_state(id: &str, s: &Session, updated_at: DateTime<Utc>) -> brain_store::SessionState {
     brain_store::SessionState {
         session_id: id.to_string(),
@@ -929,6 +944,32 @@ impl AppState {
         // (below, under this same guard) — from then on the partition
         // is gone even if a later fallible step fails, and no lookup
         // may resolve it through the cache.
+        // The retiring source's canonical cursor key: the open
+        // handle's stamped identity, else its catalog row's origin,
+        // else — a local name — this host's origin (a name already
+        // at canonical depth with no row is taken as its own
+        // canonical path). Retirement drops exactly this key from
+        // every checkpoint (below), so a brain later recreated
+        // under the same name starts its subscribers at seq 0
+        // instead of silently skipping to the old position.
+        let canonical = open
+            .get(name)
+            .map(|b| b.canonical.clone())
+            .or_else(|| {
+                self.catalog
+                    .get(name)
+                    .ok()
+                    .flatten()
+                    .and_then(|e| name.canonical(&e.origin).ok())
+            })
+            .unwrap_or_else(|| {
+                if name.segments().count() >= 3 {
+                    name.clone()
+                } else {
+                    name.canonical(&self.origin)
+                        .unwrap_or_else(|_| name.clone())
+                }
+            });
         // Detach it from every session so a stale default scope can't
         // resurrect the name. Prefix subscriptions stay: they cover
         // whatever exists, and this no longer does. ALL durable
@@ -944,14 +985,24 @@ impl AppState {
             let ids: Vec<String> = sessions.keys().cloned().collect();
             for id in &ids {
                 let mut proposed = sessions[id].clone();
-                let before = (proposed.attachments.len(), proposed.write_target.clone());
+                let before = (
+                    proposed.attachments.len(),
+                    proposed.write_target.clone(),
+                    proposed.cursor_blob.clone(),
+                );
                 proposed
                     .attachments
                     .retain(|a| !matches!(&a.spec, NameSpec::Exact(n) if n == name));
                 if proposed.write_target.as_ref() == Some(name) {
                     proposed.write_target = None;
                 }
-                if (proposed.attachments.len(), proposed.write_target.clone()) != before {
+                proposed.cursor_blob = drop_cursor_source(proposed.cursor_blob, &canonical);
+                if (
+                    proposed.attachments.len(),
+                    proposed.write_target.clone(),
+                    proposed.cursor_blob.clone(),
+                ) != before
+                {
                     // Not session activity: keep the stored activity
                     // time and skip the agent heartbeat.
                     let updated_at = proposed.last_heartbeat_at.unwrap_or_else(Utc::now);
@@ -963,9 +1014,10 @@ impl AppState {
             // memory but its registry row still names this brain, and
             // a later TTL raise would rehydrate the deleted target.
             // Live ids are handled above; this sweep is idempotent,
-            // so a failed delete retries cleanly. Cursor,
-            // subscriptions, prefixes, and the activity timestamp are
-            // preserved verbatim.
+            // so a failed delete retries cleanly. Subscriptions,
+            // prefixes, and the activity timestamp are preserved
+            // verbatim; the cursor keeps every source except the
+            // retiring one (its position dies with its log).
             for restored in self.registry.restore_all()? {
                 if sessions.contains_key(&restored.session_id) {
                     continue;
@@ -973,13 +1025,23 @@ impl AppState {
                 let Some(mut st) = restored.state else {
                     continue;
                 };
-                let before = (st.attachments.len(), st.write_target.clone());
+                let before = (
+                    st.attachments.len(),
+                    st.write_target.clone(),
+                    st.cursor_blob.clone(),
+                );
                 st.attachments
                     .retain(|a| !matches!(&a.spec, NameSpec::Exact(n) if n == name));
                 if st.write_target.as_ref() == Some(name) {
                     st.write_target = None;
                 }
-                if (st.attachments.len(), st.write_target.clone()) != before {
+                st.cursor_blob = drop_cursor_source(st.cursor_blob, &canonical);
+                if (
+                    st.attachments.len(),
+                    st.write_target.clone(),
+                    st.cursor_blob.clone(),
+                ) != before
+                {
                     batch.push(st);
                 }
             }
@@ -988,6 +1050,11 @@ impl AppState {
                 sessions.insert(id, proposed);
             }
         }
+        // The volatile half of the same invalidation, after the
+        // durable batch committed (a persist failure above left
+        // every session untouched): no session may ack or classify
+        // against the retired incarnation's delivery evidence.
+        self.bus_sessions.forget_source(&canonical);
         // The authoritative file goes FIRST, and the cached handle is
         // evicted under this same write guard immediately after —
         // before any later fallible step (sidecars, Lance, catalog)

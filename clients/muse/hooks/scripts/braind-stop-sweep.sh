@@ -559,6 +559,10 @@ owner_first_seq = {}  # accepted owner -> seq its acceptance was
 # first seen (4370 t4 #2): a top-level confirmation whose
 # instruction was accepted before the start that opened the
 # current reply is historical, whenever its delivery arrived.
+owner_seqs = {}  # accepted owner -> [seq of EVERY sighting,
+# duplicates included] (4370 t5 #2): stale-by-sequence holds
+# only when every copy precedes the current start, so a
+# byte-identical duplicate's placement alone never decides.
 latest_start_seq = 0  # seq of the start that opened the segment
 del_parent = {}  # union-find over co-supplied delivery ids
 # (4370 t4 #4): a queue's record ID and item ID name ONE delivery.
@@ -1507,6 +1511,7 @@ if path:
                             else None,
                             rec_id if isinstance(rec_id, str) else None,
                             tuple(texts))
+                owner_seqs.setdefault(_owner, []).append(cur_seq)
                 if _acc_key is not None and _acc_key in accepted_seen:
                     if accepted_seen[_acc_key] != _acc_sig:
                         verifiable = False
@@ -1946,9 +1951,10 @@ if path:
                     # after that start proves nothing newer.
                     _conf_stale = False
                     if len(_owners) == 1 and not ref_active:
-                        _os9 = owner_first_seq.get(next(iter(_owners)))
-                        _conf_stale = _os9 is not None \
-                            and _os9 < latest_start_seq
+                        _oseqs = owner_seqs.get(
+                            next(iter(_owners))) or []
+                        _conf_stale = bool(_oseqs) and all(
+                            _s < latest_start_seq for _s in _oseqs)
                     if not ref_active and latest_start_seq \
                             and not raw_refs:
                         # Freshness must be proven by record
@@ -3058,9 +3064,13 @@ if path:
             # never clear the segment or switch the active reply.
             # The same ID with a CHANGED prompt or run is
             # contradictory evidence (7e30 t3 #4).
+            _ev_inner9 = event.get("payload")
             _pvals = ([event.get("prompt")] if "prompt" in event
                       else []) + ([payload.get("prompt")]
-                                  if "prompt" in payload else [])
+                                  if "prompt" in payload else []) \
+                + ([_ev_inner9.get("prompt")]
+                   if isinstance(_ev_inner9, dict)
+                   and "prompt" in _ev_inner9 else [])
             _pstrs = {v for v in _pvals if isinstance(v, str) and v}
             # Both supplied fields weigh even when one is EMPTY
             # (4370 t2 #1): selecting the empty event field must
@@ -3074,6 +3084,15 @@ if path:
                 verifiable = False
             prompt = event["prompt"] if "prompt" in event else payload.get(
                 "prompt")
+            if not (isinstance(prompt, str) and prompt) \
+                    and isinstance(_ev_inner9, dict) \
+                    and ("prompt" in event or "prompt" in payload
+                         or "prompt" in _ev_inner9):
+                # Only when some prompt field was supplied at
+                # all: the nested location (4370 t5 #6) then
+                # decides like the others, and the prompt-less
+                # task/run dispatch below is untouched.
+                prompt = _ev_inner9.get("prompt")
             # The event-carried alias counts exactly like the
             # payload-carried one (4370 t3 #5): this path used
             # to read only the payload location.

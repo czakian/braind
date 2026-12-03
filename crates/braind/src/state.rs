@@ -877,6 +877,7 @@ impl AppState {
         // gate can promise the closeout record lands.
         let kind = self.partition_kind_on_disk(name);
         let mut bundle_handles: Option<(Arc<OpenBrain>, Arc<OpenBrain>)> = None;
+        let mut unresolved: Vec<String> = Vec::new();
         let mut _bundle_write: Option<OwnedMutexGuard<()>> = None;
         if let Some(PartitionKind::Bundle { space }) = &kind {
             let space_local = space.localize(&self.origin);
@@ -906,6 +907,31 @@ impl AppState {
             // closeout never discards a completion whose
             // qualification stamp could still land.
             brain_store::reconcile_pending_writes(&bundle.partition, &bundle.knowledge).await?;
+            // Verify reconciliation's OUTCOME, still under the
+            // writer lock (9605 turn-8 F1): a successful
+            // reconcile is not itself proof the stamp landed —
+            // `finish_publish` preserves ordinary publish
+            // success on emit errors by keeping the intent, so
+            // when the qualification write itself keeps failing
+            // the reconcile above succeeds with the unstamped
+            // intent kept, and once superseded the SQLite
+            // probe below cannot prove the version qualified
+            // and would count nothing. An authoritatively
+            // published, tagged version whose intent still
+            // stands has no durably established qualification:
+            // refuse whole, bundle and sessions intact, until
+            // the write lands and a later heal delivers it. A
+            // completion is deleted only once its qualification
+            // is durably established — a persistent write
+            // failure keeps it, loud and recoverable. The
+            // refusal itself is decided with the probes below,
+            // after them: a completion the SQLite probe already
+            // proves keeps the probe-count refusal its callers
+            // name, and this outcome check refuses exactly the
+            // remainder the probe cannot prove.
+            unresolved =
+                brain_store::unresolved_published_intents(&bundle.partition, &bundle.knowledge)
+                    .await?;
             bundle_handles = Some((bundle, space_brain));
         }
         // Hold the map's write lock across removal + fs delete: a
@@ -933,6 +959,21 @@ impl AppState {
                             "unresolved bundle-local work: {} {}",
                             ledger_probe.summary(),
                             bus_probe.summary()
+                        ),
+                    });
+                }
+                // The reconciliation outcome the probes cannot
+                // see (9605 turn-8 F1): the probes just cleared,
+                // yet a published, tagged version's intent still
+                // stands because its qualification write kept
+                // failing — deleting now would discard its
+                // completion with the stores.
+                if !unresolved.is_empty() {
+                    return Err(StoreError::CloseoutRefused {
+                        brain: name.to_string(),
+                        detail: format!(
+                            "published versions still owe a bus completion whose qualification is not durably established: {}",
+                            unresolved.join(", ")
                         ),
                     });
                 }
@@ -2917,6 +2958,146 @@ mod tests {
             .await
             .expect("an untagged publish owes no completion");
         assert!(!db3.is_file());
+    }
+
+    // (9605 turn-8 F1) the qualification write itself keeps
+    // failing: a tagged v1 publishes while every UPDATE of
+    // `pending_writes` aborts, so `finish_publish` stands the
+    // publication and keeps the UNSTAMPED intent, exactly as
+    // designed (ordinary publish success on emit errors). A
+    // tombstone then supersedes v1, so the SQLite backlog probe
+    // goes blind (unstamped + noncurrent counts nothing), and
+    // closeout's reconciliation replays the same faulted UPDATE
+    // and again returns success with the intent kept. Closeout
+    // must verify that outcome and REFUSE: a completion is
+    // deleted only once its qualification is durably
+    // established, and a persistent write failure keeps it —
+    // loud and recoverable — never deletes it. Once the fault
+    // clears, heal lands the emit, exactly one delivery goes
+    // out, and only then does deletion succeed.
+    #[tokio::test]
+    async fn d3_closeout_refuses_while_qualification_stamp_keeps_failing() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let (_space, bundle) = d3_space_and_bundle(&st).await;
+        let b = st.brain(&bundle).await.unwrap();
+        let db = home.path().join("brains/plan/run/state.sqlite");
+        let lance = home.path().join("brains/plan/run/knowledge.lance");
+        let set_fault = |on: bool| {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(if on {
+                "CREATE TRIGGER kill_stamp BEFORE UPDATE ON pending_writes \
+                 BEGIN SELECT RAISE(ABORT, 'stamp fault'); END;"
+            } else {
+                "DROP TRIGGER kill_stamp;"
+            })
+            .unwrap();
+        };
+        let dim = b.partition.manifest().unwrap().model_dim as usize;
+        let make = |version: &str, tombstone: bool| {
+            let now = Utc::now().to_rfc3339();
+            let record = brain_store::RecordRow {
+                entity_id: "estamp".into(),
+                version_id: version.into(),
+                rev: 0,
+                created_at: now.clone(),
+                kind: "insight".into(),
+                tier: "learned".into(),
+                title: "stamped".into(),
+                body: "stamped body".into(),
+                topics: vec!["test/topic".into()],
+                tags: vec![],
+                confidence: 0.8,
+                needs_evidence: false,
+                evidence: "[]".into(),
+                links: vec![],
+                origin: "{}".into(),
+                tombstone,
+                reason: tombstone.then(|| "retire".to_string()),
+                query: None,
+            };
+            let chunk = brain_store::ChunkRow {
+                version_id: version.into(),
+                entity_id: "estamp".into(),
+                chunk_index: 0,
+                breadcrumb: String::new(),
+                text: "chunk 0".into(),
+                dense: Some(vec![0.1; dim]),
+                colbert: Some(vec![0u8; 4]),
+                colbert_tokens: 1,
+                created_at: now,
+                tier: "learned".into(),
+                kind: "insight".into(),
+                topics: vec!["test/topic".into()],
+                tags: vec![],
+                confidence: 0.8,
+            };
+            (record, chunk)
+        };
+
+        set_fault(true);
+        // Ordinary publish success on an emit error is preserved:
+        // v1 lands in the authoritative records, the intent is
+        // kept unstamped, nothing is queued.
+        let (rec, chunk) = make("vstamp", false);
+        brain_store::publish(&b.partition, &b.knowledge, rec, vec![chunk])
+            .await
+            .unwrap();
+        assert_eq!(b.partition.pending_writes().unwrap().len(), 1);
+        assert!(b.partition.bus().drain_outbox(10).unwrap().is_empty());
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let stamped: i64 = conn
+                .query_row(
+                    "SELECT bus_qualified FROM pending_writes WHERE version_id = 'vstamp'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(stamped, 0, "the qualification stamp never landed");
+        }
+        // Supersede v1 with a tombstone: the SQLite probe can no
+        // longer prove the unstamped, noncurrent intent qualified.
+        let (tomb, _) = make("vtomb", true);
+        brain_store::publish(&b.partition, &b.knowledge, tomb, vec![])
+            .await
+            .unwrap();
+        assert_eq!(b.partition.pending_writes().unwrap().len(), 1);
+        assert_eq!(
+            b.partition.bus().outbox_backlog().unwrap().0,
+            0,
+            "the SQLite probe alone is blind to the superseded unstamped intent"
+        );
+
+        // The fault stays active through closeout's own
+        // reconciliation: deletion must refuse whole.
+        let err = st.delete_brain(&bundle).await.unwrap_err().to_string();
+        assert!(err.contains("vstamp"), "{err}");
+        assert!(db.is_file(), "refused closeout keeps state.sqlite");
+        assert!(lance.is_dir(), "refused closeout keeps the Lance records");
+        assert_eq!(
+            b.partition.pending_writes().unwrap().len(),
+            1,
+            "the completion's recovery intent survives the refused closeout"
+        );
+
+        // Fault clears: heal stamps qualification and lands the
+        // emit, exactly one delivery goes out, then deletion runs.
+        set_fault(false);
+        brain_store::heal(&b.partition, &b.knowledge).await.unwrap();
+        brain_store::heal(&b.partition, &b.knowledge).await.unwrap();
+        let report = st.publish_outbox_once().await;
+        assert_eq!(report.unpublished, 0, "{report:?}");
+        let sid = brain_store::bus::source_event_id_for_version("vstamp");
+        let events = b.partition.bus().after(0, 100).unwrap();
+        let delivered: Vec<_> = events
+            .iter()
+            .filter(|e| e.source_event_id.as_deref() == Some(sid.as_str()))
+            .collect();
+        assert_eq!(delivered.len(), 1, "exactly one delivery: {events:?}");
+        assert_eq!(delivered[0].class, brain_store::EventClass::Completion);
+        st.delete_brain(&bundle).await.unwrap();
+        assert!(!db.is_file());
     }
 
     // (d) A space refuses while a bundle names it; after that

@@ -26,6 +26,7 @@ use lancedb::Table;
 
 use crate::error::{Result, StoreError};
 use crate::partition::{Edge, Partition, VersionMeta};
+use brain_core::BrainName;
 
 /// Knowledge format (stamped in the manifest): bump whenever the pushdown
 /// denorm changes shape (v2 = ancestor-expanded topics) or the meaning of
@@ -1341,13 +1342,57 @@ pub async fn heal(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
 /// once); a never-published one is a true orphan and its
 /// chunks and intent are cleared. After this returns, every
 /// intent that could still produce a qualification stamp has
-/// either produced it or been proven an orphan. Callers that
-/// act on that proof must hold whatever writer exclusion
-/// keeps a new publish from starting mid-reconcile (the
-/// daemon's per-brain write lock). Any error leaves the
-/// intents it could not resolve in place for a later heal.
+/// either produced it or been proven an orphan — EXCEPT when
+/// `finish_publish`'s own emit step is the write that keeps
+/// failing: the publication stands by design, the intent is
+/// deliberately kept for a later heal, and this function
+/// still returns success (9605 turn-8 F1). Callers that act
+/// on the proof — above all a closeout that would delete the
+/// stores — must therefore verify the outcome with
+/// [`unresolved_published_intents`] while holding whatever
+/// writer exclusion keeps a new publish from starting
+/// mid-reconcile (the daemon's per-brain write lock). Any
+/// error leaves the intents it could not resolve in place
+/// for a later heal.
 pub async fn reconcile_pending_writes(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
     reconcile_pending_writes_inner(partition, knowledge, true).await
+}
+
+/// The surviving write intents whose versions are
+/// AUTHORITATIVELY published in the records table and still
+/// owe a bus completion — non-tombstone, with a topic that
+/// parses as a tag in the one namespace (the closed emit
+/// rule `finish_publish` derives) — as `version_id`s, in
+/// intent order. This exists because a successful
+/// reconciliation is not by itself proof that qualification
+/// was durably established: `finish_publish` preserves
+/// ordinary publish success on emit errors by keeping the
+/// intent, so if the qualification write itself keeps
+/// failing, reconciliation returns success while the version
+/// still owes its completion and the SQLite backlog probe
+/// cannot prove it (the intent is unstamped, and once
+/// superseded it is noncurrent too). When an emit lands, its
+/// transaction deletes the intent, so a surviving intent for
+/// a published tagged version is exactly a completion whose
+/// qualification is not durably established — loud and
+/// recoverable by a later heal, but never something a
+/// closeout may delete over. A never-published intent (true
+/// orphan), a tombstone version, and an untagged version owe
+/// nothing and never appear here.
+pub async fn unresolved_published_intents(
+    partition: &Partition,
+    knowledge: &Knowledge,
+) -> Result<Vec<String>> {
+    let mut unresolved = Vec::new();
+    for (version_id, _entity_id) in partition.pending_writes()? {
+        let Some(meta) = knowledge.get_version_meta(&version_id).await? else {
+            continue;
+        };
+        if !meta.tombstone && meta.topics.iter().any(|t| BrainName::parse(t).is_ok()) {
+            unresolved.push(version_id);
+        }
+    }
+    Ok(unresolved)
 }
 
 async fn reconcile_pending_writes_inner(

@@ -2072,15 +2072,19 @@ fn write_ack_rows(
 }
 
 /// Which clock an append is admitted by (9605 turn-5 F1,
-/// turn-7 F2): a HISTORICAL append carries its event's own
-/// source time and is charged to that time's window, bounded
-/// by the wall clock so a future source time can never become
-/// a future admission; a LIVE append is admitted at the wall
-/// clock sampled inside the append transaction (production —
-/// `None`), or at an injected sample standing in for that
-/// in-transaction reading (tests), settled only against
-/// already-committed admissions within busy_timeout-scale
-/// jitter ahead of it — never against a future stamp.
+/// turn-7 F2, turn-8 F2): a HISTORICAL append carries its
+/// event's own source time and is charged to that time's
+/// window, bounded by the wall clock so a future source time
+/// can never become a future admission; a LIVE append is
+/// admitted at the wall clock sampled inside the append
+/// transaction (production — `None`, never settled against
+/// stored stamps), or at a caller-supplied sample (`Some` —
+/// tests and other injectable-clock callers), whose stamp may
+/// settle up to an already-committed admission within
+/// busy_timeout-scale jitter ahead of it. On every path the
+/// rate windows start at the append's own clock, never at a
+/// settled future stamp: a future admission frees nothing
+/// before its time.
 enum AdmissionClock {
     Historical(DateTime<Utc>),
     Live(Option<DateTime<Utc>>),
@@ -2110,10 +2114,11 @@ impl Bus<'_> {
     /// clock is bounded by the wall clock sampled inside the
     /// append transaction (9605 turn-5 F1), so one future-dated
     /// event can never freeze later live delivery. A
-    /// timestamp-less event's clock is sampled inside the
-    /// transaction and settles like any live admission (9605
-    /// turn-4 F2). Live traffic with an independent admission
-    /// clock belongs on [`Bus::append_with_caps`].
+    /// timestamp-less event's clock is the production live
+    /// clock: the wall time sampled inside its append
+    /// transaction (9605 turn-4 F2, turn-8 F2). Live traffic
+    /// with an independent admission clock belongs on
+    /// [`Bus::append_with_caps`].
     pub fn append(&self, new: &NewEvent) -> Result<Event> {
         let event_time = new
             .created_at
@@ -2128,11 +2133,14 @@ impl Bus<'_> {
     }
 
     /// [`Bus::append`] under explicit caps with the production
-    /// admission clock (9605 turn-7 F2): the wall clock is
-    /// sampled INSIDE the append transaction, under the write
-    /// lock SQLite serializes with, so no later-sampled writer
-    /// can commit ahead of this append's clock and no stored
-    /// future timestamp can advance it. Production callers use
+    /// admission clock (9605 turn-7 F2, turn-8 F2): the wall
+    /// clock is sampled INSIDE the append transaction, under
+    /// the write lock SQLite serializes with, and the rate
+    /// windows run on that sample exactly — no later-sampled
+    /// writer can commit ahead of this append's clock, and no
+    /// stored future timestamp can advance it or slide its
+    /// windows: a future admission counts only in its own
+    /// window and frees nothing early. Production callers use
     /// this form; the injectable sample lives on
     /// [`Bus::append_with_caps`].
     pub fn append_with_caps_now(&self, new: &NewEvent, caps: &BusCaps) -> Result<Event> {
@@ -2161,10 +2169,14 @@ impl Bus<'_> {
     /// without the settle, an earlier-sampled writer committing
     /// second would assess its `<= now` window without the row
     /// that beat it, and both would spend the last burst slot.
-    /// The settled time anchors the check, stamps
-    /// `admitted_at`, and timestamps an event that carries no
-    /// `created_at`, so admission stamps are monotonic in
-    /// commit order.
+    /// The settled time stamps `admitted_at`, timestamps an
+    /// event that carries no `created_at`, and ends the rate
+    /// windows, so admission stamps are monotonic in commit
+    /// order and a just-committed row is visible to the check —
+    /// but the windows START at `now`, never at the settled
+    /// time (9605 turn-8 F2): a stamp ahead of `now` can only
+    /// add counted admissions, never push genuine ones off the
+    /// trailing edge and free their burst capacity early.
     /// The rate check runs INSIDE the append transaction, after
     /// idempotency resolves (a duplicate re-append returns the
     /// original even at capacity — a crash retry is not new traffic
@@ -2328,37 +2340,52 @@ impl Bus<'_> {
         // caller's pre-transaction `Utc::now()` can never be
         // overtaken by a later-sampled writer committing first).
         //
-        // The settle exists only for jitter-scale reversal — an
-        // injectable-clock caller that sampled before its
-        // transaction, or a wall clock that stepped back between
-        // two serialized transactions: raising the effective time
-        // to the newest committed admission JUST ahead of the
-        // base clock makes that row visible to this append's
-        // check and keeps stored stamps monotonic in commit
-        // order. "Just ahead" is bounded by the partition's
-        // 5-second busy_timeout — the longest a writer can wait
-        // to enter its transaction after sampling. A committed
-        // stamp further ahead than that is not a concurrent
-        // writer; it is a FUTURE admission (an older build's
-        // clock, a poisoned stamp), and future admissions never
-        // advance this append's clock: they count only in their
-        // OWN windows when the live clock reaches them (the
-        // check below is upper-bounded at the effective time),
-        // so a stamp five minutes — or a day — ahead cannot
-        // stall a healthy retry. The bound lives IN the settle
-        // query (9605 turn-7 F2), never as a discard after a
-        // global MAX: a far-future outlier must not shadow the
-        // concurrent stamp just ahead of the base, or the
-        // reversed pair spends the last burst slot twice. The
-        // settle reads `admitted_at` only — a pre-v9 row's
-        // `created_at` is a source timestamp, and source
+        // The settle exists only for jitter-scale reversal by a
+        // CALLER-SUPPLIED sample (`Live(Some)`) — an injectable
+        // clock sampled before its transaction: raising the
+        // effective time to the newest committed admission JUST
+        // ahead of the sample makes that row visible to this
+        // append's check and keeps stored stamps monotonic in
+        // commit order. "Just ahead" is bounded by the
+        // partition's 5-second busy_timeout — the longest a
+        // writer can wait to enter its transaction after
+        // sampling. A committed stamp further ahead than that is
+        // not a concurrent writer; it is a FUTURE admission (an
+        // older build's clock, a poisoned stamp), and future
+        // admissions never advance this append's clock: they
+        // count only in their OWN windows when the live clock
+        // reaches them, so a stamp five minutes — or a day —
+        // ahead cannot stall a healthy retry. The bound lives
+        // IN the settle query (9605 turn-7 F2), never as a
+        // discard after a global MAX: a far-future outlier must
+        // not shadow the concurrent stamp just ahead of the
+        // base, or the reversed pair spends the last burst slot
+        // twice. The settle reads `admitted_at` only — a pre-v9
+        // row's `created_at` is a source timestamp, and source
         // timestamps never advance the live clock.
+        //
+        // The production clock (`Live(None)`) never settles at
+        // all (9605 turn-8 F2): its sample is taken HERE, inside
+        // the serialized transaction, so no caller sample can be
+        // reversed against it, and the rate windows run on that
+        // in-transaction wall reading exactly. And even on the
+        // caller-supplied path, the settle may raise only the
+        // window's END (visibility + stamp); the window's START
+        // stays anchored at the caller's sample — `window_anchor`
+        // below — never at the settled time. Sliding both bounds
+        // to a stamp four seconds ahead used to drop genuine
+        // admissions off the trailing edge and free burst
+        // capacity before its time: a future stamp frees nothing
+        // early, on either clock.
         const SETTLE_HORIZON_SECS: i64 = 5;
         let wall_now = Utc::now();
-        let effective_now = match clock {
-            AdmissionClock::Historical(source) => source.min(wall_now),
-            AdmissionClock::Live(sampled) => {
-                let base = sampled.unwrap_or(wall_now);
+        let (effective_now, window_anchor) = match clock {
+            AdmissionClock::Historical(source) => {
+                let t = source.min(wall_now);
+                (t, t)
+            }
+            AdmissionClock::Live(None) => (wall_now, wall_now),
+            AdmissionClock::Live(Some(base)) => {
                 let horizon = base + chrono::Duration::seconds(SETTLE_HORIZON_SECS);
                 let committed: Option<String> = tx.query_row(
                     "SELECT MAX(admitted_at) FROM ( \
@@ -2369,13 +2396,14 @@ impl Bus<'_> {
                     params![base.to_rfc3339(), horizon.to_rfc3339()],
                     |r| r.get(0),
                 )?;
-                match committed
+                let effective = match committed
                     .as_deref()
                     .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 {
                     Some(t) => t.with_timezone(&Utc),
                     _ => base,
-                }
+                };
+                (effective, base)
             }
         };
         let created_at = supplied_created_at.unwrap_or_else(|| effective_now.to_rfc3339());
@@ -2388,7 +2416,14 @@ impl Bus<'_> {
         // in its own append transaction, falling back to `created_at`
         // only for pre-v9 rows that never recorded one. The windows
         // end at the settled effective admission time, the same
-        // clock this append is stamped with.
+        // clock this append is stamped with — but they START at
+        // the window anchor (the caller's own sample, or the
+        // in-transaction wall reading), never at the settled
+        // time: raising the end only ever ADDS counted admissions,
+        // so a stamp ahead of the anchor can make a concurrent
+        // row visible but can never push genuine admissions off
+        // the trailing edge and free their capacity early
+        // (9605 turn-8 F2).
         {
             let in_window = |since: DateTime<Utc>| -> Result<i64> {
                 Ok(tx.query_row(
@@ -2402,8 +2437,8 @@ impl Bus<'_> {
                     |r| r.get(0),
                 )?)
             };
-            let in_last_minute = in_window(effective_now - chrono::Duration::seconds(60))?;
-            let in_last_ten_minutes = in_window(effective_now - chrono::Duration::seconds(600))?;
+            let in_last_minute = in_window(window_anchor - chrono::Duration::seconds(60))?;
+            let in_last_ten_minutes = in_window(window_anchor - chrono::Duration::seconds(600))?;
             let sustained_max = caps.rate_per_min.saturating_mul(10);
             if in_last_minute >= caps.burst as i64 || in_last_ten_minutes >= sustained_max as i64 {
                 return Err(StoreError::BusRateLimited {
@@ -8017,6 +8052,75 @@ mod tests {
             .unwrap()
         };
         assert_eq!(admitted, ev.created_at);
+    }
+
+    // (9605 turn-8 F2) a stored admission FOUR SECONDS ahead must
+    // not free burst capacity early: two genuine admissions sit at
+    // the trailing edge of the actual minute (59s and 58s before
+    // the append's clock, burst 2). The settle used to adopt the
+    // +4s stamp as the effective clock and slide BOTH window
+    // bounds to it, so the shifted window counted only the future
+    // row and a third delivery landed inside the actual minute.
+    // A future stamp frees nothing before its time — on the
+    // injectable caller-sample path and on the production
+    // in-transaction wall clock alike.
+    #[test]
+    fn four_second_future_admission_frees_no_burst_capacity() {
+        let caps = BusCaps {
+            burst: 2,
+            rate_per_min: 1_000_000,
+            ..Default::default()
+        };
+        let seed = |p: &Partition, base: DateTime<Utc>| {
+            let conn = p.conn();
+            for (n, at) in [
+                (201u128, base - chrono::Duration::seconds(59)),
+                (202, base - chrono::Duration::seconds(58)),
+                (203, base + chrono::Duration::seconds(4)),
+            ] {
+                conn.execute(
+                    "INSERT INTO bus_events (event_id, class, body, created_at, admitted_at) \
+                     VALUES (?1, 'chat', 'seeded admission', ?2, ?2)",
+                    params![e4_id(n), at.to_rfc3339()],
+                )
+                .unwrap();
+            }
+        };
+
+        // Injectable sample (the `append_with_caps` shape): the
+        // actual minute at `t0` already holds the full burst.
+        let t0 = e4_t0();
+        let (_d, p) = partition();
+        seed(&p, t0);
+        let next = NewEvent::new(e4_id(204), EventClass::Completion, "third in the minute");
+        let err = p.bus().append_with_caps(&next, &caps, t0).unwrap_err();
+        assert!(
+            matches!(err, StoreError::BusRateLimited { .. }),
+            "the +4s stamp freed the trailing edge early: {err}"
+        );
+        assert_eq!(p.bus().count().unwrap(), 3, "the refusal wrote nothing");
+        // Once the live clock passes every seeded admission's own
+        // window, the queued delivery lands.
+        p.bus()
+            .append_with_caps(&next, &caps, t0 + chrono::Duration::seconds(65))
+            .unwrap();
+
+        // Production form: the clock is the in-transaction wall
+        // sample, and the same seeded shape refuses identically.
+        let (_d2, p2) = partition();
+        seed(&p2, Utc::now());
+        let err = p2
+            .bus()
+            .append_with_caps_now(
+                &NewEvent::new(e4_id(204), EventClass::Completion, "third in the minute"),
+                &caps,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::BusRateLimited { .. }),
+            "production append spent freed future capacity: {err}"
+        );
+        assert_eq!(p2.bus().count().unwrap(), 3, "the refusal wrote nothing");
     }
 
     // (9605 turn-5 F1, the Bus::append shape) an event carrying a

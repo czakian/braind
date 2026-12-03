@@ -324,5 +324,27 @@ check "installer waits on RESOLVED-target lock for symlinked settings" $LWAITED
 [[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("muse_edit"))' "$REAL8") == survives ]]; check "edit under resolved lock survives symlinked install" $?
 [[ $(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print("yes" if any("braind-stop-sweep.sh" in h.get("command","") for gs in (s.get("hooks") or {}).values() for g in gs for h in g.get("hooks",[])) else "no")' "$REAL8") == yes ]]; check "hooks landed in resolved target after interleave" $?
 
+# --- Foreign commands never stripped (53ca #9): a command whose
+# path selects its checkout at execution time via shell expansion,
+# or that hides behind a doubled leading separator, is not an
+# exact installer-owned identity. Both install and uninstall keep
+# them; a literal single-quoted path containing $ (the shape this
+# installer itself writes from a weird checkout) stays managed.
+SETTINGS9="$TMP/settings-53ca.json"; export MUSE_SETTINGS="$SETTINGS9"; SETTINGS_SAVE9="$SETTINGS"; SETTINGS="$SETTINGS9"
+cat > "$SETTINGS9" <<'JSON'
+{"hooks":{"Stop":[{"hooks":[
+ {"type":"command","command":"/work/$PROFILE/clients/muse/hooks/scripts/braind-stop-sweep.sh"},
+ {"type":"command","command":"\"/work/$PROFILE/clients/muse/hooks/scripts/braind-stop-sweep.sh\""},
+ {"type":"command","command":"//workspace/clients/muse/hooks/scripts/braind-stop-sweep.sh"},
+ {"type":"command","command":"/tools/keep.sh"}
+]}]}}
+JSON
+bash "$INSTALL" --hooks >"$TMP/run16.log" 2>&1; check "53ca foreign-expansion install exits 0" $?
+[[ $(has_cmd '$PROFILE') == yes ]]; check "install keeps foreign commands with active \$ expansion (53ca #9)" $?
+[[ $(has_cmd '//workspace/clients') == yes ]]; check "install keeps doubled-leading-slash command as foreign (53ca #9)" $?
+bash "$INSTALL" --uninstall-hooks >"$TMP/run17.log" 2>&1; check "53ca foreign-expansion uninstall exits 0" $?
+[[ $(has_cmd '$PROFILE') == yes && $(has_cmd '//workspace/clients') == yes && $(has_cmd '/tools/keep.sh') == yes ]]; check "uninstall keeps expansion, double-slash and keep.sh foreign entries (53ca #9)" $?
+SETTINGS="$SETTINGS_SAVE9"; export MUSE_SETTINGS="$SETTINGS"
+
 echo "=== $PASS passed, $FAIL failed ==="
 [[ $FAIL -eq 0 ]]

@@ -84,6 +84,40 @@ MANAGED = {"braind-session-start.sh", "braind-stop-sweep.sh",
            "braind-dispatch-return.sh", "rustfmt-on-write.sh"}
 MANAGED_TAIL = ["clients", "muse", "hooks", "scripts"]
 
+def has_active_expansion(command):
+    """True when the RAW command would expand something at execution
+    time — a $ or backtick outside single quotes, or an unquoted
+    glob character (53ca #9). Such a command selects its target
+    when it runs, so it is not the literal path this installer
+    wrote, however its tokenized suffix looks. A single-quoted
+    literal (the shlex.quote form this installer writes from a
+    checkout path containing $ or spaces) stays literal."""
+    in_single = in_double = False
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+        elif in_double:
+            if ch == '"':
+                in_double = False
+            elif ch == "\\":
+                i += 1
+            elif ch in "$`":
+                return True
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "\\":
+                i += 1
+            elif ch in "$`*?[":
+                return True
+        i += 1
+    return False
+
 def is_managed(command):
     """Exact installer-owned identity ONLY, matched literally: the whole
     command is one shell token that is an absolute, normalized path
@@ -103,6 +137,11 @@ def is_managed(command):
     if len(tokens) != 1:
         return False
     token = tokens[0]
+    # Literal absolute path only (53ca #9): POSIX normpath preserves
+    # a doubled leading slash, and tokenization alone cannot see an
+    # unquoted $ expansion — both are foreign, never stripped.
+    if token.startswith("//") or has_active_expansion(command):
+        return False
     if not os.path.isabs(token) or os.path.normpath(token) != token:
         return False
     parts = token.split("/")

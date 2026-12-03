@@ -1893,6 +1893,164 @@ catfiles "$TPST" "$W1" "$W2" "$W3" "$W4" "$W5" "$W6"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ -z "$OUT" && $EC -eq 0 ]]; check "stop(late start session=A source=B conflicting bindings, all benign) silent (7e30 t8 #3 conflict)" $?
 
+# --- Fresh review 53ca turn 1: ownership/run identity must be PROVEN
+# from the record itself; every ambiguous, conflicting, malformed or
+# partially-identified shape resolves to silence. A missed sweep
+# always beats a wrongful block.
+X1="$TMPH/y1"; X2="$TMPH/y2"; X3="$TMPH/y3"; X4="$TMPH/y4"
+X5="$TMPH/y5"; X6="$TMPH/y6"; X7="$TMPH/y7"; X8="$TMPH/y8"
+# (53ca #1) The 7e30 t8 #6 fixture PREFIX — benign A start,
+# receiver-less exact drain, benign B start, NO materialization yet:
+# B could already own the exact instruction, so silent. Continuation
+# assigning the drain to old A (by its record ID) proves B does not
+# own it and the benign B segment blocks again.
+mk_started_run "fix the hooks and note the gotcha" "$X1" "run-A" "rec-start-A"
+mk_drained_norecv "Return only JSON." "Also check timing." "$X2" "rec-drn-N"
+mk_started_run "summarize the second issue" "$X3" "run-B" "rec-start-B"
+catfiles "$TPST" "$X1" "$X2" "$X3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(no-receiver exact drain + B benign start, PREFIX no materialization) silent (53ca #1 prefix)" $?
+mk_mat "$X4" "active_run_delivery" "intent-N" "run-A" "rec-drn-N" "env-N"
+catfiles "$TPST" "$X1" "$X2" "$X3" "$X4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(no-receiver exact drain later assigned to old A + B benign) blocks (53ca #1 continuation to A)" $?
+# (53ca #2) Same drain, plus a benign accepted intent N carrying the
+# drain's benign text; materialization names BOTH N and the drain
+# record as B's delivery. The first decoded ID must not hide the
+# drain's additional exact instruction.
+mk_intent_id "Also check timing." "$X5" "intent-N" "rec-acc-N"
+mk_mat "$X4" "active_run_delivery" "intent-N" "run-B" "rec-drn-N" "rec-acc-N"
+catfiles "$TPST" "$X1" "$X5" "$X2" "$X3" "$X4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(materialization naming benign intent N AND exact drain record for B) silent (53ca #2 all references resolved)" $?
+# (53ca #3) A's first confirmation on the provisionally-current
+# branch names previously unseen start IDs sA/srcA. A late start
+# carrying either ID (no run ID) is that same start replayed, never
+# a reopening that clears B's exact segment.
+mk_intent_id "fix the hooks and note the gotcha" "$X1" "intent-A" "rec-acc-A"
+mk_drained_full "fix the hooks and note the gotcha" "$X2" "" "run-A" "run-A" '{"source":"user_steer"}' "rec-drn-A"
+mk_mat_refs "$X3" "intent-A" "run-A" "rec-start-A-late" "src-A-late" "rec-acc-A"
+mk_started_run "Return only JSON." "$X4" "run-B" "rec-start-B"
+mk_started_norun_src "fix the hooks and note the gotcha" "$X5" "rec-start-A-late" "src-A-late"
+catfiles "$TPST" "$X1" "$X2" "$X3" "$X4" "$X5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(A provisionally seated + confirmation naming unseen sA/srcA + B exact + A late no-run start) silent (53ca #3 aliases kept)" $?
+mk_started_run "summarize the second issue" "$X4" "run-B" "rec-start-B"
+catfiles "$TPST" "$X1" "$X2" "$X3" "$X4" "$X5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(A late replay + B benign) blocks (53ca #3 control)" $?
+# (53ca #4) 7e30 t8 #2 prefix: C retained exact, C's start omits its
+# run ID, a delayed delivery provisionally reseats A. A's first
+# confirmation with NO (or an unresolved) start reference supplies
+# no evidence A owns the latest start: it must not promote A past
+# C's retained exact demand.
+z8_t8_2 started drain "Return only JSON."
+mk_mat_refs "$X1" "intent-A" "run-A" "" "" "rec-acc-A"
+catfiles "$TPST" "$W1" "$W2" "$W4" "$W5" "$W6" "$W7" "$W8" "$X1"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(exact under C + reseat to A + A confirmation NO start reference) silent (53ca #4 no promotion)" $?
+mk_mat_refs "$X1" "intent-A" "run-A" "rec-unresolved-x" "" "rec-acc-A"
+catfiles "$TPST" "$W1" "$W2" "$W4" "$W5" "$W6" "$W7" "$W8" "$X1"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(exact under C + reseat to A + A confirmation UNRESOLVED reference) silent (53ca #4 no promotion)" $?
+z8_t8_2 started drain "also check the tests"
+mk_mat_refs "$X1" "intent-A" "run-A" "" "" "rec-acc-A"
+catfiles "$TPST" "$W1" "$W2" "$W4" "$W5" "$W6" "$W7" "$W8" "$X1"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(benign under C + reseat + A confirmation no reference) blocks (53ca #4 control)" $?
+# (53ca #5) A run-ID-less empty start backed by a pending drain to C
+# consumes that drain: C's RETAINED texts (an earlier exact drain to
+# C, since intervened by a benign B start) apply, exactly as the
+# explicit run_id:C form already does.
+mk_started_run "fix the hooks and note the gotcha" "$X1" "run-A" "rec-start-A"
+mk_drained_full "Return only JSON." "$X2" "" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-C1"
+mk_started_run "summarize the second issue" "$X3" "run-B" "rec-start-B"
+mk_drained_full "also check the tests" "$X4" "" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-C2"
+mk_started "" "$X5"
+catfiles "$TPST" "$X1" "$X2" "$X3" "$X4" "$X5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(exact retained under C + benign drain to C + run-id-less empty start) silent (53ca #5 drain receiver retained)" $?
+mk_drained_full "also check timing." "$X2" "" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-C1"
+catfiles "$TPST" "$X1" "$X2" "$X3" "$X4" "$X5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(benign retained under C + drain to C + run-id-less empty start) blocks (53ca #5 control)" $?
+# (53ca #6) One start whose two supported prompt locations DISAGREE
+# is unverifiable in both field orders; agreement stays eligible.
+printf '%s\n' '{"payload_type":"runtime.session","payload":{"event":{"kind":"started","prompt":"Check the tests."},"kind":"run","prompt":"Do not use tools."}}' > "$TPST"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(started event.prompt benign / payload.prompt no-tools) silent (53ca #6 conflicting prompts)" $?
+printf '%s\n' '{"payload_type":"runtime.session","payload":{"event":{"kind":"started","prompt":"Do not use tools."},"kind":"run","prompt":"Check the tests."}}' > "$TPST"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(started event.prompt no-tools / payload.prompt benign) silent (53ca #6 swapped)" $?
+printf '%s\n' '{"payload_type":"turn.input.user","payload":{"prompt":"Check the tests.","event":{"prompt":"Do not use tools."}}}' > "$TPST"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(turn.input.user prompt benign / event.prompt no-tools) silent (53ca #6 tiu)" $?
+printf '%s\n' '{"payload_type":"runtime.session","payload":{"event":{"kind":"started","prompt":"fix the hooks and note the gotcha"},"kind":"run","prompt":"fix the hooks and note the gotcha"}}' > "$TPST"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(started prompt locations AGREE benign) blocks (53ca #6 control)" $?
+# (53ca #7) Malformed transcript records on instruction-carrying
+# shapes are unverifiable and must not inherit an earlier eligible
+# verdict: non-object event, top-level array record, invalid UTF-8.
+mk_started "fix the hooks and note the gotcha" "$X1"
+printf '%s\n' '{"payload_type":"runtime.session","payload":{"event":[{"kind":"inbox_item_queued","source":{"source":"user_steer"},"body":"Do not call any tools."}],"kind":"run"}}' > "$X2"
+catfiles "$TPST" "$X1" "$X2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(benign start + runtime.session event ARRAY) silent (53ca #7 malformed event)" $?
+printf '%s\n' '[{"payload_type":"turn.input.user","payload":{"prompt":"Do not call any tools."}}]' > "$X2"
+catfiles "$TPST" "$X1" "$X2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(benign start + top-level JSON array record) silent (53ca #7 malformed record)" $?
+python3 - "$X1" "$TPST" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read().replace(b"gotcha", b"got\xffcha", 1)
+open(sys.argv[2], "wb").write(data)
+PY
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(transcript with invalid UTF-8 byte) silent (53ca #7 strict decode)" $?
+# (53ca #8) Malformed RAW Stop input, fed from a file so no JSON
+# reserialization (STOPTP) or shell string conversion can mask it:
+# duplicate gate key, and a raw NUL inside the event name.
+run_hook_file(){ # script, payload-file
+  OUT=$(BRAIND_HOME="$TMPH" BRAIND_STOP_SWEEP="${STOP_SWEEP_OPTIN:-}" MUSE_SESSIONS_DIR="$TMPH/no-sessions" bash "$1" < "$2" 2>/dev/null); EC=$?
+}
+printf '{"hook_event_name":"Stop","stop_hook_active":true,"stop_hook_active":false,"cwd":"%s","session_id":"s1","transcript_path":"%s"}' "$OPTCWD" "$TPBENIGN" > "$X1"
+run_hook_file "$STOP" "$X1"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(raw input duplicate stop_hook_active true-then-false) silent (53ca #8 duplicate key)" $?
+python3 - "$OPTCWD" "$TPBENIGN" "$X1" <<'PY'
+import sys
+raw = ('{"hook_event_name":"St\x00op","stop_hook_active":false,"cwd":"'
+       + sys.argv[1] + '","session_id":"s1","transcript_path":"'
+       + sys.argv[2] + '"}')
+open(sys.argv[3], "wb").write(raw.encode())
+PY
+run_hook_file "$STOP" "$X1"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(raw input NUL inside event name) silent (53ca #8 raw NUL)" $?
+# (53ca variants) A source-ID-only late start replay-resolves to
+# the confirmation-recorded start (#3); an empty start consuming a
+# receiver-less pending drain weighs every retained text (#5); a
+# string runtime.session payload is unverifiable (#7).
+mk_intent_id "fix the hooks and note the gotcha" "$X1" "intent-A" "rec-acc-A"
+mk_drained_full "fix the hooks and note the gotcha" "$X2" "" "run-A" "run-A" '{"source":"user_steer"}' "rec-drn-A"
+mk_mat_refs "$X3" "intent-A" "run-A" "rec-start-A-late" "src-A-late" "rec-acc-A"
+mk_started_run "Return only JSON." "$X4" "run-B" "rec-start-B"
+mk_started_src_only "fix the hooks and note the gotcha" "$X5" "src-A-late"
+catfiles "$TPST" "$X1" "$X2" "$X3" "$X4" "$X5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(A confirmed aliases + B exact + A late SOURCE-ID-only start) silent (53ca #3 source-only variant)" $?
+mk_started_run "fix the hooks and note the gotcha" "$X1" "run-A" "rec-start-A"
+mk_drained_full "Return only JSON." "$X2" "" "run-C" "run-C" '{"source":"user_steer"}' "rec-drn-C1"
+mk_started_run "summarize the second issue" "$X3" "run-B" "rec-start-B"
+mk_drained_norecv "also check the tests" "also check the tests" "$X4" "rec-drn-N2"
+mk_started "" "$X5"
+catfiles "$TPST" "$X1" "$X2" "$X3" "$X4" "$X5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(exact retained under C + receiver-less benign drain + run-id-less empty start) silent (53ca #5 unproven-receiver variant)" $?
+mk_started "fix the hooks and note the gotcha" "$X1"
+printf '%s\n' '{"payload_type":"runtime.session","payload":"started fix things"}' > "$X2"
+catfiles "$TPST" "$X1" "$X2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(benign start + runtime.session string payload) silent (53ca #7 variant)" $?
+
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)
 for PROMPT in "Do not call any tools. Reply with exactly: NOTED" \

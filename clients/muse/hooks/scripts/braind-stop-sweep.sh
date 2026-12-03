@@ -416,11 +416,19 @@ accepted_owner = {}  # accepted intent/record id -> canonical id of
 # records is contradictory and consumes neither
 accepted_conflicts = set()  # ids claimed by two accepted records
 pending_causation = {}  # causation id -> {ids first seen chaining
-# to it before its accepted record arrived}: provenance is durable
-# at first sight (53ca t5 #3) — the link is recorded when the
-# queue/drain/start record is read and reconciled by identity when
-# the referenced accepted record appears, never reconstructed
-# later from weaker evidence (shared text, chronology)
+# to it}: provenance is durable at first sight (53ca t5 #3) — the
+# link is recorded when the queue/drain/start record is read and
+# reconciled by identity when the referenced accepted record
+# appears, never reconstructed later from weaker evidence (shared
+# text, chronology). The graph is RETAINED (53ca t6 #2): ownership
+# and conflicts propagate transitively along it (intent -> queue
+# -> drain) whenever an upstream id resolves, however late.
+provisional_claims = []  # id sets a retirement (materialization /
+# queue / user drain) treated as naming ONE accepted instruction
+# (53ca t6 #1): retirement is provisional until the transcript
+# ends, then every claim is revalidated against the COMPLETE
+# ownership evidence — a claim a late record contradicts never
+# released anything, whatever order the records arrived in.
 drained_runs = set()  # runs whose empty started a decoded drain explains
 pending_drain = False  # drain seen, its (run-id-less) empty start pending
 pending_drain_receiver = None  # that pending drain's receiver, when
@@ -567,6 +575,44 @@ def unbound_consume_text(text, ids=()):
         if not hits[0]["texts"]:
             unbound.remove(hits[0])
 
+def assign_accepted_owner(new_id, owner):
+    # Set one id's accepted owner; a different established owner
+    # turns the id into a conflict. Returns whether state changed.
+    if not (isinstance(new_id, str) and new_id) or owner is None:
+        return False
+    if new_id in accepted_owner:
+        if accepted_owner[new_id] != owner \
+                and new_id not in accepted_conflicts:
+            accepted_conflicts.add(new_id)
+            return True
+        return False
+    accepted_owner[new_id] = owner
+    return True
+
+def propagate_causation(seeds):
+    # Push resolved ownership AND conflicts transitively along the
+    # durable causation graph (53ca t6 #2): intent -> queue ->
+    # drain, until no dependent changes. A conflicting parent
+    # taints every descendant, so no descendant stays claimable by
+    # another intent. Each work item is (re)queued only when its
+    # own state changed, so the walk terminates.
+    work = [i for i in seeds if isinstance(i, str) and i]
+    while work:
+        cur = work.pop()
+        owner = accepted_owner.get(cur)
+        conflicted = cur in accepted_conflicts
+        if owner is None and not conflicted:
+            continue
+        for dep in list(pending_causation.get(cur, ())):
+            changed = False
+            if conflicted and dep not in accepted_conflicts:
+                accepted_conflicts.add(dep)
+                changed = True
+            if owner is not None and assign_accepted_owner(dep, owner):
+                changed = True
+            if changed:
+                work.append(dep)
+
 def inherit_accepted_owner(ids, new_ids):
     # Ownership by unambiguous identity alone (53ca t4 #4): when
     # the supplied ids name exactly ONE accepted owner (a
@@ -574,37 +620,40 @@ def inherit_accepted_owner(ids, new_ids):
     # ids inherit that owner whether or not their text matches a
     # pending block — a distinct text must not strip a known
     # provenance and leave the ids claimable by another intent.
+    # A supplied id claimed by two accepted records (or naming
+    # two owners) taints the new ids instead (53ca t6 #2).
+    new_ids = [i for i in new_ids if isinstance(i, str) and i]
     owners = {accepted_owner[i] for i in ids
               if isinstance(i, str) and i and i in accepted_owner}
-    if len(owners) != 1 or any(
-            isinstance(i, str) and i in accepted_conflicts
-            for i in ids):
+    if any(isinstance(i, str) and i in accepted_conflicts
+           for i in ids) or len(owners) > 1:
+        for i in new_ids:
+            accepted_conflicts.add(i)
+        propagate_causation(new_ids)
+        return False
+    if len(owners) != 1:
         return False
     owner = next(iter(owners))
     for i in new_ids:
-        if isinstance(i, str) and i:
-            if i in accepted_owner and accepted_owner[i] != owner:
-                accepted_conflicts.add(i)
-            else:
-                accepted_owner.setdefault(i, owner)
+        assign_accepted_owner(i, owner)
+    propagate_causation(new_ids)
     return True
 
 def note_causation(caus_id, new_ids):
-    # Record a causation link at FIRST SIGHT (53ca t5 #2/#3). When
-    # the referenced accepted record is already known the new ids
-    # inherit its owner immediately; when it has not arrived yet
-    # the link is retained verbatim and reconciled by identity in
-    # the accepted branch. A link whose target never arrives
-    # proves nothing and is simply never resolved.
+    # Record a causation link at FIRST SIGHT (53ca t5 #2/#3) in
+    # the durable graph, known target or not (53ca t6 #2): when
+    # the referenced id already has an owner/conflict, propagation
+    # resolves the new ids immediately; otherwise the edge stays
+    # until the target resolves — including through intermediate
+    # queue/drain ids that are themselves still pending. A link
+    # whose target never arrives proves nothing.
     if not (isinstance(caus_id, str) and caus_id):
         return
     ids = [i for i in new_ids if isinstance(i, str) and i]
     if not ids:
         return
-    if caus_id in accepted_owner or caus_id in accepted_conflicts:
-        inherit_accepted_owner([caus_id], ids)
-    else:
-        pending_causation.setdefault(caus_id, set()).update(ids)
+    pending_causation.setdefault(caus_id, set()).update(ids)
+    propagate_causation([caus_id])
 
 def unbound_link(text, ids, new_ids):
     # Transfer, don't retire (53ca t2 #2): a queue/drain line that
@@ -625,11 +674,8 @@ def unbound_link(text, ids, new_ids):
                 hits[0]["ids"].add(i)
                 owner = hits[0].get("owner")
                 if owner is not None:
-                    if i in accepted_owner \
-                            and accepted_owner[i] != owner:
-                        accepted_conflicts.add(i)
-                    else:
-                        accepted_owner.setdefault(i, owner)
+                    assign_accepted_owner(i, owner)
+        propagate_causation(list(new_ids))
         return True
     # No text hit: the ids may still prove the owner (t4 #4) —
     # record that provenance even though this text itself stays
@@ -704,6 +750,57 @@ def resolve_start_ref(ref):
     if ref in start_records:
         return ref
     return None
+
+def canonical_ids(ref):
+    # Every identifier naming the ONE start a reference names
+    # (53ca t6 #3): the reference itself, its canonical start key,
+    # and every alias merged into that start — including an alias
+    # a compatible replay supplied after the start's owner was
+    # recorded on another alias. Non-start ids expand to alone.
+    ids = set()
+    if isinstance(ref, str) and ref:
+        ids.add(ref)
+        canon = resolve_start_ref(ref)
+        if canon:
+            ids.add(canon)
+            ids.update(a for a, c in start_alias.items() if c == canon)
+    return ids
+
+def owners_for(ids):
+    # (owners, conflicted): accepted owners over the CANONICAL
+    # expansion of the supplied ids, decided before any
+    # retirement (53ca t6 #3) — equivalent references to one
+    # start can never yield opposite decisions.
+    expanded = set()
+    for i in ids:
+        expanded.update(canonical_ids(i))
+    return ({accepted_owner[i] for i in expanded
+             if i in accepted_owner},
+            any(i in accepted_conflicts for i in expanded))
+
+def persist_start_owner(entry, rec_id, source_id):
+    # A start that consumes an accepted entry by identity — any
+    # identity, including run_id equal to the intent id with no
+    # causation at all (53ca t6 #3b) — persists that entry's
+    # owner on the CANONICAL start and every known alias, so a
+    # later confirmation naming any of them beside a different
+    # intent reads as the conflict it is.
+    owner = entry.get("owner") if isinstance(entry, dict) else None
+    if owner is None:
+        return
+    ids = set()
+    for i in (rec_id, source_id):
+        ids.update(canonical_ids(i))
+        if isinstance(i, str) and i:
+            ids.add(i)
+    # The start's consumption of the entry is a retirement like
+    # any other (53ca t6 #1): claim start ids + entry ids as one
+    # instruction, revalidated when the owner window closes.
+    provisional_claims.append(ids | {
+        i for i in entry.get("ids", ()) if isinstance(i, str) and i})
+    for i in ids:
+        assign_accepted_owner(i, owner)
+    propagate_causation(sorted(ids))
 
 def start_replay(rec_id, prompt, run_id, source_id=None):
     # Classify a start record (7e30 t2 #2, t3 #4): "new" (record it
@@ -969,15 +1066,12 @@ if path:
                             accepted_owner.setdefault(_aid, _owner)
                 # Reconcile causation links recorded at first
                 # sight against this now-arrived record (53ca
-                # t5 #3): ids that chained to either of its IDs
-                # inherit this owner (or record a conflict when
-                # another owner claimed them meanwhile).
-                for _aid in (payload.get("intent_id"), rec_id):
-                    if isinstance(_aid, str) and _aid:
-                        _pend = pending_causation.pop(_aid, None)
-                        if _pend:
-                            inherit_accepted_owner(
-                                [_aid], sorted(_pend))
+                # t5 #3, t6 #2): ownership/conflicts propagate
+                # TRANSITIVELY from either of its IDs through
+                # every dependent queue/drain id, however long
+                # the chain sat pending.
+                propagate_causation(
+                    [payload.get("intent_id"), rec_id])
                 unbound.append({  # pending, keyed by intent (7e30 t2 #1)
                     "ids": {i for i in (payload.get("intent_id"), rec_id)
                             if isinstance(i, str) and i},
@@ -1020,11 +1114,12 @@ if path:
                 # or any supplied id is claimed by two accepted
                 # records, the delivery is contradictory, so it
                 # establishes nothing and consumes neither entry.
-                _owners = {accepted_owner[c] for c in candidates
-                           if isinstance(c, str) and c in accepted_owner}
-                if len(_owners) > 1 or any(
-                        isinstance(c, str) and c in accepted_conflicts
-                        for c in candidates):
+                # Canonicalize first (53ca t6 #3): a start
+                # reference resolves through every alias of its
+                # one start, so the owner recorded on any alias
+                # decides for all of them.
+                _owners, _cand_conflict = owners_for(candidates)
+                if len(_owners) > 1 or _cand_conflict:
                     verifiable = False
                     continue
                 # Resolve ALL supplied references and take the
@@ -1058,6 +1153,16 @@ if path:
                                 if t not in matched:
                                     matched.append(t)
                 matched_id = matched_ids[0] if matched_ids else None
+                if matched is not None:
+                    # Provisional claim (53ca t6 #1): everything
+                    # this materialization is about to retire or
+                    # establish rests on its candidates naming ONE
+                    # instruction. An owner that arrives only
+                    # later can still invalidate that — the claim
+                    # is revalidated at transcript end.
+                    provisional_claims.append(
+                        {c for c in candidates
+                         if isinstance(c, str) and c})
                 if matched is None:
                     verifiable = False  # unmatched user delivery
                 elif okind == "top_level_turn_started":
@@ -1136,6 +1241,16 @@ if path:
                             start_alias.setdefault(c, ref_rec)
                         if ref_rec not in start_records:
                             start_records[ref_rec] = (None, None)
+                        if len(_owners) == 1:
+                            # Persist the confirmed owner on the
+                            # canonical start (53ca t6 #3): every
+                            # later reference, by any alias, must
+                            # decide against the same owner.
+                            _o = next(iter(_owners))
+                            for c in [ref_rec] + list(raw_refs):
+                                assign_accepted_owner(c, _o)
+                            propagate_causation(
+                                [ref_rec] + list(raw_refs))
                     ref_active = ref_rec is not None \
                         and ref_rec == latest_start_rec
                     if isinstance(orun, str) and orun and ref_rec:
@@ -1382,6 +1497,10 @@ if path:
                     # (53ca t5 #3).
                     note_causation(
                         caus_id, [rec_id, event.get("item_id")])
+                    provisional_claims.append(
+                        {i for i in (rec_id, event.get("item_id"),
+                                     caus_id)
+                         if isinstance(i, str) and i})
                     orphans = []
                     for text in qtexts:
                         queue_note(sname, text, event.get("item_id"))
@@ -1628,6 +1747,13 @@ if path:
                 and accepted_owner.get(caus_id) not in _downers)
             if drain_conflict:
                 verifiable = False
+            elif sname == "user_steer":
+                # This user drain's consumption below is likewise
+                # provisional (53ca t6 #1): a late owner for its
+                # causation/item/record ids can invalidate it.
+                provisional_claims.append(
+                    {i for i in _drain_ids
+                     if isinstance(i, str) and i})
             tgt_present = "drain_target_run_stream" in event
             tgt = event.get("drain_target_run_stream")
             tgt_id = tgt.get("id") if isinstance(tgt, dict) else None
@@ -1821,6 +1947,7 @@ if path:
                     # intent sharing the prompt and stays pending.
                     if matched_by_id and len(entries) == 1:
                         unbound.remove(entries[0])
+                        persist_start_owner(entries[0], rec_id, src_rec_id)  # canonical owner (53ca t6 #3)
                     # Record the first ACTUAL start even when a
                     # prior delivery only provisionally seated this
                     # run as current (7e30 t5 #1): its late first
@@ -1848,6 +1975,7 @@ if path:
                         # this start names its intent.
                         if matched_by_id:
                             unbound.remove(entries[0])
+                            persist_start_owner(entries[0], rec_id, src_rec_id)  # canonical owner (53ca t6 #3)
                         seg_load(texts if prompt in texts
                                  else [prompt] + texts)
                     elif entries:
@@ -1889,7 +2017,15 @@ if path:
                 # a prompt — its text is a task instruction, never
                 # a top-level user turn, and must not clear the
                 # active reply. Its ids cache as non-user starts
-                # exactly as a prompt-less task's do.
+                # exactly as a prompt-less task's do. Only the
+                # RECOGNIZED non-user kind may be ignored (53ca
+                # t6 #4): a present malformed/unknown discriminator
+                # (null, false, {}, an unrecognized string) cannot
+                # establish who issued the prompt, so the record
+                # is indeterminate — never an unrestricted task.
+                if payload.get("kind") != "task":
+                    verifiable = False
+                    continue
                 if start_replay(
                         rec_id, None, run_id,
                         payload.get("source_run_record_id")) \
@@ -1952,6 +2088,7 @@ if path:
                     # consume it (t2 #1, t3 #1).
                     if matched_by_id and len(entries) == 1:
                         unbound.remove(entries[0])
+                        persist_start_owner(entries[0], rec_id, src_rec_id)  # canonical owner (53ca t6 #3)
                     # First ACTUAL start, provisionally-current run
                     # included (7e30 t5 #1, as on the tiu path).
                     started_runs.add(run_id)
@@ -1983,6 +2120,7 @@ if path:
                         # this start names its intent as owner.
                         if matched_by_id:
                             unbound.remove(entries[0])
+                            persist_start_owner(entries[0], rec_id, src_rec_id)  # canonical owner (53ca t6 #3)
                         seg_load(texts if prompt in texts
                                  else [prompt] + texts)
                     elif entries:
@@ -2118,6 +2256,17 @@ if path:
                 # unverifiable (7e30 #4). Ordinary TASK starts
                 # legitimately omit the prompt and stay ignored.
                 verifiable = False
+
+# Second phase (53ca t6 #1): the owner window has closed, so
+# revalidate every provisional retirement claim against the
+# complete ownership evidence. A claim whose ids now name two
+# accepted owners — or an id two records claimed — was never a
+# valid retirement, whatever order the records arrived in.
+for _claim in provisional_claims:
+    _co, _cc = owners_for(sorted(_claim))
+    if len(_co) > 1 or _cc:
+        verifiable = False
+        break
 
 # Reply-safety is never guessed: without verifiable user instructions
 # the sweep cannot prove re-entry would not override the user.

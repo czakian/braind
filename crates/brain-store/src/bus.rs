@@ -342,6 +342,15 @@ pub struct Cursor {
     pos: BTreeMap<BrainName, i64>,
     inc: BTreeMap<BrainName, String>,
     legacy: BTreeSet<BrainName>,
+    // In-memory only (turn-7 F4): for a position reconciliation
+    // kept on a legacy-continuity proof, the receipt agent whose
+    // durable `presented` row proved it. Settlement re-checks
+    // the predecessor under the token's OWN receipt keys, so a
+    // position proven by another agent's receipt can never
+    // validate this agent's advance. Never encoded: a decoded
+    // bound position needs no proof, a decoded unbound one is
+    // `legacy` again.
+    legacy_proof: BTreeMap<BrainName, String>,
 }
 
 #[derive(Serialize)]
@@ -361,6 +370,10 @@ struct CursorBlobDe {
     v: u64,
     pos: Vec<(String, i64)>,
     inc: Vec<(String, String)>,
+    // Whether the `inc` KEY appeared at all (turn-7 F6): the
+    // frozen v1 shape has no such field, so version validation
+    // must see presence, not just a non-empty map.
+    inc_present: bool,
 }
 
 impl<'de> Deserialize<'de> for CursorBlobDe {
@@ -413,6 +426,7 @@ impl<'de> Deserialize<'de> for CursorBlobDe {
                 Ok(CursorBlobDe {
                     v: v.ok_or_else(|| de::Error::missing_field("v"))?,
                     pos: pos.ok_or_else(|| de::Error::missing_field("pos"))?,
+                    inc_present: inc.is_some(),
                     inc: inc.unwrap_or_default(),
                 })
             }
@@ -535,6 +549,7 @@ impl Cursor {
             pos,
             inc: BTreeMap::new(),
             legacy: BTreeSet::new(),
+            legacy_proof: BTreeMap::new(),
         })
     }
 
@@ -542,12 +557,15 @@ impl Cursor {
         let parsed: CursorBlobDe = serde_json::from_slice(blob)
             .map_err(|e| StoreError::InvalidCursor(format!("not a cursor blob: {e}")))?;
         match parsed.v {
-            1 if parsed.inc.is_empty() => {}
-            1 => {
+            // The frozen v1 shape carries NO `inc` field: its
+            // mere presence — even as an empty map — is a v2-only
+            // field in a v1 blob and refuses (turn-7 F6).
+            1 if parsed.inc_present => {
                 return Err(StoreError::InvalidCursor(
                     "incarnation bindings in a v1 cursor blob".into(),
                 ));
             }
+            1 => {}
             v if v == CURSOR_BLOB_VERSION => {}
             other => {
                 return Err(StoreError::InvalidCursor(format!(
@@ -590,7 +608,12 @@ impl Cursor {
             .filter(|n| !inc.contains_key(*n))
             .cloned()
             .collect();
-        Ok(Cursor { pos, inc, legacy })
+        Ok(Cursor {
+            pos,
+            inc,
+            legacy,
+            legacy_proof: BTreeMap::new(),
+        })
     }
 
     /// `None` (a session that never acked) is the empty cursor.
@@ -656,6 +679,7 @@ impl Cursor {
         next.pos.remove(source);
         next.inc.remove(source);
         next.legacy.remove(source);
+        next.legacy_proof.remove(source);
         next
     }
 
@@ -795,6 +819,20 @@ impl Cursor {
         for ids in per_source.values_mut().chain(committed.values_mut()) {
             ids.sort_unstable();
         }
+        // Every touched source whose base position is
+        // legacy-unproven, or was kept only on a legacy-
+        // continuity proof, spends that predecessor (turn-7
+        // F4): settlement re-checks it under this token's own
+        // receipt keys.
+        let mut legacy_predecessors: BTreeMap<BrainName, i64> = BTreeMap::new();
+        for e in acked {
+            let pos = self.position(&e.source);
+            if pos >= 1
+                && (self.legacy.contains(&e.source) || self.legacy_proof.contains_key(&e.source))
+            {
+                legacy_predecessors.insert(e.source.clone(), pos);
+            }
+        }
         Ok(ValidatedAck {
             next,
             base: self.clone(),
@@ -804,6 +842,7 @@ impl Cursor {
             committed_agents: sent.committed_agent_ids(),
             per_source,
             committed,
+            legacy_predecessors,
         })
     }
 
@@ -903,6 +942,17 @@ impl Cursor {
             }
         }
         let mut validated = reconciled.validate_ack(acked, sent)?;
+        // The checkpoint's own legacy positions the reconciliation
+        // KEPT (the receipt-proven upgrade) are predecessors too
+        // (turn-7 F4): whichever receipt keys the caller used to
+        // reconcile, settlement re-checks the predecessor under
+        // the token's own keys.
+        for source in &touched {
+            let pos = self.position(source);
+            if pos >= 1 && self.legacy.contains(*source) && reconciled.position(source) == pos {
+                validated.legacy_predecessors.insert((*source).clone(), pos);
+            }
+        }
         validated.checkpoint_base = Some(self.clone());
         Ok(validated)
     }
@@ -1090,6 +1140,14 @@ pub struct ValidatedAck {
     // Slots already at/below `base` when validated: settlement must
     // find a durable `presented` row for the bound agent.
     committed: BTreeMap<BrainName, Vec<(i64, String)>>,
+    // Legacy predecessors this advance spends (turn-7 F4): per
+    // touched source, a base position that was legacy-unproven
+    // or kept only on a legacy-continuity proof. Settlement
+    // re-checks the durable `presented` receipt AT that seq
+    // under THIS token's receipt keys — a reconciliation proven
+    // by another agent's receipt can never validate an advance
+    // for the bound agent.
+    legacy_predecessors: BTreeMap<BrainName, i64>,
 }
 
 impl ValidatedAck {
@@ -1897,6 +1955,35 @@ fn resolve_in(
     Ok((resolved, canon_ids))
 }
 
+/// A durable `presented` receipt AT `seq` for one of `agents`
+/// in this log (live or archive) — the exact-position query
+/// legacy continuity and turn-7 F4 predecessor re-checks share.
+fn presented_at_seq_in(conn: &Connection, seq: i64, agents: &[String]) -> Result<bool> {
+    if seq < 1 {
+        return Ok(false);
+    }
+    for agent in agents {
+        for table in ["bus_events", "bus_events_archive"] {
+            let found: Option<i64> = conn
+                .query_row(
+                    &format!(
+                        "SELECT 1 FROM {table} e \
+                         JOIN bus_acks a ON a.event_id = e.event_id \
+                         WHERE a.agent_id = ?1 AND a.state = 'presented' AND e.seq = ?2 \
+                         LIMIT 1"
+                    ),
+                    params![agent, seq],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if found.is_some() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Re-resolve a token's slots for ONE source against the store:
 /// every id must still sit at its validated seq (a fabricated seq
 /// in the validation input is caught here even if the same
@@ -1912,6 +1999,20 @@ fn verify_token_in(
     source: &BrainName,
     validated: &ValidatedAck,
 ) -> Result<Vec<String>> {
+    // Turn-7 F4: a legacy predecessor this advance spends is
+    // re-checked HERE, under the token's own receipt keys — a
+    // reconciliation proven by another agent's receipt (the
+    // keys `reconciled_cursor_for` was called with are not the
+    // token's) refuses before any source writes.
+    if let Some(pred) = validated.legacy_predecessors.get(source) {
+        if !presented_at_seq_in(conn, *pred, &validated.committed_agents)? {
+            return Err(StoreError::AckRefused(format!(
+                "legacy position {pred} for {source} has no presented receipt \
+                 for agent {} (another agent's receipt cannot validate this advance)",
+                validated.agent_id()
+            )));
+        }
+    }
     let mut ids = Vec::with_capacity(validated.slots_for(source).len());
     for (seq, id) in validated.slots_for(source) {
         let stored = get_any(conn, id)?.ok_or_else(|| StoreError::EventNotFound(id.clone()))?;
@@ -2440,30 +2541,25 @@ impl Bus<'_> {
     /// recreated source's fresh database holds no such row. No
     /// agents (or no receipt) proves nothing.
     fn legacy_continuity_proven(&self, pos: i64, agents: &[String]) -> Result<bool> {
+        Ok(self.legacy_continuity_agent(pos, agents)?.is_some())
+    }
+
+    /// The first of `agents` whose receipt proves legacy
+    /// continuity at `pos`, if any — the agent a kept position
+    /// is stamped with in [`Cursor`]'s `legacy_proof` (turn-7
+    /// F4), so settlement can re-check it under a token's own
+    /// receipt keys.
+    fn legacy_continuity_agent(&self, pos: i64, agents: &[String]) -> Result<Option<String>> {
         if pos < 1 || agents.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let conn = self.p.conn();
         for agent in agents {
-            for table in ["bus_events", "bus_events_archive"] {
-                let found: Option<i64> = conn
-                    .query_row(
-                        &format!(
-                            "SELECT 1 FROM {table} e \
-                             JOIN bus_acks a ON a.event_id = e.event_id \
-                             WHERE a.agent_id = ?1 AND a.state = 'presented' AND e.seq = ?2 \
-                             LIMIT 1"
-                        ),
-                        params![agent, pos],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if found.is_some() {
-                    return Ok(true);
-                }
+            if presented_at_seq_in(&conn, pos, std::slice::from_ref(agent))? {
+                return Ok(Some(agent.clone()));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// The position of `cursor` that may be SPENT against this
@@ -2502,6 +2598,18 @@ impl Bus<'_> {
         Ok((source, pos))
     }
 
+    /// The position of `cursor` that may be SPENT against this
+    /// source's LIVE incarnation (see `effective_position_for`):
+    /// a position bound to a retired incarnation, or a legacy
+    /// position this log's receipts do not prove for `agents`,
+    /// spends as zero. The daemon's resume gate compares a
+    /// supplied cursor and the session checkpoint through THIS
+    /// (turn-7 F1) — raw seqs from different incarnations are
+    /// never comparable.
+    pub fn effective_position(&self, cursor: &Cursor, agents: &[String]) -> Result<i64> {
+        Ok(self.effective_position_for(cursor, agents)?.1)
+    }
+
     /// `cursor` made spendable against THIS source for settlement:
     /// a stale-incarnation position is dropped and the source is
     /// (re)bound to the current incarnation; a legacy-unproven
@@ -2531,8 +2639,18 @@ impl Bus<'_> {
         let mut next = cursor.clone();
         if next.legacy.remove(&source) {
             let recorded = next.position(&source);
-            if !self.legacy_continuity_proven(recorded, agents)? {
-                next.pos.remove(&source);
+            // A kept position is stamped with the proving agent
+            // (turn-7 F4): validation carries it into the token
+            // as a predecessor settlement re-checks under the
+            // token's OWN receipt keys.
+            match self.legacy_continuity_agent(recorded, agents)? {
+                Some(agent) => {
+                    next.legacy_proof.insert(source.clone(), agent);
+                }
+                None => {
+                    next.pos.remove(&source);
+                    next.legacy_proof.remove(&source);
+                }
             }
             next.inc.insert(source, current);
             return Ok(next);
@@ -2541,6 +2659,7 @@ impl Bus<'_> {
             Some(bound) if *bound == current => {}
             Some(_) => {
                 next.pos.remove(&source);
+                next.legacy_proof.remove(&source);
                 next.inc.insert(source, current);
             }
             None => {
@@ -2696,6 +2815,13 @@ impl Bus<'_> {
         event_ids: &[&str],
         sent: &SentIds,
     ) -> Result<Cursor> {
+        // An empty ack names no events: a no-op for positions
+        // (turn-7 F5), returned BEFORE reconciliation — a
+        // checkpoint bound to a retired incarnation comes back
+        // byte-for-byte, never with its position erased.
+        if event_ids.is_empty() {
+            return Ok(cursor.clone());
+        }
         self.p.check_writable()?;
         let source = self.canonical_source()?;
         // Settle against THIS incarnation: a checkpoint bound to a
@@ -8394,6 +8520,127 @@ mod tests {
         assert!(
             matches!(err, StoreError::AckRefused(_)),
             "an A-only ack cannot erase B via a changed binding, got {err}"
+        );
+    }
+
+    // b149 turn-7 F6 (item 25): the frozen v1 wire shape has no
+    // `inc` field at all — an EMPTY v2-only field in a v1 blob
+    // refuses, exactly like a non-empty one, instead of decoding
+    // and silently re-encoding without it.
+    #[test]
+    fn b149t7_v1_blob_rejects_empty_inc_field() {
+        let err = Cursor::decode(br#"{"v":1,"pos":{},"inc":{}}"#).unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidCursor(_)),
+            "a v1 blob carrying an empty inc field refuses, got {err}"
+        );
+        let err =
+            Cursor::decode(br#"{"v":1,"pos":{"tester/testhost/space":2},"inc":{}}"#).unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidCursor(_)),
+            "a v1 blob with positions and an empty inc field refuses, got {err}"
+        );
+        // The pure v1 and v2 shapes still decode.
+        Cursor::decode(br#"{"v":1,"pos":{}}"#).unwrap();
+        Cursor::decode(br#"{"v":2,"pos":{},"inc":{}}"#).unwrap();
+    }
+
+    // b149 turn-7 F5 (item 25): an EMPTY single-source ack names
+    // no events, so it is a no-op for positions — it may not
+    // reconcile a checkpoint bound to a retired incarnation and
+    // return it with the position erased.
+    #[test]
+    fn b149t7_empty_ack_presented_preserves_retired_checkpoint() {
+        // Earn a bound checkpoint at seq 2 against one log.
+        let (_d1, p1) = partition();
+        let evs = append_n(&p1, 960, 2);
+        let ids: Vec<&str> = evs.iter().map(|e| e.event_id.as_str()).collect();
+        let mut sent = SentIds::new("sess-a", "agent-a");
+        mark(&mut sent, &p1, &ids);
+        let bound = p1.bus().ack_presented(&Cursor::new(), &ids, &sent).unwrap();
+        let src = p1.bus().canonical_source().unwrap();
+        assert_eq!(bound.position(&src), 2);
+        // The replacement log under the same name: an empty ack
+        // against it returns the checkpoint byte-for-byte.
+        let (_d2, p2) = partition();
+        append_n(&p2, 961, 1);
+        let out = p2.bus().ack_presented(&bound, &[], &sent).unwrap();
+        assert_eq!(out, bound, "an empty ack returns the original cursor");
+        assert_eq!(
+            out.encode(),
+            bound.encode(),
+            "an empty ack preserves the checkpoint bytes"
+        );
+    }
+
+    // b149 turn-7 F4 (item 25): legacy reconciliation proven by
+    // agent T's receipt may not validate agent S's advance.
+    // Reconciling a v1 A=2 checkpoint with T's keys preserves
+    // the position, but a token validated with S's evidence
+    // must refuse at settlement preflight — S holds no receipt
+    // at the predecessor — while T's own token verifies.
+    #[test]
+    fn b149t7_foreign_receipt_cannot_validate_legacy_advance() {
+        let (_d, p) = partition();
+        let evs = append_n(&p, 962, 3);
+        let ids: Vec<&str> = evs.iter().map(|e| e.event_id.as_str()).collect();
+        // T earns seqs 1-2 in this log.
+        let mut sent_t = SentIds::new("sess-t", "agent-t");
+        mark(&mut sent_t, &p, &ids[..2]);
+        p.bus()
+            .ack_presented(&Cursor::new(), &ids[..2], &sent_t)
+            .unwrap();
+        // A legacy v1 checkpoint at 2, reconciled with T's keys.
+        let legacy = Cursor::decode(br#"{"v":1,"pos":{"tester/testhost/space":2}}"#).unwrap();
+        let reconciled = p
+            .bus()
+            .reconciled_cursor_for(&legacy, &["agent-t".to_string()])
+            .unwrap();
+        let src = p.bus().canonical_source().unwrap();
+        assert_eq!(reconciled.position(&src), 2, "T's receipt preserves 2");
+
+        // S was sent only seq 3; validating over the T-proven
+        // reconciliation must not let S settle it.
+        let seq3 = p.bus().sourced(ids[2]).unwrap().unwrap();
+        let mut sent_s = SentIds::new("sess-s", "agent-s");
+        sent_s
+            .mark_sent_events(std::slice::from_ref(&seq3))
+            .unwrap();
+        let token_s = legacy
+            .validate_ack_reconciled(&reconciled, std::slice::from_ref(&seq3), &sent_s)
+            .unwrap();
+        let err = p.bus().verify_presented(&token_s).unwrap_err();
+        assert!(
+            matches!(err, StoreError::AckRefused(_)),
+            "S cannot settle on T's legacy proof, got {err}"
+        );
+        assert!(p.bus().record_presented(&token_s).is_err());
+        assert!(
+            p.bus().acks(ids[2], "agent-s").unwrap().is_empty(),
+            "no presented row lands for S"
+        );
+        // The direct validate_ack route over the foreign-proven
+        // cursor refuses the same way.
+        let token_s2 = reconciled
+            .validate_ack(std::slice::from_ref(&seq3), &sent_s)
+            .unwrap();
+        assert!(
+            p.bus().verify_presented(&token_s2).is_err(),
+            "validate_ack over a T-proven cursor cannot settle for S"
+        );
+
+        // T's own evidence validates its own advance.
+        sent_t
+            .mark_sent_events(std::slice::from_ref(&seq3))
+            .unwrap();
+        let token_t = legacy
+            .validate_ack_reconciled(&reconciled, &[seq3], &sent_t)
+            .unwrap();
+        p.bus().verify_presented(&token_t).unwrap();
+        p.bus().record_presented(&token_t).unwrap();
+        assert_eq!(
+            p.bus().acks(ids[2], "agent-t").unwrap(),
+            vec![AckState::Presented]
         );
     }
 }

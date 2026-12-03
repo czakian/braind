@@ -1623,23 +1623,37 @@ impl AppState {
             // BEFORE any other source's copy of the id (turn-6
             // F5): an unmatched copy scanned first must not veto
             // the exact slot this session already settled.
-            // Settlement still verifies the durable presented row
-            // in that source.
+            // Turn-7 F3: the cutoff is the checkpoint's EFFECTIVE
+            // position against each live incarnation, and the
+            // copy must carry THIS session's durable `presented`
+            // receipt at that slot — a recreated source's fresh
+            // copy sitting under the retired raw position has
+            // neither, so the scan continues to the settled copy
+            // instead of shadowing it.
+            let agents = receipt_agents(session_id, session);
             let committed_hit: Option<SourcedEvent> = checkpoint.as_ref().and_then(|c| {
                 scanned.iter().find_map(|sb| {
-                    let pos = c.position(&sb.brain.canonical);
+                    let bus = sb.brain.partition.bus();
+                    let pos = bus.effective_position(c, &agents).ok()?;
                     if pos < 1 {
                         return None;
                     }
-                    sb.brain
-                        .partition
-                        .bus()
+                    let ev = bus
                         .sourced(id)
                         .ok()
                         .flatten()
-                        .filter(|ev| ev.event.seq >= 1 && ev.event.seq <= pos)
+                        .filter(|ev| ev.event.seq >= 1 && ev.event.seq <= pos)?;
+                    let presented = agents.iter().any(|a| {
+                        bus.acks(id, a)
+                            .map(|states| states.contains(&brain_store::AckState::Presented))
+                            .unwrap_or(false)
+                    });
+                    presented.then_some(ev)
                 })
             });
+            let committed_slot = committed_hit
+                .as_ref()
+                .map(|h| (h.source.clone(), h.event.seq));
             let delivered_hit = delivered.get(id.as_str());
             let found: Option<SourcedEvent> = delivered_hit
                 .map(|(ev, _)| ev.clone())
@@ -1664,10 +1678,14 @@ impl AppState {
                 // Already committed at/below the checkpoint: its
                 // eligibility was settled when it first acked, and
                 // settlement re-verifies the durable row — current
-                // subscriptions must not veto the retry.
-                let committed = checkpoint
+                // subscriptions must not veto the retry. Only the
+                // copy the effective-position + receipt proof
+                // above selected counts (turn-7 F3): a raw
+                // at/below comparison would bless a recreated
+                // source's unpresented copy the same way.
+                let committed = committed_slot
                     .as_ref()
-                    .is_some_and(|c| ev.event.seq >= 1 && ev.event.seq <= c.position(&ev.source));
+                    .is_some_and(|(src, seq)| src == &ev.source && *seq == ev.event.seq);
                 let eligible = committed
                     || ev.matches_any_on_host(&subs, &self.origin)
                     || (addressed_to(session, ev.event.recipient_agent_id.as_deref()) && attached);
@@ -1788,6 +1806,37 @@ impl EventSource for AppState {
         };
         let specs = parse_specs(prefixes)?;
         let scanned = self.scanned_brains(&session, &specs).await?;
+        // Turn-7 F1: the raw-seq comparison above is not enough
+        // across a source recreation — equal seqs in DIFFERENT
+        // incarnations are incomparable. Both cursors are
+        // compared again through brain-store against each live
+        // source, under THIS session's receipt keys: a supplied
+        // cursor effectively ahead of the checkpoint there (the
+        // checkpoint bound to the retired log, the supplied
+        // cursor bound to its replacement) resyncs instead of
+        // silently skipping the replacement log's prefix.
+        if cursor.is_some() {
+            let agents = receipt_agents(session_id, &session);
+            for sb in &scanned {
+                let bus = sb.brain.partition.bus();
+                let supplied_eff = bus
+                    .effective_position(&base, &agents)
+                    .map_err(|e| map_store_err(e, &stored))?;
+                let stored_eff = bus
+                    .effective_position(&stored, &agents)
+                    .map_err(|e| map_store_err(e, &stored))?;
+                if supplied_eff > stored_eff {
+                    return Err(BusError::ResyncRequired {
+                        reason: format!(
+                            "cursor position {supplied_eff} for {} is ahead of session \
+                             checkpoint {stored_eff} in the live source incarnation",
+                            sb.brain.canonical
+                        ),
+                        cursor: OpaqueCursor(stored.encode()),
+                    });
+                }
+            }
+        }
         // Cross-restart identity: seed sent evidence from the
         // durable rows of EVERY checkpoint source before delivery
         // (shared with the inbox path).
@@ -2133,7 +2182,22 @@ impl AppState {
                 "stale cursor for session {session_id}"
             )));
         }
-        let current_agent = self.session_snapshot(session_id).agent_id;
+        let current = self.session_snapshot(session_id);
+        // Turn-7 F2: the checkpoint comparison runs HERE, under
+        // the settlement guard, before the first receipt — a
+        // disjoint ack that moved the blob between this attempt's
+        // snapshot and guard acquisition loses receipt-free, and
+        // checkpoint publication stays serialized under this
+        // same guard through `ack_cursor_validated_live_under`
+        // below, so the comparison cannot be lost after it wins.
+        // A speculative `presented` row behind a refused ack is
+        // never written.
+        if current.cursor_blob != expected {
+            return Err(BusError::Internal(format!(
+                "stale cursor for session {session_id}"
+            )));
+        }
+        let current_agent = current.agent_id;
         if validated
             .check_checkpoint_target(session_id, current_agent.as_deref())
             .is_err()
@@ -4703,5 +4767,185 @@ mod tests {
              (acked={acked:?} receipts={receipts:?} pos={pos})"
         );
         assert!(acked.is_ok(), "the serialized ack lands whole");
+    }
+
+    // ── b149 turn-7 (item 25): resume incarnation binding,
+    // stale-ack receipts, committed retry vs a recreated source ──
+
+    // F1: S holds A=2 bound to the RETIRED log; T's daemon-issued
+    // cursor sits at A=2 in the REPLACEMENT log. Raw seqs are
+    // equal, but against the live incarnation S's effective
+    // position is 0 — resuming S from T's cursor must resync,
+    // never skip the replacement log's first two events.
+    #[tokio::test]
+    async fn b149t7_resume_cursor_binds_to_live_incarnation() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        st.create_brain(&alpha, "a").await.unwrap();
+        b149_subscribe(&st, "sess-s7", &["team/"]);
+        b149_append(&st, "team/alpha", 5101, vec![]).await;
+        b149_append(&st, "team/alpha", 5102, vec![]).await;
+        let page = st.inbox_page("sess-s7", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        b149_ack(&st, "sess-s7", &ids).await.unwrap();
+
+        // Recreate the source; T earns its first two events.
+        st.delete_brain(&alpha).await.unwrap();
+        st.create_brain(&alpha, "a2").await.unwrap();
+        b149_append(&st, "team/alpha", 5111, vec![]).await;
+        b149_append(&st, "team/alpha", 5112, vec![]).await;
+        let n3 = b149_append(&st, "team/alpha", 5113, vec![]).await;
+        b149_subscribe(&st, "sess-t7", &["team/"]);
+        let page = st.inbox_page("sess-t7", 2).await.unwrap();
+        let tids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        let t_cursor = b149_ack(&st, "sess-t7", &tids).await.unwrap();
+
+        // S resumes with T's cursor: equal raw seq, different
+        // incarnation — a loud resync, not a silent skip to seq 3.
+        let resumed = <crate::state::AppState as EventSource>::subscribe(
+            &st,
+            "sess-s7",
+            &["team/".into()],
+            Some(&t_cursor),
+        )
+        .await;
+        match resumed {
+            Err(BusError::ResyncRequired { .. }) => {}
+            Err(other) => panic!("expected ResyncRequired, got {other:?}"),
+            Ok(mut rx) => {
+                let mut frames = Vec::new();
+                while let Some(f) = rx.recv().await {
+                    frames.push(f.unwrap().event_id);
+                }
+                panic!(
+                    "resume from a foreign-incarnation cursor replayed {frames:?} \
+                     (seq 3 alone would be [{n3}]) instead of resyncing"
+                );
+            }
+        }
+        // And S's own inbox still delivers the replacement log
+        // from its first event.
+        let page = st.inbox_page("sess-s7", 10).await.unwrap();
+        assert_eq!(page.len(), 3, "S missed none of the replacement log");
+    }
+
+    // F3: S commits Y at A1 and X at B1; A is then recreated
+    // with an unmatched X at its new A1. After restart the
+    // committed retry of X must resolve B's presented slot —
+    // A's recreated copy, under S's retired A=1 raw position,
+    // may not shadow it.
+    #[tokio::test]
+    async fn b149t7_recreated_source_cannot_shadow_committed_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        let (x, acked) = {
+            let st = open_state(home.path());
+            st.create_brain(&alpha, "a").await.unwrap();
+            st.create_brain(&BrainName::parse("team/beta").unwrap(), "b")
+                .await
+                .unwrap();
+            b149_subscribe(&st, "sess-shadow7", &["team/"]);
+            let y = b149_append(&st, "team/alpha", 5201, vec![]).await;
+            let x = b149_append(&st, "team/beta", 5202, vec![]).await;
+            let page = st.inbox_page("sess-shadow7", 10).await.unwrap();
+            let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+            assert_eq!(ids.len(), 2);
+            let acked = b149_ack(&st, "sess-shadow7", &[y, x.clone()])
+                .await
+                .unwrap();
+            // Recreate A; the same X id lands at the new A1.
+            st.delete_brain(&alpha).await.unwrap();
+            st.create_brain(&alpha, "a2").await.unwrap();
+            let ax = b149_append(&st, "team/alpha", 5202, vec![]).await;
+            assert_eq!(ax, x, "X recurs at the recreated A seq 1");
+            (x, acked)
+        };
+        let st = open_state(home.path());
+        let again = b149_ack(&st, "sess-shadow7", std::slice::from_ref(&x))
+            .await
+            .unwrap();
+        assert_eq!(again, acked, "the committed retry resolves B's slot");
+    }
+
+    // F2: a stale ack that loses the checkpoint comparison on
+    // every CAS attempt must return failure with NO presented
+    // receipt written — receipts land only after the comparison
+    // wins under the settlement guard. Each attempt is paused
+    // in resolution while a disjoint ack moves the checkpoint.
+    #[tokio::test]
+    async fn b149t7_stale_ack_exhausting_retries_writes_no_receipt() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        let beta = BrainName::parse("team/beta").unwrap();
+        st.create_brain(&alpha, "a").await.unwrap();
+        st.create_brain(&beta, "b").await.unwrap();
+        b149_subscribe(&st, "sess-stale7", &["team/"]);
+        let a1 = b149_append(&st, "team/alpha", 5301, vec![]).await;
+        let a2 = b149_append(&st, "team/alpha", 5302, vec![]).await;
+        let a3 = b149_append(&st, "team/alpha", 5303, vec![]).await;
+        let x = b149_append(&st, "team/beta", 5311, vec![]).await;
+        let page = st.inbox_page("sess-stale7", 10).await.unwrap();
+        assert_eq!(page.len(), 4, "every event is delivered + sent");
+
+        // Attempt 1 pauses in resolution; a disjoint ack lands.
+        let (paused1, resume1) = install_after_snapshot_pause("sess-stale7");
+        let st2 = st.clone();
+        let x2 = x.clone();
+        let loser = tokio::spawn(async move { b149_ack(&st2, "sess-stale7", &[x2]).await });
+        paused1.await.expect("attempt 1 paused in resolution");
+        b149_ack(&st, "sess-stale7", std::slice::from_ref(&a1))
+            .await
+            .unwrap();
+        // Arm attempt 2 before releasing attempt 1.
+        let (paused2, resume2) = install_after_snapshot_pause("sess-stale7");
+        let _ = resume1.send(());
+        paused2.await.expect("attempt 2 paused in resolution");
+        b149_ack(&st, "sess-stale7", std::slice::from_ref(&a2))
+            .await
+            .unwrap();
+        let (paused3, resume3) = install_after_snapshot_pause("sess-stale7");
+        let _ = resume2.send(());
+        paused3.await.expect("attempt 3 paused in resolution");
+        b149_ack(&st, "sess-stale7", std::slice::from_ref(&a3))
+            .await
+            .unwrap();
+        let _ = resume3.send(());
+        let lost = loser.await.unwrap();
+        assert!(
+            matches!(lost, Err(BusError::Internal(ref m)) if m.starts_with("stale cursor")),
+            "the thrice-staled ack returns the stale refusal, got {lost:?}"
+        );
+
+        // No speculative presentation: beta holds no receipt for
+        // X, and the checkpoint's beta position never moved,
+        // while alpha advanced through the disjoint acks.
+        let beta_brain = st.brain(&beta).await.unwrap();
+        let key = "session:sess-stale7";
+        assert!(
+            beta_brain.partition.bus().acks(&x, key).unwrap().is_empty(),
+            "a refused ack writes no presented receipt"
+        );
+        let cur = b149_positions(&st, "sess-stale7");
+        assert_eq!(
+            cur.position(&BrainName::parse("tester/testhost/team/beta").unwrap()),
+            0,
+            "beta's checkpoint position never moved"
+        );
+        assert_eq!(
+            cur.position(&BrainName::parse("tester/testhost/team/alpha").unwrap()),
+            3,
+            "the disjoint acks advanced alpha"
+        );
+        // The losing ack still succeeds cleanly when retried
+        // without contention.
+        b149_ack(&st, "sess-stale7", std::slice::from_ref(&x))
+            .await
+            .unwrap();
+        assert_eq!(
+            beta_brain.partition.bus().acks(&x, key).unwrap(),
+            vec![brain_store::AckState::Presented]
+        );
     }
 }

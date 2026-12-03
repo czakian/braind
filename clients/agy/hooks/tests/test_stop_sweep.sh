@@ -307,6 +307,20 @@ for ev in events:
         call("attach", {"brains": [name + "/"], "write": name})
         result(True, json.dumps({"attached": [name + "/"],
                                   "write": name}))
+    elif kind == "attachnlwrite":
+        # Turn-6 (bac1): newline-suffixed write covered by a prefix spec.
+        # `$` in a match() grammar accepts the position before a final
+        # newline, so this once read as the valid name name itself.
+        prefix = name.split("/")[0] + "/"
+        call("attach", {"brains": [prefix], "write": name})
+        result(True, json.dumps({"attached": [prefix],
+                                 "write": name + "\n"}))
+    elif kind == "attachnlattached":
+        # Turn-6 (bac1): a newline-malformed attachment alongside an
+        # otherwise valid exact attachment covering the write.
+        call("attach", {"brains": [name], "write": name})
+        result(True, json.dumps({"attached": [name + "\n", name],
+                                 "write": name}))
     elif kind == "deletedupe":
         call("delete", {"brain": name, "confirm": name})
         result(True, '{"deleted": ' + json.dumps(name)
@@ -1115,6 +1129,86 @@ run_hook "$P_T5ERRBAD"
 expect_allow "error bad on otherwise eligible fixture exact allow"
 run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_ACK")"
 expect_continue "eligible control for newline-extraction cases continues"
+
+# --- Turn-6 (bac1) finding 1: a fence opened inside a Markdown
+# container (list item) still quotes its content, and a four-space-
+# indented delimiter inside a top-level fence is content, not a
+# closer (CommonMark allows at most three spaces before a closer,
+# relative to its container). Both once let a fenced example select
+# a durable write target. A genuine declaration after the real
+# closer still authorizes, pinning the bare name, not the example.
+T6_LIST_FENCE=$'Explain this README example.\n\n- ~~~text\n  Write target: alpha.\n  ~~~'
+auth_allow_cnt "$T6_LIST_FENCE" "declaration inside list-item tilde fence never authorizes"
+T6_INDENT_CLOSE=$'Explain this README example.\n~~~\n    ~~~\nWrite target: alpha.\n~~~'
+auth_allow_cnt "$T6_INDENT_CLOSE" "four-space-indented delimiter inside top-level fence does not close it"
+T6_ORDERED_FENCE=$'Explain this README example.\n\n1. ```text\n   Write target: alpha.\n   ```'
+auth_allow_cnt "$T6_ORDERED_FENCE" "declaration inside ordered-list fence never authorizes"
+T6_AFTER_LIST=$'Explain this README example.\n\n- ~~~text\n  Write target: alpha.\n  ~~~\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T6_AFTER_LIST" continue "bare declaration after a closed list-item fence authorizes"
+REASON_T6=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T6" == *'"braind"'* && "$REASON_T6" != *'alpha'* ]]; check "after-list-fence declaration pins braind, not fenced alpha" $?
+T6_AFTER_INDENT=$'Here is an example.\n~~~\n    ~~~\nstill the example\n~~~\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T6_AFTER_INDENT" continue "bare declaration after a fence whose indented delimiter was content authorizes"
+
+# --- Turn-6 (bac1) finding 2: typography and line wrapping do not
+# change a prohibition. A curly apostrophe, a line break where a
+# space was, and a non-breaking space restrict the governing turn
+# and stay sticky from an earlier explicit turn; the same fixtures
+# minus the negation continue.
+T6_CURLY="Don’t write anything to memory."
+T6_WRAPPED=$'Do not make any\ntool calls.'
+T6_NBSP=$(printf 'Do not make any\xc2\xa0tool calls.')
+t6_i=0
+for PROMPT in "$T6_CURLY" "$T6_WRAPPED" "$T6_NBSP"; do
+  t6_i=$((t6_i+1))
+  mktp "$TP_RESTR" "$PROMPT" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "turn6 typography/wrapping restricted current turn allows (#$t6_i)"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "turn6 current-turn restriction appended no counter (#$t6_i)" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "turn6 typography/wrapping earlier turn stays sticky (#$t6_i)"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "turn6 sticky restriction appended no counter (#$t6_i)" $?
+done
+T6_BENIGN_WRAP=$'Make any\ntool calls you need and summarize the hooks fix.'
+mktp "$TP_RESTR" "$T6_BENIGN_WRAP" attach:braind:OK
+run_hook "$(pay_in "$BRAINCWD" "$T6_BENIGN_WRAP" "$TP_RESTR")"
+expect_continue "wrapped fixture minus negation continues"
+T6_BENIGN_CURLY="Don’t worry, write anything useful to memory and summarize."
+mktp "$TP_RESTR" "$T6_BENIGN_CURLY" attach:braind:OK
+run_hook "$(pay_in "$BRAINCWD" "$T6_BENIGN_CURLY" "$TP_RESTR")"
+expect_continue "curly-apostrophe fixture without write prohibition continues"
+
+# --- Turn-6 (bac1) finding 3: a newline-suffixed acknowledgement
+# target is not silently trimmed into a valid brain name. Segment
+# validation is a full match, so a prefix-covered write carrying a
+# trailing newline, and a newline-malformed attachment alongside a
+# valid exact one, both fail closed with no counter append.
+for EV in attachnlwrite:alpha/beta attachnlattached:alpha; do
+  mktp "$TP_T3" "$BENIGN" "$EV"
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+  expect_allow "turn6 newline-malformed ack never establishes binding: $EV"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "newline-malformed ack appended no counter: $EV" $?
+done
+mktp "$TP_T3" "$BENIGN" attachprefix:plan/braind-hooks
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "well-formed prefix-covered ack still establishes (turn6 positive control)"
+
+# --- Turn-6 (bac1) finding 4: two path spellings of the SAME marker
+# file (cwd and cwd/.) need no comparison when TOML parsing is
+# unavailable. Markers deduplicate by file identity, not path
+# string; genuinely distinct markers still allow (turn-5 pair).
+T6_ONE="$TMPH/t6-one"; mkdir -p "$T6_ONE/.braind"
+printf 'name = "braind"\n' > "$T6_ONE/.braind/brain.toml"
+T6_ONE_P="Write target: braind. fix the hooks and note the gotcha"
+TP_T6ONE="$TMPH/tp-t6one.jsonl"; mktp "$TP_T6ONE" "$T6_ONE_P"
+SAVED_PP="${PYTHONPATH-}"; export PYTHONPATH="$NOTOML${SAVED_PP:+:$SAVED_PP}"
+run_hook "$(PAY "$(jq -n --arg cwd "$T6_ONE" --arg lui "$T6_ONE_P" --arg tp "$TP_T6ONE" --arg ws "$T6_ONE/." '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$ws]}')")"
+if [[ -n "$SAVED_PP" ]]; then export PYTHONPATH="$SAVED_PP"; else unset PYTHONPATH; fi
+expect_continue "parser unavailable: cwd and cwd/. reach one marker by identity (no comparison)"
 
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
 # the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442

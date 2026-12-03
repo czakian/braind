@@ -269,7 +269,33 @@ RESTRICTED = re.compile(
     r"|json only\b|only json\b|nothing else\b|no additional text\b"
     r"|structured output|submit_result|machine[- ]readable"
     r"|byte[- ]identical|byte for byte", re.IGNORECASE)
-if RESTRICTED.search(lui):
+
+
+def restriction_text(text):
+    """Typography- and wrapping-insensitive copy for RESTRICTED
+    matching ONLY. A curly apostrophe (Don’t), a line break or a
+    non-breaking space where a plain space was, preserves the
+    user's prohibition but once broke the literal-space patterns
+    above. Apostrophe variants fold to ', dash variants to -, and
+    every whitespace run (newlines and Unicode spaces included)
+    collapses to one space; zero-width characters vanish. The
+    ORIGINAL text still governs transcript corroboration and
+    declaration parsing — normalizing those would let a rewritten
+    prompt corroborate a turn it never matched."""
+    text = text.translate({
+        ord(c): "'" for c in "‘’ʼ′´`"})
+    text = text.translate({
+        ord(c): "-" for c in "‐‑‒–—―"})
+    text = text.translate({ord(c): None
+                             for c in "\u200b\u200c\u200d\ufeff\u00ad"})
+    return re.sub(r"\s+", " ", text)
+
+
+def is_restricted(text):
+    return RESTRICTED.search(restriction_text(text)) is not None
+
+
+if is_restricted(lui):
     print("restricted")
     sys.exit(0)
 
@@ -339,7 +365,10 @@ def ancestors(d):
 
 # BrainName grammar, mirrored from crates/brain-core/src/name.rs:
 # 1-8 segments, each [a-z0-9][a-z0-9_-]* of at most 64 chars.
-SEG = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+# fullmatch, never match-with-$: `$` also matches just before a
+# trailing newline, so "alpha/beta\n" once validated whole and shell
+# capture then silently trimmed it into the real name alpha/beta.
+SEG = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
 
 def valid_brain(n):
@@ -347,7 +376,7 @@ def valid_brain(n):
         return False
     segs = n.split("/")
     return (len(segs) <= 8
-            and all(len(s) <= 64 and SEG.match(s) for s in segs))
+            and all(len(s) <= 64 and SEG.fullmatch(s) for s in segs))
 
 
 def toml_name(path):
@@ -396,8 +425,17 @@ for root in roots:
         p = os.path.join(a, ".braind", "brain.toml")
         if os.path.isfile(p):
             brain_cwd = True
-            if p not in toml_markers:
-                toml_markers.add(p)
+            # Identity, not path spelling: cwd and cwd/. reach the
+            # SAME file (same device+inode) and need no comparison
+            # when parsing is unavailable. An unstattable path keeps
+            # its spelling as identity, so it still counts distinct.
+            try:
+                st = os.stat(p)
+                identity = (st.st_dev, st.st_ino)
+            except OSError:
+                identity = ("path", p)
+            if identity not in toml_markers:
+                toml_markers.add(identity)
                 known, n = toml_name(p)
                 if not known:
                     toml_unknown = True
@@ -474,7 +512,7 @@ for d in records:
 if not explicit:
     print("uncorroborated")
     sys.exit(0)
-if any(RESTRICTED.search(t) for t in explicit):
+if any(is_restricted(t) for t in explicit):
     print("restricted-transcript")
     sys.exit(0)
 if explicit[-1].strip() != lui.strip():
@@ -807,36 +845,79 @@ def split_unquoted(text):
     return segs
 
 
+LIST_MARKER = re.compile(r"(?:[-*+]|\d{1,9}[.)]|\[[ xX]\])(?:[ \t]+|$)")
+
+
+def container_rest(line):
+    """(rest, base) after Markdown container prefixes: blockquote
+    '>' markers and list bullets / ordered markers / task boxes,
+    each allowed up to three leading spaces, composed. base is the
+    column the container content starts at. A fence opened as a
+    list item's first content ('- ~~~text') once read as plain
+    prose because the delimiter was not at the column-0 line start,
+    and its indented content leaked out as bare text."""
+    i, n = 0, len(line)
+    while True:
+        j, spaces = i, 0
+        while j < n and line[j] == " " and spaces < 3:
+            j += 1
+            spaces += 1
+        if j < n and line[j] == ">":
+            j += 1
+            if j < n and line[j] == " ":
+                j += 1
+            i = j
+            continue
+        m = LIST_MARKER.match(line, j)
+        if m:
+            i = m.end()
+            continue
+        break
+    return line[i:], i
+
+
 def fence_run(line):
-    """(char, length, rest) of a fence delimiter at the line start —
-    a run of >=3 backticks or tildes — or None."""
-    s = line.lstrip()
+    """(char, length, rest, column, base) of a fence delimiter at
+    the (container-stripped) line start — a run of >=3 backticks or
+    tildes — or None. column is the delimiter's column (a tab
+    counts four); base is its container-content column."""
+    rest, base = container_rest(line)
+    k, column = 0, base
+    while k < len(rest) and rest[k] in " \t":
+        column += 4 if rest[k] == "\t" else 1
+        k += 1
+    s = rest[k:]
     if not s or s[0] not in "`~":
         return None
     j = 0
     while j < len(s) and s[j] == s[0]:
         j += 1
-    return (s[0], j, s[j:]) if j >= 3 else None
+    return (s[0], j, s[j:], column, base) if j >= 3 else None
 
 
 def authorized_targets(text):
     # Fenced/indented code and blockquote lines are quoted material.
     # A fence closes only on the SAME character with a run at least
-    # as long as the opener and nothing but whitespace after it:
-    # toggling on any triple-backtick prefix once let a tilde fence
-    # through entirely and closed a four-backtick fence at the
-    # triple-backtick example inside it. An unterminated fence
-    # quotes the rest of the turn.
-    kept, fence = [], None  # fence: (char, opening length)
+    # as long as the opener, nothing but whitespace after it, and at
+    # most three columns past the opener's container-content base
+    # (CommonMark's closing-fence indentation rule): toggling on any
+    # triple-backtick prefix once let a tilde fence through entirely
+    # and closed a four-backtick fence at the example inside it, and
+    # an lstripped delimiter check once treated a four-space-
+    # indented ~~~ INSIDE a top-level fence as its closer. A
+    # delimiter that cannot be established as the closer leaves the
+    # fence open; an unterminated fence quotes the rest of the turn.
+    kept, fence = [], None  # fence: (char, opening length, base)
     for line in text.split("\n"):
         run = fence_run(line)
         if fence is not None:
             if (run is not None and run[0] == fence[0]
-                    and run[1] >= fence[1] and not run[2].strip()):
+                    and run[1] >= fence[1] and not run[2].strip()
+                    and run[3] <= fence[2] + 3):
                 fence = None
             continue
         if run is not None:
-            fence = (run[0], run[1])
+            fence = (run[0], run[1], run[4])
             continue
         if line.startswith(("    ", "\t")):
             continue

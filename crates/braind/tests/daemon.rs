@@ -6295,6 +6295,47 @@ async fn t3d_register(addr: std::net::SocketAddr, session: &str, brains: &[&str]
     assert_eq!(reply["result"]["isError"], false, "attach: {reply}");
 }
 
+/// M4 (item 43): registration appended ONE `presence_delta`
+/// (seq 1) into each attached space, so a fresh registered
+/// session's inbox/digest starts with exactly `spaces` deltas —
+/// never empty. Assert that exact run via an inbox handoff and
+/// ack it (seq 1 is ackable under the contiguous ack law — the
+/// accepted M4 pattern), restoring the absent-digest baseline
+/// the pre-M4 t3d assertions below were written against.
+/// Returns the acked delta ids.
+async fn t3d_settle_registration(
+    addr: std::net::SocketAddr,
+    session: &str,
+    spaces: usize,
+) -> Vec<String> {
+    let page = t3d_call(addr, session, "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(page["result"]["isError"], false, "inbox: {page}");
+    let body: Value = serde_json::from_str(&t3d_c0(&page)).unwrap();
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        spaces,
+        "one registration presence_delta per attached space: {body}"
+    );
+    let mut ids = Vec::new();
+    for item in items {
+        assert_eq!(item["class"], "presence_delta", "{body}");
+        ids.push(item["event_id"].as_str().unwrap().to_string());
+    }
+    let acked = t3d_call(
+        addr,
+        session,
+        "bus",
+        json!({ "op": "ack", "event_ids": ids }),
+    )
+    .await;
+    assert_eq!(
+        acked["result"]["isError"], false,
+        "registration delta(s) ack as the contiguous seq-1 run: {acked}"
+    );
+    ids
+}
+
 /// Direct bus append with an explicit stable id (the E5 test pattern).
 async fn t3d_publish(
     state: &AppState,
@@ -6328,6 +6369,12 @@ async fn t3d_legacy_digest_content1_and_content0_invariant() {
     let addr = t3d_serve(&h).await;
     let s = "t3d-basic";
     t3d_register(addr, s, &[T3D_A]).await;
+    // M4: settle the one registration presence_delta (seq 1) so
+    // the absent-digest baseline below is genuinely absent.
+    let presence = t3d_settle_registration(addr, s, 1).await;
+    assert_eq!(presence.len(), 1);
+    let settled_cursor = h.state.session(s).cursor_blob.clone();
+    assert!(settled_cursor.is_some(), "acking seq 1 settles a cursor");
 
     let baseline = t3d_call(addr, s, "plan", json!({ "brain": T3D_A, "op": "list" })).await;
     assert_eq!(
@@ -6374,8 +6421,9 @@ async fn t3d_legacy_digest_content1_and_content0_invariant() {
     ] {
         assert!(digest.contains(needle), "digest names {needle}: {digest}");
     }
-    assert!(
-        h.state.session(s).cursor_blob.is_none(),
+    assert_eq!(
+        h.state.session(s).cursor_blob,
+        settled_cursor,
         "presenting a digest never advances the cursor"
     );
 
@@ -6425,6 +6473,12 @@ async fn t3d_two_space_interleave_no_skip_no_dup() {
     let addr = t3d_serve(&h).await;
     let s = "t3d-interleave";
     t3d_register(addr, s, &[T3D_A, T3D_B]).await;
+    // M4: settle BOTH registration presence_deltas (seq 1 of each
+    // space) as the contiguous head run; the interleave below is
+    // then exactly the scripted events, and a1 acks alone as the
+    // next contiguous event of its space.
+    let presence = t3d_settle_registration(addr, s, 2).await;
+    assert_eq!(presence.len(), 2, "one delta per space");
 
     let a1 = t3d_publish(&h.state, T3D_A, 60201, StoreClass::Chat, "a first").await;
     let reply = t3d_call(addr, s, "plan", json!({ "brain": T3D_A, "op": "list" })).await;
@@ -6483,6 +6537,12 @@ async fn t3d_expired_cursor_digest_carries_resync_line() {
     let addr = t3d_serve(&h).await;
     let s = "t3d-expired";
     t3d_register(addr, s, &[T3D_A]).await;
+    // M4: the registration presence_delta occupies seq 1 of the
+    // log; settle it (the cursor lands at seq 1) so the baseline
+    // is absent-digest. Retention below still counts the delta:
+    // acking never rewrites the log.
+    let presence = t3d_settle_registration(addr, s, 1).await;
+    assert_eq!(presence.len(), 1);
     let baseline = t3d_call(addr, s, "plan", json!({ "brain": T3D_A, "op": "list" })).await;
 
     for i in 0..6u128 {
@@ -6495,8 +6555,9 @@ async fn t3d_expired_cursor_digest_carries_resync_line() {
         )
         .await;
     }
-    // Checkpoint at seq 1, then archive everything but the newest
-    // two (floor becomes seq 4): the cursor is pre-window.
+    // Checkpoint at seq 1 (the M4 presence_delta; the six chats
+    // are seqs 2..=7), then archive everything but the newest two
+    // (floor becomes seq 5): the cursor is pre-window.
     let brain = h
         .state
         .brain(&BrainName::parse(T3D_A).unwrap())
@@ -6518,8 +6579,8 @@ async fn t3d_expired_cursor_digest_carries_resync_line() {
         .bus()
         .archive_sweep(chrono::Utc::now(), &caps)
         .unwrap();
-    assert_eq!(moved, 4, "four oldest archived");
-    assert_eq!(brain.partition.bus().window_floor_seq().unwrap(), 4);
+    assert_eq!(moved, 5, "five oldest archived (delta + four chats)");
+    assert_eq!(brain.partition.bus().window_floor_seq().unwrap(), 5);
 
     let reply = t3d_call(addr, s, "plan", json!({ "brain": T3D_A, "op": "list" })).await;
     assert_eq!(
@@ -6608,6 +6669,10 @@ async fn t3d_envelope_clamp_bounds_preview_not_explicit_pull() {
     let addr = t3d_serve(&h).await;
     let s = "t3d-clamp";
     t3d_register(addr, s, &[T3D_A]).await;
+    // M4: settle the registration presence_delta (seq 1) so the
+    // clamp counts below are exactly the eight scripted chats.
+    let presence = t3d_settle_registration(addr, s, 1).await;
+    assert_eq!(presence.len(), 1);
     for i in 0..8u128 {
         let body = format!("clamp event {i} {}", "payload ".repeat(6));
         t3d_publish(&h.state, T3D_A, 60501 + i, StoreClass::Chat, &body).await;
@@ -6714,13 +6779,10 @@ async fn t3d_shim_and_legacy_content1_are_byte_identical() {
         "session registered"
     );
 
-    let shim_base = t3d_shim_call(
-        &mut client,
-        2,
-        "plan",
-        json!({ "brain": T3D_A, "op": "list" }),
-    )
-    .await;
+    // M4: registration left ONE presence_delta (seq 1) in the
+    // space — the baseline is delta-only, never empty. It is NOT
+    // settled here: parity must hold with the delta in BOTH
+    // digests, exactly as it must for the scripted events below.
     let legacy_base = t3d_call(
         http_addr,
         sid,
@@ -6728,14 +6790,45 @@ async fn t3d_shim_and_legacy_content1_are_byte_identical() {
         json!({ "brain": T3D_A, "op": "list" }),
     )
     .await;
+    let base_digest = t3d_c1(&legacy_base).expect("legacy carries the registration delta");
     assert!(
-        t3d_c1(&shim_base).is_none() && t3d_c1(&legacy_base).is_none(),
-        "no events yet"
+        base_digest.starts_with("braind-digest: 1 unacked (presence_delta=1)"),
+        "{base_digest}"
+    );
+    let presence_ids = t3d_digest_ids(&base_digest);
+    assert_eq!(presence_ids.len(), 1, "exactly the delta: {base_digest}");
+    let presence_id = presence_ids.into_iter().next().unwrap();
+    // The shim's digest rides its next reply once its stream has
+    // the delta (poll like the blocker wait below).
+    let mut shim_base = t3d_shim_call(
+        &mut client,
+        2,
+        "plan",
+        json!({ "brain": T3D_A, "op": "list" }),
+    )
+    .await;
+    for i in 0..200u64 {
+        if t3d_c1(&shim_base).is_some_and(|d| d.contains(&presence_id)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        shim_base = t3d_shim_call(
+            &mut client,
+            500 + i,
+            "plan",
+            json!({ "brain": T3D_A, "op": "list" }),
+        )
+        .await;
+    }
+    assert_eq!(
+        t3d_c1(&shim_base).as_deref(),
+        Some(base_digest.as_str()),
+        "content[1] parity, registration delta only"
     );
     assert_eq!(
         t3d_c0(&shim_base),
         t3d_c0(&legacy_base),
-        "content[0] parity, bare"
+        "content[0] parity, delta-only"
     );
 
     t3d_publish(&h.state, T3D_A, 60601, StoreClass::Chat, "standup notes").await;
@@ -6766,6 +6859,12 @@ async fn t3d_shim_and_legacy_content1_are_byte_identical() {
     }
     let shim_digest = t3d_c1(&shim_reply).expect("shim digest surfaced");
     assert!(shim_digest.contains(&blocker), "{shim_digest}");
+    // The unacked run is delta + chat + blocker on both transports.
+    assert!(
+        shim_digest.starts_with("braind-digest: 3 unacked (chat=1 blocker=1 presence_delta=1)"),
+        "{shim_digest}"
+    );
+    assert!(shim_digest.contains(&presence_id), "{shim_digest}");
 
     let legacy_reply = t3d_call(
         http_addr,
@@ -6787,7 +6886,7 @@ async fn t3d_shim_and_legacy_content1_are_byte_identical() {
     assert_eq!(
         t3d_c0(&legacy_reply),
         t3d_c0(&legacy_base),
-        "content[0] invariant vs bare run"
+        "content[0] invariant vs delta-only run"
     );
 }
 

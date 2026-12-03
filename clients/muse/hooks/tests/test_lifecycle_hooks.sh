@@ -4152,6 +4152,194 @@ catfiles "$TPST" "$AF1" "$AF2" "$AF3"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(exact drain to A, absent target, benign B) blocks (4370 t4 #9 absent control)" $?
 
+# (4370 t5) The record SET decides: duplicates, order and aliases
+# are normalized before any retirement; proven carriage, immutable
+# explicit receivers, full alias text, and per-field validation.
+mk5_started_alias(){ # prompt, outfile, run_id, record_id, source_id (""=omit)
+  python3 -c 'import json,sys; pay={"event":{"kind":"started","prompt":sys.argv[1]},"kind":"run","run_id":sys.argv[3]}; pay.update({"source_run_record_id":sys.argv[5]} if sys.argv[5] else {}); print(json.dumps({"id":sys.argv[4],"payload_type":"runtime.session","payload":pay}))' "$1" "$2" "$3" "$4" "$5" > "$2"
+}
+mk5_drained_evpayload(){ # nested_text, benign, outfile, item_id, record_id, run_id — user drain, literal only in event.payload.prompt
+  python3 -c 'import json,sys; t,ben=sys.argv[1],sys.argv[2]; snap={"disposition":"steer","body":ben,"payload":{"prompt":ben},"source":{"source":"user_steer"}}; ev={"kind":"inbox_item_drained","item_id":sys.argv[4],"drain_target_run_stream":{"kind":"run","id":sys.argv[6]},"delivery_snapshot":snap,"payload":{"prompt":t}}; print(json.dumps({"id":sys.argv[5],"payload_type":"runtime.session","payload":{"event":ev,"kind":"run","run_id":sys.argv[6]}}))' "$1" "$2" "$3" "$4" "$5" "$6" > "$3"
+}
+mk5_tiu_nested(){ # outer, nested, raw kind JSON, outfile, run_id, record_id — tiu, nested event.payload.prompt
+  python3 -c 'import json,sys; ev={"kind":json.loads(sys.argv[3]),"payload":{"prompt":sys.argv[2]}}; print(json.dumps({"id":sys.argv[6],"payload_type":"turn.input.user","payload":{"prompt":sys.argv[1],"run_id":sys.argv[5],"event":ev}}))' "$1" "$2" "$3" "$4" "$5" "$6" > "$4"
+}
+mk5_catalog(){ # outfile, record_id, raw causation JSON ("ABSENT"=omit) — tool identity catalog carrier
+  python3 -c 'import json,sys; d={"id":sys.argv[2],"payload_type":"runtime.mcp_tool_identity_catalog","payload":{"entries":[]}}; d.update({} if sys.argv[3]=="ABSENT" else {"causation_id":json.loads(sys.argv[3])}); print(json.dumps(d))' "$1" "$2" "$3" > "$1"
+}
+mk5_drained_malf(){ # text, outfile, mode(valid|runid|kind|disp), causation_id, item_id, target, record_id — user drain, one malformed field
+  python3 -c 'import json,sys; t,mode=sys.argv[1],sys.argv[3]; snap={"disposition":([] if mode=="disp" else "steer"),"body":t,"payload":{"prompt":t},"source":{"source":"user_steer"}}; ev={"kind":"inbox_item_drained","item_id":sys.argv[5],"drain_target_run_stream":{"kind":"run","id":sys.argv[6]},"delivery_snapshot":snap}; pay={"event":ev,"kind":([] if mode=="kind" else "run"),"run_id":([] if mode=="runid" else sys.argv[6])}; print(json.dumps({"id":sys.argv[7],"causation_id":sys.argv[4],"payload_type":"runtime.session","payload":pay}))' "$1" "$2" "$3" "$4" "$5" "$6" "$7" > "$2"
+}
+# (4370 t5 #1) A partial QUEUE retires only the block it carried,
+# in both arrival orders (the drain twin is t4 #1).
+mk_intent_2blocks "Check the notes." "Return only JSON." "$AF1" "intent-I" "rec-acc-I"
+mk_queued_item_caus "Check the notes." "$AF2" "item-Q" "user_steer" "run-A" "rec-que-Q" "intent-I"
+mk_started_run "summarize the second issue" "$AF3" "run-B" "rec-start-B"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(partial queue after two-block acceptance) silent (4370 t5 #1 acc-first)" $?
+catfiles "$TPST" "$AF2" "$AF1" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(partial queue before two-block acceptance) silent (4370 t5 #1 queue-first)" $?
+mk_intent_id "Return only JSON." "$AF1" "intent-I" "rec-acc-I"
+mk_queued_item_caus "Return only JSON." "$AF2" "item-Q" "user_steer" "run-A" "rec-que-Q" "intent-I"
+catfiles "$TPST" "$AF2" "$AF1" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(full queue carriage before acceptance, benign B) blocks (4370 t5 #1 control)" $?
+# (4370 t5 #2) A ref-less confirmation for A after exact start B
+# never clears B on acceptance-arrival evidence alone, and a
+# byte-identical duplicate acceptance changes nothing.
+mk_started_run "Return only JSON." "$AF1" "run-B" "rec-start-B"
+mk_intent_id "also check timing." "$AF2" "intent-I" "rec-acc-I"
+mk_mat_delivery_rec "$AF3" "rec-mat-1" "intent-I" "run-A" "del-I" "rec-acc-I"
+mk_mat_top_named "$AF4" "rec-mat-topA" "run-A" "intent-I" "rec-acc-I" ""
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(exact B, benign acc, delivery+confirmation A) silent (4370 t5 #2 single)" $?
+catfiles "$TPST" "$AF2" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(duplicate acceptance prepended) silent (4370 t5 #2 prepend)" $?
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(duplicate acceptance appended) silent (4370 t5 #2 append)" $?
+mk_started_run "summarize the second issue" "$AF1" "run-B" "rec-start-B"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(benign B, delivery+confirmation A, duplicate acc) blocks (4370 t5 #2 control)" $?
+# (4370 t5 #3) A late start alias restores the referenced start's
+# text onto the materialization's receiver, in both orders.
+mk5_started_alias "Return only JSON." "$AF1" "run-A" "rec-S" ""
+mk5_started_alias "Return only JSON." "$AF2" "run-A" "rec-S" "SRC"
+mk_started_run "summarize the second issue" "$AF3" "run-B" "rec-start-B"
+mk_intent_id "also check timing." "$AF4" "intent-I" "rec-acc-I"
+mk_mat_delivery_rec "$AF5" "rec-mat-B" "intent-I" "run-B" "SRC" "rec-acc-I"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(alias replay before mat via SRC to B) silent (4370 t5 #3 alias-first)" $?
+catfiles "$TPST" "$AF1" "$AF3" "$AF4" "$AF5" "$AF2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(alias replay after mat via SRC to B) silent (4370 t5 #3 alias-late)" $?
+mk5_started_alias "also check timing." "$AF1" "run-A" "rec-S" ""
+mk5_started_alias "also check timing." "$AF2" "run-A" "rec-S" "SRC"
+catfiles "$TPST" "$AF1" "$AF3" "$AF4" "$AF5" "$AF2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(benign start alias-late via SRC to B) blocks (4370 t5 #3 control)" $?
+# (4370 t5 #4a) Explicit queue receiver (caus omitted) immutable.
+mk_queued_item "also check timing." "$AF1" "item-Q" "user_steer" "run-A" "rec-que-Q"
+mk_started_run "summarize the second issue" "$AF2" "run-B" "rec-start-B"
+mk_mat_top_named "$AF3" "rec-mat-C" "run-C" "" "" "rec-que-Q"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(caus-less queue to A, confirmation reassigns C) silent (4370 t5 #4 queue)" $?
+mk_mat_top_named "$AF3" "rec-mat-C" "run-A" "" "" "rec-que-Q"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(caus-less queue to A, confirmation for A) blocks (4370 t5 #4 queue control)" $?
+# (4370 t5 #4b) Explicit drain receiver reconciles against an
+# ACTIVE delivery of the same drain record, not only top-level.
+mk_intent_id "Return only JSON." "$AF1" "intent-I" "rec-acc-I"
+mk_drained_caus_tgt "Return only JSON." "Return only JSON." "$AF2" "rec-drn-Q" "intent-I" "item-Q" "run-A" "run-A"
+mk_started_run "summarize the second issue" "$AF3" "run-B" "rec-start-B"
+mk_mat_delivery_rec "$AF4" "rec-mat-C" "intent-I" "run-C" "rec-drn-Q" "rec-acc-I"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(drain to A, active delivery of drain reassigns C) silent (4370 t5 #4 drain)" $?
+mk_mat_delivery_rec "$AF4" "rec-mat-C" "intent-I" "run-A" "rec-drn-Q" "rec-acc-I"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(drain to A, active delivery of drain for A) blocks (4370 t5 #4 drain control)" $?
+# (4370 t5 #5) ID-less NON-user drain source is rechecked against
+# late user queues, symmetric with t4 #7.
+mk_queued_item "Return only JSON." "$AF1" "item-Q" "user_steer" "run-A" "rec-que-Q"
+mk_drained_full "Return only JSON." "$AF2" "" "run-A" "run-A" '{"source":"subagent_result"}' "rec-drn-Q"
+mk_started_run "summarize the second issue" "$AF3" "run-B" "rec-start-B"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(user queue before ID-less subagent drain) silent (4370 t5 #5 queue-first)" $?
+catfiles "$TPST" "$AF2" "$AF1" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(user queue after ID-less subagent drain) silent (4370 t5 #5 drain-first)" $?
+mk_queued_item "Return only JSON." "$AF1" "item-Q" "subagent_result" "run-A" "rec-que-Q"
+catfiles "$TPST" "$AF2" "$AF1" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(subagent queue after ID-less subagent drain, benign B) blocks (4370 t5 #5 control)" $?
+# (4370 t5 #6a) event.payload.prompt on a user drain is an
+# instruction location like every other.
+mk_started_run "fix the hooks and note the gotcha" "$AF1" "run-A" "rec-start-A"
+mk5_drained_evpayload "Do not use tools." "also check timing." "$AF2" "item-Q" "rec-drn-Q" "run-A"
+catfiles "$TPST" "$AF1" "$AF2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(user drain no-tools in event.payload.prompt) silent (4370 t5 #6 drain)" $?
+mk5_drained_evpayload "also check timing." "also check timing." "$AF2" "item-Q" "rec-drn-Q" "run-A"
+catfiles "$TPST" "$AF1" "$AF2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(user drain benign event.payload.prompt) blocks (4370 t5 #6 drain control)" $?
+# (4370 t5 #6b) A nested instruction on turn.input.user under an
+# unclassified or malformed event kind is indeterminate.
+for RAWKIND in '"future_kind"' '[]'; do
+  mk5_tiu_nested "fix the hooks and note the gotcha" "Do not use tools." "$RAWKIND" "$AF1" "run-A" "rec-tiu-A"
+  catfiles "$TPST" "$AF1"
+  run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+  [[ -z "$OUT" && $EC -eq 0 ]]; check "stop(tiu nested no-tools, event kind $RAWKIND) silent (4370 t5 #6 tiu)" $?
+done
+mk5_tiu_nested "fix the hooks and note the gotcha" "fix the hooks and note the gotcha" '"note"' "$AF1" "run-A" "rec-tiu-A"
+catfiles "$TPST" "$AF1"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(tiu nested prompt agrees with outer) blocks (4370 t5 #6 tiu control)" $?
+# (4370 t5 #7) A malformed causal parent on a referenced catalog
+# record is indeterminate-and-present, never a grounded leaf.
+mk_started_run "fix the hooks and note the gotcha" "$AF1" "run-A" "rec-start-A"
+mk_intent_id "Return only JSON." "$AF2" "intent-I" "rec-acc-I"
+mk_mat_delivery_rec_caus "$AF4" "rec-mat-1" "intent-I" "run-A" "del-I" "rec-acc-I" "P"
+mk_started_run "summarize the second issue" "$AF5" "run-C" "rec-start-C"
+for RAWCAUS in '[]' '{}' 'false'; do
+  mk5_catalog "$AF3" "P" "$RAWCAUS"
+  catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF5"
+  run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+  [[ -z "$OUT" && $EC -eq 0 ]]; check "stop(catalog parent P malformed caus $RAWCAUS) silent (4370 t5 #7)" $?
+done
+mk5_catalog "$AF3" "P" "ABSENT"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(catalog parent P grounded leaf) blocks (4370 t5 #7 control)" $?
+# (4370 t5 #8) Malformed drain receiver/discriminator fields
+# never normalize to absence beside a valid explicit target.
+mk_intent_id "Return only JSON." "$AF1" "intent-I" "rec-acc-I"
+mk_started_run "summarize the second issue" "$AF3" "run-B" "rec-start-B"
+for MODE in runid kind disp; do
+  mk5_drained_malf "Return only JSON." "$AF2" "$MODE" "intent-I" "item-Q" "run-A" "rec-drn-Q"
+  catfiles "$TPST" "$AF1" "$AF2" "$AF3"
+  run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+  [[ -z "$OUT" && $EC -eq 0 ]]; check "stop(exact drain to A, malformed $MODE) silent (4370 t5 #8 $MODE)" $?
+done
+mk5_drained_malf "Return only JSON." "$AF2" "valid" "intent-I" "item-Q" "run-A" "rec-drn-Q"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(exact drain to A, all fields valid) blocks (4370 t5 #8 control)" $?
+# (4370 t5 #9) Delivered state is terminal through an INDIRECT
+# link: acceptance I -> receiver-less queue Q -> delivery to A,
+# with I before Q, between Q and delivery, or after delivery.
+mk_intent_id "Return only JSON." "$AF1" "intent-I" "rec-acc-I"
+mk_queued_caus "Return only JSON." "$AF2" "item-Q" "rec-que-Q" "intent-I"
+mk_mat_delivery_rec "$AF3" "rec-mat-A" "intent-absent" "run-A" "rec-que-Q" "env-absent"
+mk_started_run "summarize the second issue" "$AF4" "run-B" "rec-start-B"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(indirect I-Q-mat delivery, I first) blocks (4370 t5 #9 mat-before)" $?
+catfiles "$TPST" "$AF2" "$AF1" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(indirect I-Q-mat delivery, I between) blocks (4370 t5 #9 mat-between)" $?
+catfiles "$TPST" "$AF2" "$AF3" "$AF1" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(indirect I-Q-mat delivery, I last) blocks (4370 t5 #9 mat-after)" $?
+mk_drained_caus_tgt "Return only JSON." "Return only JSON." "$AF3" "rec-drn-Q" "rec-que-Q" "item-Q" "run-A" "run-A"
+catfiles "$TPST" "$AF2" "$AF1" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(indirect I-Q-drain delivery, I between) blocks (4370 t5 #9 drain-between)" $?
+catfiles "$TPST" "$AF2" "$AF3" "$AF1" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(indirect I-Q-drain delivery, I last) blocks (4370 t5 #9 drain-after)" $?
+
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)
 for PROMPT in "Do not call any tools. Reply with exactly: NOTED" \

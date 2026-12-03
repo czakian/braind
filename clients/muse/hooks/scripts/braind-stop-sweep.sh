@@ -242,7 +242,22 @@
 #      edge enters grounding; a single recovered queue source
 #      decides an ID-less drain; every drain prompt location is
 #      an instruction; and a supplied drain target validates
-#      kind and ID before any fallback. A
+#      kind and ID before any fallback. Review 4370 t5: a
+#      queue retires only blocks it carried (per-block
+#      carriage, both orders); confirmation freshness is
+#      proven by start references, never acceptance arrival
+#      or duplicate placement; materialization texts
+#      re-resolve against the completed alias map; explicit
+#      queue/drain receivers are immutable against every
+#      materialization kind, causation id or not; ID-less
+#      non-user drains recheck sources against all queues;
+#      nested event-payload prompts are instruction
+#      locations on drains and user inputs; a malformed
+#      causal parent on any carrier is indeterminate-and-
+#      present in grounding; malformed drain receiver and
+#      discriminator fields retire nothing; and delivered
+#      state is terminal through indirect (queue-mediated)
+#      links via completed owner identity. A
 #      repeated start confirmation never clears
 #      that run's later steers; a recognized user event (by
 #      payload_type) with a malformed non-object payload, and a
@@ -520,10 +535,26 @@ mat_sightings = []  # (candidate ids, record id, outcome kind,
 # delivery (intent / envelope / delivery record / causation)
 # keep one receiver even when no acceptance ever owned it
 # (4370 t3 #3).
-receiver_bindings = []  # (id set, run) per START that consumed
-# an accepted entry by identity (4370 t3 #3): a start is a
-# receiver binding exactly like a materialization, so the final
-# receiver reconciliation weighs both record types together.
+receiver_bindings = []  # (id set, run, kind) per START that
+# consumed an accepted entry by identity, or QUEUE that named
+# its receiver (4370 t3 #3, t5 #4): kind is "start" or "queue",
+# so carriage and reconciliation can tell turn ownership from
+# a delivery receiver. The final receiver reconciliation
+# weighs all record types together.
+queue_carriage = []  # (id set, texts, run) per user queue that
+# named a receiver (4370 t5 #1): a queue proves delivery only
+# of the texts IT carried, exactly like a drain (t4 #1) —
+# acceptance blocks no carrier delivered stay pending in
+# either arrival order.
+nonuser_drain_sightings = []  # (texts, source) per ID-less
+# decoded non-user drain (4370 t5 #5): rechecked against the
+# complete queue set at transcript end, symmetric with the
+# user-drain re-resolution (t4 #7) — a late user queue with
+# the same text is a disputed attribution whenever it arrived.
+malformed_caus_ids = set()  # record ids whose supplied
+# causation_id is present but not a string (4370 t5 #7), on
+# ANY carrier: the record is indeterminate-and-present, so a
+# claim grounding through it is ungrounded, never a leaf.
 owner_first_seq = {}  # accepted owner -> seq its acceptance was
 # first seen (4370 t4 #2): a top-level confirmation whose
 # instruction was accepted before the start that opened the
@@ -1009,7 +1040,7 @@ def _note_start_link(rec_id, srcs, caus_id, run_id):
             start_link_emitted.add((canon, run, c))
             receiver_bindings.append((
                 expand_ids([rec_id] + _as_id_list(srcs))
-                | canonical_ids(canon) | {c}, run))
+                | canonical_ids(canon) | {c}, run, "start"))
 
 def owners_for(ids):
     # (owners, conflicted): accepted owners over the CANONICAL
@@ -1043,7 +1074,7 @@ def persist_start_owner(entry, rec_id, source_id, run_id=None):
         # reconciled with every materialization at the end.
         receiver_bindings.append((ids | {
             i for i in entry.get("ids", ())
-            if isinstance(i, str) and i}, run_id))
+            if isinstance(i, str) and i}, run_id, "start"))
     # The start's consumption of the entry is a retirement like
     # any other (53ca t6 #1): claim start ids + entry ids as one
     # instruction, revalidated when the owner window closes.
@@ -1330,6 +1361,14 @@ if path:
         caus_id = d.get("causation_id")  # native logs chain each
         # delivery line to its intent by causation (7e30 t4 #1)
         if isinstance(rec_id, str) and rec_id \
+                and "causation_id" in d and caus_id is not None \
+                and not isinstance(caus_id, str):
+            # Malformed causal parent on ANY carrier (4370
+            # t5 #7): present-but-unreadable, so this record can
+            # ground nothing — recorded here for the final
+            # grounding walk, whatever its payload_type.
+            malformed_caus_ids.add(rec_id)
+        if isinstance(rec_id, str) and rec_id \
                 and isinstance(caus_id, str) and caus_id:
             # EVERY record's explicit causal edge is retained
             # (4370 t4 #6): an intermediate record that can
@@ -1484,22 +1523,48 @@ if path:
                 _acc_ids = {i for i in (
                     payload.get("intent_id"), rec_id)
                     if isinstance(i, str) and i}
+                # Matching is by completed identity, not raw
+                # intersection (4370 t5 #9): a queue/drain/
+                # materialization chained to this acceptance
+                # through an intermediate record carries this
+                # owner after propagation above, so an indirect
+                # I -> Q -> delivery chain reconciles exactly
+                # like a direct reference, in any arrival order.
+                def _acc_match(_ids):
+                    return any(
+                        _i in _acc_ids
+                        or accepted_owner.get(_i) == _owner
+                        for _i in expand_ids(sorted(_ids)))
+                _owned_ids = {
+                    _i for _i, _o in accepted_owner.items()
+                    if _o == _owner} | set(_acc_ids)
+                # FULL-carriage receivers: materializations and
+                # starts, which take the entry's complete text
+                # set. Queues are NOT full carriers (4370
+                # t5 #1): including their bindings here assigned
+                # every accepted block to a queue's receiver
+                # even when the queue carried only one block.
                 _mat_recv = {
                     _sr for (_si, _srec2, _sk2, _sr, _sd2)
-                    in mat_sightings if _si & _acc_ids} | {
-                    _br for (_bi, _br) in receiver_bindings
-                    if _bi & _acc_ids}
-                # A prior DRAIN proves delivery only of the
-                # blocks it actually carried (4370 t4 #1):
-                # reconcile it text by text, exactly as the
-                # acceptance-first order consumes only delivered
-                # texts — blocks no record delivered stay pending.
+                    in mat_sightings if _acc_match(_si)} | {
+                    _br for (_bi, _br, _bk) in receiver_bindings
+                    if _bk == "start" and _acc_match(_bi)}
+                # A prior DRAIN or QUEUE proves delivery only
+                # of the blocks it actually carried (4370
+                # t4 #1, t5 #1): reconcile text by text,
+                # exactly as the acceptance-first order
+                # consumes only delivered texts — blocks no
+                # record delivered stay pending.
                 _drain_deliv = {}
                 for (_xi2, _it2, _st2, _tg, _di2, _ds2) \
                         in drain_sightings:
-                    if _tg and _di2 & _acc_ids:
+                    if _tg and _acc_match(_di2):
                         _drain_deliv.setdefault(
                             _tg[0], set()).update(_st2)
+                for (_qi2, _qt2, _qr2) in queue_carriage:
+                    if _acc_match(_qi2):
+                        _drain_deliv.setdefault(
+                            _qr2, set()).update(_qt2)
                 _prior_recv = _mat_recv | set(_drain_deliv)
                 if len(_prior_recv) > 1:
                     verifiable = False
@@ -1513,14 +1578,20 @@ if path:
                     _left9 = [t for t in texts if t not in _deliv9]
                     if _left9:
                         unbound.append({
-                            "ids": set(_acc_ids),
+                            "ids": set(_owned_ids),
                             "texts": list(_left9), "seq": cur_seq,
                             "owner": _owner})
                         for t in _left9:
                             add_instruction(t)
                 else:
+                    # The pending entry gains every identity
+                    # already proven to belong to this owner
+                    # (4370 t5 #9): a later delivery naming the
+                    # intermediate queue/drain then binds this
+                    # entry exactly as in acceptance-first order,
+                    # where the queue would have linked it.
                     unbound.append({  # pending, keyed by intent (7e30 t2 #1)
-                        "ids": set(_acc_ids),
+                        "ids": set(_owned_ids),
                         "texts": list(texts), "seq": cur_seq,
                         "owner": _owner})
                     for t in texts:
@@ -1878,6 +1949,21 @@ if path:
                         _os9 = owner_first_seq.get(next(iter(_owners)))
                         _conf_stale = _os9 is not None \
                             and _os9 < latest_start_seq
+                    if not ref_active and latest_start_seq \
+                            and not raw_refs:
+                        # Freshness must be proven by record
+                        # evidence, never by arrival order
+                        # (4370 t5 #2): a ref-less confirmation
+                        # for another run, after a verified
+                        # start already opened the current
+                        # reply, proves nothing about which
+                        # reply it opens — acceptance position
+                        # (or a duplicate copy's position) is
+                        # not ownership evidence. Only a
+                        # supplied start reference (resolved
+                        # latest above, or an as-yet unseen
+                        # start it names) can open a reply here.
+                        _conf_stale = True
                     if isinstance(orun, str) and orun and ref_rec:
                         bound_run = start_records[ref_rec][1]
                         if bound_run and bound_run != orun:
@@ -2159,14 +2245,22 @@ if path:
                     # (53ca t5 #3).
                     note_causation(
                         caus_id, [rec_id, event.get("item_id")])
-                    if isinstance(caus_id, str) and caus_id and run_id:
-                        # A causation-linked queue on a proven run
-                        # is a receiver binding (4370 t4 #3): it
-                        # reconciles with confirmations at the end
-                        # like every other established binding.
+                    if run_id:
+                        # A queue naming its run is a receiver
+                        # binding (4370 t4 #3) — with OR without
+                        # a causation id (4370 t5 #4): the queue
+                        # record itself proves its receiver, so
+                        # no later record may reassign it. Its
+                        # carried texts are recorded alongside
+                        # (t5 #1): proven carriage, per block.
+                        _qids = expand_ids(
+                            [rec_id, event.get("item_id")]) | (
+                            {caus_id} if isinstance(
+                                caus_id, str) and caus_id else set())
                         receiver_bindings.append((
-                            expand_ids([rec_id, event.get("item_id")])
-                            | {caus_id}, run_id))
+                            set(_qids), run_id, "queue"))
+                        queue_carriage.append((
+                            set(_qids), tuple(qtexts), run_id))
                     provisional_claims.append(
                         {i for i in (rec_id, event.get("item_id"),
                                      caus_id)
@@ -2475,11 +2569,23 @@ if path:
                             and not isinstance(snap.get("body"), str)) or (
                             # Prompts supplied in the OTHER
                             # recognized drain locations validate
-                            # too (4370 t4 #8).
+                            # too (4370 t4 #8) — including the
+                            # event's NESTED payload prompt
+                            # (4370 t5 #6).
                             any(k in c and c.get(k) is not None
                                 and not isinstance(c.get(k), str)
                                 for c in (snap, event, payload)
-                                for k in ("prompt",))):
+                                for k in ("prompt",)) or (
+                            "payload" in event
+                            and event.get("payload") is not None
+                            and not isinstance(
+                                event.get("payload"), dict)) or (
+                            isinstance(event.get("payload"), dict)
+                            and "prompt" in event["payload"]
+                            and event["payload"].get("prompt")
+                            is not None
+                            and not isinstance(
+                                event["payload"].get("prompt"), str))):
                     verifiable = False
                     drain_conflict = True
             if snap_present and isinstance(sname, str) and sname \
@@ -2488,6 +2594,25 @@ if path:
                 # An UNCLASSIFIED snapshot source (53ca t8 #7) is
                 # unverifiable on the drain path too: who issued
                 # the restriction it may carry is not established.
+                verifiable = False
+                drain_conflict = True
+            if ("run_id" in payload
+                    and payload.get("run_id") is not None
+                    and not isinstance(payload.get("run_id"), str)) or (
+                    "kind" in payload
+                    and payload.get("kind") is not None
+                    and not isinstance(payload.get("kind"), str)) or (
+                    isinstance(snap, dict)
+                    and "disposition" in snap
+                    and snap.get("disposition") is not None
+                    and not isinstance(snap.get("disposition"), str)):
+                # Malformed supplied receiver/discriminator
+                # fields on the drain itself (4370 t5 #8):
+                # an array run_id/kind/disposition never
+                # normalizes to absence beside a valid
+                # explicit target — the record is
+                # indeterminate-and-present, so it retires
+                # nothing and credits no empty start.
                 verifiable = False
                 drain_conflict = True
             if drain_conflict:
@@ -2569,6 +2694,30 @@ if path:
                 targets = []
             else:
                 targets = [run_id] if run_id else []
+            if snap_present and recognized_nonuser(sname) \
+                    and not _explicit_iid and not drain_conflict:
+                # Retain this ID-less non-user drain's source
+                # observation (4370 t5 #5): only user drains
+                # entered drain_sightings, so a user queue
+                # arriving AFTER this drain escaped the final
+                # source comparison a queue-first order got.
+                _nu_inner = snap.get("payload") if isinstance(
+                    snap, dict) else None
+                _nu_texts = tuple(dict.fromkeys(
+                    _c for _c in (
+                        _nu_inner.get("prompt") if isinstance(
+                            _nu_inner, dict) else None,
+                        snap.get("body") if isinstance(
+                            snap, dict) else None,
+                        snap.get("prompt") if isinstance(
+                            snap, dict) else None,
+                        event.get("prompt"), payload.get("prompt"),
+                        event["payload"].get("prompt")
+                        if isinstance(event.get("payload"), dict)
+                        else None)
+                    if isinstance(_c, str) and _c))
+                if _nu_texts:
+                    nonuser_drain_sightings.append((_nu_texts, sname))
             if snap_present and isinstance(sname, str) and sname \
                     and not drain_conflict:
                 if sname == "user_steer" and tgt_id and run_id \
@@ -2611,7 +2760,14 @@ if path:
                             snap.get("prompt") if isinstance(
                                 snap, dict) else None,
                             event.get("prompt"),
-                            payload.get("prompt")):
+                            payload.get("prompt"),
+                            # The event's nested payload prompt
+                            # is an instruction location too
+                            # (4370 t5 #6): a benign snapshot
+                            # body never hides it.
+                            event["payload"].get("prompt")
+                            if isinstance(event.get("payload"), dict)
+                            else None):
                         if isinstance(cand, str) and cand \
                                 and cand not in snap_texts:
                             snap_texts.append(cand)
@@ -2727,9 +2883,19 @@ if path:
             # it never clears the segment a same-run steer has since
             # joined (7e30 t2 #2). The same ID with a CHANGED prompt
             # or run is contradictory evidence (7e30 t3 #4).
+            # The nested event payload prompt is a supplied
+            # prompt location too (4370 t5 #6): it joins the
+            # disagreement check below, so a literal restriction
+            # there can never hide behind a benign outer prompt
+            # whatever (unknown or malformed) kind the event
+            # claims.
+            _ev_inner9 = event.get("payload")
             _pvals = ([payload.get("prompt")] if "prompt" in payload
                       else []) + ([event.get("prompt")]
-                                  if "prompt" in event else [])
+                                  if "prompt" in event else []) \
+                + ([_ev_inner9.get("prompt")]
+                   if isinstance(_ev_inner9, dict)
+                   and "prompt" in _ev_inner9 else [])
             _pstrs = {v for v in _pvals if isinstance(v, str) and v}
             # Both supplied fields weigh even when one is EMPTY
             # (4370 t2 #1): an empty string beside a different
@@ -2746,6 +2912,9 @@ if path:
             prompt = payload.get("prompt")
             if not (isinstance(prompt, str) and prompt):
                 prompt = event.get("prompt")
+            if not (isinstance(prompt, str) and prompt) \
+                    and isinstance(_ev_inner9, dict):
+                prompt = _ev_inner9.get("prompt")
             # Every supplied alias counts (4370 t3 #5), in
             # either container; the scalar keeps the first for
             # the identity fallbacks below.
@@ -3169,6 +3338,22 @@ for _iid, _dsrcs in drain_sources.items():
             and _q[0] not in _dsrcs):
         verifiable = False
         break
+# Recheck ID-less NON-user drains against the complete queue
+# set (4370 t5 #5), symmetric with the user-drain pass below:
+# a queue of a different source carrying the same text is a
+# disputed attribution in either arrival order.
+for _nu_ts, _nu_src in nonuser_drain_sightings:
+    _nu_srcs2 = set()
+    _nu_poison = False
+    for _cand in _nu_ts:
+        for (_s2, _qi2, _sq2) in queued_by_text.get(_cand, ()):
+            _nu_srcs2.add(_s2)
+            if _qi2 is not None and _qi2 in queued_conflicts:
+                _nu_poison = True
+    if _nu_poison or (_nu_srcs2 and _nu_src not in _nu_srcs2) \
+            or len(_nu_srcs2) > 1:
+        verifiable = False
+        break
 # Re-resolve every user drain against the COMPLETE queue set
 # (4370 t3 #4): stored texts of a queue that arrived only after
 # its drain still belong to the drain's receiver, and an
@@ -3213,6 +3398,37 @@ for _dxit, _dit, _dsnap_ts, _dtgts, _dids, _dsrc0 in drain_sightings:
             apply_receiver_text(_t, list(_dtgts))
         else:
             unresolved.append({"ids": set(_dids), "texts": [_t]})
+# Re-resolve every materialization's TEXTS against the
+# completed alias map (4370 t5 #3): a start alias established
+# only by a later compatible replay retroactively identifies
+# the texts a delivery through that alias carried to its
+# receiver — aliases normalize before derivation, so both
+# arrival orders land the same texts on the same run.
+for (_msids, _msrec, _mskind, _msrun, _msdel) in mat_sightings:
+    _mtexts = []
+    for _mid9 in sorted(expand_ids(sorted(_msids))):
+        for _t in decoded_ids.get(_mid9, ()):
+            if _t not in _mtexts:
+                _mtexts.append(_t)
+    for _e9 in unbound:
+        if _e9["ids"] & expand_ids(sorted(_msids)):
+            for _t in _e9["texts"]:
+                if _t not in _mtexts:
+                    _mtexts.append(_t)
+    for _t in _mtexts:
+        # Land the text WITHOUT seating a new current run at
+        # transcript end: apply_receiver_text would seat the
+        # receiver provisionally when current is unknown,
+        # hiding its retained exact texts from the final
+        # ownership check (7e30 t6 #2).
+        if _t not in prompts:
+            prompts.append(_t)
+        if _msrun == current_run:
+            if _t not in seg_prompts:
+                seg_add(_t)
+        elif _msrun not in started_runs \
+                and _t not in run_texts.get(_msrun, []):
+            run_texts.setdefault(_msrun, []).append(_t)
 # Revalidate materialization receivers against COMPLETE owner
 # evidence (4370 #1/#3): two sightings that named the same
 # accepted record differently (or replayed one record) keep one
@@ -3223,12 +3439,16 @@ for _dxit, _dit, _dsnap_ts, _dtgts, _dids, _dsrc0 in drain_sightings:
 _all_bindings = [(_sids, _srec, _srun, _sdel, _skind)
                  for (_sids, _srec, _skind, _srun, _sdel)
                  in mat_sightings]
-_all_bindings += [(_bids, None, _brun, set(_bids), "start")
-                  for (_bids, _brun) in receiver_bindings]
+_all_bindings += [(_bids, None, _brun, set(_bids), _bkind)
+                  for (_bids, _brun, _bkind) in receiver_bindings]
 # Proven DRAIN receivers reconcile in the same pass (4370
 # t4 #3): a drain the gate trusted to deliver an instruction
-# to A contradicts a confirmation assigning it to C.
-_all_bindings += [(_dids9, None, _dtg9[0], set(_dids9), "start")
+# to A contradicts a confirmation assigning it to C. Queue
+# and drain receivers are DELIVERY bindings (4370 t5 #4),
+# not turn starts: they reconcile against ACTIVE deliveries
+# as well as top-level confirmations — labeling them "start"
+# exempted exactly the reassignments they must catch.
+_all_bindings += [(_dids9, None, _dtg9[0], set(_dids9), "drain")
                   for (_dx9, _di9, _dts9, _dtg9, _dids9, _dsr9)
                   in drain_sightings if _dtg9]
 def _del_key(_d):
@@ -3250,13 +3470,25 @@ def _binding_keys(_sids, _srec, _sdel):
         # Across outcome kinds (4370 t2 #3), as at first sight.
         _keys.append("owner:" + next(iter(_so)))
     return _keys + [_del_key(_d) for _d in sorted(_sdel)]
-# Materializations reconcile among themselves across kinds;
-# START bindings are turn ownership, so they reconcile only
-# against top-level confirmations (and each other) — an active
-# delivery of a start-bound intent to another run is a delivery,
-# not a second turn claiming that instruction (53ca t7 #2b).
-for _sel in (lambda k: k != "start",
-             lambda k: k in ("start", "top_level_turn_started")):
+# Materializations reconcile among themselves across kinds.
+# Queue and drain receivers are DELIVERY bindings (4370
+# t5 #4): each reconciles against every materialization —
+# but never against EACH OTHER, because a queue's named run
+# is the run it queued on, while its drain target is the
+# (possibly new) run the drain delivers into. START bindings
+# are turn ownership, so they reconcile only against
+# top-level confirmations (and each other, drains included
+# as before) — an active delivery of a start-bound intent to
+# another run is a delivery, not a second turn claiming that
+# instruction (53ca t7 #2b).
+for _sel in (lambda k: k in (
+                 "active_run_delivery", "top_level_turn_started",
+                 "queue"),
+             lambda k: k in (
+                 "active_run_delivery", "top_level_turn_started",
+                 "drain"),
+             lambda k: k in ("start", "top_level_turn_started",
+                             "drain")):
     _final_mat_runs = {}
     for _sids, _srec, _srun, _sdel, _skind in _all_bindings:
         if not _sel(_skind):
@@ -3344,6 +3576,12 @@ for _claim in _merged:
         if _node in _memo:
             return _memo[_node]
         _xnode = expand_ids([_node])
+        if _xnode & malformed_caus_ids:
+            # Indeterminate-and-present causal parent (4370
+            # t5 #7): the record supplied a parent no walk
+            # can read, so it is never a grounded leaf.
+            _memo[_node] = False
+            return False
         if _xnode & _stack:
             return False  # cycle: no grounding at the end of it
         _causes = set()

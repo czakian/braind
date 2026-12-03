@@ -1,8 +1,9 @@
-# Handoff — braind three-plan orchestration (2026-11-27)
+# Handoff — braind three-plan orchestration (updated 2026-12-03)
 
-You are picking up a `/dev orchestrator` session that was paused at the
-owner's request after merging every in-flight worktree stack to `main`
-and pushing. Read this file first, then follow the pointers into the
+You are picking up a `/dev orchestrator` session. The 2026-11-27
+pause state below was RESUMED 2026-12-02 and driven through four
+more waves; the "State of main" section is the current truth.
+Read this file first, then follow the pointers into the
 two plan brains. Do not re-derive state from old session transcripts.
 
 ## The three parallel plans (do not confuse them)
@@ -37,78 +38,76 @@ when its stack lands (disk filled once already — see Hygiene).
 - User-scope rules also load from `~/.claude/CLAUDE.md` (the symlink
   above) in Muse sessions.
 
-## State of main at pause
+## State of main (2026-12-03)
 
-Everything below is merged to `main` and pushed. Items marked
-READY passed a Codex ready verdict before merge; items marked
-DEBT were merged at the owner's direction without a final ready
-verdict — their re-checks are owed first on resume (see ledger).
+Everything below is merged to `main` and pushed. Last integrated
+gate: `cargo test --workspace --features grpc` 514 passed /
+0 failed, fmt clean, all client shell suites green. Plan items
+stay `in_progress` until their Codex re-checks pass (reviews are
+deferred by owner quota direction — ledger records:
+`plan/braind-next:01M8TYJDDE22P7ZEKXVF277Y6V`,
+`plan/braind-hooks:01M8TYJDZX4ZT8D61TJNSBBS9Q`).
 
-Merged and CLOSED (ready verdicts): hooks item 27 (Codex S1),
-item 25 (Agy S1, amended PONG criterion recorded), items 3/5
-(R1/R3 research), item 28 (C5a spike), item 31 (dropped, floor);
-next item 21 (E1 event store), item 18 (registry R2), item 24
-(provenance), item 23 (T3a stream seam). Global AGENTS install
-is merged and live (item 6 stays open only for its BRAIND.md and
-project-directive parts).
+Implemented on main, by plan:
 
-Merged WITH REVIEW DEBT (in_progress in the ledgers; the next
-session must run these re-checks before closing anything):
+- **Bus**: registry R1–R4 (17–20), event log E1–E5 (21/25/26/34/35:
+  store, cursor/ack, outbox, caps/archive/resync, inbox+digest
+  with the 1,000-chat think-identity gate), dockets D1–D3
+  (27/36/39: schema, claim CAS/gates, space/bundle closeout),
+  message classes M1–M3 (40–42: `bus` verb — the ratified 12th —
+  chat/blocker/owner_question/resolve/pin-as-decision/delegate).
+  M4 (43, presence_delta + integration gate) in flight.
+- **Transport**: T0/T1 dual-serve, T2a–T2d shim + durable
+  receipts + parent-key resume + real-shim G1 transcript gate,
+  T3a–T3d Session stream (daemon service, shim client with
+  content[1] digest, legacy /mcp parity), T4a–T4c provenance +
+  restore-status + restart matrix. T5 decomposed (51–61):
+  preflight (51) and muse dry-run (52) done; live flips are
+  owner-gated per harness (53/55/57/59). `/mcp` removal (T6,
+  item 14) only after the soak gate (61).
+- **Presentation (epic 15)**: decomposed into P1–P7 (44–50);
+  P1 renderer+clamp, P2 muse, P3 Muse, P4 codex, P5 agy,
+  P6 owner-inbox proofs merged. P7 (owner-gate evidence matrix)
+  in flight. Ratified: `plan/braind-next:01M8W8Y95F1EPVNGZ1M5PBZJFS`
+  (daemon-free pointers, envelope-only clamp, brains-shim).
+- **Hooks**: global AGENTS live; BRAIND.md draft + installer
+  mechanics (item 6 remainder, NOT live-published); persona
+  stanza drafts (item 7, not applied); Muse lifecycle hooks,
+  Claude SessionStart/Stop/compact-observe (default-off where
+  proven-risky), Codex skills/SessionStart/C3 agent/C6 staged
+  installer/C7 protocol, Agy skills/S1/Stop/installer/AGENTS
+  snippet, S5/S6 dispatch+planning-exit. Deferred-review audit
+  (2026-12-02) found all pre-pause findings closed on main
+  except two residuals, both fixed (`bad195a`); b55f's 11 C6
+  findings fixed test-first (`07414d0`).
 
-| Item | Stack tip merged | Owed |
-|------|------------------|------|
-| next 25 E2 cursor/ack | `3c486af` | review `b149` turn-3 recheck |
-| next 20 R4 resume | `9704179` | review `675e` turn-2 recheck |
-| next 22 T2a shim | `737c4bc` | fresh Codex review (never requested) |
-| next 26 E3 outbox | `0acdaac` | review `9605` turn-2 recheck |
-| hooks 29 Agy Stop | `e67d37f` | review `bac1` turn-5 recheck |
-| hooks 18 Muse hooks | `c97c628` | fresh review (74cd thread exhausted at turn 8; 7e30 at turn 4) |
-| hooks 21 Codex C7 | `3dbb184` | review `4139` turn-2 recheck |
-| hooks 33 Codex C6 | `f0b3fbc` | parse review `b55f` turn-1 verdict first |
+Still OWNER-GATED (do not cross without the owner):
+hooks item 14 (schema proposal, PreCompact strength, per-prompt
+tier, first-slice live adoption — gates BRAIND.md/persona
+publication, KB pilot item 11, live smoke items 34/36, final
+acceptance 13/16); T5 live flips + soak window; T6 `/mcp`
+removal; formal Codex re-reviews for every in_progress item.
 
-Ledger records: `plan/braind-next:01M8TYJDDE22P7ZEKXVF277Y6V`,
-`plan/braind-hooks:01M8TYJDZX4ZT8D61TJNSBBS9Q`.
+Environment note (2026-12-03): the systemd user manager died
+under build load and took the braind service with it; the daemon
+was restarted detached (`setsid`, same ExecStart/env, log at
+`/tmp/braind-daemon.log`) and is listening on 127.0.0.1:27246.
+It is NOT under systemd until the user session recovers.
 
-Integrated verification at pause (this session, on merged main):
-`cargo test --workspace --features grpc` green — 395 passed,
-0 failed, 1 ignored; `cargo fmt --check` clean; shell suites
-green (agy 27, claude-code 25, codex 18, muse 65,
-agents installer 276). One merge defect was found and fixed at
-pause: a truncated `assert_eq!` in the item-20 retention test
-in `crates/braind/src/state.rs` (missing `);`) — the per-stack
-gates had not recompiled that test after the E3 union merge.
-Three stranded dirty worktree diffs (superseded sibling stacks:
-E3 `8df2f47`, T3a `ff20a10`, R4 `62930b7`) were preserved as
-patches under `/tmp/stranded-*.patch` before worktree removal;
-they are NOT on main and are believed fully superseded by the
-merged stacks — diff before resurrecting anything from them.
+## Next steps (in order)
 
-## Next steps on resume (in order)
-
-1. Run the deferred re-checks in the ledger table above (parse
-   `b55f` turn 1 first). Fix findings TDD-first, re-check, only
-   then close those items. Keep at least six native sub-agents
-   busy; dispatch by `brain + item id` with explicit brains.
-2. Bus/transport frontier after the debt clears: E4 (item 34),
-   E5 (item 35), D1-D3 dockets (items 27/36/39), T2b receipts
-   (item 28), T2c shim resume (item 29, reuses item-20 keying),
-   T3b stream service (item 30), T4b/T4c (items 31/38), then
-   epics 13/15 and T5/T6. Legacy `/mcp` dual-serve is removed
-   ONLY after the G6 soak gate.
-3. Hooks frontier: item 14 is the OWNER GATE — schema proposal,
-   PreCompact strength, per-prompt tier, first-slice live
-   adoption. Nothing goes live (hooks publication, KB pilot
-   item 11, first-slice items 6/7 remainders) without it. Then
-   items 30/32/34/35/36 (Agy installer, AGENTS proof, live
-   smoke, adversarial gate, Codex canary), Claude item 8, and
-   final acceptance item 16.
-4. Owner steers already given and still binding: trusted-local
-   (no security theatre), liberal breadcrumb capture trusting
-   embeddings, partition for term overloading (share broadly
-   useful KBs), silent persona adoption with orchestrator-owned
-   persona updates, rare hooks only (no per-tool/per-prompt
-   blanket hooks), Muse live Stop stays disabled until its
-   gate passes.
+1. Land M4 (43) + P7 (50); run the integrated gate; close epics
+   whose frontier tasks are all merged (orchestrator call, on
+   M4's evidence record).
+2. Owner decisions: hooks item 14 forks; T5 first live flip
+   (item 53, incl. soak window); when reviewer quota returns,
+   run the deferred re-checks in the two ledger records and
+   close items only on ready verdicts.
+3. Owner steers still binding: trusted-local (no security
+   theatre), liberal breadcrumb capture trusting embeddings,
+   partition for term overloading, silent persona adoption with
+   orchestrator-owned persona updates, rare hooks only,
+   Muse live Stop stays disabled until its gate passes.
 
 ## Hygiene (learned the hard way)
 

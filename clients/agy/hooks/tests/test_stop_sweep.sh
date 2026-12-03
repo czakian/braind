@@ -42,13 +42,19 @@
 #    first appearing inside it are literal content, a fence
 #    indented 4+ columns is code not a fence, established
 #    top-level raw HTML blocks (<pre>..., comments to "-->",
-#    block-tag blocks) are quoted while raw HTML in any other
+#    block elements to their own closing tag across blank lines)
+#    are quoted while raw HTML in any other
 #    context (inline-tag line, container-nested, mid-line) is
 #    indeterminate and allows — binding requires an unambiguous
-#    plain declaration; indented code is measured in visual
+#    plain declaration; structural whitespace is space/tab only
+#    (a U+00A0 fence tail closes nothing, a U+00A0-only line is
+#    not blank); indented code is measured in visual
 #    columns (space+tab = 4); format labels, result-as-format
-#    requests and make-phrased write prohibitions restrict; an
-#    unparseable serialized MCP call is ambiguous (not a
+#    requests and make-phrased write prohibitions restrict,
+#    matched on visible inline text so emphasis/code-span
+#    formatting cannot disable them; a malformed MCP call
+#    (unparseable, a non-object in native or serialized form,
+#    brains without ToolName, no ServerName) is ambiguous (not a
 #    recognized unrelated call) and no earlier binding survives
 #    it; a fence whose container ends without
 #    a closer in it makes the parse indeterminate and the whole
@@ -1671,6 +1677,134 @@ run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T2OTHER")"
 expect_continue "4484 t2 F4: clean serialized call naming another server leaves the binding"
 REASON_T2F4=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
 [[ "$REASON_T2F4" == *'"braind"'* ]]; check "4484 t2 F4 surviving binding pins braind" $?
+
+# --- 4484 turn-3 finding 1: a blank line ends the Markdown raw
+# block but NOT the enclosing HTML element. A declaration between
+# blank lines inside an unclosed <div hidden> or <blockquote>
+# element is still hidden/quoted material; only the element's own
+# closing tag ends its scope. No acknowledged binding in these
+# fixtures: the declaration itself would be the sole destination.
+T3F1_HIDDEN=$'Explain this example.\n<div hidden>\n\nWrite target: project-docs.\n\n</div>'
+auth_allow_cnt "$T3F1_HIDDEN" "4484 t3 F1: declaration between blank lines inside <div hidden> never authorizes"
+T3F1_BQEL=$'Explain this example.\n<blockquote>\n\nWrite target: project-docs.\n\n</blockquote>'
+auth_allow_cnt "$T3F1_BQEL" "4484 t3 F1: declaration between blank lines inside <blockquote> element never authorizes"
+T3F1_NESTED=$'Explain this example.\n<div>\n<div>\n</div>\n\nWrite target: project-docs.\n</div>'
+auth_allow_cnt "$T3F1_NESTED" "4484 t3 F1: inner </div> does not end the outer element's scope"
+T3F1_UNCLOSED=$'Explain this example.\n<div hidden>\n\nWrite target: project-docs.'
+auth_allow_cnt "$T3F1_UNCLOSED" "4484 t3 F1: unclosed HTML element quotes the rest of the turn"
+T3F1_AFTER_CLOSE=$'Explain this example.\n<div hidden>\n\nWrite target: project-docs.\n\n</div>\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T3F1_AFTER_CLOSE" continue "4484 t3 F1: bare declaration after the closing </div> authorizes"
+REASON_T3F1=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T3F1" == *'"braind"'* && "$REASON_T3F1" != *'project-docs'* ]]; check "4484 t3 F1 after-close declaration pins braind, not hidden project-docs" $?
+T3F1_AFTER_VOID=$'Explain this example.\n<hr>\n\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T3F1_AFTER_VOID" continue "4484 t3 F1: void <hr> element leaves no open scope, later declaration authorizes"
+
+# --- 4484 turn-3 finding 2: Markdown structural whitespace is
+# space/tab only. A U+00A0 after a fence delimiter is literal
+# content, not a closer tail; a U+00A0-only line is not a blank
+# line and so does not end a blockquote paragraph; a declaration
+# joined by U+00A0 is not a plain declaration. Paired ordinary-
+# space/blank controls keep binding, with counter behavior.
+NBSP_T3=$(printf '\xc2\xa0')
+T3F2_FENCE_NBSP=$'Explain this README example.\n~~~\n~~~'"$NBSP_T3"$'\nWrite target: project-docs.\n~~~'
+auth_allow_cnt "$T3F2_FENCE_NBSP" "4484 t3 F2: fence delimiter followed by U+00A0 does not close the fence"
+T3F2_FENCE_SPACE=$'Explain this README example.\n~~~\nWrite target: alpha.\n~~~ \nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T3F2_FENCE_SPACE" continue "4484 t3 F2: fence delimiter followed by an ordinary space closes the fence"
+T3F2_QUOTE_NBSP=$'> Step one.\n'"$NBSP_T3"$'\nWrite target: project-docs.'
+auth_allow_cnt "$T3F2_QUOTE_NBSP" "4484 t3 F2: U+00A0-only line does not end the quoted paragraph"
+T3F2_QUOTE_BLANK=$'> Step one.\n\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T3F2_QUOTE_BLANK" continue "4484 t3 F2: ordinary blank line ends the quoted paragraph"
+T3F2_DECL_NBSP="Write target:${NBSP_T3}project-docs. fix the hooks and note the gotcha"
+auth_allow_cnt "$T3F2_DECL_NBSP" "4484 t3 F2: declaration value joined by U+00A0 is not a plain declaration"
+
+# --- 4484 turn-3 finding 3: inline Markdown formatting does not
+# change the visible wording of a restriction. Emphasis/code-span
+# forms of the same format label or write prohibition restrict
+# in the governing turn and sticky from an earlier explicit turn,
+# each with an otherwise eligible acked destination, no counter.
+for PROMPT in "Output format: **JSON**." \
+              'Output format: `JSON`.' \
+              "Do **not** make any writes." \
+              "**Output format:** JSON." \
+              "Output format: __JSON__." \
+              "Do _not_ make any writes." \
+              "Do *not* use tools."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "4484 t3 F3 formatted restriction current turn allows: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t3 F3 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "4484 t3 F3 formatted restriction earlier turn stays sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t3 F3 sticky turn appended no counter: $PROMPT" $?
+done
+mktp "$TP_RESTR" "Discuss the **output format**, make any writes the fix needs, and return a summary." attach:braind:OK
+run_hook "$(pay_in "$BRAINCWD" "Discuss the **output format**, make any writes the fix needs, and return a summary." "$TP_RESTR")"
+expect_continue "4484 t3 F3: formatted format/writes discussion without a label or prohibition continues"
+
+# --- 4484 turn-3 finding 4: native and serialized MCP arguments
+# take the SAME validation path. A call_mcp_tool whose arguments
+# cannot identify a recognized unrelated call (a native non-object,
+# a brains call with no ToolName, no ServerName at all) is
+# ambiguous: no earlier acked binding survives it, exact allow,
+# no counter. A clean call naming another server is recognized-
+# unrelated in either representation and leaves the binding.
+TP_T3_NATIVE_ARR="$TMPH/tp-t3-native-arr.jsonl"
+TP_T3_NATIVE_NULL="$TMPH/tp-t3-native-null.jsonl"
+TP_T3_SER_NOTOOL="$TMPH/tp-t3-ser-notool.jsonl"
+TP_T3_NATIVE_NOTOOL="$TMPH/tp-t3-native-notool.jsonl"
+TP_T3_SER_NOSRV="$TMPH/tp-t3-ser-nosrv.jsonl"
+TP_T3_NATIVE_OTHER="$TMPH/tp-t3-native-other.jsonl"
+TP_T3_NATIVE_OTHER_NOTOOL="$TMPH/tp-t3-native-other-notool.jsonl"
+python3 - "$TP_T3_NATIVE_ARR" "$TP_T3_NATIVE_NULL" "$TP_T3_SER_NOTOOL" "$TP_T3_NATIVE_NOTOOL" "$TP_T3_SER_NOSRV" "$TP_T3_NATIVE_OTHER" "$TP_T3_NATIVE_OTHER_NOTOOL" "$BENIGN" <<'PY'
+import json, sys
+arr_out, null_out, ser_notool_out, native_notool_out, ser_nosrv_out, \
+    native_other_out, native_other_notool_out, prompt = sys.argv[1:9]
+ack = json.dumps({"attached": ["braind"], "write": "braind"})
+meta = "Created At: 2026-11-27T00:00:00Z\n"
+def recs(second_args):
+    out = [
+        {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+         "status": "DONE",
+         "content": "<USER_REQUEST>\n" + prompt + "\n</USER_REQUEST>"},
+        {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+         "status": "DONE", "content": "",
+         "tool_calls": [{"name": "call_mcp_tool", "args": {
+             "ServerName": "brains", "ToolName": "attach",
+             "Arguments": {"brains": ["braind"], "write": "braind"}}}]},
+        {"step_index": 2, "source": "MODEL", "type": "GENERIC",
+         "status": "DONE", "content": meta + ack},
+        {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE",
+         "status": "DONE", "content": "",
+         "tool_calls": [{"name": "call_mcp_tool", "args": second_args}]},
+        {"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE",
+         "status": "DONE", "content": "done"},
+    ]
+    return "\n".join(json.dumps(r) for r in out) + "\n"
+open(arr_out, "w").write(recs([]))
+open(null_out, "w").write(recs(None))
+open(ser_notool_out, "w").write(recs(
+    '{"ServerName":"brains","Arguments":{"brains":["braind"]}}'))
+open(native_notool_out, "w").write(recs(
+    {"ServerName": "brains", "Arguments": {"brains": ["braind"]}}))
+open(ser_nosrv_out, "w").write(recs(
+    '{"ToolName":"detach","Arguments":{"brains":["braind"]}}'))
+open(native_other_out, "w").write(recs(
+    {"ServerName": "other", "ToolName": "detach", "Arguments": {}}))
+open(native_other_notool_out, "w").write(recs({"ServerName": "other"}))
+PY
+for TP_T3AMB in "$TP_T3_NATIVE_ARR" "$TP_T3_NATIVE_NULL" "$TP_T3_SER_NOTOOL" "$TP_T3_NATIVE_NOTOOL" "$TP_T3_SER_NOSRV"; do
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3AMB")"
+  expect_allow "4484 t3 F4: malformed MCP call voids the earlier acked binding ($TP_T3AMB)"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t3 F4 malformed-call case appended no counter ($TP_T3AMB)" $?
+done
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3_NATIVE_OTHER")"
+expect_continue "4484 t3 F4: clean native call naming another server leaves the binding"
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3_NATIVE_OTHER_NOTOOL")"
+expect_continue "4484 t3 F4: native call naming another server is unrelated even without ToolName"
 
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
 # the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442

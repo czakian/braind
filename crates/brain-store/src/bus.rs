@@ -302,21 +302,38 @@ pub fn merge_pages_for_delivery(
 
 /// The opaque multi-source delivery cursor (E2): INDEPENDENT
 /// per-source positions, each the last PRESENTED (acked) `seq` for
-/// that source. Blob v1 (frozen) is the JSON
-/// `{"v":1,"pos":{"<canonical brain name>":<seq>}}` — decoded ONLY
-/// here; the daemon carries the bytes verbatim. A corrupt or
+/// that source. Blob v1 is the JSON
+/// `{"v":1,"pos":{"<canonical brain name>":<seq>}}`; blob v2 adds
+/// `"inc":{"<canonical brain name>":"<source incarnation id>"}` —
+/// the incarnation each position was earned against
+/// ([`Partition::bus_source_id`](crate::Partition::bus_source_id)).
+/// A position is only spendable against its own incarnation: a
+/// brain recreated under the same name is a new log whose fresh
+/// sequence must restart its subscribers at zero, while the
+/// original file — including one that survives a FAILED delete —
+/// keeps honoring the position. That binding is what makes
+/// delete-time cursor invalidation unnecessary: the daemon
+/// carries the bytes verbatim through a delete (successful or
+/// not), and this layer refuses to spend a stale position at
+/// delivery/ack time instead. Decoded ONLY here. A corrupt or
 /// foreign-version blob refuses loudly ([`StoreError::InvalidCursor`]):
 /// never a silent reset, which would redeliver the whole log as if
 /// nothing had ever been acked — or worse, be mistaken for one.
+/// A v1 blob (or a v2 entry with no binding) is a legacy unbound
+/// position: it keeps working against whatever incarnation it
+/// next settles on, and the ack that settles binds it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cursor {
     pos: BTreeMap<BrainName, i64>,
+    inc: BTreeMap<BrainName, String>,
 }
 
 #[derive(Serialize)]
 struct CursorBlob {
     v: u64,
     pos: BTreeMap<String, i64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    inc: BTreeMap<String, String>,
 }
 
 /// The decode side, hand-written because a derived struct decoder
@@ -327,6 +344,7 @@ struct CursorBlob {
 struct CursorBlobDe {
     v: u64,
     pos: Vec<(String, i64)>,
+    inc: Vec<(String, String)>,
 }
 
 impl<'de> Deserialize<'de> for CursorBlobDe {
@@ -339,7 +357,7 @@ impl<'de> Deserialize<'de> for CursorBlobDe {
             type Value = CursorBlobDe;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(r#"a v1 cursor blob object {"v":1,"pos":{...}}"#)
+                f.write_str(r#"a cursor blob object {"v":1|2,"pos":{...},"inc":{...}}"#)
             }
 
             fn visit_map<A: MapAccess<'de>>(
@@ -348,6 +366,7 @@ impl<'de> Deserialize<'de> for CursorBlobDe {
             ) -> std::result::Result<CursorBlobDe, A::Error> {
                 let mut v: Option<u64> = None;
                 let mut pos: Option<Vec<(String, i64)>> = None;
+                let mut inc: Option<Vec<(String, String)>> = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "v" => {
@@ -362,9 +381,15 @@ impl<'de> Deserialize<'de> for CursorBlobDe {
                             }
                             pos = Some(map.next_value::<PosMap>()?.0);
                         }
+                        "inc" => {
+                            if inc.is_some() {
+                                return Err(de::Error::duplicate_field("inc"));
+                            }
+                            inc = Some(map.next_value::<IncMap>()?.0);
+                        }
                         other => {
                             return Err(de::Error::custom(format!(
-                                "unknown field {other:?} in cursor blob (expected \"v\"/\"pos\")"
+                                "unknown field {other:?} in cursor blob (expected \"v\"/\"pos\"/\"inc\")"
                             )));
                         }
                     }
@@ -372,6 +397,7 @@ impl<'de> Deserialize<'de> for CursorBlobDe {
                 Ok(CursorBlobDe {
                     v: v.ok_or_else(|| de::Error::missing_field("v"))?,
                     pos: pos.ok_or_else(|| de::Error::missing_field("pos"))?,
+                    inc: inc.unwrap_or_default(),
                 })
             }
         }
@@ -418,7 +444,46 @@ impl<'de> Deserialize<'de> for PosMap {
     }
 }
 
-const CURSOR_BLOB_VERSION: u64 = 1;
+/// `inc` entries in encounter order, duplicates refused while
+/// reading, exactly like [`PosMap`].
+struct IncMap(Vec<(String, String)>);
+
+impl<'de> Deserialize<'de> for IncMap {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct IncVisitor;
+        impl<'de> Visitor<'de> for IncVisitor {
+            type Value = IncMap;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a cursor inc object {\"<source>\":\"<incarnation id>\"}")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<IncMap, A::Error> {
+                let mut entries: Vec<(String, String)> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format!(
+                            "duplicate source {key:?} in cursor inc"
+                        )));
+                    }
+                    let id: String = map.next_value()?;
+                    entries.push((key, id));
+                }
+                Ok(IncMap(entries))
+            }
+        }
+        deserializer.deserialize_map(IncVisitor)
+    }
+}
+
+const CURSOR_BLOB_VERSION: u64 = 2;
 
 /// Cursor positions are keyed ONLY by canonical source names
 /// (`<user>/<host>/<local path>`, §2): a local spelling would be
@@ -450,18 +515,29 @@ impl Cursor {
                 )));
             }
         }
-        Ok(Cursor { pos })
+        Ok(Cursor {
+            pos,
+            inc: BTreeMap::new(),
+        })
     }
 
     pub fn decode(blob: &[u8]) -> Result<Self> {
         let parsed: CursorBlobDe = serde_json::from_slice(blob)
-            .map_err(|e| StoreError::InvalidCursor(format!("not a v1 cursor blob: {e}")))?;
-        if parsed.v != CURSOR_BLOB_VERSION {
-            return Err(StoreError::InvalidCursor(format!(
-                "unsupported cursor version {} (this build reads v{CURSOR_BLOB_VERSION}); \
-                 rebuild the session cursor",
-                parsed.v
-            )));
+            .map_err(|e| StoreError::InvalidCursor(format!("not a cursor blob: {e}")))?;
+        match parsed.v {
+            1 if parsed.inc.is_empty() => {}
+            1 => {
+                return Err(StoreError::InvalidCursor(
+                    "incarnation bindings in a v1 cursor blob".into(),
+                ));
+            }
+            v if v == CURSOR_BLOB_VERSION => {}
+            other => {
+                return Err(StoreError::InvalidCursor(format!(
+                    "unsupported cursor version {other} (this build reads v1-v{CURSOR_BLOB_VERSION}); \
+                     rebuild the session cursor"
+                )));
+            }
         }
         let mut pos = BTreeMap::new();
         for (name, seq) in parsed.pos {
@@ -476,7 +552,20 @@ impl Cursor {
             }
             pos.insert(name, seq);
         }
-        Ok(Cursor { pos })
+        let mut inc = BTreeMap::new();
+        for (name, id) in parsed.inc {
+            let name = BrainName::parse(&name).map_err(|_| {
+                StoreError::InvalidCursor(format!("invalid source name {name:?} in cursor inc"))
+            })?;
+            require_canonical_source(&name)?;
+            if id.is_empty() {
+                return Err(StoreError::InvalidCursor(format!(
+                    "empty incarnation id for source {name}"
+                )));
+            }
+            inc.insert(name, id);
+        }
+        Ok(Cursor { pos, inc })
     }
 
     /// `None` (a session that never acked) is the empty cursor.
@@ -487,18 +576,28 @@ impl Cursor {
         }
     }
 
-    /// Blob v1 bytes; keys sorted (BTreeMap) so equal cursors encode
-    /// byte-equal.
+    /// Blob bytes; keys sorted (BTreeMap) so equal cursors encode
+    /// byte-equal. A cursor with no incarnation bindings encodes
+    /// as the exact v1 bytes it always did; a bound cursor is v2.
     pub fn encode(&self) -> Vec<u8> {
         let blob = CursorBlob {
-            v: CURSOR_BLOB_VERSION,
+            v: if self.inc.is_empty() {
+                1
+            } else {
+                CURSOR_BLOB_VERSION
+            },
             pos: self
                 .pos
                 .iter()
                 .map(|(n, s)| (n.as_str().to_string(), *s))
                 .collect(),
+            inc: self
+                .inc
+                .iter()
+                .map(|(n, s)| (n.as_str().to_string(), s.clone()))
+                .collect(),
         };
-        serde_json::to_vec(&blob).expect("a v1 cursor blob always serializes")
+        serde_json::to_vec(&blob).expect("a cursor blob always serializes")
     }
 
     /// Last presented `seq` for `source`, 0 when it has no position.
@@ -510,16 +609,27 @@ impl Cursor {
         &self.pos
     }
 
-    /// This cursor with `source`'s position dropped: the retirement
-    /// transform for a source whose log lifetime has ended (the
-    /// daemon's delete). Keeping the old position under the same
-    /// canonical key would silently skip a recreated source's first
-    /// events — its fresh sequence starts at 1 — with no resync
-    /// signal (the new floor is 0). Every other source rides
-    /// verbatim, so a dropped position redelivers, never skips.
+    /// The incarnation `source`'s position is bound to, when it is
+    /// bound (see the type notes on blob v2 `inc`).
+    pub fn incarnation(&self, source: &BrainName) -> Option<&str> {
+        self.inc.get(source).map(String::as_str)
+    }
+
+    pub fn incarnations(&self) -> &BTreeMap<BrainName, String> {
+        &self.inc
+    }
+
+    /// This cursor with `source`'s position AND incarnation
+    /// binding dropped. Every other source rides verbatim, so a
+    /// dropped position redelivers, never skips. (Retirement is
+    /// normally enforced by the incarnation check at delivery/ack
+    /// time — a recreated source rebinds through
+    /// [`Bus::reconciled_cursor`] — not by rewriting checkpoints
+    /// at delete time.)
     pub fn without_source(&self, source: &BrainName) -> Cursor {
         let mut next = self.clone();
         next.pos.remove(source);
+        next.inc.remove(source);
         next
     }
 
@@ -662,12 +772,53 @@ impl Cursor {
         Ok(ValidatedAck {
             next,
             base: self.clone(),
+            checkpoint_base: None,
             session_id: sent.session_id.clone(),
             agent_id: sent.agent_id.clone(),
             committed_agents: sent.committed_agent_ids(),
             per_source,
             committed,
         })
+    }
+
+    /// [`Cursor::validate_ack`] against a RECONCILED base
+    /// ([`Bus::reconciled_cursor`]) while keeping THIS cursor as
+    /// the checkpoint the token may persist over: the daemon
+    /// reconciles a stored checkpoint against each resolved
+    /// source's current incarnation, validates the batch against
+    /// the result, and — only on success — CAS-persists
+    /// `next_cursor` over the stored bytes. A refusal therefore
+    /// still moves nothing, not even an incarnation rebind. The
+    /// reconciled cursor may differ from this one only the way
+    /// reconciliation can: per source it may drop a position
+    /// and/or change the binding, it may stamp a binding where
+    /// none was, and it may never raise or invent a position —
+    /// anything else refuses here, so this entry point cannot be
+    /// used to smuggle an advance past the boundary.
+    pub fn validate_ack_reconciled(
+        &self,
+        reconciled: &Cursor,
+        acked: &[SourcedEvent],
+        sent: &SentIds,
+    ) -> Result<ValidatedAck> {
+        for (source, seq) in &reconciled.pos {
+            let mine = self.position(source);
+            if *seq > mine || (mine == 0 && !self.pos.contains_key(source) && *seq != 0) {
+                return Err(StoreError::AckRefused(format!(
+                    "reconciled cursor raises {source} to {seq} over checkpoint {mine}"
+                )));
+            }
+            if let Some(bound) = self.incarnation(source) {
+                if reconciled.incarnation(source) != Some(bound) {
+                    return Err(StoreError::AckRefused(format!(
+                        "reconciled cursor rebinds {source} without retiring its position"
+                    )));
+                }
+            }
+        }
+        let mut validated = reconciled.validate_ack(acked, sent)?;
+        validated.checkpoint_base = Some(self.clone());
+        Ok(validated)
     }
 }
 
@@ -836,6 +987,12 @@ impl SentIds {
 pub struct ValidatedAck {
     next: Cursor,
     base: Cursor,
+    // The stored checkpoint this token may persist OVER when it
+    // was validated against a reconciled base
+    // ([`Cursor::validate_ack_reconciled`]): the CAS compares the
+    // stored bytes against this, never against the reconciled
+    // intermediate nobody persisted. `None` = the base itself.
+    checkpoint_base: Option<Cursor>,
     session_id: String,
     agent_id: String,
     // Receipt keys a durable `presented` row may sit under for the
@@ -859,6 +1016,14 @@ impl ValidatedAck {
     /// The checkpoint this advance was computed from.
     pub fn base_cursor(&self) -> &Cursor {
         &self.base
+    }
+
+    /// The stored checkpoint bytes this token may replace: the
+    /// pre-reconciliation cursor for a reconciled validation,
+    /// else [`ValidatedAck::base_cursor`]. CAS-persist callers
+    /// compare the stored blob against THIS.
+    pub fn checkpoint_base(&self) -> &Cursor {
+        self.checkpoint_base.as_ref().unwrap_or(&self.base)
     }
 
     /// The session whose sent evidence validated this batch.
@@ -1968,6 +2133,53 @@ impl Bus<'_> {
         Ok(own.canonical(&manifest.origin)?)
     }
 
+    /// This partition file's source incarnation id (the identity
+    /// cursor positions bind to; see [`Cursor`]).
+    pub fn source_incarnation(&self) -> Result<String> {
+        self.p.bus_source_id()
+    }
+
+    /// The position of `cursor` that may be SPENT against this
+    /// source, with its canonical name: a position bound to a
+    /// different incarnation (this name was deleted and recreated
+    /// over a fresh log) spends as zero, so the new log delivers
+    /// from its first event; a bound match and a legacy unbound
+    /// position spend as recorded. Pure read — the caller's
+    /// checkpoint bytes are never rewritten here.
+    fn effective_position(&self, cursor: &Cursor) -> Result<(BrainName, i64)> {
+        let source = self.canonical_source()?;
+        let pos = match cursor.incarnation(&source) {
+            Some(bound) if bound != self.source_incarnation()? => 0,
+            _ => cursor.position(&source),
+        };
+        Ok((source, pos))
+    }
+
+    /// `cursor` made spendable against THIS source for settlement:
+    /// a stale-incarnation position is dropped and the source is
+    /// (re)bound to the current incarnation; an unbound legacy
+    /// position keeps its seq and gains the binding. Every other
+    /// source rides verbatim. The daemon reconciles a stored
+    /// checkpoint through each source an ack touches before
+    /// validating it — the rule itself lives here, next to the
+    /// ack boundary, never in the daemon.
+    pub fn reconciled_cursor(&self, cursor: &Cursor) -> Result<Cursor> {
+        let source = self.canonical_source()?;
+        let current = self.source_incarnation()?;
+        let mut next = cursor.clone();
+        match next.inc.get(&source) {
+            Some(bound) if *bound == current => {}
+            Some(_) => {
+                next.pos.remove(&source);
+                next.inc.insert(source, current);
+            }
+            None => {
+                next.inc.insert(source, current);
+            }
+        }
+        Ok(next)
+    }
+
     /// [`Bus::get`] wrapped with this partition's canonical source.
     pub fn sourced(&self, event_id: &str) -> Result<Option<SourcedEvent>> {
         let source = self.canonical_source()?;
@@ -1989,8 +2201,7 @@ impl Bus<'_> {
     /// the floor replays normally (its next event is the first one
     /// the archive does not hold past it).
     pub fn page_after(&self, cursor: &Cursor, limit: usize) -> Result<Vec<SourcedEvent>> {
-        let source = self.canonical_source()?;
-        let pos = cursor.position(&source);
+        let (source, pos) = self.effective_position(cursor)?;
         // Floor, head, and page from ONE SQLite snapshot: an
         // archive sweep committing between the floor check and the
         // page read would otherwise hand back a page past an
@@ -2046,6 +2257,10 @@ impl Bus<'_> {
     ) -> Result<Cursor> {
         self.p.check_writable()?;
         let source = self.canonical_source()?;
+        // Settle against THIS incarnation: a checkpoint bound to a
+        // retired log restarts from zero here, and the returned
+        // cursor carries the current binding forward.
+        let cursor = self.reconciled_cursor(cursor)?;
         let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (resolved, _) = resolve_in(&tx, &source, event_ids)?;
@@ -2097,8 +2312,7 @@ impl Bus<'_> {
     /// ([`merge_pages_for_delivery`]) or at the ack boundary,
     /// instead of redelivering it as if new.
     pub fn seed_sent_presented(&self, cursor: &Cursor, sent: &mut SentIds) -> Result<()> {
-        let source = self.canonical_source()?;
-        let pos = cursor.position(&source);
+        let (source, pos) = self.effective_position(cursor)?;
         let conn = self.p.conn();
         let mut slots: Vec<(BrainName, i64, String)> = Vec::new();
         // The session's own receipt keys (bound agent + its legacy
@@ -6499,5 +6713,69 @@ mod tests {
                 ),
             }
         }
+    }
+
+    // Codex 675e turn-3 (items 20/25): a checkpoint position is
+    // bound to the source INCARNATION that earned it. The same
+    // canonical name over a freshly created partition (a brain
+    // recreated after delete) is a new log: delivery and ack
+    // restart at seq 0 instead of silently skipping to the old
+    // position. The original partition — the one that survives a
+    // FAILED delete — keeps honoring the position, and a legacy
+    // v1 blob (no incarnation binding) keeps its position too.
+    #[test]
+    fn codex675e_bound_cursor_restarts_on_recreated_source() {
+        let (_d1, p1) = partition();
+        let events = append_n(&p1, 900, 2);
+        let ids: Vec<&str> = events.iter().map(|e| e.event_id.as_str()).collect();
+        let src = p1.bus().canonical_source().unwrap();
+        let mut sent = SentIds::new("sess-a", "agent-a");
+        mark(&mut sent, &p1, &ids);
+        let cursor = p1.bus().ack_presented(&Cursor::new(), &ids, &sent).unwrap();
+        assert_eq!(cursor.position(&src), 2);
+        // The binding rides the opaque blob round-trip.
+        let cursor = Cursor::decode(&cursor.encode()).unwrap();
+        assert_eq!(cursor.position(&src), 2);
+        // The original source (failed-delete survivor) honors it:
+        // nothing redelivers, and the ack retry stays idempotent.
+        assert!(
+            p1.bus().page_after(&cursor, 10).unwrap().is_empty(),
+            "the surviving original must not redeliver acked events"
+        );
+        let retry = p1.bus().ack_presented(&cursor, &ids, &sent).unwrap();
+        assert_eq!(retry.position(&src), 2);
+        assert_eq!(retry.encode(), cursor.encode());
+
+        // A legacy v1 blob (written before incarnation binding)
+        // also keeps its position against the original source.
+        let legacy = Cursor::decode(br#"{"v":1,"pos":{"tester/testhost/space":2}}"#).unwrap();
+        assert!(
+            p1.bus().page_after(&legacy, 10).unwrap().is_empty(),
+            "a v1 cursor keeps its position on the original source"
+        );
+
+        // The recreated source: same canonical name, a brand-new
+        // partition file. Its seq 1 must deliver, not skip.
+        let (_d2, p2) = partition();
+        assert_eq!(p2.bus().canonical_source().unwrap(), src);
+        let fresh = append_n(&p2, 950, 1);
+        let page = p2.bus().page_after(&cursor, 10).unwrap();
+        assert_eq!(
+            page.iter().map(|e| e.event.seq).collect::<Vec<_>>(),
+            [fresh[0].seq],
+            "a recreated source delivers from seq 1, never skips"
+        );
+        // And acking it against the old checkpoint advances the
+        // NEW log from zero (fresh volatile evidence, as after a
+        // restart + redelivery).
+        let fresh_ids: Vec<&str> = fresh.iter().map(|e| e.event_id.as_str()).collect();
+        let mut sent2 = SentIds::new("sess-a", "agent-a");
+        mark(&mut sent2, &p2, &fresh_ids);
+        let next = p2.bus().ack_presented(&cursor, &fresh_ids, &sent2).unwrap();
+        assert_eq!(next.position(&src), fresh[0].seq);
+        assert!(
+            p2.bus().page_after(&next, 10).unwrap().is_empty(),
+            "the rebound checkpoint stands on the new log"
+        );
     }
 }

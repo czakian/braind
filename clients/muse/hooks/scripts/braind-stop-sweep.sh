@@ -191,7 +191,20 @@
 #      unverifiable; scope counts committed brains calls only on
 #      the session carrier; and a present malformed
 #      model_messages/event container never falls back to a
-#      benign sibling field. A
+#      benign sibling field. Turn 8: a confirmation's identity
+#      includes its run ID (a replay under another run is a
+#      conflicting, unlinked record); evaluation is
+#      ORDER-INDEPENDENT (drain consumptions and run-only
+#      confirmations are revalidated at transcript end, so late
+#      evidence reclassifies, never bypasses); materialization
+#      PRESERVES the chain (its causal parent is checked and its
+#      own record ID inherits the owner it established);
+#      causation must be ACYCLIC (a cycle is indeterminate, never
+#      proof); malformed supplied instruction identifiers are
+#      indeterminate and PRESENT, never filtered away; and
+#      unclassified event kinds or inbox sources cannot hide a
+#      literal restriction (fail-closed, known non-user controls
+#      aside). A
 #      repeated start confirmation never clears
 #      that run's later steers; a recognized user event (by
 #      payload_type) with a malformed non-object payload, and a
@@ -432,6 +445,18 @@ provisional_claims = []  # id sets a retirement (materialization /
 # ends, then every claim is revalidated against the COMPLETE
 # ownership evidence — a claim a late record contradicts never
 # released anything, whatever order the records arrived in.
+mat_top_runs = {}  # top-level materialization record id -> the
+# run its FIRST sighting established (53ca t8 #1): a confirmation's
+# identity includes its run ID, so the same record replayed under
+# a different run is a conflicting, unlinked record.
+drain_retirements = []  # (drain core ids, consumed entry) pairs
+# (53ca t8 #2): when the accepted-owner evidence arrives only
+# after a drain consumed an entry, the final check revalidates
+# the IDENTITY actually consumed against the drain's owner.
+confirmation_checks = []  # (run_id, candidate ids) per matched
+# top-level confirmation (53ca t8 #3): run-only ownership is
+# resolved again against ALL start evidence for that run at
+# transcript end, whenever that evidence arrived.
 drained_runs = set()  # runs whose empty started a decoded drain explains
 pending_drain = False  # drain seen, its (run-id-less) empty start pending
 pending_drain_receiver = None  # that pending drain's receiver, when
@@ -589,10 +614,17 @@ def unbound_consume_text(text, ids=(), owner=None):
             and any(i in e["ids"] for i in xids)
             and (owner is None or e.get("owner") in (None, owner))]
     if len(hits) == 1:
+        # Report the entry ACTUALLY consumed (53ca t8 #2): a
+        # caller whose owner evidence can still arrive records
+        # this identity for end-of-transcript revalidation.
+        consumed = {"owner": hits[0].get("owner"),
+                    "ids": set(hits[0]["ids"])}
         while text in hits[0]["texts"]:
             hits[0]["texts"].remove(text)
         if not hits[0]["texts"]:
             unbound.remove(hits[0])
+        return consumed
+    return None
 
 def assign_accepted_owner(new_id, owner):
     # Set one id's accepted owner; a different established owner
@@ -912,6 +944,16 @@ def start_replay(rec_id, prompt, run_id, source_id=None):
                 start_alias.setdefault(i, key)
     return "replay"
 
+def recognized_nonuser(source):
+    # The only inbox sources the gate can CLASSIFY as non-user
+    # (53ca t8 #7): the observed background/subagent/goal
+    # deliveries. Any other nonempty source ("user_steer " with
+    # a trailing space, a future_source) is unclassified and
+    # therefore unverifiable — never silently non-user.
+    return source == "background_task_terminal" or (
+        isinstance(source, str)
+        and source.startswith(("subagent_", "goal_")))
+
 def queue_note(source, text, item_id):
     # Remember a decoded queued delivery by item id and by text
     # together (7e30 t2 #3), so a later drain can recover BOTH its
@@ -1075,12 +1117,22 @@ if path:
         run_id_present = "run_id" in payload
         run_id = payload.get("run_id") if isinstance(
             payload.get("run_id"), str) and payload.get("run_id") else None
-        if ptype == "runtime.session" and "kind" in event \
-                and not (isinstance(kind, str) and kind):
-            # A present malformed inner discriminator (53ca
-            # t7 #5) on a prompt-bearing run event is
-            # indeterminate: every identifier field validates
-            # structurally or the record proves nothing — the
+        if "causation_id" in d and caus_id is not None \
+                and not isinstance(caus_id, str) and ptype in (
+                    "runtime.session", "turn.input.user",
+                    "runtime.user_intent.accepted",
+                    "runtime.user_intent.materialized"):
+            # A PRESENT malformed instruction identifier (53ca
+            # t8 #6) is indeterminate and PRESENT in ownership
+            # checks: filtering it out would widen eligibility
+            # to whatever the remaining fields claim. An absent
+            # or null link keeps the supported ownerless cases.
+            verifiable = False
+            continue
+        if ptype == "runtime.session":
+            # A prompt-bearing run event without a CLASSIFIABLE
+            # kind (53ca t7 #5, t8 #7) is indeterminate: malformed,
+            # ABSENT and unrecognized discriminators alike — the
             # prompt it carries must never just fall through
             # dispatch as a non-user record.
             _inner = event.get("payload")
@@ -1088,7 +1140,10 @@ if path:
                 or "prompt" in payload or "body" in event \
                 or "delivery_snapshot" in event or (
                     isinstance(_inner, dict) and "prompt" in _inner)
-            if _prompt_bearing:
+            if _prompt_bearing and kind not in (
+                    "started", "inbox_item_queued",
+                    "inbox_item_drained",
+                    "assistant_tool_calls_committed"):
                 verifiable = False
                 continue
         if run_id_present and run_id is None and (
@@ -1101,6 +1156,11 @@ if path:
             verifiable = False
             continue
         if ptype == "runtime.user_intent.accepted":
+            if "intent_id" in payload \
+                    and payload.get("intent_id") is not None \
+                    and not isinstance(payload.get("intent_id"), str):
+                # Malformed supplied intent identity (t8 #6).
+                verifiable = False
             texts = intent_texts(payload)
             if texts is None:
                 verifiable = False  # user delivery we cannot decode
@@ -1138,8 +1198,25 @@ if path:
         elif ptype == "runtime.user_intent.materialized":
             outcome = payload.get("outcome")
             okind = outcome.get("kind") if isinstance(outcome, dict) else None
+            # Malformed SUPPLIED instruction identifiers (53ca
+            # t8 #6) make this record indeterminate before any
+            # filtering or expansion: a contradictory string
+            # intent replaced by {} must not widen eligibility
+            # to the remaining delivery reference alone.
+            _mat_bad_id = any(
+                k in payload and payload.get(k) is not None
+                and not isinstance(payload.get(k), str)
+                for k in ("intent_id", "envelope_record_id")) or (
+                isinstance(outcome, dict) and any(
+                    k in outcome and outcome.get(k) is not None
+                    and not isinstance(outcome.get(k), str)
+                    for k in ("delivery_record_id",
+                              "run_started_session_record_id",
+                              "run_started_source_record_id")))
             if okind not in ("top_level_turn_started", "active_run_delivery"):
                 verifiable = False  # delivery we cannot associate
+            elif _mat_bad_id:
+                verifiable = False
             elif "run_id" in outcome and not (
                     isinstance(outcome.get("run_id"), str)
                     and outcome.get("run_id")):
@@ -1157,11 +1234,42 @@ if path:
                 # outcome.run_id alone never associates an active
                 # delivery — it names the receiving (already known)
                 # run, not the delivered instruction.
+                # The materialization's own causal parent is part
+                # of its ownership evidence (53ca t8 #4): native
+                # records chain causation_id to their intent, so a
+                # parent naming a DIFFERENT accepted record is the
+                # same contradiction as a mismatched intent.
                 candidates = [payload.get("intent_id"),
                               payload.get("envelope_record_id"),
                               outcome.get("delivery_record_id"),
                               outcome.get("run_started_session_record_id"),
-                              outcome.get("run_started_source_record_id")]
+                              outcome.get("run_started_source_record_id"),
+                              caus_id]
+                if okind == "top_level_turn_started":
+                    # Retain the run THIS confirmation first
+                    # established (53ca t8 #1), keyed by its record
+                    # ID and by the accepted intent it confirms:
+                    # the same confirmation replayed — or the same
+                    # intent re-confirmed — under another run is a
+                    # conflicting receiver and must prove nothing,
+                    # in particular no first-confirmation segment
+                    # reset for the new run.
+                    _top_run = outcome.get("run_id")
+                    _top_run = _top_run if isinstance(
+                        _top_run, str) and _top_run else None
+                    _top_keys = [p + k for p, k in (
+                        ("rec:", rec_id),
+                        ("env:", payload.get("envelope_record_id")),
+                        ("intent:", payload.get("intent_id")))
+                        if isinstance(k, str) and k]
+                    if _top_run and any(
+                            mat_top_runs.get(k) not in (None, _top_run)
+                            for k in _top_keys):
+                        verifiable = False
+                        continue
+                    if _top_run:
+                        for k in _top_keys:
+                            mat_top_runs.setdefault(k, _top_run)
                 # EVERY supplied reference must identify the SAME
                 # accepted record (53ca t2 #5, t3 #4): intent and
                 # envelope agreeing proves nothing when the
@@ -1247,6 +1355,29 @@ if path:
                     provisional_claims.append(
                         {c for c in candidates + _owner_check
                          if isinstance(c, str) and c})
+                    if okind == "top_level_turn_started":
+                        # Resolve this run's start ownership AGAIN
+                        # at transcript end (53ca t8 #3): evidence
+                        # about the run's start that arrives after
+                        # this confirmation reclassifies it, never
+                        # bypasses the run-only check.
+                        _ccrun = outcome.get("run_id")
+                        if isinstance(_ccrun, str) and _ccrun:
+                            confirmation_checks.append((_ccrun, {
+                                c for c in candidates + _owner_check
+                                if isinstance(c, str) and c}))
+                    # Materialization PRESERVES the chain (53ca
+                    # t8 #4): its own record ID inherits the owner
+                    # it established (and its causal parent's link),
+                    # so a later queue/start referencing this
+                    # record decides against that same owner
+                    # instead of passing through ownerless.
+                    note_causation(caus_id, [rec_id])
+                    if len(_owners) == 1 \
+                            and isinstance(rec_id, str) and rec_id:
+                        assign_accepted_owner(
+                            rec_id, next(iter(_owners)))
+                        propagate_causation([rec_id])
                 if matched is None:
                     verifiable = False  # unmatched user delivery
                 elif okind == "top_level_turn_started":
@@ -1558,6 +1689,10 @@ if path:
         elif ptype == "runtime.session" and kind == "inbox_item_queued":
             src = event.get("source")
             sname = src.get("source") if isinstance(src, dict) else None
+            if "item_id" in event \
+                    and event.get("item_id") is not None \
+                    and not isinstance(event.get("item_id"), str):
+                verifiable = False  # malformed supplied id (t8 #6)
             if not isinstance(sname, str) or not sname:
                 verifiable = False  # cannot tell whose delivery this is
             elif sname == "user_steer":
@@ -1650,7 +1785,7 @@ if path:
                             current_run = run_id
                 else:
                     verifiable = False  # user steer with no decodable text
-            else:
+            elif recognized_nonuser(sname):
                 # A decoded non-user queue line can later establish
                 # the identity of its drain snapshot (7e30 #4):
                 # note BOTH fields, as above (7e30 t8 #5).
@@ -1661,6 +1796,10 @@ if path:
                     if isinstance(c, str) and c)]
                 for cand in ncands or [None]:
                     queue_note(sname, cand, event.get("item_id"))
+            else:
+                # An UNCLASSIFIED source (53ca t8 #7) cannot hide a
+                # literal restriction as a supposed non-user line.
+                verifiable = False
             # background_task_terminal / subagent_* / goal_* deliveries
             # are not user instructions: never gated on, never counted.
         elif ptype == "runtime.session" and kind == "inbox_item_drained":
@@ -1680,6 +1819,10 @@ if path:
             snap_present = "delivery_snapshot" in event and snap is not None
             ssrc = snap.get("source") if isinstance(snap, dict) else None
             sname = ssrc.get("source") if isinstance(ssrc, dict) else None
+            if "item_id" in event \
+                    and event.get("item_id") is not None \
+                    and not isinstance(event.get("item_id"), str):
+                verifiable = False  # malformed supplied id (t8 #6)
             iid = event.get("item_id")
             iid = iid if isinstance(iid, str) and iid else None
             stored_item = queued_items.get(iid) if iid else None
@@ -1862,6 +2005,14 @@ if path:
                             and not isinstance(snap.get("body"), str)):
                     verifiable = False
                     drain_conflict = True
+            if snap_present and isinstance(sname, str) and sname \
+                    and sname != "user_steer" \
+                    and not recognized_nonuser(sname):
+                # An UNCLASSIFIED snapshot source (53ca t8 #7) is
+                # unverifiable on the drain path too: who issued
+                # the restriction it may carry is not established.
+                verifiable = False
+                drain_conflict = True
             if drain_conflict:
                 verifiable = False
             elif sname == "user_steer":
@@ -1949,9 +2100,15 @@ if path:
                     for snap_text in snap_texts:
                         register([rec_id, event.get("item_id")], [snap_text])
                         if targets:
-                            unbound_consume_text(
+                            _cons = unbound_consume_text(
                                 snap_text, ids=drain_ids,
                                 owner=_drain_owner)
+                            if _cons is not None:
+                                # Revalidate the consumed identity
+                                # against COMPLETE owner evidence
+                                # at the end (53ca t8 #2).
+                                drain_retirements.append(
+                                    (tuple(_drain_ids), _cons))
                         else:
                             # Receiver unproven (53ca t2 #2 rule):
                             # transfer by drain identity, retire
@@ -1980,9 +2137,12 @@ if path:
                         register([rec_id, iid], [stored_text])
                         if stored_text not in snap_texts:
                             if targets:
-                                unbound_consume_text(
+                                _cons = unbound_consume_text(
                                     stored_text, ids=drain_ids,
                                     owner=_drain_owner)
+                                if _cons is not None:
+                                    drain_retirements.append(
+                                        (tuple(_drain_ids), _cons))
                             else:
                                 unbound_link(stored_text, ids=drain_ids,
                                              new_ids=[rec_id, iid])
@@ -2389,6 +2549,30 @@ if path:
 # resolved to any record stays pending at this boundary —
 # reaching the end of the log is not ownership evidence.
 propagate_causation(list(pending_causation))
+# Revalidate drain consumptions by the IDENTITY actually consumed
+# (53ca t8 #2): owner evidence arriving after the drain can prove
+# the drain carried a different instruction than the entry it
+# retired (matched only through a receiver ID collision).
+for _core, _cons in drain_retirements:
+    _ro, _rc = owners_for(
+        [i for i in _core if isinstance(i, str) and i])
+    if _rc or (_ro and _cons.get("owner") not in _ro):
+        verifiable = False
+        break
+# Resolve every top-level confirmation's run against ALL start
+# evidence for that run (53ca t8 #3): a start re-logged or first
+# caus-linked only after the confirmation still decides it.
+for _crun, _cids in confirmation_checks:
+    _all = set(_cids)
+    _cest = started_identity.get(_crun, (None,))[0]
+    if _cest:
+        _all.add(_cest)
+    _all.update(_k for _k, _v in start_records.items()
+                if _v[1] == _crun)
+    _co2, _cc2 = owners_for(sorted(_all))
+    if len(_co2) > 1 or _cc2:
+        verifiable = False
+        break
 _merged = []
 for _claim in provisional_claims:
     _cur = expand_ids(sorted(_claim))
@@ -2411,29 +2595,44 @@ for _claim in _merged:
     if len(_co) > 1 or _cc:
         verifiable = False
         break
-    _frontier = set(_claim)
-    _seen_deps = set()
-    _unresolved = False
-    while _frontier and not _unresolved:
-        _next = set()
-        for _dep in _frontier:
-            if _dep in _seen_deps:
-                continue
-            _seen_deps.add(_dep)
-            for _ca in _rev_caus.get(_dep, ()):
-                _xca = expand_ids([_ca])
-                _cows, _cconf = owners_for(sorted(_xca))
-                if _cows or _cconf:
-                    continue  # resolved (or conflict above)
-                if _xca & _known_ids:
-                    _next |= _xca  # real record: walk its link
-                else:
-                    _unresolved = True
-                    break
-            if _unresolved:
+    # A link is GROUNDED only by reaching a verified owner or a
+    # real record with no further link (53ca t8 #5): causation
+    # must be ACYCLIC — a cycle revisits known IDs forever and
+    # supplies no owner, so it stays indeterminate, never proof.
+    _memo = {}
+    def _grounded(_node, _stack):
+        if _node in _memo:
+            return _memo[_node]
+        if _node in _stack:
+            return False  # cycle: no owner at the end of it
+        _xnode = expand_ids([_node])
+        _nows, _nconf = owners_for(sorted(_xnode))
+        if _nows or _nconf:
+            _memo[_node] = True
+            return True
+        _causes = set()
+        for _xd in _xnode:
+            _causes.update(_rev_caus.get(_xd, ()))
+        if not _causes:
+            _memo[_node] = True
+            return True
+        _stack.add(_node)
+        _ok = True
+        for _ca in _causes:
+            _xca = expand_ids([_ca])
+            _cows, _cconf = owners_for(sorted(_xca))
+            if _cows or _cconf:
+                continue  # resolved (or conflict above)
+            if not (_xca & _known_ids):
+                _ok = False
                 break
-        _frontier = _next - _seen_deps
-    if _unresolved:
+            if not _grounded(_ca, _stack):
+                _ok = False
+                break
+        _stack.discard(_node)
+        _memo[_node] = _ok
+        return _ok
+    if not all(_grounded(_dep, set()) for _dep in _claim):
         verifiable = False
         break
 

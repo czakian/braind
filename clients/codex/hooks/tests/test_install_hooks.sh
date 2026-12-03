@@ -527,7 +527,7 @@ import hashlib,json,os,sys
 home=sys.argv[1]; hj=os.path.join(home,"hooks.json")
 d=json.load(open(hj)); d["description"]="older checkout description"; json.dump(d,open(hj,"w"),indent=2); open(hj,"a").write("\n")
 cmd=[h["command"] for g in d["hooks"]["SessionStart"] for h in g["hooks"]][0]
-state={"version":2,"created_hooks_json":True,"installed_sha256":hashlib.sha256(open(hj,"rb").read()).hexdigest(),"intended_exists":True,"installed":[{"script":"braind-session-start.sh","stage":"2","event":"SessionStart","command":cmd}],"settled":False,"prior_state":None}
+state={"version":2,"created_hooks_json":True,"installed_sha256":hashlib.sha256(open(hj,"rb").read()).hexdigest(),"intended_exists":True,"installed":[{"script":"braind-session-start.sh","stage":"2","event":"SessionStart","command":cmd}],"settled":False,"prior_state":None,"prior_target_exists":False,"prior_target_sha256":None}
 json.dump(state,open(os.path.join(home,".braind-codex-hooks-state.json"),"w"),indent=2)
 PY
 }
@@ -1097,6 +1097,121 @@ PY
 CODEX_HOME="$CHY5" bash "$INSTALL" --uninstall --stage 2 >"$TMP/y5a.log" 2>&1; check "t7-5 first modifying revert of the e138779-upgraded file exits 0" $?
 [[ -f "$CHY5/hooks.json.bak-braind-hooks" && $(sha256sum "$CHY5/hooks.json.bak-braind-hooks" | cut -d' ' -f1) == "$SUMY5" ]]; check "t7-5 first modifying operation minted the backup == exact user bytes (missing backup_owed treated as unknown/owed)" $?
 [[ -f "$CHY5/hooks.json" && $(managed_count "$CHY5/hooks.json" braind-session-start.sh) == 0 ]]; check "t7-5 revert kept the user file with the managed entry removed" $?
+
+# ---------- b55f t8-1: interrupted rollback must reconcile prior ownership ----------
+# A stage-2 uninstall recorded its intent (installed=[]) but was
+# interrupted before hooks.json changed; only the description was
+# then edited. Recovery must not adopt the intent's empty ownership
+# and report success while the recorded hook stays registered: the
+# prior owned entry is reconciled against the surviving file, the
+# hook is removed, and the user's description edit is preserved.
+CHZ1="$TMP/chz1"
+CODEX_HOME="$CHZ1" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHZ1" <<'PY'
+import copy,hashlib,json,os,sys
+home=sys.argv[1]; hj=os.path.join(home,"hooks.json"); sp=os.path.join(home,".braind-codex-hooks-state.json")
+cur=hashlib.sha256(open(hj,"rb").read()).hexdigest()
+prior=json.load(open(sp)); prior["prior_state"]=None
+intent={"version":2,"created_hooks_json":True,"installed_sha256":None,"intended_exists":False,"installed":[],"settled":False,"prior_state":prior,"prior_target_exists":True,"prior_target_sha256":cur,"legacy_v1":False,"backup_owed":False,"protected":[]}
+json.dump(intent,open(sp,"w"),indent=2)
+s=json.load(open(hj)); s["description"]="user description after interrupt"; json.dump(s,open(hj,"w"),indent=2); open(hj,"a").write("\n")
+PY
+CODEX_HOME="$CHZ1" bash "$INSTALL" --uninstall --stage 2 >"$TMP/z1a.log" 2>&1; check "t8-1 retry of an interrupted stage-2 rollback (description edited since) exits 0" $?
+[[ ! -e "$CHZ1/hooks.json" || $(managed_count "$CHZ1/hooks.json" braind-session-start.sh) == 0 ]]; check "t8-1 retry actually REMOVED the recorded hook (no false empty-stage success)" $?
+! grep -q "owns no recorded entries" "$TMP/z1a.log"; check "t8-1 retry did not claim an empty stage while the hook stayed registered" $?
+[[ ! -f "$CHZ1/hooks.json" || $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("description"))' "$CHZ1/hooks.json" 2>/dev/null) == "user description after interrupt" ]]; check "t8-1 surviving file kept the user's post-interrupt description edit" $?
+
+# ---------- b55f t8-2a: a known foreign twin stays protected past reinstall ----------
+# Reinstalling beside BOTH the managed unfiltered group and a
+# user-added resume group carrying the same command must record the
+# resume occurrence as NOT owned even though the command also has an
+# owned occurrence. When the user then removes the unfiltered
+# group, rollback must not select the remaining resume registration.
+CHZ2="$TMP/chz2"
+CODEX_HOME="$CHZ2" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHZ2/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p))
+cmd=s["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+s["hooks"]["SessionStart"].append({"matcher":"resume","hooks":[{"type":"command","command":cmd}]})
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+CODEX_HOME="$CHZ2" bash "$INSTALL" --hooks >"$TMP/z2a.log" 2>&1; check "t8-2a reinstall beside the user's resume twin exits 0" $?
+python3 - "$CHZ2/.braind-codex-hooks-state.json" <<'PY'
+import json,sys
+s=json.load(open(sys.argv[1]))
+assert any(e.get("group_base")=={"matcher":"resume"} for e in s.get("protected",[])), s
+PY
+check "t8-2a reinstall recorded the resume occurrence as protected (not owned) beside the owned one" $?
+python3 - "$CHZ2/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p))
+s["hooks"]["SessionStart"]=[g for g in s["hooks"]["SessionStart"] if g.get("matcher")=="resume"]
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+CODEX_HOME="$CHZ2" bash "$INSTALL" --uninstall --stage 2 >"$TMP/z2b.log" 2>&1; check "t8-2a rollback after the user removed the owned unfiltered group exits 0" $?
+python3 - "$CHZ2/hooks.json" <<'PY'
+import json,sys
+g=json.load(open(sys.argv[1]))["hooks"]["SessionStart"]
+assert len(g)==1 and g[0].get("matcher")=="resume" and len(g[0].get("hooks",[]))==1, g
+assert "braind-session-start.sh" in g[0]["hooks"][0]["command"], g
+PY
+check "t8-2a rollback PRESERVED the user's resume registration (never selected as the owned occurrence)" $?
+
+# ---------- b55f t8-2b: same-base candidates with differing groups refuse ----------
+# Two groups share the recorded group base, but the user's group
+# also carries a foreign hook after its copy of the recorded
+# command. Choosing the first match would shift that foreign hook's
+# in-group trust index and leave the installer group registered:
+# rollback must refuse before mutation instead.
+CHZ2B="$TMP/chz2b"
+CODEX_HOME="$CHZ2B" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHZ2B/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p))
+cmd=s["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+s["hooks"]["SessionStart"].insert(0,{"hooks":[{"type":"command","command":cmd},{"type":"command","command":"/tools/foreign-twin.sh"}]})
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+SUMZ2B=$(sha256sum "$CHZ2B/hooks.json" | cut -d' ' -f1); SUMZ2BS=$(sha256sum "$CHZ2B/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+CODEX_HOME="$CHZ2B" bash "$INSTALL" --uninstall --stage 2 >"$TMP/z2c.log" 2>&1; [[ $? -ne 0 ]]; check "t8-2b rollback REFUSED when same-base candidates sit in differing groups (one carries a foreign hook)" $?
+[[ $(sha256sum "$CHZ2B/hooks.json" | cut -d' ' -f1) == "$SUMZ2B" && $(sha256sum "$CHZ2B/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMZ2BS" && $(managed_count "$CHZ2B/hooks.json" braind-session-start.sh) == 2 && $(has_cmd "$CHZ2B/hooks.json" "foreign-twin.sh") == yes ]]; check "t8-2b refusal mutated nothing (hooks, record, foreign hook and both copies intact)" $?
+
+# ---------- b55f t8-3: a partial v2 record grants no legacy authority ----------
+# {"version":2,"installed":[]} beside a user registration is not a
+# complete record any shipped writer produced (e138779 always wrote
+# the creation flag and target-state fields): it must be refused
+# whole, never migrated into legacy deletion-by-path authority.
+CHZ3="$TMP/chz3"; mkdir -p "$CHZ3"
+python3 - "$CHZ3" "$CODEX_DIR" <<'PY'
+import json,os,shlex,sys
+home,root=sys.argv[1:3]
+cmd=shlex.quote(os.path.join(root,"hooks","scripts","braind-session-start.sh"))
+doc={"description":"user config","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":cmd}]}]}}
+with open(os.path.join(home,"hooks.json"),"w") as f: json.dump(doc,f,indent=2); f.write("\n")
+with open(os.path.join(home,".braind-codex-hooks-state.json"),"w") as f: json.dump({"version":2,"installed":[]},f); f.write("\n")
+PY
+SUMZ3=$(sha256sum "$CHZ3/hooks.json" | cut -d' ' -f1); SUMZ3S=$(sha256sum "$CHZ3/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+CODEX_HOME="$CHZ3" bash "$INSTALL" --uninstall --stage 2 >"$TMP/z3a.log" 2>&1; [[ $? -ne 0 ]]; check "t8-3 partial v2 record REFUSED on rollback (no legacy migration from an incomplete shape)" $?
+[[ $(sha256sum "$CHZ3/hooks.json" | cut -d' ' -f1) == "$SUMZ3" && $(sha256sum "$CHZ3/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMZ3S" && $(managed_count "$CHZ3/hooks.json" braind-session-start.sh) == 1 ]]; check "t8-3 refusal left the user registration and the partial record byte-identical" $?
+
+# ---------- b55f t8-4: single-quoted literal path hits the relocation guard ----------
+# B's absolute path in single quotes is the same literal the desired
+# command names (shlex.quote returns the bare spelling for this
+# path, so the quoted_eq check alone missed it) — reinstall from B
+# must refuse exactly as the double-quoted spelling does (t7-4).
+CHZ4="$TMP/chz4"
+CODEX_HOME="$CHZ4" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHZ4/hooks.json" "$COB" <<'PY'
+import json,os,sys
+p,repo=sys.argv[1:3]; s=json.load(open(p))
+s["hooks"]["SessionStart"][0]["hooks"][0]["command"]="'"+os.path.join(repo,"clients/codex/hooks/scripts/braind-session-start.sh")+"'"
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+SUMZ4=$(sha256sum "$CHZ4/hooks.json" | cut -d' ' -f1); SUMZ4S=$(sha256sum "$CHZ4/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+CODEX_HOME="$CHZ4" bash "$COB/clients/codex/install.sh" --hooks >"$TMP/z4a.log" 2>&1; [[ $? -ne 0 ]]; check "t8-4 reinstall from B REFUSED when B's path is registered under single quoting" $?
+[[ $(managed_count "$CHZ4/hooks.json" braind-session-start.sh) == 1 ]]; check "t8-4 exactly one registration (the user's single-quoted spelling), not a duplicate pair" $?
+[[ $(sha256sum "$CHZ4/hooks.json" | cut -d' ' -f1) == "$SUMZ4" && $(sha256sum "$CHZ4/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMZ4S" ]]; check "t8-4 refusal left hooks.json and the ownership record byte-identical" $?
 
 # ---------- installer text invariants ----------
 grep -q "CODEX_HOME" "$INSTALL"; check "installer target is CODEX_HOME-overridable" $?

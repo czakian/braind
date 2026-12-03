@@ -849,14 +849,18 @@ LIST_MARKER = re.compile(r"(?:[-*+]|\d{1,9}[.)]|\[[ xX]\])(?:[ \t]+|$)")
 
 
 def container_rest(line):
-    """(rest, base) after Markdown container prefixes: blockquote
-    '>' markers and list bullets / ordered markers / task boxes,
-    each allowed up to three leading spaces, composed. base is the
-    column the container content starts at. A fence opened as a
-    list item's first content ('- ~~~text') once read as plain
-    prose because the delimiter was not at the column-0 line start,
-    and its indented content leaked out as bare text."""
-    i, n = 0, len(line)
+    """(rest, base, frames) after Markdown container prefixes:
+    blockquote '>' markers and list bullets / ordered markers /
+    task boxes, each allowed up to three leading spaces, composed.
+    base is the column the container content starts at; frames is
+    the container stack in order as (kind, content column) pairs —
+    ('>', col) per quote level, ('list', col) per list level — the
+    identity a fence opened on this line carries for its whole
+    region. A fence opened as a list item's first content
+    ('- ~~~text') once read as plain prose because the delimiter
+    was not at the column-0 line start, and its indented content
+    leaked out as bare text."""
+    i, n, frames = 0, len(line), []
     while True:
         j, spaces = i, 0
         while j < n and line[j] == " " and spaces < 3:
@@ -867,21 +871,27 @@ def container_rest(line):
             if j < n and line[j] == " ":
                 j += 1
             i = j
+            frames.append((">", j))
             continue
         m = LIST_MARKER.match(line, j)
         if m:
             i = m.end()
+            frames.append(("list", i))
             continue
         break
-    return line[i:], i
+    return line[i:], i, frames
 
 
 def fence_run(line):
-    """(char, length, rest, column, base) of a fence delimiter at
-    the (container-stripped) line start — a run of >=3 backticks or
-    tildes — or None. column is the delimiter's column (a tab
-    counts four); base is its container-content column."""
-    rest, base = container_rest(line)
+    """(char, length, rest, column, base, frames) of a fence
+    delimiter at the (container-stripped) line start — a run of
+    >=3 backticks or tildes — or None. column is the delimiter's
+    column (a tab counts four); base is its container-content
+    column; frames is the container stack it opens in. Only for
+    OPENING a fence: inside one, closes_fence decides, because
+    stripping whatever containers a line carries would let a
+    marker first appearing inside the fence close it early."""
+    rest, base, frames = container_rest(line)
     k, column = 0, base
     while k < len(rest) and rest[k] in " \t":
         column += 4 if rest[k] == "\t" else 1
@@ -892,37 +902,129 @@ def fence_run(line):
     j = 0
     while j < len(s) and s[j] == s[0]:
         j += 1
-    return (s[0], j, s[j:], column, base) if j >= 3 else None
+    return (s[0], j, s[j:], column, base, frames) if j >= 3 else None
+
+
+def closes_fence(line, fence):
+    """True iff line is the closing delimiter of fence
+    (char, opening length, opening frames), in the SAME container
+    the fence opened in — the fenced region is otherwise opaque.
+    The line is consumed through the opening frames only, in
+    order: a '>' frame must repeat its marker, a list frame is
+    plain indentation up to its content column. After those frames
+    the delimiter itself must follow within three columns, same
+    character, run at least as long, nothing but whitespace after.
+    A list/blockquote marker that was not an opening frame is
+    literal content ('- ~~~' inside a top-level fence closed it
+    early when the line was container-stripped afresh), and a
+    delimiter indented past three columns is content too. A line
+    that cannot be established as the closer leaves the fence
+    open; an unterminated fence quotes the rest of the turn."""
+    char, length, frames = fence
+    i, n = 0, len(line)
+    for kind, col in frames:
+        if kind == ">":
+            j, spaces = i, 0
+            while j < n and line[j] == " " and spaces < 3:
+                j += 1
+                spaces += 1
+            if j >= n or line[j] != ">":
+                return False
+            j += 1
+            if j < n and line[j] == " ":
+                j += 1
+            i = j
+        elif col > i:
+            if line[i:col].strip(" "):
+                return False
+            i = col
+    column = 0
+    while i < n and line[i] in " \t":
+        column += 4 if line[i] == "\t" else 1
+        i += 1
+    if column > 3 or i >= n or line[i] != char:
+        return False
+    j = i
+    while j < n and line[j] == char:
+        j += 1
+    return j - i >= length and not line[j:].strip()
+
+
+HEADING_RE = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
+THEMATIC_RE = re.compile(r" {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
+SETEXT_RE = re.compile(r" {0,3}(?:=+|-+)[ \t]*$")
+LIST_START_RE = re.compile(r" {0,3}(?:[-*+]|\d{1,9}[.)]|\[[ xX]\])[ \t]+\S")
+
+
+def block_start(s):
+    """True iff s opens a non-paragraph block that cannot be (or
+    lazily continue) paragraph text: an ATX heading, a thematic
+    break, or a setext underline. Fences and quotes are recognized
+    by their own paths before this is consulted."""
+    return bool(HEADING_RE.match(s) or THEMATIC_RE.match(s)
+                or SETEXT_RE.match(s))
+
+
+def para_interrupt(line):
+    """True iff a bare line starts a new block instead of lazily
+    continuing the preceding paragraph: a block_start, or a
+    non-empty list item (a list interrupts a paragraph)."""
+    return block_start(line) or bool(LIST_START_RE.match(line))
 
 
 def authorized_targets(text):
-    # Fenced/indented code and blockquote lines are quoted material.
-    # A fence closes only on the SAME character with a run at least
-    # as long as the opener, nothing but whitespace after it, and at
-    # most three columns past the opener's container-content base
-    # (CommonMark's closing-fence indentation rule): toggling on any
-    # triple-backtick prefix once let a tilde fence through entirely
-    # and closed a four-backtick fence at the example inside it, and
-    # an lstripped delimiter check once treated a four-space-
-    # indented ~~~ INSIDE a top-level fence as its closer. A
-    # delimiter that cannot be established as the closer leaves the
-    # fence open; an unterminated fence quotes the rest of the turn.
-    kept, fence = [], None  # fence: (char, opening length, base)
+    # Fenced/indented code and blockquoted material are quoted. A
+    # fence is opaque in the container it opened in: it closes only
+    # via closes_fence — the SAME character, a run at least as long
+    # as the opener, nothing but whitespace after it, at most three
+    # columns past its container content, reached through the
+    # OPENING frames alone. Toggling on any triple-backtick prefix
+    # once let a tilde fence through entirely and closed a
+    # four-backtick fence at the example inside it; an lstripped
+    # check once treated a four-space-indented ~~~ inside a fence
+    # as its closer; and re-stripping containers line by line once
+    # let a list/blockquote marker first appearing INSIDE a fence
+    # ("- ~~~") close it early. Quoted PARAGRAPHS quote onward too
+    # (quote_para): Markdown laziness continues a blockquote
+    # paragraph on following lines that repeat no '>', so an
+    # unmarked continuation line is quoted material whether or not
+    # a later line resumes the '>' — dropping only the '>' lines
+    # once let the middle line of a three-line quote authorize.
+    # Laziness ends at a blank line (a separate paragraph after the
+    # quote is bare again), a fence, or a block that interrupts a
+    # paragraph; chain lines stay quoted while they continue it.
+    kept, fence = [], None  # fence: (char, opening length, frames)
+    quote_para = False  # last quoted block was a paragraph, unbroken
     for line in text.split("\n"):
-        run = fence_run(line)
         if fence is not None:
-            if (run is not None and run[0] == fence[0]
-                    and run[1] >= fence[1] and not run[2].strip()
-                    and run[3] <= fence[2] + 3):
-                fence = None
+            if closes_fence(line, fence):
+                fence, quote_para = None, False
             continue
+        run = fence_run(line)
         if run is not None:
-            fence = (run[0], run[1], run[4])
+            # A fence with an info-bearing backtick delimiter whose
+            # info itself names a target still only OPENS a fence.
+            fence, quote_para = (run[0], run[1], run[5]), False
+            continue
+        if not line.strip():
+            quote_para = False
+            kept.append(line)
             continue
         if line.startswith(("    ", "\t")):
+            # Indented code where no paragraph is open; inside an
+            # unbroken quoted paragraph it is lazy paragraph text.
+            # Either way quoted, and it neither opens nor ends one.
             continue
-        if line.lstrip().startswith(">"):
+        rest, _base, frames = container_rest(line)
+        if any(kind == ">" for kind, _col in frames):
+            # Quoted material. The paragraph it leaves open (if its
+            # innermost content is paragraph text) lazily absorbs
+            # the bare lines that follow it.
+            quote_para = bool(rest.strip()) and not block_start(rest)
             continue
+        if quote_para and not para_interrupt(line):
+            continue  # lazy continuation of the quoted paragraph
+        quote_para = False
         kept.append(line)
     targets = set()
     for seg, quoted in split_unquoted("\n".join(kept)):

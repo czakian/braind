@@ -1366,6 +1366,25 @@ impl AppState {
         self.open.read().await
     }
 
+    /// The EXCLUSIVE settlement guard: the open map's WRITE lock,
+    /// held across an ack's receipt settlement and checkpoint
+    /// publication (b149 turn-6 F3). The read guard excludes
+    /// retirement (`delete_brain`'s write lock) but NOT a
+    /// session's first registration, which commits under its own
+    /// shared open-map read in
+    /// `update_session_validated_with_registration` — a
+    /// registration landing between settlement and publication
+    /// would refuse the publish on the agent-binding check and
+    /// strand the durable receipt behind it. The write lock
+    /// serializes binding changes with the whole settle+publish
+    /// span, so the ack result, the receipt, and the cursor
+    /// always agree. Same no-nested-open rule as the read guard.
+    pub async fn settlement_guard(
+        &self,
+    ) -> tokio::sync::RwLockWriteGuard<'_, HashMap<BrainName, Arc<OpenBrain>>> {
+        self.open.write().await
+    }
+
     /// Every `(local name, handle)` pair still resolves to that
     /// SAME handle in the guarded open map — a source deleted
     /// (evicted) or deleted-and-recreated (a different handle)

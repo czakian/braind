@@ -899,7 +899,11 @@ pub fn render_stream_digest(
 /// `inbox_page` handed this session (`delivered`, by id) and what
 /// the outbound pump reported actually written (`sent`, the T3a
 /// `mark_sent` slots brain-store validates acks against). Held in
-/// `AppState`; defined here so the ack law has one home.
+/// `AppState`; defined here so the ack law has one home. Each
+/// delivered event keeps the EXACT source handle it was read
+/// from (turn-6 F2): evidence published later proves that
+/// handle — never a same-named replacement a rescan happened to
+/// find — still lives under the retirement guard.
 #[derive(Default)]
 pub struct BusSessionRegistry {
     inner: Mutex<HashMap<String, BusSessionDelivery>>,
@@ -908,7 +912,7 @@ pub struct BusSessionRegistry {
 struct BusSessionDelivery {
     agent_key: String,
     sent: SentIds,
-    delivered: HashMap<String, SourcedEvent>,
+    delivered: HashMap<String, (SourcedEvent, Arc<OpenBrain>)>,
 }
 
 impl BusSessionRegistry {
@@ -938,7 +942,11 @@ impl BusSessionRegistry {
         f(entry)
     }
 
-    fn delivered(&self, session_id: &str, agent_key: &str) -> HashMap<String, SourcedEvent> {
+    fn delivered(
+        &self,
+        session_id: &str,
+        agent_key: &str,
+    ) -> HashMap<String, (SourcedEvent, Arc<OpenBrain>)> {
         self.with(session_id, agent_key, |d| d.delivered.clone())
     }
 
@@ -952,7 +960,7 @@ impl BusSessionRegistry {
         let mut map = self.inner.lock().unwrap();
         for d in map.values_mut() {
             d.sent.forget_source(source);
-            d.delivered.retain(|_, e| &e.source != source);
+            d.delivered.retain(|_, (e, _)| &e.source != source);
         }
     }
 
@@ -960,18 +968,19 @@ impl BusSessionRegistry {
         &self,
         session_id: &str,
         agent_key: &str,
-        events: &[SourcedEvent],
+        events: &[(SourcedEvent, Arc<OpenBrain>)],
     ) -> Result<(), BusError> {
         self.with(session_id, agent_key, |d| {
             // Identity check via a scratch slot map: the same id at
             // a second (source, seq) refuses before anything lands.
+            let sourced: Vec<SourcedEvent> = events.iter().map(|(e, _)| e.clone()).collect();
             let mut probe = d.sent.clone();
             probe
-                .mark_sent_events(events)
+                .mark_sent_events(&sourced)
                 .map_err(|e| BusError::Internal(e.to_string()))?;
-            let mut fresh: HashMap<String, SourcedEvent> = HashMap::new();
-            for e in events {
-                if let Some(prev) = d.delivered.get(&e.event.event_id) {
+            let mut fresh: HashMap<String, (SourcedEvent, Arc<OpenBrain>)> = HashMap::new();
+            for (e, brain) in events {
+                if let Some((prev, _)) = d.delivered.get(&e.event.event_id) {
                     if prev.source != e.source || prev.event.seq != e.event.seq {
                         return Err(BusError::Internal(format!(
                             "conflicting event position: {} at {} seq {} and {} seq {}",
@@ -979,7 +988,7 @@ impl BusSessionRegistry {
                         )));
                     }
                 }
-                fresh.insert(e.event.event_id.clone(), e.clone());
+                fresh.insert(e.event.event_id.clone(), (e.clone(), brain.clone()));
             }
             d.delivered.extend(fresh);
             Ok(())
@@ -996,6 +1005,21 @@ fn agent_key(session_id: &str, session: &Session) -> String {
         .agent_id
         .clone()
         .unwrap_or_else(|| format!("session:{session_id}"))
+}
+
+/// The receipt keys this session's durable `presented` rows may
+/// sit under: its current agent key plus its pre-registration
+/// legacy session key. brain-store uses them to prove a legacy
+/// v1 position against a surviving log (turn-6 F1) — the same
+/// pair [`SentIds`] derives for committed-retry verification.
+fn receipt_agents(session_id: &str, session: &Session) -> Vec<String> {
+    let key = agent_key(session_id, session);
+    let legacy = format!("session:{session_id}");
+    if legacy == key {
+        vec![key]
+    } else {
+        vec![key, legacy]
+    }
 }
 
 /// Addressed-routing match (M2): an event is addressed to this
@@ -1078,6 +1102,7 @@ fn all_after(
     brain: &OpenBrain,
     cursor: &Cursor,
     eligible: &dyn Fn(&SourcedEvent) -> bool,
+    agents: &[String],
 ) -> Result<Vec<SourcedEvent>, StoreError> {
     const CHUNK: usize = 512;
     let mut out = Vec::new();
@@ -1086,7 +1111,7 @@ fn all_after(
         let page = brain
             .partition
             .bus()
-            .page_after_matching(&cur, CHUNK, eligible)?;
+            .page_after_matching_for(&cur, CHUNK, eligible, agents)?;
         match page.last() {
             None => break,
             Some(last) => {
@@ -1167,7 +1192,7 @@ impl AppState {
         if stored.positions().is_empty() {
             return Ok(());
         }
-        let mut brains: Vec<Arc<OpenBrain>> = Vec::new();
+        let mut brains: Vec<(BrainName, Arc<OpenBrain>)> = Vec::new();
         for source in stored.positions().keys() {
             let local = source.localize(&self.origin);
             if !self.partition_exists(&local).await {
@@ -1177,12 +1202,24 @@ impl AppState {
                 .brain(&local)
                 .await
                 .map_err(|e| BusError::Internal(e.to_string()))?;
-            if !brains.iter().any(|b| Arc::ptr_eq(b, &brain)) {
-                brains.push(brain);
+            if !brains.iter().any(|(_, b)| Arc::ptr_eq(b, &brain)) {
+                brains.push((local, brain));
             }
         }
-        self.bus_sessions().with(session_id, key, |d| {
-            for brain in &brains {
+        // Seeding publishes evidence too (turn-6 F2): it lands
+        // under the retirement guard, from handles proven
+        // still-live there, so a retirement that swept a source
+        // between the opens above and this insert cannot be
+        // undone by reseeding the dead incarnation's slots. A
+        // source no longer live simply seeds nothing.
+        let open = self.retirement_read_guard().await;
+        let live: Vec<Arc<OpenBrain>> = brains
+            .iter()
+            .filter(|pair| Self::handles_still_live(&open, std::slice::from_ref(pair)))
+            .map(|(_, b)| b.clone())
+            .collect();
+        let seeded = self.bus_sessions().with(session_id, key, |d| {
+            for brain in &live {
                 brain
                     .partition
                     .bus()
@@ -1190,7 +1227,9 @@ impl AppState {
                     .map_err(|e| map_store_err(e, stored))?;
             }
             Ok::<(), BusError>(())
-        })
+        });
+        drop(open);
+        seeded
     }
 
     /// Expand `specs` into open source brains: exact names that
@@ -1277,8 +1316,10 @@ impl AppState {
     /// `addressed` — events addressed to the session's agent in
     /// attached brains. Read-only: no cursor ever moves here. The
     /// merged order is brain-store's `(source, seq)`.
+    #[allow(clippy::too_many_arguments)] // session id + snapshot ride together for receipt keys
     fn collect_unacked(
         &self,
+        session_id: &str,
         session: &Session,
         scanned: &[ScannedBrain],
         base: &Cursor,
@@ -1286,6 +1327,7 @@ impl AppState {
         subs: &[NameSpec],
         addressed: bool,
     ) -> Result<Vec<SourcedEvent>, BusError> {
+        let agents = receipt_agents(session_id, session);
         let mut pages = Vec::with_capacity(scanned.len());
         for sb in scanned {
             // The same predicate the filter below applies to
@@ -1308,8 +1350,8 @@ impl AppState {
             // neither copy. Conflict detection across eligible
             // rows — and against the session's sent evidence at
             // registration — is unchanged.
-            let mut page =
-                all_after(&sb.brain, base, &eligible).map_err(|e| map_store_err(e, stored))?;
+            let mut page = all_after(&sb.brain, base, &eligible, &agents)
+                .map_err(|e| map_store_err(e, stored))?;
             page.retain(&eligible);
             pages.push(page);
         }
@@ -1381,8 +1423,17 @@ impl AppState {
             )));
         }
         let sourced: Vec<SourcedEvent> = page.iter().map(|(ev, _)| ev.clone()).collect();
+        let pairs: Vec<(SourcedEvent, Arc<OpenBrain>)> = sourced
+            .iter()
+            .filter_map(|ev| {
+                scanned
+                    .iter()
+                    .find(|sb| sb.brain.canonical == ev.source)
+                    .map(|sb| (ev.clone(), sb.brain.clone()))
+            })
+            .collect();
         let registry = self.bus_sessions();
-        registry.register_delivered(session_id, &key, &sourced)?;
+        registry.register_delivered(session_id, &key, &pairs)?;
         registry.with(session_id, &key, |d| {
             d.sent
                 .mark_sent_events(&sourced)
@@ -1414,7 +1465,8 @@ impl AppState {
         let (expand, subs) = Self::inbox_specs(session)?;
         let scanned = self.scanned_brains(session, &expand).await?;
         let stored = stored_cursor(session)?;
-        let events = self.collect_unacked(session, &scanned, &stored, &stored, &subs, true)?;
+        let events =
+            self.collect_unacked(session_id, session, &scanned, &stored, &stored, &subs, true)?;
         let key = agent_key(session_id, session);
         let by_source: HashMap<&BrainName, &ScannedBrain> =
             scanned.iter().map(|sb| (&sb.brain.canonical, sb)).collect();
@@ -1540,6 +1592,8 @@ impl AppState {
     ) -> Result<Vec<(SourcedEvent, Arc<OpenBrain>, BrainName)>, BusError> {
         let key = agent_key(session_id, session);
         let delivered = self.bus_sessions().delivered(session_id, &key);
+        #[cfg(test)]
+        run_after_snapshot_pause(session_id).await;
         let (mut expand, subs) = Self::inbox_specs(session)?;
         for name in self.open_brain_names().await {
             expand.push(NameSpec::Exact(name));
@@ -1565,11 +1619,36 @@ impl AppState {
             .collect();
         let mut out = Vec::with_capacity(event_ids.len());
         for id in event_ids {
-            let found: Option<SourcedEvent> = delivered.get(id.as_str()).cloned().or_else(|| {
-                scanned
-                    .iter()
-                    .find_map(|sb| sb.brain.partition.bus().sourced(id).ok().flatten())
+            // A committed retry resolves against the checkpoint
+            // BEFORE any other source's copy of the id (turn-6
+            // F5): an unmatched copy scanned first must not veto
+            // the exact slot this session already settled.
+            // Settlement still verifies the durable presented row
+            // in that source.
+            let committed_hit: Option<SourcedEvent> = checkpoint.as_ref().and_then(|c| {
+                scanned.iter().find_map(|sb| {
+                    let pos = c.position(&sb.brain.canonical);
+                    if pos < 1 {
+                        return None;
+                    }
+                    sb.brain
+                        .partition
+                        .bus()
+                        .sourced(id)
+                        .ok()
+                        .flatten()
+                        .filter(|ev| ev.event.seq >= 1 && ev.event.seq <= pos)
+                })
             });
+            let delivered_hit = delivered.get(id.as_str());
+            let found: Option<SourcedEvent> = delivered_hit
+                .map(|(ev, _)| ev.clone())
+                .or(committed_hit)
+                .or_else(|| {
+                    scanned
+                        .iter()
+                        .find_map(|sb| sb.brain.partition.bus().sourced(id).ok().flatten())
+                });
             let Some(ev) = found else {
                 return Err(BusError::UnknownEvent(id.clone()));
             };
@@ -1599,6 +1678,16 @@ impl AppState {
             let (brain, local, _) = by_source.get(&ev.source).cloned().ok_or_else(|| {
                 BusError::Internal(format!("event source {} not scanned", ev.source))
             })?;
+            // Delivered evidence keeps its ORIGINAL handle
+            // (turn-6 F2): if the source retired and was
+            // recreated since delivery, downstream liveness
+            // proofs must see the dead handle and refuse — a
+            // rescan must never silently re-pair the old event
+            // with the replacement log.
+            let brain = match delivered_hit {
+                Some((_, original)) => original.clone(),
+                None => brain,
+            };
             out.push((ev, brain, local));
         }
         Ok(out)
@@ -1620,6 +1709,22 @@ impl AppState {
         let stored = stored_cursor(&session)?;
         self.seed_checkpoint_evidence(session_id, &key, &stored)
             .await?;
+        // The read rows and the delivered registration are ONE
+        // retirement-free span (turn-6 F2): the resolved handles
+        // are proven still-live under the guard before either
+        // lands, so a source retired since resolution refuses
+        // here instead of watching this in-flight read restore
+        // the dead incarnation's evidence after its sweep.
+        let live_sources: Vec<(BrainName, Arc<OpenBrain>)> = resolved
+            .iter()
+            .map(|(_, brain, local)| (local.clone(), brain.clone()))
+            .collect();
+        let open = self.retirement_read_guard().await;
+        if !Self::handles_still_live(&open, &live_sources) {
+            return Err(BusError::Internal(format!(
+                "stale read for session {session_id}: a source was retired"
+            )));
+        }
         for (ev, brain, _) in &resolved {
             brain
                 .partition
@@ -1627,9 +1732,15 @@ impl AppState {
                 .ack_read(&key, &ev.event.event_id)
                 .map_err(|e| map_store_err(e, &stored))?;
         }
-        let sourced: Vec<SourcedEvent> = resolved.iter().map(|(ev, _, _)| ev.clone()).collect();
+        let pairs: Vec<(SourcedEvent, Arc<OpenBrain>)> = resolved
+            .iter()
+            .map(|(ev, brain, _)| (ev.clone(), brain.clone()))
+            .collect();
+        #[cfg(test)]
+        run_before_register_pause(session_id).await;
         self.bus_sessions()
-            .register_delivered(session_id, &key, &sourced)?;
+            .register_delivered(session_id, &key, &pairs)?;
+        drop(open);
         Ok(resolved
             .iter()
             .map(|(ev, _, local)| bus_event(local, ev))
@@ -1682,7 +1793,9 @@ impl EventSource for AppState {
         // (shared with the inbox path).
         self.seed_checkpoint_evidence(session_id, &key, &stored)
             .await?;
-        let events = self.collect_unacked(&session, &scanned, &base, &stored, &specs, false)?;
+        let events = self.collect_unacked(
+            session_id, &session, &scanned, &base, &stored, &specs, false,
+        )?;
         // Registration under the retirement guard, like the
         // inbox handoff (F3): no dead incarnation's delivered
         // evidence can be restored after its sweep.
@@ -1701,8 +1814,17 @@ impl EventSource for AppState {
                 "stale subscribe page for session {session_id}: a source was retired"
             )));
         }
+        let pairs: Vec<(SourcedEvent, Arc<OpenBrain>)> = events
+            .iter()
+            .filter_map(|ev| {
+                scanned
+                    .iter()
+                    .find(|sb| sb.brain.canonical == ev.source)
+                    .map(|sb| (ev.clone(), sb.brain.clone()))
+            })
+            .collect();
         self.bus_sessions()
-            .register_delivered(session_id, &key, &events)?;
+            .register_delivered(session_id, &key, &pairs)?;
         drop(open);
         let by_source: HashMap<&BrainName, &BrainName> = scanned
             .iter()
@@ -1881,6 +2003,47 @@ async fn run_before_register_pause(session_id: &str) {
     }
 }
 
+#[cfg(test)]
+static AFTER_SNAPSHOT_PAUSE: std::sync::Mutex<BeforeRegisterPause> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Install a one-shot pause for one session's next resolution,
+/// fired after its delivered-evidence snapshot and before the
+/// source scan (b149 turn-6 F2); keyed BY SESSION ID like
+/// [`install_before_register_pause`].
+#[cfg(test)]
+fn install_after_snapshot_pause(
+    session_id: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let prior = AFTER_SNAPSHOT_PAUSE
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string(), (paused_tx, resume_rx));
+    assert!(
+        prior.is_none(),
+        "an after-snapshot pause is already installed for {session_id}"
+    );
+    (paused_rx, resume_tx)
+}
+
+/// One-shot test seam: pause one named session's resolution
+/// between the delivered snapshot and the source lookup, so a
+/// test can retire + recreate a source in between. Removes ONLY
+/// the matching session's entry.
+#[cfg(test)]
+async fn run_after_snapshot_pause(session_id: &str) {
+    let pair = AFTER_SNAPSHOT_PAUSE.lock().unwrap().remove(session_id);
+    if let Some((paused, resume)) = pair {
+        let _ = paused.send(());
+        let _ = resume.await;
+    }
+}
+
 impl AppState {
     /// One ack attempt: resolve, validate the WHOLE batch at the
     /// brain-store ack boundary, verify every source, settle every
@@ -1906,12 +2069,13 @@ impl AppState {
         // a legacy position binds), and the token below carries
         // the stored checkpoint as the only blob it may replace —
         // so a refused ack still moves nothing, not even a rebind.
+        let agents = receipt_agents(session_id, &session);
         let mut reconciled = stored.clone();
         for (_, brain, _) in &resolved {
             reconciled = brain
                 .partition
                 .bus()
-                .reconciled_cursor(&reconciled)
+                .reconciled_cursor_for(&reconciled, &agents)
                 .map_err(|e| map_store_err(e, &stored))?;
         }
         let sourced: Vec<SourcedEvent> = resolved.iter().map(|(ev, _, _)| ev.clone()).collect();
@@ -1943,21 +2107,37 @@ impl AppState {
                 .map_err(|e| map_store_err(e, &stored))?;
         }
         // Settlement and publish are ONE retirement-free span
-        // (b149 turn-5 F2): the retirement read guard lands
-        // BEFORE the first `presented` receipt is written and is
-        // held through the checkpoint publish, so a multi-source
-        // ack can never be refused at publish with one source's
-        // durable receipt already committed and its checkpoint
-        // still at zero. Every handle is proven still-live under
-        // the guard first — a source retired since resolution
-        // refuses here, before any source writes, and the CAS
-        // retry above re-resolves against current reality.
+        // (b149 turn-5 F2): the guard lands BEFORE the first
+        // `presented` receipt is written and is held through the
+        // checkpoint publish, so a multi-source ack can never be
+        // refused at publish with one source's durable receipt
+        // already committed and its checkpoint still at zero.
+        // The guard is the EXCLUSIVE settlement guard (turn-6
+        // F3): a first registration commits under a shared
+        // open-map read, which the old read guard could not
+        // exclude — a registration landing mid-span refused the
+        // publish on the binding check and stranded the receipt.
+        // Every handle is proven still-live under the guard
+        // first, and the session's agent binding is re-checked
+        // against the token before any receipt writes — a
+        // binding that changed since validation refuses here,
+        // receipt-free, and the CAS retry above re-resolves
+        // against current reality.
         let live_sources: Vec<(BrainName, Arc<OpenBrain>)> = resolved
             .iter()
             .map(|(_, brain, local)| (local.clone(), brain.clone()))
             .collect();
-        let open = self.retirement_read_guard().await;
+        let open = self.settlement_guard().await;
         if !Self::handles_still_live(&open, &live_sources) {
+            return Err(BusError::Internal(format!(
+                "stale cursor for session {session_id}"
+            )));
+        }
+        let current_agent = self.session_snapshot(session_id).agent_id;
+        if validated
+            .check_checkpoint_target(session_id, current_agent.as_deref())
+            .is_err()
+        {
             return Err(BusError::Internal(format!(
                 "stale cursor for session {session_id}"
             )));
@@ -4240,5 +4420,288 @@ mod tests {
             matches!(err, BusError::Internal(ref m) if m.contains("conflicting")),
             "two eligible copies still conflict, got {err:?}"
         );
+    }
+
+    // ── b149 turn-6 + 675e turn-5 (items 25/20): surviving v1,
+    // retired evidence paths, registration race, committed
+    // retry vs an unmatched copy ────────────────────────────────
+
+    fn b149t6_downgrade_v1(
+        st: &std::sync::Arc<crate::state::AppState>,
+        sess: &str,
+        canon: &BrainName,
+        pos: i64,
+    ) {
+        let v1 = brain_store::Cursor::from_positions(std::collections::BTreeMap::from([(
+            canon.clone(),
+            pos,
+        )]))
+        .unwrap()
+        .encode();
+        st.update_session(sess, |s| s.cursor_blob = Some(v1))
+            .unwrap();
+    }
+
+    // 675e turn-5: a retained v1 checkpoint at 2 on a SURVIVING
+    // source, subscription narrowed to a tag only seq 3 carries.
+    // After restart seq 3 alone delivers — and must ack on top
+    // of the proven position, not gap from a reset zero.
+    #[tokio::test]
+    async fn b149t6_legacy_v1_narrowed_subscription_acks_next() {
+        let home = tempfile::tempdir().unwrap();
+        let canon = BrainName::parse("tester/testhost/team/alpha").unwrap();
+        let e3 = {
+            let st = open_state(home.path());
+            st.create_brain(&BrainName::parse("team/alpha").unwrap(), "a")
+                .await
+                .unwrap();
+            b149_subscribe(&st, "sess-v1narrow", &["team/"]);
+            b149_append(&st, "team/alpha", 9301, vec![]).await;
+            b149_append(&st, "team/alpha", 9302, vec![]).await;
+            let e3 = b149_append(&st, "team/alpha", 9303, vec!["wanted/topic".into()]).await;
+            let page = st.inbox_page("sess-v1narrow", 2).await.unwrap();
+            assert_eq!(page.len(), 2);
+            let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+            b149_ack(&st, "sess-v1narrow", &ids).await.unwrap();
+            b149_subscribe(&st, "sess-v1narrow", &["wanted/"]);
+            b149t6_downgrade_v1(&st, "sess-v1narrow", &canon, 2);
+            e3
+        };
+        let st = open_state(home.path());
+        let page = st.inbox_page("sess-v1narrow", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(ids, vec![e3], "only seq 3 delivers under the tag rule");
+        b149_ack(&st, "sess-v1narrow", &ids).await.unwrap();
+        assert_eq!(
+            b149_positions(&st, "sess-v1narrow").position(&canon),
+            3,
+            "seq 3 settles on the proven v1 position"
+        );
+        assert!(st.inbox_page("sess-v1narrow", 10).await.unwrap().is_empty());
+    }
+
+    // b149 turn-6 F1: a v1 checkpoint at 2 whose acked prefix
+    // archived on the surviving source must replay seq 3, not
+    // loop on ResyncRequired from a reset zero.
+    #[tokio::test]
+    async fn b149t6_legacy_v1_archived_prefix_replays_without_resync() {
+        let home = tempfile::tempdir().unwrap();
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        let canon = BrainName::parse("tester/testhost/team/alpha").unwrap();
+        let e3 = {
+            let st = open_state(home.path());
+            st.create_brain(&alpha, "a").await.unwrap();
+            b149_subscribe(&st, "sess-v1arch", &["team/"]);
+            b149_append(&st, "team/alpha", 9401, vec![]).await;
+            b149_append(&st, "team/alpha", 9402, vec![]).await;
+            let page = st.inbox_page("sess-v1arch", 10).await.unwrap();
+            let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+            b149_ack(&st, "sess-v1arch", &ids).await.unwrap();
+            let b = st.brain(&alpha).await.unwrap();
+            let caps = brain_store::bus::BusCaps {
+                live_max_events: 0,
+                ..Default::default()
+            };
+            let moved = b
+                .partition
+                .bus()
+                .archive_sweep(chrono::Utc::now(), &caps)
+                .unwrap();
+            assert_eq!(moved, 2, "the acked prefix archived");
+            let e3 = b149_append(&st, "team/alpha", 9403, vec![]).await;
+            b149t6_downgrade_v1(&st, "sess-v1arch", &canon, 2);
+            e3
+        };
+        let st = open_state(home.path());
+        let page = st.inbox_page("sess-v1arch", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(ids, vec![e3], "seq 3 replays; no resync loop");
+        b149_ack(&st, "sess-v1arch", &ids).await.unwrap();
+        assert_eq!(b149_positions(&st, "sess-v1arch").position(&canon), 3);
+    }
+
+    // F5: X sits unaddressed at seq 1 in attached-but-unsubscribed
+    // A and in subscribed B. Only B's copy delivers and acks.
+    // After restart the committed retry must resolve B's copy
+    // from the checkpoint, not refuse on A's copy scanned first.
+    #[tokio::test]
+    async fn b149t6_unmatched_copy_cannot_block_committed_retry() {
+        let home = tempfile::tempdir().unwrap();
+        let (x, acked) = {
+            let st = open_state(home.path());
+            st.create_brain(&BrainName::parse("team/alpha").unwrap(), "a")
+                .await
+                .unwrap();
+            st.create_brain(&BrainName::parse("team/beta").unwrap(), "b")
+                .await
+                .unwrap();
+            st.update_session("sess-retry6", |s| {
+                s.attachments = vec![crate::state::Attachment {
+                    spec: NameSpec::Exact(BrainName::parse("team/alpha").unwrap()),
+                    window: None,
+                }];
+            })
+            .unwrap();
+            b149_subscribe(&st, "sess-retry6", &["team/beta"]);
+            let ax = b149_append(&st, "team/alpha", 9501, vec![]).await;
+            let bx = b149_append(&st, "team/beta", 9501, vec![]).await;
+            assert_eq!(ax, bx, "one id, two sources");
+            let page = st.inbox_page("sess-retry6", 10).await.unwrap();
+            let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+            assert_eq!(ids, vec![bx.clone()], "only the subscribed copy delivers");
+            let acked = b149_ack(&st, "sess-retry6", &ids).await.unwrap();
+            (bx, acked)
+        };
+        let st = open_state(home.path());
+        let again = b149_ack(&st, "sess-retry6", std::slice::from_ref(&x))
+            .await
+            .unwrap();
+        assert_eq!(again, acked, "the committed retry is idempotent");
+    }
+
+    // F2 (mark_sent): retirement + recreate between the delivered
+    // snapshot and the source lookup must not pair the old event
+    // with the replacement handle. Old A1=X; recreated A1=Y,
+    // A2=X then delivers cleanly.
+    #[tokio::test]
+    async fn b149t6_mark_sent_cannot_restore_retired_evidence() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        st.create_brain(&alpha, "a").await.unwrap();
+        b149_subscribe(&st, "sess-sent6", &["team/"]);
+        let x = b149_append(&st, "team/alpha", 9601, vec![]).await;
+        let mut rx = <crate::state::AppState as EventSource>::subscribe(
+            &st,
+            "sess-sent6",
+            &["team/".into()],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rx.recv().await.unwrap().unwrap().event_id, x);
+
+        let (paused_rx, resume_tx) = install_after_snapshot_pause("sess-sent6");
+        let st2 = st.clone();
+        let x2 = x.clone();
+        let mark_task = tokio::spawn(async move {
+            <crate::state::AppState as EventSource>::mark_sent(&st2, "sess-sent6", &[x2]).await
+        });
+        paused_rx.await.expect("resolution paused after snapshot");
+        st.delete_brain(&alpha).await.unwrap();
+        st.create_brain(&alpha, "a2").await.unwrap();
+        let y = b149_append(&st, "team/alpha", 9602, vec![]).await;
+        let x_new = b149_append(&st, "team/alpha", 9601, vec![]).await;
+        assert_eq!(x_new, x, "X recurs at the new log's seq 2");
+        let _ = resume_tx.send(());
+        let marked = mark_task.await.unwrap();
+        assert!(
+            marked.is_err(),
+            "marking a retired incarnation's event refuses, got {marked:?}"
+        );
+        let page = st.inbox_page("sess-sent6", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(ids, vec![y, x], "the recreated log delivers cleanly");
+        b149_ack(&st, "sess-sent6", &ids).await.unwrap();
+    }
+
+    // F2 (read-ack): a read racing its source's retirement may
+    // not register the dead incarnation's event after the sweep.
+    #[tokio::test]
+    async fn b149t6_read_ack_cannot_restore_retired_evidence() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        st.create_brain(&alpha, "a").await.unwrap();
+        b149_subscribe(&st, "sess-read6", &["team/"]);
+        let x = b149_append(&st, "team/alpha", 9701, vec![]).await;
+
+        let (paused_rx, resume_tx) = install_before_register_pause("sess-read6");
+        let st2 = st.clone();
+        let x2 = x.clone();
+        let read_task =
+            tokio::spawn(
+                async move { st2.read_ack("sess-read6", std::slice::from_ref(&x2)).await },
+            );
+        paused_rx.await.expect("read paused before registration");
+        let st3 = st.clone();
+        let alpha2 = alpha.clone();
+        let mut delete_task = tokio::spawn(async move { st3.delete_brain(&alpha2).await });
+        let early =
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut delete_task).await;
+        let _ = resume_tx.send(());
+        let _read = read_task.await.unwrap();
+        match early {
+            Ok(done) => done.unwrap().unwrap(),
+            Err(_) => delete_task.await.unwrap().unwrap(),
+        }
+
+        st.create_brain(&alpha, "a2").await.unwrap();
+        let y = b149_append(&st, "team/alpha", 9702, vec![]).await;
+        let x_new = b149_append(&st, "team/alpha", 9701, vec![]).await;
+        assert_eq!(x_new, x, "X recurs at the new log's seq 2");
+        let page = st.inbox_page("sess-read6", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(ids, vec![y, x], "no restored dead delivered identity");
+        b149_ack(&st, "sess-read6", &ids).await.unwrap();
+    }
+
+    // F3: first registration landing between receipt settlement
+    // and checkpoint publication must not strand a presented
+    // receipt behind a refused ack — result, receipt, and
+    // cursor agree.
+    #[tokio::test]
+    async fn b149t6_first_registration_cannot_strand_presented_receipt() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        st.create_brain(&alpha, "a").await.unwrap();
+        b149_subscribe(&st, "sess-reg6", &["team/"]);
+        let a1 = b149_append(&st, "team/alpha", 9801, vec![]).await;
+        let page = st.inbox_page("sess-reg6", 10).await.unwrap();
+        assert_eq!(page.len(), 1);
+
+        let (paused_rx, resume_tx) = install_after_settle_pause("sess-reg6");
+        let st2 = st.clone();
+        let batch = vec![a1.clone()];
+        let ack_task = tokio::spawn(async move { b149_ack(&st2, "sess-reg6", &batch).await });
+        paused_rx.await.expect("ack paused after settlement");
+        let st3 = st.clone();
+        let mut reg_task = tokio::spawn(async move {
+            st3.update_session_validated_with_registration(
+                "sess-reg6",
+                &[],
+                Some(&brain_store::RegisterAgent {
+                    session_id: "sess-reg6".into(),
+                    ..Default::default()
+                }),
+                |_| Ok(()),
+            )
+            .await
+        });
+        let early =
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut reg_task).await;
+        let _ = resume_tx.send(());
+        let acked = ack_task.await.unwrap();
+        let _registered = match early {
+            Ok(done) => done.unwrap().unwrap(),
+            Err(_) => reg_task.await.unwrap().unwrap(),
+        };
+
+        let alpha_brain = st.brain(&alpha).await.unwrap();
+        let receipts = alpha_brain
+            .partition
+            .bus()
+            .acks(&a1, "session:sess-reg6")
+            .unwrap();
+        let pos = b149_positions(&st, "sess-reg6")
+            .position(&BrainName::parse("tester/testhost/team/alpha").unwrap());
+        assert_eq!(
+            acked.is_ok(),
+            !receipts.is_empty() && pos == 1,
+            "ack outcome, receipt, and checkpoint agree \
+             (acked={acked:?} receipts={receipts:?} pos={pos})"
+        );
+        assert!(acked.is_ok(), "the serialized ack lands whole");
     }
 }

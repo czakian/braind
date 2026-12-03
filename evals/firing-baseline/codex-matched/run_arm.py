@@ -56,15 +56,34 @@ def sha256_file(path):
         return sha256_bytes(f.read())
 
 
+def _refuse_enumeration_error(err):
+    """os.walk onerror: a failed directory listing refuses (b7f6 t8).
+
+    The default walk silently SKIPS a directory it cannot list,
+    so a staged skill whose files stayed directly readable was
+    omitted from the snapshot and fingerprinted as absent —
+    fewer inputs than the task itself could read. Effective
+    input trees must enumerate completely or not at all."""
+    raise SystemExit(
+        "refusing: cannot enumerate an effective input "
+        f"directory ({err}); a failed listing must never "
+        "silently omit inputs a task can read. Fix the "
+        "unreadable directory and re-run.")
+
+
 def fingerprint_tree(root):
     """Content fingerprint of a tree, following symlinks.
 
     Returns {file_count, aggregate_sha256, files: {rel: sha256}} where the
     aggregate hashes the sorted "rel\\0sha" rows. Unreadable files get a
     stable UNREADABLE marker so they still participate in comparison.
+    A directory whose LISTING fails refuses instead of being
+    silently omitted (b7f6 t8).
     """
     files = {}
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+    for dirpath, dirnames, filenames in os.walk(
+            root, followlinks=True,
+            onerror=_refuse_enumeration_error):
         dirnames.sort()
         for fn in sorted(filenames):
             p = os.path.join(dirpath, fn)
@@ -431,7 +450,8 @@ def next_attempt_number(scratch, prior_attempts=None, prior_attempt=None):
     return max(seen) + 1
 
 
-def recover_unpublished_binding_cohort(scratch, prior, order):
+def recover_unpublished_binding_cohort(scratch, prior, order,
+                                       pin=None):
     """Fold completed-but-unpublished attempts into the cohort.
 
     An attempt whose `results.json` publication failed keeps its
@@ -611,6 +631,22 @@ def recover_unpublished_binding_cohort(scratch, prior, order):
                 "its configuration provenance cannot be "
                 "reconstructed. Restore the record or use a "
                 "fresh scratch.")
+        # Fresh-verification parity for the pinned skills
+        # (b7f6 t8): an affirmative record must prove its
+        # measured pinned subset matched its control — from
+        # its hashed core, or (older records) a matching
+        # retained execute snapshot — never on trust.
+        _skills_problem = _recovered_pinned_skills_problem(
+            doc.get("config_fingerprint"), scratch, pin=pin) \
+            if _doc_claim else None
+        if _skills_problem:
+            raise SystemExit(
+                f"refusing: unpublished attempt record {path} "
+                f"cannot certify its pinned skill files "
+                f"({_skills_problem}); recovery applies the "
+                "same verification as a fresh run. Restore "
+                "the record/snapshot, re-run its tasks in a "
+                "fresh attempt, or use a fresh scratch.")
         for r in doc_tasks:
             row_fp = _fingerprint_value(r.get("config_fingerprint"))
             if row_fp is not None and doc_fp is not None \
@@ -876,8 +912,14 @@ def _complete_control_identity(pin):
     identity = _control_pin_identity(pin)
     if identity is None:
         return None
-    for key in ("agents_sha256", "skills_aggregate_sha256",
-                "model", "effort"):
+    # Stored control digests must BE SHA-256 values (b7f6 t8):
+    # recovery once accepted the literal string "unknown" as
+    # skills_aggregate_sha256, a digest no measured tree could
+    # ever be compared against.
+    for key in ("agents_sha256", "skills_aggregate_sha256"):
+        if not _is_sha256(identity.get(key)):
+            return None
+    for key in ("model", "effort"):
         value = identity.get(key)
         if not isinstance(value, str) or not value.strip():
             return None
@@ -976,6 +1018,26 @@ def _pin_fingerprint_problem(pin_claim, fp):
                 return ("measured agents_override_sha256 is "
                         "present, so the effective instructions "
                         "are not the control_pin AGENTS.md bytes")
+            # The measured PINNED SUBSET of the skills tree
+            # must equal the control (b7f6 t8), exactly as
+            # fresh verification requires: comparing only the
+            # measured AGENTS bytes let recovery certify a
+            # pinned router/SKILL.md replaced between an older
+            # runner's verifier and snapshot reads. The whole
+            # measured skills aggregate may exceed the control
+            # (stage additions); the pinned subset may not.
+            if "pinned_skills_aggregate_sha256" in _inputs:
+                _pinned = _inputs[
+                    "pinned_skills_aggregate_sha256"]
+                if not _is_sha256(_pinned) or _pinned != \
+                        _identity["skills_aggregate_sha256"]:
+                    return (
+                        "measured pinned_skills_aggregate_sha256="
+                        f"{_pinned!r} != control_pin "
+                        "skills_aggregate_sha256="
+                        f"{_identity['skills_aggregate_sha256']!r}"
+                        "; the fingerprinted pinned skill files "
+                        "are not the control's bytes")
         hashed["control_pin_sha256"] = fp["control_pin_sha256"]
     if sha256_bytes(json.dumps(hashed, sort_keys=True).encode()) \
             != fp["fingerprint_sha256"]:
@@ -1008,6 +1070,114 @@ def _affirmative_pin_problem(pin_claim, fp):
         return ("digest-only fingerprint (no verifiable core) "
                 "cannot support a pin claim")
     return None
+
+
+def _pinned_skills_aggregate(files, pin):
+    """Aggregate of the measured PINNED SUBSET of a file map.
+
+    Rows are formatted exactly as the pin's own skills
+    aggregate (`validate_pin`): `"<rel under skills/>\0<sha>"`
+    sorted, one per pinned file, the measured hash from THIS
+    capture (a missing pinned file contributes a MISSING
+    marker, which can never equal the control). Returns None
+    when the pin carries no file map to take a subset
+    against (a summary identity identifies a control but
+    cannot prove which measured files were its pinned base).
+    """
+    if not isinstance(files, dict) or not isinstance(pin, dict):
+        return None
+    skills = pin.get("skills")
+    pinned = skills.get("files") if isinstance(skills, dict) \
+        else None
+    if not isinstance(pinned, dict):
+        return None
+    norm = {str(rel).replace(os.sep, "/"): h
+            for rel, h in files.items()}
+    rows = []
+    for rel in sorted(str(r).replace(os.sep, "/") for r in pinned):
+        rows.append(
+            f"{rel}\0{norm.get('skills/' + rel, 'MISSING')}")
+    return sha256_bytes("\n".join(rows).encode())
+
+
+def _recovered_pinned_skills_problem(fp, scratch, pin=None):
+    """Pinned-subset evidence for an UNPUBLISHED attempt (t8).
+
+    Recovery applies exactly the fresh verification. A
+    current-format core carries its measured pinned-subset
+    aggregate in its hashed inputs (compared in
+    `_pin_fingerprint_problem`). An OLDER record has no such
+    field: its pinned subset can only be established from a
+    MATCHING retained execute snapshot in the same scratch —
+    the caller's pin file map when that pin is this record's
+    control, else an exact-tree match (a snapshot with
+    stage additions cannot separate its pinned subset from
+    an aggregate alone). Without either, pinned
+    certification is withheld. Pre-control-pin historical
+    cores keep their legacy path, as before."""
+    if not isinstance(fp, dict):
+        return None
+    if "control_pin" not in fp and "control_pin_sha256" not in fp:
+        return None
+    if not fp.get("pin_verified"):
+        return None
+    identity = _complete_control_identity(fp.get("control_pin"))
+    if identity is None:
+        return None  # reported by _pin_fingerprint_problem
+    inputs = fp.get("effective_inputs")
+    inputs = inputs if isinstance(inputs, dict) else {}
+    if "pinned_skills_aggregate_sha256" in inputs:
+        return None  # compared by _pin_fingerprint_problem
+    snap = None
+    if scratch:
+        try:
+            with open(os.path.join(
+                    scratch, "execute-snapshot.json")) as f:
+                snap = json.load(f)
+        except Exception:
+            snap = None
+    files = snap.get("files") if isinstance(snap, dict) else None
+    if not isinstance(files, dict):
+        return ("older attempt record carries no pinned-skills "
+                "subset evidence and no retained execute "
+                "snapshot in this scratch proves its pinned "
+                "skill files matched the control")
+    if fp.get("snapshot_aggregate_sha256") is not None and \
+            snap.get("aggregate_sha256") != \
+            fp["snapshot_aggregate_sha256"]:
+        return ("retained execute snapshot aggregate "
+                f"{snap.get('aggregate_sha256')!r} does not "
+                "match this attempt core's snapshot aggregate "
+                f"{fp['snapshot_aggregate_sha256']!r}, so it "
+                "cannot prove this attempt's pinned skills")
+    norm = {str(rel).replace(os.sep, "/"): h
+            for rel, h in files.items()}
+    if norm.get("AGENTS.md") != identity["agents_sha256"]:
+        return ("retained execute snapshot AGENTS.md != "
+                "control agents_sha256")
+    # The caller's ONE pin object (b7f6 t6: never re-read a
+    # pin file here) can prove the subset even under stage
+    # additions when it IS this record's control.
+    subset = _pinned_skills_aggregate(files, pin) \
+        if pin is not None and \
+        _control_pin_identity(pin) == identity else None
+    if subset is not None:
+        if subset == identity["skills_aggregate_sha256"]:
+            return None
+        return ("retained execute snapshot pinned skill files "
+                "do not match the control (pinned subset "
+                f"aggregate {subset})")
+    actual = {rel[len("skills/"):]: h for rel, h in norm.items()
+              if rel.startswith("skills/")}
+    rows = [f"{rel}\0{actual[rel]}" for rel in sorted(actual)]
+    if sha256_bytes("\n".join(rows).encode()) == \
+            identity["skills_aggregate_sha256"]:
+        return None
+    return ("retained execute snapshot skills tree does not "
+            "exactly match the control aggregate, and the "
+            "older record carries no pinned-subset evidence "
+            "that could separate stage additions from changed "
+            "pinned skill files")
 
 
 def _active_layer_from_fingerprint(fp):
@@ -1161,6 +1331,15 @@ def attempt_config_fingerprint(pin_verified, snapshot, arm, model, effort,
             "skills_aggregate_sha256": _inputs_aggregate(files, "skills/"),
             "agents_aggregate_sha256": _inputs_aggregate(files, "agents/"),
         }
+        # Pinned-subset evidence (b7f6 t8): the aggregate of
+        # the measured bytes of just the pinned skill files,
+        # from THIS capture, hashed into the core. Recovery
+        # can then apply exactly the fresh verification to a
+        # stored record without trusting it; the whole-tree
+        # aggregate above cannot (stage additions move it).
+        _subset = _pinned_skills_aggregate(files, pin)
+        if _subset is not None:
+            inputs["pinned_skills_aggregate_sha256"] = _subset
     else:
         inputs = {"snapshot_aggregate_sha256":
                       (snapshot or {}).get("aggregate_sha256"),
@@ -1820,7 +1999,8 @@ def _rollout_ownership(path):
     rollout is decompressed for ownership exactly as for the
     metric; opening compressed bytes as text once made every
     compressed rollout ownership-neutral."""
-    info = {"cwd": None, "session_id": None, "prompts": []}
+    info = {"cwd": None, "session_id": None, "prompts": [],
+            "sandbox_policies": [], "approval_policies": []}
     try:
         lines = list(_load_probe()._iter_file_lines(str(path)))
     except Exception:
@@ -1839,6 +2019,21 @@ def _rollout_ownership(path):
             info["session_id"] = p.get("id") or p.get("session_id")
             roots = p.get("runtime_workspace_roots") or []
             info["cwd"] = p.get("cwd") or (roots[0] if roots else None)
+            continue
+        if o.get("type") == "turn_context":
+            # The settings the session actually ran under
+            # (b7f6 t8): the retained invalid pilot and the
+            # genuine BEFORE arm are indistinguishable by
+            # file ownership — their turn_context sandbox
+            # policies are what tells them apart.
+            sp = p.get("sandbox_policy")
+            if isinstance(sp, dict):
+                sp = sp.get("type")
+            if sp is not None:
+                info["sandbox_policies"].append(str(sp))
+            if p.get("approval_policy") is not None:
+                info["approval_policies"].append(
+                    str(p["approval_policy"]))
             continue
         pt = p.get("type")
         if o.get("type") == "event_msg" and pt == "user_message":
@@ -1978,6 +2173,7 @@ def validate_rollout_mapping(selected_rows, order, sessions_tree=None):
     # identity at all, is not flagged on this axis.
     refs = _frozen_task_refs()
     ownership_mismatches = []
+    sandbox_mismatches = []
     for i in ids:
         row = rows_by_id.get(i)
         if row is None or i not in refs:
@@ -1991,6 +2187,20 @@ def validate_rollout_mapping(selected_rows, order, sessions_tree=None):
         if info["session_id"] and thread and \
                 info["session_id"] != thread:
             reasons.append("rollout_session_mismatch")
+        # Recorded launch settings (b7f6 t8): a rollout whose
+        # own turn_context ran under any sandbox other than
+        # danger-full-access (or an approval policy other
+        # than never) was collected under settings where
+        # brains access is not functional — the invalidated
+        # pilot — and certifies nothing, in selection and
+        # recovery alike. A rollout recording no turn_context
+        # makes no claim on this axis, as elsewhere here.
+        if any(s != "danger-full-access"
+               for s in info.get("sandbox_policies") or ()) or \
+                any(a != "never"
+                    for a in info.get("approval_policies") or ()):
+            reasons.append("rollout_sandbox_mismatch")
+            sandbox_mismatches.append(i)
         if info["cwd"]:
             base = os.path.basename(str(info["cwd"]).rstrip("/"))
             for oid, o in refs.items():
@@ -2083,7 +2293,9 @@ def validate_rollout_mapping(selected_rows, order, sessions_tree=None):
             "probe_invisible_rollout_files":
                 in_order(set(probe_invisible)),
             "rollout_ownership_mismatches":
-                in_order(set(ownership_mismatches))}
+                in_order(set(ownership_mismatches)),
+            "rollout_sandbox_mismatches":
+                in_order(set(sandbox_mismatches))}
 
 
 def build_rollout_selection(selected_rows, order, sessions_tree=None):
@@ -2145,6 +2357,8 @@ def build_rollout_selection(selected_rows, order, sessions_tree=None):
             v["probe_invisible_rollout_files"],
         "rollout_ownership_mismatches":
             v["rollout_ownership_mismatches"],
+        "rollout_sandbox_mismatches":
+            v.get("rollout_sandbox_mismatches", []),
         "rollout_issues": v["issues"],
         "valid_rollout_tasks": [i for i in order if i in v["valid"]],
         "valid_rollout_count": sum(1 for i in order if i in v["valid"]),
@@ -2553,7 +2767,8 @@ def build_probe_home_and_selection(scratch, selected_rows, live_codex,
                 "duplicate_rollout_basenames",
                 "thread_rollout_mismatches",
                 "probe_invisible_rollout_files",
-                "rollout_ownership_mismatches"):
+                "rollout_ownership_mismatches",
+                "rollout_sandbox_mismatches"):
         merged_ids = set(staged_sel[key]) | {
             i for i in source_sel[key] if i not in staged_valid}
         final[key] = [i for i in order if i in merged_ids] + [
@@ -2906,6 +3121,120 @@ def verify_pinned_in_home(codex_home, pin, snapshot=None):
     return verify_pinned_snapshot(files, pin)
 
 
+def verify_pinned_sandbox_settings(codex_home, pin, snapshot=None):
+    """Pilot validity is a pinned-arm precondition (b7f6 t8).
+
+    PROTOCOL.md mandates `sandbox_mode=danger-full-access`
+    with `approval_policy=never`: under `workspace-write`
+    every MCP call requires approval, which `never` then
+    blocks, so brains access is not functional and the arm
+    cannot serve as BEFORE (Amendment 1 — the retained
+    invalid pilot). File ownership and passing checkers
+    cannot cure that. The EFFECTIVE config in the measured
+    home is checked before launch; when a snapshot is
+    supplied the parsed bytes must be the captured bytes.
+    Unpinned diagnostics keep their own settings."""
+    if pin is None:
+        return
+    path = os.path.join(codex_home, "config.toml")
+    if not os.path.isfile(path):
+        raise SystemExit(
+            "refusing: pinned execute requires a config.toml "
+            f"recording the protocol sandbox settings in "
+            f"{codex_home}; without one the effective sandbox "
+            "cannot be established as danger-full-access.")
+    with open(path, "rb") as f:
+        data = f.read()
+    files = snapshot.get("files") if isinstance(snapshot, dict) \
+        else None
+    if isinstance(files, dict) and "config.toml" in files and \
+            sha256_bytes(data) != files["config.toml"]:
+        raise SystemExit(
+            "refusing: config.toml changed between the "
+            "execute snapshot capture and the sandbox-settings "
+            "check; the settings that would launch are not "
+            "the fingerprinted bytes.")
+    settings = {}
+    try:
+        import tomllib
+        doc = tomllib.loads(data.decode("utf-8"))
+        if isinstance(doc, dict):
+            settings = doc
+    except ImportError:
+        settings = {}
+    except Exception as e:
+        raise SystemExit(
+            "refusing: config.toml in the prepared home "
+            f"cannot be parsed ({type(e).__name__}), so its "
+            "effective sandbox/approval settings cannot be "
+            "established for a pinned run.")
+    if not settings:
+        # Fallback for interpreters without tomllib: the
+        # top-level assignments precede the first table.
+        for line in data.decode("utf-8", "replace").splitlines():
+            s = line.strip()
+            if s.startswith("["):
+                break
+            if "=" in s and not s.startswith("#"):
+                k, v = s.split("=", 1)
+                settings[k.strip()] = v.strip().strip("\"'")
+    sandbox = settings.get("sandbox_mode")
+    approval = settings.get("approval_policy")
+    if sandbox != "danger-full-access" or approval != "never":
+        raise SystemExit(
+            "refusing: a pin-verified arm requires the "
+            "protocol sandbox settings "
+            'sandbox_mode="danger-full-access" and '
+            'approval_policy="never" (PROTOCOL.md Amendment '
+            f"1), but the prepared config records "
+            f"sandbox_mode={sandbox!r}, "
+            f"approval_policy={approval!r}; under "
+            "workspace-write every brains MCP call requires "
+            "approval that `never` blocks, so such an arm is "
+            "the invalidated pilot, not a BEFORE control. "
+            "Fix the prepared config or run --no-pin for a "
+            "non-comparable diagnostic.")
+
+
+def verify_launch_inputs_unchanged(codex_home, expected_fingerprint,
+                                   pin_verified, arm, model, effort,
+                                   pin=None, context="launch"):
+    """Per-launch certification of the effective inputs (t8).
+
+    One pre-run fingerprint once certified ten tasks even
+    though AGENTS.md changed after the fifth launch: later
+    tasks read the shared home at THEIR launch, including
+    through skill symlinks whose targets live outside the
+    scratch lock. Before every launch (and before the
+    attempt is recorded) the home is re-captured, the pinned
+    base and sandbox settings are re-verified against that
+    capture, and its fingerprint must still be the attempt
+    fingerprint — any drift refuses instead of stamping the
+    original fingerprint on rows launched under other
+    inputs. Codex runtime state does not move the
+    fingerprint (see `attempt_config_fingerprint`)."""
+    snapshot = snapshot_codex_home(codex_home)
+    if pin is not None:
+        verify_pinned_snapshot(snapshot.get("files"), pin)
+        verify_pinned_sandbox_settings(
+            codex_home, pin, snapshot=snapshot)
+    current = attempt_config_fingerprint(
+        pin_verified, snapshot, arm, model, effort, pin=pin)
+    expected = _fingerprint_value(expected_fingerprint)
+    if current["fingerprint_sha256"] != expected:
+        raise SystemExit(
+            f"refusing: effective inputs changed {context} "
+            "(config fingerprint drift: attempt certified "
+            f"{str(expected)[:12]}, the prepared home now "
+            f"measures "
+            f"{current['fingerprint_sha256'][:12]}); later "
+            "tasks would launch under different instructions "
+            "than the fingerprint on their rows. Restore the "
+            "prepared layer and re-run, or use a fresh "
+            "scratch.")
+    return snapshot
+
+
 def snapshot_codex_home(codex_home):
     """Active-layer snapshot: every file except auth + session output.
 
@@ -2917,7 +3246,9 @@ def snapshot_codex_home(codex_home):
     with different skill instructions share one fingerprint.
     Nested resources are effective inputs and are captured."""
     files = {}
-    for dirpath, dirnames, filenames in os.walk(codex_home, followlinks=True):
+    for dirpath, dirnames, filenames in os.walk(
+            codex_home, followlinks=True,
+            onerror=_refuse_enumeration_error):
         dirnames.sort()
         rel_dir = os.path.relpath(dirpath, codex_home)
         _parts = [] if rel_dir == "." else rel_dir.split(os.sep)
@@ -3402,6 +3733,13 @@ def main():
     snapshot = snapshot_codex_home(codex_home)
     additions = verify_pinned_in_home(
         codex_home, pin, snapshot=snapshot)
+    # Pilot validity (b7f6 t8): the effective sandbox /
+    # approval settings are a pinned-arm precondition,
+    # checked on the captured config bytes before launch —
+    # the invalidated workspace-write pilot once passed
+    # every file check and still could not serve as BEFORE.
+    verify_pinned_sandbox_settings(
+        codex_home, pin, snapshot=snapshot)
     # pin_verified is the OUTCOME of the verification above
     # (schema-valid pin, sources and in-home base checked,
     # settings matched), never merely "a pin object exists"
@@ -3461,7 +3799,7 @@ def main():
     # failure in an unpublished attempt cannot be replaced by
     # this attempt. An unreconstructable record refuses here.
     recovered_cohort = recover_unpublished_binding_cohort(
-        args.scratch, prior, frozen_order)
+        args.scratch, prior, frozen_order, pin=pin)
     prior_tasks = recovered_cohort["tasks"]
     # Tasks a retry may replace: previously missing/unknown/
     # ineligible — non-binding rows, plus rows whose task/thread/
@@ -3518,6 +3856,14 @@ def main():
     new_rows = []
     for t in tasks:
         print(f"== {t['id']} {t['slug']} ({t['stratum']})", flush=True)
+        # Per-launch certification (b7f6 t8): the bytes this
+        # task is about to read — through symlinked skills as
+        # well as plain files — must still be the attempt
+        # fingerprint its row will carry.
+        verify_launch_inputs_unchanged(
+            codex_home, config_fp, pin_verified, settings["arm"],
+            settings["model"], settings["effort"], pin=pin,
+            context=f"before launching {t['id']}")
         row = run_one(t, repos[t["id"]], home, codex_home,
                       settings["model"], settings["effort"], args.timeout,
                       os.path.join(args.scratch, "runs", t["id"]),
@@ -3528,6 +3874,14 @@ def main():
         print(f"   exit={row['codex_exit']} check_pass={row['check_pass']} "
               f"thread={row['thread_id']} {row['seconds']}s", flush=True)
         new_rows.append(row)
+    # Drift during the final task has no next launch to
+    # catch it (b7f6 t8): re-verify once more before the
+    # attempt is recorded under the original fingerprint.
+    verify_launch_inputs_unchanged(
+        codex_home, config_fp, pin_verified, settings["arm"],
+        settings["model"], settings["effort"], pin=pin,
+        context="after the final task, before recording "
+                "the attempt")
     annotate_probe_eligibility(new_rows)
     finished = datetime.now(timezone.utc).isoformat()
     attempt_rel = os.path.join("attempts", f"attempt-{attempt_no:03d}.json")

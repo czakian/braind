@@ -326,12 +326,16 @@ CODEX_HOME="$CHF3D" bash "$INSTALL" --uninstall --stage 2 >"$TMP/f3e.log" 2>&1; 
 [[ -f "$CHF3D/hooks.json" && $(has_cmd "$CHF3D/hooks.json" "/tools/mine.sh") == yes && $(managed_count "$CHF3D/hooks.json" braind-session-start.sh) == 0 ]]; check "F3 user-changed hooks.json kept (managed entry removed, file stays)" $?
 
 # ---------- b55f F4: interrupted backup copy must not consume the backup name ----------
+# Setup drives the backup mint through a recorded INSTALL (1de6-1: a
+# record-less uninstall no longer has any deletion/backup authority);
+# the F4 assertion — a failed first mint leaves the name free for a
+# complete retry backup — is unchanged.
 CHF4="$TMP/chf4"; mkdir -p "$CHF4"
 python3 -c 'import json,sys; json.dump({"description":"x"*3000,"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"\"/old/checkout/clients/codex/hooks/scripts/braind-session-start.sh\""},{"type":"command","command":"/tools/keep.sh"}]}]}},open(sys.argv[1],"w"),indent=2)' "$CHF4/hooks.json"
 SEED4=$(sha256sum "$CHF4/hooks.json" | cut -d' ' -f1)
-(ulimit -f 1; CODEX_HOME="$CHF4" bash "$INSTALL" --uninstall --stage 2) >"$TMP/f4a.log" 2>&1; [[ $? -ne 0 ]]; check "F4 size-limited first merge attempt fails" $?
+(ulimit -f 1; CODEX_HOME="$CHF4" bash "$INSTALL" --hooks) >"$TMP/f4a.log" 2>&1; [[ $? -ne 0 ]]; check "F4 size-limited first merge attempt fails" $?
 [[ $(sha256sum "$CHF4/hooks.json" | cut -d' ' -f1) == "$SEED4" ]]; check "F4 failed attempt left hooks.json untouched" $?
-CODEX_HOME="$CHF4" bash "$INSTALL" --uninstall --stage 2 >"$TMP/f4b.log" 2>&1; check "F4 retry exits 0" $?
+CODEX_HOME="$CHF4" bash "$INSTALL" --hooks >"$TMP/f4b.log" 2>&1; check "F4 retry exits 0" $?
 [[ -f "$CHF4/hooks.json.bak-braind-hooks" && $(sha256sum "$CHF4/hooks.json.bak-braind-hooks" | cut -d' ' -f1) == "$SEED4" ]]; check "F4 retry minted a COMPLETE backup == original bytes" $?
 
 # ---------- b55f F5: failed scratch setup must never reach the live home ----------
@@ -1212,6 +1216,114 @@ SUMZ4=$(sha256sum "$CHZ4/hooks.json" | cut -d' ' -f1); SUMZ4S=$(sha256sum "$CHZ4
 CODEX_HOME="$CHZ4" bash "$COB/clients/codex/install.sh" --hooks >"$TMP/z4a.log" 2>&1; [[ $? -ne 0 ]]; check "t8-4 reinstall from B REFUSED when B's path is registered under single quoting" $?
 [[ $(managed_count "$CHZ4/hooks.json" braind-session-start.sh) == 1 ]]; check "t8-4 exactly one registration (the user's single-quoted spelling), not a duplicate pair" $?
 [[ $(sha256sum "$CHZ4/hooks.json" | cut -d' ' -f1) == "$SUMZ4" && $(sha256sum "$CHZ4/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMZ4S" ]]; check "t8-4 refusal left hooks.json and the ownership record byte-identical" $?
+
+# ---------- 1de6-1: full uninstall after skills-only install keeps user hook ----------
+CHQ1="$TMP/chq1"
+CODEX_HOME="$CHQ1" bash "$INSTALL" >/dev/null 2>&1
+python3 - "$CHQ1/hooks.json" "$CODEX_DIR" <<'PY'
+import json,os,shlex,sys
+p,root=sys.argv[1:3]
+cmd=shlex.quote(os.path.join(root,"hooks","scripts","braind-session-start.sh"))
+doc={"hooks":{"SessionStart":[{"matcher":"resume","hooks":[{"type":"command","command":cmd}]}]}}
+with open(p,"w") as f: json.dump(doc,f,indent=2); f.write("\n")
+PY
+SUMQ1=$(sha256sum "$CHQ1/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHQ1" bash "$INSTALL" --uninstall >"$TMP/q1.log" 2>&1; check "1de6-1 full uninstall after stage1-only install exits 0" $?
+[[ $(sha256sum "$CHQ1/hooks.json" | cut -d' ' -f1) == "$SUMQ1" && $(managed_count "$CHQ1/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6-1 user-authored resume hook PRESERVED (no hook record, no path-fallback deletion)" $?
+[[ ! -e "$CHQ1/skills/learn/SKILL.md" ]]; check "1de6-1 stage1 skills still removed by full uninstall" $?
+
+# ---------- 1de6-2: duplicate within one group refuses (wrong-copy removal) ----------
+CHQ2="$TMP/chq2"
+CODEX_HOME="$CHQ2" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHQ2/hooks.json" <<'PY'
+import json,sys
+p=sys.argv[1]; s=json.load(open(p)); g=s["hooks"]["SessionStart"][0]
+copy=dict(g["hooks"][0])
+g["hooks"]=[copy,{"type":"command","command":"/tools/audit.sh"},g["hooks"][0]]
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+SUMQ2=$(sha256sum "$CHQ2/hooks.json" | cut -d' ' -f1); SUMQ2S=$(sha256sum "$CHQ2/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+CODEX_HOME="$CHQ2" bash "$INSTALL" --uninstall --stage 2 >"$TMP/q2.log" 2>&1; [[ $? -ne 0 ]]; check "1de6-2 rollback REFUSED when duplicates share one group with a foreign hook between them" $?
+[[ $(sha256sum "$CHQ2/hooks.json" | cut -d' ' -f1) == "$SUMQ2" && $(sha256sum "$CHQ2/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMQ2S" ]]; check "1de6-2 refusal left hooks.json, record and audit position byte-identical" $?
+
+# ---------- 1de6-3: undoing a user duplicate is ambiguous, never false success ----------
+CHQ3="$TMP/chq3"
+CODEX_HOME="$CHQ3" bash "$INSTALL" --hooks >/dev/null 2>&1
+cp "$CHQ3/hooks.json" "$TMP/q3-saved.json"
+python3 - "$CHQ3/hooks.json" <<'PY'
+import copy,json,sys
+p=sys.argv[1]; s=json.load(open(p))
+s["hooks"]["SessionStart"].append(copy.deepcopy(s["hooks"]["SessionStart"][0]))
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+CODEX_HOME="$CHQ3" bash "$INSTALL" --hooks >"$TMP/q3a.log" 2>&1; check "1de6-3 reinstall beside identical duplicate group exits 0" $?
+cp "$TMP/q3-saved.json" "$CHQ3/hooks.json"
+SUMQ3=$(sha256sum "$CHQ3/hooks.json" | cut -d' ' -f1); SUMQ3S=$(sha256sum "$CHQ3/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+CODEX_HOME="$CHQ3" bash "$INSTALL" --uninstall --stage 2 >"$TMP/q3b.log" 2>&1; [[ $? -ne 0 ]]; check "1de6-3 rollback REFUSED when owned+protected identical occurrences shrink to one" $?
+[[ $(sha256sum "$CHQ3/hooks.json" | cut -d' ' -f1) == "$SUMQ3" && $(sha256sum "$CHQ3/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMQ3S" && $(managed_count "$CHQ3/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6-3 refusal kept the surviving hook and retained ownership (no false already-gone success)" $?
+
+# ---------- 1de6-4: interrupted first install cannot claim an unpublished hook ----------
+CHQ4="$TMP/chq4"; mkdir -p "$CHQ4"
+python3 - "$CHQ4" "$CODEX_DIR" <<'PY'
+import hashlib,json,os,shlex,sys
+home,root=sys.argv[1:3]; hj=os.path.join(home,"hooks.json")
+orig=(json.dumps({"hooks":{"SessionStart":[]}},indent=2)+"\n").encode()
+open(hj,"wb").write(orig)
+cmd=shlex.quote(os.path.join(root,"hooks","scripts","braind-session-start.sh"))
+entry={"script":"braind-session-start.sh","stage":"2","event":"SessionStart","command":cmd,"group_created":True,"group_base":{}}
+intent={"version":2,"created_hooks_json":False,"installed_sha256":hashlib.sha256(b"unpublished intended bytes").hexdigest(),"intended_exists":True,"installed":[entry],"settled":False,"prior_state":None,"prior_target_exists":True,"prior_target_sha256":hashlib.sha256(orig).hexdigest(),"legacy_v1":False,"backup_owed":False,"protected":[]}
+with open(os.path.join(home,".braind-codex-hooks-state.json"),"w") as f: json.dump(intent,f,indent=2); f.write("\n")
+# the user then authors their own matcher-specific registration
+s=json.loads(orig); s["hooks"]["SessionStart"].append({"matcher":"resume","hooks":[{"type":"command","command":cmd}]})
+with open(hj,"w") as f: json.dump(s,f,indent=2); f.write("\n")
+PY
+SUMQ4=$(sha256sum "$CHQ4/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHQ4" bash "$INSTALL" --uninstall --stage 2 >"$TMP/q4.log" 2>&1
+[[ $(sha256sum "$CHQ4/hooks.json" | cut -d' ' -f1) == "$SUMQ4" && $(managed_count "$CHQ4/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6-4 recovery+uninstall PRESERVED the user's resume hook (intended registration never published)" $?
+python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert s.get("installed")==[], s' "$CHQ4/.braind-codex-hooks-state.json" 2>/dev/null; check "1de6-4 recovered record claims no owned entry for the unpublished hook" $?
+CODEX_HOME="$CHQ4" bash "$INSTALL" --uninstall --stage 2 >"$TMP/q4b.log" 2>&1
+[[ $(managed_count "$CHQ4/hooks.json" braind-session-start.sh) == 1 ]]; check "1de6-4 second uninstall still preserves the user hook" $?
+
+# ---------- 1de6-5: one field removed from a modern record grants no legacy authority ----------
+CHQ5="$TMP/chq5"; mkdir -p "$CHQ5"
+python3 - "$CHQ5" "$CODEX_DIR" <<'PY'
+import json,os,shlex,sys
+home,root=sys.argv[1:3]
+cmd=shlex.quote(os.path.join(root,"hooks","scripts","braind-session-start.sh"))
+with open(os.path.join(home,"hooks.json"),"w") as f: json.dump({"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":cmd}]}]}},f,indent=2); f.write("\n")
+doc={"version":2,"created_hooks_json":False,"installed_sha256":None,"intended_exists":True,"installed":[],"settled":True,"prior_state":None,"prior_target_exists":True,"prior_target_sha256":None,"backup_owed":True,"protected":[]}
+with open(os.path.join(home,".braind-codex-hooks-state.json"),"w") as f: json.dump(doc,f,indent=2); f.write("\n")
+PY
+SUMQ5=$(sha256sum "$CHQ5/hooks.json" | cut -d' ' -f1); SUMQ5S=$(sha256sum "$CHQ5/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+CODEX_HOME="$CHQ5" bash "$INSTALL" --uninstall --stage 2 >"$TMP/q5.log" 2>&1; [[ $? -ne 0 ]]; check "1de6-5 modern record missing only legacy_v1 REFUSED (inconsistent field combination, no legacy migration)" $?
+[[ $(sha256sum "$CHQ5/hooks.json" | cut -d' ' -f1) == "$SUMQ5" && $(sha256sum "$CHQ5/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMQ5S" ]]; check "1de6-5 refusal left user hook and record byte-identical" $?
+
+# ---------- 1de6-6: directory at backup path refuses before first modification ----------
+CHQ6="$TMP/chq6"; mkdir -p "$CHQ6/hooks.json.bak-braind-hooks"
+printf '%s\n' '{"description":"user","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/keep.sh"}]}]}}' > "$CHQ6/hooks.json"
+SUMQ6=$(sha256sum "$CHQ6/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHQ6" bash "$INSTALL" --hooks >"$TMP/q6.log" 2>&1; [[ $? -ne 0 ]]; check "1de6-6 install REFUSED when the backup path is an unusable directory" $?
+[[ $(sha256sum "$CHQ6/hooks.json" | cut -d' ' -f1) == "$SUMQ6" && -d "$CHQ6/hooks.json.bak-braind-hooks" && $(managed_count "$CHQ6/hooks.json" braind-session-start.sh) == 0 ]]; check "1de6-6 refusal modified no hooks.json and left the directory in place" $?
+
+# ---------- 1de6-7: round trip restores a pre-existing document exactly ----------
+CHQ7="$TMP/chq7"; mkdir -p "$CHQ7"
+printf '%s\n' '{"description":"","hooks":{"Stop":[{"hooks":[{"type":"command","command":"/tools/stop.sh"}]}]}}' > "$CHQ7/hooks.json"
+CODEX_HOME="$CHQ7" bash "$INSTALL" --hooks >"$TMP/q7a.log" 2>&1; check "1de6-7 install over empty-description user doc exits 0" $?
+[[ $(python3 -c 'import json,sys; print(repr(json.load(open(sys.argv[1])).get("description")))' "$CHQ7/hooks.json") == "''" ]]; check "1de6-7 install preserved the explicitly empty description" $?
+CODEX_HOME="$CHQ7" bash "$INSTALL" --uninstall --stage 2 >"$TMP/q7b.log" 2>&1; check "1de6-7 rollback exits 0" $?
+python3 - "$CHQ7/hooks.json" <<'PY'
+import json,sys
+doc=json.load(open(sys.argv[1]))
+assert doc=={"description":"","hooks":{"Stop":[{"hooks":[{"type":"command","command":"/tools/stop.sh"}]}]}}, doc
+PY
+check "1de6-7 rollback restored the pre-existing document (no installer description, no introduced SessionStart key)" $?
+
+# ---------- 1de6-8: stage1 rollback keeps pre-existing empty directories ----------
+CHQ8="$TMP/chq8"; mkdir -p "$CHQ8/skills/learn" "$CHQ8/agents"
+CODEX_HOME="$CHQ8" bash "$INSTALL" >"$TMP/q8a.log" 2>&1; check "1de6-8 stage1 install over pre-existing empty dirs exits 0" $?
+CODEX_HOME="$CHQ8" bash "$INSTALL" --uninstall --stage 1 >"$TMP/q8b.log" 2>&1; check "1de6-8 stage1 rollback exits 0" $?
+[[ -d "$CHQ8/skills/learn" && -d "$CHQ8/skills" && -d "$CHQ8/agents" ]]; check "1de6-8 pre-existing empty skills/learn, skills and agents directories SURVIVED rollback" $?
+[[ ! -e "$CHQ8/skills/learn/SKILL.md" ]]; check "1de6-8 managed skill files still removed" $?
 
 # ---------- installer text invariants ----------
 grep -q "CODEX_HOME" "$INSTALL"; check "installer target is CODEX_HOME-overridable" $?

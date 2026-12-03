@@ -81,7 +81,9 @@ removes only a manifest entry matching its recorded digest exactly.
 Stage 1 runs serialized under a stable never-unlinked home manifest
 lock from manifest load through settle/uninstall, so overlapping
 installs cannot lose each other's manifest entries, and one common
-home lock (`.braind-codex-home.lock`) is held across the *whole*
+home lock (on the home directory descriptor itself, so it can
+never alias a phase lock or be reopened through a swapped symlink)
+is held across the *whole*
 public install or uninstall — combined and single-stage commands
 alike — so a combined install and a full uninstall cannot
 interleave between phases and both succeed into a state matching

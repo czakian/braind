@@ -40,7 +40,10 @@ Code plugin.
 - **`hooks/scripts/`** — in Muse's hook format (verified against Muse
   1.4.25 by fired probes). Lifecycle (braind seams S1/S2):
   `braind-session-start.sh` (SessionStart `additionalContext` pointer
-  naming the registered `brains` server), `braind-stop-sweep.sh` (Stop
+  naming the registered `brains` server, with the P1 bus seam pointer
+  `SEAM_POINTER_TEXT` appended verbatim — daemon-free, both pointers
+  inside the 300 proxy-token seam total; presentation never acks),
+  `braind-stop-sweep.sh` (Stop
   `decision:block` learn-sweep — the proven re-entry channel, made
   explicitly opt-in and reply-safe per the 74cd review: the sweep is
   **default-off** and stays inert until a workspace opts in with a

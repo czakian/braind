@@ -47,8 +47,11 @@
 #      format labels ("Output format: JSON."), result-as-format
 #      ("Return the result as JSON."), and make-phrased write
 #      prohibitions ("Do not make any writes.") — matched on the
-#      VISIBLE inline text, so emphasis or a code span around the
-#      same wording restricts identically).
+#      VISIBLE inline text AND the original typography-normalized
+#      text, so emphasis or a code span around the same wording
+#      restricts identically while visible-text derivation (only
+#      real tag tokens vanish, never literal comparisons) can
+#      never erase a restriction the original already carried).
 #      lastUserInput ALONE
 #      never governs: a hook userMessage injection replaces it while
 #      the transcript keeps the original request (item-22 hooks-A),
@@ -116,7 +119,10 @@
 #      tail or blank-looking line ends nothing); established
 #      top-level raw HTML blocks are quoted
 #      material (<pre> to its closing tag, a comment to "-->",
-#      a block element to ITS closing tag across blank lines,
+#      a block element to ITS closing tag across blank lines —
+#      depth on real tag tokens only, never tag names inside
+#      comments, attribute values, or raw text, and an inline
+#      element opened in prose carries its scope across lines —
 #      a scopeless block-tag block to a blank line), while raw
 #      HTML in any
 #      other context (an inline-tag line, a tag inside a list or
@@ -323,7 +329,7 @@ RESTRICTED = re.compile(
     r"|byte[- ]identical|byte for byte", re.IGNORECASE)
 
 
-def restriction_text(text):
+def restriction_text(text, visible=False):
     """Typography- and wrapping-insensitive copy for RESTRICTED
     matching ONLY. A curly apostrophe (Don’t), a line break or a
     non-breaking space where a plain space was, preserves the
@@ -337,16 +343,30 @@ def restriction_text(text):
     "Output format: `JSON`.") once disabled the gate while the
     visible wording was identical (4484 t3 F3). Underscores
     between word characters are text, not emphasis, and stay
-    ("submit_result"). The ORIGINAL text still governs transcript
-    corroboration and declaration parsing — normalizing those
-    would let a rewritten prompt corroborate a turn it never
-    matched."""
-    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
-    text = re.sub(r"<[^>]+>", "", text)
-    text = text.translate({ord(c): None for c in "*`~"})
-    text = re.sub(r"(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])", "", text)
+    ("submit_result"). Restrictions are STICKY: is_restricted
+    checks the original typography-normalized text AS WELL AS the
+    visible form, so visible-text derivation can only add a match,
+    never erase one the original already had — removing every
+    "<...>" span once deleted a plain prohibition standing
+    between two literal comparisons ("x < 5. Do not use tools.
+    y > 3."; 4484 t4 F1). The visible form's tag removal is
+    markup-aware for the same reason: only a real tag token (a
+    letter-led name, a comment, a declaration — quoted attribute
+    values respected) vanishes, never a comparison operator. The
+    ORIGINAL text still governs transcript corroboration and
+    declaration parsing — normalizing those would let a rewritten
+    prompt corroborate a turn it never matched."""
+    if visible:
+        text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
+        text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+        text = re.sub(
+            r"</?[A-Za-z][A-Za-z0-9-]*"
+            r"(?:\s(?:[^>\"']|\"[^\"]*\"|'[^']*')*)?/?>"
+            r"|<[!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>", "", text)
+        text = text.translate({ord(c): None for c in "*`~"})
+        text = re.sub(r"(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])", "", text)
     text = text.translate({
-        ord(c): "'" for c in "‘’ʼ′´`"})
+        ord(c): "'" for c in "‘’ʼ′´"})
     text = text.translate({
         ord(c): "-" for c in "‐‑‒–—―"})
     text = text.translate({ord(c): None
@@ -355,7 +375,9 @@ def restriction_text(text):
 
 
 def is_restricted(text):
-    return RESTRICTED.search(restriction_text(text)) is not None
+    return (RESTRICTED.search(restriction_text(text)) is not None
+            or RESTRICTED.search(
+                restriction_text(text, visible=True)) is not None)
 
 
 if is_restricted(lui):
@@ -901,7 +923,8 @@ def split_unquoted(text):
     lost exactly this context — the middle of a quoted multi-sentence
     example ("Step one. Write target: alpha. Step two.") arrived as a
     clean-looking declaration. An apostrophe between two letters is
-    not a quote opener; an unterminated quote quotes the rest."""
+    neither a quote opener nor a closer; an unterminated quote
+    quotes the rest."""
     close = {'"': '"', "“": "”", "‘": "’", "'": "'"}
     segs, cur = [], []
     want, code, quoted = None, 0, False  # code: opening backtick-run length
@@ -930,7 +953,15 @@ def split_unquoted(text):
             cur.append(ch)
             quoted = True
             if ch == want:
-                want = None
+                # A word-internal apostrophe closes nothing — the
+                # same rule that keeps it from opening a span
+                # below. Without it the contraction in "‘It’s a
+                # template. Write target: x.’" ended the quote
+                # before the example declaration (4484 t4 F4).
+                if not (want in ("'", "’") and 0 < i < n - 1
+                        and text[i - 1].isalnum()
+                        and text[i + 1].isalnum()):
+                    want = None
             i += 1
             continue
         if ch == "`":
@@ -1189,14 +1220,148 @@ HTML_VOID_TAGS = {
     "track"}
 
 
-def html_opens(line, tag):
-    return len(re.findall(r"<" + tag + r"(?:[ \t/>]|$)", line,
-                          re.IGNORECASE))
+# Elements whose content HTML reads as raw/RCDATA text: only the
+# element's own end tag is markup inside them.
+HTML_RAW_TEXT_TAGS = {"script", "style", "textarea", "title"}
+# Every void element opens no scope, block or inline (the block
+# subset above, plus the remaining HTML void elements).
+HTML_ALL_VOID_TAGS = HTML_VOID_TAGS | {
+    "area", "br", "embed", "img", "input", "meta", "source", "wbr"}
 
 
-def html_closes(line, tag):
-    return len(re.findall(r"</[ \t]*" + tag + r"[ \t]*>", line,
-                          re.IGNORECASE))
+def html_scan_state():
+    """Tokenizer state carried across the lines of one element
+    scope: an open comment, an unfinished tag (with a quoted
+    attribute value in progress), or raw-text content each survive
+    a line boundary exactly as the scope itself does."""
+    return {"comment": False, "tag": None, "quote": None, "raw": None}
+
+
+def html_tag_events(line, state):
+    """(name, closing) for each REAL tag token completed on this
+    line. Only actual start/end tokens count: tag-shaped text
+    inside an HTML comment, a quoted attribute value, or raw-text
+    element content is data, never markup — counting it (a regex
+    over the raw line) once let a comment mentioning "</div>" end
+    a hidden element early and a comment mentioning "<div>" hold
+    it open past its real closing tag, each time changing the
+    selected destination (4484 t4 F2). A "<" not followed by a
+    letter-led tag name terminated by whitespace, "/", ">" or
+    end-of-line is literal text (a comparison, an autolink), never
+    a token. An unfinished tag/comment/raw span continues in
+    state, so a token split across lines still counts once."""
+    events, i, n = [], 0, len(line)
+    lowered = None
+    while i < n:
+        if state["comment"]:
+            j = line.find("-->", i)
+            if j < 0:
+                break
+            state["comment"], i = False, j + 3
+            continue
+        if state["raw"] is not None:
+            needle = "</" + state["raw"]
+            if lowered is None:
+                lowered = line.lower()
+            pos = i
+            while True:
+                pos = lowered.find(needle, pos)
+                if pos < 0 or pos + len(needle) >= n \
+                        or lowered[pos + len(needle)] in " \t/>":
+                    break
+                pos += 1
+            if pos < 0:
+                break
+            state["raw"], i = None, pos
+            continue
+        if state["tag"] is not None:
+            ch = line[i]
+            if state["quote"] is not None:
+                if ch == state["quote"]:
+                    state["quote"] = None
+            elif ch in "\"'":
+                state["quote"] = ch
+            elif ch == ">":
+                tag, state["tag"] = state["tag"], None
+                if tag["name"]:
+                    events.append((tag["name"], tag["closing"]))
+                    if not tag["closing"] \
+                            and tag["name"] in HTML_RAW_TEXT_TAGS:
+                        state["raw"] = tag["name"]
+            i += 1
+            continue
+        if line.startswith("<!--", i):
+            state["comment"], i = True, i + 4
+            continue
+        if line[i] == "<":
+            j, closing = i + 1, False
+            if j < n and line[j] == "/":
+                closing, j = True, j + 1
+                while j < n and line[j] in " \t":
+                    j += 1
+            if j < n and line[j].isalpha():
+                k = j
+                while k < n and (line[k].isalnum() or line[k] == "-"):
+                    k += 1
+                if k < n and line[k] not in " \t/>":
+                    i += 1  # "<https:..>", "<b)" — literal, not a tag
+                    continue
+                state["tag"] = {"name": line[j:k].lower(),
+                                 "closing": closing}
+                i = k
+                continue
+            if not closing and j < n and line[j] in "!?":
+                state["tag"] = {"name": None, "closing": False}
+                i = j + 1
+                continue
+        i += 1
+    return events
+
+
+def html_delta(line, tag, state):
+    """Net depth change for <tag> on this line under html_tag_events
+    tokenization (same-tag opens nest, the balancing close ends
+    the scope; comments, attribute values and raw text move
+    nothing — 4484 t4 F2)."""
+    return sum(1 if not closing else -1
+               for name, closing in html_tag_events(line, state)
+               if name == tag)
+
+
+def strip_code_spans(line, span):
+    """The line with backtick code-span content blanked, for inline
+    HTML scanning ONLY: a "<div>" inside a code span is literal
+    text in the rendering and opens no element. span is a one-key
+    dict carrying an unmatched opening run's length across lines
+    (a span closes only on a run of exactly its length, as in
+    split_unquoted); "\\`" and "\\<" escapes are literal too."""
+    out, i, n = [], 0, len(line)
+    while i < n:
+        if span["run"]:
+            if line[i] == "`":
+                j = i
+                while j < n and line[j] == "`":
+                    j += 1
+                if j - i == span["run"]:
+                    span["run"] = 0
+                i = j
+            else:
+                i += 1
+            continue
+        if line[i] == "\\" and i + 1 < n and line[i + 1] in "`<":
+            out.append("  ")
+            i += 2
+            continue
+        if line[i] == "`":
+            j = i
+            while j < n and line[j] == "`":
+                j += 1
+            span["run"], i = j - i, j
+            out.append(" ")
+            continue
+        out.append(line[i])
+        i += 1
+    return "".join(out)
 
 
 def indent_columns(line):
@@ -1213,6 +1378,26 @@ def indent_columns(line):
         else:
             break
     return col
+
+
+def inline_apply(events, stack):
+    """Fold tag events into the open-inline-element stack; True iff
+    a closing tag matched nothing on it (a stray close — the
+    element extent this line belongs to was never established).
+    A close pops through its matching open, tolerating the
+    mis-nesting renderers recover from; void opens never push."""
+    stray = False
+    for name, closing in events:
+        if closing:
+            if name in stack:
+                while stack:
+                    if stack.pop() == name:
+                        break
+            else:
+                stray = True
+        elif name not in HTML_ALL_VOID_TAGS:
+            stack.append(name)
+    return stray
 
 
 def authorized_targets(text):
@@ -1247,7 +1432,17 @@ def authorized_targets(text):
     # pre/script/style/textarea and any block element run to their
     # own closing tag — across blank lines, which end only the raw
     # block, never the element (4484 t3 F1) — a comment to "-->",
-    # a scopeless block-tag block to the next blank line. Raw HTML
+    # a scopeless block-tag block to the next blank line. Element
+    # depth counts real tag TOKENS only (html_tag_events): tag
+    # names inside comments, attribute values, or raw text move
+    # nothing, in either direction (4484 t4 F2). An INLINE element
+    # opened mid-line in prose (<code> opened before a line break)
+    # likewise carries its scope across lines (inline_stack) until
+    # its balancing close — the lines it spans are example
+    # material never a plain declaration — and a paragraph break
+    # inside that extent is indeterminate, since whether the
+    # element survives it cannot be established here (4484 t4 F3).
+    # Raw HTML
     # in ANY other context is indeterminate the
     # same way (4484 t2 F1/F2, see HTML_BLOCK_TAGS): one
     # conservative rule — destination binding requires an
@@ -1271,6 +1466,12 @@ def authorized_targets(text):
     html = None  # raw-HTML block: tag name (scope to its own
     html_depth = 0  # closing tag), "comment" to "-->", or "" (a
     # block holding no open element) to the next blank line
+    html_state = None  # html_tag_events state for the scoped block
+    html_pending = False  # scoped element's opening TOKEN is split
+    # across lines: counted in depth only when its ">" completes it
+    inline_stack = []  # inline elements open across prose lines
+    inline_state = html_scan_state()
+    code_span = {"run": 0}  # unmatched backtick run, for scanning
     quote_para = False  # last quoted block was a paragraph, unbroken
     for line in text.split("\n"):
         if fence is not None:
@@ -1294,14 +1495,39 @@ def authorized_targets(text):
             elif html:
                 # Element scope: same-tag opens nest, only the
                 # balancing close ends it — a blank line ends the
-                # raw block but not the element (4484 t3 F1).
-                html_depth += (html_opens(line, html)
-                               - html_closes(line, html))
-                if html_depth <= 0:
-                    html, html_depth = None, 0
+                # raw block but not the element (4484 t3 F1). Depth
+                # moves on real tag tokens only: a tag name inside
+                # a comment, an attribute value, or raw text is
+                # data and moves nothing (4484 t4 F2).
+                events = html_tag_events(line, html_state)
+                html_depth += sum(
+                    1 if not closing else -1
+                    for name, closing in events if name == html)
+                if events:
+                    # The first token completed after a split
+                    # opener is that opener itself (tag state is
+                    # consumed before any new token can start).
+                    html_pending = False
+                if html_depth <= 0 and not html_pending:
+                    html, html_depth, html_state = None, 0, None
             elif not html and md_blank(line):
                 html = None
                 kept.append(line)  # blank separator ends the block
+            continue
+        if inline_stack or inline_state["tag"] is not None \
+                or inline_state["comment"] \
+                or inline_state["raw"] is not None:
+            # Inside an inline element (or an unfinished inline
+            # tag) opened in earlier prose: example material until
+            # the balancing close. A paragraph break here leaves
+            # the extent unestablished — indeterminate, never a
+            # silently dropped genuine declaration (4484 t4 F3).
+            if md_blank(line):
+                return None
+            inline_apply(html_tag_events(
+                strip_code_spans(line, code_span), inline_state),
+                inline_stack)
+            quote_para = False
             continue
         run = fence_run(line)
         if run is not None:
@@ -1321,9 +1547,14 @@ def authorized_targets(text):
             line, re.IGNORECASE)
         if m_html:
             tag = m_html.group(1).lower()
-            depth = html_opens(line, tag) - html_closes(line, tag)
-            if depth > 0:
-                html, html_depth = tag, depth
+            state = html_scan_state()
+            depth = html_delta(line, tag, state)
+            pending = depth <= 0 and state["tag"] is not None \
+                and state["tag"]["name"] == tag \
+                and not state["tag"]["closing"]
+            if depth > 0 or pending:
+                html, html_depth, html_state = tag, depth, state
+                html_pending = pending
             quote_para = False
             continue
         m_gen = HTML_TAG_OPEN.match(line)
@@ -1332,12 +1563,26 @@ def authorized_targets(text):
             # An opening non-void element carries its scope to the
             # balancing close; a closing tag, a void element, or an
             # element already balanced on this line opens none, and
-            # its block ends at the next blank line as before.
-            depth = 0 if (tag in HTML_VOID_TAGS
-                          or "</" in m_gen.group(0)) else (
-                html_opens(line, tag) - html_closes(line, tag))
-            html = tag if depth > 0 else ""
-            html_depth = depth if depth > 0 else 0
+            # its block ends at the next blank line as before. The
+            # opening line is tokenized like every scoped line, so
+            # a tag name in its attribute values or a same-line
+            # comment moves no depth (4484 t4 F2).
+            if tag in HTML_VOID_TAGS or "</" in m_gen.group(0):
+                html, html_depth, html_state = "", 0, None
+            else:
+                state = html_scan_state()
+                depth = html_delta(line, tag, state)
+                # An opening token split across lines ("<div" at
+                # end of line) has emitted no event yet: depth is
+                # still 0, but the element it opens scopes every
+                # following line just the same (pending).
+                pending = depth <= 0 and state["tag"] is not None \
+                    and state["tag"]["name"] == tag \
+                    and not state["tag"]["closing"]
+                html = tag if depth > 0 or pending else ""
+                html_depth = depth if depth > 0 else 0
+                html_state = state if depth > 0 or pending else None
+                html_pending = pending
             quote_para = False  # established HTML block
             continue
         if md_blank(line):
@@ -1371,6 +1616,22 @@ def authorized_targets(text):
         if quote_para and not para_interrupt(line):
             continue  # lazy continuation of the quoted paragraph
         quote_para = False
+        events = html_tag_events(
+            strip_code_spans(line, code_span), inline_state)
+        if events or inline_state["tag"] is not None \
+                or inline_state["comment"] \
+                or inline_state["raw"] is not None:
+            # A prose line bearing inline HTML is example/prose
+            # material, never plain declaration text, and an
+            # element it leaves open carries its scope to the
+            # following lines (4484 t4 F3). A fully closed element
+            # leaves the stack empty, so the plain declaration on
+            # a later line still binds. A closing tag for an
+            # element never opened here leaves the extent
+            # unestablished: indeterminate.
+            if inline_apply(events, inline_stack):
+                return None
+            continue
         kept.append(line)
     targets = set()
     for seg, quoted in split_unquoted("\n".join(kept)):

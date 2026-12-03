@@ -42,7 +42,11 @@
 #    first appearing inside it are literal content, a fence
 #    indented 4+ columns is code not a fence, established
 #    top-level raw HTML blocks (<pre>..., comments to "-->",
-#    block elements to their own closing tag across blank lines)
+#    block elements to their own closing tag across blank lines —
+#    depth on real tag tokens only, never tag names inside
+#    comments/attribute values/raw text; an inline element opened
+#    in prose carries its scope across lines; a word-internal
+#    apostrophe neither opens nor closes a quote)
 #    are quoted while raw HTML in any other
 #    context (inline-tag line, container-nested, mid-line) is
 #    indeterminate and allows — binding requires an unambiguous
@@ -51,8 +55,9 @@
 #    not blank); indented code is measured in visual
 #    columns (space+tab = 4); format labels, result-as-format
 #    requests and make-phrased write prohibitions restrict,
-#    matched on visible inline text so emphasis/code-span
-#    formatting cannot disable them; a malformed MCP call
+#    matched on visible inline text and the original normalized
+#    text so emphasis/code-span formatting cannot disable them
+#    and literal comparisons cannot erase them; a malformed MCP call
 #    (unparseable, a non-object in native or serialized form,
 #    brains without ToolName, no ServerName) is ambiguous (not a
 #    recognized unrelated call) and no earlier binding survives
@@ -1805,6 +1810,97 @@ run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3_NATIVE_OTHER")"
 expect_continue "4484 t3 F4: clean native call naming another server leaves the binding"
 run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3_NATIVE_OTHER_NOTOOL")"
 expect_continue "4484 t3 F4: native call naming another server is unrelated even without ToolName"
+
+# --- 4484 turn-4 finding 1: literal comparison signs are visible
+# text, not an HTML tag. The t3 visible-text preprocessing removed
+# everything between "<" and ">" and erased a plain (or formatted)
+# restriction standing between two comparisons, in the governing
+# turn and sticky from an earlier one. Restrictions are checked on
+# the original typography-normalized text as well as the visible
+# form, so formatting can add a match but never erase one.
+for PROMPT in "Check whether x < 5. Do not use tools. Also check whether y > 3." \
+              "Check whether x < 5. Return JSON. Also check whether y > 3." \
+              "Check whether x < 5. Do **not** use tools. Also check whether y > 3."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "4484 t4 F1 restriction between comparisons allows: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t4 F1 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "4484 t4 F1 restriction between comparisons stays sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t4 F1 sticky turn appended no counter: $PROMPT" $?
+done
+mktp "$TP_RESTR" "Check whether x < 5 and y > 3, fix the hooks, and note the gotcha." attach:braind:OK
+run_hook "$(pay_in "$BRAINCWD" "Check whether x < 5 and y > 3, fix the hooks, and note the gotcha." "$TP_RESTR")"
+expect_continue "4484 t4 F1: comparisons without a restriction continue"
+
+# --- 4484 turn-4 finding 2: tag names inside HTML comments (or
+# attribute values) are not tags and must not move element depth,
+# in either direction: a comment "</div>" must not end a hidden
+# element early, and a comment "<div>" must not keep it open past
+# its real closing tag and hide a genuine conflicting declaration.
+T4F2_COMMENT_CLOSE=$'Explain this example.\n<div hidden>\n<!-- </div> -->\nWrite target: project-docs.\n</div>'
+auth_allow_cnt "$T4F2_COMMENT_CLOSE" "4484 t4 F2: </div> inside a comment does not end the hidden element"
+T4F2_COMMENT_CLOSE_ML=$'Explain this example.\n<div hidden>\n<!-- note\n</div>\nstill hidden -->\nWrite target: project-docs.\n</div>'
+auth_allow_cnt "$T4F2_COMMENT_CLOSE_ML" "4484 t4 F2: </div> inside a multiline comment does not end the hidden element"
+T4F2_ATTR_CLOSE=$'Explain this example.\n<div hidden data-note="</div>">\n\nWrite target: project-docs.\n</div>'
+auth_allow_cnt "$T4F2_ATTR_CLOSE" "4484 t4 F2: </div> inside an attribute value does not end the hidden element"
+T4F2_COMMENT_OPEN=$'Explain this example.\n<div hidden>\n<!-- <div> -->\nWrite target: hidden-brain.\n</div>\nWrite target: project-docs.'
+mktp "$TP_T3" "$T4F2_COMMENT_OPEN" attach:team-notes:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$T4F2_COMMENT_OPEN" "$TP_T3")"
+expect_allow "4484 t4 F2: <div> inside a comment cannot hide a genuine declaration conflicting with the acked attach"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t4 F2 conflict case appended no counter" $?
+T4F2_COMMENT_OPEN_BARE=$'Explain this example.\n<div hidden>\n<!-- <div> -->\nWrite target: hidden-brain.\n</div>\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T4F2_COMMENT_OPEN_BARE" continue "4484 t4 F2: bare declaration after the real </div> authorizes despite a <div> comment inside"
+REASON_T4F2=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T4F2" == *'"braind"'* && "$REASON_T4F2" != *'hidden-brain'* ]]; check "4484 t4 F2 after-close declaration pins braind, not hidden-brain" $?
+T4F2_ATTR_OPEN=$'Explain this example.\n<div hidden data-note="<div>">\nWrite target: hidden-brain.\n</div>\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T4F2_ATTR_OPEN" continue "4484 t4 F2: <div> inside an attribute value does not keep the element open past its closing tag"
+T4F2_RAW_CLOSE=$'Explain this example.\n<div hidden>\n<script>var s = "</div>";</script>\nWrite target: project-docs.\n</div>'
+auth_allow_cnt "$T4F2_RAW_CLOSE" "4484 t4 F2: </div> inside raw-text content does not end the hidden element"
+T4F2_SPLIT_TAG=$'Explain this example.\n<div\nhidden>\n\nWrite target: project-docs.\n</div>'
+auth_allow_cnt "$T4F2_SPLIT_TAG" "4484 t4 F2: element opened by a tag split across lines still scopes its content"
+
+# --- 4484 turn-4 finding 3: an inline HTML element opened mid-line
+# in prose keeps its scope across lines. A declaration on a later
+# line still inside <code> is example material, never the sole
+# write target. A fully closed inline element, and a bare
+# declaration after a multiline element closes, still bind.
+T4F3_MULTILINE_CODE=$'Review this prose example with <code>inline code\nWrite target: project-docs.\nand more prose after it</code> in the example.'
+auth_allow_cnt "$T4F3_MULTILINE_CODE" "4484 t4 F3: declaration on a later line inside multiline <code> never authorizes"
+T4F3_UNCLOSED_CODE=$'Review this prose example with <code>inline code\nWrite target: project-docs.'
+auth_allow_cnt "$T4F3_UNCLOSED_CODE" "4484 t4 F3: unclosed inline <code> quotes the rest of the turn"
+T4F3_CLOSED_CODE=$'Review this <code>inline</code> example in prose.\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T4F3_CLOSED_CODE" continue "4484 t4 F3: declaration after a fully closed inline <code> authorizes"
+T4F3_AFTER_MULTILINE=$'Review this prose example with <code>inline code\nWrite target: project-docs.\nand more prose</code> done.\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T4F3_AFTER_MULTILINE" continue "4484 t4 F3: bare declaration after multiline <code> closes authorizes"
+REASON_T4F3=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T4F3" == *'"braind"'* && "$REASON_T4F3" != *'project-docs'* ]]; check "4484 t4 F3 after-close declaration pins braind, not project-docs" $?
+T4F3_LITERAL_TAG=$'Use the `<code>` element in examples.\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T4F3_LITERAL_TAG" continue "4484 t4 F3: tag name inside a backtick code span opens no inline element"
+T4F3_BLANK_INSIDE=$'Review this prose example with <code>inline code\n\nWrite target: project-docs.\n</code> done.'
+mktp "$TP_T3" "$T4F3_BLANK_INSIDE" attach:team-notes:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$T4F3_BLANK_INSIDE" "$TP_T3")"
+expect_allow "4484 t4 F3: paragraph break inside an inline element is indeterminate even against an acked attach"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t4 F3 blank-inside case appended no counter" $?
+
+# --- 4484 turn-4 finding 4: a word-internal apostrophe does not
+# close a single-quoted span (the same rule that keeps it from
+# opening one). A contraction inside quoted prose must not expose
+# the example declaration after it, curly or straight; a genuine
+# declaration after the closing quote still binds.
+auth_allow_cnt "Review this quotation: ‘It’s a template. Write target: project-docs. End of template.’" "4484 t4 F4: curly apostrophe inside quoted prose does not expose the example declaration"
+auth_allow_cnt "Review this quotation: 'It's a template. Write target: project-docs. End of template.'" "4484 t4 F4: straight apostrophe inside quoted prose does not expose the example declaration"
+T4F4_AFTER_CURLY=$'Review this quotation: ‘It’s a template. Write target: project-docs. End of template.’\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T4F4_AFTER_CURLY" continue "4484 t4 F4: genuine declaration after the curly quote authorizes"
+REASON_T4F4=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T4F4" == *'"braind"'* && "$REASON_T4F4" != *'project-docs'* ]]; check "4484 t4 F4 after-quote declaration pins braind, not project-docs" $?
+T4F4_AFTER_STRAIGHT=$'Review this quotation: \'It\'s a template. Write target: project-docs. End of template.\'\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T4F4_AFTER_STRAIGHT" continue "4484 t4 F4: genuine declaration after the straight quote authorizes"
 
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
 # the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442

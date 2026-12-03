@@ -25,7 +25,8 @@ windowed `verb_totals_eligible` from in-window sessions still appending
 filter but AFTER each scanner's own prefilter — Codex skips
 out-of-window timestamped filenames before parsing, so its morning
 change (`exec_command` 161991 → 162118) is changed contents within the
-same 475-session cohort, while Claude parses post-window sessions
+same 475-session cohort, while Muse (`scan_muse`, no filename or
+mtime prefilter over its `session.jsonl` files) parses post-window sessions
 (evening gate: +117 post-window Muse sessions, 6435 calls); and live audit metadata
 (`generated_at`, paths, empty-brain catalog, Agy reconciliation). See
 `codex-matched/PROTOCOL.md`.

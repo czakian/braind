@@ -1916,7 +1916,10 @@ class TestB7f6Findings(unittest.TestCase):
             os.makedirs(os.path.join(scratch, "attempts"))
             u1 = "aaaaaaaa-0000-0000-0000-000000000001"
             src = self._rollout(os.path.join(tmp, "src"), u1, "T01")
-            pub_home = os.path.join(tmp, "probe-homes", "digest1")
+            # Real layout (b7f6 t2): published views live under
+            # the scratch root's own probe-homes; trust derives
+            # from the locked scratch, not the stored path.
+            pub_home = os.path.join(scratch, "probe-homes", "digest1")
             pub = os.path.join(pub_home, ".codex", "sessions",
                                os.path.basename(src))
             os.makedirs(os.path.dirname(pub))
@@ -2111,6 +2114,200 @@ class TestB7f6Findings(unittest.TestCase):
             "these move whenever new sessions exist anywhere", proto)
         self.assertNotIn("from new sessions anywhere in the scanned tree",
                          readme)
+
+    # --- b7f6 turn-2 (item 21): each test below was written to
+    # FAIL on the code reviewed in turn-02. F1 comparator stays
+    # owner-blocked and untouched.
+
+    # b7f6 t2-1: a CHANGED source (later user message appended)
+    # must not displace a published failure while the immutable
+    # published copy still validates: the copy is authoritative
+    # on every retry, not only when the source is gone.
+    def test_changed_source_cannot_displace_published_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(os.path.join(scratch, "attempts"))
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            src = self._rollout(os.path.join(tmp, "src"), u1, "T01")
+            pub_home = os.path.join(scratch, "probe-homes", "digest1")
+            pub = os.path.join(pub_home, ".codex", "sessions",
+                               os.path.basename(src))
+            os.makedirs(os.path.dirname(pub))
+            shutil.copyfile(src, pub)
+            row = self._row("T01", u1, src, check=False)
+            prior = {"attempt": 1, "tasks": [row],
+                     "probe_home": pub_home,
+                     "rollout_selection": {
+                         "probe_home_rollout_files": {"T01": pub}}}
+            # The live session continues: a later user message is
+            # appended to the ORIGINAL source after publication.
+            with open(src, "a") as f:
+                f.write(json.dumps(
+                    {"timestamp": "2026-11-27T10:00:00Z",
+                     "type": "event_msg",
+                     "payload": {"type": "user_message",
+                                 "message": "now do something else"}})
+                    + "\n")
+            recovered = run_arm.recover_unpublished_binding_cohort(
+                scratch, prior, ["T01"])
+            tasks = recovered["tasks"]
+            self.assertEqual(tasks[0]["rollout"], pub)
+            self.assertEqual(tasks[0].get("rollout_source"), src)
+            replaceable = run_arm.retry_replaceable_ids(tasks, ["T01"])
+            self.assertNotIn("T01", replaceable)
+            u1b = "cccccccc-0000-0000-0000-000000000001"
+            p1b = self._rollout(tmp, u1b, "T01")
+            merged = run_arm.merge_attempt_rows(
+                tasks, [self._row("T01", u1b, p1b, attempt=2,
+                                  check=True)],
+                ["T01"], replaceable_ids=replaceable)
+            self.assertEqual(
+                [(r["attempt"], r["check_pass"])
+                 for r in merged["selected"]], [(1, False)])
+
+    # b7f6 t2-2: a row that is prompt-only (ineligible,
+    # non-binding) at merge-time verification but becomes
+    # eligible on its staged copy must be re-verified against
+    # the manifest pin/fingerprint before publication: an
+    # unpinned row can never turn binding inside a pin-verified
+    # manifest at staging.
+    def test_staging_cannot_make_unpinned_row_binding(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            src = self._rollout(tmp, u1, "T01", work=False)
+            staged_home = os.path.join(tmp, "staged-home")
+            staged_sessions = os.path.join(
+                staged_home, ".codex", "sessions")
+            self._rollout(staged_sessions, u1, "T01", work=True)
+            rows = [self._row("T01", u1, src, check=True,
+                              pin_verified=False)]
+            run_arm.annotate_probe_eligibility(rows)
+            self.assertEqual(rows[0]["probe_status"], "ineligible")
+            manifest = {"pin_verified": True,
+                        "config_fingerprint": {
+                            "fingerprint_sha256": "fp-pinned"}}
+            # At merge time the manifest check passes: the row
+            # is not binding yet. Staging must not smuggle it in.
+            run_arm.verify_manifest_config_matches_cohort(manifest, rows)
+            with mock.patch.object(run_arm, "build_probe_home",
+                                   return_value=staged_home):
+                with self.assertRaises(SystemExit):
+                    run_arm.build_probe_home_and_selection(
+                        scratch, rows, live, order=["T01"],
+                        manifest=manifest)
+
+    # b7f6 t2-3: a stored manifest path must not extend trust
+    # into another arm. Allowed roots derive from the locked
+    # scratch; a copied prepared.json naming another root's
+    # CODEX_HOME refuses.
+    def test_stored_probe_home_cannot_trust_foreign_arm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            arm_sessions = os.path.join(
+                scratch, "home", ".codex", "sessions")
+            os.makedirs(arm_sessions)
+            pilot_home = os.path.join(tmp, "pilot-home")
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            pilot = self._rollout(
+                os.path.join(pilot_home, ".codex", "sessions"),
+                u1, "T01")
+            prior = {"probe_home": pilot_home}
+            trees = run_arm.trusted_sessions_trees(scratch, prior)
+            self.assertNotIn(
+                os.path.abspath(os.path.join(
+                    pilot_home, ".codex", "sessions")), trees)
+            rows = [self._row("T01", u1, pilot)]  # legacy: no repo
+            _home, sel = run_arm.build_probe_home_and_selection(
+                scratch, rows, live, order=["T01"],
+                source_sessions_tree=trees)
+            self.assertEqual(sel["valid_rollout_tasks"], [])
+            self.assertIn("T01", sel["rollout_ownership_mismatches"])
+
+    def test_load_prepared_refuses_copied_manifest_other_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch_a = os.path.join(tmp, "scratch-a")
+            home_a = os.path.join(scratch_a, "home")
+            codex_a = os.path.join(home_a, ".codex")
+            os.makedirs(codex_a)
+            with open(os.path.join(codex_a, "config.toml"), "w") as f:
+                f.write('model = "gpt-6.2-sol"\n')
+            manifest = {"scratch": scratch_a, "home": home_a,
+                        "codex_home": codex_a}
+            with open(os.path.join(scratch_a, "prepared.json"),
+                      "w") as f:
+                json.dump(manifest, f)
+            home, codex_home, _m = run_arm.load_prepared(scratch_a, live)
+            self.assertEqual((home, codex_home), (home_a, codex_a))
+            scratch_b = os.path.join(tmp, "scratch-b")
+            os.makedirs(scratch_b)
+            shutil.copyfile(os.path.join(scratch_a, "prepared.json"),
+                            os.path.join(scratch_b, "prepared.json"))
+            with self.assertRaises(SystemExit):
+                run_arm.load_prepared(scratch_b, live)
+
+    # b7f6 t2-4: thread discovery covers archived_sessions too:
+    # an archived-only candidate is found, and a divergent
+    # archived copy makes the thread ambiguous, exactly as a
+    # divergent sessions sibling does.
+    def test_thread_discovery_includes_archived_sessions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_home = os.path.join(tmp, "codex")
+            arch = os.path.join(codex_home, "archived_sessions",
+                                "2026", "11", "27")
+            u = "aaaaaaaa-0000-0000-0000-000000000001"
+            archived = self._rollout(arch, u, "T01")
+            sel, cands = run_arm.select_thread_rollout(codex_home, u)
+            self.assertEqual(sel, archived)
+            self.assertEqual(cands, [archived])
+            extra = {"timestamp": "2026-11-27T09:00:03Z",
+                     "type": "response_item",
+                     "payload": {"type": "function_call",
+                                 "name": "exec_command", "call_id": "c2"}}
+            sess = os.path.join(codex_home, "sessions", "2026", "11",
+                                "27")
+            active = self._rollout(sess, u, "T01", extra_lines=[extra])
+            sel2, cands2 = run_arm.select_thread_rollout(codex_home, u)
+            self.assertIsNone(sel2)
+            self.assertEqual(sorted(cands2), sorted([archived, active]))
+
+    # b7f6 t2-5: a refused prepare leaves no filesystem state:
+    # pinned inputs are validated read-only BEFORE the scratch
+    # lock (and its directory) is created (PROTOCOL: prepare
+    # verifies BEFORE writing anything).
+    def test_refused_prepare_only_creates_no_scratch_state(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)  # no AGENTS.md: pinned input missing
+            scratch = os.path.join(tmp, "scratch")
+            argv = ["run_arm.py", "--scratch", scratch,
+                    "--prepare-only", "--live-codex-home", live]
+            with mock.patch.object(sys, "argv", argv):
+                with self.assertRaises(SystemExit):
+                    run_arm.main()
+            self.assertFalse(os.path.exists(scratch))
+
+    # b7f6 t2-6: the post-window drift explanation is Muse's:
+    # scan_muse walks every session.jsonl with no prefilter;
+    # Claude's mtime prefilter (scan_claude) must not be
+    # attributed to it, in PROTOCOL or README.
+    def test_drift_correction_attributes_muse_scanner_to_muse(self):
+        proto = open(os.path.join(HERE, "PROTOCOL.md")).read()
+        readme = open(os.path.join(
+            os.path.dirname(HERE), "README.md")).read()
+        self.assertIn("scan_muse", proto)
+        self.assertIn("scan_muse", readme)
+        self.assertNotIn("Muse (`scan_claude`)", proto)
+        self.assertNotIn("Claude parses post-window", readme)
+        self.assertIn("117 post-window Muse sessions", proto)
 
 
 if __name__ == "__main__":

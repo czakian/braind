@@ -328,7 +328,11 @@ if not lui:
 RESTRICTED = re.compile(
     r"(do not|don'?t|never|must not|shall not|should not|may not"
     r"|cannot|can'?t) (call|use|invoke|make|run|execute)"
-    r" (any |more |further |additional |other |anymore )*"
+    # A determiner/quantifier between verb and object changes
+    # nothing (7778 t4 F6): "Do not use a single tool." prohibits
+    # every tool call exactly like "Do not use tools."
+    r" (a single |any single |any |more |further |additional "
+    r"|other |single |one |a |an |anymore )*"
     r"(tools?|tool calls?)\b"
     # Passive register of the same prohibition (7778 t2 F7):
     # "Tools must not be used.", "Tool calls must not be made."
@@ -339,7 +343,8 @@ RESTRICTED = re.compile(
     r"|executed)\b"
     r"|no (more |further |additional )?tool(s| calls)?\b"
     r"|without (calling|using|making|running|executing)"
-    r" (any |more |further )?(tools|tool calls)\b"
+    r" (a single |any single |any |more |further |single |one "
+    r"|a |an )?(tools?|tool calls?)\b"
     r"|tool calls? (are )?(forbidden|prohibited|not allowed|disabled)"
     r"|tools? (are )?(forbidden|prohibited|not allowed|disabled)"
     r"|tool (use|usage) (is )?(forbidden|prohibited|not allowed"
@@ -365,23 +370,27 @@ RESTRICTED = re.compile(
     r"|(reply|respond|answer|output|return) just\b"
     r"|(reply|respond|answer|output|return)( with)? only\b"
     r"|only (reply|respond|answer|output)\b"
+    # TOML is a named format everywhere the gate names one
+    # (7778 t4 F6): "Reply in TOML." assigns exactly like its
+    # JSON twin — it was already a recognized generic value
+    # after a format label, and the named lists must not lag.
     r"|(reply|respond|answer|output|return|provide|give|print)( with)?"
     r" (only )?(a |an |the )?"
     r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
-    r"(json|xml|yaml|csv|structured)\b"
+    r"(json|xml|yaml|toml|csv|structured)\b"
     r"|(reply|respond|answer|output|return|provide|give|print)"
     r" (in|as) (a |an |the )?"
     r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
-    r"(json|xml|yaml|csv|structured)\b"
+    r"(json|xml|yaml|toml|csv|structured)\b"
     r"|(reply|respond|answer|output|return|provide|give|print)"
     r" (the |a |an )?(result|answer|response|output) (as|in)"
     r" (a |an |the )?"
     r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
-    r"(json|xml|yaml|csv|structured)\b"
+    r"(json|xml|yaml|toml|csv|structured)\b"
     r"|\b(output|response|result|answer|reply)? ?format ?[:=] ?"
     r"(a |an |the )?"
     r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
-    r"(json|xml|yaml|csv|structured)\b"
+    r"(json|xml|yaml|toml|csv|structured)\b"
     r"|\b(output|response|result|answer|reply)? ?format ?[:=] ?"
     r"(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
     # An explicit format LABEL takes the generic format-value
@@ -417,7 +426,7 @@ RESTRICTED = re.compile(
     r"(must be|should be|shall be|needs to be|has to be|is|be) "
     r"(only )?(a |an |the )?"
     r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
-    r"(json|xml|yaml|csv|structured)\b"
+    r"(json|xml|yaml|toml|csv|structured)\b"
     r"|\b(use|using|set|setting|choose|select) "
     r"(only )?(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+ "
     r"(as )?(the |a |an )?(output |response |result )?"
@@ -438,7 +447,7 @@ RESTRICTED = re.compile(
     r"(must be|should be|shall be|needs to be|has to be|is|be) "
     r"in (a |an |the )?"
     r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
-    r"(json|xml|yaml|csv|structured)\b"
+    r"(json|xml|yaml|toml|csv|structured)\b"
     r"|\b(media|content)[- ]type ?[:=] ?"
     r"(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
     r"|\bin (a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+ format\b"
@@ -540,33 +549,52 @@ def omit_hidden_content(text):
     is the textarea's TEXT, never the hidden span's closing tag —
     counting it once returned the invisible word and masked a
     sticky prohibition. Inside a raw-text element only its own
-    closing tag is a tag event, wherever the element sits."""
-    out, pos, skipping, raw = [], 0, [], None
-    for m in re.finditer(
-            r"<!--(?:.*?)-->|<!--.*\Z|" + _TAG_TOKEN.pattern,
-            text, re.S):
-        if raw is not None and not (
-                not m.group(0).startswith("<!--")
-                and m.group(0).startswith("</")
-                and m.group(1).lower() == raw):
-            # Raw content: not a comment, not a tag event. It
-            # drops with a surrounding hidden element or stays
-            # literal text for the next real token to carry.
-            if skipping:
-                pos = m.end()
+    closing tag is a tag event, wherever the element sits. The
+    scan is a state machine, not a token alternation, so nesting
+    precedence holds by construction (7778 t4 F4, reconciled to
+    the ledger-cited revision): a comment opener inside a
+    textarea is textarea text (its apparent body cannot swallow
+    the textarea's real close), and a textarea opener inside a
+    comment is comment text. A token alternation matched the
+    "<!--" inside a hidden textarea as a comment first and
+    consumed the textarea's closing tag as comment body."""
+    out, i, n, skipping, raw = [], 0, len(text), [], None
+    lowered = text.lower()
+
+    def emit(s):
+        if s and not skipping:
+            out.append(s)
+
+    while i < n:
+        if raw is not None:
+            needle = "</" + raw
+            pos = i
+            while True:
+                pos = lowered.find(needle, pos)
+                if pos < 0 or pos + len(needle) >= n \
+                        or lowered[pos + len(needle)] in " \t/>":
+                    break
+                pos += 1
+            if pos < 0:
+                emit(text[i:])
+                break
+            emit(text[i:pos])
+            i, raw = pos, None  # fall through: the close is a tag
+        if text.startswith("<!--", i):
+            j = text.find("-->", i + 4)
+            end = n if j < 0 else j + 3
+            emit(text[i:end])
+            i = end
             continue
-        if m.group(0).startswith("<!--"):
-            if not skipping:
-                out.append(text[pos:m.end()])
-            pos = m.end()
+        m = _TAG_TOKEN.match(text, i)
+        if not m:
+            j = text.find("<", i + 1)
+            j = n if j < 0 else j
+            emit(text[i:j])
+            i = j
             continue
         name = m.group(1).lower()
         closing = m.group(0).startswith("</")
-        if raw is not None:
-            raw = None  # the raw element's own closing tag
-        elif not closing and name in _RAW_TEXT_TAGS \
-                and not m.group(0).endswith("/>"):
-            raw = name
         if skipping:
             if name == skipping[0]:
                 if closing:
@@ -575,10 +603,7 @@ def omit_hidden_content(text):
                         out.append(m.group(0))
                 elif not m.group(0).endswith("/>"):
                     skipping.append(name)
-            pos = m.end()
-            continue
-        out.append(text[pos:m.start()])
-        if not closing and _hidden_tag(name, m.group(2)) \
+        elif not closing and _hidden_tag(name, m.group(2)) \
                 and name not in ("area", "base", "br", "col", "embed",
                                  "hr", "img", "input", "link", "meta",
                                  "param", "source", "track", "wbr") \
@@ -587,9 +612,10 @@ def omit_hidden_content(text):
             out.append(m.group(0))
         else:
             out.append(m.group(0))
-        pos = m.end()
-    if not skipping:
-        out.append(text[pos:])
+        if not closing and name in _RAW_TEXT_TAGS \
+                and not m.group(0).endswith("/>"):
+            raw = name
+        i = m.end()
     return "".join(out)
 
 
@@ -1043,6 +1069,18 @@ if any(is_restricted(t) for t in explicit):
 if explicit[-1] != lui:
     print("uncorroborated")
     sys.exit(0)
+# Prompt TEXT cannot distinguish two occurrences of the same
+# turn (7778 t4 F1): when the governing text also heads an
+# earlier explicit turn, matching lastUserInput to an
+# occurrence proves nothing about WHICH occurrence this Stop
+# serves — a completed planner response only proves a turn
+# ended, and Agy supplies no per-turn identifier the payload
+# could be pinned to. On that authorization path the gate
+# takes the no-op: a repeated governing text is
+# uncorroborated however fresh its last turn's ack looks.
+if lui in explicit[:-1]:
+    print("uncorroborated")
+    sys.exit(0)
 
 
 AMBIGUOUS_CALL = object()
@@ -1245,7 +1283,30 @@ brains_use = False
 binding = None
 binding_known = True
 pending = []  # (args, pairing_ambiguous) in call order
+
+
+def state_changing_receipt(d):
+    """True iff a DONE result body is a daemon attach/detach or
+    delete acknowledgment — a receipt that, standing unpaired,
+    reports a binding move no examined call explains."""
+    if d.get("status") != "DONE":
+        return False
+    found, _ = ack_write(d.get("content"))
+    return found or ack_deleted(d.get("content")) is not None
+
+
 for d in records:
+    # Call-bearing records are classified BEFORE any source/type
+    # dispatch (7778 t4 F2): only the observed MODEL /
+    # PLANNER_RESPONSE envelope can carry calls. Dispatching on
+    # source first once skipped a detach record whose source (or
+    # type) had been removed, then ignored its orphaned clearing
+    # receipt, preserving exactly the destination it cleared.
+    if d.get("tool_calls") not in (None, []) \
+            and not (d.get("source") == "MODEL"
+                     and d.get("type") == "PLANNER_RESPONSE"):
+        print("uncorroborated")
+        sys.exit(0)
     if (d.get("type") == "USER_INPUT"
             and d.get("source") == "USER_EXPLICIT"):
         binding = None
@@ -1282,12 +1343,26 @@ for d in records:
         if ambiguous:
             binding_known = False  # mutator result pairing unprovable
         pending.extend((p, ambiguous) for p in parsed)
-    elif d.get("type") == "GENERIC" and pending:
+    elif d.get("type") == "GENERIC":
+        if not pending:
+            # An unexplained state-changing receipt invalidates
+            # an earlier binding (7778 t4 F2): it reports a move
+            # no examined call requested, so nothing before it
+            # is provably still in force.
+            if state_changing_receipt(d):
+                binding_known = False
+            continue
         args, ambiguous = pending.pop(0)
         if args is None:
+            # A recognized unrelated call (another tool/server)
+            # explains its own receipt, whatever its shape: only
+            # a BRAINS non-mutator pairing or no pairing at all
+            # leaves a state-changing receipt unexplained.
             continue
         tool = args.get("ToolName")
         if tool not in MUTATORS:
+            if state_changing_receipt(d):
+                binding_known = False
             continue  # e.g. a one-off learn never moves the binding
         if ambiguous:
             continue  # already voided; this result cannot re-establish
@@ -1310,8 +1385,26 @@ for d in records:
         if not found or not (write is None or valid_brain(write)):
             binding_known = False
         else:
-            binding = write
-            binding_known = True  # full-state ack re-establishes
+            # Request and receipt must describe the SAME
+            # operation (7778 t4 F3): the daemon sets an
+            # explicitly requested write target or refuses the
+            # attach, then returns the committed state — so a
+            # successful receipt naming a different brain than
+            # the explicit request, malformed Arguments, or a
+            # malformed requested write confirms nothing.
+            # Trusting the receipt alone once swept into beta
+            # on an attach that asked for alpha.
+            targs = tool_arguments(args)
+            if targs is None:
+                binding_known = False
+            elif tool == "attach" and "write" in targs and (
+                    not (targs["write"] is None
+                         or valid_brain(targs["write"]))
+                    or targs["write"] != write):
+                binding_known = False
+            else:
+                binding = write
+                binding_known = True  # full-state ack re-establishes
 if any(p is not None and p.get("ToolName") in MUTATORS
        for p, _ in pending):
     binding_known = False  # unacked mutator: applicability unproven
@@ -1356,8 +1449,13 @@ def split_unquoted(text, coord_possessive=False):
     clean-looking declaration. An apostrophe between two letters is
     neither a quote opener nor a closer; an unterminated quote
     quotes the rest."""
+    # Low-opening quotations pair upward (7778 t4 F5): German
+    # „..." closes with “, ‚...' with ‘. Leaving „ unclassified
+    # once let the sentence splitter expose a declaration
+    # inside a recognizable quotation as the sole destination.
     close = {'"': '"', "“": "”", "‘": "’", "'": "'",
-             "«": "»", "»": "«", "‹": "›", "›": "‹"}
+             "«": "»", "»": "«", "‹": "›", "›": "‹",
+             "„": "“", "‚": "‘"}
     segs, cur = [], []
     want, code, quoted = None, 0, False  # code: opening backtick-run length
     i, n = 0, len(text)
@@ -2006,7 +2104,7 @@ TAG_GAP = "\x02"  # marks where a tag token stood in kept outside
 # Stripping must never make either disappear before destination
 # parsing — quote boundaries are preserved/decoded, everything
 # else about the removed or referenced text is untouched.
-QUOTE_CHARS = "'\"‘’“”«»‹›"
+QUOTE_CHARS = "'\"‘’“”«»‹›„‚"
 # Character references are decoded through the STANDARD entity
 # table (html.unescape), never an enumerated name list: the list
 # once missed &OpenCurlyDoubleQuote;/&CloseCurlyDoubleQuote;,
@@ -2681,29 +2779,6 @@ def authorized_targets(text):
         # quote character and is rejected as quoted below).
         joined = decode_quote_entities("\n".join(kept))
         targets = set()
-
-        def question_in_quoted_value(s, start):
-            """True iff some '?' at/after start sits inside a
-            quote/code span opened in s[start:] — the punctuation
-            belongs to the quoted VALUE, not to the sentence."""
-            closers = {'"': '"', "“": "”", "‘": "’",
-                       "«": "»", "‹": "›", "`": "`"}
-            want_q, k = None, start
-            while k < len(s):
-                ch = s[k]
-                if want_q is not None:
-                    if ch == "?":
-                        return True
-                    if ch == want_q:
-                        want_q = None
-                elif ch in closers:
-                    want_q = closers[ch]
-                elif ch == "'" and not (
-                        k > 0 and s[k - 1].isalnum()):
-                    want_q = "'"  # opener, not a contraction
-                k += 1
-            return False
-
         for seg, quoted in split_unquoted(joined, coord_possessive):
             # Plain declarations are plain ASCII-spaced text:
             # trimming Unicode spaces here once let a
@@ -2725,21 +2800,24 @@ def authorized_targets(text):
                 # unresolved declaration it sits in must still
                 # supersede an earlier target, exactly as its
                 # un-questioned twin does in the quoted branch
-                # below. Recognize the label first; only a '?'
-                # inside a quoted value of a label-led segment
-                # is unresolved-declaration evidence. A bare
-                # sentence '?' (a questioned declaration, a
-                # quoted example mid-question) still just skips.
-                m_label = AUTHRE.match(plain)
-                if m_label and not any(
-                        q in seg[:m_label.start(1)]
-                        for q in "'\"‘’“”«»‹›`") \
-                        and question_in_quoted_value(
-                            seg, m_label.start(1)):
+                # below. Recognize the label first: any '?' in
+                # a quote-free label-led segment — inside a
+                # quoted value or questioning the declaration —
+                # leaves it unresolved. A question opening with
+                # no such label is just a question. (7778 t4 F4:
+                # a separate single-character backtick scanner
+                # once read "``beta?``" as an empty span plus a
+                # bare '?' and preserved alpha; the ledger-cited
+                # revision needs no per-span '?' classification
+                # once the label is recognized first.)
+                m_q = AUTHRE.match(plain)
+                if m_q and not any(
+                        q in seg[:m_q.start(1)]
+                        for q in "'\"‘’“”«»‹›„‚`"):
                     return None
-                continue  # a question
+                continue
             if quoted or any(
-                    q in seg for q in "'\"‘’“”«»‹›`"):
+                    q in seg for q in "'\"‘’“”«»‹›„‚`"):
                 # Quotation scope is tracked at the declaration
                 # LABEL separately from its VALUE (7778 t2 F4): a
                 # segment that opens with an unquoted label is a
@@ -2757,7 +2835,7 @@ def authorized_targets(text):
                 m_label = AUTHRE.match(plain)
                 if m_label and not any(
                         q in seg[:m_label.start(1)]
-                        for q in "'\"‘’“”«»‹›`"):
+                        for q in "'\"‘’“”«»‹›„‚`"):
                     return None
                 continue  # a quoted/code example
             if REMOVED_CONTENT in seg:

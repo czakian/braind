@@ -2905,6 +2905,124 @@ for PROMPT in "Response format: TOML." \
   [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t3 F8 variant appended no counter: $PROMPT" $?
 done
 
+# --- 7778 turn-4 finding 1: prompt TEXT cannot distinguish two
+# occurrences of the same turn. When the governing text also
+# heads an earlier explicit turn, matching lastUserInput to an
+# occurrence proves nothing about WHICH occurrence this Stop
+# serves, so even a fresh ack in the last turn cannot be pinned
+# to the current invocation by text alone.
+TP_7778T4="$TMPH/tp-7778t4.jsonl"
+Q_T4="Check the project status."
+mktp "$TP_7778T4" "$Q_T4" attach:alpha:OK "user:$Q_T4"
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$Q_T4" "$TP_7778T4")"
+expect_allow "7778 t4 F1: identical repeated prompt, complete history, second turn unattached allows"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t4 F1 complete pair appended no counter" $?
+mktp "$TP_7778T4" "$Q_T4" attach:alpha:OK "user:$Q_T4" attach:alpha:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$Q_T4" "$TP_7778T4")"
+expect_allow "7778 t4 F1: identical repeated prompt cannot pin the governing occurrence by text"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t4 F1 repeated-prompt ack appended no counter" $?
+
+# --- 7778 turn-4 finding 2: an unclassifiable call-bearing
+# record is indeterminate before any source/type dispatch.
+# Stripping source or type from the detach planner record, or
+# dropping its calls so the clearing receipt stands orphaned,
+# must never preserve the destination the receipt cleared.
+for T4DROP in source type nocalls; do
+  python3 - "$TP_7778T2_FULL" "$TP_7778T4" "$T4DROP" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+# recs: 0 user, 1 attach call, 2 ack, 3 detach call, 4 ack, 5 done
+if sys.argv[3] == "nocalls":
+    del recs[3]["tool_calls"]
+else:
+    del recs[3][sys.argv[3]]
+open(sys.argv[2], "w").write(
+    "\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T4")"
+  expect_allow "7778 t4 F2: detach record with $T4DROP removed never preserves alpha"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t4 F2 $T4DROP case appended no counter" $?
+done
+
+# --- 7778 turn-4 finding 3: an attach that explicitly requests
+# a write target is confirmed only by a receipt agreeing with
+# that request. A contradictory (internally consistent) beta
+# receipt, or a malformed requested write, establishes nothing.
+mktp "$TP_7778T4" "$BENIGN" attach:alpha:OK
+python3 - "$TP_7778T4" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+recs[2]["content"] = recs[2]["content"].replace("alpha", "beta")
+open(sys.argv[1], "w").write(
+    "\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T4")"
+expect_allow "7778 t4 F3: receipt contradicting explicit write=alpha selects no brain"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t4 F3 contradictory receipt appended no counter" $?
+mktp "$TP_7778T4" "$BENIGN" attach:alpha:OK
+python3 - "$TP_7778T4" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+recs[1]["tool_calls"][0]["args"]["Arguments"]["write"] = 123
+open(sys.argv[1], "w").write(
+    "\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T4")"
+expect_allow "7778 t4 F3: malformed explicit write request establishes no destination"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t4 F3 malformed-write case appended no counter" $?
+
+# --- 7778 turn-4 finding 4: main reconciles to the ledger-cited
+# revision's two markup decisions. A double-backtick quoted
+# question value supersedes like its single-backtick twin, and
+# raw-text/comment nesting precedence holds by construction:
+# a comment opener inside a textarea is textarea text, a
+# textarea opener inside a comment is comment text.
+auth_allow_cnt $'Write target: alpha.\nWrite target: ``beta?`` or gamma.' "7778 t4 F4: double-backtick question value clears the earlier alpha"
+for PROMPT in 'Do <span hidden><textarea><!-- </textarea> -->draft</span>not use tools.' \
+              'Do <span hidden><!-- <textarea> -->draft</span>not use tools.' \
+              'Do <span hidden>draft<textarea><!--</textarea></span>not use tools.'; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "7778 t4 F4 raw-text/comment nesting cannot mask a restriction: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t4 F4 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "7778 t4 F4 raw-text/comment nesting cannot mask a restriction, sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t4 F4 sticky turn appended no counter: $PROMPT" $?
+done
+
+# --- 7778 turn-4 finding 5: a low-opening (German) quotation
+# is a quotation. Its interior declaration never surfaces,
+# while a genuine declaration after its closing mark stands.
+auth_allow_cnt "The note says „First. Write target: alpha. End.“" "7778 t4 F5: low-opening quotation supplies no destination"
+T7778T4F5_AFTER=$'The note says „First. End.“\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T7778T4F5_AFTER" continue "7778 t4 F5: genuine declaration after the German quotation authorizes"
+
+# --- 7778 turn-4 finding 6: direct prohibition and format
+# instructions restrict in every equivalent form. "A single
+# tool" prohibits every tool call exactly like "tools", and
+# "Reply in TOML." assigns a format exactly like its JSON twin.
+for PROMPT in "Do not use a single tool." \
+              "Reply in TOML."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "7778 t4 F6 direct instruction restricts: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t4 F6 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "7778 t4 F6 direct instruction stays sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t4 F6 sticky turn appended no counter: $PROMPT" $?
+done
+
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
 # the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442
 # while the shorter fixture name reported 299. The longest supported

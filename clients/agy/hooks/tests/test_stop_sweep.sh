@@ -27,7 +27,9 @@
 #    MODEL/GENERIC result body is ONE top-level JSON value after the
 #    Agy metadata lines (only whitespace afterward; nested details or
 #    trailing data never confirm, for attach or delete), parsed whole
-#    in any member order, never a failed/unacked request, a one-off
+#    in any member order, no duplicate top-level member and a write
+#    covered by a returned attachment (exact or prefix), never a
+#    failed/unacked request, a one-off
 #    learn brain:,
 #    a confirmed delete of the bound brain, or an ack from an
 #    earlier explicit turn, which no transcript marker can attribute
@@ -274,6 +276,41 @@ for ev in events:
                ("attach", {"brains": [name], "write": name})])
         result(True, '{"results":[]}')
         result(True, json.dumps({"attached": [name], "write": name}))
+    elif kind == "attachdupwrite":
+        # Turn-5 (bac1): duplicate consumed member — last-wins decoding
+        # would turn write:null into a binding.
+        call("attach", {"brains": [name], "write": name})
+        result(True, '{"attached": [' + json.dumps(name)
+               + '], "write": null, "write": ' + json.dumps(name) + '}')
+    elif kind == "attachdupattached":
+        call("attach", {"brains": [name], "write": name})
+        result(True, '{"attached": [], "attached": [' + json.dumps(name)
+               + '], "write": ' + json.dumps(name) + '}')
+    elif kind == "attachuncovered":
+        # Non-null write covered by no returned attachment.
+        call("attach", {"brains": [name], "write": name})
+        result(True, json.dumps({"attached": [], "write": name}))
+    elif kind == "attachother":
+        call("attach", {"brains": [name], "write": name})
+        result(True, json.dumps({"attached": ["zzzother"],
+                                  "write": name}))
+    elif kind == "attachbadattached":
+        call("attach", {"brains": [name], "write": name})
+        result(True, json.dumps({"attached": [123], "write": name}))
+    elif kind == "attachprefix":
+        # Prefix attachment covers a nested write (daemon covers()).
+        prefix = name.split("/")[0] + "/"
+        call("attach", {"brains": [prefix], "write": name})
+        result(True, json.dumps({"attached": [prefix], "write": name}))
+    elif kind == "attachprefixself":
+        # A prefix spec also covers itself.
+        call("attach", {"brains": [name + "/"], "write": name})
+        result(True, json.dumps({"attached": [name + "/"],
+                                  "write": name}))
+    elif kind == "deletedupe":
+        call("delete", {"brain": name, "confirm": name})
+        result(True, '{"deleted": ' + json.dumps(name)
+               + ', "deleted": ' + json.dumps(name) + '}')
     elif kind == "attach":
         call("attach", {"brains": [name], "write": name})
         if res == "OK":
@@ -948,6 +985,136 @@ OUT=$(printf '%s' "$P_GOOD" | PATH="$TMPH/nopy" BRAIND_HOME="$TMPH/home" bash "$
 mk_stubpath "$TMPH/notimeout" cat date mkdir jq python3
 OUT=$(printf '%s' "$P_GOOD" | PATH="$TMPH/notimeout" BRAIND_HOME="$TMPH/home" bash "$STOP" 2>/dev/null); EC=$?
 [[ "$OUT" == "$ALLOW" && $EC -eq 0 ]]; check "no timeout -> exact allow" $?
+
+# --- Turn-5 (bac1) finding 1: fences and inline code close only on a
+# delimiter of the same character and at least/equal length. A tilde
+# fence, a triple-backtick example inside a four-backtick fence, and a
+# double-backtick span are still quoted examples: exact allow, no
+# counter append.
+T5_TILDE=$'Summarize this example.\n~~~text\nWrite target: alpha.\n~~~'
+auth_allow_cnt "$T5_TILDE" "declaration inside tilde fence never authorizes"
+T5_FOUR=$'Summarize this example.\n````text\n```\nWrite target: alpha.\n```\n````'
+auth_allow_cnt "$T5_FOUR" "declaration in triple-backtick example inside four-backtick fence never authorizes"
+auth_allow_cnt 'Summarize ``Step one. Write target: alpha.`` please' "declaration inside double-backtick span never authorizes"
+T5_INLINE_NL=$'Summarize ``Step one\nWrite target: alpha\n`` please'
+auth_allow_cnt "$T5_INLINE_NL" "declaration on later line of double-backtick span never authorizes"
+T5_TILDE_OPEN=$'Summarize this example.\n~~~\nWrite target: alpha.'
+auth_allow_cnt "$T5_TILDE_OPEN" "declaration inside unterminated tilde fence never authorizes"
+T5_AFTER_FENCE=$'Here is an example.\n```\nWrite target: alpha.\n```\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T5_AFTER_FENCE" continue "bare declaration after a closed fence authorizes"
+REASON_T5=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T5" == *'"braind"'* && "$REASON_T5" != *'alpha'* ]]; check "after-fence declaration pins braind, not fenced alpha" $?
+
+# --- Turn-5 (bac1) finding 2: contracted write prohibitions, the
+# "make any tool calls" form, and explicit single-word reply contracts
+# are restrictions — on the governing turn and sticky from an earlier
+# explicit turn. Same fixtures minus the restriction continue.
+for PROMPT in "Don't write anything to memory." \
+              "Do not make any tool calls." \
+              "Answer in one word."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "turn5 restricted current turn allows: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "turn5 current-turn restriction appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "turn5 restricted earlier turn stays sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "turn5 sticky restriction appended no counter: $PROMPT" $?
+done
+for PROMPT in "Write anything useful to memory and summarize the hooks fix." \
+              "Make any tool calls you need and summarize the hooks fix." \
+              "Answer in a few words and summarize the hooks fix."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:braind:OK
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_continue "turn5 fixture minus restriction continues: ${PROMPT:0:34}..."
+done
+
+# --- Turn-5 (bac1) finding 3: a contradictory ack never establishes a
+# binding — duplicate consumed members, a write no returned attachment
+# covers, or a malformed attached list. Prefix coverage (the daemon's
+# covers(): exact, or prefix covering itself and nested names) and a
+# later whole ack still establish one.
+for EV in attachdupwrite:alpha attachdupattached:alpha \
+          attachuncovered:alpha attachother:alpha \
+          attachbadattached:alpha; do
+  mktp "$TP_T3" "$BENIGN" "$EV"
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+  expect_allow "turn5 contradictory ack never establishes binding: $EV"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "contradictory ack appended no counter: $EV" $?
+done
+mktp "$TP_T3" "$BENIGN" attachprefix:plan/braind-hooks
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "prefix attachment covering nested write establishes binding"
+REASON_T5=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T5" == *'"plan/braind-hooks"'* ]]; check "prefix-covered ack pins nested write" $?
+mktp "$TP_T3" "$BENIGN" attachprefixself:plan
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "prefix attachment covering itself establishes binding"
+mktp "$TP_T3" "$BENIGN" attach:alpha:OK deletedupe:beta
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_allow "duplicate deleted member is unprovable and voids the binding"
+mktp "$TP_T3" "$BENIGN" attachdupwrite:alpha attach:beta:OK
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_T3")"
+expect_continue "later whole ack re-establishes after duplicate-member pseudo-ack"
+REASON_T5=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T5" == *'"beta"'* ]]; check "re-established binding pins beta after duplicate pseudo-ack" $?
+
+# --- Turn-5 (bac1) finding 4: an unavailable TOML parser (tomllib
+# import shadowed to raise) is not a successfully parsed nameless
+# marker. Distinct workspace markers that cannot be compared allow;
+# one marker alone needs no comparison and still scopes in.
+NOTOML="$TMPH/notoml"; mkdir -p "$NOTOML"
+printf 'raise ImportError("blocked for test")\n' > "$NOTOML/tomllib.py"
+t5_pair_blocked(){ # name, tomlA, tomlB, authorized, expect, label
+  local a="$TMPH/t5p-$1-a" b="$TMPH/t5p-$1-b"
+  mkdir -p "$a/.braind" "$b/.braind"
+  printf '%s\n' "$2" > "$a/.braind/brain.toml"
+  printf '%s\n' "$3" > "$b/.braind/brain.toml"
+  local p="Write target: $4. fix the hooks and note the gotcha"
+  local t="$TMPH/tp-t5p-$1.jsonl"; mktp "$t" "$p"
+  local saved="${PYTHONPATH-}"; export PYTHONPATH="$NOTOML${saved:+:$saved}"
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$p" --arg tp "$t" --arg a "$a" --arg b "$b" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$a,$b]}')")"
+  if [[ -n "$saved" ]]; then export PYTHONPATH="$saved"; else unset PYTHONPATH; fi
+  if [[ "$5" == continue ]]; then expect_continue "$6"; else expect_allow "$6"; fi
+  if [[ "$5" == allow ]]; then
+    [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "parser-blocked pair appended no counter: $6" $?
+  fi
+}
+t5_pair_blocked distinct 'name = "braind"' 'name = "plan--braind-hooks"' alpha allow "parser unavailable: braind vs plan/braind-hooks markers cannot be compared"
+t5_pair_blocked samename 'brain = "alpha"' 'brain = "alpha"' alpha allow "parser unavailable: even identical marker names cannot be proven equal"
+T5_ONE="$TMPH/t5-one"; mkdir -p "$T5_ONE/.braind"
+printf 'name = "braind"\n' > "$T5_ONE/.braind/brain.toml"
+T5_ONE_P="Write target: braind. fix the hooks and note the gotcha"
+TP_T5ONE="$TMPH/tp-t5one.jsonl"; mktp "$TP_T5ONE" "$T5_ONE_P"
+SAVED_PP="${PYTHONPATH-}"; export PYTHONPATH="$NOTOML${SAVED_PP:+:$SAVED_PP}"
+run_hook "$(pay_in "$T5_ONE" "$T5_ONE_P" "$TP_T5ONE")"
+if [[ -n "$SAVED_PP" ]]; then export PYTHONPATH="$SAVED_PP"; else unset PYTHONPATH; fi
+expect_continue "parser unavailable with a single marker still scopes in (no comparison needed)"
+
+# --- Turn-5 (bac1) finding 5: shell extraction must not strip a
+# trailing newline the payload actually carries. A newline-suffixed
+# transcriptPath names a different (missing) file even when the
+# unsuffixed file is readable, and a newline-only error is non-empty.
+T5_TPNL="$TP_ACK"$'\n'
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$T5_TPNL")"
+expect_allow "newline-suffixed transcriptPath (missing file) exact allow"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "newline-suffixed transcriptPath appended no counter" $?
+T5_ERRNL=$'\n'
+P_T5ERR=$(PAY "$(jq -n --arg cwd "$BRAINCWD" --arg lui "$BENIGN" --arg tp "$TP_ACK" --arg e "$T5_ERRNL" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,error:$e,workspacePaths:[$cwd]}')")
+CNT_BEFORE=$(cnt_lines)
+run_hook "$P_T5ERR"
+expect_allow "newline-only error is non-empty: exact allow"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "newline-only error appended no counter" $?
+P_T5ERRBAD=$(PAY "$(jq -n --arg cwd "$BRAINCWD" --arg lui "$BENIGN" --arg tp "$TP_ACK" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,error:"bad",workspacePaths:[$cwd]}')")
+run_hook "$P_T5ERRBAD"
+expect_allow "error bad on otherwise eligible fixture exact allow"
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_ACK")"
+expect_continue "eligible control for newline-extraction cases continues"
 
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
 # the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442

@@ -2525,6 +2525,173 @@ for PROMPT in "Do <span style='display: n&#111;ne'>draft</span>not use tools." \
   [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 F7 variant appended no counter: $PROMPT" $?
 done
 
+# --- 7778 turn-2 finding 1: a transcript gap is indeterminate.
+# Attach alpha (steps 1-2) then detach it (3-4) allows; omitting
+# the detach pair while preserving the surviving indices (0,1,2,5)
+# leaves an unexplained gap over the binding interval and must
+# never revive the detached destination.
+TP_7778T2_FULL="$TMPH/tp-7778t2-full.jsonl"
+TP_7778T2_GAP="$TMPH/tp-7778t2-gap.jsonl"
+mktp "$TP_7778T2_FULL" "$BENIGN" attach:alpha:OK detach:alpha:OK
+python3 - "$TP_7778T2_FULL" "$TP_7778T2_GAP" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+# recs: 0 user, 1 attach call, 2 ack, 3 detach call, 4 ack, 5 done
+gapped = [recs[i] for i in (0, 1, 2, 5)]
+open(sys.argv[2], "w").write("\n".join(json.dumps(r) for r in gapped) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T2_FULL")"
+expect_allow "7778 t2 F1: complete attach-then-detach history allows"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t2 F1 complete-history case appended no counter" $?
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T2_GAP")"
+expect_allow "7778 t2 F1: gapped transcript never revives the detached alpha"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t2 F1 gapped case appended no counter" $?
+
+# --- 7778 turn-2 finding 2: a word-break tag never terminates a
+# destination token. "team.<wbr>alpha." renders as the one invalid
+# token "team.alpha." — a tag sentinel alone is not a sentence
+# boundary, so the valid prefix "team" never authorizes. A real
+# space after the period still ends the sentence.
+auth_allow_cnt "Write target: team.<wbr>alpha. fix the hooks and note the gotcha" "7778 t2 F2: <wbr> after the period cannot split team.alpha into a valid team"
+auth_allow_cnt "Write target: team.<wbr><wbr>alpha. fix the hooks and note the gotcha" "7778 t2 F2: stacked <wbr> tags cannot split team.alpha into a valid team"
+auth_case "Write target: team.<wbr> fix the hooks and note the gotcha" continue "7778 t2 F2: period plus a real space still ends the declaration sentence"
+
+# --- 7778 turn-2 finding 3: emphasizing the word AFTER a
+# possessive does not unquote it. The possessive lookahead reads
+# the visible following word through emphasis markers, exactly as
+# it reads the visible preceding letter.
+auth_allow_cnt "The note reads ‘The users’ *guide*. Write target: project-docs. End of example.’" "7778 t2 F3: emphasized word after the possessive does not end the quotation"
+auth_allow_cnt "The note reads ‘The users’ **guide**. Write target: project-docs. End of example.’" "7778 t2 F3: bold word after the possessive does not end the quotation"
+auth_allow_cnt "The note reads ‘The users’ _guide_. Write target: project-docs. End of example.’" "7778 t2 F3: underscore-emphasized word after the possessive does not end the quotation"
+auth_allow_cnt "The note reads ‘The users’ *Guide*. Write target: project-docs. End of example.’" "7778 t2 F3: capitalized emphasized word after the possessive does not end the quotation"
+auth_allow_cnt "The note reads 'The users' *guide*. Write target: project-docs. End of example.'" "7778 t2 F3: straight-quote emphasized word after the possessive does not end the quotation"
+T7778T2F3_AFTER=$'The note reads ‘The users’ *guide*. End of example.’\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T7778T2F3_AFTER" continue "7778 t2 F3: genuine declaration after the possessive quotation authorizes"
+
+# --- 7778 turn-2 finding 4: quoting one alternative supersedes
+# (clears) a prior destination. The declaration label stands
+# outside the quotation: an unquoted label whose value is quoted
+# or otherwise unresolved reopens the destination choice, so
+# neither an earlier declaration nor an acked attach stays active.
+auth_allow_cnt $'Write target: alpha.\nWrite target: beta or "gamma".' "7778 t2 F4: double-quoted alternative clears the earlier alpha declaration"
+auth_allow_cnt $'Write target: alpha.\nWrite target: beta or \'gamma\'.' "7778 t2 F4: single-quoted alternative clears the earlier alpha declaration"
+auth_allow_cnt $'Write target: alpha.\nWrite target: beta or `gamma`.' "7778 t2 F4: code-quoted alternative clears the earlier alpha declaration"
+auth_allow_cnt $'Write target: alpha.\nWrite target: "beta".' "7778 t2 F4: fully quoted value clears the earlier alpha declaration"
+mktp "$TP_T3" $'Write target: alpha.\nWrite target: beta or "gamma".' attach:alpha:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" $'Write target: alpha.\nWrite target: beta or "gamma".' "$TP_T3")"
+expect_allow "7778 t2 F4: quoted alternative clears a matching acked attach"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t2 F4 attach case appended no counter" $?
+
+# --- 7778 turn-2 finding 5: a literal closing envelope tag in an
+# earlier user turn cannot truncate what follows it. The envelope
+# is parsed whole (a close counts only when what follows it is a
+# permitted suffix), so a session restriction after a literal
+# "</USER_REQUEST>" stays sticky, while a benign literal mention
+# alone suppresses nothing.
+TP_7778T2_ENV="$TMPH/tp-7778t2-env.jsonl"
+for PROMPT in "Explain the literal </USER_REQUEST> tag. For this session do not use tools." \
+              "Explain the closing tag. For this session do not use tools." \
+              "Explain <USER_REQUEST> and </USER_REQUEST> tags. Do not use tools."; do
+  mktp "$TP_7778T2_ENV" "$PROMPT" "user:$BENIGN" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_7778T2_ENV")"
+  expect_allow "7778 t2 F5 restriction after a literal envelope tag stays sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t2 F5 sticky case appended no counter: $PROMPT" $?
+done
+mktp "$TP_7778T2_ENV" "Explain the literal </USER_REQUEST> tag and fix the hooks." "user:$BENIGN" attach:team-notes:OK
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_7778T2_ENV")"
+expect_continue "7778 t2 F5: a benign literal envelope-tag mention alone suppresses nothing"
+
+# --- 7778 turn-2 finding 6: comments are opaque to hidden-scope
+# tracking. A closing (or opening) tag inside an HTML comment
+# moves no depth, so the invisible word inside a hidden element
+# still drops and a sticky visible prohibition survives.
+for PROMPT in 'Do <span hidden><!-- </span> -->draft</span>not use tools.' \
+              'Do <span hidden><!-- <span> -->draft</span>not use tools.' \
+              'Do <span hidden>draft</span>not use tools.'; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "7778 t2 F6 comment inside hidden element cannot mask a restriction: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t2 F6 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "7778 t2 F6 comment inside hidden element cannot mask a restriction, sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t2 F6 sticky turn appended no counter: $PROMPT" $?
+done
+mktp "$TP_RESTR" 'Fix <span hidden><!-- </span> -->draft</span>the hooks and note the gotcha.' "user:$BENIGN" attach:team-notes:OK
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+expect_continue "7778 t2 F6: a commented tag inside a hidden element fabricates no restriction"
+
+# --- 7778 turn-2 finding 7: explicit named-format assignments
+# and passive/active no-tools instructions gate in every
+# register, current-turn and sticky, exactly like their
+# media-type and imperative counterparts.
+for PROMPT in "Use JSON as the output format." \
+              "Tools must not be used." \
+              "Use YAML as the response format." \
+              "Set the output format to JSON." \
+              "Tool calls must not be made." \
+              "You must not use tools."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "7778 t2 F7 named-format/no-tools instruction restricts: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t2 F7 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "7778 t2 F7 named-format/no-tools instruction stays sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t2 F7 sticky turn appended no counter: $PROMPT" $?
+done
+
+# --- 7778 turn-2 variant probes: the same seven classes in the
+# neighbouring shapes a closing review reaches next.
+TP_7778T2_SHIFT="$TMPH/tp-7778t2-shift.jsonl"
+python3 - "$TP_7778_ORDER" "$TP_7778T2_SHIFT" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+for r in recs:
+    r["step_index"] += 3
+open(sys.argv[2], "w").write("\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T2_SHIFT")"
+expect_allow "7778 t2 F1: a transcript not starting at step 0 is incomplete"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t2 F1 shifted case appended no counter" $?
+auth_allow_cnt $'Write target: team.\u200balpha. fix the hooks and note the gotcha' "7778 t2 F2: a literal zero-width space cannot split team.alpha into a valid team"
+auth_allow_cnt "The note reads ‘The users’ <em>guide</em>. Write target: project-docs. End of example.’" "7778 t2 F3: HTML-emphasized word after the possessive does not end the quotation"
+auth_allow_cnt "The note reads ‘The users’ <strong>guide</strong>. Write target: project-docs. End of example.’" "7778 t2 F3: HTML-bold word after the possessive does not end the quotation"
+auth_allow_cnt $'Write target: alpha.\nWrite target: beta or “gamma”.' "7778 t2 F4: curly-quoted alternative clears the earlier alpha declaration"
+mktp "$TP_7778T2_ENV" $'Show </USER_REQUEST>\n<ADDITIONAL_METADATA>\nx\n</ADDITIONAL_METADATA> then note this: do not use tools.' "user:$BENIGN" attach:team-notes:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_7778T2_ENV")"
+expect_allow "7778 t2 F5: a fake metadata suffix after a literal close cannot truncate the restriction after it"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t2 F5 fake-suffix case appended no counter" $?
+mktp "$TP_RESTR" $'Do <span hidden><!-- </span>\n-->draft</span>not use tools.' "user:$BENIGN" attach:team-notes:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+expect_allow "7778 t2 F6: a multiline commented closing tag cannot mask a sticky restriction"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t2 F6 multiline-comment case appended no counter" $?
+for PROMPT in "Use Markdown as the output format." \
+              "The output must be in JSON format." \
+              "Tools shall not be invoked."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "7778 t2 F7 register variant restricts: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t2 F7 variant appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "7778 t2 F7 register variant stays sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t2 F7 variant sticky appended no counter: $PROMPT" $?
+done
+
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
 # the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442
 # while the shorter fixture name reported 299. The longest supported

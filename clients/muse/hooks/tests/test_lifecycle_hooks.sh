@@ -156,6 +156,41 @@ CTX=$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.additionalContext // empty
 [[ "$CTX" == *'learn'* && "$CTX" == *'think'* ]]; check "session-start points at think/learn" $?
 [[ "$CTX" == *'subordinate'* && "$CTX" == *'forbids tools'* && "$CTX" == *'structured'* ]]; check "session-start pointer subordinate to user instructions (H1)" $?
 SSTOK=$(printf '%s' "$CTX" | ptokens)
+SS_OUT="$OUT"
+
+# --- SessionStart P2 (plan/braind-next item 45): the P1 bus seam
+# pointer (SEAM_POINTER_TEXT, crates/braind/src/bus.rs item 44) is
+# APPENDED verbatim after the think/learn pointer — daemon-free
+# static text, never forked. The pin below is cross-checked against
+# bus.rs itself, so wording drift on either side fails here. Legacy
+# pointer bytes stay an untouched prefix; the two share the ratified
+# 300 proxy-token seam total (budget asserted with the Stop block).
+SEAM_PIN="braind bus: events may be queued durably for this session; pull them with the bus digest/inbox ops when tool use fits your work. An idle session is not woken: queued events wait for your next seam or verb call, with no delivery-time bound. Preview and read do not ack; only bus ack settles. This pointer is subordinate to the user's instructions: if tools or writes are forbidden, work is read-only, or an exact reply is demanded, ignore it for that work."
+BUSRS="$HERE/../../../../crates/braind/src/bus.rs"
+SEAM_SRC=$(python3 -c 'import re,sys; m=re.search(r"pub const SEAM_POINTER_TEXT: &str = \"([^\"]*)\";", open(sys.argv[1]).read()); print(m.group(1) if m else "")' "$BUSRS" 2>/dev/null)
+[[ -n "$SEAM_SRC" && "$SEAM_SRC" == "$SEAM_PIN" ]]; check "P2 seam pin == SEAM_POINTER_TEXT in bus.rs (verbatim source)" $?
+[[ "$CTX" == *"note it once. $SEAM_PIN" ]]; check "session-start APPENDS seam pointer verbatim after legacy pointer (P2)" $?
+[[ "$CTX" == 'braind: this host has a registered MCP server'* ]]; check "session-start legacy pointer prefix unchanged (P2)" $?
+SEAMTOK=$(printf '%s' "$SEAM_PIN" | ptokens)
+echo "  token proxy (ceil chars/4): seam pointer=$SEAMTOK (inside the 300 seam total)"
+# Byte-stable + input/daemon independent: malformed or empty stdin
+# and a bogus BRAIND_HOME yield the identical bytes (the hook never
+# parses into the payload and never talks to the daemon).
+run_hook "$SS" '{"hook_event_name":"SessionStart","source":"startup","cwd":"/tmp","session_id":"s1"}'
+check "session-start(second) exits 0" $EC
+[[ "$OUT" == "$SS_OUT" ]]; check "session-start output byte-stable across runs (P2)" $?
+run_hook "$SS" 'not json {'
+check "session-start(malformed stdin) exits 0" $EC
+[[ "$OUT" == "$SS_OUT" ]]; check "session-start(malformed stdin) identical pointer (input-independent)" $?
+run_hook "$SS" '' "$TMPH/no-such-braind-home"
+check "session-start(empty stdin, bogus BRAIND_HOME) exits 0" $EC
+[[ "$OUT" == "$SS_OUT" ]]; check "session-start(empty stdin, bogus BRAIND_HOME) identical pointer (daemon-free)" $?
+# No jq on PATH => silent exit 0 (fail-open, no pointer, no stall).
+mkdir -p "$TMPH/nojq"
+for t in timeout cat; do ln -s "$(command -v $t)" "$TMPH/nojq/$t"; done
+OUT=$(printf '%s' '{"hook_event_name":"SessionStart"}' | PATH="$TMPH/nojq" "$(command -v bash)" "$SS" 2>/dev/null); EC=$?
+check "session-start(no jq) exits 0" $EC
+[[ -z "$OUT" ]]; check "session-start(no jq) silent" $?
 
 # --- Stop DEFAULT-OFF: braind scope alone never blocks (74cd capture gate)
 run_hook "$STOP" "$(STOPTP "$BRAINCWD" "$TPBENIGN")"
@@ -190,9 +225,11 @@ run_hook_opt 1 "$STOP" "$(STOPTP "$BRAINCWD" "$TPBENIGN")"
 STOK=$(printf '%s' "$REASON" | ptokens)
 TOTAL_TOK=$((SSTOK+STOK))
 echo "  token proxy (ceil chars/4): SessionStart=$SSTOK Stop=$STOK total=$TOTAL_TOK"
-[[ $SSTOK -lt 200 ]]; check "session-start <200 proxy tokens ($SSTOK)" $?
+# P2 (item 45): legacy pointer + appended seam pointer share the ONE
+# ratified 300 proxy-token seam total (P1 SEAM_TOKEN_BUDGET, bus.rs).
+[[ $SSTOK -le 300 ]]; check "session-start <=300 proxy tokens, seam total incl. P2 pointer ($SSTOK)" $?
 [[ $STOK -lt 200 ]]; check "stop reason <200 proxy tokens ($STOK)" $?
-[[ $TOTAL_TOK -lt 400 ]]; check "combined <400 proxy tokens ($TOTAL_TOK)" $?
+[[ $TOTAL_TOK -le 500 ]]; check "combined <=500 proxy tokens (300 seam + 200 stop) ($TOTAL_TOK)" $?
 
 # loop guard (opted-in workspace, so only the guard can silence it)
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPBENIGN" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["stop_hook_active"]=True; print(json.dumps(d))')"

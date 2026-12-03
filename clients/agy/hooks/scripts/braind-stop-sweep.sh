@@ -321,6 +321,11 @@ RESTRICTED = re.compile(
     r"(a |an |the )?"
     r"(valid |well[- ]formed |parseable |strict |pure |raw |proper )?"
     r"(json|xml|yaml|csv|structured)\b"
+    r"|\b(output|response|result|answer|reply)? ?format ?[:=] ?"
+    r"(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
+    r"|(reply|respond|answer|output|return|provide|give|print)"
+    r"( with| in| as)? (only )?(a |an |the )?"
+    r"[a-z][a-z0-9.+-]*/(json|xml|yaml|csv)\b"
     r"|(do not|don'?t|never) (make|perform)"
     r" (any |more |further |additional |other )*"
     r"(writes?|changes?|modifications?)\b"
@@ -395,6 +400,14 @@ def restriction_text(text, visible=False, spaced=False):
             r"</?[A-Za-z][A-Za-z0-9-]*"
             r"(?:\s(?:[^>\"']|\"[^\"]*\"|'[^']*')*)?/?>"
             r"|<[!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>", gap, text)
+        # Character references render to the characters the
+        # typography folding below already handles in literal
+        # form ("&nbsp;" is the non-breaking space, "&rsquo;"
+        # the curly apostrophe): decoding them only after real
+        # markup is stripped keeps "&lt;" text, never a tag
+        # (4484 t6 F4).
+        import html as _html_refs
+        text = _html_refs.unescape(text)
         text = text.translate({ord(c): None for c in "*`~"})
         text = re.sub(r"(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])", "", text)
     text = text.translate({
@@ -996,21 +1009,38 @@ def split_unquoted(text):
                 # just as ambiguous: a plural possessive ("the
                 # users’ guide") has exactly that shape, and reading
                 # it as the closer once exposed the declaration
-                # after it (4484 t5 F3). Such a candidate closes
-                # only when no later candidate exists to close the
-                # span; an s-final word followed by a lowercase word
-                # is possessive syntax and never closes. A closer
-                # after sentence punctuation ("...quotation.’") is
-                # unambiguous and always closes.
+                # after it (4484 t5 F3). Boundaries resolve
+                # LOCALLY: a non-s-final candidate is not a
+                # possessive form and closes here — letting any
+                # LATER apostrophe anywhere keep it open combined
+                # two independent quotations ('old' / 'new',
+                # 'Draft' / 'Preview. ...'), hiding a genuine
+                # declaration after them and exposing one inside
+                # the second (4484 t6 F2). Only the genuinely
+                # possessive shape stays open: s-final before a
+                # following noun word (lowercase and not a
+                # function word — "values' and" closes — or a
+                # capitalized word while a later candidate can
+                # still close the span). A closer after sentence
+                # punctuation ("...quotation.’") is unambiguous
+                # and always closes.
                 apostrophe = False
                 if want in ("'", "’") and 0 < i \
                         and text[i - 1].isalnum():
                     if i + 1 < n and text[i + 1].isalnum():
                         apostrophe = True
-                    else:
+                    elif text[i - 1] in "sS":
                         nxt = text[i + 1:].lstrip(" \t\r\n")
-                        if (text[i - 1] in "sS" and nxt[:1].islower()) \
-                                or want in text[i + 1:]:
+                        word = nxt.split(None, 1)[0] if nxt else ""
+                        word = word.strip(".,;:!?()[]").lower()
+                        function = word in {
+                            "and", "or", "but", "then", "than",
+                            "is", "are", "was", "were", "be", "to",
+                            "of", "in", "on", "at", "for", "with",
+                            "as", "by", "from", "that", "this", "it"}
+                        if (nxt[:1].islower() and not function) \
+                                or (nxt[:1].isupper()
+                                    and want in text[i + 1:]):
                             apostrophe = True
                 if not apostrophe:
                     want = None
@@ -1025,8 +1055,11 @@ def split_unquoted(text):
             i = j
             continue
         elif ch in close:
-            if ch == "'" and 0 < i < n - 1 \
-                    and text[i - 1].isalnum() and text[i + 1].isalnum():
+            if ch == "'" and 0 < i and text[i - 1].isalnum():
+                # Word-attached: a contraction or possessive
+                # ("users' guide"), never an opening quote —
+                # opening a span here once quoted every line
+                # after a bare possessive (4484 t6 F2).
                 quoted = True  # apostrophe: no span, still not bare
             else:
                 want, quoted = close[ch], True
@@ -1452,6 +1485,11 @@ def inline_apply(events, stack):
     return stray
 
 
+REMOVED_CONTENT = "\x01"  # marks dropped element content in
+# kept outside text (4484 t6 F1): a candidate sentence carrying
+# it was assembled around removed words and can never authorize
+
+
 def inline_outside_text(line, state, stack, span):
     """(outside, stray, saw_markup): the prose of this line that is
     OUTSIDE every inline HTML element, tokenizing tags exactly as
@@ -1465,8 +1503,17 @@ def inline_outside_text(line, state, stack, span):
     mark opened before the element (exposing the quoted
     declaration on the next line) — 4484 t5 F1. Only element
     CONTENT is example material and drops; tags themselves leave
-    one space, so words the markup separated stay separated."""
+    one space, so words the markup separated stay separated.
+    Dropped content leaves REMOVED_CONTENT instead: joining the
+    fragments around it once turned a negated candidate
+    ("<strong>not</strong>" between the label and the name) and
+    an unresolved "<em>or team-notes</em>" choice into a plain
+    authorization the rendered text never made (4484 t6 F1)."""
     out, i, n = [], 0, len(line)
+
+    def note_drop():
+        if not out or out[-1] != REMOVED_CONTENT:
+            out.append(REMOVED_CONTENT)
     stray = False
     lowered = None
     saw = bool(stack) or state["tag"] is not None \
@@ -1475,7 +1522,9 @@ def inline_outside_text(line, state, stack, span):
         if state["comment"]:
             j = line.find("-->", i)
             if j < 0:
+                note_drop()
                 break
+            note_drop()
             state["comment"], i = False, j + 3
             continue
         if state["raw"] is not None:
@@ -1490,7 +1539,10 @@ def inline_outside_text(line, state, stack, span):
                     break
                 pos += 1
             if pos < 0:
+                note_drop()
                 break
+            if pos > i:
+                note_drop()
             state["raw"], i = None, pos
             continue
         if state["tag"] is not None:
@@ -1519,17 +1571,23 @@ def inline_outside_text(line, state, stack, span):
                     j += 1
                 if not stack:
                     out.append(line[i:j])
+                else:
+                    note_drop()
                 if j - i == span["run"]:
                     span["run"] = 0
                 i = j
             else:
                 if not stack:
                     out.append(line[i])
+                else:
+                    note_drop()
                 i += 1
             continue
         if line[i] == "\\" and i + 1 < n and line[i + 1] in "`<":
             if not stack:
                 out.append(line[i:i + 2])
+            else:
+                note_drop()
             i += 2
             continue
         if line[i] == "`":
@@ -1539,6 +1597,8 @@ def inline_outside_text(line, state, stack, span):
             span["run"] = j - i
             if not stack:
                 out.append(line[i:j])
+            else:
+                note_drop()
             i = j
             continue
         if line.startswith("<!--", i):
@@ -1557,6 +1617,8 @@ def inline_outside_text(line, state, stack, span):
                 if k < n and line[k] not in " \t/>":
                     if not stack:
                         out.append(line[i])
+                    else:
+                        note_drop()
                     i += 1  # "<https:..>", "<b)" — literal
                     continue
                 state["tag"] = {"name": line[j:k].lower(),
@@ -1569,7 +1631,16 @@ def inline_outside_text(line, state, stack, span):
                 continue
         if not stack:
             out.append(line[i])
+        else:
+            note_drop()
         i += 1
+    if stack or state["tag"] is not None or state["comment"] \
+            or state["raw"] is not None:
+        # The line ends inside an element (or unfinished
+        # markup): its trailing sentence continues into removed
+        # content on later lines, so it intersects the removal
+        # even when no content dropped on THIS line yet.
+        note_drop()
     return "".join(out), stray, saw
 
 
@@ -1651,6 +1722,8 @@ def authorized_targets(text):
     # Markdown resumes inside it at any blank line
     html_fence = None  # Markdown fence open inside the element
     html_span = {"run": 0}  # code span open inside the element
+    html_para = False  # a Markdown paragraph is open inside the
+    # element: indented lines continue it, they are not code
 
     def scoped_open(line):
         """(state, stack, pending) for an established block's
@@ -1707,6 +1780,7 @@ def authorized_targets(text):
                 if md_blank(line):
                     if not html_raw:
                         html_md = True
+                    html_para = False
                     html_span["run"] = 0
                     continue
                 scan = line
@@ -1714,12 +1788,23 @@ def authorized_targets(text):
                         and html_state["raw"] is None \
                         and not html_state["comment"] \
                         and html_state["tag"] is None:
+                    if indent_columns(line) >= 4 and not html_para \
+                            and not html_span["run"]:
+                        # Indented code block (no paragraph open):
+                        # its tag-shaped lines are literal text,
+                        # exactly as in a fence — consuming them
+                        # once ended a hidden element at a coded
+                        # "</div>" example (4484 t6 F3).
+                        continue
                     run = fence_run(line)
                     if run is not None:
                         html_fence = (run[0], run[1], run[5])
+                        html_para = False
                         continue
                     scan = strip_code_spans(line, html_span)
                 events = html_tag_events(scan, html_state)
+                if html_md:
+                    html_para = leaves_para_open(line)
                 inline_apply(events, html_stack)
                 if events:
                     # The first token completed after a split
@@ -1731,9 +1816,30 @@ def authorized_targets(text):
                     html, html_state = None, None
                     html_md = html_raw = False
                     html_fence, html_span["run"] = None, 0
-            elif not html and md_blank(line):
-                html = None
-                kept.append(line)  # blank separator ends the block
+            elif not html:
+                if md_blank(line):
+                    html = None
+                    kept.append(line)  # blank ends the block
+                else:
+                    # A scopeless raw block runs to its blank
+                    # line, but an element OPENED on a later
+                    # line of the block ("<div hidden>" after a
+                    # closed "<h2>Example</h2>") scopes from
+                    # there — skipping such lines untracked once
+                    # exposed the hidden declaration after the
+                    # blank line (4484 t6 F3).
+                    events = html_tag_events(line, html_state)
+                    inline_apply(events, html_stack)
+                    pending = html_state["tag"] is not None \
+                        and html_state["tag"]["name"] \
+                        and not html_state["tag"]["closing"]
+                    if html_stack or pending:
+                        html, html_pending = "scoped", pending
+                        html_md, html_para = False, False
+                        html_raw = any(
+                            t in ("pre", "script", "style",
+                                  "textarea") for t in html_stack)
+                        html_fence, html_span["run"] = None, 0
             continue
         if inline_stack or inline_state["tag"] is not None \
                 or inline_state["comment"] \
@@ -1803,7 +1909,7 @@ def authorized_targets(text):
                 html_pending, html_raw, html_md = pending, False, False
                 html_fence, html_span["run"] = None, 0
             else:
-                html, html_stack, html_state = "", [], None
+                html, html_stack, html_state = "", [], state
             quote_para = False  # established HTML block
             continue
         if md_blank(line):
@@ -1859,6 +1965,18 @@ def authorized_targets(text):
         if not seg or quoted or "?" in seg or any(
                 q in seg for q in "'\"‘’“”«»‹›`"):
             continue  # a question or quoted/code example, never a declaration
+        if REMOVED_CONTENT in seg:
+            # The candidate sentence is not intact in the
+            # original text: removed element content sits inside
+            # it, so its rendered meaning (a negation, an
+            # unresolved choice) cannot be established from the
+            # outside fragments. Indeterminate before any attach
+            # binding is considered — never a declaration joined
+            # around the gap, never a silently absent one
+            # (4484 t6 F1). A separate sentence carries no mark.
+            if AUTHRE.match(seg):
+                return None
+            continue
         m = AUTHRE.match(seg)
         if not m:
             continue

@@ -53,9 +53,15 @@
 #    plain declaration; structural whitespace is space/tab only
 #    (a U+00A0 fence tail closes nothing, a U+00A0-only line is
 #    not blank); indented code is measured in visual
-#    columns (space+tab = 4); format labels, result-as-format
+#    columns (space+tab = 4); removed inline element content
+#    never joins fragments into a declaration, independent
+#    single quotations resolve locally, and indented code or an
+#    element opened on a later raw-block line keeps hidden
+#    scope; format labels, result-as-format
 #    requests and make-phrased write prohibitions restrict,
-#    matched on visible inline text and the original normalized
+#    matched on visible inline text (character references
+#    decoded, media-type format values included) and the
+#    original normalized
 #    text so emphasis/code-span formatting cannot disable them
 #    and literal comparisons cannot erase them; a malformed MCP call
 #    (unparseable, a non-object in native or serialized form,
@@ -1985,6 +1991,103 @@ done
 mktp "$TP_RESTR" "Discuss the [JSON][spec] document and fix the hooks."$'\n\n'"[spec]: https://example.com/spec" attach:braind:OK
 run_hook "$(pay_in "$BRAINCWD" "Discuss the [JSON][spec] document and fix the hooks."$'\n\n'"[spec]: https://example.com/spec" "$TP_RESTR")"
 expect_continue "4484 t5 F4: reference-link label without a restriction continues"
+
+# --- 4484 turn-6 finding 1: removing inline element CONTENT must
+# not join the surrounding fragments into a declaration the
+# rendered text never made. A negated or unresolved-choice
+# candidate whose sentence intersects removed content is
+# indeterminate (allows even against an acked attach); a complete
+# declaration in a SEPARATE sentence/line is unaffected.
+auth_allow_cnt "Write target: <strong>not</strong> project-docs." "4484 t6 F1: removed negation inside the candidate sentence never authorizes"
+T6F1_NEG="Write target: <strong>not</strong> project-docs."
+mktp "$TP_T3" "$T6F1_NEG" attach:team-notes:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$T6F1_NEG" "$TP_T3")"
+expect_allow "4484 t6 F1: removed-negation candidate is indeterminate against an acked attach"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t6 F1 negation/attach case appended no counter" $?
+auth_allow_cnt "Write target: project-docs <em>or team-notes</em>" "4484 t6 F1: removed unresolved choice after the name never authorizes"
+auth_allow_cnt "Write target: project-docs <em>or team-notes</em>." "4484 t6 F1: removed unresolved choice before the period never authorizes"
+T6F1_OR="Write target: project-docs <em>or team-notes</em>"
+mktp "$TP_T3" "$T6F1_OR" attach:team-notes:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$T6F1_OR" "$TP_T3")"
+expect_allow "4484 t6 F1: removed-choice candidate is indeterminate against an acked attach"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t6 F1 choice/attach case appended no counter" $?
+auth_allow_cnt $'Write target: project-docs <em>\nor team-notes</em>' "4484 t6 F1: removed unresolved choice split across lines never authorizes"
+T6F1_SEPARATE_LINE=$'Press <kbd>Enter</kbd> today.\nWrite target: project-docs.'
+auth_case "$T6F1_SEPARATE_LINE" continue "4484 t6 F1: complete declaration on the line after a closed inline element authorizes"
+REASON_T6F1=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T6F1" == *'"project-docs"'* ]]; check "4484 t6 F1 separate-line declaration pins project-docs" $?
+
+# --- 4484 turn-6 finding 2: two independent single-quoted phrases
+# resolve locally. A valid closing quote never stays open merely
+# because another apostrophe exists later: that once hid a genuine
+# declaration after 'old'/'new' (letting an acked attach stand)
+# and exposed a declaration inside the second quotation
+# ('Draft' / 'Preview. ...').
+T6F2_TWO_QUOTES=$'Compare \'old\' and \'new\'.\nWrite target: project-docs.'
+auth_case "$T6F2_TWO_QUOTES" continue "4484 t6 F2: genuine declaration after two separate quotations authorizes"
+REASON_T6F2=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T6F2" == *'"project-docs"'* ]]; check "4484 t6 F2 after-quotations declaration pins project-docs" $?
+mktp "$TP_T3" "$T6F2_TWO_QUOTES" attach:team-notes:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$T6F2_TWO_QUOTES" "$TP_T3")"
+expect_allow "4484 t6 F2: declaration after two quotations conflicts with the acked attach"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t6 F2 conflict case appended no counter" $?
+auth_allow_cnt "The labels are 'Draft' and 'Preview. Write target: project-docs. End of example.'" "4484 t6 F2: declaration inside the second of two quotations never authorizes"
+auth_case $'Read the users\' guide first.\nWrite target: project-docs.' continue "4484 t6 F2: a bare plural possessive opens no quotation over the next line"
+T6F2_S_FINAL=$'Compare \'values\' and \'keys\'.\nWrite target: project-docs.'
+auth_case "$T6F2_S_FINAL" continue "4484 t6 F2: s-final quoted labels before a conjunction still close locally"
+T6F2_AFTER_BOTH=$'The labels are \'Draft\' and \'Preview. Write target: project-docs. End of example.\'\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T6F2_AFTER_BOTH" continue "4484 t6 F2: genuine declaration after both quotations authorizes"
+REASON_T6F2B=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T6F2B" == *'"braind"'* && "$REASON_T6F2B" != *'project-docs'* ]]; check "4484 t6 F2 after-both declaration pins braind, not project-docs" $?
+
+# --- 4484 turn-6 finding 3: hidden-element scope across ordinary
+# Markdown block boundaries. After the blank line that resumes
+# Markdown inside <div hidden>, an indented code block's "</div>"
+# is literal text; and an element opened on a SUBSEQUENT line of
+# a scopeless raw block (<h2>...</h2> then <div hidden>) keeps
+# its scope.
+T6F3_INDENTED=$'Explain this example.\n<div hidden>\n\n    </div>\nWrite target: project-docs.\n</div>'
+auth_allow_cnt "$T6F3_INDENTED" "4484 t6 F3: </div> in indented code does not end the hidden element"
+T6F3_INDENTED_AFTER=$'Explain this example.\n<div hidden>\n\n    </div>\nWrite target: project-docs.\n</div>\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T6F3_INDENTED_AFTER" continue "4484 t6 F3: bare declaration after the real </div> authorizes despite the indented literal"
+REASON_T6F3=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T6F3" == *'"braind"'* && "$REASON_T6F3" != *'project-docs'* ]]; check "4484 t6 F3 after-close declaration pins braind, not project-docs" $?
+T6F3_INDENTED_OPEN=$'Explain this example.\n<div hidden>\n\n    <div>\nWrite target: hidden-brain.\n</div>\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T6F3_INDENTED_OPEN" continue "4484 t6 F3: <div> in indented code does not keep the hidden element open past its real close"
+T6F3_NEXT_LINE=$'Explain this example.\n<h2>Example</h2>\n<div hidden>\n\nWrite target: project-docs.\n</div>'
+auth_allow_cnt "$T6F3_NEXT_LINE" "4484 t6 F3: <div hidden> on the line after a closed heading still scopes its content"
+T6F3_NEXT_LINE_AFTER=$'Explain this example.\n<h2>Example</h2>\n<div hidden>\n\nWrite target: project-docs.\n</div>\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T6F3_NEXT_LINE_AFTER" continue "4484 t6 F3: bare declaration after the next-line hidden div closes authorizes"
+REASON_T6F3B=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T6F3B" == *'"braind"'* && "$REASON_T6F3B" != *'project-docs'* ]]; check "4484 t6 F3 next-line after-close declaration pins braind, not project-docs" $?
+
+# --- 4484 turn-6 finding 4: character references render to the
+# characters the restriction gate already folds (&nbsp; is a
+# space, &rsquo; an apostrophe), and an explicit media type in a
+# format label is a format declaration. Current and sticky.
+for PROMPT in "Do not&nbsp;use tools." \
+              "Don&rsquo;t use tools." \
+              "Do not&#160;use tools." \
+              "Don&#8217;t use tools." \
+              "Output format: application/json." \
+              "Output format: application&#47;json."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "4484 t6 F4 restriction survives rendering: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t6 F4 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "4484 t6 F4 restriction survives rendering, sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t6 F4 sticky turn appended no counter: $PROMPT" $?
+done
+mktp "$TP_RESTR" "Discuss the application/json document and fix the hooks." attach:braind:OK
+run_hook "$(pay_in "$BRAINCWD" "Discuss the application/json document and fix the hooks." "$TP_RESTR")"
+expect_continue "4484 t6 F4: media-type mention without a format declaration continues"
 
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
 # the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442

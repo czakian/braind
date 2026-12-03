@@ -57,11 +57,19 @@
 #    never joins fragments into a declaration, independent
 #    single quotations resolve locally, and indented code or an
 #    element opened on a later raw-block line keeps hidden
-#    scope; format labels, result-as-format
-#    requests and make-phrased write prohibitions restrict,
+#    scope; quotation boundaries survive stripping (character-
+#    reference quotes decode, a quote opened in dropped element
+#    content governs later sentences, a coordinated possessive
+#    readable as a closing quote is indeterminate), and hidden
+#    scope is container-aware (blockquote indented code is
+#    literal, markup after a same-line comment close scopes);
+#    format labels, result-as-format
+#    requests (media types with structured suffixes included, in
+#    any register) and make-phrased write prohibitions restrict,
 #    matched on visible inline text (character references
-#    decoded, media-type format values included) and the
-#    original normalized
+#    decoded, media-type format values included, hidden element
+#    content omitted so it cannot mask a visible restriction)
+#    and the original normalized
 #    text so emphasis/code-span formatting cannot disable them
 #    and literal comparisons cannot erase them; a malformed MCP call
 #    (unparseable, a non-object in native or serialized form,
@@ -2088,6 +2096,92 @@ done
 mktp "$TP_RESTR" "Discuss the application/json document and fix the hooks." attach:braind:OK
 run_hook "$(pay_in "$BRAINCWD" "Discuss the application/json document and fix the hooks." "$TP_RESTR")"
 expect_continue "4484 t6 F4: media-type mention without a format declaration continues"
+
+# --- 4484 turn-7 finding 1: coordinated possessives inside a
+# quotation ("the writers' and editors' notes") are ambiguous with
+# a closing quote. When the two readings disagree about a
+# destination the parse is indeterminate — exact allow, even
+# against an acked attach; independent quotations (t6 F2 s-final
+# control above) still resolve locally.
+T7F1_COORD="The note says ‘Compare the writers’ and editors’ notes. Write target: project-docs. End of example.’"
+auth_allow_cnt "$T7F1_COORD" "4484 t7 F1: coordinated possessive does not expose the quoted destination"
+mktp "$TP_T3" "$T7F1_COORD" attach:team-notes:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$T7F1_COORD" "$TP_T3")"
+expect_allow "4484 t7 F1: ambiguous coordinated-possessive candidate is indeterminate against an acked attach"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t7 F1 attach case appended no counter" $?
+
+# --- 4484 turn-7 finding 2: a visible opening quote must not
+# disappear before destination parsing — neither as a character
+# reference (&ldquo; renders as the quote) nor as content dropped
+# with an inline element (<em>“...</em>): the quote opened in
+# removed text governs later sentences. A bare declaration after
+# the quote plainly closes still binds.
+auth_allow_cnt "The example reads &ldquo;First step. Write target: project-docs. Last step.&rdquo;" "4484 t7 F2: character-reference quotation does not expose its destination"
+T7F2_EM=$'The example reads <em>“First step.</em>\nWrite target: project-docs.\nEnd of example.”'
+auth_allow_cnt "$T7F2_EM" "4484 t7 F2: quote opened inside an inline element governs the lines after it"
+T7F2_ENTITY_AFTER=$'The example reads &ldquo;First step.&rdquo;\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T7F2_ENTITY_AFTER" continue "4484 t7 F2: genuine declaration after a closed character-reference quote authorizes"
+T7F2_EM_AFTER=$'The example reads <em>“First step.</em> End of example.”\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T7F2_EM_AFTER" continue "4484 t7 F2: genuine declaration after the element-carried quote closes authorizes"
+
+# --- 4484 turn-7 finding 3: hidden-element scope across Markdown
+# container boundaries. An indented code line inside a blockquote
+# (">     </div>") is literal code in the container, never the
+# element's closer; and markup after a comment closes on the same
+# line ("<!-- --> <div hidden>") still opens its scope.
+T7F3_QUOTE_CODE=$'Explain this example.\n<div hidden>\n\n> Example\n>\n>     </div>\nWrite target: project-docs.\n</div>'
+auth_allow_cnt "$T7F3_QUOTE_CODE" "4484 t7 F3: </div> in blockquote indented code does not end the hidden element"
+T7F3_QUOTE_CODE_AFTER=$'Explain this example.\n<div hidden>\n\n> Example\n>\n>     </div>\nWrite target: project-docs.\n</div>\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T7F3_QUOTE_CODE_AFTER" continue "4484 t7 F3: bare declaration after the real </div> authorizes despite the quoted code literal"
+REASON_T7F3=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T7F3" == *'"braind"'* && "$REASON_T7F3" != *'project-docs'* ]]; check "4484 t7 F3 after-close declaration pins braind, not project-docs" $?
+T7F3_COMMENT_LINE=$'Explain this example.\n<!-- example --> <div hidden>\n\nWrite target: project-docs.\n</div>'
+auth_allow_cnt "$T7F3_COMMENT_LINE" "4484 t7 F3: <div hidden> opened after a comment on the same line scopes its content"
+T7F3_COMMENT_LINE_AFTER=$'Explain this example.\n<!-- example --> <div hidden>\n\nWrite target: project-docs.\n</div>\nWrite target: braind. fix the hooks and note the gotcha'
+auth_case "$T7F3_COMMENT_LINE_AFTER" continue "4484 t7 F3: bare declaration after the comment-line hidden div closes authorizes"
+REASON_T7F3C=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T7F3C" == *'"braind"'* && "$REASON_T7F3C" != *'project-docs'* ]]; check "4484 t7 F3 comment-line after-close declaration pins braind, not project-docs" $?
+
+# --- 4484 turn-7 finding 4: an ordinary media-type request is a
+# format restriction regardless of phrasing register — result-as
+# ("Return the result as application/json.") and structured
+# suffixes (application/problem+json) gate exactly like a format
+# label. Current and sticky. The benign media-type mention above
+# (t6 F4) still continues.
+for PROMPT in "Return the result as application/json." \
+              "Respond with application/problem+json." \
+              "Return the result as application/problem+json."; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "4484 t7 F4 media-type request restricts: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t7 F4 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "4484 t7 F4 media-type request restricts, sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t7 F4 sticky turn appended no counter: $PROMPT" $?
+done
+
+# --- 4484 turn-7 finding 5: hidden inline content never masks a
+# visible restriction. "Do [hidden:draft]not use tools." renders
+# as "Do not use tools.": the matcher checks visible text with
+# hidden element content omitted, current and sticky.
+for PROMPT in 'Do <span hidden>draft</span>not use tools.' \
+              'Do <span hidden="hidden">draft</span>not use tools.' \
+              'Do <span style="display:none">draft</span>not use tools.'; do
+  mktp "$TP_RESTR" "$PROMPT" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_RESTR")"
+  expect_allow "4484 t7 F5 hidden content cannot mask a visible restriction: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t7 F5 current turn appended no counter: $PROMPT" $?
+  mktp "$TP_RESTR" "$PROMPT" "user:$BENIGN" attach:team-notes:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_RESTR")"
+  expect_allow "4484 t7 F5 hidden content cannot mask a visible restriction, sticky: $PROMPT"
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "4484 t7 F5 sticky turn appended no counter: $PROMPT" $?
+done
 
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
 # the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442

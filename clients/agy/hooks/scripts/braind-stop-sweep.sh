@@ -45,9 +45,13 @@
 #      (muse RESTRICTED set, plus the item-22 K2 "Reply with
 #      only..." and plain/qualified "Return (valid) JSON." forms,
 #      format labels ("Output format: JSON."), result-as-format
-#      ("Return the result as JSON."), and make-phrased write
+#      ("Return the result as JSON." — media types included,
+#      structured suffixes like application/problem+json too, in
+#      any phrasing register), and make-phrased write
 #      prohibitions ("Do not make any writes.") — matched on the
-#      VISIBLE inline text AND the original typography-normalized
+#      VISIBLE inline text (hidden element content omitted: it is
+#      not rendered and can never split a visible restriction)
+#      AND the original typography-normalized
 #      text, so emphasis or a code span around the same wording
 #      restricts identically while visible-text derivation (only
 #      real tag tokens vanish, never literal comparisons) can
@@ -142,7 +146,15 @@
 #      terminal "." or "!" afterward; quoted multi-sentence
 #      examples, suffix-bearing or unresolved-choice tokens,
 #      questions, negations, and earlier-turn declarations never
-#      authorize). Conflicts (several
+#      authorize. Quotation boundaries survive stripping:
+#      character-reference quotes decode before splitting, a
+#      quote opened inside dropped element content still governs
+#      later sentences, and a coordinated possessive ("writers’
+#      and editors’") readable as a closing quote makes a
+#      destination the readings disagree on indeterminate;
+#      hidden-element scope is container-aware (indented code in
+#      a blockquote is literal, markup after a same-line comment
+#      close still opens its element)). Conflicts (several
 #      markers, attach vs authorization, several authorized names)
 #      allow; a marker never vetoes a confirmed destination (the S3
 #      proof authorized plan/braind-hooks from a braind-marked ws).
@@ -325,7 +337,10 @@ RESTRICTED = re.compile(
     r"(a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]+\b"
     r"|(reply|respond|answer|output|return|provide|give|print)"
     r"( with| in| as)? (only )?(a |an |the )?"
-    r"[a-z][a-z0-9.+-]*/(json|xml|yaml|csv)\b"
+    r"[a-z][a-z0-9.+-]*/[a-z0-9.+-]*(json|xml|yaml|csv)\b"
+    r"|(reply|respond|answer|output|return|provide|give|print)"
+    r" (the |a |an )?(result|answer|response|output) (as|in)"
+    r" (a |an |the )?[a-z][a-z0-9.+-]*/[a-z0-9.+-]*(json|xml|yaml|csv)\b"
     r"|(do not|don'?t|never) (make|perform)"
     r" (any |more |further |additional |other )*"
     r"(writes?|changes?|modifications?)\b"
@@ -334,7 +349,64 @@ RESTRICTED = re.compile(
     r"|byte[- ]identical|byte for byte", re.IGNORECASE)
 
 
-def restriction_text(text, visible=False, spaced=False):
+_TAG_TOKEN = re.compile(
+    r"</?([A-Za-z][A-Za-z0-9-]*)((?:[^>\"']|\"[^\"]*\"|'[^']*')*)/?>")
+
+
+def _hidden_tag(name, attrs):
+    """True iff an element is not rendered: a script/style/template
+    element, a `hidden` attribute, or an inline style hiding it."""
+    if name in ("script", "style", "template"):
+        return True
+    if re.search(r"(?:^|\s)hidden(?:\s|=|$)", attrs, re.IGNORECASE):
+        return True
+    m = re.search(r"style\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)",
+                  attrs, re.IGNORECASE)
+    return bool(m and re.search(
+        r"display\s*:\s*none|visibility\s*:\s*hidden",
+        m.group(1), re.IGNORECASE))
+
+
+def omit_hidden_content(text):
+    """Text with the CONTENT of non-rendered elements removed (the
+    tags stay for the caller's tag stripping): "Do <span
+    hidden>draft</span>not use tools." renders as "Do not use
+    tools.", and leaving "draft" in place once masked exactly
+    that visible prohibition (4484 t7 F5). Nested opens of the
+    hidden element's own tag nest; other tags inside it are
+    content and drop with it."""
+    out, pos, skipping = [], 0, []
+    for m in _TAG_TOKEN.finditer(text):
+        name = m.group(1).lower()
+        closing = m.group(0).startswith("</")
+        if skipping:
+            if name == skipping[0]:
+                if closing:
+                    skipping.pop()
+                    if not skipping:
+                        out.append(m.group(0))
+                elif not m.group(0).endswith("/>"):
+                    skipping.append(name)
+            pos = m.end()
+            continue
+        out.append(text[pos:m.start()])
+        if not closing and _hidden_tag(name, m.group(2)) \
+                and name not in ("area", "base", "br", "col", "embed",
+                                 "hr", "img", "input", "link", "meta",
+                                 "param", "source", "track", "wbr") \
+                and not m.group(0).endswith("/>"):
+            skipping = [name]
+            out.append(m.group(0))
+        else:
+            out.append(m.group(0))
+        pos = m.end()
+    if not skipping:
+        out.append(text[pos:])
+    return "".join(out)
+
+
+def restriction_text(text, visible=False, spaced=False,
+                     omit_hidden=False):
     """Typography- and wrapping-insensitive copy for RESTRICTED
     matching ONLY. A curly apostrophe (Don’t), a line break or a
     non-breaking space where a plain space was, preserves the
@@ -362,6 +434,11 @@ def restriction_text(text, visible=False, spaced=False):
     declaration parsing — normalizing those would let a rewritten
     prompt corroborate a turn it never matched."""
     if visible:
+        if omit_hidden:
+            # Hidden element content is not rendered, so it can
+            # never split the visible wording of a restriction
+            # (4484 t7 F5): drop it before any other derivation.
+            text = omit_hidden_content(text)
         # Visible text is the RENDERED wording: a reference link
         # renders as its label alone ("Output format: [JSON][spec]."
         # is "Output format: JSON.") and a <br> renders as a line
@@ -423,7 +500,10 @@ def is_restricted(text):
     return any(RESTRICTED.search(form) is not None for form in (
         restriction_text(text),
         restriction_text(text, visible=True),
-        restriction_text(text, visible=True, spaced=True)))
+        restriction_text(text, visible=True, spaced=True),
+        restriction_text(text, visible=True, omit_hidden=True),
+        restriction_text(text, visible=True, spaced=True,
+                         omit_hidden=True)))
 
 
 if is_restricted(lui):
@@ -960,7 +1040,7 @@ AUTH_VOID = re.compile(
 AUTH_STOPWORDS = {"not", "no", "none", "never", "unset", "null"}
 
 
-def split_unquoted(text):
+def split_unquoted(text, coord_possessive=False):
     """Split into (segment, quoted) at line/semicolon/sentence
     boundaries, preserving quote and inline-code context ACROSS the
     split: a boundary inside an open quote or backtick span is not a
@@ -1042,6 +1122,24 @@ def split_unquoted(text):
                                 or (nxt[:1].isupper()
                                     and want in text[i + 1:]):
                             apostrophe = True
+                        elif coord_possessive and word in (
+                                "and", "or", "nor"):
+                            # Alternative reading (4484 t7 F1): a
+                            # coordinated possessive — "the writers’
+                            # and editors’ notes" — keeps this
+                            # candidate a possessive when the term
+                            # after the conjunction is itself an
+                            # s-final possessive. authorized_targets
+                            # runs both readings and treats a
+                            # destination they disagree on as
+                            # indeterminate.
+                            window = re.split(
+                                r"[.!?\n]", nxt, maxsplit=1)[0]
+                            if re.search(
+                                    r"[A-Za-z]+[sS]"
+                                    + re.escape(want)
+                                    + r"(?=[\s,;:])", window):
+                                apostrophe = True
                 if not apostrophe:
                     want = None
             i += 1
@@ -1489,6 +1587,27 @@ REMOVED_CONTENT = "\x01"  # marks dropped element content in
 # kept outside text (4484 t6 F1): a candidate sentence carrying
 # it was assembled around removed words and can never authorize
 
+# Quotation characters and the character references that render
+# as them (4484 t7 F2): "&ldquo;" IS the opening quote in the
+# rendering, and a quote character inside dropped element content
+# still opens a quotation over the lines after the element.
+# Stripping must never make either disappear before destination
+# parsing — quote boundaries are preserved/decoded, everything
+# else about the removed or referenced text is untouched.
+QUOTE_CHARS = "'\"‘’“”«»‹›"
+QUOTE_ENTITY = re.compile(
+    r"&(?:ldquo|rdquo|bdquo|lsquo|rsquo|sbquo|quot|apos"
+    r"|laquo|raquo|lsaquo|rsaquo"
+    r"|#0*(?:34|39|171|187|8216|8217|8218|8220|8221|8222|8249|8250)"
+    r"|#[xX]0*(?:22|27|ab|bb|2018|2019|201a|201c|201d|201e"
+    r"|2039|203a));", re.IGNORECASE)
+
+
+def decode_quote_entities(text):
+    import html as _html_refs
+    return QUOTE_ENTITY.sub(
+        lambda m: _html_refs.unescape(m.group(0)), text)
+
 
 def inline_outside_text(line, state, stack, span):
     """(outside, stray, saw_markup): the prose of this line that is
@@ -1632,7 +1751,20 @@ def inline_outside_text(line, state, stack, span):
         if not stack:
             out.append(line[i])
         else:
+            # A quotation boundary inside dropped content is not
+            # content: it scopes the lines after the element, so
+            # it survives the drop (as its decoded character when
+            # written as a reference) — 4484 t7 F2.
+            m_ent = QUOTE_ENTITY.match(line, i) \
+                if line[i] == "&" else None
+            if m_ent:
+                note_drop()
+                out.append(decode_quote_entities(m_ent.group(0)))
+                i = m_ent.end()
+                continue
             note_drop()
+            if line[i] in QUOTE_CHARS:
+                out.append(line[i])
         i += 1
     if stack or state["tag"] is not None or state["comment"] \
             or state["raw"] is not None:
@@ -1736,6 +1868,26 @@ def authorized_targets(text):
             and state["tag"]["name"] \
             and not state["tag"]["closing"]
         return state, stack, pending
+
+    def comment_suffix(suffix):
+        """(kind, state, stack, pending) for markup after a comment
+        closes on the same line ("<!-- example --> <div hidden>"):
+        the comment ends there, but the rest of the line is still
+        markup, and discarding the line whole once lost the hidden
+        element it opened (4484 t7 F3). kind is "scoped" when the
+        suffix leaves an element open, "indeterminate" on a stray
+        closing tag (scope cannot be established), else "none"."""
+        state = html_scan_state()
+        stack = []
+        stray = inline_apply(html_tag_events(suffix, state), stack)
+        pending = state["tag"] is not None \
+            and state["tag"]["name"] \
+            and not state["tag"]["closing"]
+        if stray:
+            return "indeterminate", state, stack, pending
+        if stack or pending:
+            return "scoped", state, stack, pending
+        return "none", state, stack, pending
     inline_stack = []  # inline elements open across prose lines
     inline_state = html_scan_state()
     code_span = {"run": 0}  # unmatched backtick run, for scanning
@@ -1756,9 +1908,24 @@ def authorized_targets(text):
             if html == "comment":
                 # A comment block runs to "-->", across any blank
                 # lines — ending it at a blank once exposed a
-                # hidden declaration after it (4484 t2 F2).
+                # hidden declaration after it (4484 t2 F2). Markup
+                # after the close on the same line still scopes
+                # (4484 t7 F3, see comment_suffix).
                 if "-->" in line:
                     html = None
+                    kind, c_state, c_stack, c_pending = \
+                        comment_suffix(line.split("-->", 1)[1])
+                    if kind == "indeterminate":
+                        return None
+                    if kind == "scoped":
+                        html = "scoped"
+                        html_stack, html_state = c_stack, c_state
+                        html_pending = c_pending
+                        html_md = html_para = False
+                        html_raw = any(
+                            t in ("pre", "script", "style",
+                                  "textarea") for t in html_stack)
+                        html_fence, html_span["run"] = None, 0
             elif html:
                 # Element scope: opens nest on html_stack, only the
                 # balancing closes end it — a blank line ends the
@@ -1788,13 +1955,25 @@ def authorized_targets(text):
                         and html_state["raw"] is None \
                         and not html_state["comment"] \
                         and html_state["tag"] is None:
-                    if indent_columns(line) >= 4 and not html_para \
+                    # Markdown structure inside the element is
+                    # measured in its container: a blockquote's
+                    # indented code line (">     </div>") is code
+                    # relative to the quote's content column, and
+                    # a container-only line (">") is the blank
+                    # line that leaves no paragraph open there —
+                    # measuring the raw line once consumed the
+                    # coded closer as markup (4484 t7 F3).
+                    rest_c, _base_c, frames_c = container_rest(line)
+                    if frames_c and md_blank(rest_c):
+                        html_para = False
+                        continue
+                    if indent_columns(rest_c) >= 4 and not html_para \
                             and not html_span["run"]:
                         # Indented code block (no paragraph open):
                         # its tag-shaped lines are literal text,
                         # exactly as in a fence — consuming them
                         # once ended a hidden element at a coded
-                        # "</div>" example (4484 t6 F3).
+                        # "</div>" example (4484 t6 F3, t7 F3).
                         continue
                     run = fence_run(line)
                     if run is not None:
@@ -1804,7 +1983,8 @@ def authorized_targets(text):
                     scan = strip_code_spans(line, html_span)
                 events = html_tag_events(scan, html_state)
                 if html_md:
-                    html_para = leaves_para_open(line)
+                    html_para = leaves_para_open(
+                        container_rest(line)[0])
                 inline_apply(events, html_stack)
                 if events:
                     # The first token completed after a split
@@ -1868,8 +2048,24 @@ def authorized_targets(text):
         if re.match(r" {0,3}<!--", line):
             # Established top-level comment block: hidden material
             # to its "-->" (or this line alone when it closes here).
+            # Markup after a same-line close still scopes (4484 t7
+            # F3, see comment_suffix).
             if "-->" not in line:
                 html = "comment"
+            else:
+                kind, c_state, c_stack, c_pending = \
+                    comment_suffix(line.split("-->", 1)[1])
+                if kind == "indeterminate":
+                    return None
+                if kind == "scoped":
+                    html, html_stack, html_state = \
+                        "scoped", c_stack, c_state
+                    html_pending, html_md, html_para = \
+                        c_pending, False, False
+                    html_raw = any(
+                        t in ("pre", "script", "style",
+                              "textarea") for t in html_stack)
+                    html_fence, html_span["run"] = None, 0
             quote_para = False
             continue
         m_html = re.match(
@@ -1956,45 +2152,71 @@ def authorized_targets(text):
         if stray:
             return None
         kept.append(outside if saw else line)
-    targets = set()
-    for seg, quoted in split_unquoted("\n".join(kept)):
-        # Plain declarations are plain ASCII-spaced text: trimming
-        # Unicode spaces here once let a U+00A0-joined segment read
-        # as one (4484 t3 F2).
-        seg = seg.strip(" \t\r")
-        if not seg or quoted or "?" in seg or any(
-                q in seg for q in "'\"‘’“”«»‹›`"):
-            continue  # a question or quoted/code example, never a declaration
-        if REMOVED_CONTENT in seg:
-            # The candidate sentence is not intact in the
-            # original text: removed element content sits inside
-            # it, so its rendered meaning (a negation, an
-            # unresolved choice) cannot be established from the
-            # outside fragments. Indeterminate before any attach
-            # binding is considered — never a declaration joined
-            # around the gap, never a silently absent one
-            # (4484 t6 F1). A separate sentence carries no mark.
-            if AUTHRE.match(seg):
-                return None
-            continue
-        m = AUTHRE.match(seg)
-        if not m:
-            continue
-        # One COMPLETE declaration: after the keyword, exactly one
-        # token and only terminal sentence punctuation (. or !).
-        # team@staging (a suffix past a valid prefix), "alpha or
-        # beta" (an unresolved choice), and any trailing words fail
-        # the full-token match; team.alpha is one whole token and
-        # fails the BrainName grammar — never its valid prefix.
-        rest = m.group(1).strip(" \t\r")
-        if rest.endswith((".", "!")):
-            rest = rest[:-1]
-        if not AUTH_TOKEN.match(rest):
-            continue
-        if rest.lower() in AUTH_STOPWORDS or AUTH_VOID.search(rest):
-            continue
-        if valid_brain(rest):
-            targets.add(rest)
+    def targets_from_kept(coord_possessive=False):
+        # Character-reference quotes render as quotes (4484 t7
+        # F2): decode ONLY those references before splitting, so
+        # the quote tracker sees the boundaries the reader sees
+        # while the declaration itself must still be intact plain
+        # text in the source (a reference inside it decodes to a
+        # quote character and is rejected as quoted below).
+        joined = decode_quote_entities("\n".join(kept))
+        targets = set()
+        for seg, quoted in split_unquoted(joined, coord_possessive):
+            # Plain declarations are plain ASCII-spaced text:
+            # trimming Unicode spaces here once let a
+            # U+00A0-joined segment read as one (4484 t3 F2).
+            seg = seg.strip(" \t\r")
+            if not seg or quoted or "?" in seg or any(
+                    q in seg for q in "'\"‘’“”«»‹›`"):
+                continue  # a question or quoted/code example
+            if REMOVED_CONTENT in seg:
+                # The candidate sentence is not intact in the
+                # original text: removed element content sits
+                # inside it, so its rendered meaning (a negation,
+                # an unresolved choice) cannot be established
+                # from the outside fragments. Indeterminate
+                # before any attach binding is considered —
+                # never a declaration joined around the gap,
+                # never a silently absent one (4484 t6 F1). A
+                # separate sentence carries no mark.
+                if AUTHRE.match(seg):
+                    return None
+                continue
+            m = AUTHRE.match(seg)
+            if not m:
+                continue
+            # One COMPLETE declaration: after the keyword,
+            # exactly one token and only terminal sentence
+            # punctuation (. or !). team@staging (a suffix past
+            # a valid prefix), "alpha or beta" (an unresolved
+            # choice), and any trailing words fail the
+            # full-token match; team.alpha is one whole token
+            # and fails the BrainName grammar — never its prefix.
+            rest = m.group(1).strip(" \t\r")
+            if rest.endswith((".", "!")):
+                rest = rest[:-1]
+            if not AUTH_TOKEN.match(rest):
+                continue
+            if rest.lower() in AUTH_STOPWORDS \
+                    or AUTH_VOID.search(rest):
+                continue
+            if valid_brain(rest):
+                targets.add(rest)
+        return targets
+
+    targets = targets_from_kept()
+    if targets is None:
+        return None
+    # Coordinated-possessive ambiguity (4484 t7 F1): an s-final
+    # apostrophe before a conjunction followed by another
+    # possessive reads as a closing quote AND as a possessive.
+    # When the two readings disagree about the destination set,
+    # the candidate is indeterminate — never authoritative under
+    # either reading. Independent quotations resolve the same way
+    # in both and are unaffected.
+    alt_targets = targets_from_kept(coord_possessive=True)
+    if alt_targets is None or alt_targets != targets:
+        return None
     return targets
 
 

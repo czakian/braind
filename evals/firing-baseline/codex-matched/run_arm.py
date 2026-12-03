@@ -143,6 +143,32 @@ def release_scratch_lock(lock_file):
         pass
 
 
+def _require_root_within_scratch(path, scratch, what):
+    """Refuse an existing root that physically escapes scratch.
+
+    A restored scratch whose `probe-homes` (or sessions) entry is
+    a symlink to another tree once extended trust to whatever
+    that tree held (b7f6 t3): `_is_within(copy, probe-homes)`
+    followed the link for BOTH sides, so the check certified the
+    outside location it was meant to exclude. Containment is
+    therefore judged against the locked scratch root itself —
+    its real path — before any root under it is trusted. A
+    not-yet-created root resolves lexically under the scratch
+    and passes; only an existing physical escape refuses."""
+    if not scratch or not path:
+        return
+    if not os.path.lexists(path):
+        return
+    if not _is_within(path, scratch):
+        raise SystemExit(
+            f"refusing: {what} {path} resolves to "
+            f"{os.path.realpath(path)}, outside the locked "
+            f"scratch root {os.path.realpath(scratch)}; a linked "
+            "or restored directory must not extend this arm's "
+            "trust beyond its own scratch. Remove the link or "
+            "use a fresh scratch.")
+
+
 def trusted_sessions_trees(scratch, prior=None, codex_home=None):
     """Sessions trees a rollout may certify from (b7f6-1/-2).
 
@@ -160,11 +186,16 @@ def trusted_sessions_trees(scratch, prior=None, codex_home=None):
     if scratch:
         homes.append(os.path.join(scratch, "home", ".codex"))
     for ch in homes:
+        _require_root_within_scratch(ch, scratch, "CODEX_HOME")
         for sub in ("sessions", "archived_sessions"):
             p = os.path.abspath(os.path.join(ch, sub))
+            _require_root_within_scratch(p, scratch, "sessions root")
             if p not in trees:
                 trees.append(p)
     if scratch:
+        _require_root_within_scratch(
+            os.path.join(scratch, "probe-homes"), scratch,
+            "probe-homes root")
         trees.append(os.path.abspath(
             os.path.join(scratch, "probe-homes")))
     # A stored `probe_home` path is trusted only when it names
@@ -208,8 +239,10 @@ def existing_trusted_trees(scratch, prior=None, codex_home=None):
         homes.append(os.path.join(scratch, "home", ".codex"))
     arm = []
     for ch in homes:
+        _require_root_within_scratch(ch, scratch, "CODEX_HOME")
         for sub in ("sessions", "archived_sessions"):
             p = os.path.abspath(os.path.join(ch, sub))
+            _require_root_within_scratch(p, scratch, "sessions root")
             if os.path.isdir(p) and p not in arm:
                 arm.append(p)
     if not arm:
@@ -251,8 +284,14 @@ def rebind_published_rollout_copies(prior, scratch=None):
         copy = mapping.get(row.get("id"))
         if not copy or not os.path.isfile(copy):
             continue
-        if scratch and not _is_within(
-                copy, os.path.join(scratch, "probe-homes")):
+        # Physical containment (b7f6 t3): the probe-homes root
+        # itself must resolve inside the locked scratch, not
+        # merely contain the copy after following its own link.
+        if scratch and not (
+                _is_within(os.path.join(scratch, "probe-homes"),
+                           scratch)
+                and _is_within(
+                    copy, os.path.join(scratch, "probe-homes"))):
             continue
         if src and os.path.realpath(src) == os.path.realpath(copy):
             continue
@@ -600,6 +639,11 @@ def resolve_execute_settings(manifest, arm=None, model=None, effort=None,
     ran --effort low while still reporting pin_verified). When the pin
     names model/effort, the prepared settings must match it too.
     """
+    if pin is not None and not pin:
+        raise SystemExit(
+            "refusing: an empty pin document checks no BEFORE "
+            "input; it cannot certify execute settings. Supply "
+            "a complete pin or run --no-pin.")
     out = {}
     for key, cli in (("arm", arm), ("model", model), ("effort", effort)):
         prepared = (manifest or {}).get(key)
@@ -838,7 +882,8 @@ def cohort_manifest_config_source(prior, recovered_cohort):
     return prior
 
 
-def verify_manifest_config_matches_cohort(results, selected_rows):
+def verify_manifest_config_matches_cohort(results, selected_rows,
+                                          probe_eligible_ids=None):
     """Refuse a manifest whose pin/fingerprint misdescribe rows.
 
     Every binding selected row carries the pin state and config
@@ -846,7 +891,19 @@ def verify_manifest_config_matches_cohort(results, selected_rows):
     manifest must describe those rows, not merely the attempt
     that happened to run last (4139 t8). Rows without a stamp
     (legacy cohorts) make no claim here; their combination
-    with stamped rows is refused at merge time."""
+    with stamped rows is refused at merge time.
+
+    Binding is not the whole measured cohort (b7f6 t3): a
+    probe-eligible row with an unknown checker result is not
+    binding, yet it sits in the firing-rate denominator. Every
+    contributor in the final `probe_eligible_tasks` is verified
+    on the same terms, and a pin-verified manifest requires
+    AFFIRMATIVE provenance (a present pin stamp and, when the
+    manifest names one, a matching fingerprint) from each of
+    them — an unstamped legacy row cannot join a pinned cohort
+    silently. A manifest claiming no pin (absent/False) imposes
+    no affirmative requirement, preserving wholly legacy and
+    explicitly unpinned results."""
     manifest_fp = _fingerprint_value(
         (results or {}).get("config_fingerprint"))
     manifest_pin = (results or {}).get("pin_verified")
@@ -864,8 +921,24 @@ def verify_manifest_config_matches_cohort(results, selected_rows):
                 bad.append(
                     f"manifest {key}={(results or {}).get(key)!r} "
                     f"!= fingerprint {fp_core[key]!r}")
+    if probe_eligible_ids is None:
+        _sel = (results or {}).get("rollout_selection")
+        if isinstance(_sel, dict) and \
+                _sel.get("probe_eligible_tasks") is not None:
+            probe_eligible_ids = _sel["probe_eligible_tasks"]
+        else:
+            probe_eligible_ids = [
+                r["id"] for r in (selected_rows or [])
+                if isinstance(r, dict) and (
+                    r.get("eligible") or r.get("probe_eligible")
+                    or r.get("probe_status") == "eligible")]
+    eligible_ids = set(probe_eligible_ids or ())
     for row in (selected_rows or []):
-        if not row_is_binding(row):
+        if not isinstance(row, dict) or "id" not in row:
+            continue
+        binding = row_is_binding(row)
+        eligible = row["id"] in eligible_ids
+        if not binding and not eligible:
             continue
         row_fp = _fingerprint_value(row.get("config_fingerprint"))
         if row_fp is not None and row_fp != manifest_fp:
@@ -877,10 +950,26 @@ def verify_manifest_config_matches_cohort(results, selected_rows):
             bad.append(
                 f"{row['id']} pin_verified={row['pin_verified']!r} "
                 f"!= manifest {manifest_pin!r}")
+        if bool(manifest_pin) and eligible:
+            if row.get("pin_verified") is not True and \
+                    not any(b.startswith(f"{row['id']} pin_verified")
+                            for b in bad):
+                bad.append(
+                    f"{row['id']} is probe-eligible (in the "
+                    "measured denominator) but carries no "
+                    f"affirmative pin provenance (pin_verified="
+                    f"{row.get('pin_verified')!r}) for a "
+                    "pin-verified manifest")
+            if manifest_fp is not None and row_fp is None:
+                bad.append(
+                    f"{row['id']} is probe-eligible but carries "
+                    "no config fingerprint for a pin-verified "
+                    f"manifest ({str(manifest_fp)[:12]})")
     if bad:
         raise SystemExit(
             "refusing: manifest pin/config fingerprint does not "
-            "describe every selected binding observation (" +
+            "describe every selected binding or probe-eligible "
+            "observation (" +
             "; ".join(bad) + "); publishing it would assign this "
             "attempt's configuration to observations measured "
             "under another. Restore the cohort attempt's "
@@ -1368,10 +1457,17 @@ def validate_rollout_mapping(selected_rows, order, sessions_tree=None):
         elif repo and os.path.basename(
                 os.path.dirname(os.path.realpath(str(repo)))) \
                 == "repos":
-            expected_sessions = [os.path.realpath(os.path.join(
-                os.path.dirname(os.path.dirname(
-                    os.path.realpath(str(repo)))),
-                "home", ".codex", "sessions"))]
+            _derived_scratch = os.path.dirname(os.path.dirname(
+                os.path.realpath(str(repo))))
+            _derived = os.path.realpath(os.path.join(
+                _derived_scratch, "home", ".codex", "sessions"))
+            # A linked sessions dir resolving outside the
+            # repo's own scratch root is not a trusted tree
+            # (b7f6 t3): no rollout certifies through it.
+            if _is_within(_derived, _derived_scratch):
+                expected_sessions = [_derived]
+            else:
+                reasons.append("rollout_outside_arm_sessions")
         if expected_sessions:
             src_real = os.path.realpath(src)
             inside = False
@@ -1544,7 +1640,8 @@ def build_probe_home(scratch, selected_rows, live_codex, order=None,
 
     Each selection is built once under
     `probe-homes/<selection-digest>` (4139 t5): the digest covers
-    the ordered valid task ids, file paths and file contents, so
+    the ordered valid task ids, rollout basenames and the copied
+    file contents (never source paths — b7f6 t3), so
     an existing directory of that name IS that selection and is
     reused untouched. The manifest publishes this immutable path
     through its own atomic `results.json` replacement — one
@@ -1577,6 +1674,8 @@ def build_probe_home(scratch, selected_rows, live_codex, order=None,
         sessions_tree=source_sessions_tree)["valid"]
     scratch_abs = os.path.abspath(scratch)
     homes = os.path.join(scratch_abs, "probe-homes")
+    _require_root_within_scratch(homes, scratch_abs,
+                                 "probe-homes root")
     # Every resolved staging destination is validated against
     # the live tree BEFORE anything is created (4139 t7): the
     # probe-homes parent is a distinct path from the singular
@@ -1628,7 +1727,15 @@ def build_probe_home(scratch, selected_rows, live_codex, order=None,
                 content = sha256_file(dst)
             except Exception as e:
                 content = f"UNREADABLE:{type(e).__name__}"
-            digest_rows.append(f"{i}\0{src}\0{content}")
+            # Stable provenance (b7f6 t3): the digest names the
+            # task, the copied file's basename (which carries the
+            # thread id) and the copied bytes — never the source
+            # path. Rebinding a row to its published copy changed
+            # `src` to the previous digest's own directory, so
+            # every fully rejected retry minted a new digest and
+            # a new full copy of the identical view.
+            digest_rows.append(
+                f"{i}\0{os.path.basename(dst)}\0{content}")
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -1911,8 +2018,94 @@ def build_probe_home_and_selection(scratch, selected_rows, live_codex,
     # measured denominator after the only verification ran.
     if manifest is not None:
         verify_manifest_config_matches_cohort(
-            manifest, selected_rows)
+            manifest, selected_rows,
+            probe_eligible_ids=final["probe_eligible_tasks"])
     return probe_home, final
+
+
+def _is_sha256(value):
+    return isinstance(value, str) and len(value) == 64 and \
+        all(c in "0123456789abcdef" for c in value.lower())
+
+
+def validate_pin(pin, source="pin file"):
+    """A pin that can certify `pin_verified` pins EVERY input.
+
+    An empty or unrelated JSON document (`{}` — the wrong file
+    passed to --pin-file) once loaded as a present-but-falsy pin:
+    the verifiers skipped every check while the manifest still
+    recorded pin_verified=true (b7f6 t3). A usable pin names the
+    AGENTS hash, the model and effort, and the skills tree (its
+    aggregate must be the aggregate OF its file map, so a
+    document that merely carries the right keys with unrelated
+    values refuses too)."""
+    if not isinstance(pin, dict) or not pin:
+        raise SystemExit(
+            f"refusing: {source} is not a pinned BEFORE inputs "
+            "document (empty or non-object JSON); it checks no "
+            "input, so it cannot certify a result comparable to "
+            "BEFORE. Pass the committed pinned-before-inputs.json "
+            "(or a recorded matched control), or run --no-pin "
+            "for a non-comparable diagnostic.")
+    problems = []
+    if not _is_sha256(pin.get("agents_sha256")):
+        problems.append("agents_sha256 (64-hex sha256)")
+    for key in ("model", "effort"):
+        if not (isinstance(pin.get(key), str) and pin[key].strip()):
+            problems.append(f"{key} (non-empty string)")
+    skills = pin.get("skills")
+    if not isinstance(skills, dict):
+        problems.append("skills (object)")
+    else:
+        files = skills.get("files")
+        if not _is_sha256(skills.get("aggregate_sha256")):
+            problems.append("skills.aggregate_sha256 (64-hex sha256)")
+        if not isinstance(files, dict) or any(
+                not isinstance(k, str) or not isinstance(v, str)
+                or not (_is_sha256(v)
+                        or v.startswith("UNREADABLE:"))
+                for k, v in (files or {}).items()):
+            problems.append(
+                "skills.files (map of path -> sha256/UNREADABLE)")
+        elif _is_sha256(skills.get("aggregate_sha256")):
+            rows = [f"{rel}\0{files[rel]}" for rel in sorted(files)]
+            if sha256_bytes("\n".join(rows).encode()) != \
+                    skills["aggregate_sha256"]:
+                problems.append(
+                    "skills.aggregate_sha256 (must be the aggregate "
+                    "of skills.files)")
+        if isinstance(files, dict) and \
+                skills.get("file_count") is not None and \
+                skills["file_count"] != len(files):
+            problems.append("skills.file_count (!= len(skills.files))")
+    if problems:
+        raise SystemExit(
+            f"refusing: {source} does not pin every BEFORE input "
+            f"(invalid/missing: {', '.join(problems)}); a partial "
+            "pin checks only some inputs, so it cannot certify a "
+            "result comparable to BEFORE. Supply a complete pin "
+            "or run --no-pin for a non-comparable diagnostic.")
+    return pin
+
+
+def verify_pinned_settings(model, effort, pin):
+    """Prepare settings must match the pin's model/effort.
+
+    Checked alongside the source inputs, before any scratch
+    state exists (b7f6 t3): a `--effort low` prepare once
+    created the scratch and its lock before refusing."""
+    if pin is None:
+        return
+    for key, value in (("model", model), ("effort", effort)):
+        if value is not None and pin.get(key) and \
+                value != pin[key]:
+            raise SystemExit(
+                f"refusing: prepare {key} {value!r} disagrees "
+                f"with the pin {key} {pin[key]!r} in the pinned "
+                "BEFORE inputs; a pin-verified run must measure "
+                "the pinned model/effort. Record a new matched "
+                "control or run --no-pin for a non-comparable "
+                "diagnostic.")
 
 
 def load_pin(pin_file):
@@ -1924,8 +2117,15 @@ def load_pin(pin_file):
         if pin_file:
             raise SystemExit(f"refusing: pin file not found: {path}")
         return None
-    with open(path) as f:
-        return json.load(f)
+    try:
+        with open(path) as f:
+            pin = json.load(f)
+    except Exception as e:
+        raise SystemExit(
+            f"refusing: pin file {path} cannot be read "
+            f"({type(e).__name__}); it cannot certify a result "
+            "comparable to BEFORE.")
+    return validate_pin(pin, source=f"pin file {path}")
 
 
 def _diff_names(expected, actual, limit=10):
@@ -1950,8 +2150,9 @@ def verify_pinned_sources(agents_bytes, skills_dir, pin):
     skills source refuses here, not only a changed one (item-21 F1
     residual) — skipping the check on a missing source prepared a
     home with no pinned base that still reported pin_verified."""
-    if not pin:
+    if pin is None:
         return
+    validate_pin(pin)
     if pin.get("agents_sha256"):
         if agents_bytes is None:
             raise SystemExit(
@@ -1989,6 +2190,21 @@ def verify_pinned_sources(agents_bytes, skills_dir, pin):
                 f"source aggregate {fp['aggregate_sha256']}; {diff}). "
                 "Supply pinned inputs via --skills-dir or record a new "
                 "matched control (PROTOCOL.md Amendment 2).")
+    elif pin.get("skills") is not None:
+        # A pin whose skills tree is empty still pins it (b7f6
+        # t3): a non-empty source tree is a different input,
+        # checked through the same aggregate, never skipped.
+        if skills_dir and os.path.isdir(skills_dir):
+            fp = fingerprint_tree(skills_dir)
+            if fp["aggregate_sha256"] != \
+                    pin["skills"]["aggregate_sha256"]:
+                raise SystemExit(
+                    "refusing: skills input does not match pinned "
+                    "BEFORE skills (pin requires an empty skills "
+                    f"tree, source has {fp['file_count']} files). "
+                    "Supply pinned inputs via --skills-dir or "
+                    "record a new matched control (PROTOCOL.md "
+                    "Amendment 2).")
 
 
 def verify_pinned_in_home(codex_home, pin):
@@ -1999,8 +2215,9 @@ def verify_pinned_in_home(codex_home, pin):
     files are the stage layer and are returned, not refused.
     """
     additions = []
-    if not pin:
+    if pin is None:
         return additions
+    validate_pin(pin)
     # Codex gives a global AGENTS.override.md precedence over AGENTS.md
     # (instruction-loading record plan/braind-hooks:01M8DARWJF...), so
     # ANY override in the prepared home — even empty — means the
@@ -2114,7 +2331,7 @@ def list_tasks(only=None):
 
 def resolve_prepare_inputs(live_codex, live_skills, pin_file=None,
                            extra_config=None, agents_file=None,
-                           skills_dir=None):
+                           skills_dir=None, model=None, effort=None):
     """Resolve + verify ALL prepare inputs, read-only (b7f6 t2).
 
     Nothing is created or written here, so the CLI can run it
@@ -2144,6 +2361,7 @@ def resolve_prepare_inputs(live_codex, live_skills, pin_file=None,
                       "sha256": sha256_bytes(data),
                       "text": data.decode("utf-8")})
     verify_pinned_sources(agents_bytes, skills_src, pin)
+    verify_pinned_settings(model, effort, pin)
     return {"pin": pin, "agents_src": agents_src,
             "agents_bytes": agents_bytes, "skills_src": skills_src,
             "extra": extra}
@@ -2159,7 +2377,7 @@ def prepare_home(scratch, live_codex, braind_home, braind_bin, model, effort,
     inputs = resolve_prepare_inputs(
         live_codex, live_skills, pin_file=pin_file,
         extra_config=extra_config, agents_file=agents_file,
-        skills_dir=skills_dir)
+        skills_dir=skills_dir, model=model, effort=effort)
     pin = inputs["pin"]
     agents_src = inputs["agents_src"]
     agents_bytes = inputs["agents_bytes"]
@@ -2456,7 +2674,9 @@ def main():
         resolve_prepare_inputs(
             args.live_codex_home, args.live_skills,
             pin_file=pin_file, extra_config=args.extra_config,
-            agents_file=args.agents_file, skills_dir=args.skills_dir)
+            agents_file=args.agents_file, skills_dir=args.skills_dir,
+            model=args.model or "gpt-6.2-sol",
+            effort=args.effort or "xhigh")
     # One execution owns this scratch root from prior-state
     # loading through manifest + link publication (b7f6-3); a
     # second execution refuses instead of racing it.
@@ -2508,6 +2728,11 @@ def main():
 
     pin = load_pin(pin_file)
     additions = verify_pinned_in_home(codex_home, pin)
+    # pin_verified is the OUTCOME of the verification above
+    # (schema-valid pin, sources and in-home base checked,
+    # settings matched), never merely "a pin object exists"
+    # (b7f6 t3: `{}` was not None and certified unchecked).
+    pin_verified = pin is not None
     snapshot = snapshot_codex_home(codex_home)
     safe_write_json(os.path.join(args.scratch, "execute-snapshot.json"),
                     snapshot, args.live_codex_home)
@@ -2539,7 +2764,7 @@ def main():
     # the attempt file, stamped on every new row, and required to
     # match retained binding observations before any merge.
     config_fp = attempt_config_fingerprint(
-        pin is not None, snapshot, settings["arm"], settings["model"],
+        pin_verified, snapshot, settings["arm"], settings["model"],
         settings["effort"])
     frozen_order = [t["id"] for t in list_tasks(None)]
     # Published copies are the authoritative evidence for
@@ -2602,7 +2827,7 @@ def main():
                    "live_skills", bool(manifest.get("skills_source"))),
                "skills_source": manifest.get("skills_source"),
                "skills_fingerprint": manifest.get("skills_fingerprint"),
-               "pin_verified": pin is not None,
+               "pin_verified": pin_verified,
                "config_fingerprint": config_fp,
                "active_layer": {
                    "snapshot_aggregate_sha256": snapshot["aggregate_sha256"],
@@ -2631,7 +2856,7 @@ def main():
                       live_codex=args.live_codex_home)
         row["attempt"] = attempt_no
         row["config_fingerprint"] = config_fp["fingerprint_sha256"]
-        row["pin_verified"] = pin is not None
+        row["pin_verified"] = pin_verified
         print(f"   exit={row['codex_exit']} check_pass={row['check_pass']} "
               f"thread={row['thread_id']} {row['seconds']}s", flush=True)
         new_rows.append(row)
@@ -2642,7 +2867,7 @@ def main():
         os.path.join(args.scratch, attempt_rel),
         {"attempt": attempt_no, "arm": settings["arm"],
          "model": settings["model"], "effort": settings["effort"],
-         "pin_verified": pin is not None,
+         "pin_verified": pin_verified,
          "config_fingerprint": config_fp,
          "started": attempt_started, "finished": finished,
          "task_ids": [r["id"] for r in new_rows], "tasks": new_rows},
@@ -2683,7 +2908,7 @@ def main():
     results["attempts"] = prior_attempts + [
         {"attempt": attempt_no, "file": attempt_rel,
          "task_ids": [r["id"] for r in new_rows],
-         "pin_verified": pin is not None,
+         "pin_verified": pin_verified,
          "config_fingerprint": config_fp,
          "started": attempt_started, "finished": finished}]
     results["recovered_unpublished_attempts"] = (

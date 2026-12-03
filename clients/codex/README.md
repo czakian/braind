@@ -16,9 +16,14 @@ hooks plan item 20), not inferred from docs or from other harnesses.
 - **`skills/`** — the nine user-facing skills (`create-brain`,
   `create-skill`, `attach`, `detach`, `learn`, `relearn`, `forget`,
   `discover`, `scheme`), each carrying only the invariant contract
-  (frontmatter `name` + `description` only — Codex ignores
-  `allowed-tools` / `disable-model-invocation` / `user-invocable`,
-  and excludes a skill whose `description` is missing) and fetching
+  (frontmatter `name` + `description` only — the C1 trial proved
+  Codex excludes a skill whose `description` is missing, and that
+  `disable-model-invocation: true` did not prevent implicit
+  invocation of the trial skill; whether `allowed-tools` limits
+  tools after a skill loads, and whether `user-invocable: false`
+  blocks explicit user invocation of that same skill, were NOT
+  established by that trial, so shipped skills rely on neither
+  field) and fetching
   its current procedure from the `skills/braind` brain. No
   conversational-alias directories: Codex selects on
   name+description and needs no per-spelling dirs, so aliases are

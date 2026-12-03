@@ -139,6 +139,7 @@ class TestPinnedInputs(unittest.TestCase):
             rows.append(f"{rel}\0{h}")
         pin = {
             "agents_sha256": hashlib.sha256(agents_text.encode()).hexdigest(),
+            "model": "gpt-6.2-sol", "effort": "xhigh",
             "skills": {"file_count": len(files),
                        "aggregate_sha256": hashlib.sha256(
                            "\n".join(rows).encode()).hexdigest(),
@@ -2308,6 +2309,214 @@ class TestB7f6Findings(unittest.TestCase):
         self.assertNotIn("Muse (`scan_claude`)", proto)
         self.assertNotIn("Claude parses post-window", readme)
         self.assertIn("117 post-window Muse sessions", proto)
+
+    # --- b7f6 turn-3 (item 21): each test below was written to
+    # FAIL on the code reviewed in turn-03.
+
+    # b7f6 t3-1: final provenance verification must cover every
+    # probe-eligible contributor, not only binding rows. A row
+    # with an unknown checker result (check_pass=None) is not
+    # binding, but it is in the firing-rate denominator.
+    def test_eligible_unknown_check_unpinned_row_refused(self):
+        manifest = {"pin_verified": True,
+                    "config_fingerprint":
+                        {"fingerprint_sha256": "fp-pinned"},
+                    "rollout_selection":
+                        {"probe_eligible_tasks": ["T01"]}}
+        row = {"id": "T01", "thread_id": "th-1",
+               "rollout": "/x/rollout-th-1.jsonl",
+               "check_pass": None, "eligible": True,
+               "pin_verified": False,
+               "config_fingerprint": "fp-unpinned"}
+        self.assertFalse(run_arm.row_is_binding(row))
+        with self.assertRaises(SystemExit):
+            run_arm.verify_manifest_config_matches_cohort(
+                manifest, [row])
+
+    # b7f6 t3-1b: a legacy eligible row with NO stamps at all
+    # cannot join a pin-verified cohort; wholly legacy /
+    # explicitly unpinned cohorts keep their honest labels.
+    def test_eligible_unstamped_row_refused_in_pinned_cohort(self):
+        row = {"id": "T01", "thread_id": "th-1",
+               "rollout": "/x/rollout-th-1.jsonl",
+               "check_pass": True, "eligible": True}
+        pinned = {"pin_verified": True,
+                  "config_fingerprint":
+                      {"fingerprint_sha256": "fp-pinned"},
+                  "rollout_selection":
+                      {"probe_eligible_tasks": ["T01"]}}
+        with self.assertRaises(SystemExit):
+            run_arm.verify_manifest_config_matches_cohort(
+                pinned, [row])
+        # Wholly legacy manifest (no pin claim) still passes.
+        run_arm.verify_manifest_config_matches_cohort(
+            {"rollout_selection": {"probe_eligible_tasks": ["T01"]}},
+            [dict(row)])
+        # Explicitly unpinned manifest + unpinned row passes.
+        run_arm.verify_manifest_config_matches_cohort(
+            {"pin_verified": False,
+             "config_fingerprint": {"fingerprint_sha256": "fp-u"},
+             "rollout_selection": {"probe_eligible_tasks": ["T01"]}},
+            [dict(row, pin_verified=False,
+                  config_fingerprint="fp-u")])
+
+    # b7f6 t3-1c: end-to-end at staging — an eligible row with
+    # unknown check result and unpinned stamps must refuse a
+    # pin-verified manifest in build_probe_home_and_selection.
+    def test_staging_refuses_eligible_unknown_check_unpinned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            src = self._rollout(tmp, u1, "T01", work=True)
+            rows = [self._row("T01", u1, src, check=None,
+                              pin_verified=False)]
+            run_arm.annotate_probe_eligibility(rows)
+            self.assertTrue(rows[0]["eligible"])
+            self.assertFalse(run_arm.row_is_binding(rows[0]))
+            manifest = {"pin_verified": True,
+                        "config_fingerprint": {
+                            "fingerprint_sha256": "fp-pinned"}}
+            with self.assertRaises(SystemExit):
+                run_arm.build_probe_home_and_selection(
+                    scratch, rows, live, order=["T01"],
+                    manifest=manifest)
+
+    # b7f6 t3-2: an empty or unrelated pin document refuses at
+    # load; it must never certify pin_verified unchecked.
+    def test_empty_or_unrelated_pin_refused(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, doc in (
+                    ("empty", {}),
+                    ("unrelated", {"foo": "bar"}),
+                    ("agents_only", {
+                        "agents_sha256": hashlib.sha256(
+                            b"A\n").hexdigest()}),
+                    ("bad_agents_hash", {
+                        "agents_sha256": "not-a-hash",
+                        "model": "gpt-6.2-sol", "effort": "xhigh",
+                        "skills": {"file_count": 0,
+                                   "aggregate_sha256": hashlib.sha256(
+                                       b"").hexdigest(),
+                                   "files": {}}})):
+                with self.subTest(name=name):
+                    p = os.path.join(tmp, f"pin-{name}.json")
+                    json.dump(doc, open(p, "w"))
+                    with self.assertRaises(SystemExit):
+                        run_arm.load_pin(p)
+            # Direct verifiers refuse {} too (not "disabled").
+            with self.assertRaises(SystemExit):
+                run_arm.verify_pinned_sources(b"A\n", None, {})
+            with self.assertRaises(SystemExit):
+                run_arm.verify_pinned_in_home(tmp, {})
+            # The committed pin still loads.
+            self.assertTrue(run_arm.load_pin(None)["agents_sha256"])
+
+    # b7f6 t3-3: a linked view/session root resolving outside
+    # the locked scratch is never trusted.
+    def test_linked_roots_outside_scratch_not_trusted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            sessions = os.path.join(
+                scratch, "home", ".codex", "sessions")
+            os.makedirs(sessions)
+            outside = os.path.join(tmp, "outside")
+            os.makedirs(os.path.join(outside, "digest1", ".codex",
+                                     "sessions"))
+            os.symlink(outside, os.path.join(scratch, "probe-homes"))
+            prior = {"probe_home": os.path.join(
+                scratch, "probe-homes", "digest1")}
+            with self.assertRaises(SystemExit):
+                run_arm.trusted_sessions_trees(scratch, prior)
+            # Rebinding must not adopt a copy under the link.
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            src = self._rollout(os.path.join(tmp, "src"), u1, "T01")
+            copy = os.path.join(
+                outside, "digest1", ".codex", "sessions",
+                os.path.basename(src))
+            shutil.copyfile(src, copy)
+            stored = os.path.join(
+                scratch, "probe-homes", "digest1", ".codex",
+                "sessions", os.path.basename(src))
+            row = self._row("T01", u1, src, check=False)
+            prior2 = {"tasks": [row],
+                      "rollout_selection": {
+                          "probe_home_rollout_files": {"T01": stored}}}
+            run_arm.rebind_published_rollout_copies(
+                prior2, scratch=scratch)
+            self.assertEqual(row["rollout"], src)
+
+    def test_linked_sessions_root_outside_scratch_not_trusted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = os.path.join(tmp, "scratch")
+            codex = os.path.join(scratch, "home", ".codex")
+            os.makedirs(codex)
+            outside = os.path.join(tmp, "outside-sessions")
+            os.makedirs(outside)
+            os.symlink(outside, os.path.join(codex, "sessions"))
+            with self.assertRaises(SystemExit):
+                run_arm.existing_trusted_trees(scratch)
+
+    # b7f6 t3-5: a pinned effort/model mismatch refuses BEFORE
+    # scratch state (directory + lock) is created.
+    def test_pinned_effort_mismatch_creates_no_scratch_state(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = TestPinnedInputs()._pin(
+                tmp, "A\n", {"s1/SKILL.md": "skill\n"})
+            live = os.path.join(tmp, "live")
+            os.makedirs(os.path.join(live, "skills", "s1"))
+            open(os.path.join(live, "AGENTS.md"), "w").write("A\n")
+            open(os.path.join(live, "skills", "s1", "SKILL.md"),
+                 "w").write("skill\n")
+            for extra in (["--effort", "low"],
+                          ["--model", "other-model"]):
+                with self.subTest(extra=extra):
+                    scratch = os.path.join(
+                        tmp, "scratch-" + extra[1].replace("/", "-"))
+                    argv = ["run_arm.py", "--scratch", scratch,
+                            "--prepare-only",
+                            "--live-codex-home", live,
+                            "--pin-file", pin, "--live-skills"] + extra
+                    with mock.patch.object(sys, "argv", argv):
+                        with self.assertRaises(SystemExit) as cm:
+                            run_arm.main()
+                    self.assertIn("pin", str(cm.exception).lower())
+                    self.assertFalse(os.path.exists(scratch))
+
+    # b7f6 t3-6: rebinding to the published copy must not
+    # change the view digest: fully rejected retries reuse the
+    # same immutable view instead of copying it again.
+    def test_rebound_copy_reuses_same_probe_view(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            src = self._rollout(os.path.join(tmp, "src"), u1, "T01")
+            home1 = run_arm.build_probe_home(
+                scratch, [self._row("T01", u1, src)], live,
+                order=["T01"])
+            copy1 = os.path.join(home1, ".codex", "sessions",
+                                 os.path.basename(src))
+            home2 = run_arm.build_probe_home(
+                scratch, [self._row("T01", u1, copy1)], live,
+                order=["T01"])
+            self.assertEqual(os.path.realpath(home2),
+                             os.path.realpath(home1))
+            copy2 = os.path.join(home2, ".codex", "sessions",
+                                 os.path.basename(src))
+            home3 = run_arm.build_probe_home(
+                scratch, [self._row("T01", u1, copy2)], live,
+                order=["T01"])
+            self.assertEqual(os.path.realpath(home3),
+                             os.path.realpath(home1))
+            views = [d for d in os.listdir(
+                os.path.join(scratch, "probe-homes"))
+                if not d.startswith(".staging-")]
+            self.assertEqual(len(views), 1, views)
 
 
 if __name__ == "__main__":

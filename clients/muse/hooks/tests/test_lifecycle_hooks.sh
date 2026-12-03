@@ -2705,6 +2705,150 @@ catfiles "$TPST" "$AB1" "$AB2"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(explicitly INVISIBLE drain to A, unseen item, no snapshot) blocks (53ca t5 #7 invisible control)" $?
 
+# --- Fresh review 53ca turn 6: retirement is ORDER-INDEPENDENT (a
+# materialization claim stays provisional until ownership evidence
+# is complete), causation provenance is TRANSITIVE and durable
+# through queue->drain chains and conflicting parents, equivalent
+# start references CANONICALIZE to one identity (aliases merged on
+# replay, entries consumed by run_id==intent id) before any
+# decision, and a malformed payload.kind discriminator is
+# INDETERMINATE, never a non-user task.
+AC1="$TMPH/ac1"; AC2="$TMPH/ac2"; AC3="$TMPH/ac3"; AC4="$TMPH/ac4"
+AC5="$TMPH/ac5"; AC6="$TMPH/ac6"; AC7="$TMPH/ac7"; AC8="$TMPH/ac8"
+mk_drained_norecv_caus(){ # prompt_text, body_text, outfile, record_id, causation_id, item_id
+  python3 -c 'import json,sys; snap={"disposition":"steer","source":{"source":"user_steer"},"body":sys.argv[2],"payload":{"prompt":sys.argv[1]}}; ev={"kind":"inbox_item_drained","item_id":sys.argv[6],"delivery_snapshot":snap}; print(json.dumps({"id":sys.argv[4],"causation_id":sys.argv[5],"payload_type":"runtime.session","payload":{"event":ev,"kind":"run"}}))' "$1" "$2" "$3" "$4" "$5" "$6" > "$3"
+}
+mk_started_run_caus_nosrc(){ # prompt, outfile, run_id, record_id, causation_id — started caus-linked, NO source id
+  python3 -c 'import json,sys; print(json.dumps({"id":sys.argv[4],"causation_id":sys.argv[5],"payload_type":"runtime.session","payload":{"event":{"kind":"started","prompt":sys.argv[1]},"kind":"run","run_id":sys.argv[3]}}))' "$1" "$2" "$3" "$4" "$5" > "$2"
+}
+mk_started_kind_raw(){ # prompt, outfile, raw payload.kind JSON, record_id — started with arbitrary discriminator
+  python3 -c 'import json,sys; print(json.dumps({"id":sys.argv[4],"payload_type":"runtime.session","payload":{"event":{"kind":"started","prompt":sys.argv[1]},"kind":json.loads(sys.argv[3])}}))' "$1" "$2" "$3" "$4" > "$2"
+}
+# (t6 #1) The t5 #3 AB fixtures REORDERED 1,2,3,5,6,4: the
+# materialization claiming Q for IA/run-A arrives BEFORE IB's
+# accepted record. Retirement must stay provisional: when IB
+# arrives and proves Q is IB's, the earlier IA claim is
+# invalidated and the exact reply stays silent — the same
+# ownership evidence in either order decides alike.
+mk_intent_id "fix the hooks and note the gotcha" "$AC1" "intent-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$AC2" "run-A" "rec-start-A"
+mk_queued_caus "Return only JSON." "$AC3" "item-Q" "rec-que-Q" "intent-B"
+mk_intent_id "Check the tests." "$AC4" "intent-B" "rec-acc-B"
+mk_started_run "summarize the second issue" "$AC5" "run-B" "rec-start-B"
+mk_mat_delivery "$AC6" "intent-A" "run-A" "rec-que-Q" "rec-acc-A"
+catfiles "$TPST" "$AC1" "$AC2" "$AC3" "$AC5" "$AC6" "$AC4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(AB order 1,2,3,5,6,4: mat claims Q for IA before IB arrives) silent (53ca t6 #1)" $?
+mk_mat_delivery "$AC6" "intent-B" "run-A" "rec-que-Q" "rec-acc-B"
+catfiles "$TPST" "$AC1" "$AC2" "$AC3" "$AC5" "$AC6" "$AC4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(AB reorder, mat consistently for IB to old A, IB late) blocks (53ca t6 #1 control)" $?
+# (t6 #2) Delayed causation CHAIN: queue q (caus IB) -> drain d
+# (caus q, body exact), IB's accepted record only after d.
+# Ownership must propagate IB -> q -> d, so a delivery naming
+# IA beside d conflicts even though IB arrived after both.
+mk_intent_id "fix the hooks and note the gotcha" "$AC1" "intent-A" "rec-acc-A"
+mk_started_run "fix the hooks and note the gotcha" "$AC2" "run-A" "rec-start-A"
+mk_queued_caus "Check the tests." "$AC3" "item-Q" "rec-que-Q" "intent-B"
+mk_drained_norecv_caus "Return only JSON." "Return only JSON." "$AC4" "rec-drn-D" "rec-que-Q" "item-Q"
+mk_intent_id "Check the clock." "$AC5" "intent-B" "rec-acc-B"
+mk_started_run "summarize the second issue" "$AC6" "run-B" "rec-start-B"
+catfiles "$TPST" "$AC1" "$AC2" "$AC3" "$AC4" "$AC5" "$AC6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(chain q->d exact, IB late + B benign, PREFIX) silent (53ca t6 #2 prefix)" $?
+mk_mat_delivery "$AC7" "intent-A" "run-A" "rec-drn-D" "rec-acc-A"
+catfiles "$TPST" "$AC1" "$AC2" "$AC3" "$AC4" "$AC5" "$AC6" "$AC7"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(delivery naming IA beside chain drain d-for-IB) silent (53ca t6 #2)" $?
+mk_mat_delivery "$AC7" "intent-B" "run-A" "rec-drn-D" "rec-acc-B"
+catfiles "$TPST" "$AC1" "$AC2" "$AC3" "$AC4" "$AC5" "$AC6" "$AC7"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(chain drain exact proven to old A under IB, B benign) blocks (53ca t6 #2 control)" $?
+# (t6 #2b) An already-CONFLICTING parent (intent-X claimed by two
+# accepted records) taints its queue/drain descendants: a
+# materialization claiming the drain for IA must not release it.
+mk_intent_id "Check alpha." "$AC3" "intent-X" "rec-acc-X1"
+mk_intent_id "Check beta." "$AC4" "intent-X" "rec-acc-X2"
+mk_queued_caus "Check gamma." "$AC5" "item-Q" "rec-que-Q" "intent-X"
+mk_drained_norecv_caus "Return only JSON." "Return only JSON." "$AC6" "rec-drn-D" "rec-que-Q" "item-Q"
+mk_started_run "summarize the second issue" "$AC7" "run-B" "rec-start-B"
+mk_mat_delivery "$AC8" "intent-A" "run-A" "rec-drn-D" "rec-acc-A"
+catfiles "$TPST" "$AC1" "$AC2" "$AC3" "$AC4" "$AC5" "$AC6" "$AC7" "$AC8"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(drain under twice-claimed intent-X, mat claims it for IA) silent (53ca t6 #2 conflict-parent)" $?
+# (t6 #3a) Equivalent start references: B's caus-linked start has
+# NO source alias; a compatible replay first SUPPLIES src-run-B.
+# A delayed confirmation claiming exact N for run B must decide
+# alike whether it names the session record or only the source
+# alias — both canonicalize to the IB-owned start.
+mk_intent_id "fix the hooks and note the gotcha" "$AC1" "intent-B" "rec-acc-B"
+mk_started_run_caus_nosrc "fix the hooks and note the gotcha" "$AC2" "run-B" "rec-start-B" "intent-B"
+mk_started_run "fix the hooks and note the gotcha" "$AC3" "run-B" "rec-start-B"
+mk_intent_id "Return only JSON." "$AC4" "intent-N" "rec-acc-N"
+mk_started_run "summarize the second issue" "$AC5" "run-C" "rec-start-C"
+catfiles "$TPST" "$AC1" "$AC2" "$AC3" "$AC4" "$AC5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(B start nosrc + replay supplies src + exact N + C, PREFIX) silent (53ca t6 #3a prefix)" $?
+mk_mat_refs "$AC6" "intent-N" "run-B" "" "src-run-B" "rec-acc-N"
+catfiles "$TPST" "$AC1" "$AC2" "$AC3" "$AC4" "$AC5" "$AC6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(confirmation claims N for B naming ONLY replay-supplied src alias) silent (53ca t6 #3a)" $?
+mk_mat_refs "$AC6" "intent-N" "run-B" "rec-start-B" "" "rec-acc-N"
+catfiles "$TPST" "$AC1" "$AC2" "$AC3" "$AC4" "$AC5" "$AC6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(confirmation claims N for B naming session record) silent (53ca t6 #3a session)" $?
+mk_intent_id "also check timing." "$AC4" "intent-N" "rec-acc-N"
+mk_mat_refs "$AC6" "intent-B" "run-B" "" "src-run-B" "rec-acc-B"
+catfiles "$TPST" "$AC1" "$AC2" "$AC3" "$AC4" "$AC5" "$AC6"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(consistent IB confirmation via src alias only + benign N, C benign) blocks (53ca t6 #3a control)" $?
+# (t6 #3b) B's start consumes IB's accepted entry by matching
+# run_id to the INTENT ID (no causation at all), on BOTH start
+# paths: that identity match must persist IB as the canonical
+# start's owner, so a later confirmation claiming exact N for
+# run B beside that start conflicts instead of retiring N.
+mk_intent_id "fix the hooks and note the gotcha" "$AC1" "run-B" "rec-acc-B"
+mk_started_run "fix the hooks and note the gotcha" "$AC2" "run-B" "rec-start-B"
+mk_intent_id "Return only JSON." "$AC3" "intent-N" "rec-acc-N"
+mk_started_run "summarize the second issue" "$AC4" "run-C" "rec-start-C"
+mk_mat_refs "$AC5" "intent-N" "run-B" "rec-start-B" "src-run-B" "rec-acc-N"
+catfiles "$TPST" "$AC1" "$AC2" "$AC3" "$AC4" "$AC5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(started consumed IB via run_id==intent id; confirmation claims N for B) silent (53ca t6 #3b started)" $?
+mk_tiu_id "fix the hooks and note the gotcha" "$AC2" "run-B" "rec-start-B"
+mk_mat_refs "$AC5" "intent-N" "run-B" "rec-start-B" "" "rec-acc-N"
+catfiles "$TPST" "$AC1" "$AC2" "$AC3" "$AC4" "$AC5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(tiu consumed IB via run_id==intent id; confirmation claims N for B) silent (53ca t6 #3b tiu)" $?
+mk_intent_id "also check timing." "$AC3" "intent-N" "rec-acc-N"
+mk_mat_refs "$AC5" "run-B" "run-B" "rec-start-B" "" "rec-acc-B"
+catfiles "$TPST" "$AC1" "$AC2" "$AC3" "$AC4" "$AC5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(consistent run_id==intent confirmation + benign N, C benign) blocks (53ca t6 #3b control)" $?
+# (t6 #4) A present-but-malformed payload.kind discriminator on a
+# started record carrying "Do not use tools." is indeterminate:
+# only the recognized non-user kind ("task") may be ignored.
+mk_started_run "fix the hooks and note the gotcha" "$AC1" "run-A" "rec-start-A"
+for RAWKIND in 'null' 'false' '{}' '"future_record"'; do
+  mk_started_kind_raw "Do not use tools." "$AC2" "$RAWKIND" "rec-badkind"
+  catfiles "$TPST" "$AC1" "$AC2"
+  run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+  [[ -z "$OUT" && $EC -eq 0 ]]; check "stop(started payload.kind=$RAWKIND + no-tools prompt) silent (53ca t6 #4)" $?
+done
+mk_started_kind_raw "Do not use tools." "$AC2" 'null' "rec-badkind"
+mk_started_run "summarize the second issue" "$AC3" "run-B" "rec-start-B"
+catfiles "$TPST" "$AC1" "$AC2" "$AC3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(malformed discriminator + later benign start) silent (53ca t6 #4 later)" $?
+mk_started_kind_raw "Do not use tools." "$AC2" '"run"' "rec-runkind"
+catfiles "$TPST" "$AC1" "$AC2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(started payload.kind=run + no-tools prompt) silent (53ca t6 #4 run control)" $?
+mk_started_kind_raw "Do not use tools." "$AC2" '"task"' "rec-taskkind"
+catfiles "$TPST" "$AC1" "$AC2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(explicit task discriminator ignored, benign A) blocks (53ca t6 #4 task control)" $?
+
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)
 for PROMPT in "Do not call any tools. Reply with exactly: NOTED" \

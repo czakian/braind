@@ -1163,6 +1163,42 @@ impl AppState {
         sessions.get(id).cloned().unwrap_or_default()
     }
 
+    /// The session state a checkpoint publish will seed from
+    /// (b149 turn-8 F1): the live cached clone when there is
+    /// one, otherwise EXACTLY the rebuild seed
+    /// `update_session_inner` proposes from on a cache miss —
+    /// an expired-but-retained row contributes its retained
+    /// cursor, subscriptions, and agent labels (attach scope
+    /// cleared), a never-seen id starts default, and an ENDED
+    /// agent refuses with [`StoreError::SessionEnded`], cache
+    /// evicted, just as publication would. Ack validation and
+    /// the pre-write checkpoint comparison read through HERE,
+    /// so expiry or an agent end can never make the comparison
+    /// pass against a default session while publication loads
+    /// (or refuses) the retained checkpoint behind it.
+    /// Read-only: nothing is inserted or persisted.
+    pub fn checkpoint_session(&self, id: &str) -> Result<Session, StoreError> {
+        let mut sessions = self.sessions.lock().unwrap();
+        self.expire_locked(&mut sessions, Utc::now());
+        if let Some(existing) = sessions.get(id).cloned() {
+            // A session cached before its agent was ended must
+            // refuse here, not at the publish persist after
+            // receipts were written (the restore_status rule).
+            if let Some(restored) = self.registry.restore(id)? {
+                if restored
+                    .agent
+                    .as_ref()
+                    .is_some_and(|a| a.ended_at.is_some())
+                {
+                    sessions.remove(id);
+                    return Err(StoreError::SessionEnded(id.to_string()));
+                }
+            }
+            return Ok(existing);
+        }
+        self.seed_for_rebuild(id)
+    }
+
     /// Refresh one live session's activity at `now` without returning
     /// its scope — the dispatch-entry heartbeat (R3): every verb
     /// traverses `tools::dispatch`, including query/state/pointer-
@@ -1604,28 +1640,45 @@ impl AppState {
     /// the end (`emit_presence_delta` logs loudly instead) — the
     /// derived roster is the truth either way.
     pub async fn end_agent(&self, agent_id: &str) -> Result<bool, StoreError> {
-        let snapshot: Option<(String, Session)> = self
-            .registry
-            .restore_all()?
-            .into_iter()
-            .find(|r| r.agent.as_ref().is_some_and(|a| a.agent_id == agent_id))
-            .map(|restored| {
-                let session_id = restored.session_id.clone();
-                let session = self
-                    .sessions
-                    .lock()
-                    .unwrap()
-                    .get(&session_id)
-                    .cloned()
-                    .unwrap_or_else(|| session_from_restored(&restored));
-                (session_id, session)
-            });
-        if !self.registry.end(agent_id, Utc::now())? {
-            return Ok(false);
+        // Turn-8 F2: the end commit + eviction serialize with
+        // ack settlement under the EXCLUSIVE settlement guard
+        // (open, then sessions — the lock order everywhere).
+        // An ack mid-span (receipt settled, checkpoint not yet
+        // published) therefore commits in full before the end
+        // lands; an end that wins the guard first is seen by
+        // the ack's under-guard `checkpoint_session` check,
+        // which refuses receipt-free. The snapshot is taken
+        // inside the guard so it names the session as the
+        // settled ack left it. The guard is released BEFORE
+        // the presence emit below, which opens brains.
+        let snapshot: Option<(String, Session)>;
+        {
+            let _open = self.settlement_guard().await;
+            snapshot = self
+                .registry
+                .restore_all()?
+                .into_iter()
+                .find(|r| r.agent.as_ref().is_some_and(|a| a.agent_id == agent_id))
+                .map(|restored| {
+                    let session_id = restored.session_id.clone();
+                    let session = self
+                        .sessions
+                        .lock()
+                        .unwrap()
+                        .get(&session_id)
+                        .cloned()
+                        .unwrap_or_else(|| session_from_restored(&restored));
+                    (session_id, session)
+                });
+            if !self.registry.end(agent_id, Utc::now())? {
+                return Ok(false);
+            }
+            if let Some((session_id, _)) = &snapshot {
+                self.sessions.lock().unwrap().remove(session_id);
+            }
         }
         match snapshot {
             Some((session_id, session)) => {
-                self.sessions.lock().unwrap().remove(&session_id);
                 self.emit_presence_delta(&session_id, &session, crate::bus::PresenceChange::Ended)
                     .await;
             }

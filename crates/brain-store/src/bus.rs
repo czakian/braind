@@ -306,7 +306,13 @@ pub fn merge_pages_for_delivery(
 /// `{"v":1,"pos":{"<canonical brain name>":<seq>}}`; blob v2 adds
 /// `"inc":{"<canonical brain name>":"<source incarnation id>"}` —
 /// the incarnation each position was earned against
-/// ([`Partition::bus_source_id`](crate::Partition::bus_source_id)).
+/// ([`Partition::bus_source_id`](crate::Partition::bus_source_id));
+/// blob v3 additionally carries any PENDING legacy-continuity
+/// proof as `"legacy_proof":{"<name>":"<receipt agent>"}` so a
+/// reconciled-but-unsettled cursor round-trips its settlement
+/// check instead of dropping it (turn-8 F4). Cursors with no
+/// pending proof encode at the lowest version that fits, so
+/// ordinary checkpoints stay byte-stable at v1/v2.
 /// A position is only spendable against its own incarnation: a
 /// brain recreated under the same name is a new log whose fresh
 /// sequence must restart its subscribers at zero, while the
@@ -342,14 +348,17 @@ pub struct Cursor {
     pos: BTreeMap<BrainName, i64>,
     inc: BTreeMap<BrainName, String>,
     legacy: BTreeSet<BrainName>,
-    // In-memory only (turn-7 F4): for a position reconciliation
-    // kept on a legacy-continuity proof, the receipt agent whose
-    // durable `presented` row proved it. Settlement re-checks
-    // the predecessor under the token's OWN receipt keys, so a
-    // position proven by another agent's receipt can never
-    // validate this agent's advance. Never encoded: a decoded
-    // bound position needs no proof, a decoded unbound one is
-    // `legacy` again.
+    // Pending legacy-continuity proof (turn-7 F4): for a
+    // position reconciliation kept on a proof, the receipt
+    // agent whose durable `presented` row proved it.
+    // Settlement re-checks the predecessor under the token's
+    // OWN receipt keys, so a position proven by another
+    // agent's receipt can never validate this agent's
+    // advance. The check is PENDING until an advance settles
+    // past the proven position, so it round-trips through
+    // the blob (v3 `legacy_proof`, turn-8 F4): serializing a
+    // reconciled cursor must never silently drop it and let
+    // the identical advance through unchecked.
     legacy_proof: BTreeMap<BrainName, String>,
 }
 
@@ -359,6 +368,8 @@ struct CursorBlob {
     pos: BTreeMap<String, i64>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     inc: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    legacy_proof: BTreeMap<String, String>,
 }
 
 /// The decode side, hand-written because a derived struct decoder
@@ -374,6 +385,9 @@ struct CursorBlobDe {
     // frozen v1 shape has no such field, so version validation
     // must see presence, not just a non-empty map.
     inc_present: bool,
+    legacy_proof: Vec<(String, String)>,
+    // Same presence rule for the v3-only proof field.
+    legacy_proof_present: bool,
 }
 
 impl<'de> Deserialize<'de> for CursorBlobDe {
@@ -386,7 +400,9 @@ impl<'de> Deserialize<'de> for CursorBlobDe {
             type Value = CursorBlobDe;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(r#"a cursor blob object {"v":1|2,"pos":{...},"inc":{...}}"#)
+                f.write_str(
+                    r#"a cursor blob object {"v":1|2|3,"pos":{...},"inc":{...},"legacy_proof":{...}}"#,
+                )
             }
 
             fn visit_map<A: MapAccess<'de>>(
@@ -396,6 +412,7 @@ impl<'de> Deserialize<'de> for CursorBlobDe {
                 let mut v: Option<u64> = None;
                 let mut pos: Option<Vec<(String, i64)>> = None;
                 let mut inc: Option<Vec<(String, String)>> = None;
+                let mut legacy_proof: Option<Vec<(String, String)>> = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "v" => {
@@ -416,9 +433,15 @@ impl<'de> Deserialize<'de> for CursorBlobDe {
                             }
                             inc = Some(map.next_value::<IncMap>()?.0);
                         }
+                        "legacy_proof" => {
+                            if legacy_proof.is_some() {
+                                return Err(de::Error::duplicate_field("legacy_proof"));
+                            }
+                            legacy_proof = Some(map.next_value::<IncMap>()?.0);
+                        }
                         other => {
                             return Err(de::Error::custom(format!(
-                                "unknown field {other:?} in cursor blob (expected \"v\"/\"pos\"/\"inc\")"
+                                "unknown field {other:?} in cursor blob (expected \"v\"/\"pos\"/\"inc\"/\"legacy_proof\")"
                             )));
                         }
                     }
@@ -428,6 +451,8 @@ impl<'de> Deserialize<'de> for CursorBlobDe {
                     pos: pos.ok_or_else(|| de::Error::missing_field("pos"))?,
                     inc_present: inc.is_some(),
                     inc: inc.unwrap_or_default(),
+                    legacy_proof_present: legacy_proof.is_some(),
+                    legacy_proof: legacy_proof.unwrap_or_default(),
                 })
             }
         }
@@ -513,7 +538,10 @@ impl<'de> Deserialize<'de> for IncMap {
     }
 }
 
-const CURSOR_BLOB_VERSION: u64 = 2;
+/// The newest blob version this build reads (v3 = v2 plus a
+/// pending `legacy_proof`); encoding picks the LOWEST version
+/// that carries the cursor, so only proof-bearing cursors are v3.
+const CURSOR_BLOB_VERSION: u64 = 3;
 
 /// Cursor positions are keyed ONLY by canonical source names
 /// (`<user>/<host>/<local path>`, §2): a local spelling would be
@@ -559,14 +587,19 @@ impl Cursor {
         match parsed.v {
             // The frozen v1 shape carries NO `inc` field: its
             // mere presence — even as an empty map — is a v2-only
-            // field in a v1 blob and refuses (turn-7 F6).
+            // field in a v1 blob and refuses (turn-7 F6). The v3
+            // proof field is likewise foreign to v1 and v2.
             1 if parsed.inc_present => {
                 return Err(StoreError::InvalidCursor(
                     "incarnation bindings in a v1 cursor blob".into(),
                 ));
             }
-            1 => {}
-            v if v == CURSOR_BLOB_VERSION => {}
+            1..=2 if parsed.legacy_proof_present => {
+                return Err(StoreError::InvalidCursor(
+                    "legacy proof in a pre-v3 cursor blob".into(),
+                ));
+            }
+            1..=CURSOR_BLOB_VERSION => {}
             other => {
                 return Err(StoreError::InvalidCursor(format!(
                     "unsupported cursor version {other} (this build reads v1-v{CURSOR_BLOB_VERSION}); \
@@ -600,6 +633,30 @@ impl Cursor {
             }
             inc.insert(name, id);
         }
+        // The pending proof restores verbatim (turn-8 F4): it
+        // may only name a bound position this blob carries —
+        // the exact shape reconciliation stamps — anything
+        // else is a corrupt check and refuses loudly.
+        let mut legacy_proof = BTreeMap::new();
+        for (name, agent) in parsed.legacy_proof {
+            let name = BrainName::parse(&name).map_err(|_| {
+                StoreError::InvalidCursor(format!(
+                    "invalid source name {name:?} in cursor legacy_proof"
+                ))
+            })?;
+            require_canonical_source(&name)?;
+            if agent.is_empty() {
+                return Err(StoreError::InvalidCursor(format!(
+                    "empty legacy-proof agent for source {name}"
+                )));
+            }
+            if pos.get(&name).copied().unwrap_or(0) < 1 || !inc.contains_key(&name) {
+                return Err(StoreError::InvalidCursor(format!(
+                    "legacy proof for {name} without a bound position in the same blob"
+                )));
+            }
+            legacy_proof.insert(name, agent);
+        }
         // Every decoded position with no incarnation binding is
         // legacy-unproven (see the type notes): it must spend as
         // zero until an ack re-earns it against a proven log.
@@ -612,7 +669,7 @@ impl Cursor {
             pos,
             inc,
             legacy,
-            legacy_proof: BTreeMap::new(),
+            legacy_proof,
         })
     }
 
@@ -626,13 +683,18 @@ impl Cursor {
 
     /// Blob bytes; keys sorted (BTreeMap) so equal cursors encode
     /// byte-equal. A cursor with no incarnation bindings encodes
-    /// as the exact v1 bytes it always did; a bound cursor is v2.
+    /// as the exact v1 bytes it always did; a bound cursor is v2;
+    /// a cursor carrying a pending legacy proof is v3, so the
+    /// settlement check round-trips instead of being silently
+    /// dropped by serialization (turn-8 F4).
     pub fn encode(&self) -> Vec<u8> {
         let blob = CursorBlob {
-            v: if self.inc.is_empty() {
+            v: if !self.legacy_proof.is_empty() {
+                CURSOR_BLOB_VERSION
+            } else if self.inc.is_empty() {
                 1
             } else {
-                CURSOR_BLOB_VERSION
+                2
             },
             pos: self
                 .pos
@@ -641,6 +703,11 @@ impl Cursor {
                 .collect(),
             inc: self
                 .inc
+                .iter()
+                .map(|(n, s)| (n.as_str().to_string(), s.clone()))
+                .collect(),
+            legacy_proof: self
+                .legacy_proof
                 .iter()
                 .map(|(n, s)| (n.as_str().to_string(), s.clone()))
                 .collect(),
@@ -759,6 +826,12 @@ impl Cursor {
             }
             if last > pos {
                 next.pos.insert(source.clone(), last);
+                // The pending legacy proof named the OLD
+                // position as predecessor; the token carries
+                // that check into settlement, and the settled
+                // cursor must not re-demand a proof at the new
+                // position it just earned.
+                next.legacy_proof.remove(source);
             }
         }
         Ok(next)
@@ -2865,13 +2938,20 @@ impl Bus<'_> {
         Ok(validated.next_cursor().clone())
     }
 
-    /// Read-only settlement pre-flight for THIS source: every slot
-    /// the token carries here still resolves to a stored event at
-    /// the validated seq, and every already-committed slot holds a
-    /// durable presented row for the bound agent. Multi-source
-    /// callers verify ALL sources before settling ANY, so a refusal
-    /// is decided before any source writes.
+    /// Read-only settlement pre-flight for THIS source: the
+    /// partition is writable, every slot the token carries here
+    /// still resolves to a stored event at the validated seq,
+    /// and every already-committed slot holds a durable
+    /// presented row for the bound agent. Multi-source callers
+    /// verify ALL sources before settling ANY, so a refusal —
+    /// a poisoned partition included — is decided before any
+    /// source writes.
     pub fn verify_presented(&self, validated: &ValidatedAck) -> Result<()> {
+        // Turn-8 F3: writability is part of the preflight, not
+        // a surprise at settlement — a partition already known
+        // unwritable (poisoned) refuses HERE, before a
+        // multi-source caller settles any other source.
+        self.p.check_writable()?;
         let source = self.canonical_source()?;
         let conn = self.p.conn();
         verify_token_in(&conn, &source, validated)?;
@@ -8847,6 +8927,100 @@ mod tests {
         let token_t = legacy
             .validate_ack_reconciled(&reconciled, &[seq3], &sent_t)
             .unwrap();
+        p.bus().verify_presented(&token_t).unwrap();
+        p.bus().record_presented(&token_t).unwrap();
+        assert_eq!(
+            p.bus().acks(ids[2], "agent-t").unwrap(),
+            vec![AckState::Presented]
+        );
+    }
+
+    // b149 turn-8 F3 (item 25): multi-source preflight must
+    // refuse a partition already known unwritable BEFORE any
+    // source writes a receipt. With B poisoned up front, the
+    // verify-all-then-settle protocol stops at preflight and
+    // A gains no presented row.
+    #[test]
+    fn b149t8_verify_presented_refuses_poisoned_partition() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let alpha = named_partition(&dir_a, "team/alpha");
+        let beta = named_partition(&dir_b, "team/beta");
+        let a = append_n(&alpha, 980, 1);
+        let b = append_n(&beta, 990, 1);
+        let a1 = alpha.bus().sourced(&a[0].event_id).unwrap().unwrap();
+        let b1 = beta.bus().sourced(&b[0].event_id).unwrap().unwrap();
+        let mut sent = SentIds::new("sess-a", "agent-a");
+        sent.mark_sent_events(&[a1.clone(), b1.clone()]).unwrap();
+        let validated = Cursor::new().validate_ack(&[a1, b1], &sent).unwrap();
+
+        beta.poison();
+        alpha.bus().verify_presented(&validated).unwrap();
+        let err = beta.bus().verify_presented(&validated).unwrap_err();
+        assert!(
+            matches!(err, StoreError::Poisoned(_)),
+            "preflight refuses the poisoned source, got {err}"
+        );
+        // The protocol settles nothing after a failed preflight.
+        assert!(
+            alpha
+                .bus()
+                .acks(&a[0].event_id, "agent-a")
+                .unwrap()
+                .is_empty(),
+            "the first source has no receipt after the refused preflight"
+        );
+    }
+
+    // b149 turn-8 F4 (item 25): serializing a reconciled cursor
+    // must not discard its pending legacy-proof check. T's
+    // reconciled A=2 cursor round-trips through encode/decode,
+    // and S still cannot settle A3 on T's receipt, while T can.
+    #[test]
+    fn b149t8_reconciled_cursor_proof_survives_encode_decode() {
+        let (_d, p) = partition();
+        let evs = append_n(&p, 985, 3);
+        let ids: Vec<&str> = evs.iter().map(|e| e.event_id.as_str()).collect();
+        let mut sent_t = SentIds::new("sess-t", "agent-t");
+        mark(&mut sent_t, &p, &ids[..2]);
+        p.bus()
+            .ack_presented(&Cursor::new(), &ids[..2], &sent_t)
+            .unwrap();
+        let legacy = Cursor::decode(br#"{"v":1,"pos":{"tester/testhost/space":2}}"#).unwrap();
+        let reconciled = p
+            .bus()
+            .reconciled_cursor_for(&legacy, &["agent-t".to_string()])
+            .unwrap();
+
+        let roundtripped = Cursor::decode(&reconciled.encode()).unwrap();
+        assert_eq!(
+            roundtripped, reconciled,
+            "encode/decode round-trips the pending legacy-proof check"
+        );
+
+        let seq3 = p.bus().sourced(ids[2]).unwrap().unwrap();
+        let mut sent_s = SentIds::new("sess-s", "agent-s");
+        sent_s
+            .mark_sent_events(std::slice::from_ref(&seq3))
+            .unwrap();
+        let token_s = roundtripped
+            .validate_ack(std::slice::from_ref(&seq3), &sent_s)
+            .unwrap();
+        let err = p.bus().verify_presented(&token_s).unwrap_err();
+        assert!(
+            matches!(err, StoreError::AckRefused(_)),
+            "S cannot settle on T's proof after round-trip, got {err}"
+        );
+        assert!(p.bus().record_presented(&token_s).is_err());
+        assert!(
+            p.bus().acks(ids[2], "agent-s").unwrap().is_empty(),
+            "no presented row lands for S"
+        );
+
+        sent_t
+            .mark_sent_events(std::slice::from_ref(&seq3))
+            .unwrap();
+        let token_t = roundtripped.validate_ack(&[seq3], &sent_t).unwrap();
         p.bus().verify_presented(&token_t).unwrap();
         p.bus().record_presented(&token_t).unwrap();
         assert_eq!(

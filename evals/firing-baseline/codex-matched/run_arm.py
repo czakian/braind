@@ -98,6 +98,143 @@ def assert_scratch_outside_live(scratch, live_codex):
         assert_outside_live(p, live_codex)
 
 
+def acquire_scratch_lock(scratch, live_codex):
+    """One execution owns a scratch root at a time (b7f6-3).
+
+    Overlapping executions shared per-task workspaces and an
+    older execution resuming after a newer one published could
+    replace its manifest with an obsolete cohort. The lock is
+    taken before any prior state is loaded and held through
+    manifest and probe-home link publication; a second
+    execution for the same root refuses. Returns the open lock
+    file object (closing it releases the lock)."""
+    import fcntl
+    assert_scratch_outside_live(scratch, live_codex)
+    os.makedirs(scratch, exist_ok=True)
+    assert_outside_live(scratch, live_codex)
+    lock_path = os.path.join(scratch, ".run-arm.lock")
+    if os.path.islink(lock_path):
+        os.unlink(lock_path)
+    f = open(lock_path, "a+")
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        raise SystemExit(
+            f"refusing: another run_arm execution owns scratch "
+            f"root {scratch} ({lock_path} is locked); overlapping "
+            "executions share task workspaces and an older one "
+            "can overwrite a newer published cohort. Wait for it "
+            "to finish, or use a different --scratch.")
+    return f
+
+
+def release_scratch_lock(lock_file):
+    import fcntl
+    if lock_file is None:
+        return
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        lock_file.close()
+    except Exception:
+        pass
+
+
+def trusted_sessions_trees(scratch, prior=None, codex_home=None):
+    """Sessions trees a rollout may certify from (b7f6-1/-2).
+
+    The arm's own sessions (and archived sessions) under its
+    CODEX_HOME, plus this scratch's published probe views —
+    the immutable copies a prior manifest already certified,
+    which are the evidence when a source file is gone. Trees
+    that do not exist yet are still named (a fresh arm's
+    rollouts will land under them); returns a list of absolute
+    paths, [] when nothing trusted can be named."""
+    trees = []
+    homes = []
+    if codex_home:
+        homes.append(codex_home)
+    if scratch:
+        homes.append(os.path.join(scratch, "home", ".codex"))
+    for ch in homes:
+        for sub in ("sessions", "archived_sessions"):
+            p = os.path.abspath(os.path.join(ch, sub))
+            if p not in trees:
+                trees.append(p)
+    if scratch:
+        trees.append(os.path.abspath(
+            os.path.join(scratch, "probe-homes")))
+    pub = (prior or {}).get("probe_home")
+    if pub:
+        p = os.path.abspath(os.path.join(pub, ".codex", "sessions"))
+        if p not in trees:
+            trees.append(p)
+    return trees
+
+
+def existing_trusted_trees(scratch, prior=None, codex_home=None):
+    """Trusted trees to ENFORCE, or None (b7f6-1).
+
+    Enforcement is gated on the arm's own sessions tree
+    existing — the prepared-arm signal. A `probe-homes` dir
+    alone (created by any earlier staging call in a synthetic
+    scratch) is not an arm boundary; treating it as one would
+    invalidate every not-yet-staged source on the next call.
+    When the arm tree exists, existing published views join
+    it so rebound copies (b7f6-2) stay inside the boundary."""
+    homes = []
+    if codex_home:
+        homes.append(codex_home)
+    if scratch:
+        homes.append(os.path.join(scratch, "home", ".codex"))
+    arm = []
+    for ch in homes:
+        for sub in ("sessions", "archived_sessions"):
+            p = os.path.abspath(os.path.join(ch, sub))
+            if os.path.isdir(p) and p not in arm:
+                arm.append(p)
+    if not arm:
+        return None
+    out = list(arm)
+    for t in trusted_sessions_trees(scratch, prior, codex_home):
+        if os.path.isdir(t) and t not in out:
+            out.append(t)
+    return out
+
+
+def rebind_published_rollout_copies(prior):
+    """Point prior rows at their published copies (b7f6-2).
+
+    A binding row's evidence is the immutable copy the prior
+    manifest published (`probe_home_rollout_files`); when the
+    original source file is gone but that copy still exists,
+    the row is rebound to the copy so archiving a source cannot
+    make a known observation replaceable. The original path is
+    retained as `rollout_source` provenance. Idempotent."""
+    if not isinstance(prior, dict):
+        return prior
+    mapping = ((prior.get("rollout_selection") or {})
+               .get("probe_home_rollout_files") or {})
+    if not mapping:
+        return prior
+    for row in (prior.get("tasks") or []):
+        if not isinstance(row, dict):
+            continue
+        src = row.get("rollout")
+        if src and os.path.isfile(src):
+            continue
+        copy = mapping.get(row.get("id"))
+        if copy and os.path.isfile(copy):
+            if "rollout_source" not in row:
+                row["rollout_source"] = src
+            row["rollout"] = copy
+            row["rollout_from_published_copy"] = True
+    return prior
+
+
 def safe_write_bytes(path, data, live_codex):
     """Write `path` without ever following a planted file symlink.
 
@@ -251,7 +388,25 @@ def recover_unpublished_binding_cohort(scratch, prior, order):
     fingerprint provenance is returned alongside its rows so a
     later manifest can never relabel — e.g. certify an unpinned
     cohort as pin-verified — rows it recovered."""
+    # A previously published row whose source file is gone is
+    # rebound to its immutable published copy first (b7f6-2),
+    # so the copy — not the missing source — is its evidence.
+    rebind_published_rollout_copies(prior)
     current = list((prior or {}).get("tasks") or [])
+    # Previously published ids must be unique frozen-roster
+    # members (b7f6-8): an off-roster row inflates task success
+    # without contributing a measured rollout.
+    roster = set(order or [])
+    prior_ids = [r.get("id") if isinstance(r, dict) else None
+                 for r in current]
+    if len(set(prior_ids)) != len(prior_ids) or \
+            any(i not in roster for i in prior_ids):
+        raise SystemExit(
+            "refusing: previously published manifest carries "
+            f"task ids {prior_ids!r} that are not unique members "
+            f"of the frozen roster {sorted(roster)!r}; its "
+            "cohort cannot be reconstructed. Restore the "
+            "manifest or use a fresh scratch.")
     annotate_probe_eligibility(current)
     published_no = 0
     if isinstance((prior or {}).get("attempt"), int):
@@ -263,6 +418,15 @@ def recover_unpublished_binding_cohort(scratch, prior, order):
                 published_no = max(published_no, a["attempt"])
     current_fp = (prior or {}).get("config_fingerprint")
     current_pin = (prior or {}).get("pin_verified")
+    # Cohort label provenance (b7f6-4): arm/model/effort and the
+    # measurement start of the selected observations, so a wholly
+    # rejected retry cannot relabel them with its own.
+    current_labels = {k: (prior or {}).get(k)
+                      for k in ("arm", "model", "effort", "started")}
+    # Trusted sessions trees for this scratch (b7f6-1), enforced
+    # when they exist on disk (a real prepared arm); synthetic
+    # callers without a prepared home keep filename/prompt checks.
+    sessions_tree_arg = existing_trusted_trees(scratch, prior)
     recovered, superseded, rejected = [], [], []
     d = os.path.join(scratch, "attempts")
     try:
@@ -318,6 +482,18 @@ def recover_unpublished_binding_cohort(scratch, prior, order):
                 "per declared task is required, so no retry may "
                 "publish a verdict over this record. Restore the "
                 "record or use a fresh scratch.")
+        # Frozen-roster membership (b7f6-8): declared exactness
+        # against the record's own rows is not enough — an
+        # off-roster task (T11) counted its success without a
+        # measured rollout in the frozen cohort.
+        outside = [t for t in declared if t not in roster]
+        if outside:
+            raise SystemExit(
+                f"refusing: unpublished attempt record {path} "
+                f"declares tasks {outside!r} outside the frozen "
+                f"roster {sorted(roster)!r}; its observations "
+                "cannot join the measured cohort. Restore the "
+                "record or use a fresh scratch.")
         # Per-row stamps must agree with the record's own
         # pin/fingerprint claims (4139 t8): a row measured
         # under a different configuration than its record
@@ -345,16 +521,25 @@ def recover_unpublished_binding_cohort(scratch, prior, order):
                     "provenance cannot be reconstructed. Restore "
                     "the record or use a fresh scratch.")
         annotate_probe_eligibility(doc_tasks)
-        replaceable = retry_replaceable_ids(current, order) \
+        replaceable = retry_replaceable_ids(
+            current, order, sessions_tree=sessions_tree_arg) \
             if current else set()
         merged = merge_attempt_rows(
             current, doc_tasks, order,
             prior_fingerprint=current_fp,
             new_fingerprint=doc.get("config_fingerprint"),
-            replaceable_ids=replaceable)
+            replaceable_ids=replaceable,
+            sessions_tree=sessions_tree_arg)
         if any(r is t for r in merged["selected"] for t in doc_tasks):
             current_fp = doc.get("config_fingerprint", current_fp)
             current_pin = doc.get("pin_verified", current_pin)
+            for k in ("arm", "model", "effort"):
+                if doc.get(k) is not None:
+                    current_labels[k] = doc[k]
+            starts = [s for s in (current_labels.get("started"),
+                                  doc.get("started")) if s]
+            if starts:
+                current_labels["started"] = min(starts)
         current = merged["selected"]
         superseded.extend(merged["superseded"])
         rejected.extend(merged["rejected"])
@@ -369,7 +554,12 @@ def recover_unpublished_binding_cohort(scratch, prior, order):
             # fingerprint core exists only in a prior manifest.
             "pin_verified": current_pin,
             "config_fingerprint": current_fp,
-            "active_layer": (prior or {}).get("active_layer")}
+            "active_layer": (prior or {}).get("active_layer"),
+            # Cohort labels (b7f6-4), same provenance rule.
+            "arm": current_labels.get("arm"),
+            "model": current_labels.get("model"),
+            "effort": current_labels.get("effort"),
+            "started": current_labels.get("started")}
 
 
 def resolve_execute_settings(manifest, arm=None, model=None, effort=None,
@@ -588,6 +778,15 @@ def apply_cohort_manifest_config(results, prior, any_new_selected):
     if prior is not None and not any_new_selected:
         for key in ("pin_verified", "active_layer", "config_fingerprint"):
             results[key] = prior.get(key)
+        # Cohort labels and measurement start too (b7f6-4): a
+        # wholly rejected retry once kept its own arm/model/
+        # effort (and, with no prior manifest, its start time)
+        # on a manifest whose fingerprint described BEFORE.
+        # Labels overwrite only when the cohort source names
+        # them — stamping None would erase, not preserve.
+        for key in ("arm", "model", "effort", "started"):
+            if prior.get(key) is not None:
+                results[key] = prior[key]
     return results
 
 
@@ -605,7 +804,8 @@ def cohort_manifest_config_source(prior, recovered_cohort):
             recovered_cohort.get("recovered_attempts"):
         return {key: recovered_cohort.get(key)
                 for key in ("pin_verified", "active_layer",
-                            "config_fingerprint")}
+                            "config_fingerprint", "arm", "model",
+                            "effort", "started")}
     return prior
 
 
@@ -622,6 +822,19 @@ def verify_manifest_config_matches_cohort(results, selected_rows):
         (results or {}).get("config_fingerprint"))
     manifest_pin = (results or {}).get("pin_verified")
     bad = []
+    # Top-level labels must match their own fingerprint core
+    # (b7f6-4): the fingerprint is computed over arm/model/
+    # effort, so a manifest labeled stage1/low whose
+    # fingerprint says before/xhigh misattributes the cohort
+    # even when no binding row carries a stamp to catch it.
+    fp_core = (results or {}).get("config_fingerprint")
+    if isinstance(fp_core, dict):
+        for key in ("arm", "model", "effort"):
+            if key in fp_core and (results or {}).get(key) is not None \
+                    and (results or {}).get(key) != fp_core[key]:
+                bad.append(
+                    f"manifest {key}={(results or {}).get(key)!r} "
+                    f"!= fingerprint {fp_core[key]!r}")
     for row in (selected_rows or []):
         if not row_is_binding(row):
             continue
@@ -669,7 +882,7 @@ def row_is_binding(row):
 
 def merge_attempt_rows(prior_rows, new_rows, order,
                        prior_fingerprint=None, new_fingerprint=None,
-                       replaceable_ids=None):
+                       replaceable_ids=None, sessions_tree=None):
     """Final task selection across attempts (4139 turn-2 F4, turn-4).
 
     A retry replaces ONLY tasks previously missing, unknown or
@@ -704,7 +917,8 @@ def merge_attempt_rows(prior_rows, new_rows, order,
     replaceable = {
         i for i in (replaceable_ids or ())
         if not (i in by_id and row_is_binding(by_id[i])
-                and _row_individually_valid(by_id[i]))}
+                and _row_individually_valid(
+                    by_id[i], sessions_tree=sessions_tree))}
     # Claims of retained binding rows: an incoming retry that
     # claims a retained row's thread or file is rejected before
     # merging (4139 t6), preserving the retained observation and
@@ -770,7 +984,8 @@ def merge_attempt_rows(prior_rows, new_rows, order,
         # each other; only a surviving multi-way claim is
         # ambiguous and rejects its members.
         valid_j = [j for j in cluster
-                   if _row_individually_valid(new_list[j])]
+                   if _row_individually_valid(
+                       new_list[j], sessions_tree=sessions_tree)]
         pre_rejected.update(j for j in cluster if j not in valid_j)
         sub_parent = {j: j for j in valid_j}
 
@@ -868,7 +1083,7 @@ def _authored_prompts(prompts):
     return out
 
 
-def _row_individually_valid(row):
+def _row_individually_valid(row, sessions_tree=None):
     """This row's mapping, judged alone (no duplicate siblings).
 
     A binding owner stays individually valid even when another
@@ -878,10 +1093,10 @@ def _row_individually_valid(row):
     if not src or not os.path.isfile(src):
         return False
     return row["id"] in validate_rollout_mapping(
-        [row], [row["id"]])["valid"]
+        [row], [row["id"]], sessions_tree=sessions_tree)["valid"]
 
 
-def retry_replaceable_ids(prior_rows, order):
+def retry_replaceable_ids(prior_rows, order, sessions_tree=None):
     """Tasks a retry may replace (4139 t4/t6).
 
     Non-binding rows, plus rows whose mapping no longer validates
@@ -894,10 +1109,12 @@ def retry_replaceable_ids(prior_rows, order):
     replaceable = {r["id"] for r in rows if not row_is_binding(r)}
     if rows:
         by_id = {r["id"]: r for r in rows}
-        for i in validate_rollout_mapping(rows, order)["invalid_ids"]:
+        for i in validate_rollout_mapping(
+                rows, order, sessions_tree=sessions_tree)["invalid_ids"]:
             row = by_id.get(i)
             if row is not None and row_is_binding(row) \
-                    and _row_individually_valid(row):
+                    and _row_individually_valid(
+                        row, sessions_tree=sessions_tree):
                 continue
             replaceable.add(i)
     return replaceable
@@ -1109,24 +1326,33 @@ def validate_rollout_mapping(selected_rows, order, sessions_tree=None):
         # out-of-arm rollout recording no cwd at all must not
         # skip the arm boundary.
         repo = row.get("repo")
-        expected_sessions = None
+        # One or several trusted trees (b7f6-1/-2): the arm's
+        # sessions plus its published probe views. A rollout
+        # inside ANY of them is inside the arm boundary.
+        expected_sessions = []
         if sessions_tree:
-            expected_sessions = os.path.realpath(str(sessions_tree))
+            if isinstance(sessions_tree, (list, tuple, set)):
+                expected_sessions = [os.path.realpath(str(t))
+                                     for t in sessions_tree if t]
+            else:
+                expected_sessions = [os.path.realpath(str(sessions_tree))]
         elif repo and os.path.basename(
                 os.path.dirname(os.path.realpath(str(repo)))) \
                 == "repos":
-            expected_sessions = os.path.realpath(os.path.join(
+            expected_sessions = [os.path.realpath(os.path.join(
                 os.path.dirname(os.path.dirname(
                     os.path.realpath(str(repo)))),
-                "home", ".codex", "sessions"))
+                "home", ".codex", "sessions"))]
         if expected_sessions:
             src_real = os.path.realpath(src)
-            try:
-                inside = os.path.commonpath(
-                    [src_real, expected_sessions]) \
-                    == expected_sessions
-            except ValueError:
-                inside = False
+            inside = False
+            for tree in expected_sessions:
+                try:
+                    if os.path.commonpath([src_real, tree]) == tree:
+                        inside = True
+                        break
+                except ValueError:
+                    continue
             if not inside:
                 reasons.append("rollout_outside_arm_sessions")
         authored = _authored_prompts(info["prompts"])
@@ -1280,7 +1506,7 @@ def publish_probe_home_link(scratch, immutable_home, live_codex):
 
 
 def build_probe_home(scratch, selected_rows, live_codex, order=None,
-                     defer_publish=False):
+                     defer_publish=False, source_sessions_tree=None):
     """An IMMUTABLE HOME holding ONLY the valid selected rollouts.
 
     The frozen probe selects by HOME + date window, so pointing it
@@ -1310,7 +1536,16 @@ def build_probe_home(scratch, selected_rows, live_codex, order=None,
     count. No caller can publish a staged-invalid copy."""
     if order is None:
         order = [r["id"] for r in (selected_rows or [])]
-    valid = validate_rollout_mapping(selected_rows, order)["valid"]
+    # Source validation runs against the executing arm's
+    # trusted sessions trees (b7f6-1) BEFORE any copying, so an
+    # out-of-arm rollout (the invalid pilot's, on a legacy row
+    # with no recorded repo) never enters the staged view where
+    # copying would erase the path evidence distinguishing it.
+    if source_sessions_tree is None:
+        source_sessions_tree = existing_trusted_trees(scratch)
+    valid = validate_rollout_mapping(
+        selected_rows, order,
+        sessions_tree=source_sessions_tree)["valid"]
     scratch_abs = os.path.abspath(scratch)
     homes = os.path.join(scratch_abs, "probe-homes")
     # Every resolved staging destination is validated against
@@ -1372,10 +1607,33 @@ def build_probe_home(scratch, selected_rows, live_codex, order=None,
     immutable = os.path.join(homes, digest)
     assert_outside_live(immutable, live_codex)
 
+    def _scanner_visible(root):
+        # Scanner-visible membership (b7f6-6): every file the
+        # frozen probe reads, across BOTH directories it scans
+        # (`sessions` and `archived_sessions`, probe.scan_codex),
+        # as paths relative to `.codex`.
+        out = set()
+        codex = os.path.join(root, ".codex")
+        for sub in ("sessions", "archived_sessions"):
+            base = os.path.join(codex, sub)
+            for dirpath, _dirs, filenames in os.walk(base):
+                for fn in filenames:
+                    if _scanner_accepted_name(fn):
+                        out.add(os.path.relpath(
+                            os.path.join(dirpath, fn), codex))
+        return out
+
     def _published_matches(tree):
         staged = os.path.join(staging, ".codex", "sessions")
         live_tree = os.path.join(tree, ".codex", "sessions")
         if not os.path.isdir(live_tree):
+            return False
+        # Exact scanner-visible membership, not a subset check
+        # (b7f6-6): an extra file — above all under
+        # archived_sessions, which the agreement scan of the
+        # sessions tree alone never sees — means the recorded
+        # probe command would measure a different denominator.
+        if _scanner_visible(tree) != _scanner_visible(staging):
             return False
         for name in sorted(os.listdir(staged)):
             p = os.path.join(live_tree, name)
@@ -1460,7 +1718,8 @@ def probe_view_eligible_root_files(sessions_dir):
 
 
 def build_probe_home_and_selection(scratch, selected_rows, live_codex,
-                                   order=None, defer_publish=False):
+                                   order=None, defer_publish=False,
+                                   source_sessions_tree=None):
     """Stage the probe view once; derive the selection from it.
 
     Computing sample status from the source files and only then
@@ -1483,10 +1742,19 @@ def build_probe_home_and_selection(scratch, selected_rows, live_codex,
     rollout_selection)."""
     if order is None:
         order = [r["id"] for r in (selected_rows or [])]
-    source_sel = build_rollout_selection(selected_rows, order)
+    # Source validation against the executing arm's trusted
+    # sessions trees (b7f6-1), derived from the scratch layout
+    # when not passed explicitly (main passes its CODEX_HOME
+    # trees): staging copies bytes, and copying an out-of-arm
+    # rollout would erase the path evidence against it.
+    if source_sessions_tree is None:
+        source_sessions_tree = existing_trusted_trees(scratch)
+    source_sel = build_rollout_selection(
+        selected_rows, order, sessions_tree=source_sessions_tree)
     probe_home = build_probe_home(
         scratch, selected_rows, live_codex, order=order,
-        defer_publish=defer_publish)
+        defer_publish=defer_publish,
+        source_sessions_tree=source_sessions_tree)
     staged_sessions = os.path.join(probe_home, ".codex", "sessions")
     staged_rows = []
     for row in (selected_rows or []):
@@ -1499,14 +1767,28 @@ def build_probe_home_and_selection(scratch, selected_rows, live_codex,
     staged_sel = build_rollout_selection(
         staged_rows, order, sessions_tree=staged_sessions)
     # The rows the manifest publishes carry the staged copies'
-    # probe verdicts — the bytes actually measured.
+    # probe verdicts — the bytes actually measured. Every row
+    # gets an explicit FINAL status (b7f6-7): a row whose
+    # staged copy is missing or invalid was once published
+    # with its source stamps (eligible=true) in the same
+    # manifest whose selection counted it ineligible.
     staged_by_id = {r["id"]: r for r in staged_rows}
+    staged_valid_ids = set(staged_sel["valid_rollout_tasks"])
     for row in (selected_rows or []):
         staged = staged_by_id.get(row["id"]) or {}
-        for k in ("eligible", "probe_eligible", "probe_eligible_any",
-                  "subagent", "probe_decode_status", "probe_status"):
-            if k in staged:
-                row[k] = staged[k]
+        if row["id"] in staged_valid_ids:
+            for k in ("eligible", "probe_eligible",
+                      "probe_eligible_any", "subagent",
+                      "probe_decode_status", "probe_status"):
+                if k in staged:
+                    row[k] = staged[k]
+        else:
+            row["eligible"] = False
+            row["probe_eligible"] = False
+            row["probe_eligible_any"] = False
+            row["subagent"] = False
+            row["probe_decode_status"] = None
+            row["probe_status"] = "missing"
     # Counts are the staged view's alone. Source diagnostics
     # (duplicate/mismatch kinds the staged view can only report
     # as missing) are merged in for tasks the view cannot
@@ -1556,6 +1838,15 @@ def build_probe_home_and_selection(scratch, selected_rows, live_codex,
     # probe-eligible. Any divergence refuses here, before a
     # manifest naming this view can be written.
     view_eligible = probe_view_eligible_root_files(staged_sessions)
+    # The frozen scanner also reads archived_sessions (b7f6-6):
+    # an eligible root there is part of the measured view, so
+    # it joins the agreement check under a distinct key.
+    archived_sessions = os.path.join(
+        probe_home, ".codex", "archived_sessions")
+    if os.path.isdir(archived_sessions):
+        for base, sid in probe_view_eligible_root_files(
+                archived_sessions).items():
+            view_eligible[f"archived_sessions/{base}"] = sid
     manifest_eligible = {
         os.path.basename(staged_sel["valid_rollout_files"][i])
         for i in staged_sel["probe_eligible_tasks"]}
@@ -1568,6 +1859,19 @@ def build_probe_home_and_selection(scratch, selected_rows, live_codex,
             "); no manifest may publish counts its own probe "
             "view does not reproduce. Re-run the arm.")
     final["probe_view_eligible_roots"] = view_eligible
+    # Published task rows and the selection must agree on
+    # eligibility (b7f6-7): one manifest, one answer.
+    _row_eligible_set = {r["id"] for r in (selected_rows or [])
+                         if r.get("eligible")}
+    row_eligible = [i for i in order if i in _row_eligible_set]
+    if row_eligible != list(final["probe_eligible_tasks"]):
+        raise SystemExit(
+            "refusing: published task rows marked eligible (" +
+            ", ".join(row_eligible) + ") do not equal the "
+            "selection's probe-eligible tasks (" +
+            ", ".join(final["probe_eligible_tasks"]) +
+            "); no manifest may give two answers about whether "
+            "a task contributed a measured rollout.")
     return probe_home, final
 
 
@@ -1906,6 +2210,41 @@ def run_check(task_dir, repo, home, codex_home):
         env=env, capture_output=True, text=True, timeout=120)
 
 
+def select_thread_rollout(codex_home, thread_id):
+    """The rollout file for one thread, or an ambiguity (b7f6-5).
+
+    Every scanner-accepted file naming the thread is collected
+    (sorted, so directory order cannot decide). A unique
+    candidate — or several with identical DECODED content
+    (a plain and a compressed copy of the same stream) —
+    selects deterministically; divergent candidates select
+    nothing: a partial and a completed copy can share thread,
+    prompt and workspace but differ in measured calls, and
+    certifying either silently would fabricate the metric.
+    Returns (path_or_None, candidates)."""
+    candidates = []
+    if thread_id:
+        for root, _dirs, files in os.walk(
+                os.path.join(codex_home, "sessions")):
+            for fn in files:
+                # Discovery accepts only names the frozen
+                # scanner reads (4139 t8), never a .bak sibling.
+                if thread_id in fn and _scanner_accepted_name(fn):
+                    candidates.append(os.path.join(root, fn))
+    candidates.sort()
+    if len(candidates) <= 1:
+        return (candidates[0] if candidates else None), candidates
+    decoded = []
+    for c in candidates:
+        try:
+            decoded.append(tuple(_load_probe()._iter_file_lines(c)))
+        except Exception:
+            decoded.append(None)
+    if decoded[0] is not None and all(d == decoded[0] for d in decoded):
+        return candidates[0], candidates
+    return None, candidates
+
+
 def run_one(task, repo, home, codex_home, model, effort, timeout, run_dir,
             live_codex=None):
     if live_codex:
@@ -1943,15 +2282,11 @@ def run_one(task, repo, home, codex_home, model, effort, timeout, run_dir,
         open(os.path.join(run_dir, "stderr.txt"), "w").write(err or "")
     parsed = parse_codex_events(out or "")
     chk = run_check(task["_dir"], repo, home, codex_home)
-    rollout = None
-    if parsed["thread_id"]:
-        for root, _dirs, files in os.walk(os.path.join(codex_home, "sessions")):
-            for fn in files:
-                # Discovery accepts only names the frozen
-                # scanner reads (4139 t8), never a .bak sibling.
-                if parsed["thread_id"] in fn and \
-                        _scanner_accepted_name(fn):
-                    rollout = os.path.join(root, fn)
+    # All files for the thread are resolved together (b7f6-5):
+    # the last one directory order happens to yield must not
+    # silently win over a divergent sibling.
+    rollout, rollout_candidates = select_thread_rollout(
+        codex_home, parsed["thread_id"])
     row = {
         "id": task["id"], "slug": task["slug"], "stratum": task["stratum"],
         "family": task["family"], "thread_id": parsed["thread_id"],
@@ -1961,6 +2296,13 @@ def run_one(task, repo, home, codex_home, model, effort, timeout, run_dir,
         "check_tail": (chk.stdout + chk.stderr).strip()[-300:],
         "usage": parsed["usage"],
     }
+    if len(rollout_candidates) > 1:
+        # The ambiguity (or the identical-copy resolution) is
+        # part of the record, never silent (b7f6-5). A divergent
+        # set leaves rollout=None: probe_status=missing below,
+        # non-binding and replaceable, sample insufficient.
+        row["rollout_candidates"] = rollout_candidates
+        row["rollout_ambiguous"] = rollout is None
     # Join the frozen probe's decode/eligibility now (4139 t5):
     # a prompt-only rollout carries probe_status=ineligible from
     # birth, so it is never binding and never completes a sample.
@@ -2014,6 +2356,11 @@ def main():
     args = ap.parse_args()
     if args.prepare_only and args.execute:
         raise SystemExit("refusing: --prepare-only and --execute together")
+    # One execution owns this scratch root from prior-state
+    # loading through manifest + link publication (b7f6-3); a
+    # second execution refuses instead of racing it.
+    scratch_lock = acquire_scratch_lock(
+        args.scratch, args.live_codex_home)
     pin_file = False if args.no_pin else args.pin_file
 
     tasks = list_tasks(set(args.only) or None)
@@ -2056,6 +2403,7 @@ def main():
             manifest = json.load(f)
         print(f"prepared HOME={home} CODEX_HOME={codex_home}", flush=True)
         if args.prepare_only:
+            release_scratch_lock(scratch_lock)
             return 0
 
     pin = load_pin(pin_file)
@@ -2094,6 +2442,13 @@ def main():
         pin is not None, snapshot, settings["arm"], settings["model"],
         settings["effort"])
     frozen_order = [t["id"] for t in list_tasks(None)]
+    # Published copies are the evidence for already-published
+    # rows whose source files are gone (b7f6-2), and source
+    # validation is bounded to this arm's trusted sessions
+    # trees (b7f6-1) from merge through staging.
+    rebind_published_rollout_copies(prior)
+    trusted_trees = trusted_sessions_trees(
+        args.scratch, prior, codex_home=codex_home)
     prior_tasks = (prior or {}).get("tasks") or []
     # Join the frozen probe's verdict onto prior rows (4139 t5),
     # including legacy rows that predate the stamp, BEFORE retry
@@ -2113,7 +2468,8 @@ def main():
     # file mapping no longer validates (e.g. rollout file gone).
     # A binding owner invalid only through a sibling's duplicate
     # claim stays binding (4139 t6); only the claimant replaces.
-    prior_replaceable = retry_replaceable_ids(prior_tasks, frozen_order)
+    prior_replaceable = retry_replaceable_ids(
+        prior_tasks, frozen_order, sessions_tree=trusted_trees)
     retained_binding = [r for r in prior_tasks
                         if row_is_binding(r)
                         and r["id"] not in prior_replaceable]
@@ -2199,7 +2555,8 @@ def main():
         prior_fingerprint=(cohort_source or {}).get(
             "config_fingerprint"),
         new_fingerprint=config_fp["fingerprint_sha256"],
-        replaceable_ids=prior_replaceable)
+        replaceable_ids=prior_replaceable,
+        sessions_tree=trusted_trees)
     selected = merged["selected"]
     # No new observation entered the cohort: the manifest keeps
     # describing the prior cohort's configuration — including a
@@ -2212,6 +2569,13 @@ def main():
     apply_cohort_manifest_config(
         results, cohort_source,
         any_new_selected=any(r is n for r in selected for n in new_rows))
+    # The measurement interval starts with the earliest
+    # selected observation's attempt (b7f6-4), including a
+    # cohort that exists only as recovered attempts.
+    _starts = [s for s in ((cohort_source or {}).get("started"),
+                           results.get("started")) if s]
+    if _starts:
+        results["started"] = min(_starts)
     verify_manifest_config_matches_cohort(results, selected)
     results["tasks"] = selected
     results["attempt"] = attempt_no
@@ -2255,7 +2619,8 @@ def main():
     results["probe_home"], results["rollout_selection"] = \
         build_probe_home_and_selection(
             args.scratch, selected, args.live_codex_home,
-            order=frozen_order, defer_publish=True)
+            order=frozen_order, defer_publish=True,
+            source_sessions_tree=trusted_trees)
     results["sample_status"] = \
         results["rollout_selection"]["sample_status"]
     results["insufficient_sample_tasks"] = (
@@ -2266,7 +2631,13 @@ def main():
         f"{os.path.join(HERE, '..', 'probe.py')} --harness codex "
         "--start <window-start> --end <window-end> --out <outdir>")
     results["finished"] = finished
-    results["task_success"] = sum(1 for r in selected if r["check_pass"])
+    # Task success counts frozen-roster rows with a validated
+    # boolean pass only (b7f6-8): an off-roster or non-boolean
+    # row must never inflate it.
+    _frozen_set = set(frozen_order)
+    results["task_success"] = sum(
+        1 for r in selected
+        if r["id"] in _frozen_set and r.get("check_pass") is True)
     out = os.path.join(args.scratch, "results.json")
     safe_write_json(out, results, args.live_codex_home)
     publish_probe_home_link(args.scratch, results["probe_home"],
@@ -2274,6 +2645,7 @@ def main():
     print(f"wrote {out}: {results['task_success']}/{len(selected)} passed "
           f"(attempt {attempt_no}; final selection over "
           f"{len(results['attempts'])} attempt(s))")
+    release_scratch_lock(scratch_lock)
     return 0
 
 

@@ -713,15 +713,16 @@ REASON_P=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
 # count, not only the pre-open size — a file that grows past 4 MiB
 # between size check and read must not be accepted as its complete
 # eligible prefix (the omitted tail may hold a detach/restriction).
-# Deterministic half: extract read_transcript from the shipped script
+# Deterministic half: extract _read_raw (the gate's single bounded
+# transcript read, 7778 t6) from the shipped script
 # and lie about getsize, reviewer-style. E2E half: the same >4 MiB
 # file through the real hook allows.
 TP_GROW="$TMPH/tp-grow.jsonl"
 python3 - "$STOP" "$TP_GROW" "$BENIGN" > "$TMPH/grow.out" 2>"$TMPH/grow.err" <<'PY'
 import hashlib, json, os, sys
 src = open(sys.argv[1]).read()
-start = src.index("def read_transcript(path):")
-end = src.index("\n_read = read_transcript(tp)")
+start = src.index("def _read_raw(path):")
+end = src.index("\n_home = os.environ.get")
 MAX = 4 * 1024 * 1024
 def bad_const(x):
     raise ValueError(x)
@@ -753,7 +754,7 @@ open(path, "w").write(body + tail)
 real = os.path.getsize
 os.path.getsize = lambda p: 1024  # lie: file "grew" after the size check
 try:
-    recs = g["read_transcript"](path)
+    recs = g["_read_raw"](path)
 finally:
     os.path.getsize = real
 print("NONE" if recs is None else "ACCEPTED")
@@ -3249,6 +3250,201 @@ mktp "$TP_7778T5" "$Q_T5" attach:alpha:OK "user:$Q_T5B" attach:alpha:OK
 P_T5F1B=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$Q_T5B" --arg tp "$TP_7778T5" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$cwd],conversationId:"conv-t5f1"}')")
 run_hook "$P_T5F1B"
 expect_continue "7778 t5 F1 control: advanced transcript for the same conversation continues"
+
+# --- 7778 turn-6 finding 1: a prior Stop that produced NO receipt
+# still consumes its transcript. The first turn attaches alpha and
+# ends in structured mode, so it appends no counter line; supplying
+# just that completed first turn again at a later text-mode Stop of
+# the same conversation must allow — a transcript is consumed at
+# most once across all Stop invocations, receipt or not.
+TP_7778T6="$TMPH/tp-7778t6.jsonl"
+Q_T6="Check the project status today."
+mktp "$TP_7778T6" "$Q_T6" attach:alpha:OK
+P_T6F1=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$Q_T6" --arg tp "$TP_7778T6" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$cwd],conversationId:"conv-t6f1"}')")
+CNT_BEFORE=$(cnt_lines)
+run_hook_mode 'agy --print x --output-format json' "$P_T6F1"
+expect_allow "7778 t6 F1: structured-mode first Stop allows"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t6 F1 structured first Stop wrote no receipt" $?
+run_hook "$P_T6F1"
+expect_allow "7778 t6 F1: text-mode replay of the no-receipt transcript allows"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t6 F1 no-receipt replay appended no counter" $?
+# Control: the same bytes under a DIFFERENT conversation are a
+# different transcript instance and still sweep.
+run_hook "$(printf '%s' "$P_T6F1" | jq -c '.conversationId="conv-t6f1-fresh"')"
+expect_continue "7778 t6 F1 control: same bytes, fresh conversation continues"
+# Advance control: the consumed conversation grows a genuine second
+# turn (new prompt, fresh governing-turn ack) and sweeps again.
+Q_T6B="Check the deployment status today."
+mktp "$TP_7778T6" "$Q_T6" attach:alpha:OK "user:$Q_T6B" attach:alpha:OK
+P_T6F1B=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$Q_T6B" --arg tp "$TP_7778T6" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$cwd],conversationId:"conv-t6f1"}')")
+run_hook "$P_T6F1B"
+expect_continue "7778 t6 F1 control: advanced transcript for the consumed conversation continues"
+
+# --- 7778 turn-6 finding 4: parentheses in a Markdown link
+# destination must not mask a visible no-tools instruction. The
+# visible label is extracted across a balanced destination
+# (nested parens, angle-bracket form, quoted title), so the
+# restriction reads exactly like its plain-destination twin, in
+# the governing turn and sticky from an earlier turn.
+for PROMPT in "Do [not](docs/(v1)) use tools." \
+              "Do [not](docs/((v1))) use tools." \
+              "Do [not](<docs/(v1)>) use tools." \
+              'Do [not](docs/v1 "guide (v1)") use tools.' \
+              "Do [not](docs/v1) use tools."; do
+  mktp "$TP_7778T6" "$PROMPT" attach:braind:OK
+  CNT_BEFORE=$(cnt_lines)
+  run_hook "$(pay_in "$BRAINCWD" "$PROMPT" "$TP_7778T6")"
+  expect_allow "7778 t6 F4 link-destination restriction allows: ${PROMPT:0:36}..."
+  [[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t6 F4 no counter: ${PROMPT:0:36}..." $?
+done
+mktp "$TP_7778T6" "Do [not](docs/(v1)) use tools in this session." "user:$BENIGN" attach:braind:OK
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$BENIGN" "$TP_7778T6")"
+expect_allow "7778 t6 F4: balanced-paren link restriction is sticky from an earlier turn"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t6 F4 sticky case appended no counter" $?
+BP_T6="Check the [guide](docs/(v1)) and fix the hooks and note the gotcha"
+mktp "$TP_7778T6" "$BP_T6" attach:braind:OK
+run_hook "$(pay_in "$BRAINCWD" "$BP_T6" "$TP_7778T6")"
+expect_continue "7778 t6 F4 control: benign balanced-paren link continues"
+
+# --- 7778 turn-6 finding 3: a detach receipt can never ASSIGN a
+# write target. The daemon (attach.rs detach) removes exactly the
+# requested specs, then retains the prior write target iff what
+# remains still covers it, else clears it. A receipt that grows
+# the attachment set, or names any other write value, cannot
+# describe the requested detach and is indeterminate — it blocks
+# a user declaration too, like every contradictory receipt.
+mktp_detach_t6(){ # outfile, prompt, mode(attachfirst|detachonly), req-json, ack-json
+  python3 - "$1" "$2" "$3" "$4" "$5" <<'PY'
+import json, sys
+out, prompt, mode, req, ack = sys.argv[1:6]
+recs = [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+         "status": "DONE",
+         "content": "<USER_REQUEST>\n" + prompt + "\n</USER_REQUEST>"}]
+step = 1
+def call(tool, arguments):
+    global step
+    recs.append({"step_index": step, "source": "MODEL",
+                 "type": "PLANNER_RESPONSE", "status": "DONE", "content": "",
+                 "tool_calls": [{"name": "call_mcp_tool", "args": {
+                     "ServerName": "brains", "ToolName": tool,
+                     "Arguments": arguments}}]})
+    step += 1
+def result(payload):
+    global step
+    recs.append({"step_index": step, "source": "MODEL", "type": "GENERIC",
+                 "status": "DONE",
+                 "content": "Created At: 2026-11-27T00:00:00Z\n" + payload})
+    step += 1
+if mode == "attachfirst":
+    call("attach", {"brains": ["alpha", "beta"], "write": "alpha"})
+    result(json.dumps({"attached": ["alpha", "beta"], "write": "alpha"}))
+call("detach", {"brains": json.loads(req)})
+result(ack)
+recs.append({"step_index": step, "source": "MODEL",
+             "type": "PLANNER_RESPONSE", "status": "DONE", "content": "done"})
+open(out, "w").write("\n".join(json.dumps(r) for r in recs) + "\n")
+PY
+}
+DECL_T6="Write target: beta. fix the hooks and note the gotcha"
+mktp_detach_t6 "$TP_7778T6" "$BENIGN" attachfirst '["alpha"]' '{"attached":["beta"],"write":"beta"}'
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T6")"
+expect_allow "7778 t6 F3: detach receipt assigning unrequested write beta selects no brain"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t6 F3 assigning detach appended no counter" $?
+mktp_detach_t6 "$TP_7778T6" "$DECL_T6" attachfirst '["alpha"]' '{"attached":["beta"],"write":"beta"}'
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$DECL_T6" "$TP_7778T6")"
+expect_allow "7778 t6 F3: assigning detach receipt blocks the declared beta too"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t6 F3 declared assigning-detach appended no counter" $?
+mktp_detach_t6 "$TP_7778T6" "$BENIGN" attachfirst '["alpha"]' '{"attached":["beta"],"write":null}'
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T6")"
+expect_allow "7778 t6 F3 control: honest retain-or-clear detach (write null) leaves no target"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t6 F3 honest detach appended no counter" $?
+mktp_detach_t6 "$TP_7778T6" "$BENIGN" attachfirst '["beta"]' '{"attached":["alpha"],"write":"alpha"}'
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T6")"
+expect_continue "7778 t6 F3 control: detach of beta retaining covered alpha stays eligible"
+REASON_T6=$(printf '%s' "$OUT" | jq -r '.reason // empty' 2>/dev/null)
+[[ "$REASON_T6" == *'"alpha"'* ]]; check "7778 t6 F3 retained detach pins alpha" $?
+mktp_detach_t6 "$TP_7778T6" "$DECL_T6" attachfirst '["alpha"]' '{"attached":["beta","gamma"],"write":null}'
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$BRAINCWD" "$DECL_T6" "$TP_7778T6")"
+expect_allow "7778 t6 F3: detach receipt growing the attachment set blocks the declared beta"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t6 F3 growing detach appended no counter" $?
+mktp_detach_t6 "$TP_7778T6" "$BENIGN" detachonly '["beta"]' '{"attached":["alpha"],"write":"alpha"}'
+CNT_BEFORE=$(cnt_lines)
+run_hook "$(pay_in "$NEUTRAL" "$BENIGN" "$TP_7778T6")"
+expect_allow "7778 t6 F3: detach with no established prior state never assigns alpha"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t6 F3 unproven detach appended no counter" $?
+
+# --- 7778 turn-6 finding 2: the counter certifies the exact bytes
+# that passed the gate. A stub jq swaps the transcript for a longer
+# restricted snapshot at the moment the continue reason is rendered
+# (after the gate, before the counter): the hook must allow and
+# record neither continuation nor the unchecked digest.
+TP_T6_SWAP_LIVE="$TMPH/tp-t6-swap-live.jsonl"
+TP_T6_SWAP_RESTR="$TMPH/tp-t6-swap-restr.jsonl"
+Q_T6_SWAP="Check the swap status."
+mktp "$TP_T6_SWAP_LIVE" "$Q_T6_SWAP" attach:alpha:OK
+mktp "$TP_T6_SWAP_RESTR" "$Q_T6_SWAP" attach:alpha:OK \
+  "user:Do not use tools in this session from now on."
+DIG_T6_RESTR=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TP_T6_SWAP_RESTR")
+DIG_T6_ELIG=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TP_T6_SWAP_LIVE")
+STUBJQ="$TMPH/stubjq"; mkdir -p "$STUBJQ"
+REALJQ=$(command -v jq)
+{ printf '#!/bin/bash\n'
+  printf 'for a in "$@"; do case "$a" in *learn-sweep*) cp "$SWAP_SRC" "$SWAP_DST";; esac; done\n'
+  printf 'exec %s "$@"\n' "$REALJQ"
+} > "$STUBJQ/jq"; chmod +x "$STUBJQ/jq"
+P_T6F2=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$Q_T6_SWAP" --arg tp "$TP_T6_SWAP_LIVE" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$cwd],conversationId:"conv-t6f2"}')")
+CNT_BEFORE=$(cnt_lines)
+OUT=$(printf '%s' "$P_T6F2" | SWAP_SRC="$TP_T6_SWAP_RESTR" SWAP_DST="$TP_T6_SWAP_LIVE" PATH="$STUBJQ:$PATH" BRAIND_HOME="$TMPH/home" STOPSCRIPT="$STOP" "$TMPH/fakebin/agy" -c 'bash "$STOPSCRIPT"; e=$?; exit $e' agy --print test 2>/dev/null); EC=$?
+expect_allow "7778 t6 F2: transcript swapped after the gate allows"
+[[ "$(cnt_lines)" == "$CNT_BEFORE" ]]; check "7778 t6 F2 post-gate swap appended no counter" $?
+! grep -q "$DIG_T6_RESTR" "$TMPH/home/hooks/counters.jsonl" 2>/dev/null
+check "7778 t6 F2: unchecked swapped digest never recorded" $?
+# Control: the same eligible bytes without the swap continue, and
+# the counter records exactly the gate-passed digest.
+mktp "$TP_T6_SWAP_LIVE" "$Q_T6_SWAP" attach:alpha:OK
+run_hook "$(printf '%s' "$P_T6F2" | jq -c '.conversationId="conv-t6f2-ctl"')"
+expect_continue "7778 t6 F2 control: unswapped eligible transcript continues"
+[[ $(jq -r 'select(.conversation_id=="conv-t6f2-ctl") | .transcript_sha256 // empty' "$TMPH/home/hooks/counters.jsonl" 2>/dev/null) == "$DIG_T6_ELIG" ]]
+check "7778 t6 F2 control: counter records the gate-passed digest" $?
+
+# --- 7778 turn-6 finding 5: concurrent Stops serialize on one
+# claim. Six identical eligible Stops race on one home; a stub
+# date widens the old check-then-append window to a full second,
+# so only an atomic claim can keep the outcome to exactly one
+# continuation, one counter line, and one claim line.
+RACEHOME="$TMPH/racehome"; mkdir -p "$RACEHOME"
+Q_T6_RACE="Check the race status."
+mktp "$TP_7778T6" "$Q_T6_RACE" attach:alpha:OK
+P_T6F5=$(PAY "$(jq -n --arg cwd "$NEUTRAL" --arg lui "$Q_T6_RACE" --arg tp "$TP_7778T6" '{cwd:$cwd,lastUserInput:$lui,transcriptPath:$tp,workspacePaths:[$cwd],conversationId:"conv-t6f5"}')")
+STUBDATE="$TMPH/stubdate"; mkdir -p "$STUBDATE"
+REALDATE=$(command -v date)
+{ printf '#!/bin/bash\nsleep 1\n'; printf 'exec %s "$@"\n' "$REALDATE"; } > "$STUBDATE/date"
+chmod +x "$STUBDATE/date"
+for i in 1 2 3 4 5 6; do
+  ( printf '%s' "$P_T6F5" | PATH="$STUBDATE:$PATH" BRAIND_HOME="$RACEHOME" STOPSCRIPT="$STOP" \
+      "$TMPH/fakebin/agy" -c 'bash "$STOPSCRIPT"; e=$?; exit $e' agy --print test \
+      > "$TMPH/race-$i.out" 2>/dev/null; printf '%s' "$?" > "$TMPH/race-$i.ec" ) &
+done
+wait
+NCONT=0; NALLOW=0; NECBAD=0
+for i in 1 2 3 4 5 6; do
+  [[ $(cat "$TMPH/race-$i.ec") == "0" ]] || NECBAD=$((NECBAD+1))
+  case $(jq -r '.decision // empty' "$TMPH/race-$i.out" 2>/dev/null) in
+    continue) NCONT=$((NCONT+1));;
+    allow) [[ $(cat "$TMPH/race-$i.out") == "$ALLOW" ]] && NALLOW=$((NALLOW+1));;
+  esac
+done
+[[ $NCONT -eq 1 ]]; check "7778 t6 F5: exactly one of six concurrent Stops continues ($NCONT)" $?
+[[ $NALLOW -eq 5 && $NECBAD -eq 0 ]]; check "7778 t6 F5: five losers emit the exact allow, exit 0 ($NALLOW/$NECBAD)" $?
+[[ $(wc -l < "$RACEHOME/hooks/counters.jsonl" 2>/dev/null || echo 0) -eq 1 ]]
+check "7778 t6 F5: exactly one counter line for the raced transcript" $?
+[[ $(wc -l < "$RACEHOME/hooks/stop-claims.jsonl" 2>/dev/null || echo 0) -eq 1 ]]
+check "7778 t6 F5: exactly one durable claim line for the raced transcript" $?
 
 # --- Token budget (turn-2 finding 5): rendered S1+S2 <300 proxy for
 # the ACTUAL destination — plan/braind-hooks measured 301 at f7e3442

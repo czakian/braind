@@ -133,16 +133,22 @@
 #      must run 0,1,2,... without a gap, so a moved or replayed
 #      older ack pair, or an omitted detach pair, can never
 #      revive its destination (7778 F1, t2 F1); completeness at
-#      the END is sequence evidence in the counter ledger (7778
-#      t5 F1): every continue records the coverage it swept
-#      (conversation, transcript path, SHA-256 of the validated
-#      bytes) and coverage already swept for this conversation
-#      has not advanced to this Stop — duplicate-prompt absence
-#      in the supplied records detects no omitted tail. A
+#      the END is sequence evidence in the hook's claims ledger
+#      (7778 t5 F1, t6 F1/F5): before any verdict, every Stop
+#      atomically claims (conversation, SHA-256 of the transcript
+#      bytes it read once) in stop-claims.jsonl under an exclusive
+#      lock — receipt or not, a transcript is consumed at most
+#      once, so already-claimed coverage has not advanced to this
+#      Stop and concurrent Stops serialize to one winner —
+#      duplicate-prompt absence in the supplied records detects
+#      no omitted tail. A
 #      governing-turn request/receipt contradiction (an attach
 #      receipt disagreeing with its explicit request, a detach
 #      receipt still listing a spec the request removed — the
-#      daemon removes it before replying) is indeterminate to
+#      daemon removes it before replying — or naming any write
+#      target the daemon's retain-or-clear rule could not produce
+#      from the turn's established state: detach never ASSIGNS a
+#      target, 7778 t6 F3) is indeterminate to
 #      the final decision, never an absent candidate a
 #      declaration can win by default (7778 t5 F2/F3) — or a narrow explicit
 #      user authorization (a documented "Write target: <brain>"
@@ -216,8 +222,10 @@
 #      survives it), or over the 4 MiB bound, allows.
 #   4. Bounded IO + counter first — input, every jq/date, the gate check
 #      and the $BRAIND_HOME/hooks/counters.jsonl append each run under
-#      `timeout`; the counter append (which also records the swept
-#      transcript coverage, gate 3) must succeed BEFORE continuing.
+#      `timeout`; the counter append (recording the gate-carried
+#      digest of the swept coverage, gate 3 — verified unchanged
+#      and appended as one locked atomic unit, 7778 t6 F2/F5) must
+#      succeed BEFORE continuing.
 #      ANY failure (no jq/python3/timeout, unwritable home, stall) is
 #      the exact allow, exit 0. The hook never talks to the daemon.
 
@@ -336,6 +344,90 @@ if not isinstance(wsp, list) or any(not isinstance(p, str) for p in wsp):
     print("bad-workspace-paths")
     sys.exit(0)
 roots = [cwd] + [p for p in wsp if p]
+
+# Consumption claim FIRST (7778 t6 F1/F5): a transcript is consumed
+# at most once across ALL Stop invocations — receipt or not. The
+# t5 sequence evidence lived only in counter (continue) receipts,
+# so a first Stop that allowed without one (structured mode)
+# left its completed transcript indistinguishable from a fresh
+# one at a later Stop, and two concurrent Stops could both pass
+# the separate duplicate check before either appended. Read the
+# transcript bytes ONCE here and claim (conversation, SHA-256 of
+# those exact bytes) — check, append, fsync as one atomic unit
+# under an exclusive file lock, before any verdict. Every later
+# presentation of the same coverage for this conversation, and
+# every concurrent loser, is uncorroborated; no durable claim
+# means no eligibility, so any claim IO failure is the no-op.
+# Claims live apart from counters.jsonl, whose StopSweep lines
+# stay continue-only receipts. All parsing below works on these
+# same bytes, so the digest an eligible verdict carries is the
+# digest of the bytes that passed the gate (7778 t6 F2).
+def _read_raw(path):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        if os.path.getsize(path) == 0 \
+                or os.path.getsize(path) > 4 * 1024 * 1024:
+            return None
+        with open(path, "rb") as f:
+            raw = f.read(4 * 1024 * 1024 + 1)
+    except OSError:
+        return None
+    # The RETURNED byte count governs, not the pre-open size: a
+    # file grown past the bound in between must not decode as a
+    # complete prefix with its tail omitted.
+    if not raw or len(raw) > 4 * 1024 * 1024:
+        return None
+    return raw
+
+
+_home = os.environ.get("BRAIND_HOME") \
+    or os.path.join(os.path.expanduser("~"), ".braind")
+
+
+def _claim_transcript(digest):
+    try:
+        import fcntl
+    except ImportError:
+        return False
+    hooks_dir = os.path.join(_home, "hooks")
+    path = os.path.join(hooks_dir, "stop-claims.jsonl")
+    try:
+        os.makedirs(hooks_dir, exist_ok=True)
+        if os.path.exists(path) and not os.path.isfile(path):
+            return False  # never open a FIFO/device as the ledger
+        with open(path, "a+", encoding="utf-8") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.seek(0)
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(e, dict) \
+                        and e.get("event") == "StopClaim" \
+                        and e.get("conversation_id") == conv \
+                        and e.get("transcript_sha256") == digest:
+                    return False
+            f.write(json.dumps({
+                "event": "StopClaim", "conversation_id": conv,
+                "transcript_path": tp,
+                "transcript_sha256": digest}) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+            return True
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+transcript_raw = _read_raw(tp)
+if transcript_raw is None:
+    print("uncorroborated")
+    sys.exit(0)
+transcript_digest = hashlib.sha256(transcript_raw).hexdigest()
+if not _claim_transcript(transcript_digest):
+    print("uncorroborated")
+    sys.exit(0)
 
 if err:
     print("errored")
@@ -644,6 +736,109 @@ def omit_hidden_content(text):
     return "".join(out)
 
 
+def _link_labels(text):
+    """Inline links/images replaced by their visible label, with
+    the destination consumed STRUCTURALLY (7778 t6 F4): balanced
+    parentheses (escaped ones literal), angle-bracket
+    destinations, and an optional quoted or parenthesized title.
+    The old regex \\([^)]*\\) stopped at the first INNER close,
+    leaving the outer ")" standing in the visible wording —
+    "Do [not](docs/(v1)) use tools." lost its prohibition while
+    its plain-destination twin kept it. A bracketed span whose
+    destination cannot be parsed whole is not rewritten: its
+    source characters stay, so this derivation never synthesizes
+    a boundary inside wording the other forms still carry."""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] == "!" and i + 1 < n and text[i + 1] == "[":
+            label_start = i + 2
+        elif text[i] == "[":
+            label_start = i + 1
+        else:
+            out.append(text[i])
+            i += 1
+            continue
+        depth, j = 1, label_start
+        while j < n and depth:
+            if text[j] == "\\":
+                j += 2
+                continue
+            if text[j] == "[":
+                depth += 1
+            elif text[j] == "]":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        end = None
+        if depth == 0 and j + 1 < n and text[j + 1] == "(":
+            k = j + 2
+            while k < n and text[k] in " \t\r\n":
+                k += 1
+            ok = True
+            if k < n and text[k] == "<":
+                k += 1
+                while k < n and text[k] != ">":
+                    k += 2 if text[k] == "\\" else 1
+                if k < n:
+                    k += 1
+                else:
+                    ok = False
+            else:
+                depth = 0
+                while k < n:
+                    c = text[k]
+                    if c == "\\":
+                        k += 2
+                        continue
+                    if c == "(":
+                        depth += 1
+                    elif c == ")":
+                        if depth == 0:
+                            break
+                        depth -= 1
+                    elif c in " \t\r\n" and depth == 0:
+                        break
+                    k += 1
+                if depth:
+                    ok = False
+            if ok:
+                save = k
+                while k < n and text[k] in " \t\r\n":
+                    k += 1
+                if k < n and text[k] in "\"'":
+                    quote = text[k]
+                    k += 1
+                    while k < n and text[k] != quote:
+                        k += 2 if text[k] == "\\" else 1
+                    if k < n:
+                        k += 1
+                    else:
+                        ok = False
+                elif k < n and text[k] == "(" and k > save:
+                    k += 1
+                    while k < n and text[k] != ")":
+                        k += 2 if text[k] == "\\" else 1
+                    if k < n:
+                        k += 1
+                    else:
+                        ok = False
+                else:
+                    k = save
+                while k < n and text[k] in " \t\r\n":
+                    k += 1
+                if ok and k < n and text[k] == ")":
+                    end = k + 1
+        if end is None:
+            out.append(text[i])
+            i += 1
+        else:
+            out.append(text[label_start:j])
+            i = end
+    return "".join(out)
+
+
 def restriction_text(text, visible=False, spaced=False,
                      omit_hidden=False):
     """Typography- and wrapping-insensitive copy for RESTRICTED
@@ -689,7 +884,7 @@ def restriction_text(text, visible=False, spaced=False,
         # while other inline tags still vanish, so a word split by
         # formatting ("sub<b>mit</b>_result") stays one word.
         text = re.sub(r"!?\[([^\]]*)\]\[[^\]]*\]", r"\1", text)
-        text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
+        text = _link_labels(text)
         # A shortcut reference ("[JSON]" with a "[JSON]:" definition
         # elsewhere in the turn) renders as its label too; without
         # a definition the brackets are literal text and stay.
@@ -933,22 +1128,13 @@ def loads_strict(s):
 
 # Transcript: strict UTF-8, complete JSONL objects, whole file within
 # the 4 MiB bound — anything else cannot corroborate and allows.
-def read_transcript(path):
-    if not path or not os.path.isfile(path):
-        return None
+# The bytes parsed are the ONES claimed at gate top (7778 t6 F2):
+# this never re-reads the path, so transcript_digest stays bound
+# to exactly the bytes that pass or fail every check below.
+def parse_transcript(raw):
     try:
-        if os.path.getsize(path) == 0 or os.path.getsize(path) > 4 * 1024 * 1024:
-            return None
-        with open(path, "rb") as f:
-            raw = f.read(4 * 1024 * 1024 + 1)
-        # The pre-open size is not proof: a file that grew past the
-        # bound between getsize and read would decode as a complete
-        # eligible prefix and omit the tail (a later detach or
-        # restriction). The RETURNED byte count governs.
-        if len(raw) > 4 * 1024 * 1024:
-            return None
         text = raw.decode("utf-8")
-    except (OSError, UnicodeDecodeError):
+    except UnicodeDecodeError:
         return None
     records = []
     for line in text.splitlines():
@@ -963,14 +1149,13 @@ def read_transcript(path):
         records.append(d)
     if not records:
         return None
-    return records, hashlib.sha256(raw).hexdigest()
+    return records
 
 
-_read = read_transcript(tp)
-if _read is None:
+records = parse_transcript(transcript_raw)
+if records is None:
     print("uncorroborated")
     sys.exit(0)
-records, transcript_digest = _read
 # Record identity (7778 F1): supersession is monotonic in
 # step_index. Physical line order alone once let a moved or
 # replayed OLDER ack pair (original indices preserved) pair last
@@ -1017,12 +1202,13 @@ if _last.get("source") != "MODEL" \
 # transcript and a STALE copy of it presented for a later Stop are
 # indistinguishable from the transcript alone — the omitted turn
 # (a repeated prompt, an intervening session-wide restriction)
-# appears in neither. The hook's own counter ledger is the trusted
-# sequence: every continue records the exact transcript coverage
-# it swept (conversation, path, SHA-256 of the validated bytes).
-# A Stop whose coverage was already swept for this conversation
-# has not advanced past that earlier Stop, so the transcript
-# cannot be shown to reach the current one and is indeterminate.
+# appears in neither. The claim at gate top (7778 t6 F1) is that
+# sequence evidence for every Stop, receipt or not; this counter
+# check additionally honors continue receipts written before the
+# claims ledger existed. A Stop whose coverage was already swept
+# for this conversation has not advanced past that earlier Stop,
+# so the transcript cannot be shown to reach the current one and
+# is indeterminate.
 # A non-regular counters file (FIFO) is not read here — opening
 # it could block; the counter append below decides that case.
 _home = os.environ.get("BRAIND_HOME") \
@@ -1374,6 +1560,11 @@ MUTATORS = ("attach", "detach", "delete")
 brains_use = False
 binding = None
 binding_known = True
+# Attachment specs actually ESTABLISHED in the governing turn by a
+# validated ack, or None while unproven (7778 t6 F3): a detach is
+# validated against exactly this preceding state, never against
+# its own receipt alone.
+attached_state = None
 pending = []  # (args, pairing_ambiguous) in call order
 
 
@@ -1403,6 +1594,7 @@ for d in records:
             and d.get("source") == "USER_EXPLICIT"):
         binding = None
         binding_known = True
+        attached_state = None
         pending = []
         continue
     if d.get("source") != "MODEL":
@@ -1434,6 +1626,7 @@ for d in records:
             for p in parsed)
         if ambiguous:
             binding_known = False  # mutator result pairing unprovable
+            attached_state = None
         pending.extend((p, ambiguous) for p in parsed)
     elif d.get("type") == "GENERIC":
         if not pending:
@@ -1443,6 +1636,7 @@ for d in records:
             # is provably still in force.
             if state_changing_receipt(d):
                 binding_known = False
+                attached_state = None
             continue
         args, ambiguous = pending.pop(0)
         if args is None:
@@ -1455,6 +1649,7 @@ for d in records:
         if tool not in MUTATORS:
             if state_changing_receipt(d):
                 binding_known = False
+                attached_state = None
             continue  # e.g. a one-off learn never moves the binding
         if ambiguous:
             continue  # already voided; this result cannot re-establish
@@ -1463,6 +1658,7 @@ for d in records:
             continue  # refused: daemon left session state untouched
         if status != "DONE":
             binding_known = False
+            attached_state = None
             continue
         if tool == "delete":
             targs = tool_arguments(args)
@@ -1472,10 +1668,15 @@ for d in records:
                 binding_known = False
             elif binding == name:
                 binding = None  # daemon clears a deleted write target
+            # A delete's effect on the attachment SPEC set is not
+            # modeled here, so no later detach can be validated
+            # against a pre-delete state.
+            attached_state = None
             continue
         found, write, attached = ack_write(d.get("content"))
         if not found or not (write is None or valid_brain(write)):
             binding_known = False
+            attached_state = None
         else:
             # Request and receipt must describe the SAME
             # operation (7778 t4 F3): the daemon sets an
@@ -1498,6 +1699,7 @@ for d in records:
                 valid_spec(s) for s in req_specs)
             if targs is None:
                 binding_known = False
+                attached_state = None
             elif tool == "attach" and (
                     ("write" in targs and (
                         not (targs["write"] is None
@@ -1508,13 +1710,46 @@ for d in records:
                         or any(s not in attached
                                for s in req_specs)))):
                 binding_known = False
-            elif tool == "detach" and (
-                    not specs_ok
-                    or any(s in attached for s in req_specs)):
-                binding_known = False
+                attached_state = None
+            elif tool == "detach":
+                # A detach can only SHRINK (7778 t6 F3): the
+                # daemon's retain-or-clear rule (attach.rs
+                # detach) removes exactly the requested specs,
+                # then keeps the PRIOR write target iff the
+                # remainder still covers it, else clears it — it
+                # can never select a different one. Validate the
+                # receipt against the state this governing turn
+                # has actually established: no established prior
+                # state, attachments other than exactly
+                # (prior − requested), or a write the rule would
+                # not produce (above all a NEW write target) is
+                # an unprovable transition and indeterminate.
+                # This subsumes the t5 F3 retained-spec check:
+                # a removed spec still listed is not (prior −
+                # requested).
+                if not specs_ok or attached_state is None \
+                        or not binding_known:
+                    binding_known = False
+                    attached_state = None
+                else:
+                    expected = [s for s in attached_state
+                                if s not in req_specs]
+                    expected_write = binding if (
+                        binding is not None and any(
+                            spec_covers(s, binding)
+                            for s in expected)) else None
+                    if attached != expected \
+                            or write != expected_write:
+                        binding_known = False
+                        attached_state = None
+                    else:
+                        binding = write
+                        binding_known = True
+                        attached_state = list(attached)
             else:
                 binding = write
                 binding_known = True  # full-state ack re-establishes
+                attached_state = list(attached)
 if any(p is not None and p.get("ToolName") in MUTATORS
        for p, _ in pending):
     binding_known = False  # unacked mutator: applicability unproven
@@ -3051,12 +3286,18 @@ target = candidates.pop()
 # destination: the S3 proof explicitly authorized plan/braind-hooks
 # from a braind-marked workspace. Marker values serve scope plus
 # multi-root conflict detection above (toml_targets), nothing more.
-print("eligible:" + target)
+# The verdict carries the digest of the exact bytes that passed
+# every gate (7778 t6 F2): the shell records THIS digest, never a
+# post-gate rehash of whatever the path holds by then.
+print("eligible:" + target + ":" + transcript_digest)
 
 PY
 ) || allow
 [[ "$verdict" == eligible:* ]] || allow
-target="${verdict#eligible:}"
+rest="${verdict#eligible:}"
+target="${rest%:*}"
+gdigest="${rest##*:}"
+[[ "$gdigest" =~ ^[0-9a-f]{64}$ ]] || allow
 [[ "$target" =~ ^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$ ]] || allow
 
 # Rendered-budget gate (item 29): S1+S2 must stay <300 proxy tokens
@@ -3081,50 +3322,66 @@ home="${BRAIND_HOME:-$HOME/.braind}"
 timeout 2 mkdir -p "$home/hooks" 2>/dev/null || allow
 # Coverage sequence evidence (7778 t5 F1): the counter line records
 # the exact transcript coverage swept (conversation, path, digest
-# of the file bytes), and the gate refuses coverage already swept
-# for this conversation. Recompute and recheck here, immediately
-# before appending, so the recorded coverage is the file this
-# continue actually stands on.
-tdigest=$(timeout 3 python3 -c '
-import hashlib, sys
+# of the validated bytes), and the gate refuses coverage already
+# claimed/swept for this conversation. The recorded digest is the
+# GATE's — the verdict carries it (7778 t6 F2) — never a post-gate
+# rehash: recomputing it here once certified a longer, restricted
+# snapshot the gate never evaluated when the file advanced after
+# validation.
+ts=$(timeout 2 date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || allow
+line=$(timeout 3 jq -nc --arg ts "$ts" --arg conv "$conv" \
+  --arg tp "$tp" --arg dig "$gdigest" \
+  '{ts:$ts, event:"StopSweep", conversation_id:$conv, transcript_path:$tp, transcript_sha256:$dig}' 2>/dev/null) || allow
+[[ -n "$line" ]] || allow
+# One atomic certification unit (7778 t6 F2/F5), inside the timed
+# child (a redirection set up by this shell before exec'ing
+# timeout could block forever on a readerless FIFO before the
+# clock starts — a non-regular counters path refuses WITHOUT
+# opening it): re-read the transcript SOLELY to prove its bytes
+# are still the gate-passed ones (digest equality; a transcript
+# that advanced after the gate records nothing and allows), then
+# under an exclusive lock on the counters file check for an
+# existing receipt and append + fsync. Duplicate check and claim
+# can no longer interleave between concurrent Stops — exactly
+# one winner records and continues.
+timeout 3 python3 -c '
+import hashlib, json, os, sys
 try:
-    with open(sys.argv[1], "rb") as f:
+    import fcntl
+except ImportError:
+    sys.exit(1)
+counters, conv, tp, dig, line = sys.argv[1:6]
+try:
+    if not os.path.isfile(tp):
+        sys.exit(1)
+    with open(tp, "rb") as f:
         raw = f.read(4 * 1024 * 1024 + 1)
 except OSError:
     sys.exit(1)
-if len(raw) > 4 * 1024 * 1024:
+if len(raw) > 4 * 1024 * 1024 \
+        or hashlib.sha256(raw).hexdigest() != dig:
     sys.exit(1)
-print(hashlib.sha256(raw).hexdigest())
-' "$tp" 2>/dev/null) || allow
-[[ "$tdigest" =~ ^[0-9a-f]{64}$ ]] || allow
-timeout 3 python3 -c '
-import json, os, sys
-path, conv, tp, dig = sys.argv[1:5]
-if not os.path.isfile(path):
-    sys.exit(0)
 try:
-    with open(path, encoding="utf-8") as f:
-        for line in f:
+    if os.path.exists(counters) and not os.path.isfile(counters):
+        sys.exit(1)
+    with open(counters, "a+", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        for existing in f:
             try:
-                e = json.loads(line)
+                e = json.loads(existing)
             except ValueError:
                 continue
             if isinstance(e, dict) and e.get("event") == "StopSweep" \
                     and e.get("conversation_id") == conv \
                     and e.get("transcript_sha256") == dig:
                 sys.exit(1)
+        f.write(line + "\n")
+        f.flush()
+        os.fsync(f.fileno())
 except (OSError, UnicodeDecodeError):
     sys.exit(1)
-' "$home/hooks/counters.jsonl" "$conv" "$tp" "$tdigest" 2>/dev/null || allow
-ts=$(timeout 2 date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || allow
-line=$(timeout 3 jq -nc --arg ts "$ts" --arg conv "$conv" \
-  --arg tp "$tp" --arg dig "$tdigest" \
-  '{ts:$ts, event:"StopSweep", conversation_id:$conv, transcript_path:$tp, transcript_sha256:$dig}' 2>/dev/null) || allow
-[[ -n "$line" ]] || allow
-# The append open happens inside the timed child: a redirection set
-# up by this shell before exec'ing timeout could block forever on a
-# readerless FIFO before the timeout clock ever starts.
-timeout 2 bash -c 'printf "%s\n" "$1" >> "$2"' _ "$line" "$home/hooks/counters.jsonl" 2>/dev/null || allow
+' "$home/hooks/counters.jsonl" "$conv" "$tp" "$gdigest" "$line" 2>/dev/null || allow
 
 timeout 3 jq -n --arg reason "$reason" '{decision:"continue", reason:$reason}' 2>/dev/null || allow
 exit 0

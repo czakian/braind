@@ -816,16 +816,19 @@ wait $IPIDW4; IRCW4=$?; wait $UPIDW4; URCW4=$?
 [[ $IRCW4 -eq 0 && $URCW4 -eq 0 ]]; check "t5-4 racing combined install and full uninstall both exit 0 (install=$IRCW4 uninstall=$URCW4)" $?
 [[ ! -e "$CHW4/hooks.json" && ! -e "$CHW4/skills/learn/SKILL.md" && ! -e "$CHW4/.braind-codex-manifest.json" && ! -e "$CHW4/.braind-codex-hooks-state.json" ]]; check "t5-4 final state is a serial outcome (uninstall ran after the whole install: no hooks-only residue)" $?
 
-# the common home lock obeys the same no-follow rule as the phase locks
+# the common lock is the home DIRECTORY descriptor (b55f t6-5): a
+# stray .braind-codex-home.lock name is never opened at all, so even
+# a dangling symlink there cannot create its target
 CHW4B="$TMP/chw4b"; mkdir -p "$CHW4B"
 ln -s "$CHW4B/AGENTS.md" "$CHW4B/.braind-codex-home.lock"
-CODEX_HOME="$CHW4B" bash "$INSTALL" --hooks >"$TMP/w4c.log" 2>&1; [[ $? -ne 0 ]]; check "t5-4 dangling home-lock symlink refused on combined install" $?
-[[ ! -e "$CHW4B/AGENTS.md" && ! -e "$CHW4B/skills/learn/SKILL.md" && ! -e "$CHW4B/hooks.json" ]]; check "t5-4 home-lock refusal created no AGENTS.md and published nothing" $?
-CODEX_HOME="$CHW4B" bash "$INSTALL" --uninstall >"$TMP/w4d.log" 2>&1; [[ $? -ne 0 ]]; check "t5-4 dangling home-lock symlink refused on full uninstall too" $?
-[[ ! -e "$CHW4B/AGENTS.md" && -L "$CHW4B/.braind-codex-home.lock" ]]; check "t5-4 refused uninstall created no AGENTS.md and preserved the symlink" $?
-# single-stage commands serialize on the same home lock
-CHW4C="$TMP/chw4c"; mkdir -p "$CHW4C"; : > "$CHW4C/.braind-codex-home.lock"
-python3 -c 'import fcntl,sys,time; f=open(sys.argv[1],"a+"); fcntl.flock(f,fcntl.LOCK_EX); print("held",flush=True); time.sleep(3)' "$CHW4C/.braind-codex-home.lock" >"$TMP/w4hold.log" 2>&1 &
+CODEX_HOME="$CHW4B" bash "$INSTALL" --hooks >"$TMP/w4c.log" 2>&1; check "t5-4/t6-5 combined install beside a dangling former home-lock symlink exits 0 (never opened)" $?
+[[ ! -e "$CHW4B/AGENTS.md" && -f "$CHW4B/skills/learn/SKILL.md" && -f "$CHW4B/hooks.json" ]]; check "t5-4/t6-5 install created no AGENTS.md through the dangling symlink and published normally" $?
+CODEX_HOME="$CHW4B" bash "$INSTALL" --uninstall >"$TMP/w4d.log" 2>&1; check "t5-4/t6-5 full uninstall beside the dangling symlink exits 0" $?
+[[ ! -e "$CHW4B/AGENTS.md" && -L "$CHW4B/.braind-codex-home.lock" && ! -e "$CHW4B/hooks.json" ]]; check "t5-4/t6-5 uninstall created no AGENTS.md, preserved the symlink, removed the install" $?
+# single-stage commands serialize on the same home lock (the home
+# directory descriptor itself, held here via an independent open)
+CHW4C="$TMP/chw4c"; mkdir -p "$CHW4C"
+python3 -c 'import fcntl,os,sys,time; fd=os.open(sys.argv[1],os.O_RDONLY); fcntl.flock(fd,fcntl.LOCK_EX); print("held",flush=True); time.sleep(3)' "$CHW4C" >"$TMP/w4hold.log" 2>&1 &
 HOLDW4=$!
 for _ in $(seq 1 50); do grep -q held "$TMP/w4hold.log" && break; sleep 0.1; done
 CODEX_HOME="$CHW4C" bash "$INSTALL" >"$TMP/w4e.log" 2>&1 &
@@ -838,6 +841,107 @@ wait $HOLDW4; wait $IPIDW4C; IRCW4C=$?
 # ---------- b55f t5-5: sentinel rejects unrelated text in the right slot ----------
 FAKE_SEED_OLD=0 FAKE_MKTEMP_FAIL=0 FAKE_FIRE=unrelated run_sentinel "$TMP/s2.log"
 [[ "$SENT_RC" != 0 ]]; check "t5-5 printed verify FAILS for unrelated text containing both old substrings in the correct content slot" $?
+
+# ---------- b55f t6-1: relocation must not duplicate then delete a user hook ----------
+# Record names checkout A's command; the user already updated
+# hooks.json to checkout B's command. Reinstall from B must refuse
+# the ambiguous merge (never claim or duplicate the user-supplied
+# registration), leaving file + record byte-identical.
+COB="$TMP/cobcheckout"; mkdir -p "$COB/clients"; cp -r "$CODEX_DIR" "$COB/clients/codex"
+CHX1="$TMP/chx1"
+CODEX_HOME="$CHX1" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 - "$CHX1/hooks.json" "$COB" <<'PY'
+import json,os,shlex,sys
+p,repo=sys.argv[1:3]; s=json.load(open(p))
+s["hooks"]["SessionStart"][0]["hooks"][0]["command"]=shlex.quote(os.path.join(repo,"clients/codex/hooks/scripts/braind-session-start.sh"))
+json.dump(s,open(p,"w"),indent=2); open(p,"a").write("\n")
+PY
+SUMX1=$(sha256sum "$CHX1/hooks.json" | cut -d' ' -f1); SUMX1S=$(sha256sum "$CHX1/.braind-codex-hooks-state.json" | cut -d' ' -f1)
+CODEX_HOME="$CHX1" bash "$COB/clients/codex/install.sh" --hooks >"$TMP/x1a.log" 2>&1; [[ $? -ne 0 ]]; check "t6-1 reinstall from a moved checkout whose command the user already registered is REFUSED (ambiguous ownership)" $?
+[[ $(sha256sum "$CHX1/hooks.json" | cut -d' ' -f1) == "$SUMX1" && $(sha256sum "$CHX1/.braind-codex-hooks-state.json" | cut -d' ' -f1) == "$SUMX1S" ]]; check "t6-1 refusal left hooks.json and the ownership record byte-identical (no duplicate published)" $?
+[[ $(managed_count "$CHX1/hooks.json" braind-session-start.sh) == 1 ]]; check "t6-1 exactly one (user-supplied) registration remains, not two" $?
+CODEX_HOME="$CHX1" bash "$COB/clients/codex/install.sh" --uninstall --stage 2 >"$TMP/x1b.log" 2>&1; check "t6-1 revert after the refused relocation exits 0" $?
+[[ $(managed_count "$CHX1/hooks.json" braind-session-start.sh) == 1 && $(has_cmd "$CHX1/hooks.json" "$COB/clients/codex/hooks/scripts/braind-session-start.sh") == yes ]]; check "t6-1 revert PRESERVED the user-supplied moved-checkout registration (record covered only the old path)" $?
+# one recorded entry owns at most ONE occurrence: a user-duplicated
+# copy of the recorded command must survive revert
+CHX1B="$TMP/chx1b"
+CODEX_HOME="$CHX1B" bash "$INSTALL" --hooks >/dev/null 2>&1
+python3 -c 'import copy,json,sys; p=sys.argv[1]; s=json.load(open(p)); s["hooks"]["SessionStart"].append(copy.deepcopy(s["hooks"]["SessionStart"][0])); json.dump(s,open(p,"w"),indent=2)' "$CHX1B/hooks.json"
+CODEX_HOME="$CHX1B" bash "$INSTALL" --uninstall --stage 2 >"$TMP/x1c.log" 2>&1; check "t6-1 revert beside a user-duplicated recorded command exits 0" $?
+[[ $(managed_count "$CHX1B/hooks.json" braind-session-start.sh) == 1 ]]; check "t6-1 revert removed only the ONE recorded occurrence; the user duplicate survived" $?
+
+# ---------- b55f t6-2: interrupted pristine-v1 rollback retries truly ----------
+# Craft the intent record a stage-2 revert of pristine v1 output
+# publishes BEFORE unlinking hooks.json, with the payload never
+# landed. The pending prior state must carry the legacy
+# discriminator so recovery restores v1 ownership semantics and the
+# retry actually removes the hook (no false success).
+CHX2="$TMP/chx2"; mklegacy "$CHX2" pristine
+python3 - "$CHX2" <<'PY'
+import hashlib,json,os,sys
+home=sys.argv[1]; hj=os.path.join(home,"hooks.json")
+cur=hashlib.sha256(open(hj,"rb").read()).hexdigest()
+prior={"version":2,"created_hooks_json":True,"installed_sha256":None,"intended_exists":True,"installed":[],"settled":True,"prior_state":None,"prior_target_exists":True,"prior_target_sha256":None,"legacy_v1":True,"backup_owed":False}
+intent={"version":2,"created_hooks_json":True,"installed_sha256":None,"intended_exists":False,"installed":[],"settled":False,"prior_state":prior,"prior_target_exists":True,"prior_target_sha256":cur,"legacy_v1":False,"backup_owed":False}
+json.dump(intent,open(os.path.join(home,".braind-codex-hooks-state.json"),"w"),indent=2)
+PY
+CODEX_HOME="$CHX2" bash "$INSTALL" --uninstall --stage 2 >"$TMP/x2a.log" 2>&1; check "t6-2 retry of an interrupted pristine-v1 rollback exits 0" $?
+[[ ! -e "$CHX2/hooks.json" ]]; check "t6-2 retry actually removed the legacy hook (absence restored, no false success)" $?
+
+# ---------- b55f t6-3: byte-identical legacy upgrade still owes first backup ----------
+CHX3="$TMP/chx3"; mklegacy "$CHX3" changed
+SUMX3=$(sha256sum "$CHX3/hooks.json" | cut -d' ' -f1)
+CODEX_HOME="$CHX3" bash "$INSTALL" --hooks >"$TMP/x3a.log" 2>&1; check "t6-3 byte-identical upgrade of edited v1 bytes exits 0" $?
+[[ $(sha256sum "$CHX3/hooks.json" | cut -d' ' -f1) == "$SUMX3" ]]; check "t6-3 upgrade left the user-edited bytes untouched (only observed them)" $?
+[[ ! -e "$CHX3/hooks.json.bak-braind-hooks" ]]; check "t6-3 unchanged upgrade minted no backup" $?
+CODEX_HOME="$CHX3" bash "$INSTALL" --uninstall --stage 2 >"$TMP/x3b.log" 2>&1; check "t6-3 modifying revert after that upgrade exits 0" $?
+[[ -f "$CHX3/hooks.json.bak-braind-hooks" && $(sha256sum "$CHX3/hooks.json.bak-braind-hooks" | cut -d' ' -f1) == "$SUMX3" ]]; check "t6-3 first MODIFYING operation minted the owed backup == exact pre-revert bytes" $?
+[[ -f "$CHX3/hooks.json" && $(managed_count "$CHX3/hooks.json" braind-session-start.sh) == 0 ]]; check "t6-3 revert kept the user file with the managed entry removed" $?
+
+# ---------- b55f t6-4: absent-home uninstall is terminal, before any phase ----------
+RACEBIN2="$TMP/racebin2"; mkdir -p "$RACEBIN2"
+cat > "$RACEBIN2/python3" <<'SH'
+#!/usr/bin/env bash
+if [[ "${RACE_DELAY_STAGE1_UNINSTALL:-0}" == 1 && "${2:-}" == "uninstall" && "${3:-}" != */hooks/hooks.json ]]; then
+  [[ -n "${RACE_MARKER:-}" ]] && : > "$RACE_MARKER"
+  sleep 4
+fi
+exec "$REAL_PYTHON3_BIN" "$@"
+SH
+chmod +x "$RACEBIN2/python3"
+CHX4="$TMP/chx4"; rm -f "$TMP/race2-marker"
+RACE_DELAY_STAGE1_UNINSTALL=1 RACE_MARKER="$TMP/race2-marker" REAL_PYTHON3_BIN="$REAL_PY3" PATH="$RACEBIN2:$PATH" CODEX_HOME="$CHX4" bash "$INSTALL" --uninstall >"$TMP/x4a.log" 2>&1 &
+UPIDX4=$!
+for _ in $(seq 1 50); do [[ -e "$TMP/race2-marker" ]] && break; kill -0 $UPIDX4 2>/dev/null || break; sleep 0.1; done
+CODEX_HOME="$CHX4" bash "$INSTALL" --hooks >"$TMP/x4b.log" 2>&1; IRCX4=$?
+wait $UPIDX4; URCX4=$?
+[[ $IRCX4 -eq 0 && $URCX4 -eq 0 ]]; check "t6-4 absent-start uninstall racing a first install: both exit 0 (install=$IRCX4 uninstall=$URCX4)" $?
+BOTH=1; { [[ -f "$CHX4/hooks.json" && -f "$CHX4/skills/learn/SKILL.md" ]] || { [[ ! -e "$CHX4/hooks.json" && ! -e "$CHX4/skills/learn/SKILL.md" ]]; }; } && BOTH=0
+check "t6-4 final state is a SERIAL outcome (fully installed or fully removed, never hooks-only)" $BOTH
+# a home path that exists but is unusable still refuses, any stage
+CHX4B="$TMP/chx4b"; printf 'not a directory\n' > "$CHX4B"
+CODEX_HOME="$CHX4B" bash "$INSTALL" --uninstall --stage 2 >"$TMP/x4c.log" 2>&1; [[ $? -ne 0 ]]; check "t6-4 stage-2 uninstall against a regular-file CODEX_HOME is REFUSED (not an absent-home no-op)" $?
+[[ $(cat "$CHX4B") == "not a directory" ]]; check "t6-4 refused file-home uninstall left the file byte-identical" $?
+
+# ---------- b55f t6-5: common lock never aliases a phase lock ----------
+# The old home-lock FILE hardlinked to the manifest lock inode made
+# the stage-1 child wait forever on a lock its parent already held.
+# The common lock is now the home directory descriptor (root
+# installer pattern), which no regular-file hardlink can alias.
+CHX5="$TMP/chx5"; mkdir -p "$CHX5"; : > "$CHX5/.braind-codex-manifest.lock"
+ln "$CHX5/.braind-codex-manifest.lock" "$CHX5/.braind-codex-home.lock"
+timeout 20 bash -c "CODEX_HOME='$CHX5' bash '$INSTALL' --hooks" >"$TMP/x5a.log" 2>&1; RCX5=$?
+[[ $RCX5 -eq 0 ]]; check "t6-5 install with home.lock hardlinked to the manifest lock completes without hanging (rc=$RCX5)" $?
+[[ -f "$CHX5/hooks.json" && -f "$CHX5/skills/learn/SKILL.md" ]]; check "t6-5 hardlink-alias install published skills and hooks" $?
+
+# ---------- b55f t6-6: install works without the flock executable ----------
+NOFLOCKBIN="$TMP/noflockbin"; mkdir -p "$NOFLOCKBIN"
+for c in bash python3 mkdir grep cat dirname; do ln -s "$(command -v $c)" "$NOFLOCKBIN/$c"; done
+CHX6="$TMP/chx6"
+PATH="$NOFLOCKBIN" CODEX_HOME="$CHX6" bash "$INSTALL" --hooks >"$TMP/x6a.log" 2>&1; check "t6-6 install --hooks exits 0 with NO flock executable on PATH (python fcntl fallback)" $?
+[[ -f "$CHX6/hooks.json" && -f "$CHX6/skills/learn/SKILL.md" ]]; check "t6-6 no-flock install published skills and hooks" $?
+PATH="$NOFLOCKBIN" CODEX_HOME="$CHX6" bash "$INSTALL" --uninstall --stage 2 >"$TMP/x6b.log" 2>&1; check "t6-6 stage-2 revert also works without the flock executable" $?
+[[ ! -e "$CHX6/hooks.json" ]]; check "t6-6 no-flock revert restored hooks.json absence" $?
 
 # ---------- installer text invariants ----------
 grep -q "CODEX_HOME" "$INSTALL"; check "installer target is CODEX_HOME-overridable" $?

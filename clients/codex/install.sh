@@ -167,41 +167,36 @@ PY
 # common lock is therefore held on fd 9 from before the first phase
 # until this script exits — for combined AND single-stage commands
 # alike, so every public operation on a home serializes as a whole.
-# The lock file is created without following symlinks and verified
-# regular (same rule as the phase locks); it is never unlinked.
-# --dry-run takes no lock, and an uninstall against a home that does
-# not exist stays a no-op that creates nothing.
+# The lock is taken on the home DIRECTORY descriptor itself (root
+# installer's pattern, b55f t6-5): opening an existing directory
+# read-only creates nothing and follows no lock-path symlink, the
+# descriptor bash locks is the very one validated (no reopen
+# window), and a directory inode can never be hardlinked to alias a
+# regular-file phase lock (the old separate home-lock file could,
+# deadlocking the phase child on its parent's lock). The lock is
+# taken with the flock executable when present, else Python fcntl
+# on the same descriptor (b55f t6-6, root installer fallback).
+# --dry-run takes no lock. An uninstall against a home that does
+# not exist has no descriptor to lock and must never run its phases
+# unlocked (b55f t6-4): the dispatcher makes it a terminal success
+# before any phase; an existing but unusable home is refused here.
 acquire_home_lock() {
   [ "$DRY" = 1 ] && return 0
-  if [ "$UNINSTALL" = 1 ] && [ ! -d "$CODEX_HOME" ]; then
-    return 0
-  fi
-  # Refuse before any phase publishes if the home path is unusable.
-  if [ -e "$CODEX_HOME" ] && [ ! -d "$CODEX_HOME" ]; then
+  # Refuse before any phase publishes if the home path is unusable
+  # (lexists, dangling symlinks included, but is not a directory).
+  if { [ -e "$CODEX_HOME" ] || [ -L "$CODEX_HOME" ]; } && [ ! -d "$CODEX_HOME" ]; then
     echo "codex install: $CODEX_HOME exists and is not a directory" >&2
     exit 1
   fi
-  mkdir -p "$CODEX_HOME" 2>/dev/null || true
-  local lock_path="$CODEX_HOME/.braind-codex-home.lock"
-  python3 - "$lock_path" <<'PY'
-import os, stat, sys
-p = sys.argv[1]
-try:
-    fd = os.open(p, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o644)
-except OSError as e:
-    print(f"codex install: {p} cannot be opened safely ({e}); refusing "
-          "to acquire the home lock through a symlink or special file",
-          file=sys.stderr)
-    raise SystemExit(1)
-if not stat.S_ISREG(os.fstat(fd).st_mode):
-    os.close(fd)
-    print(f"codex install: {p} is not a regular file; refusing to use it "
-          "as the home lock", file=sys.stderr)
-    raise SystemExit(1)
-os.close(fd)
-PY
-  exec 9<>"$lock_path"
-  flock -x 9
+  if [ "$UNINSTALL" = 0 ]; then
+    mkdir -p "$CODEX_HOME" 2>/dev/null || true
+  fi
+  exec 9<"$CODEX_HOME" || { echo "codex install: cannot open $CODEX_HOME for the home lock" >&2; exit 1; }
+  if command -v flock >/dev/null 2>&1 && flock -x 9; then
+    return 0
+  fi
+  python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 9>&9 2>/dev/null \
+    || { echo "codex install: cannot take the home lock on $CODEX_HOME (need flock or python3 fcntl)" >&2; exit 1; }
 }
 
 # ---- stage 1: digest-safe skill/agent copies -------------------------
@@ -637,7 +632,8 @@ def _sha(data):
 # publications is recoverable on the next run under the lock.
 STATE_KEYS = ("version", "created_hooks_json", "installed_sha256",
               "intended_exists", "installed", "settled", "prior_state",
-              "prior_target_exists", "prior_target_sha256")
+              "prior_target_exists", "prior_target_sha256",
+              "legacy_v1", "backup_owed")
 
 def _snapshot(st):
     if st is None:
@@ -703,7 +699,7 @@ def _valid_state(doc, allow_prior=True):
             or doc.get("version") != 2:
         return False
     for key in ("created_hooks_json", "intended_exists", "settled",
-                "prior_target_exists"):
+                "prior_target_exists", "legacy_v1", "backup_owed"):
         if key in doc and doc[key] is not None \
                 and not isinstance(doc[key], bool):
             return False
@@ -716,6 +712,12 @@ def _valid_state(doc, allow_prior=True):
     if not isinstance(inst, list) or not all(_valid_entry(e) for e in inst):
         return False
     if len({(e["event"], e["command"]) for e in inst}) != len(inst):
+        return False
+    # A legacy discriminator (b55f t6-2) describes exactly the v1
+    # marker's knowledge: creation flag only, no recorded entries
+    # and no published digest to compare against.
+    if doc.get("legacy_v1") is True and (inst
+                                         or doc.get("installed_sha256") is not None):
         return False
     prior = doc.get("prior_state")
     if prior is not None and (not allow_prior
@@ -752,7 +754,7 @@ def load_state():
                 "before touching anything (fix or remove the record)")
         doc.setdefault("settled", True)
         doc.setdefault("installed", [])
-        return doc, False
+        return doc, doc.get("legacy_v1") is True
     if doc.get("version") is not None \
             or set(doc) != {"created_hooks_json"} \
             or not isinstance(doc.get("created_hooks_json"), bool):
@@ -763,7 +765,8 @@ def load_state():
     return {"version": 2, "created_hooks_json": bool(doc.get("created_hooks_json")),
             "installed_sha256": None, "intended_exists": True, "installed": [],
             "settled": True, "prior_state": None,
-            "prior_target_exists": True, "prior_target_sha256": None}, True
+            "prior_target_exists": True, "prior_target_sha256": None,
+            "legacy_v1": True, "backup_owed": False}, True
 
 def recover_state(st):
     """Settle or roll back an intent record whose payload publish may
@@ -830,7 +833,11 @@ try:
     state, legacy = load_state()
     if state is not None and not state.get("settled", True):
         state = recover_state(state)
-        legacy = False
+        # Recovery restores the prior state's OWNERSHIP SEMANTICS,
+        # legacy included (b55f t6-2): clearing it here made a
+        # retried pristine-v1 rollback report success against a v2
+        # shell with no recorded entries while the hook stayed live.
+        legacy = bool(state.get("legacy_v1")) if state else False
     if state is not None:
         state = _snapshot(state)
     existed = os.path.lexists(target_path)
@@ -968,6 +975,33 @@ try:
             # legacy merges only, and is confined to each script's
             # own event there too.
             strip_scripts = set()
+    if mode == "install" and use_recorded:
+        # A desired registration the RECORD does not own must never
+        # be claimed or duplicated (b55f t6-1): e.g. the record
+        # names checkout A's command but the user already updated
+        # hooks.json to this checkout B's — inserting B would run
+        # the hook twice, and recording B would let a later revert
+        # delete the user's own registration. Refuse the ambiguous
+        # merge before anything is published; the user resolves it
+        # (revert the old record or remove their duplicate) first.
+        for _nm in sorted(add):
+            _ev, _tpl, _hook = desired[_nm]
+            _want = _hook["command"]
+            _present = any(
+                isinstance(g, dict) and isinstance(g.get("hooks"), list)
+                and any(isinstance(h, dict) and h.get("command") == _want
+                        for h in g["hooks"])
+                for g in hooks.get(_ev, [])
+                if isinstance(hooks.get(_ev), list))
+            if _present and (_ev, _want) not in strip_recorded:
+                raise SystemExit(
+                    f"codex install: {_ev} already registers {_want} "
+                    "but the install-time ownership record does not "
+                    "own that registration (it records a different "
+                    "checkout's command) — refusing to claim or "
+                    "duplicate a user-supplied hook; revert stage 2 "
+                    "for the recorded checkout first, or remove the "
+                    "duplicate registration, then reinstall")
     # Merge in place (b55f F7/t2-6): Codex trust keys carry positional
     # indices, so a managed entry is updated at its existing position
     # and a group emptied by removing OUR entry RETAINS its empty
@@ -980,6 +1014,7 @@ try:
     placed_group_base = {}     # script -> that group's non-hooks keys
     removed_count = 0
     found_recorded = set()
+    consumed_recorded = set()  # one record owns ONE occurrence (t6-1)
     displaced = []
     stripped = {}
     group_meta = {}  # event -> per-group {"droppable": bool}, parallel
@@ -998,7 +1033,14 @@ try:
             base = {k: v for k, v in grp.items() if k != "hooks"}
             for h in grp["hooks"]:
                 cmd = h.get("command", "") if isinstance(h, dict) else ""
-                rec = strip_recorded.get((event, cmd))
+                # A single recorded identity owns at most its FIRST
+                # occurrence (b55f t6-1): further identical copies
+                # are registrations the user duplicated themselves
+                # and stay foreign, on reinstall and revert alike.
+                rec = strip_recorded.get((event, cmd)) \
+                    if (event, cmd) not in consumed_recorded else None
+                if rec is not None:
+                    consumed_recorded.add((event, cmd))
                 name = managed_name(cmd) if isinstance(h, dict) else None
                 owned = rec is not None or (name is not None
                                             and name in strip_scripts
@@ -1136,7 +1178,16 @@ try:
                 keep.update({"installed": final_entries,
                              "created_hooks_json": created_flag,
                              "installed_sha256": cur_sha,
-                             "intended_exists": existed})
+                             "intended_exists": existed,
+                             # This path also only OBSERVES cur_sha
+                             # (b55f t6-3): a digest diverging from
+                             # the last published one is user bytes,
+                             # so the first backup stays owed.
+                             "backup_owed": bool(
+                                 state.get("backup_owed"))
+                             or bool(not created_flag
+                                     and cur_sha != state.get("installed_sha256")
+                                     and not os.path.lexists(backup_path))})
                 write_state_obj(keep)
             else:
                 delete_state()
@@ -1183,6 +1234,11 @@ try:
         if not modified:
             # Byte-identical outcome: publish nothing, mint no backup;
             # only settle the ownership record onto the existing bytes.
+            # Settling RECORDS the observed digest but does not make
+            # those bytes installer-published (b55f t6-3): when the
+            # file is user-owned and no first backup exists yet, the
+            # backup is still OWED to the first later operation that
+            # actually modifies the file, digest match or not.
             if final_entries and (state is None or legacy
                                   or state.get("installed") != final_entries
                                   or state.get("installed_sha256") != cur_sha):
@@ -1192,7 +1248,11 @@ try:
                                  "installed": final_entries, "settled": True,
                                  "prior_state": None,
                                  "prior_target_exists": existed,
-                                 "prior_target_sha256": cur_sha})
+                                 "prior_target_sha256": cur_sha,
+                                 "legacy_v1": False,
+                                 "backup_owed": bool(
+                                     existed and not created_flag
+                                     and not os.path.lexists(backup_path))})
             elif not final_entries and state is not None and not legacy:
                 delete_state()
             if legacy_limit and not delete_file:
@@ -1211,7 +1271,11 @@ try:
             # is ever unlinked (b55f t2-9).
             ours = use_recorded and state.get("installed_sha256") is not None \
                 and cur_sha == state.get("installed_sha256")
-            if existed and not created_flag and not ours \
+            # A digest this installer merely OBSERVED while settling
+            # a byte-identical outcome still owes the first backup
+            # (b55f t6-3): backup_owed, not the digest match, decides.
+            owed = bool(state and state.get("backup_owed"))
+            if existed and not created_flag and (owed or not ours) \
                     and not os.path.lexists(backup_path):
                 fd, btmp = tempfile.mkstemp(dir=target_dir,
                                              prefix=".hooks.bak-braind-",
@@ -1242,7 +1306,8 @@ try:
                       "installed": final_entries, "settled": False,
                       "prior_state": _snapshot(state),
                       "prior_target_exists": existed,
-                      "prior_target_sha256": cur_sha}
+                      "prior_target_sha256": cur_sha,
+                      "legacy_v1": False, "backup_owed": False}
             write_state_obj(intent)
             check_unchanged()
             if delete_file:
@@ -1361,6 +1426,16 @@ EOF
 }
 
 if [ "$UNINSTALL" = 1 ]; then
+  # A genuinely absent home is a terminal successful uninstall,
+  # decided BEFORE either phase dispatches (b55f t6-4): there is no
+  # directory descriptor to lock, and running the phases unlocked
+  # let a concurrent first install interleave into a hooks-only
+  # residue no serial ordering produces. An existing but unusable
+  # path is NOT this case — acquire_home_lock refuses it.
+  if [ "$DRY" = 0 ] && [ ! -e "$CODEX_HOME" ] && [ ! -L "$CODEX_HOME" ]; then
+    say "uninstall done (stage ${STAGE:-all}): $CODEX_HOME does not exist; nothing is installer-owned, removed nothing"
+    exit 0
+  fi
   acquire_home_lock
   case "$STAGE" in
     "") merge_hooks uninstall all-hooks; stage1 uninstall ;;

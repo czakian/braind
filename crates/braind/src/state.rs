@@ -962,19 +962,24 @@ impl AppState {
         // (below, under this same guard) — from then on the partition
         // is gone even if a later fallible step fails, and no lookup
         // may resolve it through the cache.
-        // The retiring source's canonical key: the open handle's
-        // stamped identity, else its catalog row's origin, else —
-        // a local name — this host's origin (a name already at
-        // canonical depth with no row is taken as its own
-        // canonical path). Only the VOLATILE delivery evidence is
-        // invalidated under this key, and only once the unlink
-        // below has actually landed. Durable checkpoints are NOT
-        // rewritten here: brain-store binds each cursor position
-        // to its source incarnation, so a brain later recreated
-        // under this name restarts its subscribers at seq 0 at
-        // delivery/ack time, while the original file — including
-        // one that survives a FAILED unlink — keeps every
-        // session's recovery position (675e turn-3).
+        // The retiring source's canonical key, from authoritative
+        // identity only: the open handle's stamped identity, else
+        // its catalog row's origin, else the partition's OWN
+        // manifest on disk (the same origin `open_brain`
+        // canonicalizes with — a cold nested local brain like
+        // `plan/run/research` resolves to
+        // `<user>/<host>/plan/run/research`, never to its bare
+        // local path). A name is never classified canonical by
+        // slash count (recorded naming decision; b149 turn-4 F4).
+        // Only the VOLATILE delivery evidence is invalidated under
+        // this key, and only once the unlink below has actually
+        // landed. Durable checkpoints are NOT rewritten here:
+        // brain-store binds each cursor position to its source
+        // incarnation, so a brain later recreated under this name
+        // restarts its subscribers at seq 0 at delivery/ack time,
+        // while the original file — including one that survives a
+        // FAILED unlink — keeps every session's recovery position
+        // (675e turn-3; b149 turn-4 F3).
         let canonical = open
             .get(name)
             .map(|b| b.canonical.clone())
@@ -985,13 +990,11 @@ impl AppState {
                     .flatten()
                     .and_then(|e| name.canonical(&e.origin).ok())
             })
-            .unwrap_or_else(|| {
-                if name.segments().count() >= 3 {
-                    name.clone()
-                } else {
-                    name.canonical(&self.origin)
-                        .unwrap_or_else(|_| name.clone())
-                }
+            .or_else(|| {
+                Partition::open_in(&self.home.brains_dir(), &dir)
+                    .ok()
+                    .and_then(|p| p.manifest().ok())
+                    .and_then(|m| name.canonical(&m.origin).ok())
             });
         // Detach it from every session so a stale default scope can't
         // resurrect the name. Prefix subscriptions stay: they cover
@@ -1070,7 +1073,29 @@ impl AppState {
         // still present and every session's delivery evidence —
         // like its durable checkpoint — exactly as it was, so no
         // session has to re-earn a position in a surviving log.
-        self.bus_sessions.forget_source(&canonical);
+        // When no authority resolved the retiring identity
+        // (`canonical` is `None`: no handle, no catalog row,
+        // manifest unreadable), the partition at this path is
+        // either local — canonical under this host's origin — or
+        // imported living at its canonical path (the name itself);
+        // forget both candidate keys. Only volatile evidence is at
+        // stake, and losing a namesake's costs a redelivery, never
+        // a skip (durable presented rows re-seed it).
+        let forget_keys: Vec<BrainName> = match &canonical {
+            Some(k) => vec![k.clone()],
+            None => {
+                let mut ks = vec![name.clone()];
+                if let Ok(c) = name.canonical(&self.origin) {
+                    if c != *name {
+                        ks.push(c);
+                    }
+                }
+                ks
+            }
+        };
+        for k in &forget_keys {
+            self.bus_sessions.forget_source(k);
+        }
         for f in [format!("{STATE_DB}-wal"), format!("{STATE_DB}-shm")] {
             match std::fs::remove_file(dir.join(&f)) {
                 Ok(()) => {}
@@ -1288,6 +1313,49 @@ impl AppState {
             s.cursor_blob = Some(blob.clone());
             Ok(())
         })
+    }
+
+    /// Publish a validated ack's checkpoint SERIALIZED with
+    /// source retirement: the publish runs under the open map's
+    /// READ lock — the lock `delete_brain` holds WRITE across
+    /// its sweep and file removal (lock order: open, then
+    /// sessions) — and first proves every source the token
+    /// advances still resolves to the SAME open handle the ack
+    /// resolved and settled against (`live`: each source's
+    /// local name + handle). A source deleted (evicted) or
+    /// deleted-and-recreated (a different handle) since
+    /// settlement refuses with [`StoreError::StaleCursor`]
+    /// (b149 turn-4 F1): the CAS alone cannot see an in-flight
+    /// first ack racing retirement, because the delete sweep
+    /// never rewrites checkpoint blobs (675e), so the expected
+    /// blob still matches after the source is gone. The
+    /// incarnation binding would spend a position published
+    /// that way as zero against a recreated log, but the ack
+    /// would still have reported success for a dead
+    /// incarnation and written its dead position into the
+    /// checkpoint; the stale refusal instead makes the caller
+    /// re-resolve against current reality, where the retired
+    /// incarnation's ids no longer resolve.
+    pub async fn ack_cursor_validated_live(
+        &self,
+        id: &str,
+        expected: Option<&[u8]>,
+        validated: &brain_store::ValidatedAck,
+        live: &[(BrainName, Arc<OpenBrain>)],
+    ) -> Result<Session, StoreError> {
+        let open = self.open.read().await;
+        for source in validated.sources() {
+            let still_live = live
+                .iter()
+                .find(|(_, b)| &b.canonical == source)
+                .is_some_and(|(local, b)| open.get(local).is_some_and(|cur| Arc::ptr_eq(cur, b)));
+            if !still_live {
+                return Err(StoreError::StaleCursor(id.to_string()));
+            }
+        }
+        let committed = self.ack_cursor_validated(id, expected, validated);
+        drop(open);
+        committed
     }
 
     /// Replace one session's durable bus subscriptions (T3b, item
@@ -2959,6 +3027,92 @@ mod tests {
         assert!(home.path().join("brains/doomed/state.sqlite").is_file());
         st.delete_brain(&doomed).await.unwrap();
         assert_eq!(st.session("sess-live").write_target, None);
+    }
+
+    // b149 turn-4 F3 (item 25), re-expressed on the 675e
+    // incarnation design: a forced unlink failure on the
+    // checkpointed source itself must leave live AND retained
+    // cursor blobs byte-identical — the log survives, so its
+    // acknowledged positions survive with it. A later successful
+    // delete ALSO leaves the blobs alone at this layer: the
+    // sweep never rewrites checkpoints, and retirement takes
+    // effect when brain-store spends the position against the
+    // recreated log's new incarnation (proven behaviorally in
+    // bus.rs `b149t4_failed_unlink_keeps_checkpoint_for_surviving_log`
+    // and brain-store's `codex675e_bound_cursor_restarts_on_recreated_source`).
+    #[tokio::test]
+    async fn b149t4_failed_unlink_keeps_live_and_retained_cursors() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let old = Utc::now() - chrono::Duration::hours(25);
+        let doomed = BrainName::parse("doomed").unwrap();
+        let blob = brain_store::Cursor::from_positions(std::collections::BTreeMap::from([
+            (BrainName::parse("tester/testhost/doomed").unwrap(), 5),
+            (BrainName::parse("tester/testhost/other").unwrap(), 2),
+        ]))
+        .unwrap()
+        .encode();
+        seed_state(
+            home.path(),
+            StoredState {
+                session_id: "sess-retained".into(),
+                attachments: vec![],
+                write_target: None,
+                subscriptions: vec![],
+                cursor_blob: Some(blob.clone()),
+                updated_at: old,
+            },
+        );
+        let st = open_state(home.path());
+        st.create_brain(&doomed, "x").await.unwrap();
+        st.update_session("sess-live", |s| {
+            s.cursor_blob = Some(blob.clone());
+        })
+        .unwrap();
+        let dir = home.path().join("brains/doomed");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let deleted = st.delete_brain(&doomed).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(deleted.is_err(), "the forced unlink failure surfaces");
+        assert!(dir.join("state.sqlite").is_file(), "the log survives");
+        assert_eq!(
+            st.session_snapshot("sess-live").cursor_blob.as_deref(),
+            Some(blob.as_slice()),
+            "live checkpoint byte-identical after failed unlink"
+        );
+        let retained = st
+            .registry
+            .restore("sess-retained")
+            .unwrap()
+            .unwrap()
+            .state
+            .unwrap();
+        assert_eq!(
+            retained.cursor_blob.as_deref(),
+            Some(blob.as_slice()),
+            "retained checkpoint byte-identical after failed unlink"
+        );
+        // Successful retirement: the daemon still rewrites no
+        // checkpoint bytes (675e) — retirement of a real (ack-
+        // earned, incarnation-bound) position happens in
+        // brain-store at spend time against the new log, while
+        // the surviving source's position is untouched here.
+        st.delete_brain(&doomed).await.unwrap();
+        assert!(!dir.join("state.sqlite").is_file(), "the log is gone");
+        for id in ["sess-live", "sess-retained"] {
+            let row = st.registry.restore(id).unwrap().unwrap().state.unwrap();
+            assert_eq!(
+                row.cursor_blob.as_deref(),
+                Some(blob.as_slice()),
+                "{id}: checkpoint bytes ride the delete sweep verbatim"
+            );
+            let cur = brain_store::Cursor::decode(row.cursor_blob.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                cur.position(&BrainName::parse("tester/testhost/other").unwrap()),
+                2,
+                "{id}: surviving source keeps its position"
+            );
+        }
     }
 
     #[test]

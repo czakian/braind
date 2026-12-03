@@ -1661,6 +1661,41 @@ fn head_in(conn: &Connection) -> Result<i64> {
     )?)
 }
 
+/// Does any archived event in `(pos, floor]` satisfy `pred`?
+/// The archived half of the pre-window question
+/// ([`Bus::page_after_matching`]): tags ride along, so the
+/// predicate sees exactly what a live delivery filter sees.
+/// Proving "none" scans the window — the archive is the only
+/// place the answer lives.
+fn archived_any_eligible(
+    conn: &Connection,
+    source: &BrainName,
+    pos: i64,
+    floor_seq: i64,
+    pred: &dyn Fn(&SourcedEvent) -> bool,
+) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {EVENT_COLS}, archived_at FROM bus_events_archive \
+         WHERE seq > ?1 AND seq <= ?2 ORDER BY seq ASC"
+    ))?;
+    let rows = stmt.query_map(params![pos, floor_seq], |r| {
+        let archived_at = Some(r.get::<_, String>(10)?);
+        row_to_event(r, archived_at)
+    })?;
+    let events: Vec<Event> = rows.collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+    for ev in events {
+        let sourced = SourcedEvent {
+            source: source.clone(),
+            event: with_tags(conn, ev)?,
+        };
+        if pred(&sourced) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// [`Bus::window_floor_seq`] against a caller-held
 /// connection/transaction.
 fn floor_in(conn: &Connection) -> Result<i64> {
@@ -2257,21 +2292,62 @@ impl Bus<'_> {
     /// the floor replays normally (its next event is the first one
     /// the archive does not hold past it).
     pub fn page_after(&self, cursor: &Cursor, limit: usize) -> Result<Vec<SourcedEvent>> {
+        self.page_after_filtered(cursor, limit, None)
+    }
+
+    /// [`Bus::page_after`] for a subscriber that only ever
+    /// receives events `eligible` accepts (its subscription +
+    /// addressing predicate, applied by the caller to live pages
+    /// too): the pre-window resync fires only when an ARCHIVED
+    /// event in `(pos, floor]` is itself eligible — an archived
+    /// event this subscriber could never have been delivered
+    /// skips nothing for it, so the live page after `pos` is
+    /// returned instead of a resync that would block every
+    /// other source's delivery. The floor check, the archived
+    /// scan, and the page read share ONE snapshot, exactly like
+    /// `page_after`. Cursor position semantics stay here; the
+    /// caller supplies only its delivery predicate.
+    pub fn page_after_matching(
+        &self,
+        cursor: &Cursor,
+        limit: usize,
+        eligible: &dyn Fn(&SourcedEvent) -> bool,
+    ) -> Result<Vec<SourcedEvent>> {
+        self.page_after_filtered(cursor, limit, Some(eligible))
+    }
+
+    fn page_after_filtered(
+        &self,
+        cursor: &Cursor,
+        limit: usize,
+        eligible: Option<&dyn Fn(&SourcedEvent) -> bool>,
+    ) -> Result<Vec<SourcedEvent>> {
+        // The spendable position (675e): one bound to a dead
+        // incarnation spends as zero here too, so the archived
+        // scan below questions THIS log's window from the same
+        // origin the live page replays from.
         let (source, pos) = self.effective_position(cursor)?;
-        // Floor, head, and page from ONE SQLite snapshot: an
-        // archive sweep committing between the floor check and the
-        // page read would otherwise hand back a page past an
-        // archived predecessor instead of the promised resync.
+        // Floor, head, archived scan, and page from ONE SQLite
+        // snapshot: an archive sweep committing between the floor
+        // check and the page read would otherwise hand back a
+        // page past an archived predecessor instead of the
+        // promised resync.
         let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let floor_seq = floor_in(&tx)?;
         if pos < floor_seq {
-            return Err(StoreError::ResyncRequired {
-                source_brain: source.to_string(),
-                your_seq: pos,
-                floor_seq,
-                head_seq: head_in(&tx)?,
-            });
+            let blocked = match eligible {
+                None => true,
+                Some(pred) => archived_any_eligible(&tx, &source, pos, floor_seq, pred)?,
+            };
+            if blocked {
+                return Err(StoreError::ResyncRequired {
+                    source_brain: source.to_string(),
+                    your_seq: pos,
+                    floor_seq,
+                    head_seq: head_in(&tx)?,
+                });
+            }
         }
         Ok(after_in(&tx, pos, limit)?
             .into_iter()
@@ -7065,5 +7141,61 @@ mod tests {
             p2.bus().page_after(&next, 10).unwrap().is_empty(),
             "the rebound checkpoint stands on the new log"
         );
+    }
+
+    // b149 turn-4 F2 (store half): `page_after_matching` resyncs
+    // only when an archived event in the pre-window gap is
+    // itself eligible for this subscriber. An all-ineligible
+    // archive yields the live page (holes included: live rows
+    // before the floor still replay in order); plain
+    // `page_after` keeps refusing for every pre-window cursor.
+    #[test]
+    fn b149t4_page_after_matching_skips_only_ineligible_archive() {
+        let (_d, p) = partition();
+        let t0 = e4_t0();
+        let caps = BusCaps::default();
+        // seq 1 untagged, seq 2 tagged wanted/topic, seq 3..=4 live.
+        p.bus()
+            .append_with_caps(&NewEvent::new(e4_id(1), EventClass::Chat, "m"), &caps, t0)
+            .unwrap();
+        let mut tagged = NewEvent::new(e4_id(2), EventClass::Chat, "m");
+        tagged.tags = vec!["wanted/topic".into()];
+        p.bus().append_with_caps(&tagged, &caps, t0).unwrap();
+        for i in 3..=4u128 {
+            p.bus()
+                .append_with_caps(&NewEvent::new(e4_id(i), EventClass::Chat, "m"), &caps, t0)
+                .unwrap();
+        }
+        archive(&p, &e4_id(1));
+        archive(&p, &e4_id(2));
+        assert_eq!(p.bus().window_floor_seq().unwrap(), 2);
+        let cursor = Cursor::new();
+        // Unfiltered paging: still the explicit resync.
+        assert!(matches!(
+            p.bus().page_after(&cursor, 10).unwrap_err(),
+            StoreError::ResyncRequired { .. }
+        ));
+        // A subscriber eligible for nothing archived gets the live page.
+        let page = p
+            .bus()
+            .page_after_matching(&cursor, 10, &|_| false)
+            .unwrap();
+        assert_eq!(page.iter().map(|e| e.event.seq).collect::<Vec<_>>(), [3, 4]);
+        // A subscriber whose predicate the archived tagged event
+        // satisfies (same tag rule as live filtering) resyncs.
+        let spec = NameSpec::parse("wanted/").unwrap();
+        let err = p
+            .bus()
+            .page_after_matching(&cursor, 10, &|ev| ev.matches(&spec))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::ResyncRequired { .. }), "{err}");
+        // At the floor the predicate is irrelevant: normal replay.
+        let source = BrainName::parse("tester/testhost/space").unwrap();
+        let at_floor = Cursor::from_positions(BTreeMap::from([(source, 2)])).unwrap();
+        let page = p
+            .bus()
+            .page_after_matching(&at_floor, 10, &|_| true)
+            .unwrap();
+        assert_eq!(page.iter().map(|e| e.event.seq).collect::<Vec<_>>(), [3, 4]);
     }
 }

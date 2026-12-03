@@ -1068,14 +1068,25 @@ struct ScannedBrain {
     attached: bool,
 }
 
-/// Every event after `cursor` in one source, chunking `page_after`
-/// (which owns the pre-window ResyncRequired refusal).
-fn all_after(brain: &OpenBrain, cursor: &Cursor) -> Result<Vec<SourcedEvent>, StoreError> {
+/// Every event after `cursor` in one source, chunking
+/// `page_after_matching` (which owns the pre-window
+/// ResyncRequired refusal): an archived event in THIS source
+/// resyncs the scan only when `eligible` — the caller's exact
+/// delivery predicate for these events — accepts it, so one
+/// brain's retention history cannot block another's delivery.
+fn all_after(
+    brain: &OpenBrain,
+    cursor: &Cursor,
+    eligible: &dyn Fn(&SourcedEvent) -> bool,
+) -> Result<Vec<SourcedEvent>, StoreError> {
     const CHUNK: usize = 512;
     let mut out = Vec::new();
     let mut cur = cursor.clone();
     loop {
-        let page = brain.partition.bus().page_after(&cur, CHUNK)?;
+        let page = brain
+            .partition
+            .bus()
+            .page_after_matching(&cur, CHUNK, eligible)?;
         match page.last() {
             None => break,
             Some(last) => {
@@ -1277,7 +1288,20 @@ impl AppState {
     ) -> Result<Vec<SourcedEvent>, BusError> {
         let mut pages = Vec::with_capacity(scanned.len());
         for sb in scanned {
-            pages.push(all_after(&sb.brain, base).map_err(|e| map_store_err(e, stored))?);
+            // The same predicate the filter below applies to
+            // this source's events (its `attached` flag is the
+            // per-source half of the addressed route): only an
+            // archived event this predicate accepts may resync
+            // the whole merged collection.
+            let attached = sb.attached;
+            let eligible = |ev: &SourcedEvent| {
+                ev.matches_any_on_host(subs, &self.origin)
+                    || (addressed
+                        && attached
+                        && addressed_to(session, ev.event.recipient_agent_id.as_deref()))
+            };
+            pages
+                .push(all_after(&sb.brain, base, &eligible).map_err(|e| map_store_err(e, stored))?);
         }
         let merged = brain_store::merge_pages(pages).map_err(|e| map_store_err(e, stored))?;
         let attached_sources: HashSet<&BrainName> = scanned
@@ -1672,6 +1696,57 @@ impl EventSource for AppState {
     }
 }
 
+#[cfg(test)]
+type AfterSettlePause = std::collections::BTreeMap<
+    String,
+    (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ),
+>;
+
+#[cfg(test)]
+static AFTER_SETTLE_PAUSE: std::sync::Mutex<AfterSettlePause> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Install a one-shot pause for one session's next ack, fired
+/// after settlement (`record_presented`) and before the
+/// checkpoint publish; returns (fires once paused, release to
+/// resume). Keyed BY SESSION ID so parallel tests driving
+/// different sessions cannot interfere (cf. attach.rs).
+#[cfg(test)]
+fn install_after_settle_pause(
+    session_id: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let prior = AFTER_SETTLE_PAUSE
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string(), (paused_tx, resume_rx));
+    assert!(
+        prior.is_none(),
+        "an after-settle pause is already installed for {session_id}"
+    );
+    (paused_rx, resume_tx)
+}
+
+/// One-shot test seam: pause one named session's ack between
+/// settlement and checkpoint publish, so a test can complete a
+/// source retirement (delete + recreate) in between. Removes
+/// ONLY the matching session's entry.
+#[cfg(test)]
+async fn run_after_settle_pause(session_id: &str) {
+    let pair = AFTER_SETTLE_PAUSE.lock().unwrap().remove(session_id);
+    if let Some((paused, resume)) = pair {
+        let _ = paused.send(());
+        let _ = resume.await;
+    }
+}
+
 impl AppState {
     /// One ack attempt: resolve, validate the WHOLE batch at the
     /// brain-store ack boundary, verify every source, settle every
@@ -1740,7 +1815,19 @@ impl AppState {
                 .record_presented(&validated)
                 .map_err(|e| map_store_err(e, &stored))?;
         }
-        self.ack_cursor_validated(session_id, expected.as_deref(), &validated)
+        #[cfg(test)]
+        run_after_settle_pause(session_id).await;
+        // Publish serialized with retirement, against the very
+        // handles this ack resolved and settled (local name +
+        // handle per source): a source retired — or retired and
+        // recreated — since settlement refuses the publish
+        // instead of restoring its old position over a fresh log.
+        let live_sources: Vec<(BrainName, Arc<OpenBrain>)> = resolved
+            .iter()
+            .map(|(_, brain, local)| (local.clone(), brain.clone()))
+            .collect();
+        self.ack_cursor_validated_live(session_id, expected.as_deref(), &validated, &live_sources)
+            .await
             .map_err(|e| match e {
                 StoreError::StaleCursor(_) => {
                     BusError::Internal(format!("stale cursor for session {session_id}"))
@@ -3507,6 +3594,286 @@ mod tests {
                 .await
                 .is_err(),
             "a never-delivered new id still refuses"
+        );
+    }
+
+    // ── b149 turn-4 (item 25): in-flight ack vs retirement,
+    // unrelated archives, failed unlink, nested-name retirement ──
+
+    async fn b149_archive_all(st: &std::sync::Arc<crate::state::AppState>, brain: &str) {
+        let b = st.brain(&BrainName::parse(brain).unwrap()).await.unwrap();
+        let caps = brain_store::bus::BusCaps {
+            live_max_events: 0,
+            ..Default::default()
+        };
+        let moved = b
+            .partition
+            .bus()
+            .archive_sweep(chrono::Utc::now(), &caps)
+            .unwrap();
+        assert_eq!(moved, 1, "the one {brain} event archived");
+    }
+
+    fn b149_positions(st: &std::sync::Arc<crate::state::AppState>, s: &str) -> brain_store::Cursor {
+        brain_store::Cursor::decode_opt(st.session_snapshot(s).cursor_blob.as_deref()).unwrap()
+    }
+
+    // F1: a session with NO position for A settles its first ack
+    // of A1; A is then deleted and recreated before the ack's
+    // checkpoint publish. The resumed ack must refuse — it may
+    // not restore A=1 over the fresh log (which would silently
+    // skip the new A1).
+    #[tokio::test]
+    async fn b149t4_inflight_first_ack_cannot_restore_retired_source() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        st.create_brain(&alpha, "a").await.unwrap();
+        b149_subscribe(&st, "sess-inflight", &["team/"]);
+        let a1 = b149_append(&st, "team/alpha", 8401, vec![]).await;
+        let page = st.inbox_page("sess-inflight", 10).await.unwrap();
+        assert_eq!(page.len(), 1);
+
+        let (paused_rx, resume_tx) = install_after_settle_pause("sess-inflight");
+        let st2 = st.clone();
+        let ack_task = tokio::spawn(async move {
+            b149_ack(&st2, "sess-inflight", std::slice::from_ref(&a1)).await
+        });
+        paused_rx.await.expect("ack paused after settlement");
+        // Retirement completes while the ack is in flight.
+        st.delete_brain(&alpha).await.unwrap();
+        st.create_brain(&alpha, "a2").await.unwrap();
+        let fresh = b149_append(&st, "team/alpha", 8402, vec![]).await;
+        let _ = resume_tx.send(());
+        let acked = ack_task.await.unwrap();
+        assert!(
+            acked.is_err(),
+            "an ack settled against the retired incarnation must refuse, got {acked:?}"
+        );
+        let cur = b149_positions(&st, "sess-inflight");
+        assert_eq!(
+            cur.position(&BrainName::parse("tester/testhost/team/alpha").unwrap()),
+            0,
+            "no position for the retired source may be restored"
+        );
+        let page = st.inbox_page("sess-inflight", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(ids, vec![fresh], "the recreated brain's seq 1 delivers");
+    }
+
+    // F2: an archived event in an unrelated source (untagged,
+    // unaddressed) must not resync-block delivery of a live
+    // matching event under an exact subscription.
+    #[tokio::test]
+    async fn b149t4_unrelated_archived_source_does_not_block_matching_delivery() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        st.create_brain(&BrainName::parse("team/alpha").unwrap(), "a")
+            .await
+            .unwrap();
+        st.create_brain(&BrainName::parse("team/beta").unwrap(), "b")
+            .await
+            .unwrap();
+        b149_subscribe(&st, "sess-exact", &["team/alpha"]);
+        let a1 = b149_append(&st, "team/alpha", 8501, vec![]).await;
+        b149_append(&st, "team/beta", 8502, vec![]).await;
+        b149_archive_all(&st, "team/beta").await;
+
+        let page = st.inbox_page("sess-exact", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(ids, vec![a1.clone()], "alpha's live event delivers");
+        b149_ack(&st, "sess-exact", std::slice::from_ref(&a1))
+            .await
+            .unwrap();
+        assert!(
+            st.inbox_page("sess-exact", 10).await.unwrap().is_empty(),
+            "no resync loop after the ack either"
+        );
+    }
+
+    // F2 (preservation half): an archived event that WOULD have
+    // matched (tagged with the subscribed name) is a real skip —
+    // the resync refusal stays.
+    #[tokio::test]
+    async fn b149t4_matching_archived_event_still_resyncs() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        st.create_brain(&BrainName::parse("team/alpha").unwrap(), "a")
+            .await
+            .unwrap();
+        st.create_brain(&BrainName::parse("team/gamma").unwrap(), "g")
+            .await
+            .unwrap();
+        b149_subscribe(&st, "sess-tagged", &["team/alpha"]);
+        b149_append(&st, "team/gamma", 8601, vec!["team/alpha".into()]).await;
+        b149_archive_all(&st, "team/gamma").await;
+
+        let err = st.inbox_page("sess-tagged", 10).await.unwrap_err();
+        assert!(
+            matches!(err, BusError::ResyncRequired { .. }),
+            "a matching archived event must resync, got {err:?}"
+        );
+    }
+
+    // F3 (bus half): force the authoritative unlink to fail on
+    // the checkpointed source itself. The delete must surface
+    // the error AND leave the durable checkpoint byte-identical:
+    // after a restart the acked event does not redeliver and the
+    // surviving log's next event delivers normally.
+    #[tokio::test]
+    async fn b149t4_failed_unlink_keeps_checkpoint_for_surviving_log() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        let dir = home.path().join("brains/team/alpha");
+        let blob_before = {
+            let st = open_state(home.path());
+            st.create_brain(&alpha, "a").await.unwrap();
+            b149_subscribe(&st, "sess-unlink", &["team/"]);
+            let a1 = b149_append(&st, "team/alpha", 8701, vec![]).await;
+            let page = st.inbox_page("sess-unlink", 10).await.unwrap();
+            assert_eq!(page.len(), 1);
+            b149_ack(&st, "sess-unlink", std::slice::from_ref(&a1))
+                .await
+                .unwrap();
+            let blob = st
+                .registry
+                .restore("sess-unlink")
+                .unwrap()
+                .unwrap()
+                .state
+                .unwrap()
+                .cursor_blob
+                .clone()
+                .unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let deleted = st.delete_brain(&alpha).await;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(deleted.is_err(), "the forced unlink failure surfaces");
+            blob
+        };
+        let st = open_state(home.path());
+        let blob_after = st
+            .registry
+            .restore("sess-unlink")
+            .unwrap()
+            .unwrap()
+            .state
+            .unwrap()
+            .cursor_blob
+            .clone()
+            .unwrap();
+        assert_eq!(
+            blob_after, blob_before,
+            "a failed deletion leaves the checkpoint byte-identical"
+        );
+        let a2 = b149_append(&st, "team/alpha", 8702, vec![]).await;
+        let page = st.inbox_page("sess-unlink", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(
+            ids,
+            vec![a2],
+            "the acked event stays acked and the surviving log continues"
+        );
+        // Restart after a SUCCESSFUL removal: position gone, the
+        // recreated brain's first event delivers.
+        st.delete_brain(&alpha).await.unwrap();
+        drop(st);
+        let st = open_state(home.path());
+        st.create_brain(&alpha, "a2").await.unwrap();
+        let fresh = b149_append(&st, "team/alpha", 8703, vec![]).await;
+        let page = st.inbox_page("sess-unlink", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(
+            ids,
+            vec![fresh],
+            "successful retirement still resets replay"
+        );
+    }
+
+    // F4, re-expressed on the 675e incarnation design: a cold
+    // three-segment LOCAL source with its catalog row missing
+    // deletes cleanly (identity resolves from its own manifest,
+    // never by slash count — see delete_brain), and its
+    // canonical position (tester/testhost/plan/run/research)
+    // does not transfer to the recreated log: it stays on paper
+    // bound to the dead incarnation and spends as zero, while
+    // an imported source's position alongside it survives and
+    // keeps being honored.
+    #[tokio::test]
+    async fn b149t4_cold_nested_local_delete_retires_canonical_position() {
+        let home = tempfile::tempdir().unwrap();
+        // An imported partition living at its origin-qualified
+        // path, created before the daemon opens (copy-in shape).
+        let brains_dir = brain_store::BraindHome::new(home.path()).brains_dir();
+        std::fs::create_dir_all(&brains_dir).unwrap();
+        brain_store::Partition::create_in(
+            &brains_dir,
+            &brain_store::Manifest {
+                brain: BrainName::parse("remote/remotehost/skills").unwrap(),
+                description: String::new(),
+                origin: brain_core::name::HostOrigin::new("remote", "remotehost").unwrap(),
+                model: "braind/hash-embed".into(),
+                model_revision: "v1".into(),
+                model_dim: 64,
+                pinned: false,
+                default_window_days: None,
+                created_at: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+        let nested = BrainName::parse("plan/run/research").unwrap();
+        {
+            let st = open_state(home.path());
+            st.create_brain(&nested, "n").await.unwrap();
+            b149_subscribe(&st, "sess-nested", &["plan/", "remote/remotehost/skills"]);
+            let n1 = b149_append(&st, "plan/run/research", 8801, vec![]).await;
+            let i1 = b149_append(&st, "remote/remotehost/skills", 8802, vec![]).await;
+            let page = st.inbox_page("sess-nested", 10).await.unwrap();
+            assert_eq!(page.len(), 2, "both sources deliver");
+            b149_ack(&st, "sess-nested", &[n1, i1]).await.unwrap();
+            let cur = b149_positions(&st, "sess-nested");
+            assert_eq!(
+                cur.position(&BrainName::parse("tester/testhost/plan/run/research").unwrap()),
+                1
+            );
+            assert_eq!(
+                cur.position(&BrainName::parse("remote/remotehost/skills").unwrap()),
+                1
+            );
+        }
+        // Cold restart; then the catalog row goes missing.
+        let st = open_state(home.path());
+        let conn = rusqlite::Connection::open(home.path().join("catalog.sqlite")).unwrap();
+        conn.execute("DELETE FROM brains WHERE name = 'plan/run/research'", [])
+            .unwrap();
+        drop(conn);
+        st.delete_brain(&nested).await.unwrap();
+        let cur = b149_positions(&st, "sess-nested");
+        assert_eq!(
+            cur.position(&BrainName::parse("remote/remotehost/skills").unwrap()),
+            1,
+            "the imported source's position survives"
+        );
+        st.create_brain(&nested, "n2").await.unwrap();
+        // The retired canonical position must not spend against
+        // the recreated log: whatever it records is bound to the
+        // dead incarnation, never to the new one.
+        let recreated = st.brain(&nested).await.unwrap();
+        let new_inc = recreated.partition.bus().source_incarnation().unwrap();
+        let canonical_nested = BrainName::parse("tester/testhost/plan/run/research").unwrap();
+        assert_ne!(
+            cur.incarnation(&canonical_nested),
+            Some(new_inc.as_str()),
+            "the old position is never bound to the recreated incarnation"
+        );
+        let fresh = b149_append(&st, "plan/run/research", 8803, vec![]).await;
+        let page = st.inbox_page("sess-nested", 10).await.unwrap();
+        let ids: Vec<String> = page.iter().map(|i| i.event_id.clone()).collect();
+        assert_eq!(
+            ids,
+            vec![fresh],
+            "recreated nested brain delivers its seq 1; imported stays acked"
         );
     }
 }

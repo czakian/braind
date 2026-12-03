@@ -29,7 +29,7 @@
 //! surfaces exactly one `Resync` frame, then replay continues
 //! from the resync point — never a silent skip.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -402,6 +402,12 @@ async fn pump(
     // still redeliver on the NEXT Register — the ack law is
     // untouched.
     let mut seen: HashSet<String> = HashSet::new();
+    // Delivery tokens (2f7b t1 F2): the log incarnation each
+    // queued event was delivered from, captured at queue time
+    // and presented back when its frame is marked sent — a
+    // mark delayed across a source recreation cannot then
+    // authorize the replacement log's same-id event.
+    let mut delivery_tokens: HashMap<String, Option<String>> = HashMap::new();
     let mut pending: Option<BusEvent> = None;
     let mut source_rx: Option<crate::bus::BusEventReceiver> = None;
     let mut need_subscribe = true;
@@ -488,7 +494,18 @@ async fn pump(
                             // the write. A failure stays unmarked:
                             // the event is unackable and redelivers
                             // next Register, never half-settled.
-                            if let Err(e) = app.mark_sent(&session_id, &[event_id.clone()]).await {
+                            let token = delivery_tokens
+                                .get(&event_id)
+                                .cloned()
+                                .flatten();
+                            if let Err(e) = app
+                                .mark_sent_incarnation(
+                                    &session_id,
+                                    &event_id,
+                                    token.as_deref(),
+                                )
+                                .await
+                            {
                                 tracing::warn!(session = %session_id, %event_id, error = %e, "mark_sent failed");
                             }
                         }
@@ -520,6 +537,10 @@ async fn pump(
                 match event {
                     Some(Ok(event)) => {
                         if seen.insert(event.event_id.clone()) {
+                            delivery_tokens.insert(
+                                event.event_id.clone(),
+                                app.delivery_incarnation(&session_id, &event.event_id),
+                            );
                             if let PushOutcome::WouldBlock(event) = queue.push_event(event) {
                                 pending = Some(event);
                             }

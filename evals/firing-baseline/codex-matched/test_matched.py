@@ -791,5 +791,202 @@ class TestCheckerEnv(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
+class TestTurn5Findings(unittest.TestCase):
+    # 4139 turn-5 (item 21): probe-ineligible complete, duplicate
+    # ownership, legacy fingerprint assignment, hook-script
+    # fingerprint, probe-view/manifest publication points.
+    # F1 (live revert comparator) is owner-blocked and untouched.
+    def _prompt(self, tid):
+        td = [d for d in task_dirs()
+              if json.load(open(os.path.join(d, "task.json")))["id"] == tid][0]
+        return open(os.path.join(td, "prompt.txt")).read(), json.load(
+            open(os.path.join(td, "task.json")))["slug"]
+
+    def _rollout(self, root, uuid, tid, work=True):
+        prompt, slug = self._prompt(tid)
+        fn = f"rollout-2026-11-27T09-00-00-{uuid}.jsonl"
+        p = os.path.join(root, fn)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        lines = [
+            {"timestamp": "2026-11-27T09:00:00Z", "type": "session_meta",
+             "payload": {"id": uuid,
+                         "cwd": f"/scratch/repos/{tid}-{slug}",
+                         "runtime_workspace_roots":
+                             [f"/scratch/repos/{tid}-{slug}"]}},
+            {"timestamp": "2026-11-27T09:00:01Z", "type": "event_msg",
+             "payload": {"type": "user_message", "message": prompt}},
+        ]
+        if work:
+            lines.append(
+                {"timestamp": "2026-11-27T09:00:02Z",
+                 "type": "response_item",
+                 "payload": {"type": "function_call",
+                             "name": "exec_command", "call_id": "c1"}})
+        open(p, "w").write("\n".join(json.dumps(x) for x in lines) + "\n")
+        return p
+
+    def _row(self, tid, uuid, path, attempt=1):
+        return {"id": tid, "thread_id": uuid, "rollout": path,
+                "attempt": attempt, "check_pass": True}
+
+    # F2: a prompt-only (probe-ineligible) rollout is not complete
+    # and is replaceable, while its file mapping stays valid.
+    def test_probe_ineligible_rollout_not_complete_and_replaceable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            u10 = "bbbbbbbb-0000-0000-0000-000000000010"
+            p1 = self._rollout(tmp, u1, "T01", work=True)
+            p10 = self._rollout(tmp, u10, "T10", work=False)
+            rows = [self._row("T01", u1, p1), self._row("T10", u10, p10)]
+            order = ["T01", "T10"]
+            sel = run_arm.build_rollout_selection(rows, order)
+            self.assertEqual(sel["valid_rollout_count"], 2)
+            self.assertEqual(sel["mapping_status"], "complete")
+            self.assertEqual(sel["probe_ineligible_tasks"], ["T10"])
+            self.assertEqual(sel["probe_eligible_tasks"], ["T01"])
+            self.assertEqual(sel["tasks_without_eligible_rollout"], ["T10"])
+            self.assertEqual(sel["sample_status"], "insufficient-sample")
+            # Retry eligibility: the ineligible row is not binding.
+            run_arm.annotate_probe_eligibility(rows)
+            by_id = {r["id"]: r for r in rows}
+            self.assertTrue(run_arm.row_is_binding(by_id["T01"]))
+            self.assertFalse(run_arm.row_is_binding(by_id["T10"]))
+            u10b = "cccccccc-0000-0000-0000-000000000010"
+            p10b = self._rollout(tmp, u10b, "T10", work=True)
+            retry = [self._row("T10", u10b, p10b, attempt=2)]
+            run_arm.annotate_probe_eligibility(retry)
+            merged = run_arm.merge_attempt_rows(rows, retry, order)
+            sel2 = {r["id"]: r for r in merged["selected"]}
+            self.assertEqual(sel2["T10"]["attempt"], 2)
+            self.assertEqual(merged["rejected"], [])
+
+    # F3: replacing only one side of a duplicate must not certify
+    # the other task, whose file records the first task's workspace
+    # and prompt.
+    def test_duplicate_replacement_does_not_certify_sibling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            shared = self._rollout(tmp, u1, "T01", work=True)
+            rows = [self._row("T01", u1, shared),
+                    self._row("T02", u1, shared)]
+            sel = run_arm.build_rollout_selection(rows, ["T01", "T02"])
+            self.assertEqual(sel["tasks_without_selected_rollout"],
+                             ["T01", "T02"])
+            u1b = "dddddddd-0000-0000-0000-000000000001"
+            fresh = self._rollout(tmp, u1b, "T01", work=True)
+            rows2 = [self._row("T01", u1b, fresh, attempt=2),
+                     self._row("T02", u1, shared)]
+            sel2 = run_arm.build_rollout_selection(rows2, ["T01", "T02"])
+            self.assertEqual(sel2["rollout_ownership_mismatches"], ["T02"])
+            self.assertEqual(sel2["tasks_without_selected_rollout"], ["T02"])
+            self.assertEqual(sel2["valid_rollout_tasks"], ["T01"])
+            self.assertEqual(sel2["sample_status"], "insufficient-sample")
+
+    # F4: a rejected retry (no new row selected) must preserve the
+    # ABSENCE of a fingerprint on a legacy manifest, so a later
+    # retry cannot use it as the legacy rows' fingerprint.
+    def test_rejected_retry_preserves_absent_legacy_fingerprint(self):
+        results = {"config_fingerprint": {"fingerprint_sha256": "fp-new"},
+                   "pin_verified": True, "active_layer": {"x": 1}}
+        prior = {"tasks": []}  # legacy: no config keys at all
+        run_arm.apply_cohort_manifest_config(
+            results, prior, any_new_selected=False)
+        self.assertIsNone(results["config_fingerprint"])
+        # And with that preserved absence, merging a fingerprinted
+        # row next to legacy binding rows refuses (fresh cohort).
+        legacy = [{"id": "T01", "thread_id": "th-T01", "attempt": 1,
+                   "check_pass": True, "rollout": "/r/rollout-th-T01.jsonl"}]
+        new = [{"id": "T10", "thread_id": "th-T10", "attempt": 3,
+                "check_pass": True, "rollout": "/r/rollout-th-T10.jsonl",
+                "config_fingerprint": "fp-new"}]
+        with self.assertRaises(SystemExit):
+            run_arm.merge_attempt_rows(
+                legacy, new, ["T01", "T10"],
+                prior_fingerprint=results["config_fingerprint"],
+                new_fingerprint="fp-new")
+
+    def test_new_cohort_row_keeps_current_fingerprint(self):
+        results = {"config_fingerprint": {"fingerprint_sha256": "fp-new"},
+                   "pin_verified": True, "active_layer": {"x": 1}}
+        run_arm.apply_cohort_manifest_config(
+            results, {"tasks": []}, any_new_selected=True)
+        self.assertEqual(
+            results["config_fingerprint"]["fingerprint_sha256"], "fp-new")
+
+    # F5: changing only the hook script that hooks.json points at
+    # (absolute checkout path, hooks.json byte-identical) must move
+    # the attempt fingerprint.
+    def test_fingerprint_covers_referenced_hook_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "codex-home")
+            os.makedirs(home)
+            script = os.path.join(
+                tmp, "clients", "codex", "hooks", "scripts",
+                "braind-session-start.sh")
+            os.makedirs(os.path.dirname(script))
+            open(script, "w").write("#!/bin/sh\necho v1\n")
+            hooks = {"hooks": {"SessionStart": [{"hooks": [
+                {"type": "command",
+                 "command": json.dumps(script)}]}]}}
+            open(os.path.join(home, "hooks.json"), "w").write(
+                json.dumps(hooks))
+            open(os.path.join(home, "config.toml"), "w").write("x\n")
+
+            def fp():
+                snap = run_arm.snapshot_codex_home(home)
+                return run_arm.attempt_config_fingerprint(
+                    True, snap, "stage2", "gpt-6.2-sol",
+                    "xhigh")["fingerprint_sha256"]
+
+            before = fp()
+            open(script, "w").write("#!/bin/sh\necho v2 changed\n")
+            self.assertNotEqual(before, fp())
+
+    # F6: a staged (immutable) probe view must not become the
+    # published probe-home until the manifest publication step;
+    # the previous view stays intact in between.
+    def test_probe_home_publication_is_deferred_until_publish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live")
+            os.makedirs(live)
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(scratch)
+            u1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            u2 = "bbbbbbbb-0000-0000-0000-000000000002"
+            p1 = self._rollout(tmp, u1, "T01")
+            p2 = self._rollout(tmp, u2, "T02")
+            rows1 = [self._row("T01", u1, p1)]
+
+            def published_files():
+                got = []
+                pub = os.path.join(scratch, "probe-home")
+                for dp, _ds, fs in os.walk(pub):
+                    got += fs
+                return sorted(got)
+
+            first = run_arm.build_probe_home(
+                scratch, rows1, live, order=["T01"])
+            self.assertEqual(published_files(), [os.path.basename(p1)])
+            rows2 = rows1 + [self._row("T02", u2, p2)]
+            staged = run_arm.build_probe_home(
+                scratch, rows2, live, order=["T01", "T02"],
+                defer_publish=True)
+            self.assertNotEqual(
+                os.path.realpath(staged),
+                os.path.realpath(os.path.join(scratch, "probe-home")))
+            self.assertEqual(published_files(), [os.path.basename(p1)],
+                             "staged view replaced published view before "
+                             "manifest publication")
+            # The previous immutable view is still intact too.
+            first_files = []
+            for dp, _ds, fs in os.walk(first):
+                first_files += fs
+            self.assertEqual(first_files, [os.path.basename(p1)])
+            run_arm.publish_probe_home_link(scratch, staged, live)
+            self.assertEqual(published_files(),
+                             sorted([os.path.basename(p1),
+                                     os.path.basename(p2)]))
+
+
 if __name__ == "__main__":
     unittest.main()

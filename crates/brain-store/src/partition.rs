@@ -1987,16 +1987,22 @@ impl Partition {
         if tags.is_empty() {
             return Ok(());
         }
-        let obligated: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pending_emissions WHERE version_id = ?1)",
-            params![meta.version_id],
-            |r| r.get(0),
-        )?;
-        let has_intent: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pending_writes WHERE version_id = ?1)",
-            params![meta.version_id],
-            |r| r.get(0),
-        )?;
+        let obligation_at: Option<String> = tx
+            .query_row(
+                "SELECT at FROM pending_emissions WHERE version_id = ?1",
+                params![meta.version_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let intent_at: Option<String> = tx
+            .query_row(
+                "SELECT at FROM pending_writes WHERE version_id = ?1",
+                params![meta.version_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let obligated = obligation_at.is_some();
+        let has_intent = intent_at.is_some();
         let is_current: bool = tx
             .query_row(
                 "SELECT current_version_id = ?2 FROM shadow WHERE entity_id = ?1",
@@ -2008,12 +2014,24 @@ impl Partition {
         if !is_current && !obligated && !has_intent {
             return Ok(());
         }
-        let now = Utc::now().to_rfc3339();
+        // The owed-since stamp (9605 turn-4 F3): the EARLIEST
+        // durable stamp this version carries — the obligation's
+        // `at` when one was recorded, the write intent's `at`
+        // when the intent alone survives — never a fresh clock.
+        // The obligation row written below and the outbox row
+        // both carry it, so the backlog's oldest age survives
+        // heal unchanged while delivery is still outstanding:
+        // healing moves the evidence, it does not renew it.
+        let stamp = [obligation_at, intent_at]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or_else(|| Utc::now().to_rfc3339());
         if !obligated {
             tx.execute(
                 "INSERT INTO pending_emissions (version_id, entity_id, at) \
                  VALUES (?1, ?2, ?3)",
-                params![meta.version_id, meta.entity_id, now],
+                params![meta.version_id, meta.entity_id, stamp],
             )?;
         }
         // Tagged and qualified: the source identity is REQUIRED. Its
@@ -2040,7 +2058,7 @@ impl Partition {
             "version_id": meta.version_id,
             "rev": meta.rev,
         });
-        insert_outbox_tx(tx, &emit, None, &now)?;
+        insert_outbox_tx(tx, &emit, None, &stamp)?;
         tx.execute(
             "DELETE FROM pending_emissions WHERE version_id = ?1",
             params![meta.version_id],
@@ -2947,6 +2965,116 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].target_brain, "team/brains/space");
         assert!(p.pending_writes().unwrap().is_empty());
+    }
+
+    // (9605 turn-4 F3) healing must not reset the age of a
+    // completion that is still unpublished: the outbox row heal
+    // lands carries the ORIGINAL durable stamp — the obligation's
+    // `at` when an obligation was recorded, the write intent's
+    // `at` when the intent alone survives — so the backlog's
+    // oldest age is the same before and after heal, while target
+    // delivery is still outstanding.
+    #[test]
+    fn healed_emit_preserves_original_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::create(&dir.path().join("b"), &manifest("b")).unwrap();
+        let old = "2026-01-01T10:00:00+00:00";
+
+        // Obligation path: the outbox insert faults after the
+        // obligation was recorded.
+        {
+            let conn = p.conn();
+            conn.execute_batch(
+                "CREATE TRIGGER kill_outbox BEFORE INSERT ON bus_outbox \
+                 BEGIN SELECT RAISE(ABORT, 'outbox fault'); END;",
+            )
+            .unwrap();
+        }
+        let mut m = meta("e1", "v1", 1);
+        m.topics = vec!["test/topic".to_string()];
+        p.begin_pending("v1", "e1").unwrap();
+        p.finish_publish(&m, 1).unwrap();
+        {
+            let conn = p.conn();
+            conn.execute(
+                "UPDATE pending_emissions SET at = ?1 WHERE version_id = 'v1'",
+                params![old],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE pending_writes SET at = ?1 WHERE version_id = 'v1'",
+                params![old],
+            )
+            .unwrap();
+            conn.execute_batch("DROP TRIGGER kill_outbox;").unwrap();
+        }
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap(),
+            (1, Some(old.to_string())),
+            "aged by the obligation's original stamp before heal"
+        );
+        // Heal re-runs this very step; the row lands, still
+        // unpublished, and the reported age must not move.
+        p.finish_publish(&m, 1).unwrap();
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap(),
+            (1, Some(old.to_string())),
+            "heal must not make a still-unpublished completion look new"
+        );
+        let rows = p.bus().drain_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].created_at, old);
+
+        // Intent-alone path: the obligation insert itself faults,
+        // so only the write intent's durable stamp remains.
+        let older = "2026-01-01T09:00:00+00:00";
+        {
+            let conn = p.conn();
+            conn.execute_batch(
+                "CREATE TRIGGER kill_obligation BEFORE INSERT ON pending_emissions \
+                 BEGIN SELECT RAISE(ABORT, 'obligation fault'); END;",
+            )
+            .unwrap();
+        }
+        let mut m2 = meta("e2", "w1", 1);
+        m2.topics = vec!["test/topic".to_string()];
+        p.begin_pending("w1", "e2").unwrap();
+        p.finish_publish(&m2, 1).unwrap();
+        {
+            let conn = p.conn();
+            let obligations: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pending_emissions WHERE version_id = 'w1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(obligations, 0, "the intent alone survives");
+            conn.execute(
+                "UPDATE pending_writes SET at = ?1 WHERE version_id = 'w1'",
+                params![older],
+            )
+            .unwrap();
+            conn.execute_batch("DROP TRIGGER kill_obligation;").unwrap();
+        }
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap(),
+            (2, Some(older.to_string())),
+            "the intent's stamp ages the second owed completion"
+        );
+        p.finish_publish(&m2, 1).unwrap();
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap(),
+            (2, Some(older.to_string())),
+            "intent-alone recovery preserves the intent's age across heal"
+        );
+        let rows = p.bus().drain_outbox(10).unwrap();
+        assert_eq!(rows.len(), 2);
+        let w1 = rows
+            .iter()
+            .find(|r| r.source_event_id == source_event_id_for_version("w1"))
+            .expect("the healed w1 row");
+        assert_eq!(w1.created_at, older);
     }
 
     #[test]

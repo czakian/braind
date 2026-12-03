@@ -2526,6 +2526,118 @@ mod tests {
         assert!(!db.is_file());
     }
 
+    // (9605 turn-4 F1) a REAL tagged learn on an already-open
+    // bundle whose pending_emissions INSERT faults: the learn
+    // succeeds, bus_outbox stays empty and no obligation row
+    // exists — only the version's pending_writes intent proves
+    // the owed completion. Closeout must still refuse (deleting
+    // state.sqlite would destroy that evidence before the next
+    // heal); after heal recovers it and the publisher delivers
+    // exactly one completion, the same bundle closes out.
+    #[tokio::test]
+    async fn d3_bundle_with_write_intent_only_completion_refuses_closeout() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let (_space, bundle) = d3_space_and_bundle(&st).await;
+        // Already open and cached: closeout reuses this handle
+        // without any heal in between.
+        let b = st.brain(&bundle).await.unwrap();
+        let db = home.path().join("brains/plan/run/state.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER kill_obligation BEFORE INSERT ON pending_emissions \
+                 BEGIN SELECT RAISE(ABORT, 'obligation fault'); END;",
+            )
+            .unwrap();
+        }
+        let dim = b.partition.manifest().unwrap().model_dim as usize;
+        let now = Utc::now().to_rfc3339();
+        let record = brain_store::RecordRow {
+            entity_id: "eowed".into(),
+            version_id: "vowed".into(),
+            rev: 0,
+            created_at: now.clone(),
+            kind: "insight".into(),
+            tier: "learned".into(),
+            title: "owed".into(),
+            body: "owed body".into(),
+            topics: vec!["test/topic".into()],
+            tags: vec![],
+            confidence: 0.8,
+            needs_evidence: false,
+            evidence: "[]".into(),
+            links: vec![],
+            origin: "{}".into(),
+            tombstone: false,
+            reason: None,
+            query: None,
+        };
+        let chunk = brain_store::ChunkRow {
+            version_id: "vowed".into(),
+            entity_id: "eowed".into(),
+            chunk_index: 0,
+            breadcrumb: String::new(),
+            text: "chunk 0".into(),
+            dense: Some(vec![0.1; dim]),
+            colbert: Some(vec![0u8; 4]),
+            colbert_tokens: 1,
+            created_at: now,
+            tier: "learned".into(),
+            kind: "insight".into(),
+            topics: vec!["test/topic".into()],
+            tags: vec![],
+            confidence: 0.8,
+        };
+        brain_store::publish(&b.partition, &b.knowledge, record, vec![chunk])
+            .await
+            .unwrap();
+        // The learn landed; the ONLY durable evidence of its
+        // completion is the surviving write intent.
+        assert_eq!(b.partition.pending_writes().unwrap().len(), 1);
+        assert!(b.partition.bus().drain_outbox(10).unwrap().is_empty());
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let obligations: i64 = conn
+                .query_row("SELECT COUNT(*) FROM pending_emissions", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(obligations, 0, "no obligation row exists");
+        }
+        assert_eq!(
+            b.partition.bus().outbox_backlog().unwrap().0,
+            1,
+            "the intent-recoverable completion counts as unpublished bundle-local work"
+        );
+        let err = st.delete_brain(&bundle).await.unwrap_err().to_string();
+        assert!(err.contains("unpublished_outbox=1"), "{err}");
+        assert!(
+            db.is_file(),
+            "refused closeout leaves the intent's evidence intact"
+        );
+
+        // Recover: heal replays the intent against the
+        // authoritative version metadata, the publisher delivers
+        // exactly one completion, and only then may deletion run.
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch("DROP TRIGGER kill_obligation;").unwrap();
+        }
+        brain_store::heal(&b.partition, &b.knowledge).await.unwrap();
+        brain_store::heal(&b.partition, &b.knowledge).await.unwrap();
+        let report = st.publish_outbox_once().await;
+        assert_eq!(report.unpublished, 0, "{report:?}");
+        let sid = brain_store::bus::source_event_id_for_version("vowed");
+        let events = b.partition.bus().after(0, 100).unwrap();
+        let delivered: Vec<_> = events
+            .iter()
+            .filter(|e| e.source_event_id.as_deref() == Some(sid.as_str()))
+            .collect();
+        assert_eq!(delivered.len(), 1, "exactly one delivery: {events:?}");
+        assert_eq!(delivered[0].class, brain_store::EventClass::Completion);
+        st.delete_brain(&bundle).await.unwrap();
+        assert!(!db.is_file());
+    }
+
     // (d) A space refuses while a bundle names it; after that
     // bundle closes out, the space deletes normally.
     #[tokio::test]

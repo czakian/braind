@@ -1257,8 +1257,9 @@ pub struct BusCloseout {
     pub unacked_blocking_events: usize,
     /// Logical events not yet published: `bus_outbox` rows not yet
     /// stamped published, plus durable `pending_emissions`
-    /// obligations whose outbox row has not landed (9605 turn-3 F2,
-    /// via [`Bus::outbox_backlog`]) — either kind is unresolved
+    /// obligations and surviving `pending_writes` intents whose
+    /// outbox row has not landed (9605 turn-3 F2, turn-4 F1, via
+    /// [`Bus::outbox_backlog`]) — any kind is unresolved
     /// bundle-local work a closeout must not delete over.
     pub unpublished_outbox: usize,
     /// The log's head seq at probe time (0 when empty).
@@ -1860,21 +1861,42 @@ impl Bus<'_> {
     /// `source_event_id` when present: a duplicate append returns the
     /// ORIGINAL stored row and writes nothing (one logical event).
     /// Enforces the frozen default [`BusCaps`]; the clock is the
-    /// event's own `created_at` when supplied, else now.
+    /// event's own `created_at` when supplied, else now. An event
+    /// carrying its own timestamp is admitted into THAT window —
+    /// the historical-append shape this convenience form has
+    /// always had — so its event-time clock is not settled
+    /// against committed admissions; a timestamp-less event's
+    /// clock is sampled here and settles like any live admission
+    /// (9605 turn-4 F2). Live traffic with an independent
+    /// admission clock belongs on [`Bus::append_with_caps`].
     pub fn append(&self, new: &NewEvent) -> Result<Event> {
-        let now = new
+        let event_time = new
             .created_at
             .as_deref()
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&Utc))
-            .unwrap_or_else(Utc::now);
-        self.append_with_caps(new, &BusCaps::default(), now)
+            .map(|t| t.with_timezone(&Utc));
+        let (now, settle) = match event_time {
+            Some(t) => (t, false),
+            None => (Utc::now(), true),
+        };
+        self.append_inner(new, &BusCaps::default(), now, settle)
     }
 
     /// [`Bus::append`] under explicit caps and a caller-supplied clock
     /// (E4): `now` timestamps the event when it carries none, anchors
     /// the rate windows, and is STORED as the row's `admitted_at`
     /// (9605 turn-3 F3), so tests inject time instead of sleeping.
+    /// The caller samples `now` BEFORE this append's transaction
+    /// exists, so the EFFECTIVE admission time is settled inside
+    /// the transaction (9605 turn-4 F2): never earlier than the
+    /// newest admission already committed (live or archived).
+    /// SQLite serializes the inserts; without the settle, an
+    /// earlier-sampled writer committing second would assess its
+    /// `<= now` window without the row that beat it, and both
+    /// would spend the last burst slot. The settled time anchors
+    /// the check, stamps `admitted_at`, and timestamps an event
+    /// that carries no `created_at`, so admission stamps are
+    /// monotonic in commit order.
     /// The rate check runs INSIDE the append transaction, after
     /// idempotency resolves (a duplicate re-append returns the
     /// original even at capacity — a crash retry is not new traffic
@@ -1895,6 +1917,16 @@ impl Bus<'_> {
         new: &NewEvent,
         caps: &BusCaps,
         now: DateTime<Utc>,
+    ) -> Result<Event> {
+        self.append_inner(new, caps, now, true)
+    }
+
+    fn append_inner(
+        &self,
+        new: &NewEvent,
+        caps: &BusCaps,
+        now: DateTime<Utc>,
+        settle_admission: bool,
     ) -> Result<Event> {
         if new.body.len() > caps.max_body_bytes {
             return Err(StoreError::EventBodyTooLarge {
@@ -1918,7 +1950,11 @@ impl Bus<'_> {
         // the RFC 3339 spelling gains a sign/fifth digit that the
         // store's own parser rejects, so the row would be stored
         // already unparseable.
-        let created_at = match &new.created_at {
+        // The effective admission time is settled inside the
+        // transaction below, so an event carrying no timestamp is
+        // stamped there, not from the caller's pre-transaction
+        // sample (9605 turn-4 F2).
+        let supplied_created_at = match &new.created_at {
             Some(s) => {
                 let utc = DateTime::parse_from_rfc3339(s)
                     .map_err(|_| StoreError::InvalidTimestamp(s.clone()))?
@@ -1926,9 +1962,9 @@ impl Bus<'_> {
                 if !(0..=9999).contains(&utc.year()) {
                     return Err(StoreError::InvalidTimestamp(s.clone()));
                 }
-                utc.to_rfc3339()
+                Some(utc.to_rfc3339())
             }
-            None => now.to_rfc3339(),
+            None => None,
         };
         // Tags are brain/topic paths in the ONE namespace (the shared
         // `BrainName` grammar item 25 subscriptions match against).
@@ -2018,6 +2054,34 @@ impl Bus<'_> {
                 "events document {event_id} (a legacy `events` collection holds this pointer)"
             )));
         }
+        // Settle the effective admission time INSIDE this immediate
+        // transaction (9605 turn-4 F2), after idempotency resolved
+        // (a duplicate never reaches the clock): the caller's `now`
+        // was sampled before the transaction, and a later-sampled
+        // writer may already have committed. Raising the effective
+        // time to the newest committed admission (the same counted
+        // instant the windows use: `admitted_at`, else the pre-v9
+        // `created_at` fallback) makes that row visible to this
+        // append's check and keeps stored admission stamps
+        // monotonic in the commit order SQLite serializes.
+        let effective_now = if !settle_admission {
+            now
+        } else {
+            let committed_max: String = tx.query_row(
+                "SELECT MAX( \
+                     COALESCE((SELECT MAX(COALESCE(admitted_at, created_at)) \
+                               FROM bus_events), ''), \
+                     COALESCE((SELECT MAX(COALESCE(admitted_at, created_at)) \
+                               FROM bus_events_archive), ''))",
+                [],
+                |r| r.get(0),
+            )?;
+            match DateTime::parse_from_rfc3339(&committed_max) {
+                Ok(t) if t.with_timezone(&Utc) > now => t.with_timezone(&Utc),
+                _ => now,
+            }
+        };
+        let created_at = supplied_created_at.unwrap_or_else(|| effective_now.to_rfc3339());
         // E4 rate check, inside this same immediate transaction (the
         // counts cannot race a concurrent append): stored timestamps
         // are all normalized UTC RFC 3339, so window bounds compare as
@@ -2026,7 +2090,8 @@ impl Bus<'_> {
         // ADMISSION time (9605 turn-3 F3): `admitted_at` as stamped
         // in its own append transaction, falling back to `created_at`
         // only for pre-v9 rows that never recorded one. The windows
-        // end at `now`, the same clock this append is stamped with.
+        // end at the settled effective admission time, the same
+        // clock this append is stamped with.
         {
             let in_window = |since: DateTime<Utc>| -> Result<i64> {
                 Ok(tx.query_row(
@@ -2036,12 +2101,12 @@ impl Bus<'_> {
                           + (SELECT COUNT(*) FROM bus_events_archive \
                              WHERE COALESCE(admitted_at, created_at) > ?1 \
                                AND COALESCE(admitted_at, created_at) <= ?2)",
-                    params![since.to_rfc3339(), now.to_rfc3339()],
+                    params![since.to_rfc3339(), effective_now.to_rfc3339()],
                     |r| r.get(0),
                 )?)
             };
-            let in_last_minute = in_window(now - chrono::Duration::seconds(60))?;
-            let in_last_ten_minutes = in_window(now - chrono::Duration::seconds(600))?;
+            let in_last_minute = in_window(effective_now - chrono::Duration::seconds(60))?;
+            let in_last_ten_minutes = in_window(effective_now - chrono::Duration::seconds(600))?;
             let sustained_max = caps.rate_per_min.saturating_mul(10);
             if in_last_minute >= caps.burst as i64 || in_last_ten_minutes >= sustained_max as i64 {
                 return Err(StoreError::BusRateLimited {
@@ -2066,7 +2131,7 @@ impl Bus<'_> {
                 reply_to,
                 new.body,
                 created_at,
-                now.to_rfc3339(),
+                effective_now.to_rfc3339(),
             ],
         )?;
         // M2 publish-link: a NEW blocker (not a threaded reply — a
@@ -2609,6 +2674,23 @@ impl Bus<'_> {
     /// a second one. The D3 closeout probe reads this same count,
     /// so a bundle can never delete the only durable evidence of
     /// a completion it still owes.
+    ///
+    /// A surviving `pending_writes` intent counts too (9605
+    /// turn-4 F1): when the obligation INSERT itself faults, the
+    /// tagged learn still succeeds and the intent — recorded
+    /// before the version's records append, cleared only when
+    /// its emit lands — is the ONLY durable evidence, and heal
+    /// recovers the completion from it against the authoritative
+    /// version metadata (turn-3 F1). This SQLite-only probe
+    /// cannot replay that reconciliation (the metadata lives in
+    /// the records table heal reads), so it fails CLOSED: an
+    /// intent is unresolved bundle-local work until heal clears
+    /// it — as an orphan that never published, or by landing its
+    /// emit. That may briefly count an orphan heal will clear
+    /// without emitting; it can never miss a qualified
+    /// completion. Each version counts once across intent,
+    /// obligation, and outbox row, aged by its earliest durable
+    /// stamp.
     pub fn outbox_backlog(&self) -> Result<(usize, Option<String>)> {
         let conn = self.p.conn();
         let (count, mut oldest): (i64, Option<String>) = conn.query_row(
@@ -2618,19 +2700,29 @@ impl Bus<'_> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut count = count as usize;
-        let obligations: Vec<(String, String)> = {
+        // Owed versions and their earliest durable stamp, across
+        // BOTH durable evidence tables.
+        let mut owed: Vec<(String, String)> = Vec::new();
+        for table in ["pending_emissions", "pending_writes"] {
             let mut stmt =
-                conn.prepare("SELECT version_id, at FROM pending_emissions ORDER BY at")?;
+                conn.prepare(&format!("SELECT version_id, at FROM {table} ORDER BY at"))?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            rows.map(|r| Ok(r?)).collect::<Result<Vec<_>>>()?
-        };
-        for (version_id, at) in obligations {
-            let owed: bool = conn.query_row(
+            for row in rows {
+                let (version_id, at): (String, String) = row?;
+                match owed.iter_mut().find(|(v, _)| *v == version_id) {
+                    Some((_, cur)) if at < *cur => *cur = at,
+                    Some(_) => {}
+                    None => owed.push((version_id, at)),
+                }
+            }
+        }
+        for (version_id, at) in owed {
+            let unlanded: bool = conn.query_row(
                 "SELECT NOT EXISTS(SELECT 1 FROM bus_outbox WHERE source_event_id = ?1)",
                 params![source_event_id_for_version(&version_id)],
                 |r| r.get(0),
             )?;
-            if owed {
+            if unlanded {
                 count += 1;
                 if oldest.as_deref().is_none_or(|cur| at.as_str() < cur) {
                     oldest = Some(at);
@@ -6107,6 +6199,84 @@ mod tests {
         );
     }
 
+    // (9605 turn-4 F1) the obligation row is not the only durable
+    // evidence: when the pending_emissions INSERT itself faults,
+    // the tagged learn still succeeds and leaves ONLY its
+    // `pending_writes` intent — heal recovers the completion from
+    // that intent against the authoritative version metadata
+    // (turn-3 F1). The backlog and the closeout probe must see
+    // that intent too, or an already-open bundle (which closeout
+    // does not heal) deletes state.sqlite over an owed
+    // completion. One logical event counts ONCE across intent,
+    // obligation, and outbox row, aged by its earliest durable
+    // stamp.
+    #[test]
+    fn pending_write_only_counts_in_backlog_and_closeout() {
+        let (_d, p) = partition();
+        let at = "2026-01-01T10:00:00+00:00";
+        {
+            let conn = p.conn();
+            conn.execute(
+                "INSERT INTO pending_writes (version_id, entity_id, at) \
+                 VALUES ('v1', 'e1', ?1)",
+                params![at],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap(),
+            (1, Some(at.to_string())),
+            "a completion recoverable only from its write intent is still owed"
+        );
+        let probe = p.bus().closeout_probe().unwrap();
+        assert_eq!(probe.unpublished_outbox, 1, "{probe:?}");
+        assert!(probe.blocks(), "closeout must refuse: {probe:?}");
+
+        // The same version's obligation row lands later: still one
+        // logical event, aged by the earliest durable stamp.
+        {
+            let conn = p.conn();
+            conn.execute(
+                "INSERT INTO pending_emissions (version_id, entity_id, at) \
+                 VALUES ('v1', 'e1', '2026-01-01T11:00:00+00:00')",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            p.bus().outbox_backlog().unwrap(),
+            (1, Some(at.to_string())),
+            "intent + obligation are one logical event"
+        );
+
+        // Heal's outbox row lands under ULID(version): still once.
+        let sid = source_event_id_for_version("v1");
+        {
+            let conn = p.conn();
+            conn.execute(
+                "INSERT INTO bus_outbox \
+                 (source_event_id, target_brain, class, payload_json, created_at) \
+                 VALUES (?1, 'space', 'completion', '{}', ?2)",
+                params![sid, at],
+            )
+            .unwrap();
+        }
+        assert_eq!(p.bus().outbox_backlog().unwrap().0, 1, "counted once");
+
+        // Heal + drain complete: intent and obligation cleared,
+        // the row published — nothing owed.
+        {
+            let conn = p.conn();
+            conn.execute("DELETE FROM pending_emissions WHERE version_id = 'v1'", [])
+                .unwrap();
+            conn.execute("DELETE FROM pending_writes WHERE version_id = 'v1'", [])
+                .unwrap();
+        }
+        assert!(p.bus().mark_published(&sid, E1).unwrap());
+        assert_eq!(p.bus().outbox_backlog().unwrap(), (0, None));
+        assert!(!p.bus().closeout_probe().unwrap().blocks());
+    }
+
     // (E3-c) a rolled-back update (CAS failure) leaves NO outbox row;
     // an emit rides only a REAL status transition, never a same-status
     // rewrite.
@@ -6735,6 +6905,97 @@ mod tests {
             .append_with_caps(&second, &caps, now + chrono::Duration::seconds(61))
             .unwrap();
         assert_eq!(landed.created_at, old, "still its source timestamp");
+    }
+
+    // (9605 turn-4 F2) clock-sampling order must not defeat the
+    // cap: the publisher samples its admission clock BEFORE the
+    // target append transaction, so a later-sampled writer can
+    // commit first. The earlier-sampled writer's `<= now` window
+    // then excludes the already-committed row and both spend the
+    // last burst slot. The append transaction must settle its
+    // effective admission time against what is already committed
+    // (SQLite serializes the inserts; the stamps must be
+    // consistent with that order) and stamp the row with it.
+    #[test]
+    fn reversed_clock_sampling_cannot_double_spend_burst() {
+        let caps = BusCaps {
+            burst: 1,
+            rate_per_min: 1_000_000,
+            ..Default::default()
+        };
+        let (_d, p) = partition();
+        let later = e4_t0() + chrono::Duration::milliseconds(2);
+        let earlier = e4_t0() + chrono::Duration::milliseconds(1);
+        // The later-sampled writer commits first and takes the slot.
+        p.bus()
+            .append_with_caps(
+                &NewEvent::new(e4_id(51), EventClass::Completion, "first in"),
+                &caps,
+                later,
+            )
+            .unwrap();
+        // The earlier-sampled writer arrives second: the committed
+        // row is inside its effective window, so it is refused.
+        let second = NewEvent::new(e4_id(52), EventClass::Completion, "second in");
+        let err = p
+            .bus()
+            .append_with_caps(&second, &caps, earlier)
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::BusRateLimited { .. }),
+            "the last burst slot was already spent in commit order: {err}"
+        );
+        assert_eq!(p.bus().count().unwrap(), 1, "the refusal wrote nothing");
+        // A duplicate of the committed event still dedupes at the
+        // earlier clock — a crash retry is not new traffic.
+        let again = p
+            .bus()
+            .append_with_caps(
+                &NewEvent::new(e4_id(51), EventClass::Completion, "dup"),
+                &caps,
+                earlier,
+            )
+            .unwrap();
+        assert_eq!(again.event_id, e4_id(51));
+        // Once the window slides past the COMMITTED stamp, the
+        // queued writer lands.
+        p.bus()
+            .append_with_caps(&second, &caps, later + chrono::Duration::seconds(61))
+            .unwrap();
+
+        // With a slot to spare, the earlier-sampled writer is
+        // admitted — stamped no earlier than the row committed
+        // before it, so admission order stays the commit order.
+        let caps2 = BusCaps { burst: 2, ..caps };
+        let (_d2, p2) = partition();
+        p2.bus()
+            .append_with_caps(
+                &NewEvent::new(e4_id(51), EventClass::Chat, "a"),
+                &caps2,
+                later,
+            )
+            .unwrap();
+        p2.bus()
+            .append_with_caps(
+                &NewEvent::new(e4_id(52), EventClass::Chat, "b"),
+                &caps2,
+                earlier,
+            )
+            .unwrap();
+        let admitted: String = {
+            let conn = p2.conn();
+            conn.query_row(
+                "SELECT admitted_at FROM bus_events WHERE event_id = ?1",
+                params![e4_id(52)],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            admitted,
+            later.to_rfc3339(),
+            "admission stamps are monotonic in commit order"
+        );
     }
 
     // (b) sweep at the frozen window: 100k+5 events plus one 91-day-old

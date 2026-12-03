@@ -231,7 +231,18 @@
 #      before any fallback; every restriction-clearing record
 #      joins the parent grounding, anonymous records under a
 #      synthetic node; and a first acceptance arriving after
-#      its delivery lands on the proven receiver. A
+#      its delivery lands on the proven receiver. Review 4370
+#      t4 completes the rule: a drain retires only blocks it
+#      carried; confirmation freshness derives from acceptance
+#      order, never delivery arrival (drain-backed empty starts
+#      supersede prior receivers); queue, drain and joined
+#      replay bindings feed receiver reconciliation; receiver
+#      keys are canonical delivery identities; source-only
+#      starts register under every alias; every record's causal
+#      edge enters grounding; a single recovered queue source
+#      decides an ID-less drain; every drain prompt location is
+#      an instruction; and a supplied drain target validates
+#      kind and ID before any fallback. A
 #      repeated start confirmation never clears
 #      that run's later steers; a recognized user event (by
 #      payload_type) with a malformed non-object payload, and a
@@ -513,6 +524,17 @@ receiver_bindings = []  # (id set, run) per START that consumed
 # an accepted entry by identity (4370 t3 #3): a start is a
 # receiver binding exactly like a materialization, so the final
 # receiver reconciliation weighs both record types together.
+owner_first_seq = {}  # accepted owner -> seq its acceptance was
+# first seen (4370 t4 #2): a top-level confirmation whose
+# instruction was accepted before the start that opened the
+# current reply is historical, whenever its delivery arrived.
+latest_start_seq = 0  # seq of the start that opened the segment
+del_parent = {}  # union-find over co-supplied delivery ids
+# (4370 t4 #4): a queue's record ID and item ID name ONE delivery.
+start_link_caus = {}  # canonical start -> {causation ids any
+# compatible sighting supplied} (4370 t4 #3): owner and run may
+# arrive on different replays of one start.
+start_link_emitted = set()  # (canon, run, caus) bindings emitted
 drain_sightings = []  # (item id or None, snapshot texts,
 # targets, drain ids) per decoded user drain (4370 t3 #4):
 # drain-to-queue resolution is repeated against the COMPLETE
@@ -946,6 +968,49 @@ def canonical_ids(ref):
             ids.update(a for a, c in start_alias.items() if c == canon)
     return ids
 
+def _del_find(x):
+    # Union-find root of a delivery id (4370 t4 #4).
+    root = x
+    while del_parent.get(root, root) != root:
+        root = del_parent[root]
+    while del_parent.get(x, x) != x:
+        del_parent[x], x = root, del_parent[x]
+    return root
+
+def _del_union(a, b):
+    # Two ids supplied together on one queue/drain record name
+    # the same delivery (4370 t4 #4): record ID and item ID.
+    if isinstance(a, str) and a and isinstance(b, str) and b:
+        ra, rb = _del_find(a), _del_find(b)
+        if ra != rb:
+            del_parent[max(ra, rb)] = min(ra, rb)
+
+def _note_start_link(rec_id, srcs, caus_id, run_id):
+    # A caus-named start is a receiver claim for its intent
+    # (4370 t3 #3/#9) — decided over the JOINED evidence of
+    # every compatible sighting of the one canonical start
+    # (4370 t4 #3): the replay supplying the run completes a
+    # binding whose causation an earlier sighting supplied.
+    canon = resolve_start_ref(rec_id) or next(
+        (r for r in (resolve_start_ref(s) for s in _as_id_list(srcs))
+         if r), None) or (
+        rec_id if isinstance(rec_id, str) and rec_id else (
+            _as_id_list(srcs)[0] if _as_id_list(srcs) else None))
+    if canon is None:
+        return
+    caus_set = start_link_caus.setdefault(canon, set())
+    if isinstance(caus_id, str) and caus_id:
+        caus_set.add(caus_id)
+    run = run_id or start_records.get(canon, (None, None))[1]
+    if not run:
+        return
+    for c in caus_set:
+        if (canon, run, c) not in start_link_emitted:
+            start_link_emitted.add((canon, run, c))
+            receiver_bindings.append((
+                expand_ids([rec_id] + _as_id_list(srcs))
+                | canonical_ids(canon) | {c}, run))
+
 def owners_for(ids):
     # (owners, conflicted): accepted owners over the CANONICAL
     # expansion of the supplied ids, decided before any
@@ -1264,6 +1329,14 @@ if path:
             seen_ids.add(rec_id)
         caus_id = d.get("causation_id")  # native logs chain each
         # delivery line to its intent by causation (7e30 t4 #1)
+        if isinstance(rec_id, str) and rec_id \
+                and isinstance(caus_id, str) and caus_id:
+            # EVERY record's explicit causal edge is retained
+            # (4370 t4 #6): an intermediate record that can
+            # ground a claim (a tool-calls record included)
+            # never reads as a leaf while its own parent is
+            # missing or cyclic.
+            pending_causation.setdefault(caus_id, set()).add(rec_id)
         run_id_present = "run_id" in payload
         run_id = payload.get("run_id") if isinstance(
             payload.get("run_id"), str) and payload.get("run_id") else None
@@ -1401,6 +1474,7 @@ if path:
                     continue
                 if _acc_key is not None:
                     accepted_seen[_acc_key] = _acc_sig
+                owner_first_seq.setdefault(_owner, cur_seq)
                 # A FIRST acceptance whose delivery was already
                 # recorded (4370 t3 #9) is delivered, not pending:
                 # reconcile it against every receiver claim its
@@ -1410,20 +1484,40 @@ if path:
                 _acc_ids = {i for i in (
                     payload.get("intent_id"), rec_id)
                     if isinstance(i, str) and i}
-                _prior_recv = {
+                _mat_recv = {
                     _sr for (_si, _srec2, _sk2, _sr, _sd2)
                     in mat_sightings if _si & _acc_ids} | {
-                    _tg[0] for (_xi2, _it2, _st2, _tg, _di2)
-                    in drain_sightings
-                    if _tg and _di2 & _acc_ids} | {
                     _br for (_bi, _br) in receiver_bindings
                     if _bi & _acc_ids}
+                # A prior DRAIN proves delivery only of the
+                # blocks it actually carried (4370 t4 #1):
+                # reconcile it text by text, exactly as the
+                # acceptance-first order consumes only delivered
+                # texts — blocks no record delivered stay pending.
+                _drain_deliv = {}
+                for (_xi2, _it2, _st2, _tg, _di2, _ds2) \
+                        in drain_sightings:
+                    if _tg and _di2 & _acc_ids:
+                        _drain_deliv.setdefault(
+                            _tg[0], set()).update(_st2)
+                _prior_recv = _mat_recv | set(_drain_deliv)
                 if len(_prior_recv) > 1:
                     verifiable = False
                 if len(_prior_recv) == 1:
                     _recv9 = next(iter(_prior_recv))
-                    for t in texts:
+                    _deliv9 = list(texts) if _recv9 in _mat_recv \
+                        else [t for t in texts
+                              if t in _drain_deliv.get(_recv9, ())]
+                    for t in _deliv9:
                         apply_receiver_text(t, [_recv9])
+                    _left9 = [t for t in texts if t not in _deliv9]
+                    if _left9:
+                        unbound.append({
+                            "ids": set(_acc_ids),
+                            "texts": list(_left9), "seq": cur_seq,
+                            "owner": _owner})
+                        for t in _left9:
+                            add_instruction(t)
                 else:
                     unbound.append({  # pending, keyed by intent (7e30 t2 #1)
                         "ids": set(_acc_ids),
@@ -1773,6 +1867,17 @@ if path:
                                 [ref_rec] + list(raw_refs))
                     ref_active = ref_rec is not None \
                         and ref_rec == latest_start_rec
+                    # Freshness is proven, never arrival-based
+                    # (4370 t4 #2): a confirmation whose
+                    # instruction was accepted before the start
+                    # that opened the current reply is historical
+                    # for that reply — its delivery arriving only
+                    # after that start proves nothing newer.
+                    _conf_stale = False
+                    if len(_owners) == 1 and not ref_active:
+                        _os9 = owner_first_seq.get(next(iter(_owners)))
+                        _conf_stale = _os9 is not None \
+                            and _os9 < latest_start_seq
                     if isinstance(orun, str) and orun and ref_rec:
                         bound_run = start_records[ref_rec][1]
                         if bound_run and bound_run != orun:
@@ -1848,7 +1953,7 @@ if path:
                                 or orun in started_identity \
                                 or orun in superseded_receivers \
                                 or ref_rec is not None \
-                                or ref_conflict:
+                                or ref_conflict or _conf_stale:
                             # Already-observed start (7e30 t5 #1,
                             # t6 #1): record only — bind the run to
                             # its referenced start record — never
@@ -1863,6 +1968,7 @@ if path:
                             # reply (4370 t3 #2): prior receivers
                             # are superseded from here on.
                             note_new_top_start(orun)
+                            latest_start_seq = cur_seq
                             if seg_prompts != matched:
                                 seg_prompts.clear()
                                 for t in matched:
@@ -1997,6 +2103,7 @@ if path:
                     # No identifiable receiver: the blocks stay
                     # unbound, so an exact demand remains silent.
         elif ptype == "runtime.session" and kind == "inbox_item_queued":
+            _del_union(rec_id, event.get("item_id"))  # one delivery (t4 #4)
             src = event.get("source")
             sname = src.get("source") if isinstance(src, dict) else None
             if "item_id" in event \
@@ -2052,6 +2159,14 @@ if path:
                     # (53ca t5 #3).
                     note_causation(
                         caus_id, [rec_id, event.get("item_id")])
+                    if isinstance(caus_id, str) and caus_id and run_id:
+                        # A causation-linked queue on a proven run
+                        # is a receiver binding (4370 t4 #3): it
+                        # reconciles with confirmations at the end
+                        # like every other established binding.
+                        receiver_bindings.append((
+                            expand_ids([rec_id, event.get("item_id")])
+                            | {caus_id}, run_id))
                     provisional_claims.append(
                         {i for i in (rec_id, event.get("item_id"),
                                      caus_id)
@@ -2140,6 +2255,7 @@ if path:
             # an ID-less empty start belongs to is ambiguous (7e30 #3).
             pending_drain = False
             pending_drain_receiver = None
+            _del_union(rec_id, event.get("item_id"))  # one delivery (t4 #4)
             snap = event.get("delivery_snapshot")
             snap_present = "delivery_snapshot" in event and snap is not None
             if snap_present and not isinstance(snap, dict):
@@ -2356,7 +2472,14 @@ if path:
                                 _sinner0.get("prompt"), str)) or (
                             "body" in snap
                             and snap.get("body") is not None
-                            and not isinstance(snap.get("body"), str)):
+                            and not isinstance(snap.get("body"), str)) or (
+                            # Prompts supplied in the OTHER
+                            # recognized drain locations validate
+                            # too (4370 t4 #8).
+                            any(k in c and c.get(k) is not None
+                                and not isinstance(c.get(k), str)
+                                for c in (snap, event, payload)
+                                for k in ("prompt",))):
                     verifiable = False
                     drain_conflict = True
             if snap_present and isinstance(sname, str) and sname \
@@ -2411,6 +2534,15 @@ if path:
                 # contradicts. An UNDECODABLE id supplies no
                 # identity and keeps the scoped fallback rules
                 # below (74cd turn 8 #2).
+                verifiable = False
+                drain_conflict = True
+            if tgt_present and tgt is not None and not tgt_id \
+                    and sname == "user_steer":
+                # A SUPPLIED user-drain target validates kind
+                # AND id independently (4370 t4 #9): {"kind":[]}
+                # or {"kind":"task"} without an id derives no
+                # receiver — the recording-run fallback is only
+                # for a genuinely absent target.
                 verifiable = False
                 drain_conflict = True
             # The receiver is the explicit drain target when named;
@@ -2471,7 +2603,15 @@ if path:
                             inner.get("prompt") if isinstance(
                                 inner, dict) else None,
                             snap.get("body") if isinstance(
-                                snap, dict) else None):
+                                snap, dict) else None,
+                            # Every supplied drain prompt location
+                            # is an instruction (4370 t4 #8), as on
+                            # the queue path: a benign body never
+                            # hides a literal no-tools prompt.
+                            snap.get("prompt") if isinstance(
+                                snap, dict) else None,
+                            event.get("prompt"),
+                            payload.get("prompt")):
                         if isinstance(cand, str) and cand \
                                 and cand not in snap_texts:
                             snap_texts.append(cand)
@@ -2566,7 +2706,8 @@ if path:
                         _explicit_iid, iid, tuple(snap_texts),
                         tuple(targets),
                         {i for i in (rec_id, iid, caus_id)
-                         if isinstance(i, str) and i}))
+                         if isinstance(i, str) and i},
+                        _snap_src0))
                     claim_parent_check([rec_id, iid], caus_id)
         elif ptype == "turn.input.user":
             # payload_type dispatches BEFORE any inner event kind
@@ -2620,23 +2761,23 @@ if path:
                 # aliases when the start binds an intent by
                 # causation identity (53ca t5 #2).
                 note_causation(caus_id, [rec_id] + _srcs)
-                if isinstance(caus_id, str) and caus_id and run_id:
-                    # A caus-named start is a receiver claim for
-                    # its intent (4370 t3 #3/#9), acceptance or not.
-                    receiver_bindings.append((
-                        expand_ids([rec_id] + _srcs) | {caus_id}, run_id))
+                _note_start_link(rec_id, _srcs, caus_id, run_id)
             if replay != "new":
                 if replay == "conflict":
                     verifiable = False
                 continue
             if isinstance(prompt, str) and prompt:
-                register([rec_id], [prompt])
+                # Register under the canonical start and ALL
+                # supplied aliases (4370 t4 #5), as on the
+                # session carrier: a source-only start's text
+                # must resolve through its source ID alone.
+                register([rec_id] + _srcs, [prompt])
                 # Only instruction-bearing references bind a
                 # pending acceptance (4370 t2 #2): the receiver
                 # run id is where this start lands, never proof
                 # of which accepted instruction it delivers.
                 entries, matched_by_id = unbound_matches(
-                    prompt, ids=[rec_id, caus_id])
+                    prompt, ids=[rec_id] + _srcs + [caus_id])
                 if run_id and (run_id in started_runs
                                or run_id in confirmed_runs
                                or run_id == current_run):
@@ -2673,6 +2814,7 @@ if path:
                     # and this clearing start joins the
                     # complete parent grounding.
                     note_new_top_start(run_id)
+                    latest_start_seq = cur_seq
                     claim_parent_check([rec_id] + _srcs, caus_id)
                     if len(entries) == 1:
                         texts = list(entries[0]["texts"])
@@ -2781,11 +2923,7 @@ if path:
                 # different intent then reads as the conflict
                 # it is, before it retires any pending entry.
                 note_causation(caus_id, [rec_id] + _srcs)
-                if isinstance(caus_id, str) and caus_id and run_id:
-                    # A caus-named start is a receiver claim for
-                    # its intent (4370 t3 #3/#9), acceptance or not.
-                    receiver_bindings.append((
-                        expand_ids([rec_id] + _srcs) | {caus_id}, run_id))
+                _note_start_link(rec_id, _srcs, caus_id, run_id)
             if isinstance(prompt, str) and not prompt:
                 # A drain-backed EMPTY start keeps its explicit
                 # causal parent too (4370 #5): the parent is
@@ -2794,11 +2932,7 @@ if path:
                 # it as well — instead of being dropped inside
                 # the nonempty-prompt branch above.
                 note_causation(caus_id, [rec_id] + _srcs)
-                if isinstance(caus_id, str) and caus_id and run_id:
-                    # A caus-named start is a receiver claim for
-                    # its intent (4370 t3 #3/#9), acceptance or not.
-                    receiver_bindings.append((
-                        expand_ids([rec_id] + _srcs) | {caus_id}, run_id))
+                _note_start_link(rec_id, _srcs, caus_id, run_id)
             if replay != "new":
                 if replay == "conflict":
                     verifiable = False
@@ -2855,6 +2989,7 @@ if path:
                     # and this clearing start joins the
                     # complete parent grounding.
                     note_new_top_start(run_id)
+                    latest_start_seq = cur_seq
                     claim_parent_check([rec_id] + _srcs, caus_id)
                     if len(entries) == 1:
                         texts = list(entries[0]["texts"])
@@ -2949,6 +3084,12 @@ if path:
                         if run_id in drained_user_runs \
                                 or current_run is None \
                                 or run_id == current_run:
+                            # Taking ownership is a verified new
+                            # top-level start (4370 t4 #2): prior
+                            # receivers are superseded exactly as
+                            # on a prompt-carrying start.
+                            note_new_top_start(run_id)
+                            latest_start_seq = cur_seq
                             current_run = run_id
                             current_provisional = False
                             latest_start_rec = _ecanon
@@ -2967,6 +3108,8 @@ if path:
                         if _recv in drained_user_runs \
                                 or current_run is None \
                                 or _recv == current_run:
+                            note_new_top_start(_recv)  # (4370 t4 #2)
+                            latest_start_seq = cur_seq
                             current_run = _recv
                             current_provisional = False
                             latest_start_rec = _ecanon
@@ -3031,7 +3174,7 @@ for _iid, _dsrcs in drain_sources.items():
 # its drain still belong to the drain's receiver, and an
 # ID-less drain's text recovery is rechecked against late
 # queues — a conflicting source poisons it whenever it arrived.
-for _dxit, _dit, _dsnap_ts, _dtgts, _dids in drain_sightings:
+for _dxit, _dit, _dsnap_ts, _dtgts, _dids, _dsrc0 in drain_sightings:
     _dstored = []
     if _dxit:
         _dq = queued_items.get(_dit)
@@ -3051,7 +3194,12 @@ for _dxit, _dit, _dsnap_ts, _dtgts, _dids in drain_sightings:
                     _ditems.add(_qi2)
                     if _qi2 in queued_conflicts:
                         _dpoison = True
-        if _dpoison or len(_ditems) > 1 or len(_dsrcs2) > 1:
+        if _dpoison or len(_ditems) > 1 or len(_dsrcs2) > 1 or (
+                # Even ONE recovered queue source is compared
+                # directly with the drain's explicit snapshot
+                # source (4370 t4 #7): a single conflicting
+                # candidate is still a disputed attribution.
+                _dsrc0 and _dsrcs2 and _dsrc0 not in _dsrcs2):
             verifiable = False
             break
         if len(_ditems) == 1:
@@ -3077,6 +3225,22 @@ _all_bindings = [(_sids, _srec, _srun, _sdel, _skind)
                  in mat_sightings]
 _all_bindings += [(_bids, None, _brun, set(_bids), "start")
                   for (_bids, _brun) in receiver_bindings]
+# Proven DRAIN receivers reconcile in the same pass (4370
+# t4 #3): a drain the gate trusted to deliver an instruction
+# to A contradicts a confirmation assigning it to C.
+_all_bindings += [(_dids9, None, _dtg9[0], set(_dids9), "start")
+                  for (_dx9, _di9, _dts9, _dtg9, _dids9, _dsr9)
+                  in drain_sightings if _dtg9]
+def _del_key(_d):
+    # Receiver keys derive from the canonical delivery
+    # identity (4370 t4 #4): equivalent references — a start's
+    # session/source aliases, a queue's record/item ids —
+    # resolve to one key, never the raw reference spelling.
+    _reps = {_del_find(_i) for _i in expand_ids([_d])}
+    _canon9 = resolve_start_ref(_d)
+    if _canon9:
+        _reps.add(_canon9)
+    return "del:" + min(_reps)
 def _binding_keys(_sids, _srec, _sdel):
     _so, _sc = owners_for(sorted(_sids))
     if _sc or len(_so) > 1:
@@ -3085,7 +3249,7 @@ def _binding_keys(_sids, _srec, _sdel):
     if len(_so) == 1:
         # Across outcome kinds (4370 t2 #3), as at first sight.
         _keys.append("owner:" + next(iter(_so)))
-    return _keys + ["del:" + _d for _d in sorted(_sdel)]
+    return _keys + [_del_key(_d) for _d in sorted(_sdel)]
 # Materializations reconcile among themselves across kinds;
 # START bindings are turn ownership, so they reconcile only
 # against top-level confirmations (and each other) — an active

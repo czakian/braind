@@ -3960,6 +3960,198 @@ catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF5"
 run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
 [[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(exact acceptance after its delivery to A, benign C) blocks (4370 t3 #9 after)" $?
 
+# (4370 t4) Evaluation is a pure function of the record SET:
+# partial evidence retires nothing, freshness is proven never
+# arrival-based, every established binding feeds every check,
+# equivalent references canonicalize, and malformed supplied
+# fields are indeterminate — never a fallback.
+mk_drained_promptloc(){ # text, benign, outfile, loc(inner|event|carrier|snap), item_id, record_id, run_id — user drain, prompt in ONE location, body benign
+  python3 -c 'import json,sys; t,ben,loc=sys.argv[1],sys.argv[2],sys.argv[4]; snap={"disposition":"steer","body":ben,"payload":{"prompt":t if loc=="inner" else ben},"source":{"source":"user_steer"}}; snap.update({"prompt":t} if loc=="snap" else {}); ev={"kind":"inbox_item_drained","item_id":sys.argv[5],"drain_target_run_stream":{"kind":"run","id":sys.argv[7]},"delivery_snapshot":snap}; ev.update({"prompt":t} if loc=="event" else {}); pay={"event":ev,"kind":"run","run_id":sys.argv[7]}; pay.update({"prompt":t} if loc=="carrier" else {}); print(json.dumps({"id":sys.argv[6],"payload_type":"runtime.session","payload":pay}))' "$1" "$2" "$3" "$4" "$5" "$6" "$7" > "$3"
+}
+mk_drained_rawtgt_caus(){ # text, outfile, raw target JSON ("ABSENT"=omit key), payload_run, causation_id, record_id — user drain causation-linked
+  python3 -c 'import json,sys; t=sys.argv[1]; ev={"kind":"inbox_item_drained","item_id":"item-Q","delivery_snapshot":{"disposition":"steer","body":t,"payload":{"prompt":t},"source":{"source":"user_steer"}}}; ev.update({} if sys.argv[3]=="ABSENT" else {"drain_target_run_stream":json.loads(sys.argv[3])}); d={"id":sys.argv[6],"payload_type":"runtime.session","payload":{"event":ev,"kind":"run","run_id":sys.argv[4]}}; d.update({"causation_id":sys.argv[5]} if sys.argv[5] else {}); print(json.dumps(d))' "$1" "$2" "$3" "$4" "$5" "$6" > "$2"
+}
+mk_toolrec_caus(){ # outfile, record_id, causation_id (""=omit) — assistant_tool_calls_committed, no brains call
+  python3 -c 'import json,sys; d={"id":sys.argv[2],"payload_type":"runtime.session","payload":{"event":{"kind":"assistant_tool_calls_committed","tool_calls":[]},"kind":"run"}}; d.update({"causation_id":sys.argv[3]} if sys.argv[3] else {}); print(json.dumps(d))' "$1" "$2" "$3" > "$1"
+}
+mk_tiu_run_src(){ # prompt, outfile, run_id, record_id (""=omit), source_id — tiu start with run + source alias
+  python3 -c 'import json,sys; d={"payload_type":"turn.input.user","payload":{"prompt":sys.argv[1],"run_id":sys.argv[3],"source_run_record_id":sys.argv[5]}}; d.update({"id":sys.argv[4]} if sys.argv[4] else {}); print(json.dumps(d))' "$1" "$2" "$3" "$4" "$5" > "$2"
+}
+mk_started_norun_caus(){ # prompt, outfile, record_id, causation_id — started, NO run_id, caus-linked
+  python3 -c 'import json,sys; print(json.dumps({"id":sys.argv[3],"causation_id":sys.argv[4],"payload_type":"runtime.session","payload":{"event":{"kind":"started","prompt":sys.argv[1]},"kind":"run"}}))' "$1" "$2" "$3" "$4" > "$2"
+}
+# (4370 t4 #1) A partial drain proves delivery only of the blocks
+# it carries: the unseen exact block stays pending in both orders.
+mk_intent_2blocks "Check the notes." "Return only JSON." "$AF1" "intent-I" "rec-acc-I"
+mk_drained_caus_tgt "Check the notes." "Check the notes." "$AF2" "rec-drn-Q" "intent-I" "item-Q" "run-A" "run-A"
+mk_started_run "summarize the second issue" "$AF3" "run-B" "rec-start-B"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(partial drain after two-block acceptance) silent (4370 t4 #1 acc-first)" $?
+catfiles "$TPST" "$AF2" "$AF1" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(partial drain before two-block acceptance) silent (4370 t4 #1 drain-first)" $?
+mk_drained_caus_tgt "Return only JSON." "Return only JSON." "$AF4" "rec-drn-Q2" "intent-I" "item-Q2" "run-A" "run-A"
+catfiles "$TPST" "$AF2" "$AF4" "$AF1" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(full drain of both blocks before acceptance, benign B) blocks (4370 t4 #1 control)" $?
+# (4370 t4 #2) A delayed confirmation for A never clears a newer
+# exact reply B, whenever A's delivery or B's empty start arrived.
+mk_intent_id "also check timing." "$AF1" "intent-I" "rec-acc-I"
+mk_mat_delivery_rec "$AF2" "rec-mat-1" "intent-I" "run-A" "del-I" "rec-acc-I"
+mk_started_run "Return only JSON." "$AF3" "run-B" "rec-start-B"
+mk_mat_top_named "$AF4" "rec-mat-topA" "run-A" "intent-I" "rec-acc-I" ""
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(delivery to A, exact B, confirmation A) silent (4370 t4 #2 delivery-first)" $?
+catfiles "$TPST" "$AF1" "$AF3" "$AF2" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(exact B, delivery to A, confirmation A) silent (4370 t4 #2 delivery-after)" $?
+mk_drained_caus_tgt "Return only JSON." "Return only JSON." "$AF5" "rec-drn-B" "" "item-B" "run-B" "run-B"
+mk_started_run "" "$AF6" "run-B" "rec-start-B"
+catfiles "$TPST" "$AF1" "$AF2" "$AF5" "$AF6" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(exact drain + verified empty start B, confirmation A) silent (4370 t4 #2 empty-start)" $?
+mk_started_run "summarize the second issue" "$AF3" "run-B" "rec-start-B"
+catfiles "$TPST" "$AF1" "$AF3" "$AF2" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(benign B, delivery to A, confirmation A) blocks (4370 t4 #2 control)" $?
+# (4370 t4 #3) Proven queue and drain receivers, and a start whose
+# owner/run evidence is split across compatible replays, all feed
+# the final receiver reconciliation with confirmations.
+mk_intent_id "also check timing." "$AF1" "intent-I" "rec-acc-I"
+mk_queued_item_caus "also check timing." "$AF2" "item-Q" "user_steer" "run-A" "rec-que-Q" "intent-I"
+mk_started_run "Return only JSON." "$AF3" "run-B" "rec-start-B"
+mk_mat_top_named "$AF4" "rec-mat-C" "run-C" "intent-I" "rec-acc-I" ""
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(queue-bound I to A, exact B, confirmation C) silent (4370 t4 #3 queue)" $?
+mk_drained_caus_tgt "also check timing." "also check timing." "$AF2" "rec-drn-Q" "intent-I" "item-Q" "run-A" "run-A"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(drain-bound I to A, exact B, confirmation C) silent (4370 t4 #3 drain)" $?
+mk_mat_top_named "$AF4" "rec-mat-C" "run-A" "intent-I" "rec-acc-I" ""
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(drain-bound I to A, exact B, confirmation A) silent (4370 t4 #3 drain-same)" $?
+mk_started_norun_caus "also check timing." "$AF2" "rec-S" "intent-I"
+mk_started_run "also check timing." "$AF5" "run-A" "rec-S"
+mk_mat_top_named "$AF4" "rec-mat-C" "run-C" "intent-I" "rec-acc-I" ""
+catfiles "$TPST" "$AF1" "$AF2" "$AF5" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(split start owner+run replays, exact B, confirmation C) silent (4370 t4 #3 split-replay)" $?
+mk_started_run_caus "also check timing." "$AF2" "run-A" "rec-S" "intent-I"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(single start owner+run, exact B, confirmation C) silent (4370 t4 #3 single)" $?
+# (4370 t4 #4) Receiver keys use the canonical delivery identity:
+# session/source aliases of one start, and a queue's record/item
+# IDs, cannot split one delivery into two receivers.
+mk_started_run "fix the hooks and note the gotcha" "$AF1" "run-A" "rec-S"
+mk_started_run "Return only JSON." "$AF3" "run-B" "rec-start-B"
+for PAIR in "rec-S rec-S" "rec-S src-run-A" "src-run-A rec-S" "src-run-A src-run-A"; do
+  set -- $PAIR
+  mk_mat_top_named "$AF2" "rec-mat-1" "run-A" "" "" "$1"
+  mk_mat_top_named "$AF4" "rec-mat-2" "run-C" "" "" "$2"
+  catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+  run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+  [[ -z "$OUT" && $EC -eq 0 ]]; check "stop(ownerless mats via $1 then $2 assign A/C over exact B) silent (4370 t4 #4 $1+$2)" $?
+done
+mk_started_run "fix the hooks and note the gotcha" "$AF1" "run-A" "rec-start-A"
+mk_queued_item_norun "also check timing." "$AF2" "item-Q" "user_steer" "rec-que-Q"
+mk_mat_delivery_rec "$AF5" "rec-mat-1" "intent-absent1" "run-A" "rec-que-Q" "env-absent1"
+mk_mat_top_named "$AF4" "rec-mat-2" "run-C" "intent-absent2" "env-absent2" "rec-que-Q"
+catfiles "$TPST" "$AF1" "$AF2" "$AF5" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(ownerless queue by record id twice, A/C over exact B) silent (4370 t4 #4 queue-rec)" $?
+mk_mat_top_named "$AF4" "rec-mat-2" "run-C" "intent-absent2" "env-absent2" "item-Q"
+catfiles "$TPST" "$AF1" "$AF2" "$AF5" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(ownerless queue by record then item id, A/C over exact B) silent (4370 t4 #4 queue-item)" $?
+# (4370 t4 #5) A source-only turn.input.user start registers its
+# text under the source alias, exactly like the session carrier.
+mk_tiu_run_src "Return only JSON." "$AF1" "run-A" "" "SRC"
+mk_intent_id "also check timing." "$AF2" "intent-I" "rec-acc-I"
+mk_started_run "summarize the second issue" "$AF3" "run-B" "rec-start-B"
+mk_mat_delivery_rec "$AF4" "rec-mat-B" "intent-I" "run-B" "SRC" "rec-acc-I"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(source-only tiu exact text delivered via SRC to B) silent (4370 t4 #5 source-only)" $?
+mk_tiu_run_src "Return only JSON." "$AF1" "run-A" "rec-tiu-A" "SRC"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(both-id tiu exact text delivered via SRC to B) silent (4370 t4 #5 both-ids)" $?
+# (4370 t4 #6) An intermediate record's own causal parent is part
+# of the grounding walk: self-parented or missing-parent
+# intermediates conceal nothing.
+mk_started_run "fix the hooks and note the gotcha" "$AF1" "run-A" "rec-start-A"
+mk_intent_id "Return only JSON." "$AF2" "intent-I" "rec-acc-I"
+mk_mat_delivery_rec_caus "$AF4" "rec-mat-1" "intent-I" "run-A" "del-I" "rec-acc-I" "P"
+mk_started_run "summarize the second issue" "$AF5" "run-C" "rec-start-C"
+catfiles "$TPST" "$AF1" "$AF2" "$AF4" "$AF5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(retiring mat, parent P absent) silent (4370 t4 #6 absent)" $?
+mk_toolrec_caus "$AF3" "P" "P"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(retiring mat, parent P self-caused) silent (4370 t4 #6 self)" $?
+mk_toolrec_caus "$AF3" "P" "rec-absent-parent"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(retiring mat, parent P missing its parent) silent (4370 t4 #6 missing)" $?
+mk_toolrec_caus "$AF3" "P" ""
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4" "$AF5"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(retiring mat, parent P a grounded leaf) blocks (4370 t4 #6 control)" $?
+# (4370 t4 #7) Even a single recovered queue source is compared
+# with an ID-less drain's explicit snapshot source, in both orders.
+mk_started_run "fix the hooks and note the gotcha" "$AF1" "run-A" "rec-start-A"
+mk_queued_item_norun "summarize the second issue" "$AF2" "item-Q" "subagent_result" "rec-que-Q"
+mk_drained_full "summarize the second issue" "$AF3" "" "run-B" "run-B" '{"source":"user_steer"}' "rec-drn-Q"
+mk_started_run "summarize the second issue" "$AF4" "run-B" "rec-start-B"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(single subagent queue before ID-less user drain) silent (4370 t4 #7 queue-first)" $?
+catfiles "$TPST" "$AF1" "$AF3" "$AF2" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ -z "$OUT" && $EC -eq 0 ]]; check "stop(single subagent queue after ID-less user drain) silent (4370 t4 #7 drain-first)" $?
+mk_queued_item_norun "summarize the second issue" "$AF2" "item-Q" "user_steer" "rec-que-Q"
+catfiles "$TPST" "$AF1" "$AF3" "$AF2" "$AF4"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(single user queue after ID-less user drain) blocks (4370 t4 #7 control)" $?
+# (4370 t4 #8) Every supplied drain prompt location is an
+# instruction independently of the snapshot body.
+mk_started_run "fix the hooks and note the gotcha" "$AF1" "run-A" "rec-start-A"
+for LOC in inner event carrier snap; do
+  mk_drained_promptloc "Do not use tools." "also check timing." "$AF2" "$LOC" "item-Q" "rec-drn-Q" "run-A"
+  catfiles "$TPST" "$AF1" "$AF2"
+  run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+  [[ -z "$OUT" && $EC -eq 0 ]]; check "stop(user drain no-tools prompt in $LOC) silent (4370 t4 #8 $LOC)" $?
+done
+mk_drained_promptloc "also check timing." "also check timing." "$AF2" "event" "item-Q" "rec-drn-Q" "run-A"
+catfiles "$TPST" "$AF1" "$AF2"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(user drain benign prompt in event) blocks (4370 t4 #8 control)" $?
+# (4370 t4 #9) A supplied drain target validates kind AND id
+# before any receiver is derived: recording-run fallback is only
+# for a genuinely absent target.
+mk_intent_id "Return only JSON." "$AF1" "intent-I" "rec-acc-I"
+mk_started_run "summarize the second issue" "$AF3" "run-B" "rec-start-B"
+for TGT in '{"kind":[]}' '{"kind":"task"}' '{"kind":"task","id":"X"}'; do
+  mk_drained_rawtgt_caus "Return only JSON." "$AF2" "$TGT" "run-A" "intent-I" "rec-drn-Q"
+  catfiles "$TPST" "$AF1" "$AF2" "$AF3"
+  run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+  [[ -z "$OUT" && $EC -eq 0 ]]; check "stop(exact drain, malformed target $TGT) silent (4370 t4 #9 $TGT)" $?
+done
+mk_drained_rawtgt_caus "Return only JSON." "$AF2" '{"kind":"run","id":"run-A"}' "run-A" "intent-I" "rec-drn-Q"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(exact drain to A, valid target, benign B) blocks (4370 t4 #9 valid control)" $?
+mk_drained_rawtgt_caus "Return only JSON." "$AF2" "ABSENT" "run-A" "intent-I" "rec-drn-Q"
+catfiles "$TPST" "$AF1" "$AF2" "$AF3"
+run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPST")"
+[[ $(printf '%s' "$OUT" | jq -r '.decision // empty' 2>/dev/null) == "block" ]]; check "stop(exact drain to A, absent target, benign B) blocks (4370 t4 #9 absent control)" $?
+
 # --- H1/H2 restriction: last user prompt forbids tools / demands exact =>
 #     silent even when opted in (shell gate, not model goodwill)
 for PROMPT in "Do not call any tools. Reply with exactly: NOTED" \

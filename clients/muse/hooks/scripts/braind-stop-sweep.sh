@@ -179,7 +179,19 @@
 #      their entry's owner); an identified stored user item
 #      applies without a snapshot; payload_type dispatches before
 #      inner event kinds; only the gate's three fields cross in
-#      argv; and NaN/Infinity never parse. A
+#      argv; and NaN/Infinity never parse. Turn 4: a verified
+#      empty start registers BOTH aliases, persists its proven
+#      (including drain-inferred) owner, and consumes its drain
+#      credit once, so a replayed or distinct late empty row can
+#      never reseat an older run; a repeated confirmation merges
+#      newly resolved texts into its proven run before pending
+#      entries retire; an unambiguous causation ID transfers
+#      accepted ownership independent of queue text; a visible
+#      drain with neither snapshot nor known item is
+#      unverifiable; scope counts committed brains calls only on
+#      the session carrier; and a present malformed
+#      model_messages/event container never falls back to a
+#      benign sibling field. A
 #      repeated start confirmation never clears
 #      that run's later steers; a recognized user event (by
 #      payload_type) with a malformed non-object payload, and a
@@ -549,6 +561,28 @@ def unbound_consume_text(text, ids=()):
         if not hits[0]["texts"]:
             unbound.remove(hits[0])
 
+def inherit_accepted_owner(ids, new_ids):
+    # Ownership by unambiguous identity alone (53ca t4 #4): when
+    # the supplied ids name exactly ONE accepted owner (a
+    # causation_id chaining to its intent), the new queue/drain
+    # ids inherit that owner whether or not their text matches a
+    # pending block — a distinct text must not strip a known
+    # provenance and leave the ids claimable by another intent.
+    owners = {accepted_owner[i] for i in ids
+              if isinstance(i, str) and i and i in accepted_owner}
+    if len(owners) != 1 or any(
+            isinstance(i, str) and i in accepted_conflicts
+            for i in ids):
+        return False
+    owner = next(iter(owners))
+    for i in new_ids:
+        if isinstance(i, str) and i:
+            if i in accepted_owner and accepted_owner[i] != owner:
+                accepted_conflicts.add(i)
+            else:
+                accepted_owner.setdefault(i, owner)
+    return True
+
 def unbound_link(text, ids, new_ids):
     # Transfer, don't retire (53ca t2 #2): a queue/drain line that
     # proves WHICH accepted instruction it carries (causation/id
@@ -574,6 +608,10 @@ def unbound_link(text, ids, new_ids):
                     else:
                         accepted_owner.setdefault(i, owner)
         return True
+    # No text hit: the ids may still prove the owner (t4 #4) —
+    # record that provenance even though this text itself stays
+    # pending under its own delivery identity (caller orphans it).
+    inherit_accepted_owner(ids, new_ids)
     return False
 
 def unbound_bind_id(matched_id):
@@ -763,6 +801,13 @@ def intent_texts(payload):
         return None
     texts = []
     msgs = payload.get("model_messages")
+    if "model_messages" in payload and msgs not in (None, []) \
+            and not isinstance(msgs, list):
+        # A present, non-empty but malformed model_messages
+        # container (53ca t4 #7) could carry the real instruction:
+        # an absent/empty field may fall back to refill_blocks, a
+        # malformed present one never does.
+        return None
     if isinstance(msgs, list) and msgs:
         for m in msgs:
             content = m.get("content") if isinstance(m, dict) else None
@@ -838,17 +883,22 @@ if path:
             continue
         raw_event = payload.get("event")
         if "event" in payload and not isinstance(raw_event, dict):
-            # A present but non-object event on the session carrier
-            # — explicit null included (53ca t2 #6) — could hide a
-            # started/steer record: unverifiable. Other payload
-            # types carry no event-dispatched instruction.
-            if ptype == "runtime.session":
+            # A present but non-object event on a recognized user
+            # record — explicit null included (53ca t2 #6), and
+            # turn.input.user included (53ca t4 #7) — could hide a
+            # started/steer/prompt record: unverifiable, and never
+            # a fallback to a benign sibling prompt field. Other
+            # payload types carry no event-dispatched instruction.
+            if ptype in ("runtime.session", "turn.input.user",
+                         "runtime.user_intent.accepted",
+                         "runtime.user_intent.materialized"):
                 verifiable = False
             event = {}
         else:
             event = raw_event if isinstance(raw_event, dict) else {}
         kind = event.get("kind")
-        if kind == "assistant_tool_calls_committed":
+        if ptype == "runtime.session" \
+                and kind == "assistant_tool_calls_committed":
             calls = event.get("tool_calls")
             if isinstance(calls, list):
                 for call in calls:
@@ -1140,6 +1190,43 @@ if path:
                                     orun)
                             apply_run_texts(orun)
                             pending_drain = False  # distinct turn (7e30 #3)
+                    elif isinstance(orun, str) and orun \
+                            and not ref_conflict:
+                        # A REPEATED confirmation can still ADD
+                        # evidence (53ca t4 #3): the ids it newly
+                        # supplies may resolve a pending entry the
+                        # first confirmation could not identify, and
+                        # that entry was retired above. Merge its
+                        # texts into their proven run — into the
+                        # segment when that run owns the reply (or
+                        # proves the latest start over an unseated
+                        # reply), retained under it when it has not
+                        # started — without resetting the segment or
+                        # reopening the turn. A repeat for a started
+                        # historical run stays record-only: its
+                        # texts are proven historical by the same ids.
+                        if orun == current_run:
+                            for t in matched:
+                                if t not in seg_prompts:
+                                    seg_add(t)
+                            apply_run_texts(orun)
+                        elif ref_active and (current_run is None
+                                             or current_provisional):
+                            started_runs.add(orun)
+                            started_identity.setdefault(
+                                orun, (ref_rec,
+                                       start_records[ref_rec][0]))
+                            for t in matched:
+                                if t not in seg_prompts:
+                                    seg_add(t)
+                            current_run = orun
+                            current_provisional = False
+                            apply_run_texts(orun)
+                        elif orun not in started_runs:
+                            for t in matched:
+                                if t not in run_texts.get(orun, []):
+                                    run_texts.setdefault(
+                                        orun, []).append(t)
                     # Record the start IDs this confirmation
                     # supplied even when no start row has been seen
                     # under them yet (53ca #3): on the current/
@@ -1234,6 +1321,10 @@ if path:
                         qtexts.append(cand)
                 if qtexts:
                     register([rec_id, event.get("item_id")], qtexts)
+                    # The causation link names this queue's accepted
+                    # owner even when a text differs (t4 #4).
+                    inherit_accepted_owner(
+                        [caus_id], [rec_id, event.get("item_id")])
                     orphans = []
                     for text in qtexts:
                         queue_note(sname, text, event.get("item_id"))
@@ -1320,6 +1411,17 @@ if path:
             if not snap_present and iid and iid in queued_conflicts:
                 # No snapshot and a source-conflicted item: the
                 # queue and drain evidence together prove nothing.
+                verifiable = False
+            if not snap_present and stored_item is None \
+                    and "delivery_visible" in event \
+                    and event.get("delivery_visible") is not False:
+                # A VISIBLE delivery with neither a snapshot nor
+                # a uniquely identified stored queue item (53ca
+                # t4 #5): the receiver may be named, but neither
+                # source nor delivered text is proven, so the
+                # drain is unverifiable — an earlier benign start
+                # never lends it eligibility. An explicitly
+                # invisible drain classifies nothing new.
                 verifiable = False
             if not snap_present and stored_item \
                     and stored_item[0] == "user_steer":
@@ -1516,6 +1618,9 @@ if path:
                         and stored_item[0] == "user_steer" \
                         and stored_item[1] else []
                     drain_ids = [rec_id, iid, caus_id, run_id, tgt_id]
+                    # Causation provenance for this drain's ids,
+                    # independent of text matching (t4 #4).
+                    inherit_accepted_owner([caus_id], [rec_id, iid])
                     for snap_text in snap_texts:
                         register([rec_id, event.get("item_id")], [snap_text])
                         if targets:
@@ -1816,10 +1921,37 @@ if path:
                     # let its delayed confirmation reclaim the
                     # reply and read the new owner's deliveries as
                     # historical.
-                    _ecanon = rec_id if isinstance(rec_id, str) \
-                        and rec_id else (
-                        src_rec_id if isinstance(src_rec_id, str)
-                        and src_rec_id else f"\x00empty:{cur_seq}")
+                    _ecanon = resolve_start_ref(rec_id) \
+                        or resolve_start_ref(src_rec_id) or (
+                        rec_id if isinstance(rec_id, str) and rec_id
+                        else (src_rec_id if isinstance(
+                            src_rec_id, str) and src_rec_id
+                            else f"\x00empty:{cur_seq}"))
+                    # Register BOTH aliases of a verified empty
+                    # start (53ca t4 #1), as note_start_ids does
+                    # for prompt-carrying starts: a later row
+                    # reusing either ID replay-resolves to this
+                    # one start instead of opening a second turn.
+                    for _aid in (rec_id, src_rec_id):
+                        if isinstance(_aid, str) and _aid:
+                            start_alias.setdefault(_aid, _ecanon)
+                    # Persist the PROVEN owner in the canonical
+                    # record (53ca t4 #2): start_replay inserted
+                    # this start with an unknown run, and a
+                    # setdefault would preserve that unknown —
+                    # letting a later confirmation bind the start
+                    # to a contradicting run. Explicit and
+                    # drain-inferred owners get the same check.
+                    _erun = run_id or pending_drain_receiver
+                    if _erun:
+                        _eprev = start_records.get(_ecanon)
+                        if _eprev is None:
+                            start_records[_ecanon] = (prompt, _erun)
+                        elif _eprev[1] and _eprev[1] != _erun:
+                            verifiable = False
+                        elif not _eprev[1]:
+                            start_records[_ecanon] = (
+                                _eprev[0], _erun)
                     if run_id:
                         started_runs.add(run_id)
                         started_identity.setdefault(run_id, (rec_id, prompt))
@@ -1829,8 +1961,6 @@ if path:
                             current_run = run_id
                             current_provisional = False
                             latest_start_rec = _ecanon
-                            start_records.setdefault(
-                                _ecanon, (prompt, run_id))
                             apply_run_texts(run_id)
                     elif pending_drain_receiver:
                         # The pending drain itself proved its
@@ -1849,8 +1979,6 @@ if path:
                             current_run = _recv
                             current_provisional = False
                             latest_start_rec = _ecanon
-                            start_records.setdefault(
-                                _ecanon, (prompt, _recv))
                             apply_run_texts(_recv)
                         else:
                             inspect_run_texts(_recv)
@@ -1864,6 +1992,15 @@ if path:
                         # receiver's own start.
                         for _r in list(run_texts):
                             inspect_run_texts(_r)
+                    # Drain credit is spent by the ONE empty start
+                    # it explains (53ca t4 #1): a distinct late
+                    # empty row for the same run, with no new
+                    # drain, is backed by nothing and can never
+                    # reseat that run over a newer start. A fresh
+                    # drain re-credits the run for its own start.
+                    if _erun:
+                        drained_runs.discard(_erun)
+                        drained_user_runs.discard(_erun)
                     pending_drain = False
                     pending_drain_receiver = None
                 else:

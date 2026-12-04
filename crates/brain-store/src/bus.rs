@@ -976,11 +976,7 @@ impl Cursor {
                 }
             }
             if bound.is_none() {
-                bound = self
-                    .inc
-                    .get(s)
-                    .or_else(|| next.inc.get(s))
-                    .cloned();
+                bound = self.inc.get(s).or_else(|| next.inc.get(s)).cloned();
             }
             if let Some(inc) = bound {
                 source_incarnations.insert(s.clone(), inc);
@@ -10306,7 +10302,9 @@ mod tests {
             .unwrap();
         let x1 = p1.bus().sourced(&x).unwrap().unwrap();
         let mut sent_old = SentIds::new("sess-a", "agent-a");
-        sent_old.mark_sent_events(std::slice::from_ref(&x1)).unwrap();
+        sent_old
+            .mark_sent_events(std::slice::from_ref(&x1))
+            .unwrap();
         // Direct path 1: validate_ack on an unbound cursor,
         // then record_presented on the replacement.
         let token = Cursor::new()
@@ -10336,7 +10334,10 @@ mod tests {
         // Control: the same evidence settles on the log that
         // actually delivered it.
         p1.bus().record_presented(&token).unwrap();
-        assert_eq!(p1.bus().acks(&x, "agent-a").unwrap(), vec![AckState::Presented]);
+        assert_eq!(
+            p1.bus().acks(&x, "agent-a").unwrap(),
+            vec![AckState::Presented]
+        );
     }
 
     // 2f7b turn-2 F5: direct store replay of a retired v1 (or

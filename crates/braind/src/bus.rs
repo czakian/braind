@@ -6020,7 +6020,11 @@ mod tests {
             .state
             .unwrap();
         let cur = brain_store::Cursor::decode_opt(row.cursor_blob.as_deref()).unwrap();
-        assert_eq!(cur.position(&canon_a), 1, "checkpoint unchanged by recovery");
+        assert_eq!(
+            cur.position(&canon_a),
+            1,
+            "checkpoint unchanged by recovery"
+        );
     }
 
     // 2f7b turn-2 F2: the delivery token is captured before

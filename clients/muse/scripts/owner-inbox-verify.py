@@ -15,7 +15,8 @@ context-presented pointer check reads the session logs as plain text,
 because the SessionStart hook context is not a tool result.
 
 Only results of the brains MCP server count: inbox, ack, pull, publish and
-pin evidence must come from the `mcp__brains__bus` tool (BUS_TOOL), and the
+pin evidence must come from the `mcp__brains__bus` tool (the pinned
+decision must also be found by a successful `mcp__brains__think` result) (BUS_TOOL), and the
 envelope digest from any `mcp__brains__*` tool. A shell or other tool that
 prints matching JSON is not proof. The question id is taken only from a
 bus PUBLISH result (a result that leads with {"ref": "<brain>:events:<id>"}),
@@ -38,6 +39,7 @@ import sys
 
 ULID = r"[0-9A-HJKMNP-TV-Z]{26}"
 BUS_TOOL = "mcp__brains__bus"
+THINK_TOOL = "mcp__brains__think"
 BRAINS_PREFIX = "mcp__brains__"
 
 
@@ -111,10 +113,11 @@ def main(ev):
         if not cond:
             fails.append(name)
 
-    def ok_texts(rs, prefix=False):
-        """Successful result texts from the bus tool (or any brains tool)."""
+    def ok_texts(rs, prefix=False, think=False):
+        """Successful result texts from the bus tool (or any brains tool, or think)."""
+        want = THINK_TOOL if think else BUS_TOOL
         return [t for n, o, t in rs if o != "failure"
-                and isinstance(n, str) and (n.startswith(BRAINS_PREFIX) if prefix else n == BUS_TOOL)]
+                and isinstance(n, str) and (n.startswith(BRAINS_PREFIX) if prefix else n == want)]
 
     A_all, B_all = tool_results(ev, "phaseA.jsonl"), tool_results(ev, "phaseB.jsonl")
     RA, RB, RB_brains = ok_texts(A_all), ok_texts(B_all), ok_texts(B_all, prefix=True)
@@ -153,7 +156,12 @@ def main(ev):
     step("read_ack keeps it in digest (state=read, still listed)", bool(read_listed))
     step("ack drops it from digest (empty pull after ack)", bool(empty_after))
     dm = re.search(r"p6room:(?!events:)(%s)" % ULID, "\n".join(RB))
-    step("pin produced a think-found decision ref", bool(dm), dm.group(0) if dm else "")
+    # The decision ref comes from the bus pin result; it must also be discoverable:
+    # a successful mcp__brains__think result has to carry that same ref.
+    RT = ok_texts(B_all, think=True)
+    found = bool(dm) and any(dm.group(0) in t for t in RT)
+    step("pin produced a think-found decision ref", found,
+         dm.group(0) if found else (f"{dm.group(0)} not in any phaseB think result" if dm else "no pin decision ref in any phaseB bus result"))
 
     answers = [it for t in RC for doc in [result_json(t, "items")] if doc
                for it in doc.get("items", []) if str(it.get("preview", "")).startswith("Owner answer:")]

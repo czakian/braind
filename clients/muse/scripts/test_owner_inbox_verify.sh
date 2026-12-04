@@ -11,6 +11,7 @@
 #   shell-only-B  phase B bus-shaped JSON comes only from a shell tool    -> FAIL
 #   shell-only-C  phase C inbox + page ack come only from a shell tool    -> FAIL
 #   no-qid        phase A has no event ref, B/C otherwise fine            -> clean FAIL, no traceback
+#   no-think      pin result present, no think result carries the ref    -> FAIL
 #   presence-attach  phase A attach reply carries a presence ref first    -> PASS, qid = published question
 #   presence-bus     phase A bus result with a presence ref precedes publish -> PASS, qid = published question
 set -euo pipefail
@@ -65,7 +66,9 @@ b_results = [
 if variant == "text-only-B":
     write("phaseB.jsonl", [r for t in b_results for r in said(t)])
 else:
-    write("phaseB.jsonl", [result(t, tool=BTOOL) for t in b_results])
+    # the pinned decision must be discoverable: a think result carries its ref
+    found = [] if variant == "no-think" else [result(dumps({"results": [{"ref": f"p6room:{DEC}", "title": "P6 decision"}]}), tool="mcp__brains__think")]
+    write("phaseB.jsonl", [result(t, tool=BTOOL) for t in b_results] + found)
 inbox = dumps({"items": [
     {"event_id": Q, "class": "owner_question", "preview": "P6 proof question", "state": "unread"},
     {"event_id": A, "class": "owner_question", "preview": "Owner answer: yes, ship on Friday", "state": "unread"}]})
@@ -97,6 +100,7 @@ expect shell-only-B 1 "FAIL B tool results name the question event"
 expect shell-only-C 1 "FAIL C inbox result carried the owner answer"
 expect presence-attach 0 "=== owner-inbox proof: PASS ==="
 expect presence-bus 0 "=== owner-inbox proof: PASS ==="
+expect no-think    1 "FAIL pin produced a think-found decision ref"
 expect no-qid      1 "FAIL A publish result returned an event ref"
 
 # The question identity is the published owner_question, never a presence ref.

@@ -1396,6 +1396,58 @@ async fn cwd_default_never_clobbers_an_explicit_write_target() {
     }
 }
 
+/// Hook routing (item 44, F7): the Stop-sweep reason tells the model to
+/// `learn` WITHOUT `brain`, so the DAEMON's session write target decides
+/// the destination. A cwd marker naming brain A never displaces a bound
+/// target B; a session with no target is refused `no write target`, and
+/// the marker brain is only the explicit retry.
+#[tokio::test]
+async fn learn_without_brain_routes_to_the_session_target_not_the_cwd_marker() {
+    let h = harness();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo.path().join(".braind")).unwrap();
+    std::fs::write(repo.path().join(".braind/brain.toml"), "brain = \"a\"\n").unwrap();
+    let cwd = repo.path().to_str().unwrap().to_string();
+    let claim = |title: &str| json!({ "title": title, "body": format!("{title} is a durable claim"), "kind": "fact" });
+
+    // Session 1 has target B; attaching the marker repo (auto, cwd) keeps B.
+    call(
+        &h,
+        "bound",
+        "attach",
+        json!({ "brains": ["a", "b"], "create": true, "write": "b" }),
+    )
+    .await;
+    let view = call(&h, "bound", "attach", json!({ "auto": true, "cwd": cwd })).await;
+    assert_eq!(view["write"], "b", "{view}");
+    let learned = call(&h, "bound", "learn", claim("routed to the bound target")).await;
+    assert!(
+        learned["ref"].as_str().unwrap().starts_with("b:"),
+        "{learned}"
+    );
+    let in_a = call(
+        &h,
+        "bound",
+        "think",
+        json!({ "query": "routed to the bound target", "brains": ["a"] }),
+    )
+    .await;
+    assert!(in_a["results"].as_array().unwrap().is_empty(), "{in_a}");
+
+    // A fresh session with a marker brain attached but no target is refused.
+    call(&h, "fresh", "attach", json!({ "brains": ["a", "b"] })).await;
+    let msg = call_err(&h, "fresh", "learn", claim("needs a target")).await;
+    assert!(msg.contains("no write target"), "{msg}");
+    // The fallback the reason names: retry with the marker brain.
+    let mut retry = claim("needs a target");
+    retry["brain"] = json!("a");
+    let learned = call(&h, "fresh", "learn", retry).await;
+    assert!(
+        learned["ref"].as_str().unwrap().starts_with("a:"),
+        "{learned}"
+    );
+}
+
 #[tokio::test]
 async fn hard_forget_intent_is_marked_first_and_retryable() {
     let h = harness();

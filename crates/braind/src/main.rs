@@ -31,6 +31,9 @@ USAGE:
                                       a stdio MCP server relayed to the running daemon over
                                       gRPC ([grpc] listener; needs a --features grpc build);
                                       holds the Session stream for bus digest delivery
+  braind hook <event> --harness <name> | braind hook policy
+                                      harness hook entry point: always exits 0 (fail-open);
+                                      `policy` prints the compiled owner-policy constants
   braind help | --version
 
 ENVIRONMENT:
@@ -186,6 +189,13 @@ impl Args {
 
 #[tokio::main]
 async fn main() {
+    // `hook` runs before tracing and before Args/die: those exit 2, which a
+    // harness reads as "block". The hook always exits 0 and prints nothing
+    // to stderr.
+    let mut raw = std::env::args().skip(1);
+    if raw.next().as_deref() == Some("hook") {
+        std::process::exit(braind::hook::run(raw.collect()));
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

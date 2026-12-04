@@ -319,14 +319,20 @@ pub fn merge_pages_for_delivery(
 /// One source's archive gap as [`Bus::archive_gap_for`] reports it
 /// (item 63): a cursor whose spendable position `from_seq` precedes
 /// `eligible_archived` events the subscriber was owed, now archived
-/// at or below `floor_seq` - the oldest LIVE position replay can
-/// resume from. `followable_ids` is bounded by the caller's cap.
+/// at or below `floor_seq` - the highest archived position, through
+/// which the session has now been told. `resume_seq` is where replay
+/// resumes: never past a live row, so it sits just below the oldest
+/// LIVE row in `(from_seq, floor_seq)` (an age-based sweep can archive
+/// a high-seq event while lower seqs stay live) and equals `floor_seq`
+/// when no live row lies below it. `followable_ids` is bounded by the
+/// caller's cap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveGap {
     pub source: BrainName,
     pub incarnation: String,
     pub from_seq: i64,
     pub floor_seq: i64,
+    pub resume_seq: i64,
     pub eligible_archived: u64,
     pub followable_ids: Vec<String>,
 }
@@ -3497,13 +3503,16 @@ impl Bus<'_> {
 
     /// The slots strictly between `after_seq` and `upto_seq` that an
     /// ack of an event at `upto_seq` may CROSS without acking them
-    /// ([`SkipSlots`]): every ARCHIVED slot (below the live window:
-    /// replay can never deliver it, and the Resync notice is how it
-    /// was surfaced), and every live event `eligible` rejects (this
-    /// subscriber was never delivered it). A live event `eligible`
-    /// accepts is never returned - it stays an ack gap. ONE snapshot,
-    /// like [`Bus::page_after_matching`]; tags ride along so the
-    /// predicate sees exactly what a delivery filter sees.
+    /// ([`SkipSlots`]): every event, archived or live, that `eligible`
+    /// rejects (this subscriber was never owed it). An event
+    /// `eligible` accepts is never returned - it stays an ack gap -
+    /// ARCHIVED ones included (item 69 F3): replay can never deliver
+    /// an archived slot, but crossing it silently would lose an event
+    /// the subscriber was owed, so the caller's predicate must itself
+    /// stop owing archived events once a resync notice has covered
+    /// them (archived rows carry `archived_at`). ONE snapshot, like
+    /// [`Bus::page_after_matching`]; tags ride along so the predicate
+    /// sees exactly what a delivery filter sees.
     pub fn skippable_between(
         &self,
         after_seq: i64,
@@ -3519,11 +3528,23 @@ impl Bus<'_> {
         let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         {
-            let mut stmt = tx.prepare(
-                "SELECT seq FROM bus_events_archive WHERE seq > ?1 AND seq < ?2 ORDER BY seq",
-            )?;
-            for seq in stmt.query_map(params![after_seq, upto_seq], |r| r.get::<_, i64>(0))? {
-                out.insert(seq?);
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {EVENT_COLS}, archived_at FROM bus_events_archive \
+                 WHERE seq > ?1 AND seq < ?2 ORDER BY seq"
+            ))?;
+            let mut rows = stmt.query(params![after_seq, upto_seq])?;
+            while let Some(row) = rows.next()? {
+                let archived_at = Some(row.get::<_, String>(10)?);
+                let ev = with_tags(&tx, row_to_event(row, archived_at)?)?;
+                let seq = ev.seq;
+                let sourced = SourcedEvent {
+                    source: source.clone(),
+                    event: ev,
+                    incarnation: incarnation.clone(),
+                };
+                if !eligible(&sourced) {
+                    out.insert(seq);
+                }
             }
         }
         let mut stmt = tx.prepare(&format!(
@@ -3596,11 +3617,25 @@ impl Bus<'_> {
         if eligible_archived == 0 {
             return Ok(None);
         }
+        // Resume just below the oldest LIVE row under the floor: an
+        // age-based sweep can archive a late, high-seq event while
+        // lower seqs stay live, and replay from the floor would skip
+        // them (item 69 F1). Any live row counts, eligible or not -
+        // an ineligible one only costs a re-read.
+        drop(rows);
+        drop(stmt);
+        let oldest_live: Option<i64> = tx.query_row(
+            "SELECT MIN(seq) FROM bus_events WHERE seq > ?1 AND seq < ?2",
+            params![pos, floor_seq],
+            |r| r.get(0),
+        )?;
+        let resume_seq = oldest_live.map_or(floor_seq, |live| live - 1);
         Ok(Some(ArchiveGap {
             source,
             incarnation,
             from_seq: pos,
             floor_seq,
+            resume_seq,
             eligible_archived,
             followable_ids,
         }))
@@ -10725,6 +10760,63 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(cursor, Cursor::new(), "the probe moved nothing");
+    }
+
+    // item 69 F1 (floor hole): an age-based sweep can archive a HIGH
+    // seq while a lower one stays live. The recovery position must
+    // never pass that live row: resume just below it, while the
+    // floor (what the session is told through) stays the archive max.
+    #[test]
+    fn item69_gap_resume_sits_below_the_oldest_live_row_under_the_floor() {
+        let (_d, p) = partition();
+        let _e1 = item63_append(&p, 1, &[]);
+        let _e2 = item63_append(&p, 2, &[]);
+        let e3 = item63_append(&p, 3, &[]);
+        archive(&p, &e3);
+        let gap = p
+            .bus()
+            .archive_gap_for(&Cursor::new(), &[], &|_| true, 5)
+            .unwrap()
+            .expect("seq 3 was archived");
+        assert_eq!(gap.floor_seq, 3, "told through the archive max");
+        assert_eq!(
+            gap.resume_seq, 0,
+            "replay resumes below live seq 1, never at the floor"
+        );
+        // From position 1 the oldest live row under the floor is 2.
+        let at_one = Cursor::new().with_recovery_position(&gap.source, 1, &gap.incarnation);
+        let gap = p
+            .bus()
+            .archive_gap_for(&at_one, &[], &|_| true, 5)
+            .unwrap()
+            .unwrap();
+        assert_eq!((gap.floor_seq, gap.resume_seq), (3, 1));
+    }
+
+    // item 69 F3: an archived slot is crossable only when the
+    // delivery predicate rejects it - an ELIGIBLE archived event the
+    // caller's predicate still owes is an ack gap, not a silent skip.
+    #[test]
+    fn item69_skippable_between_never_crosses_an_eligible_archived_slot() {
+        let (_d, p) = partition();
+        let e1 = item63_append(&p, 1, &["wanted/a"]);
+        let e2 = item63_append(&p, 2, &["other/b"]);
+        let _e3 = item63_append(&p, 3, &[]);
+        archive(&p, &e1);
+        archive(&p, &e2);
+        let spec = NameSpec::parse("wanted/").unwrap();
+        let eligible = |ev: &SourcedEvent| ev.matches(&spec);
+        // seq 1 archived+eligible stays a gap; archived+ineligible 2 crosses.
+        assert_eq!(
+            p.bus().skippable_between(0, 3, &eligible).unwrap(),
+            BTreeSet::from([2])
+        );
+        // The same slot with a predicate that no longer owes it
+        // (already surfaced by a resync) crosses.
+        assert_eq!(
+            p.bus().skippable_between(0, 3, &|_| false).unwrap(),
+            BTreeSet::from([1, 2])
+        );
     }
 
     // The recovery cursor rewrites ONLY the named source.

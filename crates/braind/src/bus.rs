@@ -1229,6 +1229,14 @@ struct BusSessionDelivery {
     // never an ack. Volatile on purpose - a restarted daemon
     // simply surfaces the notice again, loudly.
     recovery: Option<Cursor>,
+    // How far the archive this session has been TOLD about, per
+    // source and bound to that log's incarnation (item 69): archived
+    // events at or below it were surfaced by a resync notice, so
+    // replay no longer re-refuses over them and an ack may cross
+    // them. An archived eligible event ABOVE it was never surfaced:
+    // it still resyncs the pull and still blocks the ack. Volatile
+    // like `recovery`: a restarted daemon surfaces the notice again.
+    told: BTreeMap<BrainName, (String, i64)>,
 }
 
 impl BusSessionRegistry {
@@ -1253,6 +1261,7 @@ impl BusSessionRegistry {
                 delivered_inc: HashMap::new(),
                 superseded: HashSet::new(),
                 recovery: None,
+                told: BTreeMap::new(),
             });
         if entry.agent_key != agent_key {
             entry.agent_key = agent_key.to_string();
@@ -1263,6 +1272,47 @@ impl BusSessionRegistry {
 
     fn recovery(&self, session_id: &str, agent_key: &str) -> Option<Cursor> {
         self.with(session_id, agent_key, |d| d.recovery.clone())
+    }
+
+    /// Record that a resync notice covered `source`'s archive through
+    /// `floor` in log `incarnation`. Only ever UP within one
+    /// incarnation; a different incarnation replaces the entry.
+    fn note_told(
+        &self,
+        session_id: &str,
+        agent_key: &str,
+        source: &BrainName,
+        incarnation: &str,
+        floor: i64,
+    ) {
+        self.with(session_id, agent_key, |d| {
+            let entry = d
+                .told
+                .entry(source.clone())
+                .or_insert_with(|| (incarnation.to_string(), 0));
+            if entry.0 != incarnation {
+                *entry = (incarnation.to_string(), 0);
+            }
+            entry.1 = entry.1.max(floor);
+        });
+    }
+
+    /// The archive seq this session was told through for `source` in
+    /// the LIVE log `incarnation` (0: nothing; a dead incarnation's
+    /// entry never counts).
+    fn told_through(
+        &self,
+        session_id: &str,
+        agent_key: &str,
+        source: &BrainName,
+        incarnation: Option<&str>,
+    ) -> i64 {
+        self.with(session_id, agent_key, |d| {
+            match (d.told.get(source), incarnation) {
+                (Some((inc, floor)), Some(live)) if inc == live => *floor,
+                _ => 0,
+            }
+        })
     }
 
     /// Record the replay positions an archive resync surfaced.
@@ -1475,8 +1525,9 @@ const FOLLOWABLE_IDS_MAX: usize = 10;
 /// reports, per affected source, the exact count of archived events
 /// the session was owed and (bounded by `FOLLOWABLE_IDS_MAX` across
 /// the notice) their oldest ids as followable refs, and the recovery cursor is `base` with
-/// ONLY the affected sources positioned at their oldest LIVE
-/// position (the window floor). It is a replay point, not an ack:
+/// ONLY the affected sources positioned just below their oldest LIVE
+/// row (the gap's `resume_seq`: the window floor when no live row
+/// lies under it, never past a live row). It is a replay point, not an ack:
 /// unaffected sources ride verbatim, nothing is checkpointed, and
 /// an ack of what replays crosses the archived prefix
 /// ([`brain_store::Bus::skippable_between`]).
@@ -1485,7 +1536,7 @@ fn archive_resync(base: &Cursor, gaps: &[(BrainName, brain_store::ArchiveGap)]) 
     let mut parts = Vec::with_capacity(gaps.len());
     let mut id_budget = FOLLOWABLE_IDS_MAX;
     for (local, gap) in gaps {
-        recovery = recovery.with_recovery_position(&gap.source, gap.floor_seq, &gap.incarnation);
+        recovery = recovery.with_recovery_position(&gap.source, gap.resume_seq, &gap.incarnation);
         let refs: Vec<String> = gap
             .followable_ids
             .iter()
@@ -1502,11 +1553,12 @@ fn archive_resync(base: &Cursor, gaps: &[(BrainName, brain_store::ArchiveGap)]) 
         parts.push(format!(
             "{count} archived event{plural} owed to this session in {local} \
              (seq {first}..={floor}) are past the live window and will not replay; \
-             replay resumes at seq {floor}; followable: {refs}{more}",
+             replay resumes at seq {resume}; followable: {refs}{more}",
             count = gap.eligible_archived,
             plural = if gap.eligible_archived == 1 { "" } else { "s" },
             first = gap.from_seq + 1,
             floor = gap.floor_seq,
+            resume = gap.resume_seq,
             refs = refs.join(", "),
         ));
     }
@@ -1745,7 +1797,13 @@ impl AppState {
         let mut base = stored.clone();
         for (source, pos) in told.positions() {
             if let Some(inc) = told.incarnation(source) {
-                if *pos > base.position(source) {
+                // Higher within one incarnation, or ANY position in a
+                // different one: positions of different incarnations
+                // are incomparable, so a recreated source's recovery
+                // must replace a stale checkpoint whose seq happens
+                // to be larger (item 69 F2) - else the next pull
+                // reconciles it back to zero and repeats the notice.
+                if *pos > base.position(source) || base.incarnation(source) != Some(inc) {
                     base = base.with_recovery_position(source, *pos, inc);
                 }
             }
@@ -1785,6 +1843,38 @@ impl AppState {
         }
     }
 
+    /// What this session is still OWED from one source (item 69 F3):
+    /// [`AppState::delivery_eligibility`], minus ARCHIVED events a
+    /// resync notice already covered (`seq` at or below the told
+    /// floor of the live incarnation). The pull's pre-window check
+    /// and gap report, and the ack's crossable-slot rule, all ask
+    /// THIS predicate: a told archived event no longer re-refuses
+    /// the replay and may be crossed by an ack; an archived eligible
+    /// event never surfaced still resyncs the pull and still blocks
+    /// the ack as a gap.
+    fn owed_events<'a>(
+        &'a self,
+        session_id: &str,
+        session: &'a Session,
+        subs: &'a [NameSpec],
+        brain: &OpenBrain,
+        attached: bool,
+        addressed: bool,
+    ) -> impl Fn(&SourcedEvent) -> bool + 'a {
+        let key = agent_key(session_id, session);
+        let incarnation = brain.partition.bus().source_incarnation().ok();
+        let told = self.bus_sessions().told_through(
+            session_id,
+            &key,
+            &brain.canonical,
+            incarnation.as_deref(),
+        );
+        let eligible = self.delivery_eligibility(session, subs, attached, addressed);
+        move |ev: &SourcedEvent| {
+            eligible(ev) && !(ev.event.archived_at.is_some() && ev.event.seq <= told)
+        }
+    }
+
     /// Merged unacked eligible events from `scanned` after `base`:
     /// subscription-matched (source or tag), plus — when
     /// `addressed` — events addressed to the session's agent in
@@ -1810,7 +1900,8 @@ impl AppState {
             // per-source half of the addressed route): only an
             // archived event this predicate accepts may resync
             // the whole merged collection.
-            let eligible = self.delivery_eligibility(session, subs, sb.attached, addressed);
+            let eligible =
+                self.owed_events(session_id, session, subs, &sb.brain, sb.attached, addressed);
             // Eligibility filters BEFORE the merge (b149 turn-5
             // F4): the merge's cross-source identity check only
             // ever sees rows this subscriber could be delivered,
@@ -1861,6 +1952,18 @@ impl AppState {
             pages.push(page);
         }
         if !gaps.is_empty() {
+            // The notice IS the surfacing: from here the session is
+            // told through each gap's floor (see `owed_events`).
+            let key = agent_key(session_id, session);
+            for (_, gap) in &gaps {
+                self.bus_sessions().note_told(
+                    session_id,
+                    &key,
+                    &gap.source,
+                    &gap.incarnation,
+                    gap.floor_seq,
+                );
+            }
             return Err(archive_resync(base, &gaps));
         }
         // Every page was already filtered by its own source's
@@ -2970,7 +3073,14 @@ impl AppState {
         }
         let mut skip = brain_store::SkipSlots::new();
         for (source, (upto, brain, local)) in highest {
-            let eligible = self.delivery_eligibility(&session, &subs, session.covers(local), true);
+            let eligible = self.owed_events(
+                session_id,
+                &session,
+                &subs,
+                brain,
+                session.covers(local),
+                true,
+            );
             let crossable = brain
                 .partition
                 .bus()

@@ -2229,6 +2229,47 @@ async fn run_after_settle_pause(session_id: &str) {
 }
 
 #[cfg(test)]
+static BEFORE_RECOVER_PAUSE: std::sync::Mutex<AfterSettlePause> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Install a one-shot pause for one session's next ack, fired
+/// after resolution and before the ack's journaled-settlement
+/// recovery (2f7b t3 F2 seam); keyed BY SESSION ID like
+/// [`install_after_settle_pause`].
+#[cfg(test)]
+fn install_before_recover_pause(
+    session_id: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let prior = BEFORE_RECOVER_PAUSE
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string(), (paused_tx, resume_rx));
+    assert!(
+        prior.is_none(),
+        "a before-recover pause is already installed for {session_id}"
+    );
+    (paused_rx, resume_tx)
+}
+
+/// One-shot test seam: pause one named session's ack between
+/// resolution and settlement recovery, so a test can put a
+/// different ack in flight (settled, not yet published) in
+/// between. Removes ONLY the matching session's entry.
+#[cfg(test)]
+async fn run_before_recover_pause(session_id: &str) {
+    let pair = BEFORE_RECOVER_PAUSE.lock().unwrap().remove(session_id);
+    if let Some((paused, resume)) = pair {
+        let _ = paused.send(());
+        let _ = resume.await;
+    }
+}
+
+#[cfg(test)]
 type BeforeRegisterPause = std::collections::BTreeMap<
     String,
     (
@@ -2331,23 +2372,32 @@ impl AppState {
     /// each ack settles, and at agent end, so a retraction
     /// that failed in-process (or a daemon exit between the
     /// settlement and checkpoint commits) still converges.
-    /// Best-effort per attempt: failures log loudly and the
-    /// journal row stays for the next pass.
-    pub(crate) fn recover_pending_presented_for_brain(&self, brain: &OpenBrain) {
+    ///
+    /// Requires the EXCLUSIVE settlement guard (2f7b t3 F2): an
+    /// ack holds it from its first receipt through checkpoint
+    /// publish, so recovery can never observe an in-flight
+    /// attempt's committed receipt + journal next to its
+    /// not-yet-published checkpoint and retract a receipt that
+    /// is about to stand.
+    ///
+    /// Never guesses (2f7b t3 F4): a checkpoint that cannot be
+    /// READ, or a position that cannot be computed, refuses —
+    /// the error returns and that attempt's receipts and
+    /// journal stay untouched for the next pass. Only a
+    /// genuinely absent checkpoint counts as unpublished. An
+    /// undecodable checkpoint or a failed settle still logs
+    /// loudly and keeps its journal row for the next pass.
+    pub(crate) fn recover_pending_presented_for_brain(
+        &self,
+        _settlement: &tokio::sync::RwLockWriteGuard<'_, HashMap<BrainName, Arc<OpenBrain>>>,
+        brain: &OpenBrain,
+    ) -> Result<(), StoreError> {
         let bus = brain.partition.bus();
-        let pending = match bus.pending_presented() {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::error!(brain = %brain.canonical, error = %e, "pending settlement journal unreadable");
-                return;
-            }
-        };
+        let pending = bus.pending_presented()?;
         for attempt in pending {
             let blob = self
                 .registry
-                .restore(&attempt.session_id)
-                .ok()
-                .flatten()
+                .restore(&attempt.session_id)?
                 .and_then(|r| r.state)
                 .and_then(|s| s.cursor_blob);
             let checkpoint = match Cursor::decode_opt(blob.as_deref()) {
@@ -2363,13 +2413,9 @@ impl AppState {
             } else {
                 vec![attempt.agent_id.clone(), legacy_key]
             };
-            let published = match (
-                bus.effective_position(&checkpoint, &agents),
-                bus.effective_position(&attempt.next_cursor, &agents),
-            ) {
-                (Ok(at), Ok(want)) => want >= 1 && at >= want,
-                _ => false,
-            };
+            let at = bus.effective_position(&checkpoint, &agents)?;
+            let want = bus.effective_position(&attempt.next_cursor, &agents)?;
+            let published = want >= 1 && at >= want;
             match bus.settle_pending_presented(&attempt.attempt_id, published) {
                 Ok(()) => {
                     tracing::warn!(
@@ -2384,6 +2430,7 @@ impl AppState {
                 }
             }
         }
+        Ok(())
     }
 
     /// One ack attempt: resolve, validate the WHOLE batch at the
@@ -2417,12 +2464,23 @@ impl AppState {
         // resolved sources first (2f7b turn-2 F4): a prior
         // attempt whose retraction failed converges against
         // the durable checkpoint before this ack validates.
+        // Recovery runs under the exclusive settlement guard
+        // (2f7b t3 F2), so it serializes behind any concurrent
+        // ack's settle→publish span instead of reading that
+        // ack's not-yet-published checkpoint; a recovery that
+        // cannot read a checkpoint refuses this ack, receipt-free
+        // (2f7b t3 F4). The guard drops before validation and is
+        // re-taken for this ack's own settlement below.
+        #[cfg(test)]
+        run_before_recover_pause(session_id).await;
         {
+            let settlement = self.settlement_guard().await;
             let mut recovered: Vec<BrainName> = Vec::new();
             for (_, brain, _) in &resolved {
                 if !recovered.contains(&brain.canonical) {
                     recovered.push(brain.canonical.clone());
-                    self.recover_pending_presented_for_brain(brain);
+                    self.recover_pending_presented_for_brain(&settlement, brain)
+                        .map_err(|e| map_store_err(e, &stored))?;
                 }
             }
         }
@@ -6035,5 +6093,176 @@ mod tests {
         b149_ack(&st, "sess-frame", std::slice::from_ref(&x))
             .await
             .unwrap();
+    }
+
+    // ── 2f7b turn-3 A-bar (item 25) ─────────────────────────────
+
+    // 2f7b t3 F2: a concurrent ack's settlement recovery must not
+    // run inside another ack's settle→publish span. Ack B
+    // (another session, same brain) is paused after resolution,
+    // before its recovery; ack A settles a1 (receipt + journal
+    // committed) and pauses before publishing its checkpoint;
+    // B resumes. B's recovery must serialize behind A's span —
+    // reading A's still-unpublished checkpoint would retract A's
+    // receipt and journal, leaving checkpoint 1 with no receipt.
+    #[tokio::test]
+    async fn rev2f7bt3_concurrent_ack_recovery_keeps_inflight_receipt() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        let canon_a = BrainName::parse("tester/testhost/team/alpha").unwrap();
+        st.create_brain(&alpha, "a").await.unwrap();
+        b149_subscribe(&st, "sess-f2a", &["team/"]);
+        b149_subscribe(&st, "sess-f2b", &["team/"]);
+        let a1 = b149_append(&st, "team/alpha", 6801, vec![]).await;
+        assert_eq!(st.inbox_page("sess-f2a", 10).await.unwrap().len(), 1);
+        assert_eq!(st.inbox_page("sess-f2b", 10).await.unwrap().len(), 1);
+
+        let (b_paused, b_resume) = install_before_recover_pause("sess-f2b");
+        let st_b = st.clone();
+        let a1_b = a1.clone();
+        let ack_b =
+            tokio::spawn(
+                async move { b149_ack(&st_b, "sess-f2b", std::slice::from_ref(&a1_b)).await },
+            );
+        b_paused.await.expect("ack B paused before recovery");
+
+        let (a_paused, a_resume) = install_after_settle_pause("sess-f2a");
+        let st_a = st.clone();
+        let a1_a = a1.clone();
+        let ack_a =
+            tokio::spawn(
+                async move { b149_ack(&st_a, "sess-f2a", std::slice::from_ref(&a1_a)).await },
+            );
+        a_paused
+            .await
+            .expect("ack A paused between settle and publish");
+
+        // B resumes while A's receipt is durable and its
+        // checkpoint still unpublished.
+        let _ = b_resume.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let _ = a_resume.send(());
+        ack_a.await.unwrap().expect("ack A publishes");
+        ack_b.await.unwrap().expect("ack B lands after A");
+
+        let alpha_b = st.brain(&alpha).await.unwrap();
+        assert_eq!(
+            alpha_b
+                .partition
+                .bus()
+                .acks(&a1, "session:sess-f2a")
+                .unwrap(),
+            vec![brain_store::AckState::Presented],
+            "A's published receipt survives B's recovery"
+        );
+        assert_eq!(
+            b149_positions(&st, "sess-f2a").position(&canon_a),
+            1,
+            "A's checkpoint published"
+        );
+        assert!(
+            alpha_b
+                .partition
+                .bus()
+                .pending_presented()
+                .unwrap()
+                .is_empty(),
+            "no journal left behind"
+        );
+    }
+
+    // 2f7b t3 F4: a checkpoint READ error during recovery must
+    // not be taken for an absent checkpoint. A published ack
+    // whose journal confirm failed leaves receipt + journal;
+    // with the registry unreadable, recovery refuses (error
+    // surfaced) and leaves both in place, and a later pass with
+    // the registry readable keeps the receipt and drops the
+    // journal.
+    #[tokio::test]
+    async fn rev2f7bt3_checkpoint_read_error_leaves_receipt_and_journal() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let alpha = BrainName::parse("team/alpha").unwrap();
+        st.create_brain(&alpha, "a").await.unwrap();
+        b149_subscribe(&st, "sess-f4", &["team/"]);
+        let a1 = b149_append(&st, "team/alpha", 6901, vec![]).await;
+        assert_eq!(st.inbox_page("sess-f4", 10).await.unwrap().len(), 1);
+        b149_ack(&st, "sess-f4", std::slice::from_ref(&a1))
+            .await
+            .unwrap();
+        let a2 = b149_append(&st, "team/alpha", 6902, vec![]).await;
+        assert_eq!(st.inbox_page("sess-f4", 10).await.unwrap().len(), 1);
+        // The journal confirm fails: the ack still publishes.
+        let alpha_db = home.path().join("brains/team/alpha/state.sqlite");
+        let conn = rusqlite::Connection::open(&alpha_db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_journal_del BEFORE DELETE ON bus_pending_presented \
+             BEGIN SELECT RAISE(ABORT, 'injected confirm failure'); END;",
+        )
+        .unwrap();
+        b149_ack(&st, "sess-f4", std::slice::from_ref(&a2))
+            .await
+            .expect("a failed confirm is not an ack failure");
+        conn.execute_batch("DROP TRIGGER fail_journal_del;")
+            .unwrap();
+        drop(conn);
+        let alpha_b = st.brain(&alpha).await.unwrap();
+        assert_eq!(
+            alpha_b.partition.bus().pending_presented().unwrap().len(),
+            1
+        );
+
+        // The registry checkpoint becomes unreadable.
+        let reg = rusqlite::Connection::open(home.path().join("registry.sqlite")).unwrap();
+        reg.execute_batch("ALTER TABLE session_state RENAME TO session_state_hidden;")
+            .unwrap();
+        let recovered = {
+            let guard = st.settlement_guard().await;
+            st.recover_pending_presented_for_brain(&guard, &alpha_b)
+        };
+        reg.execute_batch("ALTER TABLE session_state_hidden RENAME TO session_state;")
+            .unwrap();
+        drop(reg);
+        assert!(
+            recovered.is_err(),
+            "a checkpoint read error surfaces, got {recovered:?}"
+        );
+        assert_eq!(
+            alpha_b
+                .partition
+                .bus()
+                .acks(&a2, "session:sess-f4")
+                .unwrap(),
+            vec![brain_store::AckState::Presented],
+            "the published receipt is not retracted on a read error"
+        );
+        assert_eq!(
+            alpha_b.partition.bus().pending_presented().unwrap().len(),
+            1,
+            "the journal stays for the next pass"
+        );
+
+        // Readable again: the next pass sees the published
+        // checkpoint, keeps the receipt, drops the journal.
+        {
+            let guard = st.settlement_guard().await;
+            st.recover_pending_presented_for_brain(&guard, &alpha_b)
+                .unwrap();
+        }
+        assert_eq!(
+            alpha_b
+                .partition
+                .bus()
+                .acks(&a2, "session:sess-f4")
+                .unwrap(),
+            vec![brain_store::AckState::Presented]
+        );
+        assert!(alpha_b
+            .partition
+            .bus()
+            .pending_presented()
+            .unwrap()
+            .is_empty());
     }
 }

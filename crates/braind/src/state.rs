@@ -534,8 +534,13 @@ impl AppState {
             // 2f7b turn-2 F4: the same fresh-open seam finishes
             // journaled bus settlements whose checkpoint
             // publish or retraction never landed before the
-            // daemon went away.
-            self.recover_pending_presented_for_brain(&brain);
+            // daemon went away. Under the exclusive settlement
+            // guard (2f7b t3 F2): an ack already in flight on
+            // this handle finishes its settle→publish span first.
+            let settlement = self.settlement_guard().await;
+            if let Err(e) = self.recover_pending_presented_for_brain(&settlement, &brain) {
+                tracing::error!(brain = %name, error = %e, "settlement recovery refused at open; journal kept");
+            }
         }
         Ok(brain)
     }
@@ -1947,7 +1952,7 @@ impl AppState {
         // the presence emit below, which opens brains.
         let snapshot: Option<(String, Session)>;
         {
-            let _open = self.settlement_guard().await;
+            let open = self.settlement_guard().await;
             snapshot = self
                 .registry
                 .restore_all()?
@@ -1970,14 +1975,18 @@ impl AppState {
             if let Some((session_id, _)) = &snapshot {
                 self.sessions.lock().unwrap().remove(session_id);
             }
-        }
-        // 2f7b turn-2 F4: agent end is a recovery boundary too
-        // — an incomplete settlement this agent left behind
-        // (failed retraction, daemon exit) finishes against
-        // the retained checkpoint instead of stranding a
-        // presented receipt past the end.
-        for (_, brain) in self.open_brains().await {
-            self.recover_pending_presented_for_brain(&brain);
+            // 2f7b turn-2 F4: agent end is a recovery boundary
+            // too — an incomplete settlement this agent left
+            // behind (failed retraction, daemon exit) finishes
+            // against the retained checkpoint instead of
+            // stranding a presented receipt past the end. Under
+            // this same exclusive guard (2f7b t3 F2), so no
+            // in-flight ack's span is observed half-published.
+            for brain in open.values() {
+                if let Err(e) = self.recover_pending_presented_for_brain(&open, brain) {
+                    tracing::error!(brain = %brain.canonical, error = %e, "settlement recovery refused at agent end; journal kept");
+                }
+            }
         }
         match snapshot {
             Some((session_id, session)) => {

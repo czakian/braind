@@ -10,6 +10,7 @@ pub mod config;
 pub mod corpus;
 #[cfg(feature = "grpc")]
 pub mod grpc;
+pub mod install;
 pub mod mcp;
 pub mod migrate;
 pub mod projection;

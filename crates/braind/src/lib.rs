@@ -11,8 +11,8 @@ pub mod corpus;
 #[cfg(feature = "grpc")]
 pub mod grpc;
 pub mod hook;
-pub mod marker;
 pub mod install;
+pub mod marker;
 pub mod mcp;
 pub mod migrate;
 pub mod projection;

@@ -56,6 +56,14 @@ pub fn expired_rebuild_notice(session_id: &str, ack: &Value) -> Option<String> {
     ))
 }
 
+/// An `attach` tools/call that registers an agent: its ack carries
+/// `agent.restored`, so it needs no separate restore probe.
+fn is_agent_attach(msg: &Value) -> bool {
+    msg.get("method").and_then(|m| m.as_str()) == Some("tools/call")
+        && msg.pointer("/params/name").and_then(|n| n.as_str()) == Some("attach")
+        && msg.pointer("/params/arguments/agent").is_some()
+}
+
 /// The frozen relaunch key (bus epic 1 / R4): (parent pid, parent
 /// start time, slot). The slot is `BRAIND_CONNECT_SLOT`, set per
 /// conversation by the registration wrapper, default `main`. One
@@ -401,6 +409,12 @@ impl McpClient {
             eprintln!("braind connect: {notice}");
             self.expired_notices.push(notice);
         }
+        // Only an ack that CARRIES the restore status settles it
+        // (item 72): a refused first attach reports nothing, so the
+        // resumed session stays unsampled until something does.
+        if ack.pointer("/agent/restored").is_some() {
+            self.restore_sampled = true;
+        }
     }
 
     /// Item 65 F7: a RESUMED session's restore status, sampled before
@@ -416,40 +430,46 @@ impl McpClient {
     /// refuses the call rather than guessing "live".
     async fn sample_restore_status(&mut self, msg: &Value) -> Result<(), String> {
         let call = msg.get("method").and_then(|m| m.as_str()) == Some("tools/call");
-        if !self.resumed || self.restore_sampled || !call {
+        if !self.resumed || self.restore_sampled || !call || is_agent_attach(msg) {
+            // An agent attach settles the status itself, from its own
+            // ack (`note_attach_reply`); if that attach is refused the
+            // status stays unsampled and `forward` probes (item 72).
             return Ok(());
         }
-        let agent_attach = msg.pointer("/params/name").and_then(|n| n.as_str()) == Some("attach")
-            && msg.pointer("/params/arguments/agent").is_some();
-        if !agent_attach {
-            let probe = json!({
-                "jsonrpc": "2.0", "id": 0, "method": "tools/call",
-                "params": { "name": "discover", "arguments": { "agents": true } }
-            });
-            let resp = self.post(&probe).await?;
-            if resp.status != 200 {
-                return Err(format!(
-                    "restore status unavailable (HTTP {}): {}",
-                    resp.status,
-                    String::from_utf8_lossy(&resp.body)
-                ));
-            }
-            let reply: Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
-            let body: Value = reply["result"]["content"][0]["text"]
-                .as_str()
-                .and_then(|t| serde_json::from_str(t).ok())
-                .unwrap_or(Value::Null);
-            let Some(restored) = body.pointer("/session/restored").and_then(|v| v.as_str()) else {
-                return Err(format!("restore status unavailable: {reply}"));
-            };
-            let ack = json!({ "agent": { "restored": restored } });
-            let session = self.session.clone().unwrap_or_default();
-            if let Some(notice) = expired_rebuild_notice(&session, &ack) {
-                eprintln!("braind connect: {notice}");
-                self.expired_notices.push(notice);
-            }
-        }
+        self.probe_restore_status().await?;
         self.restore_sampled = true;
+        Ok(())
+    }
+
+    /// The read-only restore-status probe (`discover {agents:true}`),
+    /// loud on stderr when the session is `expired`.
+    async fn probe_restore_status(&mut self) -> Result<(), String> {
+        let probe = json!({
+            "jsonrpc": "2.0", "id": 0, "method": "tools/call",
+            "params": { "name": "discover", "arguments": { "agents": true } }
+        });
+        let resp = self.post(&probe).await?;
+        if resp.status != 200 {
+            return Err(format!(
+                "restore status unavailable (HTTP {}): {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            ));
+        }
+        let reply: Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+        let body: Value = reply["result"]["content"][0]["text"]
+            .as_str()
+            .and_then(|t| serde_json::from_str(t).ok())
+            .unwrap_or(Value::Null);
+        let Some(restored) = body.pointer("/session/restored").and_then(|v| v.as_str()) else {
+            return Err(format!("restore status unavailable: {reply}"));
+        };
+        let ack = json!({ "agent": { "restored": restored } });
+        let session = self.session.clone().unwrap_or_default();
+        if let Some(notice) = expired_rebuild_notice(&session, &ack) {
+            eprintln!("braind connect: {notice}");
+            self.expired_notices.push(notice);
+        }
         Ok(())
     }
 
@@ -584,6 +604,17 @@ impl McpClient {
         }
         let reply: Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
         self.note_attach_reply(msg, &reply);
+        // A resumed session's first agent attach that did not settle
+        // the restore status (refused: e.g. it names a brain deleted
+        // while offline) must still surface an expiry, loudly, beside
+        // the refusal — and stays unsampled so a later bare call
+        // re-checks. The refusal itself is the reply; an unreadable
+        // probe is only noted here, the next call refuses on it.
+        if self.resumed && !self.restore_sampled && is_agent_attach(msg) {
+            if let Err(e) = self.probe_restore_status().await {
+                eprintln!("braind connect: {e}");
+            }
+        }
         Ok(Some(reply))
     }
 

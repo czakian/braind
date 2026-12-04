@@ -1289,4 +1289,43 @@ mod grpc_tests {
         assert_loud_expiry(&b2, &ids, "no-agent attach");
         b2.kill(&mut f.stub);
     }
+
+    // Item 72 (re-review 472f F2): a resumed `connect` whose FIRST
+    // call is an agent attach that is REFUSED (it names a brain that
+    // no longer exists) used to mark the restore status as sampled
+    // before sending, so the refusal said nothing of the expiry and
+    // every later bare call proceeded with silently lost scope. The
+    // refusal must carry the expiry loudly, and a later bare think
+    // must still be loud (the session is still expired: a refused
+    // attach changes nothing).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_resume_of_expired_session_with_refused_first_attach_stays_loud() {
+        let mut f = fixture(3600).await;
+        let ids = expired_b(&mut f).await;
+        let cwd = f.cwd.clone();
+        let mut b2 = f.stub.connect(&B);
+        let mut lines = init_lines();
+        lines.push(call(
+            2,
+            "attach",
+            json!({ "brains": ["deleted-while-offline"],
+                    "agent": agent_args(&B, &cwd, true) }),
+        ));
+        let replies = b2.exchange(&lines);
+        let (refusal, err) = tool_body(&replies[1]);
+        assert!(err, "the attach of a missing brain is refused: {refusal}");
+        assert_loud_expiry(&b2, &ids, "refused first agent attach");
+        let notices = |c: &ChildProc| c.stderr().matches("re-attach required").count();
+        assert_eq!(notices(&b2), 1, "one notice at the refusal");
+
+        let replies = b2.exchange(&[call(3, "think", json!({ "query": "anything at all" }))]);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(
+            notices(&b2),
+            2,
+            "a later bare think is still loud: {}",
+            b2.stderr()
+        );
+        b2.kill(&mut f.stub);
+    }
 }

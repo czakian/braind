@@ -128,6 +128,13 @@ pub struct ItemUpdate {
     /// status matches — for transitions that must not race.
     pub expect_status: Option<String>,
     pub actor: String,
+    /// The registered agent_id of the caller, when it has one. A held
+    /// claim's HOLDER (this equals `claim_agent_id`) may pause and
+    /// resume its own work (`in_progress` <-> `blocked`) by plain
+    /// update; nobody else, and no other move, bypasses the docket
+    /// ops (item 72). Addressing, not authorization — the same
+    /// trusted-local stance as the claim stamp itself.
+    pub holder_agent_id: Option<String>,
     /// E3 outbox emission (item 26): written as a `bus_outbox` row in
     /// this update's ONE transaction, and ONLY when the update is a
     /// real status transition (`status` present and different) — the
@@ -761,6 +768,7 @@ impl Ledger<'_> {
         // would bypass accept's epoch/digest/blocker revalidation.
         // Claim/proposal columns have no `ItemUpdate` field at all,
         // and look-alike keys in `data` stay inert JSON.
+        let mut void_lapsed_claim = false;
         if let Some(next) = &u.status {
             if next == "awaiting_review" && current.status != "awaiting_review" {
                 return Err(StoreError::TransitionRefused {
@@ -780,20 +788,50 @@ impl Ledger<'_> {
             // the blocker, proposal and gate checks and emit no
             // addressed completion. Ordinary items — and docket items
             // whose claim was released or expired — keep legacy update.
+            //
+            // Two exceptions (item 72). (1) The claim HOLDER may pause
+            // (in_progress -> blocked) and resume (blocked ->
+            // in_progress) its own work: the same row moves the
+            // docket's Block/Unblock make, minus any blocker rows —
+            // a resume never resolves a peer's gate row (only the bus
+            // resolve does), so accept still revalidates them. (2) A
+            // BLOCKED claim whose lease has lapsed is no longer held:
+            // expiry freezes blocked rows, so without this nothing but
+            // the dead holder's own session could ever move it.
+            let lapsed_blocked = current.status == "blocked"
+                && current
+                    .lease_until
+                    .as_deref()
+                    .map(parse_time)
+                    .transpose()?
+                    .is_some_and(|lease| lease <= Utc::now());
+            let holder_toggle = u.holder_agent_id.is_some()
+                && u.holder_agent_id == current.claim_agent_id
+                && matches!(
+                    (current.status.as_str(), next.as_str()),
+                    ("in_progress", "blocked") | ("blocked", "in_progress")
+                );
             if next != &current.status
                 && current.claim_agent_id.is_some()
                 && matches!(current.status.as_str(), "in_progress" | "blocked")
+                && !holder_toggle
+                && !lapsed_blocked
             {
                 return Err(StoreError::TransitionRefused {
                     id,
                     reason: format!(
-                        "item is held by a docket claim ({} -> {next} by plain update refused): \
+                        "item is held by a docket claim ({} -> {next} by plain update refused; \
+                         only its holder may pause/resume it between in_progress and blocked): \
                          finish it with plan propose then the gate's plan accept, or hand it \
                          back with plan release",
                         current.status
                     ),
                 });
             }
+            void_lapsed_claim = lapsed_blocked
+                && !holder_toggle
+                && next != &current.status
+                && current.claim_agent_id.is_some();
         }
 
         tx.execute(
@@ -803,8 +841,14 @@ impl Ledger<'_> {
                status = COALESCE(?4, status),
                priority = COALESCE(?5, priority),
                data = COALESCE(?6, data),
-               updated_at = ?7
+               updated_at = ?7,
+               claim_agent_id = CASE WHEN ?8 THEN NULL ELSE claim_agent_id END,
+               lease_until = CASE WHEN ?8 THEN NULL ELSE lease_until END,
+               claim_epoch = claim_epoch + ?8
              WHERE id = ?1",
+            // `?8` voids a lapsed blocked claim being recovered: agent
+            // and lease cleared, epoch advanced (as the expiry sweep
+            // does) so the dead holder's later propose can never bind.
             params![
                 id,
                 u.title,
@@ -812,7 +856,8 @@ impl Ledger<'_> {
                 u.status,
                 u.priority,
                 u.data,
-                now
+                now,
+                void_lapsed_claim
             ],
         )?;
         if let Some(next) = &u.status {
@@ -2951,6 +2996,108 @@ mod tests {
         // Ordinary item.
         let b = add_task(&p, "plain");
         assert_eq!(set(b.id, "done").unwrap().0.status, "done");
+    }
+
+    // Item 72 (F16): the claim HOLDER pauses/resumes a held item by
+    // plain update — nobody else, nothing else — and a resume never
+    // resolves a peer's gate row. A lapsed blocked claim (frozen by
+    // expiry) is voided by whoever recovers it.
+    #[test]
+    fn i72_holder_toggles_held_claim_only() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "held");
+        p.ledger()
+            .transition(
+                a.id,
+                Transition::Claim {
+                    agent_id: "agent-1".into(),
+                    lease_until: "2999-01-01T00:00:00Z".into(),
+                    mode: Some("read".into()),
+                    gate_agent_id: None,
+                    worktree: None,
+                    expected_epoch: None,
+                },
+                "agent-1",
+                T0,
+            )
+            .unwrap();
+        p.ledger().add_blocker(a.id, "ev-1").unwrap();
+        let set = |who: Option<&str>, s: &str| {
+            p.ledger().update(
+                a.id,
+                &ItemUpdate {
+                    status: Some(s.into()),
+                    actor: "x".into(),
+                    holder_agent_id: who.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+        };
+        // Non-holders (anonymous, or another agent) are refused.
+        for who in [None, Some("agent-2")] {
+            assert!(matches!(
+                set(who, "blocked").unwrap_err(),
+                StoreError::TransitionRefused { .. }
+            ));
+        }
+        // The holder pauses; claim columns are untouched.
+        let paused = set(Some("agent-1"), "blocked").unwrap().0;
+        assert_eq!(paused.status, "blocked");
+        assert_eq!(paused.claim_agent_id.as_deref(), Some("agent-1"));
+        assert_eq!(paused.claim_epoch, 1);
+        assert_eq!(paused.lease_until.as_deref(), Some("2999-01-01T00:00:00Z"));
+        // Only the holder resumes; a resume leaves the gate row open.
+        assert!(set(Some("agent-2"), "in_progress").is_err());
+        assert!(set(None, "in_progress").is_err());
+        for target in ["done", "dropped", "open", "awaiting_review"] {
+            assert!(set(Some("agent-1"), target).is_err(), "{target}");
+        }
+        assert_eq!(
+            set(Some("agent-1"), "in_progress").unwrap().0.status,
+            "in_progress"
+        );
+        assert_eq!(p.ledger().unresolved_blockers(a.id).unwrap(), ["ev-1"]);
+        for target in ["done", "dropped", "open", "awaiting_review"] {
+            assert!(
+                set(Some("agent-1"), target).is_err(),
+                "in_progress {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn i72_lapsed_blocked_claim_is_voided_by_recovery() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "lapsed");
+        // T_LEASE is long past the wall clock `update` reads.
+        claim_as(&p, a.id, "agent-1", Some("read"), None, None).unwrap();
+        p.ledger()
+            .transition(a.id, Transition::Block { event_id: None }, "agent-1", T0)
+            .unwrap();
+        // Expiry leaves it frozen blocked.
+        p.ledger().expire_leases("sweeper", T_PAST).unwrap();
+        assert_eq!(p.ledger().get(a.id).unwrap().item.status, "blocked");
+        let reopened = p
+            .ledger()
+            .update(
+                a.id,
+                &ItemUpdate {
+                    status: Some("open".into()),
+                    actor: "orch".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .0;
+        assert_eq!(reopened.status, "open");
+        assert_eq!(reopened.claim_agent_id, None);
+        assert_eq!(reopened.lease_until, None);
+        assert_eq!(
+            reopened.claim_epoch, 2,
+            "stale holder's epoch can no longer bind"
+        );
+        // A live (unlapsed) blocked claim stays held against non-holders
+        // — covered by i72_holder_toggles_held_claim_only.
     }
 
     // F9 support: only a pristine creation can be retracted.

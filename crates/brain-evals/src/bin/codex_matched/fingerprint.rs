@@ -142,3 +142,36 @@ pub fn fingerprint_tree(root: &Path) -> Result<Fingerprint, String> {
     let aggregate = aggregate(&files);
     Ok(Fingerprint { files, aggregate })
 }
+
+/// Which paths differ between two per-file digest maps, capped at ten per kind.
+pub fn diff_names(
+    expected: &BTreeMap<String, String>,
+    actual: &BTreeMap<String, String>,
+) -> String {
+    let take = |v: Vec<&String>| {
+        v.into_iter()
+            .take(10)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let changed = expected
+        .iter()
+        .filter(|(k, v)| actual.get(*k).is_some_and(|a| a != *v))
+        .map(|(k, _)| k)
+        .collect();
+    let missing = expected
+        .keys()
+        .filter(|k| !actual.contains_key(*k))
+        .collect();
+    let extra = actual
+        .keys()
+        .filter(|k| !expected.contains_key(*k))
+        .collect();
+    [("changed", changed), ("missing", missing), ("extra", extra)]
+        .into_iter()
+        .filter(|(_, v): &(&str, Vec<&String>)| !v.is_empty())
+        .map(|(label, v)| format!("{label}: {}", take(v)))
+        .collect::<Vec<_>>()
+        .join("; ")
+}

@@ -1,0 +1,106 @@
+{
+  "schema": "codex-matched/tasks-manifest@1",
+  "tasks": {
+    "T01-range-sum": {
+      "check_py_sha256": "0b7d1bb94c703c3cfe06a3041b6d634ff6ff94a63738475ac2b3853dfc93c8a9",
+      "fixture": {
+        "aggregate_sha256": "883219b0240e5a735d2e37b213851343a3782fd93784905844fb219f2c22c3e4",
+        "files": {
+          "README.md": "6888ba9e1c1d87c741ed12e713b368b8fc3c21620327a458beb589c23351b93a",
+          "mathutils.py": "f803e48a78f9e7500544f7e1e49d44be28aba4763754f89b1c93e9c6bfa4d835",
+          "test_mathutils.py": "749789d2971b03f25b3c21942398421de69a4ed72cf4aeae6d1953ef86ac1c63"
+        }
+      }
+    },
+    "T02-slugify": {
+      "check_py_sha256": "c241fcad295b0f880f31f6cc14239702906b5880d0393fc43d556db4ed41a123",
+      "fixture": {
+        "aggregate_sha256": "0e87edf148fcb0b967286023dc8fb49f6bd91d626f18d9b017825143b8d64a6a",
+        "files": {
+          "README.md": "ad709d76945f864a4c1e54f920fd135e4179d2ae236303e2525a547c61e63247",
+          "texttools.py": "f834e1b5b244ca3f875cf0b3dfab486fc64b3d945328d255761f207292fbbfcc"
+        }
+      }
+    },
+    "T03-config-merge": {
+      "check_py_sha256": "2e13206c356f9a9b1b96be6dd6133782052652424de60486238f22af1750066e",
+      "fixture": {
+        "aggregate_sha256": "d118c2e80c9fb519909c9511daeb89b567b9e4087efea4b8003982b9c7aa659f",
+        "files": {
+          "README.md": "c86233c076ad22d1d9317a9aa1837a99a916ef3aeceddb7ada3d9d679ca1edf8",
+          "configload.py": "0cd3807d33e90e3ce0759f7d46f6fac933a140a1c98a61b5926702232c321665"
+        }
+      }
+    },
+    "T04-csv-sum": {
+      "check_py_sha256": "a2fbb09727ea275ed9537080e58925eb8d5924fde305a20f0da8387049e717dc",
+      "fixture": {
+        "aggregate_sha256": "9739c640457334eb082ac611e4edf7e1b3b2e0af09cd09ee6b3d0a24855d54db",
+        "files": {
+          "README.md": "892bc6f45197aa9079ef8eeb74a2807f3ae87b09e5ef8270455af23212effbba",
+          "csvsum.py": "fddf986e59e709022d8c3805872ef3da983fa42e078c9a55b164d79d74d30ae5"
+        }
+      }
+    },
+    "T05-flatten": {
+      "check_py_sha256": "c85301ee630f2d7f81a0a23cb23ee7b02e301d3f2f45d521ceec6c73cb146c14",
+      "fixture": {
+        "aggregate_sha256": "fdd3260b77fd05c9c5bcc2bcc7d4f712fc4006baf308d947ab4d3203cda52b64",
+        "files": {
+          "README.md": "88130fc777ed7d2c4367eccb0e7c7e3695a1544ae2c693b7f9b156149b6549bb",
+          "nest.py": "4bd404dce43eafc7292ed23033f7c7005dfcb7a88d710fdeed5d33338a84330d"
+        }
+      }
+    },
+    "T06-top-words": {
+      "check_py_sha256": "d823308ac3c34ace4483582bac7654bb99debed67b525305e5eeba70a1299d30",
+      "fixture": {
+        "aggregate_sha256": "366809b76cc50127b1d4b90a88838449016aeb5ed5656a47d9f125d000f41877",
+        "files": {
+          "README.md": "35befb371987abb0694f95d2a904831e06fa820d0f12969ee905961d38f05f58",
+          "wordfreq.py": "a6bcbb7a7799c47a03733c3732e91a2cd44d104f7ed3cb76108ba0535884b509"
+        }
+      }
+    },
+    "T07-days-between": {
+      "check_py_sha256": "e56cd80e1d1b0c0b88d8436054b1158d3caccd4fead2aca150b0b4cd10e0ff3c",
+      "fixture": {
+        "aggregate_sha256": "07d506cfb565de81e81b33cd29cede85ced7e3c61f8bea22299254352e114c2d",
+        "files": {
+          "README.md": "ba46775b73890e7fe2bb03e339da89c06590fa16a762c2c5b856ad4a7e158165",
+          "dates.py": "f860b153fa177d0f9bf3c91620a5edaaadccffd1ef7e744683ea69ad914a6e9b"
+        }
+      }
+    },
+    "T08-lru-cache": {
+      "check_py_sha256": "08a4185a87f1cf4ce4ef1414f0acde96b6eee8ee3aad11f66f9eaab1d10e8b9a",
+      "fixture": {
+        "aggregate_sha256": "46684589ba1789cb4f2f63377c48dc28b7a8782d3583c92a00e4f6c2e1789e20",
+        "files": {
+          "README.md": "0e136e3c20b2cf265eaca63b416b9fbeaf4bbfeae1bd8178f7c46d7c62954d7e",
+          "lru.py": "7dd798177975dc3cf7a2a6aee16f9a192a1d042f44454efd44f14e17f06a4888"
+        }
+      }
+    },
+    "T09-email-validator": {
+      "check_py_sha256": "f3fd3df6b1f180c739ce403b0f5f6849fe0fbfe5183b5aa946a4eae41130aabd",
+      "fixture": {
+        "aggregate_sha256": "508d7f65ce6510f6ee8030973680d4085449d5ee60c15dbd0612ef1b90e131b7",
+        "files": {
+          "README.md": "ea7a546bdf5e29cd6448be95b777ffc3a61a432242d29019b9bbe680e8e6c496",
+          "validate.py": "f8523a97df2d8020adc5deda8670f8a27fdac0bdfee0b5512047da8e249beb2c"
+        }
+      }
+    },
+    "T10-roman-numerals": {
+      "check_py_sha256": "e45c6055260c178db2cff1b4c08e17024d6b2286d22d77dc8862849505e3cff3",
+      "fixture": {
+        "aggregate_sha256": "b3ed626eb2e1b93fd00ed509abf5604029e712f78dd881e9109b8008be3fc40a",
+        "files": {
+          "README.md": "3aea4921c53a6358c8dfd20cb3d7a8a860fd2df9c57745909f61ca96bcef299c",
+          "roman.py": "c546ae96401503816419008d3c89abbacdbabcb5173b87afcd6997cb2b937fa5"
+        }
+      }
+    }
+  }
+}

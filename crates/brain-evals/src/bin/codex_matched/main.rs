@@ -5,6 +5,7 @@
 //! codex-matched prepare --scratch DIR [--pin F] [--agents-file F] [--skills-dir D]
 //!                       [--extra-config F]... [--arm LABEL]
 //! codex-matched fingerprint DIR     # the pinned tree fingerprint, as JSON
+//! codex-matched task-manifest       # regenerate tasks-manifest.json from the tasks tree
 //! ```
 //!
 //! No model is launched by anything here. Refusals and IO errors exit non-zero
@@ -53,9 +54,17 @@ fn run(args: Vec<String>) -> Result<(), String> {
             }
             _ => Err("usage: codex-matched fingerprint DIR".into()),
         },
+        Some("task-manifest") if args.len() == 1 => {
+            let doc = tasks::generate_manifest(&tasks::default_matched_dir())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
         _ => Err(
             "usage: codex-matched prepare --scratch DIR [--pin F] [--agents-file F] \
-                  [--skills-dir D] [--extra-config F]... [--arm LABEL] | fingerprint DIR"
+                  [--skills-dir D] [--extra-config F]... [--arm LABEL] | fingerprint DIR | task-manifest"
                 .into(),
         ),
     }

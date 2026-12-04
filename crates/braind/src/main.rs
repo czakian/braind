@@ -34,6 +34,8 @@ USAGE:
   braind hook <event> --harness <name> | braind hook policy
                                       harness hook entry point: always exits 0 (fail-open);
                                       `policy` prints the compiled owner-policy constants
+  braind install codex [--dry-run] [--force] | --uninstall [--stage 1] [--dry-run]
+                                      install the codex skills + agent into $CODEX_HOME (default ~/.codex)
   braind help | --version
 
 ENVIRONMENT:
@@ -226,6 +228,7 @@ async fn main() {
             connect(home).await
         }
         "shim" => shim(home, args).await,
+        "install" => braind::install::run(&args.rest).unwrap_or_else(|e| die(e)),
         "help" | "--help" | "-h" => print!("{USAGE}"),
         "--version" | "-V" => println!("braind {}", env!("CARGO_PKG_VERSION")),
         other => die(format!("unknown command {other:?}\n\n{USAGE}")),

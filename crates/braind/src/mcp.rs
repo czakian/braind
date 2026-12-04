@@ -101,7 +101,7 @@ async fn legacy_envelope_digest(app: &AppState, session_id: &str, tool: &str) ->
             (!rendered.is_empty()).then_some(rendered)
         }
         Err(crate::bus::BusError::ResyncRequired { reason, .. }) => {
-            Some(crate::bus::render_stream_notices(&[], &[reason], &[]))
+            Some(crate::bus::render_resync_envelope(&reason))
         }
         Err(e) => {
             tracing::warn!(

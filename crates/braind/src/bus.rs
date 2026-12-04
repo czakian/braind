@@ -930,6 +930,17 @@ pub fn render_stream_notices(
     lines.join("\n")
 }
 
+/// The legacy `/mcp` envelope for a resync the stored cursor can no
+/// longer honor (item 71): the SAME bounded notices-only render the
+/// shim composes for a resync with no buffered events, so the two
+/// surfaces agree and the seam total stays inside the 300-token cap
+/// however many followable ids the reason names (they remain on the
+/// inbox pull). The full-form [`render_stream_notices`] line is for
+/// callers that own their own budget.
+pub fn render_resync_envelope(reason: &str) -> String {
+    render_stream_digest(&[], &[], &[reason.to_string()], &[], 0)
+}
+
 /// The stream-side facts a reply may need to announce besides
 /// events: coalesce gaps, resync reasons, stream errors and local
 /// buffer evictions.
@@ -1066,6 +1077,35 @@ pub fn minimal_notice_line(
     )
 }
 
+/// Admitted whole-line counts per class rank, best class first.
+type AdmittedByRank = [usize; 6];
+
+/// The priority rank of an event line, read from its class token (the
+/// `- <class> tag=...` shape [`digest_event_line`] writes); an
+/// unrecognized line ranks last.
+fn line_rank(line: &str) -> u8 {
+    let class = line
+        .strip_prefix("- ")
+        .and_then(|rest| rest.split(' ').next());
+    EventClass::ALL
+        .iter()
+        .find(|c| Some(c.as_str()) == class)
+        .map_or(u8::MAX, |c| class_rank(*c))
+}
+
+/// How good an admitted selection is: per-rank counts compared
+/// lexicographically from the highest-priority class down (so one
+/// blocker beats any number of chats), then the total line count.
+fn admitted_score(candidates: &[String], admitted: &[usize]) -> (AdmittedByRank, usize) {
+    let mut by_rank = AdmittedByRank::default();
+    for &i in admitted {
+        if let Some(n) = by_rank.get_mut(usize::from(line_rank(&candidates[i]))) {
+            *n += 1;
+        }
+    }
+    (by_rank, admitted.len())
+}
+
 /// ONE budget at final composition (item 66 F3): header, whole event
 /// lines, truncation tail and notices share [`ENVELOPE_TOKEN_BUDGET`]
 /// measured as exact serialized text. Notices are reserved first (a
@@ -1078,13 +1118,14 @@ fn assemble_final_digest(
     source_truncated: bool,
     notices: &StreamNotices<'_>,
 ) -> String {
-    // Pick the notice tier that keeps the most whole event lines (a
-    // blocker/owner-question preview is worth more than the long form
-    // of a coalesce notice); a tier too big for the mandatory summary
-    // is skipped unless it is the last (minimal) one.
+    // Pick the notice tier that keeps the highest-priority whole event
+    // lines (a blocker/owner-question preview is worth more than the
+    // long form of a coalesce notice, and a chat never displaces a
+    // blocker), then the most lines; a tier too big for the mandatory
+    // summary is skipped unless it is the last (minimal) one.
     let tiers = notices.tiers();
     let last = tiers.len() - 1;
-    let mut best: Option<(Vec<String>, Vec<usize>)> = None;
+    let mut best: Option<(Vec<String>, Vec<usize>, (AdmittedByRank, usize))> = None;
     for (n, tier) in tiers.into_iter().enumerate() {
         if n != last && mandatory_chars(header, true, &tier).div_ceil(4) > ENVELOPE_TOKEN_BUDGET {
             continue;
@@ -1097,11 +1138,12 @@ fn assemble_final_digest(
             ENVELOPE_TOKEN_BUDGET,
             source_truncated,
         );
-        if best.as_ref().is_none_or(|(_, b)| admitted.len() > b.len()) {
-            best = Some((tier, admitted));
+        let score = admitted_score(candidates, &admitted);
+        if best.as_ref().is_none_or(|(_, _, b)| score > *b) {
+            best = Some((tier, admitted, score));
         }
     }
-    let (notice_lines, admitted) = best.unwrap_or_default();
+    let (notice_lines, admitted, _) = best.unwrap_or_default();
     let lines: Vec<String> = admitted.iter().map(|&i| candidates[i].clone()).collect();
     let truncated = source_truncated || lines.len() < candidates.len();
     render_digest_parts(header, &lines, truncated, &notice_lines)
@@ -4714,9 +4756,12 @@ mod tests {
             truncated: false,
         });
         let heavy = render_envelope_digest(&p1_digest());
+        // Item 71: the legacy HTTP envelope's archive-resync notice
+        // (ten followable ids from one source).
+        let resync = render_resync_envelope(&p6room_archive_resync_reason());
         assert!(!ordinary.is_empty());
         for (label, emitted) in &costs {
-            for digest in [&ordinary, &heavy] {
+            for digest in [&ordinary, &heavy, &resync] {
                 let total = emitted + est(digest);
                 assert!(
                     total <= SEAM_TOKEN_BUDGET,
@@ -4912,6 +4957,82 @@ mod tests {
             est(&out)
         );
         assert!(out.contains("RESYNC REQUIRED"), "{out}");
+    }
+
+    /// The reviewer's item-71 shape: one source `p6room` with ten
+    /// archived events owed, rendered as the archive-resync refusal.
+    fn p6room_archive_resync_reason() -> String {
+        let source = BrainName::parse("p6room").unwrap();
+        let gap = brain_store::ArchiveGap {
+            source: source.clone(),
+            incarnation: "inc".into(),
+            from_seq: 0,
+            floor_seq: 11,
+            eligible_archived: 10,
+            followable_ids: (0..10)
+                .map(|i| format!("01M8ZV9YBREAW194XVN9K{i:05}"))
+                .collect(),
+        };
+        match archive_resync(&Cursor::new(), &[(source, gap)]) {
+            BusError::ResyncRequired { reason, .. } => reason,
+            other => panic!("expected a resync refusal, got {other:?}"),
+        }
+    }
+
+    // Item 71 (472f F18): the HTTP envelope renders the archive-resync
+    // reason through the SAME bounded composition the shim uses (not
+    // the full-form line), so the notice fits the envelope budget and
+    // the seam total (shipped pointer + envelope) stays inside 300 on
+    // every harness.
+    #[test]
+    fn http_archive_resync_notice_is_bounded_and_matches_the_shim() {
+        let reason = p6room_archive_resync_reason();
+        assert!(
+            reason.chars().count() > 500,
+            "the unbounded form is the problem under test: {reason}"
+        );
+        let http = render_resync_envelope(&reason);
+        assert_eq!(
+            http,
+            render_stream_digest(&[], &[], std::slice::from_ref(&reason), &[], 0),
+            "HTTP and the shim's notices-only reply agree"
+        );
+        assert!(http.contains("RESYNC REQUIRED"), "stays loud: {http}");
+        assert!(
+            est(&http) <= ENVELOPE_TOKEN_BUDGET,
+            "{} tok > {ENVELOPE_TOKEN_BUDGET}:\n{http}",
+            est(&http)
+        );
+    }
+
+    // Item 71 (9026 F8/F10): tier selection prefers the tier that keeps
+    // the higher-priority CLASSES, then the count. A 145-char blocker, a
+    // 3-char chat and a 20-event coalescing gap: the long notice form
+    // admits only the chat; the minimal one keeps the blocker.
+    #[test]
+    fn notice_tier_selection_keeps_the_blocker_over_a_chat() {
+        // Real 26-char event ids and `p6room:events:` refs: with them
+        // the blocker line (256 chars) no longer fits beside the long
+        // coalesce notice, but does beside the minimal one.
+        let blocker_id = "01M8ZV9YBREAW194XVN9KBLK01";
+        let chat_id = "01M8ZV9YBREAW194XVN9KCHT01";
+        let mut blocker = ev(blocker_id, EventClass::Blocker, "p6room");
+        blocker.preview = EventPreview::new(&"b".repeat(145));
+        blocker.follow_ref = format!("p6room:events:{blocker_id}");
+        let mut chat = ev(chat_id, EventClass::Chat, "p6room");
+        chat.preview = EventPreview::new("hey");
+        chat.follow_ref = format!("p6room:events:{chat_id}");
+        let out = render_stream_digest(&[blocker, chat], &[gap20()], &[], &[], 0);
+        assert!(
+            est(&out) <= ENVELOPE_TOKEN_BUDGET,
+            "{} tok:\n{out}",
+            est(&out)
+        );
+        assert!(out.contains("coalesced"), "the gap stays loud: {out}");
+        assert!(
+            out.contains(&format!("event_id={blocker_id}")),
+            "the blocker outranks the chat in tier selection: {out}"
+        );
     }
 
     // Turn-2 finding 1: an ABSENT cursor replays from the start,

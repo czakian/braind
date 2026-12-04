@@ -6653,6 +6653,64 @@ async fn t3d_expired_cursor_digest_carries_resync_line() {
     );
 }
 
+/// Item 71 (472f F18): ten archived events owed over legacy /mcp ride
+/// content[1] as the SAME bounded resync notice the shim composes -
+/// inside the envelope budget, not the ~700-char full form.
+#[tokio::test]
+async fn t3d_archive_resync_over_http_is_bounded_like_the_shim() {
+    use brain_store::EventClass as StoreClass;
+    let h = harness();
+    let addr = t3d_serve(&h).await;
+    let s = "t3d-archive-resync";
+    t3d_register(addr, s, &[T3D_A]).await;
+    t3d_settle_registration(addr, s, 1).await;
+    for i in 0..14u128 {
+        t3d_publish(&h.state, T3D_A, 71000 + i, StoreClass::Chat, "owed").await;
+    }
+    let brain = h
+        .state
+        .brain(&BrainName::parse(T3D_A).unwrap())
+        .await
+        .unwrap();
+    let blob = brain_store::Cursor::from_positions(std::collections::BTreeMap::from([(
+        brain.canonical.clone(),
+        1,
+    )]))
+    .unwrap()
+    .encode();
+    h.state
+        .update_session(s, |sess| sess.cursor_blob = Some(blob.clone()))
+        .unwrap();
+    let mut caps = h.state.config.bus.caps();
+    caps.live_max_events = 2;
+    let moved = brain
+        .partition
+        .bus()
+        .archive_sweep(chrono::Utc::now(), &caps)
+        .unwrap();
+    assert!(moved >= 10, "at least ten owed events archived: {moved}");
+
+    let reason = match h.state.envelope_digest(s).await {
+        Err(braind::bus::BusError::ResyncRequired { reason, .. }) => reason,
+        other => panic!("expected an archive resync, got {other:?}"),
+    };
+    assert!(reason.starts_with("archive resync:"), "{reason}");
+    let reply = t3d_call(addr, s, "plan", json!({ "brain": T3D_A, "op": "list" })).await;
+    let digest = t3d_c1(&reply).expect("resync rides content[1]");
+    assert!(digest.contains("RESYNC REQUIRED"), "{digest}");
+    assert!(
+        brain_core::chunk::est_tokens(&digest) <= braind::bus::ENVELOPE_TOKEN_BUDGET,
+        "{} tok > {}:\n{digest}",
+        brain_core::chunk::est_tokens(&digest),
+        braind::bus::ENVELOPE_TOKEN_BUDGET
+    );
+    assert_eq!(
+        digest,
+        braind::bus::render_stream_digest(&[], &[], &[reason], &[], 0),
+        "HTTP renders the shim's notices-only form"
+    );
+}
+
 /// (d) An unregistered legacy session (no agent, no subscriptions)
 /// gets NO digest machinery: the wire reply is byte-identical to
 /// the pre-bus shape even with unacked events in its attached brain.

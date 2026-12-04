@@ -20,58 +20,42 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use super::hooks;
 use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = ".braind-codex-manifest.json";
 const LOCK: &str = ".braind-install.lock";
 const BACKUP_SUFFIX: &str = ".bak-braind";
 
-const USAGE: &str = "usage: braind install codex [--dry-run] [--force]\n       \
-     braind install codex --uninstall [--stage 1] [--dry-run]";
+/// The order `--uninstall` (no `--stage`) removes stages in: highest first,
+/// so a stage never outlives what it builds on. Item 75 (stage 3, the Stop
+/// hook) extends this to `[3, 2, 1]`; this is the one place that order lives.
+const UNINSTALL_ORDER: [u8; 2] = [2, 1];
 
-/// The stage-1 payload: `(destination relative to $CODEX_HOME, bytes)`.
-/// Paths are relative to this source file (repo root is four levels up).
-pub const PAYLOAD: [(&str, &str); 10] = [
-    (
-        "skills/attach/SKILL.md",
-        include_str!("../../../../clients/codex/skills/attach/SKILL.md"),
-    ),
-    (
-        "skills/create-brain/SKILL.md",
-        include_str!("../../../../clients/codex/skills/create-brain/SKILL.md"),
-    ),
-    (
-        "skills/create-skill/SKILL.md",
-        include_str!("../../../../clients/codex/skills/create-skill/SKILL.md"),
-    ),
-    (
-        "skills/detach/SKILL.md",
-        include_str!("../../../../clients/codex/skills/detach/SKILL.md"),
-    ),
-    (
-        "skills/discover/SKILL.md",
-        include_str!("../../../../clients/codex/skills/discover/SKILL.md"),
-    ),
-    (
-        "skills/forget/SKILL.md",
-        include_str!("../../../../clients/codex/skills/forget/SKILL.md"),
-    ),
-    (
-        "skills/learn/SKILL.md",
-        include_str!("../../../../clients/codex/skills/learn/SKILL.md"),
-    ),
-    (
-        "skills/relearn/SKILL.md",
-        include_str!("../../../../clients/codex/skills/relearn/SKILL.md"),
-    ),
-    (
-        "skills/scheme/SKILL.md",
-        include_str!("../../../../clients/codex/skills/scheme/SKILL.md"),
-    ),
-    (
-        "agents/braind-agent.toml",
-        include_str!("../../../../clients/codex/agents/braind-agent.toml"),
-    ),
+const USAGE: &str = "usage: braind install codex [--hooks] [--dry-run] [--force]\n       \
+     braind install codex --uninstall [--stage 1|2] [--dry-run]";
+
+/// `(destination relative to $CODEX_HOME, bytes)` for each path, embedded from
+/// the same path under clients/codex (repo root is four levels up).
+macro_rules! embed {
+    ($($rel:literal),* $(,)?) => {
+        [$(($rel, include_str!(concat!("../../../../clients/codex/", $rel)))),*]
+    };
+}
+
+/// The stage-1 payload: the nine skills and the agent definition.
+pub const PAYLOAD: [(&str, &str); 10] = embed![
+    "skills/attach/SKILL.md",
+    "skills/create-brain/SKILL.md",
+    "skills/create-skill/SKILL.md",
+    "skills/detach/SKILL.md",
+    "skills/discover/SKILL.md",
+    "skills/forget/SKILL.md",
+    "skills/learn/SKILL.md",
+    "skills/relearn/SKILL.md",
+    "skills/scheme/SKILL.md",
+    "agents/braind-agent.toml",
 ];
 
 #[derive(Default, Serialize, Deserialize)]
@@ -87,6 +71,8 @@ struct Opts {
     force: bool,
     uninstall: bool,
     stage: Option<u8>,
+    /// Hidden `--exe <path>`: the binary M names (tests, relocation).
+    exe: Option<PathBuf>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -105,11 +91,14 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     _ => return Err(format!("--stage takes 1 or 2\n{USAGE}")),
                 })
             }
+            "--exe" => o.exe = it.next().map(PathBuf::from),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
     }
-    if o.hooks || o.stage == Some(2) {
-        return Err("stage 2 (hooks) is not yet supported; stage 1 (skills and agent) only".into());
+    if o.uninstall && o.hooks {
+        return Err(format!(
+            "--uninstall does not take --hooks (use --stage)\n{USAGE}"
+        ));
     }
     if o.stage.is_some() && !o.uninstall {
         return Err(format!("--stage applies to --uninstall\n{USAGE}"));
@@ -140,19 +129,48 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let o = parse(args)?;
     let home = codex_home()?;
     if o.uninstall && !home.exists() {
-        println!(
-            "stage 1: {} does not exist; nothing to uninstall",
-            home.display()
-        );
+        println!("{} does not exist; nothing to uninstall", home.display());
         return Ok(());
     }
     // A dry run writes nothing, the lock file included.
     let _lock = if o.dry_run { None } else { Some(lock(&home)?) };
-    if o.uninstall {
-        uninstall(&home, o.dry_run)
-    } else {
-        install(&home, &o)
+    let selected = |stage: u8| {
+        if o.uninstall {
+            o.stage.is_none_or(|s| s == stage)
+        } else {
+            stage == 1 || o.hooks
+        }
+    };
+    // Stage 2 is planned (read-only, every refusal decided) before any stage
+    // writes, so a refused run leaves hooks.json, its record and the skills alone.
+    let mut hooks_plan = None;
+    if selected(2) {
+        let m = hooks::hook_command(o.exe.as_deref())?;
+        hooks_plan = Some(if o.uninstall {
+            hooks::plan_uninstall(&home, &m)?
+        } else {
+            hooks::plan_install(&home, &m)?
+        });
     }
+    let order: &[u8] = if o.uninstall {
+        &UNINSTALL_ORDER
+    } else {
+        &[1, 2]
+    };
+    for &stage in order.iter().filter(|s| selected(**s)) {
+        match (stage, o.uninstall) {
+            (1, false) => install(&home, &o)?,
+            (1, true) => uninstall(&home, o.dry_run)?,
+            _ => hooks_plan
+                .take()
+                .expect("stage 2 was planned")
+                .apply(o.dry_run)?,
+        }
+    }
+    if o.hooks && !o.dry_run {
+        hooks::trust_step(&home);
+    }
+    Ok(())
 }
 
 fn lock(home: &Path) -> Result<fs::File, String> {
@@ -168,7 +186,7 @@ fn lock(home: &Path) -> Result<fs::File, String> {
     Ok(file)
 }
 
-fn io_err(what: &str, path: &Path, e: std::io::Error) -> String {
+pub(super) fn io_err(what: &str, path: &Path, e: std::io::Error) -> String {
     format!("cannot {what} {}: {e}", path.display())
 }
 
@@ -178,7 +196,7 @@ fn sha(bytes: &[u8]) -> String {
 
 /// File bytes, `None` when absent. Anything else unreadable (a directory in
 /// the way, permissions) is an error, never a guess.
-fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match fs::read(path) {
         Ok(b) => Ok(Some(b)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -220,7 +238,7 @@ fn save_manifest(home: &Path, m: &Manifest) -> Result<(), String> {
 
 /// Same-directory temp file, fsync, rename. An existing file's mode is
 /// kept; a new one is 0644.
-fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir = dest.parent().expect("destinations are under the home");
     fs::create_dir_all(dir).map_err(|e| io_err("create", dir, e))?;
     let mode = fs::metadata(dest)
@@ -308,7 +326,7 @@ fn install(home: &Path, o: &Opts) -> Result<(), String> {
             Act::Write | Act::Replace | Act::ForceReplace if o.dry_run => {}
             Act::Write | Act::Replace | Act::ForceReplace => {
                 let step = if act == Act::ForceReplace {
-                    backup_once(&dest)
+                    backup_once(&dest, BACKUP_SUFFIX)
                 } else {
                     Ok(())
                 }
@@ -352,9 +370,9 @@ fn install(home: &Path, o: &Opts) -> Result<(), String> {
 
 /// Copy `file` to `<file>.bak-braind` unless that backup already exists: the
 /// first backup holds the user's original and is never overwritten.
-fn backup_once(file: &Path) -> Result<(), String> {
+pub(super) fn backup_once(file: &Path, suffix: &str) -> Result<(), String> {
     let mut name = file.as_os_str().to_owned();
-    name.push(BACKUP_SUFFIX);
+    name.push(suffix);
     let bak = PathBuf::from(name);
     let bytes = fs::read(file).map_err(|e| io_err("read", file, e))?;
     match fs::OpenOptions::new()
@@ -415,8 +433,6 @@ fn uninstall(home: &Path, dry_run: bool) -> Result<(), String> {
     if !dry_run {
         save_manifest(home, &manifest)?;
     }
-    println!(
-        "stage 1: uninstall complete (stage 2 hooks are not yet supported and were not touched)"
-    );
+    println!("stage 1: uninstall complete");
     Ok(())
 }

@@ -34,8 +34,10 @@ USAGE:
   braind hook <event> --harness <name> | braind hook policy
                                       harness hook entry point: always exits 0 (fail-open);
                                       `policy` prints the compiled owner-policy constants
-  braind install codex [--dry-run] [--force] | --uninstall [--stage 1] [--dry-run]
-                                      install the codex skills + agent into $CODEX_HOME (default ~/.codex)
+  braind install codex [--hooks] [--dry-run] [--force] | --uninstall [--stage 1|2] [--dry-run]
+                                      install the codex skills + agent (stage 1) and, with --hooks,
+                                      the SessionStart hook in hooks.json (stage 2) into $CODEX_HOME
+                                      (default ~/.codex)
   braind help | --version
 
 ENVIRONMENT:

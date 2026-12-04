@@ -3,6 +3,7 @@
 //! into a non-zero exit with an actionable message.
 
 pub mod codex;
+mod hooks;
 
 /// Dispatch `braind install <harness> ...`.
 pub fn run(args: &[String]) -> Result<(), String> {

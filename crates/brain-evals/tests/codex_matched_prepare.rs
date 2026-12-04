@@ -556,3 +556,172 @@ fn an_unreadable_plugin_file_never_yields_prepared_json() {
     assert!(err.contains("SKILL.md"), "{err}");
     assert!(!w.scratch().join("prepared.json").exists());
 }
+
+// 8. Plugin metadata errors (item 69) -----------------------------------------
+
+/// Flags supplying AGENTS.md and skills from outside the live home, so only
+/// the live plugin path decides the outcome. Build them BEFORE breaking the
+/// live home.
+fn external_inputs(w: &World) -> Vec<String> {
+    let agents = w.tmp.path().join("ext-AGENTS.md");
+    fs::write(&agents, AGENTS).unwrap();
+    let skills = w.tmp.path().join("ext-skills");
+    // The same tree World::new() lays down (copy_tree cannot copy a dangling link).
+    fs::create_dir_all(skills.join("alpha")).unwrap();
+    fs::create_dir_all(skills.join("beta/notes")).unwrap();
+    fs::write(skills.join("alpha/SKILL.md"), "alpha skill\n").unwrap();
+    fs::write(skills.join("beta/notes/x.md"), "x\n").unwrap();
+    symlink("no-such-target", skills.join("gone")).unwrap();
+    vec![
+        "--agents-file".into(),
+        agents.display().to_string(),
+        "--skills-dir".into(),
+        skills.display().to_string(),
+    ]
+}
+
+fn prepare_with(w: &World, extra: &[String]) -> Output {
+    let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+    w.prepare(&extra)
+}
+
+#[test]
+fn a_plugins_path_through_a_file_refuses_instead_of_an_empty_plugin_cache() {
+    let w = World::new();
+    let flags = external_inputs(&w);
+    fs::remove_dir_all(w.codex()).unwrap();
+    fs::write(w.codex(), "not a directory\n").unwrap();
+    let err = assert_refused(&prepare_with(&w, &flags));
+    assert!(err.contains(".codex/plugins"), "{err}");
+    assert!(!w.scratch().exists(), "nothing may be written");
+}
+
+#[test]
+fn an_unreadable_live_codex_home_refuses_instead_of_an_empty_plugin_cache() {
+    let w = World::new();
+    let flags = external_inputs(&w);
+    fs::set_permissions(w.codex(), fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = fs::metadata(w.codex().join("plugins"))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+    if !denied {
+        fs::set_permissions(w.codex(), fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipping: permission checks are bypassed (running as root)");
+        return;
+    }
+    let o = prepare_with(&w, &flags);
+    fs::set_permissions(w.codex(), fs::Permissions::from_mode(0o755)).unwrap();
+    let err = assert_refused(&o);
+    assert!(err.contains(".codex/plugins"), "{err}");
+    assert!(!w.scratch().exists(), "nothing may be written");
+}
+
+// 9. Copied plugin files are frozen read-only (item 69) -----------------------
+
+#[test]
+fn copied_plugin_files_are_read_only_not_just_their_directories() {
+    let w = World::new();
+    seed_live_plugins(&w);
+    let o = w.prepare(&[]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let plugins = w.scratch().join("home/.codex/plugins");
+    let mut files = 0;
+    for p in all_paths(&plugins) {
+        let md = fs::symlink_metadata(&p).unwrap();
+        if md.file_type().is_file() {
+            files += 1;
+            assert_eq!(
+                md.permissions().mode() & 0o777,
+                0o444,
+                "{} must be 0444",
+                p.display()
+            );
+            // Only root may open a 0444 file for writing.
+            if !is_root() {
+                assert!(
+                    fs::OpenOptions::new().write(true).open(&p).is_err(),
+                    "{} opened for write",
+                    p.display()
+                );
+            }
+        }
+    }
+    assert!(files > 0, "the seeded plugin file must be copied");
+}
+
+fn is_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+}
+
+#[test]
+fn a_plugins_regular_file_refuses_instead_of_an_empty_plugin_cache() {
+    let w = World::new();
+    fs::write(w.codex().join("plugins"), "not a directory\n").unwrap();
+    let err = assert_refused(&w.prepare(&[]));
+    assert!(err.contains(".codex/plugins"), "{err}");
+    assert!(!w.scratch().exists(), "nothing may be written");
+}
+
+#[test]
+fn a_dangling_plugins_symlink_refuses_instead_of_an_empty_plugin_cache() {
+    let w = World::new();
+    symlink("no-such-plugins", w.codex().join("plugins")).unwrap();
+    let err = assert_refused(&w.prepare(&[]));
+    assert!(err.contains(".codex/plugins"), "{err}");
+    assert!(!w.scratch().exists(), "nothing may be written");
+}
+
+#[test]
+fn a_plugins_symlink_to_a_real_directory_is_followed() {
+    let w = World::new();
+    let real = w.tmp.path().join("real-plugins");
+    fs::create_dir_all(real.join("cache")).unwrap();
+    fs::write(real.join("cache/SKILL.md"), "plugin skill\n").unwrap();
+    symlink(&real, w.codex().join("plugins")).unwrap();
+    let o = w.prepare(&[]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let copied = w.scratch().join("home/.codex/plugins/cache/SKILL.md");
+    assert_eq!(fs::read(copied).unwrap(), b"plugin skill\n");
+}
+
+// 10. Scratch containment survives `..` (item 69) -----------------------------
+
+fn prepare_into(w: &World, scratch: &Path) -> Output {
+    w.run(&[
+        "prepare".into(),
+        "--scratch".into(),
+        scratch.display().to_string(),
+        "--pin".into(),
+        w.pin.display().to_string(),
+    ])
+}
+
+#[test]
+fn a_scratch_reaching_the_live_codex_home_through_dotdot_refuses_with_nothing_written() {
+    let w = World::new();
+    let before = snapshot(&w.codex());
+    // `detour` does not exist, so the lexical tail still holds the `..`.
+    let sneaky = w.tmp.path().join("detour/../home/.codex/arm");
+    let err = assert_refused(&prepare_into(&w, &sneaky));
+    assert!(err.contains("live"), "{err}");
+    assert!(!w.codex().join("arm").exists(), "nothing may be written");
+    assert_eq!(snapshot(&w.codex()), before, "live home must be untouched");
+
+    // Same, with the detour existing and the `..` climbing out of live itself.
+    let inside = w.tmp.path().join("home/.codex/skills/../arm2");
+    let err = assert_refused(&prepare_into(&w, &inside));
+    assert!(err.contains("live"), "{err}");
+    assert_eq!(snapshot(&w.codex()), before);
+}
+
+#[test]
+fn a_dotdot_scratch_that_stays_outside_the_live_home_still_prepares() {
+    let w = World::new();
+    let ok = w.tmp.path().join("fresh/../outside-scratch");
+    let o = prepare_into(&w, &ok);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(w.tmp.path().join("outside-scratch/prepared.json").is_file());
+    assert!(!w.codex().join("outside-scratch").exists());
+}

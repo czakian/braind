@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::fingerprint::{aggregate, fingerprint_tree, sha256_hex, walk_followed, Kind};
+use crate::fingerprint::{
+    aggregate, diff_names, fingerprint_tree, sha256_hex, walk_followed, Kind,
+};
 use crate::pin::{self, Pin};
 use crate::tasks;
 
@@ -89,12 +91,12 @@ fn verify(args: &Args, env: &Env, matched_dir: &Path) -> Result<Plan, String> {
 
     let (config_text, extra_sha256) = assemble_config(&pin, args, env)?;
 
-    // The live plugin source is fingerprinted read-only; an absent tree is empty.
+    // The live plugin source is fingerprinted read-only; only a genuinely
+    // absent tree is empty.
     let plugins_src = env.live_codex.join("plugins");
-    let plugins_aggregate = if fs::metadata(&plugins_src).is_ok_and(|m| m.is_dir()) {
-        fingerprint_tree(&plugins_src)?.aggregate
-    } else {
-        aggregate(&Default::default())
+    let plugins_aggregate = match live_plugins_state(&plugins_src)? {
+        PluginsSource::Tree => fingerprint_tree(&plugins_src)?.aggregate,
+        PluginsSource::Absent => aggregate(&Default::default()),
     };
 
     Ok(Plan {
@@ -111,6 +113,36 @@ fn verify(args: &Args, env: &Env, matched_dir: &Path) -> Result<Plan, String> {
     })
 }
 
+enum PluginsSource {
+    Tree,
+    Absent,
+}
+
+/// Only a path that genuinely does not exist (`symlink_metadata` NotFound) is
+/// an empty plugin cache. A permission or other IO error, a path through a
+/// file, a non-directory, or a dangling link all refuse: preparing an empty
+/// cache from them would silently measure a different arm.
+fn live_plugins_state(path: &Path) -> Result<PluginsSource, String> {
+    let refuse = |why: String| {
+        format!(
+            "refusing: the live plugin path {} {why}; it is neither a readable directory nor \
+             absent, so the plugin cache cannot be frozen faithfully",
+            path.display()
+        )
+    };
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PluginsSource::Absent),
+        Err(e) => return Err(refuse(format!("cannot be inspected ({e})"))),
+        Ok(_) => {}
+    }
+    // Followed, so a link to a real directory is the directory it names.
+    match fs::metadata(path) {
+        Ok(m) if m.is_dir() => Ok(PluginsSource::Tree),
+        Ok(_) => Err(refuse("is not a directory".into())),
+        Err(e) => Err(refuse(format!("cannot be read ({e})"))),
+    }
+}
+
 /// DIR must not exist and, resolved through every existing ancestor, must lie
 /// outside the live ~/.codex (cf. run_arm.py assert_scratch_outside_live).
 fn guard_scratch(scratch: &Path, live_codex: &Path) -> Result<PathBuf, String> {
@@ -123,19 +155,23 @@ fn guard_scratch(scratch: &Path, live_codex: &Path) -> Result<PathBuf, String> {
             abs.display()
         ));
     }
-    let mut tail = Vec::new();
-    let mut ancestor = abs.as_path();
-    while fs::symlink_metadata(ancestor).is_err() {
-        let name = ancestor
-            .file_name()
-            .ok_or_else(|| format!("scratch {} has no existing ancestor", abs.display()))?;
-        tail.push(name.to_owned());
-        ancestor = ancestor.parent().ok_or("scratch has no parent")?;
+    let resolved = resolve_path(&abs)?;
+    if resolved != abs && fs::symlink_metadata(&resolved).is_ok() {
+        return Err(format!(
+            "refusing: scratch {} (resolving to {}) already exists; prepare requires a fresh \
+             scratch",
+            abs.display(),
+            resolved.display()
+        ));
     }
-    let mut resolved = fs::canonicalize(ancestor)
-        .map_err(|e| format!("cannot resolve {}: {e}", ancestor.display()))?;
-    resolved.extend(tail.iter().rev());
-    let live = fs::canonicalize(live_codex).unwrap_or_else(|_| live_codex.to_path_buf());
+    let live = resolve_path(live_codex)
+        .or_else(|_| std::path::absolute(live_codex))
+        .map_err(|e| {
+            format!(
+                "cannot resolve the live codex home {}: {e}",
+                live_codex.display()
+            )
+        })?;
     if resolved.starts_with(&live) {
         return Err(format!(
             "refusing: scratch {} is inside the live codex home {}; a measured arm must never \
@@ -145,6 +181,37 @@ fn guard_scratch(scratch: &Path, live_codex: &Path) -> Result<PathBuf, String> {
         ));
     }
     Ok(resolved)
+}
+
+/// `path` with every existing component resolved through the filesystem
+/// (symlinks followed) and the not-yet-existing tail joined on, `.` and `..`
+/// resolved LEXICALLY against the path built so far. Because `cur` is already
+/// symlink-free when a `..` pops it, the result is what the kernel would
+/// create, and a `..` can never survive into the containment check.
+fn resolve_path(path: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => cur.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(n) => {
+                cur.push(n);
+                match fs::symlink_metadata(&cur) {
+                    Ok(_) => {
+                        cur = fs::canonicalize(&cur)
+                            .map_err(|e| format!("cannot resolve {}: {e}", cur.display()))?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("cannot inspect {}: {e}", cur.display())),
+                }
+            }
+        }
+    }
+    Ok(cur)
 }
 
 /// AGENTS sha256 and the skills aggregate must equal the pin (A2). Mismatches
@@ -206,38 +273,6 @@ fn verify_pinned_sources(
             problems.join("; ")
         ))
     }
-}
-
-fn diff_names(
-    expected: &std::collections::BTreeMap<String, String>,
-    actual: &std::collections::BTreeMap<String, String>,
-) -> String {
-    let take = |v: Vec<&String>| {
-        v.into_iter()
-            .take(10)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let changed = expected
-        .iter()
-        .filter(|(k, v)| actual.get(*k).is_some_and(|a| a != *v))
-        .map(|(k, _)| k)
-        .collect();
-    let missing = expected
-        .keys()
-        .filter(|k| !actual.contains_key(*k))
-        .collect();
-    let extra = actual
-        .keys()
-        .filter(|k| !expected.contains_key(*k))
-        .collect();
-    [("changed", changed), ("missing", missing), ("extra", extra)]
-        .into_iter()
-        .filter(|(_, v): &(&str, Vec<&String>)| !v.is_empty())
-        .map(|(label, v)| format!("{label}: {}", take(v)))
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 fn toml_str(s: &str) -> String {
@@ -401,13 +436,15 @@ fn write_layout(plan: &Plan) -> Result<(), String> {
 /// freeze_plugin_skill_roots 4603-4687: genuine BEFORE T01 saw zero plugin
 /// roots and T02-T10 five because Codex populated plugins/cache during T01).
 /// The live tree is copied with links dereferenced, verified against the
-/// phase-1 fingerprint, then every directory is made read-only. An absent live
+/// phase-1 fingerprint, then every directory (0555) and
+/// regular file (0444) is made read-only. An absent live
 /// tree freezes as an empty read-only directory.
 fn freeze_plugins(plan: &Plan, dst: &Path) -> Result<(), String> {
-    if fs::metadata(&plan.plugins_src).is_ok_and(|m| m.is_dir()) {
-        copy_dereferenced(&plan.plugins_src, dst)?;
-    } else {
-        fs::create_dir(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    match live_plugins_state(&plan.plugins_src)? {
+        PluginsSource::Tree => copy_dereferenced(&plan.plugins_src, dst)?,
+        PluginsSource::Absent => {
+            fs::create_dir(dst).map_err(|e| format!("create {}: {e}", dst.display()))?
+        }
     }
     let got = fingerprint_tree(dst)?.aggregate;
     if got != plan.plugins_aggregate {
@@ -419,15 +456,36 @@ fn freeze_plugins(plan: &Plan, dst: &Path) -> Result<(), String> {
         ));
     }
     let mut dirs = vec![dst.to_path_buf()];
+    let mut files = Vec::new();
     walk_followed(dst, &mut |e| {
-        if e.kind == Kind::Dir {
-            dirs.push(e.path.clone());
+        match e.kind {
+            Kind::Dir => dirs.push(e.path.clone()),
+            Kind::File => files.push(e.path.clone()),
+            // A dangling link has no mode of its own to freeze.
+            Kind::Dangling => {}
         }
         Ok(())
     })?;
+    for f in &files {
+        set_mode(f, 0o444)?;
+    }
     // Deepest first, so a directory is frozen only after its children.
     for d in dirs.iter().rev() {
         set_mode(d, 0o555)?;
+    }
+    for f in &files {
+        if fs::metadata(f)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o222
+            != 0
+        {
+            return Err(format!(
+                "refusing: {} could not be made read-only",
+                f.display()
+            ));
+        }
     }
     for d in &dirs {
         if fs::metadata(d)

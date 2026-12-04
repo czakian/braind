@@ -202,7 +202,7 @@ fn guard_scratch(scratch: &Path, live_codex: &Path) -> Result<PathBuf, String> {
 /// resolved LEXICALLY against the path built so far. Because `cur` is already
 /// symlink-free when a `..` pops it, the result is what the kernel would
 /// create, and a `..` can never survive into the containment check.
-fn resolve_path(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn resolve_path(path: &Path) -> Result<PathBuf, String> {
     use std::path::Component;
     let mut cur = PathBuf::new();
     for c in path.components() {
@@ -531,7 +531,7 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
 /// Copy `src` to `dst` following links, so later changes to a link target
 /// cannot move the copied bytes; a dangling link is recreated as a link, so the
 /// copy fingerprints exactly like its source (sentinel rows included).
-fn copy_dereferenced(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn copy_dereferenced(src: &Path, dst: &Path) -> Result<(), String> {
     let err = |what: &str, p: &Path, e: std::io::Error| format!("{what} {}: {e}", p.display());
     fs::create_dir(dst).map_err(|e| err("create", dst, e))?;
     walk_followed(src, &mut |e| {

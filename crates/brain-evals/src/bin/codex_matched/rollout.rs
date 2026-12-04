@@ -1,0 +1,195 @@
+//! Rollout resolution and ownership (contract part 3, run_arm.py
+//! `_authored_prompts` ~2414, A5.2/A6.1/A7.3). A rollout certifies a task only
+//! when exactly one plain `.jsonl` carries its thread id, its session_meta names
+//! this thread and this task's workspace, and the ONLY user-authored text in it
+//! is the frozen prompt once the two verified harness wrappers are excluded.
+//! Anything else is `unmapped` (fail-safe).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+/// Names the frozen scanner (probe.py `scan_codex`) reads.
+fn scanner_accepted(name: &str) -> bool {
+    name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")
+}
+
+fn collect(dir: &Path, thread_id: &str, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let list = |e: std::io::Error| format!("cannot list {}: {e}", dir.display());
+    for entry in fs::read_dir(dir).map_err(list)? {
+        let entry = entry.map_err(list)?;
+        let path = entry.path();
+        if entry.file_type().map_err(list)?.is_dir() {
+            collect(&path, thread_id, out)?;
+        } else if let Some(name) = entry.file_name().to_str() {
+            if scanner_accepted(name) && name.contains(thread_id) {
+                out.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every scanner-accepted file naming the thread under sessions/ and
+/// archived_sessions/ (A9.4); an absent tree is empty, an unlistable one fatal.
+pub fn candidates(codex_home: &Path, thread_id: &str) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    if thread_id.is_empty() {
+        return Ok(out);
+    }
+    for sub in ["sessions", "archived_sessions"] {
+        let root = codex_home.join(sub);
+        match fs::symlink_metadata(&root) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("cannot inspect {}: {e}", root.display())),
+            Ok(_) => collect(&root, thread_id, &mut out)?,
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The single plain rollout of a thread, or the reason there is none.
+pub fn unique_plain(codex_home: &Path, thread_id: Option<&str>) -> Result<PathBuf, String> {
+    let thread_id = thread_id.ok_or("no thread.started event")?;
+    let mut found = candidates(codex_home, thread_id)?;
+    match found.len() {
+        0 => Err("no rollout for the thread".into()),
+        1 if found[0].to_string_lossy().ends_with(".jsonl") => Ok(found.remove(0)),
+        1 => Err("the only rollout is a compressed .zst".into()),
+        n => Err(format!("{n} rollouts claim the thread")),
+    }
+}
+
+fn same_dir(cwd: &str, repo: &Path) -> bool {
+    Path::new(cwd) == repo
+        || matches!((fs::canonicalize(cwd), fs::canonicalize(repo)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// `# AGENTS.md instructions` whose `<INSTRUCTIONS>` body is the scratch AGENTS.md.
+fn is_agents_wrapper(text: &str, agents: &str) -> bool {
+    const OPEN: &str = "<INSTRUCTIONS>";
+    const CLOSE: &str = "</INSTRUCTIONS>";
+    let t = text.trim();
+    let (Some(open), Some(close)) = (t.find(OPEN), t.rfind(CLOSE)) else {
+        return false;
+    };
+    t.starts_with("# AGENTS.md instructions")
+        && open + OPEN.len() <= close
+        && t[close + CLOSE.len()..].trim().is_empty()
+        && t[open + OPEN.len()..close].trim() == agents.trim()
+}
+
+fn is_environment_wrapper(text: &str) -> bool {
+    let t = text.trim();
+    t.starts_with("<environment_context>") && t.ends_with("</environment_context>")
+}
+
+/// Does `path` certify the task whose workspace is `repo` and prompt `prompt`?
+pub fn check_ownership(
+    path: &Path,
+    thread_id: &str,
+    repo: &Path,
+    prompt: &str,
+    agents: &str,
+) -> Result<(), String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("cannot read rollout {}: {e}", path.display()))?;
+    let mut metas = 0;
+    let mut authored: Vec<String> = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let v: Value = serde_json::from_str(line).map_err(|_| "unparsable rollout line")?;
+        let p = &v["payload"];
+        match v["type"].as_str() {
+            Some("session_meta") => {
+                metas += 1;
+                if p["id"].as_str() != Some(thread_id) {
+                    return Err("session_meta id is not the thread".into());
+                }
+                if !p["cwd"].as_str().is_some_and(|c| same_dir(c, repo)) {
+                    return Err(format!("session_meta cwd is not {}", repo.display()));
+                }
+            }
+            Some("response_item") if p["type"] == "message" && p["role"] == "user" => {
+                for item in p["content"].as_array().into_iter().flatten() {
+                    let Some(t) = item["text"]
+                        .as_str()
+                        .filter(|_| item["type"] == "input_text")
+                    else {
+                        continue;
+                    };
+                    if !is_agents_wrapper(t, agents) && !is_environment_wrapper(t) {
+                        authored.push(t.trim().to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if metas == 0 {
+        return Err("no session_meta".into());
+    }
+    if authored != [prompt.trim()] {
+        return Err(format!(
+            "user-authored text is not exactly the frozen prompt ({} item(s))",
+            authored.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Full resolution: the unique plain rollout, owned by this task.
+pub fn resolve(
+    codex_home: &Path,
+    thread_id: Option<&str>,
+    repo: &Path,
+    prompt: &str,
+    agents: &str,
+) -> Result<PathBuf, String> {
+    let path = unique_plain(codex_home, thread_id)?;
+    check_ownership(&path, thread_id.unwrap_or_default(), repo, prompt, agents)?;
+    Ok(path)
+}
+
+/// GOLDEN OWNERSHIP CHECK: the same code over the ten parked BEFORE rollouts
+/// (thread ids from its results.json, cwd root from its recorded scratch, its
+/// own AGENTS.md) must map 10/10. Returns the mapped count.
+pub fn golden(parked: &Path, matched_dir: &Path) -> Result<usize, String> {
+    let read =
+        |p: &Path| fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()));
+    let results: Value = serde_json::from_str(&read(&parked.join("results.json"))?)
+        .map_err(|e| format!("parked results.json: {e}"))?;
+    let root = PathBuf::from(
+        results["scratch"]
+            .as_str()
+            .ok_or("parked results.json has no scratch")?,
+    );
+    let home = parked.join("home/.codex");
+    let agents = read(&home.join("AGENTS.md"))?;
+    let (mut mapped, mut bad) = (0, Vec::new());
+    for row in results["tasks"]
+        .as_array()
+        .ok_or("parked results.json has no tasks")?
+    {
+        let name = format!(
+            "{}-{}",
+            row["id"].as_str().unwrap_or("?"),
+            row["slug"].as_str().unwrap_or("?")
+        );
+        let prompt = read(&matched_dir.join("tasks").join(&name).join("prompt.txt"))?;
+        let repo = root.join("repos").join(&name);
+        match resolve(&home, row["thread_id"].as_str(), &repo, &prompt, &agents) {
+            Ok(_) => mapped += 1,
+            Err(why) => bad.push(format!("{name}: {why}")),
+        }
+    }
+    if bad.is_empty() && mapped == 10 {
+        Ok(mapped)
+    } else {
+        Err(format!(
+            "golden ownership mapped {mapped}/10: {}",
+            bad.join("; ")
+        ))
+    }
+}

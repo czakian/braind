@@ -19,6 +19,8 @@
 #            capture and verify exit non-zero. Restore does NOT apply these:
 #            re-registration is the harness CLI's own step, and the
 #            printed note says so loudly. Nothing is silently skipped.
+#   query-failed — the registration query failed at capture. verify fails,
+#            and restore REFUSES the whole set before writing any path.
 #
 # Sources (override any of them to rehearse against scratch copies —
 # scripts/test_t5_backup.sh does exactly that):
@@ -158,6 +160,12 @@ restore() {
   local dest="$1" manifest="$1/manifest.tsv"
   [ "${T5_RESTORE_OK:-}" = 1 ] || die "restore writes live paths; set T5_RESTORE_OK=1 to confirm (override the T5_* sources to rehearse on scratch)"
   [ -f "$manifest" ] || die "no manifest at $manifest"
+  # Refuse a set without a registration snapshot BEFORE writing any path:
+  # applying only the file rows would leave a partially rolled-back install
+  # that looks finished.
+  local failed
+  failed="$(awk -F'\t' '$1=="query-failed"{printf "%s ", $2}' "$manifest")"
+  [ -z "$failed" ] || die "$dest is NOT a usable backup set: the registration query failed at capture ($failed) so no registration snapshot exists; nothing was restored. Fix the harness CLI and capture a fresh set"
   local kind label src name sum m rest
   while IFS=$'\t' read -r kind label src name sum m rest; do
     case "$kind" in
@@ -179,8 +187,9 @@ restore() {
           elif [ -e "$src" ]; then rm -f "$src"; echo "  removed  $label ($src was absent at capture)"; fi ;;
           *) echo "  noted    $label (was: $src)" ;;
         esac ;;
-      query|query-failed)
+      query)
         echo "  NOT APPLIED $label: registration evidence only (query/$name). Re-register with the harness CLI; the captured output is the target state." ;;
+      query-failed) die "query-failed row for $label reached the apply loop (pre-scan bug)" ;;
       *) die "unknown manifest row kind: $kind" ;;
     esac
   done <"$manifest"

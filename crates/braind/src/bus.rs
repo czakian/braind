@@ -1237,6 +1237,11 @@ struct BusSessionDelivery {
     // it still resyncs the pull and still blocks the ack. Volatile
     // like `recovery`: a restarted daemon surfaces the notice again.
     told: BTreeMap<BrainName, (String, i64)>,
+    // The delivery scope (see `eligibility_scope`) `told` and
+    // `recovery` were recorded under. Eligibility is scope-relative:
+    // an archived event a resync covered under one subscription set
+    // may become owed under another, so any scope change clears both.
+    scope: String,
 }
 
 impl BusSessionRegistry {
@@ -1262,12 +1267,29 @@ impl BusSessionRegistry {
                 superseded: HashSet::new(),
                 recovery: None,
                 told: BTreeMap::new(),
+                scope: String::new(),
             });
         if entry.agent_key != agent_key {
             entry.agent_key = agent_key.to_string();
             entry.sent = SentIds::new(session_id, agent_key);
         }
         f(entry)
+    }
+
+    /// Pin the session's resync memory (`told`, `recovery`) to the
+    /// delivery `scope` it is read or written under: a changed scope
+    /// (subscriptions, attachments, agent identity) forgets both, so
+    /// an archived event newly eligible under the new scope is
+    /// surfaced by a fresh notice, never suppressed by the old
+    /// floor. Worst case one extra, loud notice.
+    fn align_scope(&self, session_id: &str, agent_key: &str, scope: &str) {
+        self.with(session_id, agent_key, |d| {
+            if d.scope != scope {
+                d.scope = scope.to_string();
+                d.told.clear();
+                d.recovery = None;
+            }
+        });
     }
 
     fn recovery(&self, session_id: &str, agent_key: &str) -> Option<Cursor> {
@@ -1431,6 +1453,24 @@ impl BusSessionRegistry {
 /// agent_id, or — for a legacy unregistered session, whose cursor
 /// still advances per session — a namespaced session key that can
 /// never collide with a daemon-assigned agent_id.
+/// Everything that decides which events a session is OWED: its
+/// subscription set, its attachments (the addressed routes), and the
+/// identity `addressed_to` matches. A fingerprint, compared for
+/// equality only.
+fn eligibility_scope(session: &Session) -> String {
+    let mut subs = session.subscriptions.clone();
+    subs.sort();
+    let attachments: Vec<String> = session
+        .attachments
+        .iter()
+        .map(|a| format!("{:?}", a.spec))
+        .collect();
+    format!(
+        "{subs:?}|{attachments:?}|{:?}|{:?}",
+        session.agent_id, session.persona
+    )
+}
+
 fn agent_key(session_id: &str, session: &Session) -> String {
     session
         .agent_id
@@ -1790,7 +1830,15 @@ impl AppState {
     /// with every source this session was told an archive resync
     /// for lifted to its recovery position (only ever UP; an
     /// unaffected source is never touched).
-    fn recovery_base(&self, session_id: &str, key: &str, stored: &Cursor) -> Cursor {
+    fn recovery_base(
+        &self,
+        session_id: &str,
+        key: &str,
+        session: &Session,
+        stored: &Cursor,
+    ) -> Cursor {
+        self.bus_sessions()
+            .align_scope(session_id, key, &eligibility_scope(session));
         let Some(told) = self.bus_sessions().recovery(session_id, key) else {
             return stored.clone();
         };
@@ -1862,6 +1910,8 @@ impl AppState {
         addressed: bool,
     ) -> impl Fn(&SourcedEvent) -> bool + 'a {
         let key = agent_key(session_id, session);
+        self.bus_sessions()
+            .align_scope(session_id, &key, &eligibility_scope(session));
         let incarnation = brain.partition.bus().source_incarnation().ok();
         let told = self.bus_sessions().told_through(
             session_id,
@@ -1955,6 +2005,8 @@ impl AppState {
             // The notice IS the surfacing: from here the session is
             // told through each gap's floor (see `owed_events`).
             let key = agent_key(session_id, session);
+            self.bus_sessions()
+                .align_scope(session_id, &key, &eligibility_scope(session));
             for (_, gap) in &gaps {
                 self.bus_sessions().note_told(
                     session_id,
@@ -2000,6 +2052,8 @@ impl AppState {
             // next pull, so the refusal is never the same twice.
             Err(BusError::ResyncRequired { reason, cursor }) => {
                 if let Ok(surfaced) = Cursor::decode(cursor.as_bytes()) {
+                    self.bus_sessions()
+                        .align_scope(session_id, &key, &eligibility_scope(&session));
                     self.bus_sessions()
                         .note_recovery(session_id, &key, &surfaced);
                 }
@@ -2081,7 +2135,7 @@ impl AppState {
         // An archive resync this session was already told about
         // (and whose recovery positions it now pulls from) moves
         // the REPLAY base only; the checkpoint stays put.
-        let base = self.recovery_base(session_id, &key, &stored);
+        let base = self.recovery_base(session_id, &key, session, &stored);
         let events =
             self.collect_unacked(session_id, session, &scanned, &base, &stored, &subs, true)?;
         let by_source: HashMap<&BrainName, &ScannedBrain> =

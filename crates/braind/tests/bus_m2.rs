@@ -1133,3 +1133,50 @@ async fn item69_ack_refuses_to_cross_an_eligible_archived_event_until_resync() {
     let after = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
     assert!(inbox_items(&after).is_empty(), "{after}");
 }
+
+/// Eligibility is scope-relative: a resync notice covers an archived
+/// event only under the subscriptions the session had WHEN it was
+/// told. A session subscribed to tag X is told about archived X
+/// events; once it also subscribes to Y, an archived Y event becomes
+/// owed and must NOT be suppressed by the old told-through floor
+/// (nor jumped by the old recovery position): the ack refuses to
+/// cross it and the next pull surfaces a notice that names it.
+#[tokio::test]
+async fn item69_subscription_change_resets_told_archive_floor() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-pub", &["room"], &["room"], None).await;
+    register(&st, "sess-a", &["room"], &["topic/x"], None).await;
+    let ex = publish_chat(&st, "sess-pub", "archived x", json!(["topic/x"])).await;
+    let ey = publish_chat(&st, "sess-pub", "archived y", json!(["topic/y"])).await;
+    let z = publish_chat(&st, "sess-pub", "live x", json!(["topic/x"])).await;
+    archive_room_but(&st, 1).await;
+
+    // Tag X only: told about the archived X event (Y is not owed).
+    let notice = dispatch_err(&st, "sess-a", "bus", json!({ "op": "inbox" })).await;
+    assert!(notice.contains(&ex), "{notice}");
+    assert!(!notice.contains(&ey), "Y is not owed yet: {notice}");
+    let page = dispatch(&st, "sess-a", "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(inbox_ids(&page), vec![z.as_str()], "{page}");
+
+    // The session now subscribes to Y as well: the archived Y event
+    // is newly owed. Crossing it silently at ack is refused...
+    register(&st, "sess-a", &["room"], &["topic/x", "topic/y"], None).await;
+    let err = dispatch_err(
+        &st,
+        "sess-a",
+        "bus",
+        json!({ "op": "ack", "event_ids": [z.clone()] }),
+    )
+    .await;
+    assert!(err.contains("non-contiguous"), "{err}");
+    // ...and the next pull surfaces a notice covering it.
+    let notice = dispatch_err(&st, "sess-a", "bus", json!({ "op": "inbox" })).await;
+    assert!(notice.contains(&ey), "notice covers the Y event: {notice}");
+    // Once told, the delivered event acks across it and the inbox drains.
+    let page = dispatch(&st, "sess-a", "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(inbox_ids(&page), vec![z.as_str()], "{page}");
+    ack_page(&st, "sess-a", &page).await;
+    let after = dispatch(&st, "sess-a", "bus", json!({ "op": "inbox" })).await;
+    assert!(inbox_items(&after).is_empty(), "{after}");
+}

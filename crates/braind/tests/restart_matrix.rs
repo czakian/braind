@@ -1202,4 +1202,91 @@ mod grpc_tests {
         assert_a_cleared(&mut a3, &f.daemon, &ids_a, &cwd);
         a3.kill(&mut f.stub);
     }
+
+    // ── plan/braind-next item 65 (transport review 472f) ─────────────
+
+    /// B established, killed, and expired past the small TTL while
+    /// the daemon is down (cell 4's backdating), daemon back up.
+    async fn expired_b(f: &mut Fixture) -> Ids {
+        let home = f.home.clone();
+        let cwd = f.cwd.clone();
+        let (mut b, agent) = establish_one(&mut f.stub, &B, &cwd);
+        let ids = resolve_and_seed(&f.daemon, &B, agent);
+        b.kill(&mut f.stub);
+        f.daemon.stop().await;
+        let old = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        {
+            let conn = rusqlite::Connection::open(home.join("registry.sqlite")).unwrap();
+            for sql in [
+                "UPDATE session_state SET updated_at = ?1 WHERE session_id = ?2",
+                "UPDATE agents SET last_heartbeat_at = ?1 WHERE session_id = ?2",
+            ] {
+                assert_eq!(
+                    conn.execute(sql, rusqlite::params![old, ids.session])
+                        .unwrap(),
+                    1,
+                    "{sql}"
+                );
+            }
+        }
+        f.daemon.start_again(&home).await;
+        assert_eq!(
+            f.daemon.state().restore_status(&ids.session).unwrap(),
+            RestoreStatus::Expired,
+            "precondition: B expired past the small TTL"
+        );
+        ids
+    }
+
+    fn assert_loud_expiry(c: &ChildProc, ids: &Ids, what: &str) {
+        let err = c.stderr();
+        assert!(
+            err.contains("expired") && err.contains("re-attach required"),
+            "{what}: a resumed expired session must be loud on stderr: {err:?}"
+        );
+        assert!(
+            err.contains(&ids.session),
+            "{what}: names the session: {err:?}"
+        );
+    }
+
+    // F7: a resumed `connect` session whose scope expired says so
+    // BEFORE a bare scope-dependent first call is served.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_resume_of_expired_session_is_loud_before_a_bare_think() {
+        let mut f = fixture(3600).await;
+        let ids = expired_b(&mut f).await;
+        let mut b2 = f.stub.connect(&B);
+        let mut lines = init_lines();
+        lines.push(call(2, "think", json!({ "query": "anything at all" })));
+        let replies = b2.exchange(&lines);
+        assert_eq!(replies.len(), 2, "init + think: {replies:?}");
+        assert_loud_expiry(&b2, &ids, "bare think");
+        b2.kill(&mut f.stub);
+    }
+
+    // F7: the same for a first-call NO-AGENT attach, which would
+    // otherwise rebuild fresh scope over the expired one; its reply
+    // keeps the legacy `{attached, write}` shape.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_resume_of_expired_session_is_loud_before_a_no_agent_attach() {
+        let mut f = fixture(3600).await;
+        let ids = expired_b(&mut f).await;
+        let mut b2 = f.stub.connect(&B);
+        let mut lines = init_lines();
+        lines.push(call(2, "attach", json!({ "brains": [B.brain] })));
+        let replies = b2.exchange(&lines);
+        let (ack, err) = tool_body(&replies[1]);
+        assert!(!err, "no-agent attach: {ack}");
+        let mut keys: Vec<&str> = ack
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["attached", "write"], "legacy shape preserved: {ack}");
+        assert_loud_expiry(&b2, &ids, "no-agent attach");
+        b2.kill(&mut f.stub);
+    }
 }

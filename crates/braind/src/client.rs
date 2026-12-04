@@ -33,6 +33,9 @@ pub struct McpClient {
     /// Loud expired-rebuild lines already printed to stderr (T4b),
     /// kept so callers and tests can observe the signal.
     expired_notices: Vec<String>,
+    /// A resumed session's restore status has been sampled (item 65
+    /// F7): taken once, before the first scope-dependent call.
+    restore_sampled: bool,
 }
 
 /// The loud expired-rebuild line for an attach ack (T4b, item 31):
@@ -313,6 +316,7 @@ impl McpClient {
             claim: None,
             pending_persist: None,
             expired_notices: Vec::new(),
+            restore_sampled: false,
         })
     }
 
@@ -397,6 +401,56 @@ impl McpClient {
             eprintln!("braind connect: {notice}");
             self.expired_notices.push(notice);
         }
+    }
+
+    /// Item 65 F7: a RESUMED session's restore status, sampled before
+    /// the first scope-dependent call is forwarded. Without it a
+    /// bare `think` silently reads an empty scope, and a no-agent
+    /// attach silently rebuilds fresh scope over the expired one — the
+    /// only other place `expired` surfaces is an agent attach's ack.
+    /// The sample is the read-only `discover {agents:true}` (it
+    /// registers nothing and writes no scope, so an expired session
+    /// is still expired when the real call lands). A first call that
+    /// is itself an agent attach reports the status in its own ack
+    /// and needs no sample. An unreadable sample is unknown state and
+    /// refuses the call rather than guessing "live".
+    async fn sample_restore_status(&mut self, msg: &Value) -> Result<(), String> {
+        let call = msg.get("method").and_then(|m| m.as_str()) == Some("tools/call");
+        if !self.resumed || self.restore_sampled || !call {
+            return Ok(());
+        }
+        let agent_attach = msg.pointer("/params/name").and_then(|n| n.as_str()) == Some("attach")
+            && msg.pointer("/params/arguments/agent").is_some();
+        if !agent_attach {
+            let probe = json!({
+                "jsonrpc": "2.0", "id": 0, "method": "tools/call",
+                "params": { "name": "discover", "arguments": { "agents": true } }
+            });
+            let resp = self.post(&probe).await?;
+            if resp.status != 200 {
+                return Err(format!(
+                    "restore status unavailable (HTTP {}): {}",
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body)
+                ));
+            }
+            let reply: Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+            let body: Value = reply["result"]["content"][0]["text"]
+                .as_str()
+                .and_then(|t| serde_json::from_str(t).ok())
+                .unwrap_or(Value::Null);
+            let Some(restored) = body.pointer("/session/restored").and_then(|v| v.as_str()) else {
+                return Err(format!("restore status unavailable: {reply}"));
+            };
+            let ack = json!({ "agent": { "restored": restored } });
+            let session = self.session.clone().unwrap_or_default();
+            if let Some(notice) = expired_rebuild_notice(&session, &ack) {
+                eprintln!("braind connect: {notice}");
+                self.expired_notices.push(notice);
+            }
+        }
+        self.restore_sampled = true;
+        Ok(())
     }
 
     /// Retry the pending relaunch-mapping write, if any. Called
@@ -511,6 +565,7 @@ impl McpClient {
         // An unpersisted fresh mapping blocks all work until the
         // store write lands (retried here, before anything is sent).
         self.ensure_persisted()?;
+        self.sample_restore_status(msg).await?;
         let resp = self.post(msg).await?;
         match resp.status {
             200 => {}
@@ -768,6 +823,7 @@ mod tests {
             claim: Some(claim),
             pending_persist: None,
             expired_notices: Vec::new(),
+            restore_sampled: false,
         };
         // Sabotage the atomic-write tmp path: initialize must fail
         // loudly, and no later work is accepted while unpersisted.

@@ -13,7 +13,7 @@ pub(super) fn tools() -> Vec<Tool> {
         tool!("detach", "Unbind names or prefixes from this session.", DetachArgs, detach),
         tool!(
             "discover",
-            "The catalog: every partition with manifest detail. With query (or cwd context) partitions are ranked semantically by name + description; attach:<threshold> attaches those scoring at or above it, plus skills/ always (confirm with the user first). rescan rebuilds the catalog from disk. agents:true adds the agent roster with derived presence (present = not ended and heartbeat younger than the session TTL).",
+            "The catalog: every partition with manifest detail. With query (or cwd context) partitions are ranked semantically by name + description; attach:<threshold> attaches those scoring at or above it, plus skills/ always (confirm with the user first). rescan rebuilds the catalog from disk. agents:true adds the agent roster with derived presence (present = not ended and heartbeat younger than the session TTL) and this session's restore status (session.restored: fresh | live | expired).",
             DiscoverArgs,
             discover
         ),
@@ -447,11 +447,7 @@ fn agent_json(session: &Session, session_id: &str, restored: crate::state::Resto
         "persona": session.persona,
         "parent_agent_id": session.parent_agent_id,
         "subscriptions": session.subscriptions,
-        "restored": match restored {
-            RestoreStatus::Live => "live",
-            RestoreStatus::Expired => "expired",
-            RestoreStatus::NeverSeen => "fresh",
-        },
+        "restored": restored_label(restored),
     });
     if restored == RestoreStatus::Expired {
         agent["notice"] = json!(format!(
@@ -460,6 +456,17 @@ fn agent_json(session: &Session, session_id: &str, restored: crate::state::Resto
         ));
     }
     agent
+}
+
+/// The wire spelling of a restore status (the attach ack's
+/// `agent.restored`, and discover's `session.restored`).
+fn restored_label(restored: crate::state::RestoreStatus) -> &'static str {
+    use crate::state::RestoreStatus;
+    match restored {
+        RestoreStatus::Live => "live",
+        RestoreStatus::Expired => "expired",
+        RestoreStatus::NeverSeen => "fresh",
+    }
 }
 
 /// One roster entry for discover {agents:true} (R3): labels, derived
@@ -700,6 +707,14 @@ pub async fn discover(state: &AppState, session_id: &str, args: Value) -> Result
         let roster = state.roster_at(chrono::Utc::now())?;
         out["agents"] = Value::Array(roster.iter().map(roster_json).collect());
         out["session_ttl_secs"] = json!(state.config.daemon.session_ttl_secs);
+        // The CALLING session's restore status — a read-only sample
+        // (no registration, no scope write, so an expired session
+        // stays expired) that a resuming client takes BEFORE its first
+        // scope-dependent call (item 65 F7).
+        out["session"] = json!({
+            "id": session_id,
+            "restored": restored_label(state.restore_status(session_id)?),
+        });
     }
     if context.is_some() {
         out["ranked_by"] = json!(

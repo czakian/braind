@@ -1967,7 +1967,11 @@ impl EventSource for AppState {
         prefixes: &[String],
         cursor: Option<&OpaqueCursor>,
     ) -> Result<BusEventReceiver, BusError> {
-        let session = self.session(session_id);
+        // A snapshot, not `session()`: the stream pump re-subscribes
+        // on a ~50 ms poll, and a read-touch would commit session
+        // state plus a heartbeat row per poll (item 65 F9). Liveness
+        // refreshes on real requests or the pump's paced heartbeat.
+        let session = self.session_snapshot(session_id);
         let key = agent_key(session_id, &session);
         let stored = stored_cursor(&session)?;
         let base = match cursor {

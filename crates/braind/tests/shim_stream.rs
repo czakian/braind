@@ -67,7 +67,21 @@ async fn publish(
     body: &str,
     tags: &[&str],
 ) -> String {
-    let b = state.brain(&BrainName::parse(A).unwrap()).await.unwrap();
+    publish_in(state, A, n, class, body, tags).await
+}
+
+async fn publish_in(
+    state: &AppState,
+    space: &str,
+    n: u128,
+    class: brain_store::EventClass,
+    body: &str,
+    tags: &[&str],
+) -> String {
+    let b = state
+        .brain(&BrainName::parse(space).unwrap())
+        .await
+        .unwrap();
     let mut ev = brain_store::NewEvent::new(eid(n), class, body.to_string());
     ev.agent_id = Some("writer-agent".into());
     ev.tags = tags.iter().map(|t| t.to_string()).collect();
@@ -491,4 +505,384 @@ async fn terminal_envelope_carries_agent_id_and_digest() {
         .unwrap();
     let (_bytes, terminal) = collect(resp.into_inner()).await.unwrap();
     assert!(terminal.agent_id.is_empty() && terminal.digest.is_empty());
+}
+
+// ── plan/braind-next item 65 (transport review 472f) ─────────────────────
+
+const B: &str = "space/b";
+
+/// The full `agent` labels object a labelled attach carries — the
+/// same labels `labels()` launches with, plus a subscription set.
+fn agent_labels(subscriptions: &[&str]) -> Value {
+    json!({
+        "harness": "muse-test",
+        "model": "test-model",
+        "harness_session": "hs-shim-stream",
+        "cwd": "/repo/shim-stream-test",
+        "subscriptions": subscriptions,
+    })
+}
+
+fn durable_subscriptions(state: &AppState) -> Vec<String> {
+    state
+        .registry
+        .restore(SID)
+        .unwrap()
+        .and_then(|r| r.state)
+        .map(|s| s.subscriptions)
+        .unwrap_or_default()
+}
+
+fn buffered_ids(client: &ShimClient) -> Vec<String> {
+    client
+        .buffered_events()
+        .iter()
+        .filter(|e| e.class != braind::bus::EventClass::PresenceDelta)
+        .map(|e| e.event_id.clone())
+        .collect()
+}
+
+async fn wait_buffered(client: &ShimClient, id: &str) {
+    for _ in 0..200 {
+        if buffered_ids(client).iter().any(|b| b == id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("event {id} never reached the stream buffer");
+}
+
+// F4: a refused bus acknowledgement is refused EVERYWHERE — the MCP
+// reply, the durable checkpoint, the local stream buffer and the
+// daemon inbox — because the bus verb's result is the one authority
+// (no second, independent forwarded Ack frame, no early buffer drop).
+#[tokio::test]
+async fn refused_bus_ack_leaves_checkpoint_buffer_and_replay_untouched() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let (state, addr) = daemon(home.path()).await;
+    create(&state, A).await;
+    let e1 = publish(&state, 701, StoreClass::Chat, "first", &[]).await;
+    let e2 = publish(&state, 702, StoreClass::Chat, "second", &[]).await;
+    let mut client = shim_for(addr, &[A]);
+    attach_space(&mut client).await;
+    probe_until_digest(&mut client, &e2).await;
+    wait_buffered(&client, &e1).await;
+    wait_buffered(&client, &e2).await;
+
+    // Gap: e2 before e1 — the daemon refuses the ack.
+    let reply = call_one(
+        &mut client,
+        60,
+        "bus",
+        json!({ "op": "ack", "event_ids": [e2] }),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], true, "refused ack: {reply}");
+    // Give any (wrongly) forwarded stream frame time to act.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        durable_cursor(&state).is_none(),
+        "a refused ack advanced no checkpoint"
+    );
+    assert_eq!(
+        buffered_ids(&client),
+        [e1.clone(), e2.clone()],
+        "a refused ack settles nothing locally"
+    );
+    let next = probe_until_digest(&mut client, &e2).await;
+    let digest = content1(&next).unwrap();
+    assert!(digest.contains(&e1) && digest.contains(&e2), "{digest}");
+    assert!(
+        !digest.contains("stream error") && !digest.contains("frame refused"),
+        "no second refusal surfaced from a forwarded frame: {digest}"
+    );
+
+    // The lawful ack of e1 then moves the checkpoint and settles
+    // e1 locally only after the verb confirmed it.
+    let ok = call_one(
+        &mut client,
+        61,
+        "bus",
+        json!({ "op": "ack", "event_ids": [e1] }),
+    )
+    .await;
+    assert_eq!(ok["result"]["isError"], false, "lawful ack: {ok}");
+    assert!(durable_cursor(&state).is_some(), "checkpoint advanced");
+    assert!(
+        !buffered_ids(&client).contains(&e1),
+        "confirmed ack settled the local buffer"
+    );
+}
+
+fn durable_cursor(state: &AppState) -> Option<Vec<u8>> {
+    state
+        .registry
+        .restore(SID)
+        .unwrap()
+        .and_then(|r| r.state)
+        .and_then(|s| s.cursor_blob)
+}
+
+// F5: an attach REPLACES the subscription set — A to B to empty —
+// and the open stream follows the committed set; a relaunch carrying
+// startup defaults must not clobber a durable change.
+#[tokio::test]
+async fn attach_subscription_replacement_governs_the_open_stream_and_relaunch() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let (state, addr) = daemon(home.path()).await;
+    create(&state, A).await;
+    create(&state, B).await;
+    let mut client = shim_for(addr, &[A]);
+    attach_space(&mut client).await;
+    assert_eq!(durable_subscriptions(&state), [A], "launch defaults apply");
+
+    // A -> B.
+    let reply = call_one(
+        &mut client,
+        2,
+        "attach",
+        json!({ "agent": agent_labels(&[B]) }),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        durable_subscriptions(&state),
+        [B],
+        "the stream never re-adds the removed A"
+    );
+    let a1 = publish(&state, 801, StoreClass::Blocker, "a after replacement", &[]).await;
+    let b1 = publish_in(
+        &state,
+        B,
+        802,
+        StoreClass::Blocker,
+        "b after replacement",
+        &[],
+    )
+    .await;
+    wait_buffered(&client, &b1).await;
+    assert!(
+        !buffered_ids(&client).contains(&a1),
+        "A no longer streams: {:?}",
+        buffered_ids(&client)
+    );
+
+    // B -> empty.
+    let reply = call_one(
+        &mut client,
+        3,
+        "attach",
+        json!({ "agent": agent_labels(&[]) }),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(durable_subscriptions(&state).is_empty());
+    let b2 = publish_in(&state, B, 803, StoreClass::Blocker, "b after clear", &[]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !buffered_ids(&client).contains(&b2),
+        "an empty replacement streams nothing: {:?}",
+        buffered_ids(&client)
+    );
+
+    // Relaunch with startup defaults [A] over a durable [B].
+    let reply = call_one(
+        &mut client,
+        4,
+        "attach",
+        json!({ "agent": agent_labels(&[B]) }),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    drop(client);
+    let mut relaunched = shim_for(addr, &[A]);
+    let reply = probe(&mut relaunched, 5).await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        durable_subscriptions(&state),
+        [B],
+        "startup defaults never overwrite the restored set"
+    );
+    let a2 = publish(&state, 804, StoreClass::Blocker, "a after relaunch", &[]).await;
+    let b3 = publish_in(&state, B, 805, StoreClass::Blocker, "b after relaunch", &[]).await;
+    wait_buffered(&relaunched, &b3).await;
+    assert!(!buffered_ids(&relaunched).contains(&a2));
+}
+
+// F11: a locally synthesized unknown-tool refusal carries the same
+// pending-event digest as the HTTP edge's refusal of the same call.
+#[tokio::test]
+async fn unknown_tool_refusal_digest_matches_the_http_edge() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let (state, addr) = daemon(home.path()).await;
+    create(&state, A).await;
+    // The HTTP edge over the same daemon state.
+    let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http.local_addr().unwrap().port();
+    let http_state = state.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(http, braind::mcp::router(http_state, "tok".into())).await;
+    });
+    std::fs::write(home.path().join("token"), "tok\n").unwrap();
+    let mut config = test_config();
+    config.daemon.bind = "127.0.0.1".into();
+    config.daemon.port = http_port;
+    let mut edge = braind::client::McpClient::for_home(home.path(), &config).unwrap();
+    edge.resume_session(SID.to_string());
+
+    let mut client = shim_for(addr, &[A]);
+    attach_space(&mut client).await;
+    let blocker = publish(&state, 901, StoreClass::Blocker, "needs an answer", &[]).await;
+    probe_until_digest(&mut client, &blocker).await;
+
+    let msg = |id: u64| {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": "wat", "arguments": {} } })
+    };
+    let over_http = edge.forward(&msg(77)).await.unwrap().expect("http reply");
+    assert!(
+        content1(&over_http).is_some_and(|d| d.contains(&blocker)),
+        "HTTP refusal carries the pending digest: {over_http}"
+    );
+    // The shim's digest is its stream buffer's: eventually the same
+    // inbox the daemon renders for HTTP (the poll absorbs the lag).
+    let mut over_shim = call_one(&mut client, 77, "wat", json!({})).await;
+    for _ in 0..200 {
+        if over_shim == over_http {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        over_shim = call_one(&mut client, 77, "wat", json!({})).await;
+    }
+    assert_eq!(
+        over_shim, over_http,
+        "the unknown-tool refusal is identical on both edges"
+    );
+}
+
+/// A severable TCP proxy in front of the daemon's gRPC listener:
+/// `sever` drops every live connection (what a daemon bounce does to
+/// a held stream) while the daemon state — and the proxy listener —
+/// stay up, so the shim's stream must reconnect and re-Register.
+struct Proxy {
+    addr: std::net::SocketAddr,
+    kill: tokio::sync::watch::Sender<u64>,
+}
+
+impl Proxy {
+    async fn start(target: std::net::SocketAddr) -> Proxy {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (kill, kill_rx) = tokio::sync::watch::channel(0u64);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut inbound, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut kill_rx = kill_rx.clone();
+                // A connection accepted after a sever is a NEW one.
+                kill_rx.borrow_and_update();
+                tokio::spawn(async move {
+                    let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        _ = kill_rx.changed() => {}
+                    }
+                });
+            }
+        });
+        Proxy { addr, kill }
+    }
+
+    fn sever(&self) {
+        self.kill.send_modify(|n| *n += 1);
+    }
+}
+
+fn register_events(state: &AppState, agent: &str) -> usize {
+    state
+        .registry
+        .presence_events(agent)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "register")
+        .count()
+}
+
+// F6: a label change committed by a later attach survives the stream's
+// reconnect — the reconnect resumes the COMMITTED registration rather
+// than re-sending the launch labels over it — so the next stored write
+// is still attributed to the new persona without resupplying labels.
+#[tokio::test]
+async fn stream_reconnect_keeps_labels_changed_by_a_later_attach() {
+    let home = tempfile::tempdir().unwrap();
+    let (state, addr) = daemon(home.path()).await;
+    create(&state, A).await;
+    let proxy = Proxy::start(addr).await;
+    let mut launch = labels(&[A]);
+    launch.persona = Some("persona-v1".into());
+    let mut client =
+        ShimClient::with_session_id(format!("http://{}", proxy.addr), launch, SID.to_string());
+    let reply = call_one(
+        &mut client,
+        1,
+        "attach",
+        json!({ "brains": [A], "write": A }),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+
+    // A later attach legitimately changes the persona.
+    let mut changed = agent_labels(&[A]);
+    changed["persona"] = json!("persona-v2");
+    let reply = call_one(&mut client, 2, "attach", json!({ "agent": changed })).await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let ack: Value = serde_json::from_str(&content0(&reply)).unwrap();
+    assert_eq!(ack["agent"]["persona"], "persona-v2", "{ack}");
+    let agent = ack["agent"]["agent_id"].as_str().unwrap().to_string();
+
+    // The held stream dies and reconnects (a fresh Register).
+    let before = register_events(&state, &agent);
+    proxy.sever();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while register_events(&state, &agent) <= before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stream never re-Registered after the sever"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // A stored write without resupplying labels is still v2.
+    let reply = call_one(
+        &mut client,
+        3,
+        "learn",
+        json!({ "title": "label survives reconnect", "kind": "fact", "body": "after the sever" }),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let learned: Value = serde_json::from_str(&content0(&reply)).unwrap();
+    let record_ref = learned["ref"].as_str().unwrap();
+    let brain = state.brain(&BrainName::parse(A).unwrap()).await.unwrap();
+    let entity = record_ref.split(':').nth(1).unwrap();
+    let shadow = brain.partition.resolve(entity).unwrap().expect("shadow");
+    let rows = brain
+        .knowledge
+        .fetch_records(std::slice::from_ref(&shadow.current_version_id))
+        .await
+        .unwrap();
+    let origin: Value = serde_json::from_str(&rows[0].origin).unwrap();
+    assert_eq!(
+        origin["agent"]["persona"], "persona-v2",
+        "reconnect must not revert the committed persona: {origin}"
+    );
 }

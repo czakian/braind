@@ -782,3 +782,80 @@ async fn set_subscriptions_preserves_scope_and_cursor() {
     assert_eq!(durable.write_target, Some(BrainName::parse(A).unwrap()));
     assert!(durable.cursor_blob.is_some());
 }
+
+// ── plan/braind-next item 65 (transport review 472f) ─────────────────────
+
+/// F5: an attach commits a REPLACEMENT subscription set durably; the
+/// open pump must follow that committed set — not union it with the
+/// set it already holds — including the empty replacement.
+#[tokio::test]
+async fn pump_follows_the_committed_subscription_replacement_including_empty() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    create(&state, B).await;
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, _) = register_stream(&mut client, "sess-f5", &[A], vec![]).await;
+    let a1 = publish(&state, A, 7001, StoreClass::Blocker, "a1 under the old set").await;
+    assert_eq!(next_event(&mut st).await.event_id, a1);
+
+    // What `attach {agent:{subscriptions:[B]}}` commits.
+    state.set_subscriptions("sess-f5", vec![B.into()]).unwrap();
+    // Let the pump's live-tail observe the committed set.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let _a2 = publish(&state, A, 7002, StoreClass::Blocker, "a2 after replacement").await;
+    let b1 = publish(&state, B, 7003, StoreClass::Blocker, "b1 after replacement").await;
+    assert_eq!(
+        next_event(&mut st).await.event_id,
+        b1,
+        "the replacement set governs delivery: B live, A dropped"
+    );
+    assert_quiet(&mut st, 400).await;
+    let durable = state.registry.restore("sess-f5").unwrap().expect("row");
+    assert_eq!(
+        durable.state.expect("state row").subscriptions,
+        [B],
+        "the pump never persists a union over the committed replacement"
+    );
+
+    // The empty replacement: nothing is delivered any more.
+    state.set_subscriptions("sess-f5", vec![]).unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let _b2 = publish(&state, B, 7004, StoreClass::Blocker, "b2 after clear").await;
+    assert_quiet(&mut st, 500).await;
+    let durable = state.registry.restore("sess-f5").unwrap().expect("row");
+    assert!(durable.state.expect("state row").subscriptions.is_empty());
+}
+
+/// F9: the idle live-tail poll must not write a registry heartbeat
+/// per poll — liveness refreshes on real requests or a paced
+/// heartbeat — and the idle stream must still deliver new events.
+#[tokio::test]
+async fn idle_stream_does_not_write_registry_rows_at_the_poll_rate() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, registered) = register_stream(&mut client, "sess-f9", &[A], vec![]).await;
+    let rows = |state: &AppState| {
+        state
+            .registry
+            .presence_events(&registered.agent_id)
+            .unwrap()
+            .len()
+    };
+    let before = rows(&state);
+    // ~30 poll intervals of idleness.
+    assert_quiet(&mut st, 1500).await;
+    let after = rows(&state);
+    assert!(
+        after - before <= 2,
+        "an idle stream wrote {} registry rows in ~30 polls (before {before}, after {after})",
+        after - before
+    );
+    // Still live: an event published during idleness is delivered.
+    let late = publish(&state, A, 9001, StoreClass::Blocker, "late arrival").await;
+    assert_eq!(next_event(&mut st).await.event_id, late);
+}

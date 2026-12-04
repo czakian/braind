@@ -476,6 +476,9 @@ async fn pump(
     let mut finish: Option<Finish> = None;
     let mut tick = tokio::time::interval(POLL_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let heartbeat_every =
+        Duration::from_secs(app.config.daemon.session_ttl_secs / 4).max(Duration::from_secs(1));
+    let mut last_touch = std::time::Instant::now();
 
     loop {
         // A backpressured event retries before anything else:
@@ -493,6 +496,10 @@ async fn pump(
         }
         if need_subscribe && source_rx.is_none() && finish.is_none() {
             need_subscribe = false;
+            // The durable set is the authority (item 65 F5): an
+            // attach may have REPLACED it — shrinking it, even to
+            // empty — since the last look.
+            refresh_subs(&app, &session_id, &mut subs);
             match app
                 .subscribe(&session_id, &subs, subscribe_cursor.as_ref())
                 .await
@@ -643,6 +650,12 @@ async fn pump(
                 if source_rx.is_none() && finish.is_none() {
                     need_subscribe = true;
                 }
+                // The poll itself writes nothing (item 65 F9);
+                // liveness refreshes on a pace of TTL/4 instead.
+                if last_touch.elapsed() >= heartbeat_every {
+                    app.touch_session_at(&session_id, chrono::Utc::now());
+                    last_touch = std::time::Instant::now();
+                }
             }
         }
     }
@@ -699,6 +712,7 @@ async fn handle_client_frame(
                 *finish = Some(Finish::Failed(status));
                 return;
             }
+            refresh_subs(app, session_id, subs);
             let mut next = subs.clone();
             for p in &sub.prefixes {
                 if !next.contains(p) {
@@ -721,6 +735,7 @@ async fn handle_client_frame(
                 *finish = Some(Finish::Failed(status));
                 return;
             }
+            refresh_subs(app, session_id, subs);
             let next: Vec<String> = subs
                 .iter()
                 .filter(|s| !unsub.prefixes.contains(s))
@@ -742,6 +757,18 @@ async fn handle_client_frame(
         client_frame::Frame::Heartbeat(_) => {
             app.touch_session_at(session_id, chrono::Utc::now());
         }
+    }
+}
+
+/// Adopt the session's COMMITTED subscription set (item 65 F5). An
+/// attach replaces that set durably — removals and the empty set
+/// included — and the pump follows it rather than holding a union it
+/// accumulated. A session that is not live (expired or unknown: no
+/// registered agent) leaves the pump's own set untouched.
+fn refresh_subs(app: &AppState, session_id: &str, subs: &mut Vec<String>) {
+    let session = app.session_snapshot(session_id);
+    if session.agent_id.is_some() && session.subscriptions != *subs {
+        *subs = session.subscriptions;
     }
 }
 

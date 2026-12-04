@@ -40,7 +40,10 @@
 //! answered; a resumed claim presents the stored id on every
 //! `VerbRequest` and re-sends only the agent-only Attach
 //! registration (never the old attach brains — the daemon's durable
-//! R2 scope is restored, not reset); a second LIVE claim on the key
+//! R2 scope is restored, not reset — and the launch subscription
+//! defaults only when the daemon reports `restored: fresh`, so a
+//! relaunch never overwrites a durable subscription change); a
+//! second LIVE claim on the key
 //! mints a fresh id and prints the collision to stderr before
 //! `initialize` is answered. Registration happens once via an
 //! agent-only Attach before the first forwarded `tools/call`.
@@ -55,8 +58,9 @@
 //!
 //! T3c (item 33): once registered, the shim ALSO holds the bidi
 //! `Session` stream on the same tonic channel — a background task
-//! Registers (labels + subscriptions + the cursor from the last
-//! `Registered`/`Resync` reply), buffers delivered events in a
+//! Registers (the session's last acknowledged labels + the cursor
+//! from the last `Registered`/`Resync` reply; subscriptions are the
+//! daemon's durable set, never re-sent — item 65), buffers delivered events in a
 //! bounded local buffer (capacity mirrors the daemon's
 //! `[grpc] session_buffer_events`), and reconnects with backoff
 //! re-Registering the same session id. The MCP-visible digest is
@@ -87,7 +91,7 @@ use crate::bus::{render_stream_digest, BusDigest, BusEvent, EventClass};
 use crate::grpc::pb::{client_frame, server_frame};
 use crate::grpc::{
     bus_event_from_frame, collect, connect, digest_from_frame, AckFrame, Client, ClientFrame,
-    ReadFrame, RegisterFrame, Request, SubscribeFrame, VerbRequest, WireRestoreStatus,
+    ReadFrame, RegisterFrame, Request, VerbRequest, WireRestoreStatus,
 };
 use crate::tools;
 
@@ -143,8 +147,12 @@ impl ShimLabels {
     }
 
     /// The agent-only attach arguments: only present labels are sent,
-    /// no brains are bound and nothing is created.
-    fn registration_args(&self) -> Value {
+    /// no brains are bound and nothing is created. The startup
+    /// subscription defaults ride ONLY when `with_subscriptions`: a
+    /// present `subscriptions` REPLACES the session's durable set, so
+    /// they are applied to a FRESH session alone (item 65 F5) — never
+    /// over the set a resumed session already committed.
+    fn registration_args(&self, with_subscriptions: bool) -> Value {
         let mut agent = Map::new();
         for (key, label) in [
             ("harness", &self.harness),
@@ -158,10 +166,9 @@ impl ShimLabels {
                 agent.insert(key.into(), json!(label));
             }
         }
-        // Attach semantics: a present `subscriptions` REPLACES the
-        // session's set, so an unsubscribed shim must send nothing —
-        // never an empty list that would clear a resumed set.
-        if !self.subscriptions.is_empty() {
+        // An unsubscribed shim sends nothing — never an empty list
+        // that would clear a resumed set.
+        if with_subscriptions && !self.subscriptions.is_empty() {
             agent.insert("subscriptions".into(), json!(self.subscriptions));
         }
         json!({ "agent": Value::Object(agent) })
@@ -174,12 +181,22 @@ const VERBS: [&str; 12] = [
     "state", "query", "bus",
 ];
 
-fn rpc_error(id: Value, code: i64, message: &str) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+/// The OS-level cause under a transport error (the `io::Error` a
+/// refused connect carries), which is exactly what the HTTP edge
+/// names; the error's own text when no io cause is reachable.
+fn transport_cause(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            return io.to_string();
+        }
+        cur = err.source();
+    }
+    e.to_string()
 }
 
-fn tool_result(id: Value, text: String, is_error: bool) -> Value {
-    tool_result_with_digest(id, text, is_error, None)
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
 /// One tool result. The T3c digest rides ONLY as `content[1]`
@@ -277,6 +294,10 @@ impl StreamBuffer {
 
 type SharedStreamBuffer = Arc<Mutex<StreamBuffer>>;
 
+/// The labels the stream re-Registers with: the session's last
+/// ACKNOWLEDGED registration, shared with the stream task.
+type SharedLabels = Arc<Mutex<ShimLabels>>;
+
 fn stream_buffer_lock(buffer: &SharedStreamBuffer) -> std::sync::MutexGuard<'_, StreamBuffer> {
     buffer.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -286,6 +307,11 @@ fn stream_buffer_lock(buffer: &SharedStreamBuffer) -> std::sync::MutexGuard<'_, 
 const STREAM_BACKOFF_START_MS: u64 = 100;
 const STREAM_BACKOFF_MAX_MS: u64 = 5_000;
 
+/// The stream's Register: the session's COMMITTED registration
+/// (`labels`, kept in step with every acknowledged attach — item 65
+/// F6) and NO subscriptions — Register merges, so sending the launch
+/// defaults would resurrect sets a later attach replaced (F5); the
+/// daemon's durable set is the authority the pump follows.
 fn register_frame(session_id: &str, labels: &ShimLabels, cursor: Vec<u8>) -> ClientFrame {
     let nz = |v: &Option<String>| v.clone().unwrap_or_default();
     ClientFrame {
@@ -297,7 +323,7 @@ fn register_frame(session_id: &str, labels: &ShimLabels, cursor: Vec<u8>) -> Cli
             cwd: nz(&labels.cwd),
             persona: nz(&labels.persona),
             parent_agent_id: nz(&labels.parent_agent_id),
-            subscriptions: labels.subscriptions.clone(),
+            subscriptions: Vec::new(),
             cursor,
         })),
     }
@@ -386,7 +412,7 @@ fn handle_server_frame(
 async fn stream_loop(
     addr: String,
     session_id: String,
-    labels: ShimLabels,
+    labels: SharedLabels,
     buffer: SharedStreamBuffer,
     mut cmd_rx: mpsc::Receiver<ClientFrame>,
     cap: usize,
@@ -426,8 +452,9 @@ async fn stream_loop(
         // RPC opens (the daemon refuses a non-Register first frame).
         let (tx, rx) = mpsc::channel::<ClientFrame>(64);
         let cursor = stream_buffer_lock(&buffer).cursor.clone();
+        let committed_labels = labels.lock().unwrap_or_else(|p| p.into_inner()).clone();
         if tx
-            .send(register_frame(&session_id, &labels, cursor))
+            .send(register_frame(&session_id, &committed_labels, cursor))
             .await
             .is_err()
         {
@@ -516,23 +543,28 @@ fn parse_bus_forwarding(name: &str, args: &Value) -> Option<BusForwarding> {
     }
 }
 
-/// Subscription specs an `attach` call carries (`agent.subscriptions`,
-/// the R3 intake): on a successful dispatch the shim mirrors the
-/// addition onto its stream as Subscribe frames. (Attach replaces
-/// the daemon's set while Subscribe merges the pump's — removals
-/// reconcile at the next reconnect; the envelope digest always
-/// reads the daemon's set.)
-fn parse_attach_subscriptions(name: &str, args: &Value) -> Option<Vec<String>> {
-    if name != "attach" {
-        return None;
-    }
-    let subs: Vec<String> = args
-        .pointer("/agent/subscriptions")?
-        .as_array()?
-        .iter()
-        .map(|v| v.as_str().map(String::from))
-        .collect::<Option<Vec<_>>>()?;
-    (!subs.is_empty()).then_some(subs)
+/// The labels an acknowledged agent attach committed, read from its
+/// ack's `agent` object (the daemon's committed truth, never the
+/// request): what a stream reconnect must resume (item 65 F6).
+/// `None` when the ack carries no agent echo.
+fn committed_labels(ack: &Value) -> Option<ShimLabels> {
+    let agent = ack.get("agent")?.as_object()?;
+    let label = |key: &str| {
+        agent
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .filter(|v| !v.is_empty())
+    };
+    Some(ShimLabels {
+        harness: label("harness"),
+        model: label("model"),
+        harness_session: label("harness_session"),
+        cwd: label("cwd"),
+        persona: label("persona"),
+        parent_agent_id: label("parent_agent_id"),
+        subscriptions: Vec::new(),
+    })
 }
 
 /// One shim process's client: a lazy channel, one minted session id,
@@ -544,6 +576,13 @@ pub struct ShimClient {
     labels: ShimLabels,
     client: Option<Client>,
     registered: bool,
+    /// A FRESH session's launch subscription defaults still to apply
+    /// (set by the registration ack's `restored: fresh`, cleared once
+    /// the defaults attach lands).
+    defaults_pending: bool,
+    /// The registration the stream re-Registers with, kept equal to
+    /// the daemon's last acknowledged agent attach.
+    stream_labels: SharedLabels,
     /// The held relaunch claim (T2c): its flock is the one-live-bridge
     /// exclusion shared with `braind connect`. `None` for a claimless
     /// client ([`ShimClient::new`] / [`ShimClient::with_session_id`],
@@ -602,9 +641,14 @@ impl ShimClient {
         ShimClient {
             addr,
             session_id,
+            stream_labels: Arc::new(Mutex::new(ShimLabels {
+                subscriptions: Vec::new(),
+                ..labels.clone()
+            })),
             labels,
             client: None,
             registered: false,
+            defaults_pending: false,
             _claim: None,
             expired_notices: Vec::new(),
             stream_buffer: Arc::new(Mutex::new(StreamBuffer::default())),
@@ -722,6 +766,9 @@ impl ShimClient {
         &self.expired_notices
     }
 
+    /// The unreachable-daemon message — word for word what
+    /// `braind connect` reports for the same failure (item 65 F10),
+    /// so a caller cannot tell the transports apart by their error.
     fn unreachable(&self, cause: impl std::fmt::Display) -> String {
         format!(
             "cannot reach the daemon at {} ({cause}): is braind running?",
@@ -736,7 +783,9 @@ impl ShimClient {
         if let Some(c) = &self.client {
             return Ok(c.clone());
         }
-        let c = connect(&self.addr).await.map_err(|e| self.unreachable(e))?;
+        let c = connect(&self.addr)
+            .await
+            .map_err(|e| self.unreachable(transport_cause(&e)))?;
         self.client = Some(c.clone());
         Ok(c)
     }
@@ -859,18 +908,14 @@ impl ShimClient {
         }
     }
 
-    /// The agent-only Attach, sent once (on success) before the first
-    /// forwarded call. A refusal — transport or `is_error` — is loud
-    /// on stderr and fails the call that triggered it, so a shim is
-    /// never silently unregistered. An ack reporting
-    /// `restored: expired` (T4b) is loud on stderr here — before the
-    /// triggering `tools/call` is served — and nothing is
-    /// auto-reattached: the daemon deliberately cleared the scope.
-    async fn ensure_registered(&mut self) -> Result<(), String> {
-        if self.registered {
-            return Ok(());
-        }
-        let args = self.labels.registration_args();
+    /// One agent-only registration attach. A refusal — transport or
+    /// `is_error` — is loud on stderr and fails the call that
+    /// triggered it, so a shim is never silently unregistered. The
+    /// caller-visible error is the cause itself (identical to what
+    /// `braind connect` reports for the same failure, item 65 F10);
+    /// the registration framing is stderr diagnostics only.
+    async fn register(&mut self, with_subscriptions: bool) -> Result<Value, String> {
+        let args = self.labels.registration_args(with_subscriptions);
         match self.call_verb("attach", args).await {
             Ok(reply) if reply.is_error => {
                 let cause = format!(
@@ -880,29 +925,56 @@ impl ShimClient {
                 eprintln!("braind shim: {cause}");
                 Err(cause)
             }
-            Ok(reply) => {
-                if let Ok(ack) = serde_json::from_slice::<Value>(&reply.bytes) {
-                    if let Some(notice) =
-                        crate::client::expired_rebuild_notice(&self.session_id, &ack)
-                    {
-                        eprintln!("braind shim: {notice}");
-                        self.expired_notices.push(notice);
-                    }
-                }
-                self.registered = true;
-                // Registration proven: hold the Session stream from
-                // here on (its Register is the same idempotent
-                // registration; a down daemon never gets this far,
-                // so the stream task never spins against nothing).
-                self.ensure_stream();
-                Ok(())
-            }
+            Ok(reply) => Ok(serde_json::from_slice::<Value>(&reply.bytes).unwrap_or(Value::Null)),
             Err(e) => {
-                let cause = format!("agent registration failed: {e}");
-                eprintln!("braind shim: {cause}");
-                Err(cause)
+                eprintln!("braind shim: agent registration failed: {e}");
+                Err(e)
             }
         }
+    }
+
+    /// Keep the stream's re-Register labels equal to the daemon's
+    /// last ACKNOWLEDGED agent attach (item 65 F6): its ack echoes
+    /// the committed labels, so a reconnect resumes them instead of
+    /// re-sending the launch labels over a later persona/model change.
+    fn absorb_committed_labels(&self, ack: &Value) {
+        if let Some(committed) = committed_labels(ack) {
+            *self.stream_labels.lock().unwrap_or_else(|p| p.into_inner()) = committed;
+        }
+    }
+
+    /// The agent-only registration, sent once (on success) before the
+    /// first forwarded call. An ack reporting `restored: expired`
+    /// (T4b) is loud on stderr here — before the triggering
+    /// `tools/call` is served — and nothing is auto-reattached: the
+    /// daemon deliberately cleared the scope. The launch subscription
+    /// defaults are applied only when the ack reports `restored:
+    /// fresh` (a second agent attach, retried until it lands): a
+    /// resumed session keeps the set it already committed, so a
+    /// relaunch never overwrites a durable subscription change.
+    async fn ensure_registered(&mut self) -> Result<(), String> {
+        if !self.registered {
+            let ack = self.register(false).await?;
+            if let Some(notice) = crate::client::expired_rebuild_notice(&self.session_id, &ack) {
+                eprintln!("braind shim: {notice}");
+                self.expired_notices.push(notice);
+            }
+            self.absorb_committed_labels(&ack);
+            self.defaults_pending = !self.labels.subscriptions.is_empty()
+                && ack.pointer("/agent/restored").and_then(|v| v.as_str()) == Some("fresh");
+            self.registered = true;
+        }
+        if self.defaults_pending {
+            let ack = self.register(true).await?;
+            self.absorb_committed_labels(&ack);
+            self.defaults_pending = false;
+        }
+        // Registration proven: hold the Session stream from here on
+        // (its Register resumes this committed registration; a down
+        // daemon never gets this far, so the stream task never spins
+        // against nothing).
+        self.ensure_stream();
+        Ok(())
     }
 
     /// Spawn the stream task once (or again after it ended — it
@@ -918,7 +990,7 @@ impl ShimClient {
         self.stream_task = Some(tokio::spawn(stream_loop(
             self.addr.clone(),
             self.session_id.clone(),
-            self.labels.clone(),
+            self.stream_labels.clone(),
             self.stream_buffer.clone(),
             rx,
             self.stream_cap,
@@ -938,12 +1010,13 @@ impl ShimClient {
         }
     }
 
-    /// Forward one parsed bus-surface acknowledgement. An ack also
-    /// settles the local buffer (those previews are presented and
-    /// done); a read leaves events buffered — read is not ack and
-    /// they stay replayable. If the daemon refuses the ack, its
-    /// cursor stands, an ErrorFrame is buffered loudly, and the
-    /// next envelope digest (daemon truth) names the events again.
+    /// Settle one bus-surface acknowledgement the `bus` verb RPC
+    /// CONFIRMED (item 65 F4: the verb's result is the one authority —
+    /// a refused ack is never forwarded and never touches the local
+    /// buffer). An ack then settles the local buffer (those previews
+    /// are presented and done) and mirrors onto the stream as an
+    /// idempotent Ack frame; a read leaves events buffered — read is
+    /// not ack and they stay replayable.
     async fn forward_bus(&mut self, forwarding: BusForwarding) {
         match forwarding {
             BusForwarding::Ack(ids) => {
@@ -1014,40 +1087,40 @@ impl ShimClient {
             .pointer("/params/arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        // The ack surface is parsed BEFORE dispatch: an agent's
-        // ack must be recognized even on a build where the `bus`
-        // RPC itself has not landed yet (the stream carries the
-        // shim's half of the contract either way).
+        // The ack surface is parsed BEFORE dispatch (the call's own
+        // arguments name the ids) but settled only AFTER the `bus`
+        // verb RPC confirms it (item 65 F4).
         let forwarding = parse_bus_forwarding(name, &args);
         if !VERBS.contains(&name) {
-            if let Some(forwarding) = forwarding {
-                // The intended surface, minus its verb RPC on this
-                // build: register (so the stream is held), forward
-                // the acknowledgement, then answer the honest
-                // unknown-tool refusal for the call itself.
-                self.ensure_registered().await?;
-                self.forward_bus(forwarding).await;
-            }
             // No RPC exists for an unknown tool: synthesize the
             // dispatch refusal verbatim (`tools::dispatch_at`), as the
-            // `isError` result the daemon would have returned — and,
-            // like dispatch, do it without touching the session.
+            // `isError` result the daemon would have returned. Like
+            // dispatch it does not touch the session, but like the
+            // HTTP edge it carries the pending digest (item 65 F11):
+            // the stream's, once this shim is registered — an
+            // unregistered shim has no agent and no inbox, exactly
+            // the session the HTTP edge declines to digest.
             let refusal = json!({ "error": format!("unknown tool {name:?}") }).to_string();
-            return Ok(tool_result(id, refusal, true));
+            let digest = if self.registered {
+                self.compose_digest("")
+            } else {
+                None
+            };
+            return Ok(tool_result_with_digest(id, refusal, true, digest));
         }
         self.ensure_registered().await?;
-        let attach_subs = parse_attach_subscriptions(name, &args);
         let reply = self.call_verb(name, args).await?;
         if !reply.is_error {
-            if let Some(prefixes) = attach_subs {
-                self.send_stream_frame(ClientFrame {
-                    frame: Some(client_frame::Frame::Subscribe(SubscribeFrame { prefixes })),
-                })
-                .await;
+            if let Some(forwarding) = forwarding {
+                self.forward_bus(forwarding).await;
             }
-        }
-        if let Some(forwarding) = forwarding {
-            self.forward_bus(forwarding).await;
+            // An agent attach's ack is the committed registration the
+            // stream must resume on reconnect (item 65 F6).
+            if name == "attach" {
+                if let Ok(ack) = serde_json::from_slice::<Value>(&reply.bytes) {
+                    self.absorb_committed_labels(&ack);
+                }
+            }
         }
         let digest = self.compose_digest(&reply.digest);
         let text = String::from_utf8(reply.bytes)

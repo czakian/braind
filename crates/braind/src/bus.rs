@@ -1317,6 +1317,7 @@ impl BusSessionRegistry {
         }
     }
 
+    #[cfg(test)]
     fn delivery_incarnation(
         &self,
         session_id: &str,
@@ -2276,6 +2277,7 @@ impl AppState {
 }
 
 impl AppState {
+    #[cfg(test)]
     /// The log incarnation `event_id` was delivered from to
     /// this session, if it is currently delivered (2f7b t1
     /// F2): the stream pump captures this token when it queues
@@ -2295,6 +2297,7 @@ impl AppState {
     /// (`None`, the trait form) refuses for any id whose
     /// incarnation was superseded — replacement-log events
     /// need fresh, bound authorization.
+    #[cfg(any(test, feature = "grpc"))]
     pub(crate) async fn mark_sent_incarnation(
         &self,
         session_id: &str,

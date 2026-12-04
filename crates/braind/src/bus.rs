@@ -4968,6 +4968,7 @@ mod tests {
             incarnation: "inc".into(),
             from_seq: 0,
             floor_seq: 11,
+            resume_seq: 11,
             eligible_archived: 10,
             followable_ids: (0..10)
                 .map(|i| format!("01M8ZV9YBREAW194XVN9K{i:05}"))

@@ -6690,11 +6690,9 @@ async fn t3d_archive_resync_over_http_is_bounded_like_the_shim() {
         .unwrap();
     assert!(moved >= 10, "at least ten owed events archived: {moved}");
 
-    let reason = match h.state.envelope_digest(s).await {
-        Err(braind::bus::BusError::ResyncRequired { reason, .. }) => reason,
-        other => panic!("expected an archive resync, got {other:?}"),
-    };
-    assert!(reason.starts_with("archive resync:"), "{reason}");
+    // Present the resync to `s` exactly ONCE, over HTTP: presenting it
+    // records that the session was told (item 69), after which its next
+    // pull rightly delivers the live rows instead of repeating the notice.
     let reply = t3d_call(addr, s, "plan", json!({ "brain": T3D_A, "op": "list" })).await;
     let digest = t3d_c1(&reply).expect("resync rides content[1]");
     assert!(digest.contains("RESYNC REQUIRED"), "{digest}");
@@ -6704,6 +6702,19 @@ async fn t3d_archive_resync_over_http_is_bounded_like_the_shim() {
         brain_core::chunk::est_tokens(&digest),
         braind::bus::ENVELOPE_TOKEN_BUDGET
     );
+    // The shim's notices-only form, not the ~700-char full form: one
+    // bounded RESYNC line and no followable event refs on the envelope
+    // (they stay on the inbox pull). Exact byte-equality with the shim's
+    // render for a fixed reason is pinned by the bus.rs unit test
+    // `http_archive_resync_notice_is_bounded_and_matches_the_shim`.
+    let line = digest.lines().nth(1).expect("one notice line");
+    let reason = line
+        .split_once("RESYNC REQUIRED: ")
+        .and_then(|(_, r)| r.split_once("; pull the inbox"))
+        .map(|(r, _)| r.to_string())
+        .expect("bounded resync line");
+    assert!(reason.starts_with("archive resync:"), "{digest}");
+    assert!(!digest.contains(":events:"), "no followable refs: {digest}");
     assert_eq!(
         digest,
         braind::bus::render_stream_digest(&[], &[], &[reason], &[], 0),

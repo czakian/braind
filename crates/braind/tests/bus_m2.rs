@@ -710,3 +710,224 @@ async fn tagged_pin_drains_its_completion_before_replying() {
     assert_eq!(data["record_ref"], json!(decision_ref), "{data}");
     assert_eq!(data["transition"], "record_published", "{data}");
 }
+
+// ── item 63 (de0a F2 / 472f F3): usable archive resync over HTTP ──
+
+/// Archive every live event of `room` except the newest `keep`.
+async fn archive_room_but(st: &AppState, keep: u64) -> i64 {
+    let room = BrainName::parse("room").unwrap();
+    let brain = st.brain(&room).await.unwrap();
+    let mut caps = st.config.bus.caps();
+    caps.live_max_events = keep;
+    brain
+        .partition
+        .bus()
+        .archive_sweep(chrono::Utc::now(), &caps)
+        .unwrap();
+    brain.partition.bus().window_floor_seq().unwrap()
+}
+
+/// A session whose unacked events were archived gets ONE loud
+/// resync notice from the inbox (archived count, followable ids),
+/// and the very next pull delivers the live events - never the
+/// same refusal again - which then ack across the archived prefix.
+/// Covers a fresh subscriber and a returning one.
+#[tokio::test]
+async fn m2_inbox_archive_resync_surfaces_once_then_live_events_and_ack() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-pub", &["room"], &["room"], None).await;
+    // Returning: pulls and acks its first event before going away.
+    register(&st, "sess-back", &["room"], &["room"], None).await;
+    let early = publish_chat(&st, "sess-back", "early", json!([])).await;
+    let page = dispatch(&st, "sess-back", "bus", json!({ "op": "inbox" })).await;
+    assert!(inbox_ids(&page).contains(&early.as_str()), "{page}");
+    // seq 1 is the registration presence delta, seq 2 `early`;
+    // ack everything the inbox delivered so far.
+    let delivered: Vec<String> = inbox_ids(&page).iter().map(|s| s.to_string()).collect();
+    dispatch(
+        &st,
+        "sess-back",
+        "bus",
+        json!({ "op": "ack", "event_ids": delivered }),
+    )
+    .await;
+    let mut mid = Vec::new();
+    for i in 0..5 {
+        mid.push(publish_chat(&st, "sess-pub", &format!("mid {i}"), json!([])).await);
+    }
+    // Fresh: registered after the history exists.
+    register(&st, "sess-fresh", &["room"], &["room"], None).await;
+    let floor = archive_room_but(&st, 2).await;
+    assert!(floor >= 5, "history archived: floor {floor}");
+    let live = publish_chat(&st, "sess-pub", "live", json!([])).await;
+
+    for sess in ["sess-back", "sess-fresh"] {
+        let notice = dispatch_err(&st, sess, "bus", json!({ "op": "inbox" })).await;
+        assert!(notice.contains("archived event"), "{sess}: {notice}");
+        assert!(notice.contains("resync"), "{sess}: {notice}");
+        assert!(
+            notice.contains(&format!("room:events:{}", mid[0])),
+            "{sess}: names followable ids: {notice}"
+        );
+        // ONE notice: the next pull proceeds from the oldest live
+        // position and delivers what is still live.
+        let page = dispatch(&st, sess, "bus", json!({ "op": "inbox" })).await;
+        let ids = inbox_ids(&page);
+        assert!(
+            ids.contains(&live.as_str()),
+            "{sess}: live delivered: {page}"
+        );
+        let to_ack: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        dispatch(
+            &st,
+            sess,
+            "bus",
+            json!({ "op": "ack", "event_ids": to_ack }),
+        )
+        .await;
+        let after = dispatch(&st, sess, "bus", json!({ "op": "inbox" })).await;
+        assert!(inbox_items(&after).is_empty(), "{sess}: {after}");
+        // The next live event and its ack, after the resync.
+        let next = publish_chat(&st, "sess-pub", &format!("next for {sess}"), json!([])).await;
+        let page = dispatch(&st, sess, "bus", json!({ "op": "inbox" })).await;
+        assert!(inbox_ids(&page).contains(&next.as_str()), "{sess}: {page}");
+        dispatch(
+            &st,
+            sess,
+            "bus",
+            json!({ "op": "ack", "event_ids": [next] }),
+        )
+        .await;
+    }
+}
+
+// ── item 63 (de0a F1): eligibility-aware ack over a filtered inbox ──
+
+fn inbox_ids(page: &Value) -> Vec<&str> {
+    inbox_items(page)
+        .iter()
+        .map(|i| i["event_id"].as_str().unwrap())
+        .collect()
+}
+
+async fn publish_chat(st: &AppState, session: &str, body: &str, tags: Value) -> String {
+    let out = dispatch(
+        st,
+        session,
+        "bus",
+        json!({ "op": "publish", "brain": "room", "class": "chat",
+                "body": body, "tags": tags }),
+    )
+    .await;
+    event_id_of(out["ref"].as_str().unwrap())
+}
+
+/// An owner-labeled session sees ONLY the question addressed to it;
+/// every unaddressed event before it (the registration presence
+/// deltas) is ineligible for it. Acking exactly what the inbox
+/// delivered must succeed, survive a daemon restart, and leave the
+/// next addressed message deliverable and ackable.
+#[tokio::test]
+async fn m2_owner_ack_crosses_ineligible_gap_then_next_message_after_restart() {
+    let home = tempfile::tempdir().unwrap();
+    {
+        let st = test_state(home.path());
+        register(&st, "sess-agent", &["room"], &["room"], None).await;
+        register(&st, "sess-owner", &["room"], &["elsewhere/"], Some("owner")).await;
+        let q = dispatch(
+            &st,
+            "sess-agent",
+            "bus",
+            json!({ "op": "publish", "brain": "room", "class": "owner_question",
+                    "body": "ship on friday?", "recipient_agent_id": "owner" }),
+        )
+        .await;
+        let q1 = event_id_of(q["ref"].as_str().unwrap());
+        let page = dispatch(&st, "sess-owner", "bus", json!({ "op": "inbox" })).await;
+        assert_eq!(inbox_ids(&page), vec![q1.as_str()], "{page}");
+        // The whole delivered page is ackable although unaddressed
+        // events precede it in the raw source sequence.
+        dispatch(
+            &st,
+            "sess-owner",
+            "bus",
+            json!({ "op": "ack", "event_ids": [q1] }),
+        )
+        .await;
+        let after = dispatch(&st, "sess-owner", "bus", json!({ "op": "inbox" })).await;
+        assert!(inbox_items(&after).is_empty(), "acked leaves: {after}");
+    } // daemon gone.
+
+    let st = test_state(home.path());
+    let q = dispatch(
+        &st,
+        "sess-agent",
+        "bus",
+        json!({ "op": "publish", "brain": "room", "class": "owner_question",
+                "body": "and saturday?", "recipient_agent_id": "owner" }),
+    )
+    .await;
+    let q2 = event_id_of(q["ref"].as_str().unwrap());
+    let page = dispatch(&st, "sess-owner", "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(inbox_ids(&page), vec![q2.as_str()], "after restart: {page}");
+    dispatch(
+        &st,
+        "sess-owner",
+        "bus",
+        json!({ "op": "ack", "event_ids": [q2] }),
+    )
+    .await;
+    let after = dispatch(&st, "sess-owner", "bus", json!({ "op": "inbox" })).await;
+    assert!(inbox_items(&after).is_empty(), "{after}");
+}
+
+/// A tag-only subscription delivers only tag-matched events; the
+/// untagged events between them are ineligible and skippable at
+/// ack. A gap holding an ELIGIBLE unacked event still refuses.
+#[tokio::test]
+async fn m2_tag_filtered_ack_skips_only_ineligible_then_next_message_after_restart() {
+    let home = tempfile::tempdir().unwrap();
+    {
+        let st = test_state(home.path());
+        register(&st, "sess-pub", &["room"], &["room"], None).await;
+        register(&st, "sess-tag", &["room"], &["topic/"], None).await;
+        let t1 = publish_chat(&st, "sess-pub", "tagged one", json!(["topic/a"])).await;
+        let _plain = publish_chat(&st, "sess-pub", "untagged between", json!([])).await;
+        let t3 = publish_chat(&st, "sess-pub", "tagged three", json!(["topic/b"])).await;
+        let page = dispatch(&st, "sess-tag", "bus", json!({ "op": "inbox" })).await;
+        assert_eq!(inbox_ids(&page), vec![t1.as_str(), t3.as_str()], "{page}");
+        // Skipping the ELIGIBLE unacked t1 still refuses.
+        let err = dispatch_err(
+            &st,
+            "sess-tag",
+            "bus",
+            json!({ "op": "ack", "event_ids": [t3] }),
+        )
+        .await;
+        assert!(err.contains("non-contiguous"), "{err}");
+        // The whole delivered page acks across the untagged gap.
+        dispatch(
+            &st,
+            "sess-tag",
+            "bus",
+            json!({ "op": "ack", "event_ids": [t1, t3] }),
+        )
+        .await;
+        let after = dispatch(&st, "sess-tag", "bus", json!({ "op": "inbox" })).await;
+        assert!(inbox_items(&after).is_empty(), "{after}");
+    }
+    let st = test_state(home.path());
+    let t4 = publish_chat(&st, "sess-pub", "tagged four", json!(["topic/c"])).await;
+    let page = dispatch(&st, "sess-tag", "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(inbox_ids(&page), vec![t4.as_str()], "after restart: {page}");
+    dispatch(
+        &st,
+        "sess-tag",
+        "bus",
+        json!({ "op": "ack", "event_ids": [t4] }),
+    )
+    .await;
+    let after = dispatch(&st, "sess-tag", "bus", json!({ "op": "inbox" })).await;
+    assert!(inbox_items(&after).is_empty(), "{after}");
+}

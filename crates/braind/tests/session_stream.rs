@@ -782,3 +782,195 @@ async fn set_subscriptions_preserves_scope_and_cursor() {
     assert_eq!(durable.write_target, Some(BrainName::parse(A).unwrap()));
     assert!(durable.cursor_blob.is_some());
 }
+
+// ── item 63 (de0a F2 / 472f F3): archive resync is recoverable ───────────
+
+/// Archive every live event of `brain` except the newest `keep`;
+/// returns the new window floor.
+async fn archive_all_but(state: &AppState, brain: &str, keep: u64) -> i64 {
+    let b = state
+        .brain(&BrainName::parse(brain).unwrap())
+        .await
+        .unwrap();
+    let mut caps = state.config.bus.caps();
+    caps.live_max_events = keep;
+    b.partition
+        .bus()
+        .archive_sweep(chrono::Utc::now(), &caps)
+        .unwrap();
+    b.partition.bus().window_floor_seq().unwrap()
+}
+
+/// The session's durable checkpoint position in `brain`, polled
+/// until it reaches `want` (an ack lands asynchronously).
+async fn settled_position(state: &AppState, session: &str, brain: &str, want: i64) -> i64 {
+    let b = state
+        .brain(&BrainName::parse(brain).unwrap())
+        .await
+        .unwrap();
+    let canonical = b.partition.bus().canonical_source().unwrap();
+    let mut pos = 0;
+    for _ in 0..100 {
+        if let Some(blob) = state.session(session).cursor_blob {
+            pos = brain_store::Cursor::decode(&blob)
+                .unwrap()
+                .position(&canonical);
+        }
+        if pos >= want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    pos
+}
+
+/// One Resync frame, then plain events: the notice names the
+/// archived count and followable ids, and the recovery cursor is
+/// one the stream then actually honors (no further Resync).
+async fn expect_one_resync_then_events(
+    st: &mut Stream,
+    archived: usize,
+    followable: &str,
+    live: &[&str],
+) {
+    match next_frame(st).await {
+        server_frame::Frame::Resync(r) => {
+            assert!(
+                r.reason.contains(&format!("{archived} archived event")),
+                "notice reports the archived count: {}",
+                r.reason
+            );
+            assert!(
+                r.reason.contains(followable),
+                "notice names followable ids: {}",
+                r.reason
+            );
+            assert!(!r.cursor.is_empty(), "notice carries a recovery cursor");
+        }
+        other => panic!("expected the Resync, got {other:?}"),
+    }
+    for want in live {
+        assert_eq!(
+            &next_event(st).await.event_id,
+            want,
+            "live event after resync"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fresh_subscriber_resyncs_once_over_archive_then_live_event_and_ack() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    let mut ids = Vec::new();
+    for n in 0..6u128 {
+        ids.push(publish(&state, A, 300 + n, StoreClass::Chat, "history").await);
+    }
+    assert_eq!(
+        archive_all_but(&state, A, 2).await,
+        4,
+        "seqs 1..=4 archived"
+    );
+
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, _) = register_stream(&mut client, "sess-fresh", &[A], vec![]).await;
+    expect_one_resync_then_events(&mut st, 4, &ids[0], &[&ids[4], &ids[5]]).await;
+    // The next LIVE event arrives as a plain event.
+    let live = publish(&state, A, 307, StoreClass::Chat, "live").await;
+    assert_eq!(next_event(&mut st).await.event_id, live);
+    // And the whole delivered run acks across the archived prefix.
+    send(&st, ack(&[&ids[4], &ids[5], &live])).await;
+    assert_eq!(settled_position(&state, "sess-fresh", A, 7).await, 7);
+    assert_quiet(&mut st, 300).await;
+}
+
+#[tokio::test]
+async fn returning_subscriber_resyncs_once_over_archive_then_live_event_and_ack() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    let (mut client, _) = serve(state.clone()).await;
+    let first: Vec<String> = {
+        let mut v = Vec::new();
+        for n in 0..3u128 {
+            v.push(publish(&state, A, 400 + n, StoreClass::Chat, "early").await);
+        }
+        v
+    };
+    let (mut st, _) = register_stream(&mut client, "sess-back", &[A], vec![]).await;
+    for want in &first {
+        assert_eq!(&next_event(&mut st).await.event_id, want);
+    }
+    send(&st, ack(&[&first[0], &first[1]])).await;
+    assert_eq!(settled_position(&state, "sess-back", A, 2).await, 2);
+    drop(st);
+
+    // The unacked third event and four more are archived out from
+    // under the offline subscriber; only the newest two stay live.
+    let mut later = Vec::new();
+    for n in 0..4u128 {
+        later.push(publish(&state, A, 410 + n, StoreClass::Chat, "later").await);
+    }
+    assert_eq!(archive_all_but(&state, A, 2).await, 5);
+
+    let (mut st, _) = register_stream(&mut client, "sess-back", &[A], vec![]).await;
+    // Archived and owed: seqs 3,4,5 (first[2], later[0], later[1]).
+    expect_one_resync_then_events(&mut st, 3, &first[2], &[&later[2], &later[3]]).await;
+    let live = publish(&state, A, 420, StoreClass::Chat, "live").await;
+    assert_eq!(next_event(&mut st).await.event_id, live);
+    send(&st, ack(&[&later[2], &later[3], &live])).await;
+    assert_eq!(settled_position(&state, "sess-back", A, 8).await, 8);
+    assert_quiet(&mut st, 300).await;
+}
+
+/// The recovery cursor positions ONLY the archived source at its
+/// oldest live position; a source with nothing archived keeps the
+/// session's own position (no ack is ever fabricated for it), and
+/// its unacked events still deliver.
+#[tokio::test]
+async fn resync_cursor_never_advances_an_unaffected_source() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    create(&state, B).await;
+    for n in 0..4u128 {
+        publish(&state, A, 500 + n, StoreClass::Chat, "a history").await;
+    }
+    let b1 = publish(&state, B, 600, StoreClass::Chat, "b one").await;
+    let b2 = publish(&state, B, 601, StoreClass::Chat, "b two").await;
+    assert_eq!(archive_all_but(&state, A, 1).await, 3);
+
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, _) = register_stream(&mut client, "sess-two", &[A, B], vec![]).await;
+    let resync = match next_frame(&mut st).await {
+        server_frame::Frame::Resync(r) => r,
+        other => panic!("expected the Resync, got {other:?}"),
+    };
+    let recovery = brain_store::Cursor::decode(&resync.cursor).unwrap();
+    let canon = |name: &str| {
+        let b = BrainName::parse(name).unwrap();
+        b.canonical(&brain_core::HostOrigin::new("tester", "testhost").unwrap())
+            .unwrap()
+    };
+    assert_eq!(
+        recovery.position(&canon(A)),
+        3,
+        "A at its oldest live position"
+    );
+    assert_eq!(
+        recovery.position(&canon(B)),
+        0,
+        "B untouched: no fabricated ack"
+    );
+    // B's unacked events still deliver, and so does A's live one.
+    let mut got = HashSet::new();
+    for _ in 0..3 {
+        got.insert(next_event(&mut st).await.event_id);
+    }
+    assert!(got.contains(&b1) && got.contains(&b2), "{got:?}");
+    assert_quiet(&mut st, 300).await;
+}

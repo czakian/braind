@@ -279,8 +279,10 @@ impl SeenDeliveries {
     /// incarnation) is offered; `false` for a repeat offer of
     /// the same delivery.
     pub fn first_seen(&mut self, delivered: &DeliveredBusEvent) -> bool {
-        self.seen
-            .insert((delivered.event.event_id.clone(), delivered.incarnation.clone()))
+        self.seen.insert((
+            delivered.event.event_id.clone(),
+            delivered.incarnation.clone(),
+        ))
     }
 }
 
@@ -480,7 +482,8 @@ async fn pump(
         // slots free only via the writer branch below.
         if let Some(delivered) = pending.take() {
             let token = delivered.incarnation.clone();
-            if let PushOutcome::WouldBlock(event) = queue.push_delivered(delivered.event, token.clone())
+            if let PushOutcome::WouldBlock(event) =
+                queue.push_delivered(delivered.event, token.clone())
             {
                 pending = Some(DeliveredBusEvent {
                     event,
@@ -796,7 +799,10 @@ mod tests {
     fn rev2f7bt2_seen_keys_on_incarnation() {
         let mut seen = SeenDeliveries::new();
         assert!(seen.first_seen(&delivered("x", Some("old"))));
-        assert!(!seen.first_seen(&delivered("x", Some("old"))), "same delivery suppressed");
+        assert!(
+            !seen.first_seen(&delivered("x", Some("old"))),
+            "same delivery suppressed"
+        );
         assert!(
             seen.first_seen(&delivered("x", Some("new"))),
             "replacement incarnation is a new delivery"
@@ -822,7 +828,11 @@ mod tests {
         );
         let (frame, token) = q.pop_front_with_token().unwrap();
         assert!(matches!(frame, QueuedFrame::Event(_)));
-        assert_eq!(token.as_deref(), Some("old"), "first frame keeps its own token");
+        assert_eq!(
+            token.as_deref(),
+            Some("old"),
+            "first frame keeps its own token"
+        );
         let (_, token) = q.pop_front_with_token().unwrap();
         assert_eq!(token.as_deref(), Some("new"));
     }

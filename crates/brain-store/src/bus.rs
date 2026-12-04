@@ -316,6 +316,31 @@ pub fn merge_pages_for_delivery(
     Ok(merged)
 }
 
+/// One source's archive gap as [`Bus::archive_gap_for`] reports it
+/// (item 63): a cursor whose spendable position `from_seq` precedes
+/// `eligible_archived` events the subscriber was owed, now archived
+/// at or below `floor_seq` - the oldest LIVE position replay can
+/// resume from. `followable_ids` is bounded by the caller's cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveGap {
+    pub source: BrainName,
+    pub incarnation: String,
+    pub from_seq: i64,
+    pub floor_seq: i64,
+    pub eligible_archived: u64,
+    pub followable_ids: Vec<String>,
+}
+
+/// Per-source slots an ack may CROSS without acking them (item 63):
+/// positions this session was never owed an ack for - an event
+/// ineligible for it under the inbox's delivery predicate (addressed
+/// elsewhere, outside its subscription), or one already archived
+/// below the live window (which a [`StoreError::ResyncRequired`]
+/// notice surfaced and replay can never deliver). The daemon builds
+/// it with [`Bus::skippable_between`]; [`Cursor::advance_skipping`]
+/// consults it only between a position and an acked event.
+pub type SkipSlots = BTreeMap<BrainName, BTreeSet<i64>>;
+
 /// The opaque multi-source delivery cursor (E2): INDEPENDENT
 /// per-source positions, each the last PRESENTED (acked) `seq` for
 /// that source. Blob v1 is the JSON
@@ -750,6 +775,27 @@ impl Cursor {
         &self.inc
     }
 
+    /// This cursor with `source` positioned at `pos` and bound to
+    /// `incarnation` - a REPLAY point ([`ArchiveGap::floor_seq`], the
+    /// oldest live position), never a checkpoint: no receipt backs
+    /// it, so an ack still validates against the stored checkpoint.
+    /// Every other source rides verbatim (unaffected sources are
+    /// never advanced). Any legacy marker on `source` is replaced
+    /// by the explicit binding.
+    pub fn with_recovery_position(
+        &self,
+        source: &BrainName,
+        pos: i64,
+        incarnation: &str,
+    ) -> Cursor {
+        let mut next = self.clone();
+        next.pos.insert(source.clone(), pos);
+        next.inc.insert(source.clone(), incarnation.to_string());
+        next.legacy.remove(source);
+        next.legacy_proof.remove(source);
+        next
+    }
+
     /// This cursor with `source`'s position AND incarnation
     /// binding dropped. Every other source rides verbatim, so a
     /// dropped position redelivers, never skips. (Retirement is
@@ -777,6 +823,18 @@ impl Cursor {
     /// event_id dedupes; the same id at two positions, or two ids at
     /// one (source, seq), is a crossed identity and refuses.
     pub fn advance(&self, acked: &[SourcedEvent]) -> Result<Cursor> {
+        self.advance_skipping(acked, &SkipSlots::new())
+    }
+
+    /// [`Cursor::advance`] that may also cross `skip`: slots the
+    /// caller PROVED this subscriber was never owed an ack for
+    /// (see [`SkipSlots`]). A skipped slot closes a gap exactly as
+    /// an acked one would; a gap with ANY other missing slot — an
+    /// eligible, unacked event — still refuses [`StoreError::AckGap`].
+    /// Only slots beyond the position matter, and only the ones
+    /// between the position and an acked event are ever consulted,
+    /// so a skip set can never move a cursor by itself.
+    pub fn advance_skipping(&self, acked: &[SourcedEvent], skip: &SkipSlots) -> Result<Cursor> {
         let mut by_id: HashMap<&str, (&BrainName, i64)> = HashMap::new();
         let mut by_slot: HashSet<(&BrainName, i64)> = HashSet::new();
         let mut per_source: BTreeMap<&BrainName, Vec<(i64, &str)>> = BTreeMap::new();
@@ -824,11 +882,16 @@ impl Cursor {
                 if seq <= pos {
                     continue; // re-ack; duplicate seqs refused above
                 }
-                let expected = last.checked_add(1).ok_or_else(|| {
+                let mut expected = last.checked_add(1).ok_or_else(|| {
                     StoreError::AckRefused(format!(
                         "event {id} is beyond the last representable seq for {source}"
                     ))
                 })?;
+                if let Some(skippable) = skip.get(source) {
+                    while expected < seq && skippable.contains(&expected) {
+                        expected += 1; // < seq <= i64::MAX: cannot overflow
+                    }
+                }
                 if seq > expected {
                     return Err(StoreError::AckGap {
                         source_brain: source.as_str().to_string(),
@@ -868,6 +931,19 @@ impl Cursor {
     /// gapped, crossed) is decided before any source writes. Pure:
     /// nothing is written here.
     pub fn validate_ack(&self, acked: &[SourcedEvent], sent: &SentIds) -> Result<ValidatedAck> {
+        self.validate_ack_skipping(acked, sent, &SkipSlots::new())
+    }
+
+    /// [`Cursor::validate_ack`] whose contiguity may cross `skip`
+    /// ([`Cursor::advance_skipping`]). Sent evidence is still
+    /// required for every ACKED slot; a skipped slot is never
+    /// acked, so it gains no receipt and no evidence.
+    pub fn validate_ack_skipping(
+        &self,
+        acked: &[SourcedEvent],
+        sent: &SentIds,
+        skip: &SkipSlots,
+    ) -> Result<ValidatedAck> {
         for e in acked {
             let slot = (&e.source, e.event.seq);
             match sent.slot_for(&e.event.event_id) {
@@ -908,7 +984,7 @@ impl Cursor {
                 None => return Err(StoreError::UnsentEvent(e.event.event_id.clone())),
             }
         }
-        let next = self.advance(acked)?;
+        let next = self.advance_skipping(acked, skip)?;
         let mut per_source: BTreeMap<BrainName, Vec<(i64, String)>> = BTreeMap::new();
         let mut committed: BTreeMap<BrainName, Vec<(i64, String)>> = BTreeMap::new();
         for e in acked {
@@ -976,11 +1052,7 @@ impl Cursor {
                 }
             }
             if bound.is_none() {
-                bound = self
-                    .inc
-                    .get(s)
-                    .or_else(|| next.inc.get(s))
-                    .cloned();
+                bound = self.inc.get(s).or_else(|| next.inc.get(s)).cloned();
             }
             if let Some(inc) = bound {
                 source_incarnations.insert(s.clone(), inc);
@@ -1029,6 +1101,18 @@ impl Cursor {
         reconciled: &Cursor,
         acked: &[SourcedEvent],
         sent: &SentIds,
+    ) -> Result<ValidatedAck> {
+        self.validate_ack_reconciled_skipping(reconciled, acked, sent, &SkipSlots::new())
+    }
+
+    /// [`Cursor::validate_ack_reconciled`] whose contiguity may
+    /// cross `skip` ([`Cursor::advance_skipping`]).
+    pub fn validate_ack_reconciled_skipping(
+        &self,
+        reconciled: &Cursor,
+        acked: &[SourcedEvent],
+        sent: &SentIds,
+        skip: &SkipSlots,
     ) -> Result<ValidatedAck> {
         // 2f7b t1 F4: an EMPTY ack names no events — preserve
         // this cursor EXACTLY (positions, bindings, and any
@@ -1109,7 +1193,7 @@ impl Cursor {
                 )));
             }
         }
-        let mut validated = reconciled.validate_ack(acked, sent)?;
+        let mut validated = reconciled.validate_ack_skipping(acked, sent, skip)?;
         // The checkpoint's own legacy positions the reconciliation
         // KEPT (the receipt-proven upgrade) are predecessors too
         // (turn-7 F4): whichever receipt keys the caller used to
@@ -1737,14 +1821,18 @@ impl BusCloseout {
 }
 
 /// The deterministic space-side closeout completion identity (D3):
-/// derived from the bundle's CANONICAL name plus its bus head seq
-/// at closeout, hashed to a stable ULID exactly like
+/// derived from the bundle's CANONICAL name plus its durable source
+/// INCARNATION ([`Bus::source_incarnation`], minted with the
+/// partition file), hashed to a stable ULID exactly like
 /// [`source_event_id_for_version`]. A delete that crashes after the
 /// space append and is retried recomputes the same id, and
-/// [`Bus::append`]'s `event_id` dedupe returns the original — the
-/// closeout is recorded exactly once.
-pub fn closeout_event_id(bundle_canonical: &BrainName, head_seq: i64) -> String {
-    source_event_id_for_version(&format!("braind-closeout:{bundle_canonical}:{head_seq}"))
+/// [`Bus::append`]'s `event_id` dedupe returns the original — one
+/// closeout per bundle LIFETIME. The name alone (or name + head
+/// seq, which is 0 for every empty bundle) is not a lifetime: a
+/// bundle deleted and recreated under a reused name is a new
+/// incarnation and records its own closeout.
+pub fn closeout_event_id(bundle_canonical: &BrainName, incarnation: &str) -> String {
+    source_event_id_for_version(&format!("braind-closeout:{bundle_canonical}:{incarnation}"))
 }
 
 /// Refuse a malformed emit before any source state lands: a queued
@@ -3405,6 +3493,117 @@ impl Bus<'_> {
                 incarnation: incarnation.clone(),
             })
             .collect())
+    }
+
+    /// The slots strictly between `after_seq` and `upto_seq` that an
+    /// ack of an event at `upto_seq` may CROSS without acking them
+    /// ([`SkipSlots`]): every ARCHIVED slot (below the live window:
+    /// replay can never deliver it, and the Resync notice is how it
+    /// was surfaced), and every live event `eligible` rejects (this
+    /// subscriber was never delivered it). A live event `eligible`
+    /// accepts is never returned - it stays an ack gap. ONE snapshot,
+    /// like [`Bus::page_after_matching`]; tags ride along so the
+    /// predicate sees exactly what a delivery filter sees.
+    pub fn skippable_between(
+        &self,
+        after_seq: i64,
+        upto_seq: i64,
+        eligible: &dyn Fn(&SourcedEvent) -> bool,
+    ) -> Result<BTreeSet<i64>> {
+        let mut out = BTreeSet::new();
+        if upto_seq <= after_seq.saturating_add(1) {
+            return Ok(out); // nothing strictly between
+        }
+        let source = self.canonical_source()?;
+        let incarnation = Some(self.source_incarnation()?);
+        let mut conn = self.p.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT seq FROM bus_events_archive WHERE seq > ?1 AND seq < ?2 ORDER BY seq",
+            )?;
+            for seq in stmt.query_map(params![after_seq, upto_seq], |r| r.get::<_, i64>(0))? {
+                out.insert(seq?);
+            }
+        }
+        let mut stmt = tx.prepare(&format!(
+            "SELECT {EVENT_COLS} FROM bus_events WHERE seq > ?1 AND seq < ?2 ORDER BY seq"
+        ))?;
+        let mut rows = stmt.query(params![after_seq, upto_seq])?;
+        while let Some(row) = rows.next()? {
+            let ev = with_tags(&tx, row_to_event(row, None)?)?;
+            let seq = ev.seq;
+            let sourced = SourcedEvent {
+                source: source.clone(),
+                event: ev,
+                incarnation: incarnation.clone(),
+            };
+            if !eligible(&sourced) {
+                out.insert(seq);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The archive gap behind a pre-window refusal, for the one
+    /// recovery path (item 63, de0a F2): when `cursor`'s spendable
+    /// position here precedes ELIGIBLE archived events, report the
+    /// source, its live incarnation, the oldest LIVE position replay
+    /// can resume from (`floor_seq`: the position AT the floor
+    /// replays normally), the exact eligible-archived count, and up
+    /// to `id_cap` of their ids in seq order (archived events keep
+    /// their identity, so each id still resolves). `None` when
+    /// nothing eligible was archived past the position - the same
+    /// predicate semantics as [`Bus::page_after_matching`]. Read-only:
+    /// no ack is minted and no checkpoint moves.
+    pub fn archive_gap_for(
+        &self,
+        cursor: &Cursor,
+        agents: &[String],
+        eligible: &dyn Fn(&SourcedEvent) -> bool,
+        id_cap: usize,
+    ) -> Result<Option<ArchiveGap>> {
+        let (source, pos) = self.effective_position_for(cursor, agents)?;
+        let incarnation = self.source_incarnation()?;
+        let mut conn = self.p.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let floor_seq = floor_in(&tx)?;
+        if pos >= floor_seq {
+            return Ok(None);
+        }
+        let mut stmt = tx.prepare(&format!(
+            "SELECT {EVENT_COLS}, archived_at FROM bus_events_archive \
+             WHERE seq > ?1 AND seq <= ?2 ORDER BY seq ASC"
+        ))?;
+        let mut rows = stmt.query(params![pos, floor_seq])?;
+        let mut eligible_archived = 0u64;
+        let mut followable_ids = Vec::new();
+        while let Some(row) = rows.next()? {
+            let archived_at = Some(row.get::<_, String>(10)?);
+            let ev = with_tags(&tx, row_to_event(row, archived_at)?)?;
+            let sourced = SourcedEvent {
+                source: source.clone(),
+                event: ev,
+                incarnation: None,
+            };
+            if eligible(&sourced) {
+                eligible_archived += 1;
+                if followable_ids.len() < id_cap {
+                    followable_ids.push(sourced.event.event_id);
+                }
+            }
+        }
+        if eligible_archived == 0 {
+            return Ok(None);
+        }
+        Ok(Some(ArchiveGap {
+            source,
+            incarnation,
+            from_seq: pos,
+            floor_seq,
+            eligible_archived,
+            followable_ids,
+        }))
     }
 
     /// The presented-ack for THIS source: resolve `event_ids` in this
@@ -10306,7 +10505,9 @@ mod tests {
             .unwrap();
         let x1 = p1.bus().sourced(&x).unwrap().unwrap();
         let mut sent_old = SentIds::new("sess-a", "agent-a");
-        sent_old.mark_sent_events(std::slice::from_ref(&x1)).unwrap();
+        sent_old
+            .mark_sent_events(std::slice::from_ref(&x1))
+            .unwrap();
         // Direct path 1: validate_ack on an unbound cursor,
         // then record_presented on the replacement.
         let token = Cursor::new()
@@ -10336,7 +10537,10 @@ mod tests {
         // Control: the same evidence settles on the log that
         // actually delivered it.
         p1.bus().record_presented(&token).unwrap();
-        assert_eq!(p1.bus().acks(&x, "agent-a").unwrap(), vec![AckState::Presented]);
+        assert_eq!(
+            p1.bus().acks(&x, "agent-a").unwrap(),
+            vec![AckState::Presented]
+        );
     }
 
     // 2f7b turn-2 F5: direct store replay of a retired v1 (or
@@ -10389,5 +10593,163 @@ mod tests {
             [fresh[0].seq],
             "recovery cursor delivers replacement seq 1"
         );
+    }
+
+    // ── item 63 (de0a F1/F2/F10): skippable gaps, archive gap probe,
+    // incarnation-keyed closeout ────────────────────────────────────
+
+    fn item63_append(p: &Partition, n: u128, tags: &[&str]) -> String {
+        let mut ev = NewEvent::new(e4_id(n), EventClass::Chat, "m");
+        ev.tags = tags.iter().map(|t| t.to_string()).collect();
+        p.bus()
+            .append_with_caps(&ev, &BusCaps::default(), e4_t0())
+            .unwrap()
+            .event_id
+    }
+
+    // The ack rule crosses only the slots the caller listed, only
+    // between the position and an acked slot; an unlisted hole still
+    // refuses and names the first missing slot.
+    #[test]
+    fn item63_advance_skipping_crosses_only_listed_slots() {
+        let (_d, p) = partition();
+        let ids: Vec<String> = (1..=4).map(|n| item63_append(&p, n, &[])).collect();
+        let slot = |i: usize| p.bus().sourced(&ids[i]).unwrap().unwrap();
+        let source = slot(0).source.clone();
+        let skip = |seqs: &[i64]| -> SkipSlots {
+            BTreeMap::from([(source.clone(), seqs.iter().copied().collect())])
+        };
+        let cursor = Cursor::new();
+        // Acking seq 4 with 1 and 2 skippable but 3 missing: gap at 3.
+        match cursor
+            .advance_skipping(&[slot(3)], &skip(&[1, 2]))
+            .unwrap_err()
+        {
+            StoreError::AckGap {
+                expected, found, ..
+            } => assert_eq!((expected, found), (3, 4)),
+            other => panic!("expected AckGap, got {other}"),
+        }
+        // With 3 listed too the same ack advances to 4.
+        let next = cursor
+            .advance_skipping(&[slot(3)], &skip(&[1, 2, 3]))
+            .unwrap();
+        assert_eq!(next.position(&source), 4);
+        // No skip set is exactly the old rule.
+        assert!(matches!(
+            cursor.advance(&[slot(3)]).unwrap_err(),
+            StoreError::AckGap {
+                expected: 1,
+                found: 4,
+                ..
+            }
+        ));
+        // A skip set alone never moves a cursor.
+        assert_eq!(
+            cursor.advance_skipping(&[], &skip(&[1, 2, 3])).unwrap(),
+            cursor
+        );
+        // Slots listed beyond the acked slot are never consulted.
+        let next = cursor.advance_skipping(&[slot(0)], &skip(&[2, 3])).unwrap();
+        assert_eq!(next.position(&source), 1);
+    }
+
+    // skippable_between: archived slots always; live slots only when
+    // the delivery predicate rejects them. An eligible live slot
+    // stays an ack gap.
+    #[test]
+    fn item63_skippable_between_is_archived_or_ineligible_never_eligible() {
+        let (_d, p) = partition();
+        let e1 = item63_append(&p, 1, &[]);
+        let _e2 = item63_append(&p, 2, &["wanted/a"]);
+        let _e3 = item63_append(&p, 3, &[]);
+        let _e4 = item63_append(&p, 4, &["wanted/b"]);
+        archive(&p, &e1);
+        let spec = NameSpec::parse("wanted/").unwrap();
+        let eligible = |ev: &SourcedEvent| ev.matches(&spec);
+        // seq 1 archived, seq 2 eligible, seq 3 ineligible; 4 is the bound.
+        assert_eq!(
+            p.bus().skippable_between(0, 4, &eligible).unwrap(),
+            BTreeSet::from([1, 3])
+        );
+        // Nothing strictly between: empty without reading anything.
+        assert!(p
+            .bus()
+            .skippable_between(3, 4, &eligible)
+            .unwrap()
+            .is_empty());
+        assert!(p
+            .bus()
+            .skippable_between(4, 4, &eligible)
+            .unwrap()
+            .is_empty());
+    }
+
+    // archive_gap_for: the eligible archived count is exact, ids are
+    // bounded and in seq order, the recovery position is the floor,
+    // and a cursor at/above the floor or a subscriber owed nothing
+    // archived has no gap. The cursor itself is never moved.
+    #[test]
+    fn item63_archive_gap_reports_exact_count_bounded_ids_and_floor() {
+        let (_d, p) = partition();
+        let ids: Vec<String> = (1..=5)
+            .map(|n| item63_append(&p, n, if n == 2 || n == 3 { &["wanted/x"] } else { &[] }))
+            .collect();
+        for id in &ids[..3] {
+            archive(&p, id);
+        }
+        let spec = NameSpec::parse("wanted/").unwrap();
+        let eligible = |ev: &SourcedEvent| ev.matches(&spec);
+        let cursor = Cursor::new();
+        let gap = p
+            .bus()
+            .archive_gap_for(&cursor, &[], &eligible, 1)
+            .unwrap()
+            .expect("two eligible events were archived");
+        assert_eq!(gap.source, p.bus().canonical_source().unwrap());
+        assert_eq!(gap.incarnation, p.bus().source_incarnation().unwrap());
+        assert_eq!((gap.from_seq, gap.floor_seq), (0, 3));
+        assert_eq!(gap.eligible_archived, 2, "the count is exact");
+        assert_eq!(gap.followable_ids, [ids[1].clone()], "ids are capped");
+        // Owed nothing archived: no gap.
+        assert!(p
+            .bus()
+            .archive_gap_for(&cursor, &[], &|_| false, 5)
+            .unwrap()
+            .is_none());
+        // At the floor: nothing precedes the live window.
+        let at_floor = cursor.with_recovery_position(&gap.source, 3, &gap.incarnation);
+        assert!(p
+            .bus()
+            .archive_gap_for(&at_floor, &[], &eligible, 5)
+            .unwrap()
+            .is_none());
+        assert_eq!(cursor, Cursor::new(), "the probe moved nothing");
+    }
+
+    // The recovery cursor rewrites ONLY the named source.
+    #[test]
+    fn item63_recovery_position_touches_only_its_source() {
+        let a = BrainName::parse("tester/testhost/a").unwrap();
+        let b = BrainName::parse("tester/testhost/b").unwrap();
+        let base =
+            Cursor::from_positions(BTreeMap::from([(a.clone(), 2), (b.clone(), 7)])).unwrap();
+        let rec = base.with_recovery_position(&a, 9, "inc-a");
+        assert_eq!((rec.position(&a), rec.incarnation(&a)), (9, Some("inc-a")));
+        assert_eq!(rec.position(&b), 7, "unaffected source rides verbatim");
+        assert_eq!(rec.incarnation(&b), base.incarnation(&b));
+        assert_eq!(base.position(&a), 2, "the input is untouched");
+    }
+
+    // F10: one closeout id per bundle LIFETIME - stable across
+    // retries of one incarnation, distinct across incarnations.
+    #[test]
+    fn item63_closeout_id_is_keyed_by_incarnation() {
+        let bundle = BrainName::parse("tester/testhost/plan/run").unwrap();
+        let again = closeout_event_id(&bundle, "inc-one");
+        assert_eq!(closeout_event_id(&bundle, "inc-one"), again);
+        assert_ne!(closeout_event_id(&bundle, "inc-two"), again);
+        let other = BrainName::parse("tester/testhost/plan/other").unwrap();
+        assert_ne!(closeout_event_id(&other, "inc-one"), again);
     }
 }

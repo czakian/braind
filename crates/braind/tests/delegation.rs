@@ -1270,3 +1270,218 @@ async fn i64_list_ready_sweeps_expired_claims() {
         "expired claim is back on the frontier: {ready}"
     );
 }
+
+// ── plan/braind-next item 72 (re-reviews de0a F3 / 472f F2) ──
+
+async fn plan_status(st: &AppState, session: &str, id: i64, status: &str) -> Result<Value, String> {
+    tools::dispatch(
+        st,
+        session,
+        "plan",
+        json!({ "brain": "room", "op": "update", "id": id, "status": status }),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// A delegation claimed by sess-b (the holder); sess-a is the
+/// delegator/gate and sess-c a bystander. Returns the item id.
+async fn held_delegation(st: &AppState, lease_secs: u64, request_id: &str) -> i64 {
+    register(st, "sess-a", None, &["room"]).await;
+    let agent_b = register(st, "sess-b", None, &["room"]).await;
+    register(st, "sess-c", None, &["room"]).await;
+    let first = dispatch(st, "sess-a", "bus", delegate_args(&agent_b, request_id)).await;
+    let id = first["item_id"].as_i64().unwrap();
+    dispatch(
+        st,
+        "sess-b",
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": id, "lease_secs": lease_secs }),
+    )
+    .await;
+    id
+}
+
+/// F16: the claim HOLDER pauses (in_progress -> blocked) and resumes
+/// (blocked -> in_progress) over the wire; the claim (agent, epoch,
+/// lease) survives both moves, and the holder can still finish with
+/// propose.
+#[tokio::test]
+async fn i72_holder_pauses_and_resumes_a_held_claim() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let id = held_delegation(&st, 3600, "i72-pause").await;
+    let (a, b) = ("sess-a", "sess-b");
+    let before = dispatch(&st, a, "plan", plan_get_args(id)).await;
+
+    let paused = plan_status(&st, b, id, "blocked").await.unwrap();
+    assert_eq!(paused["status"], "blocked", "{paused}");
+    let got = dispatch(&st, a, "plan", plan_get_args(id)).await;
+    assert_eq!(
+        got["claim"], before["claim"],
+        "pause keeps the claim: {got}"
+    );
+
+    let resumed = plan_status(&st, b, id, "in_progress").await.unwrap();
+    assert_eq!(resumed["status"], "in_progress", "{resumed}");
+    let got = dispatch(&st, a, "plan", plan_get_args(id)).await;
+    assert_eq!(
+        got["claim"], before["claim"],
+        "resume keeps the claim: {got}"
+    );
+
+    // Completion still goes through propose/accept.
+    dispatch(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "propose", "id": id }),
+    )
+    .await;
+    let got = dispatch(&st, a, "plan", plan_get_args(id)).await;
+    assert_eq!(got["status"], "awaiting_review", "{got}");
+}
+
+/// F16: only the holder may pause/resume, and nothing but the
+/// in_progress <-> blocked pair is open to it (item 64's guarantee).
+#[tokio::test]
+async fn i72_non_holder_and_other_moves_stay_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let id = held_delegation(&st, 3600, "i72-refuse").await;
+    let (a, b, c) = ("sess-a", "sess-b", "sess-c");
+
+    // A non-holder (bystander or the delegator itself) cannot pause.
+    for who in [c, a] {
+        let err = plan_status(&st, who, id, "blocked").await.unwrap_err();
+        assert!(err.contains("held by a docket claim"), "{who}: {err}");
+    }
+    // The holder cannot complete, drop, or reopen in place.
+    for target in ["done", "dropped", "open"] {
+        let err = plan_status(&st, b, id, target).await.unwrap_err();
+        assert!(
+            err.contains("propose") && err.contains("accept"),
+            "{target}: {err}"
+        );
+    }
+    // Paused: still only the holder may resume, and only to in_progress.
+    plan_status(&st, b, id, "blocked").await.unwrap();
+    for who in [c, a] {
+        let err = plan_status(&st, who, id, "in_progress").await.unwrap_err();
+        assert!(err.contains("held by a docket claim"), "{who}: {err}");
+    }
+    for target in ["done", "dropped", "open"] {
+        let err = plan_status(&st, b, id, target).await.unwrap_err();
+        assert!(
+            err.contains("propose") && err.contains("accept"),
+            "paused {target}: {err}"
+        );
+    }
+    let got = dispatch(&st, a, "plan", plan_get_args(id)).await;
+    assert_eq!(got["status"], "blocked", "{got}");
+}
+
+/// F16: a blocked claim whose lease has lapsed is frozen by expiry
+/// (never swept) — recovery must not need the dead holder. Any
+/// caller may move it; leaving blocked voids the stale claim so its
+/// holder's late propose cannot bind and a new agent can claim.
+#[tokio::test]
+async fn i72_lapsed_blocked_claim_is_recoverable() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let id = held_delegation(&st, 0, "i72-lapsed").await;
+    let (a, b, c) = ("sess-a", "sess-b", "sess-c");
+    plan_status(&st, b, id, "blocked").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    // Expiry leaves the blocked row frozen.
+    let got = dispatch(&st, a, "plan", plan_get_args(id)).await;
+    assert_eq!(got["status"], "blocked", "{got}");
+    let stale_epoch = got["claim"]["epoch"].as_i64().unwrap();
+
+    let reopened = plan_status(&st, a, id, "open").await.unwrap();
+    assert_eq!(reopened["status"], "open", "{reopened}");
+    let got = dispatch(&st, a, "plan", plan_get_args(id)).await;
+    assert!(
+        got["claim"]["agent_id"].is_null(),
+        "the lapsed claim is voided: {got}"
+    );
+    assert!(
+        got["claim"]["epoch"].as_i64().unwrap() > stale_epoch,
+        "epoch advances so the dead holder cannot propose: {got}"
+    );
+    // The bystander can now take the work over.
+    dispatch(
+        &st,
+        c,
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": id, "lease_secs": 3600 }),
+    )
+    .await;
+    let got = dispatch(&st, a, "plan", plan_get_args(id)).await;
+    assert_eq!(got["status"], "in_progress", "{got}");
+}
+
+/// Codex P2 on 0b1d75f: the FORMER holder's pause/resume right ends
+/// with its lease. A blocked claim whose lease lapsed (nothing swept
+/// it) cannot be resumed under the stale claim and epoch: the
+/// holder's resume takes the recovery path (claim voided, epoch
+/// advanced, work back on the frontier), a late propose under the
+/// old epoch refuses, and the holder re-claims to continue.
+#[tokio::test]
+async fn i72_former_holder_cannot_resume_a_lapsed_blocked_claim() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let id = held_delegation(&st, 0, "i72-former-holder").await;
+    let b = "sess-b";
+    let stale_epoch = 1;
+    plan_status(&st, b, id, "blocked").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // No get/list ran: nothing has swept. The holder resumes.
+    let resumed = plan_status(&st, b, id, "in_progress").await.unwrap();
+    assert_eq!(
+        resumed["status"], "open",
+        "recovery, not a resume: {resumed}"
+    );
+    assert!(
+        resumed.get("claim_agent_id").is_none_or(Value::is_null),
+        "claim voided: {resumed}"
+    );
+    assert!(
+        resumed["claim_epoch"].as_i64().unwrap() > stale_epoch,
+        "epoch advanced: {resumed}"
+    );
+
+    // A propose under the old epoch refuses.
+    let err = tools::dispatch(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "propose", "id": id, "expected_epoch": stale_epoch }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(!err.is_empty());
+    let got = dispatch(&st, "sess-a", "plan", plan_get_args(id)).await;
+    assert_eq!(got["status"], "open", "{got}");
+
+    // The holder re-claims at a newer epoch and continues.
+    dispatch(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": id, "lease_secs": 3600 }),
+    )
+    .await;
+    let got = dispatch(&st, "sess-a", "plan", plan_get_args(id)).await;
+    assert_eq!(got["status"], "in_progress", "{got}");
+    assert!(
+        got["claim"]["epoch"].as_i64().unwrap() > stale_epoch + 1,
+        "{got}"
+    );
+    // ... and, within the fresh lease, can still pause and resume.
+    plan_status(&st, b, id, "blocked").await.unwrap();
+    let back = plan_status(&st, b, id, "in_progress").await.unwrap();
+    assert_eq!(back["status"], "in_progress", "{back}");
+}

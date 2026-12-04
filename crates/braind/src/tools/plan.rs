@@ -355,6 +355,9 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
                     note: a.note,
                     expect_status: a.expect_status,
                     actor: actor_str,
+                    // The session's registered agent_id: lets a claim HOLDER
+                    // pause/resume its own held item (item 72).
+                    holder_agent_id: state.session(session_id).agent_id.clone(),
                     emit,
                 },
             )?;

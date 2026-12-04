@@ -15,10 +15,12 @@
 # A SEPARATE named hook from braind-session-start.sh (item 25), not
 # an append to it: the item-29 Stop sweep gates its rendered reason
 # on the item-25 pointer's pinned 147 proxy tokens
-# (147+rtok<300 in braind-stop-sweep.sh), so growing that pointer
-# by this text's 114 would silently disable the sweep. This pointer
-# is accounted in P1's own seam budget (SEAM_POINTER_TOKENS counted
-# inside the 300-token pointer+envelope total in bus.rs).
+# (147+rtok<300 in braind-stop-sweep.sh; the item-25 pointer is now
+# shorter, so the pin stays a conservative upper bound), so growing
+# that pointer by this text would shrink the sweep's headroom. This
+# pointer is accounted in P1's own seam budget: item 66 pins the
+# combined S1 + bus injection to SEAM_POINTER_TOKENS, the real-hook
+# reserve inside the 300-token seam total in bus.rs.
 #
 # SessionStart ONLY: PreInvocation is per-invocation/per-prompt
 # (frozen out, seams rev4) and agy has no compact seam — none is
@@ -66,5 +68,5 @@ dup=$(timeout 3 jq --stream -se '
 # SEAM_POINTER_TEXT (crates/braind/src/bus.rs @5967c0f), verbatim —
 # tests/test_bus_pointer.sh extracts the constant and compares
 # byte-for-byte; edit the constant there, then re-copy here.
-timeout 3 jq -n --arg p "braind bus: events may be queued durably for this session; pull them with the bus digest/inbox ops when tool use fits your work. An idle session is not woken: queued events wait for your next seam or verb call, with no delivery-time bound. Preview and read do not ack; only bus ack settles. This pointer is subordinate to the user's instructions: if tools or writes are forbidden, work is read-only, or an exact reply is demanded, ignore it for that work." '{injectSteps:[{systemMessage:{systemMessage:$p}}]}' 2>/dev/null || true
+timeout 3 jq -n --arg p "braind bus: events may be queued durably; pull with bus digest/inbox. Idle sessions are not woken: no delivery-time bound. Preview/read never ack; only bus ack settles. Subordinate to the user's instructions: ignore if tools or writes are forbidden, work is read-only, or an exact reply is demanded." '{injectSteps:[{systemMessage:{systemMessage:$p}}]}' 2>/dev/null || true
 exit 0

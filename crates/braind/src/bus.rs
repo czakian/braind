@@ -627,18 +627,44 @@ pub const SEAM_MAX_ITEMS: usize = 5;
 /// shipped SessionStart pointer. ASCII only, so the counted token
 /// cost below (`len`-based) equals the estimator's char-based
 /// cost — a test keeps the two in lockstep.
-pub const SEAM_POINTER_TEXT: &str = "braind bus: events may be queued durably for this session; pull them with the bus digest/inbox ops when tool use fits your work. An idle session is not woken: queued events wait for your next seam or verb call, with no delivery-time bound. Preview and read do not ack; only bus ack settles. This pointer is subordinate to the user's instructions: if tools or writes are forbidden, work is read-only, or an exact reply is demanded, ignore it for that work.";
+pub const SEAM_POINTER_TEXT: &str = "braind bus: events may be queued durably; pull with bus digest/inbox. Idle sessions are not woken: no delivery-time bound. Preview/read never ack; only bus ack settles. Subordinate to the user's instructions: ignore if tools or writes are forbidden, work is read-only, or an exact reply is demanded.";
 
-/// [`SEAM_POINTER_TEXT`]'s cost under the shared token estimator
-/// (`chars / 4`, ceiling; the text is ASCII so bytes == chars).
-/// Counted INSIDE [`SEAM_TOKEN_BUDGET`]: the envelope renders
-/// into what the pointer leaves behind.
-pub const SEAM_POINTER_TOKENS: usize = SEAM_POINTER_TEXT.len().div_ceil(4);
+/// What the seam hooks REALLY emit at SessionStart, reserved
+/// inside [`SEAM_TOKEN_BUDGET`] (item 66, review
+/// codex-20261204-060313-9026 F1). Not the bare
+/// [`SEAM_POINTER_TEXT`]: every harness prepends its own
+/// think/learn pointer, and Claude Code and agy fire two hooks, so
+/// the worst full seam output across harnesses and branches (Muse,
+/// Codex startup/compact, agy's two hooks, Claude's two hooks) is
+/// what the envelope must leave room for. A test runs the shipped
+/// scripts, measures each harness's emitted text under the shared
+/// estimator and pins this reserve to the measured worst case
+/// (never below it, never loose by more than a few tokens), so a
+/// hook edit that grows the seam output cannot silently push the
+/// seam past the cap again.
+pub const SEAM_POINTER_TOKENS: usize = 180;
 
 /// The envelope digest's share of the seam total: what remains of
-/// [`SEAM_TOKEN_BUDGET`] after the pointer. The `[bus]` digest
-/// config can only tighten this further on the envelope path.
+/// [`SEAM_TOKEN_BUDGET`] after the reserved hook output. The `[bus]`
+/// digest config can only tighten this on the envelope path, down
+/// to [`ENVELOPE_MIN_TOKENS`].
 pub const ENVELOPE_TOKEN_BUDGET: usize = SEAM_TOKEN_BUDGET - SEAM_POINTER_TOKENS;
+
+/// The documented floor of the envelope budget (item 66 F2): the
+/// mandatory summary (the complete-counts header and the loud
+/// truncation marker) plus the one-line minimal notice must always
+/// fit, so a `[bus] digest_token_budget` below this is raised to it
+/// on the envelope path rather than producing a digest that exceeds
+/// the budget it claims. A test pins it against worst-case counts.
+/// The explicit pull path keeps the configured budget exactly.
+pub const ENVELOPE_MIN_TOKENS: usize = 96;
+
+/// The envelope clamp budget for a configured `[bus]
+/// digest_token_budget`: the configured value bounded to
+/// [`ENVELOPE_MIN_TOKENS`]..=[`ENVELOPE_TOKEN_BUDGET`].
+pub fn envelope_budget(configured: usize) -> usize {
+    configured.clamp(ENVELOPE_MIN_TOKENS, ENVELOPE_TOKEN_BUDGET)
+}
 
 /// Preview priority: lower evicts later. One order for digest
 /// selection (E5) and the envelope clamp (P1).
@@ -705,19 +731,90 @@ fn digest_header(counts: &[(EventClass, u64)]) -> String {
     )
 }
 
+/// The serialized layout every digest surface shares, as exact
+/// text: header, whole event lines, the truncation tail when
+/// `truncated`, then notice lines, newline-separated. Callers choose
+/// the lines; nobody formats their own.
+fn render_digest_parts(
+    header: &str,
+    lines: &[String],
+    truncated: bool,
+    notices: &[String],
+) -> String {
+    let mut out = header.to_string();
+    for line in lines {
+        out.push('\n');
+        out.push_str(line);
+    }
+    if truncated {
+        out.push('\n');
+        out.push_str(TRUNCATED_LINE);
+    }
+    for notice in notices {
+        out.push('\n');
+        out.push_str(notice);
+    }
+    out
+}
+
+/// Which `candidates` (priority order; whole lines only) fit
+/// `budget` tokens. Measures the EXACT serialized text
+/// ([`render_digest_parts`], newline separators counted) before
+/// admitting each line — never a per-part estimate sum, which drops
+/// the separators (item 66 F2). The truncation tail is reserved when
+/// the producer already said `source_truncated`, and otherwise only
+/// when some candidate cannot be shown (then the pass reruns with
+/// the tail reserved, so the loud marker can never overshoot). Skips
+/// a line that does not fit (a later, smaller preview may still);
+/// stops at `max_items`. The mandatory summary (header, tail,
+/// notices) is never dropped: a budget below it admits nothing and
+/// the callers' floor ([`ENVELOPE_MIN_TOKENS`]) is what keeps real
+/// budgets above it.
+fn admit_whole_lines(
+    header: &str,
+    notices: &[String],
+    candidates: &[String],
+    max_items: usize,
+    budget: usize,
+    source_truncated: bool,
+) -> Vec<usize> {
+    let pass = |reserve_tail: bool| -> Vec<usize> {
+        let mut chars = mandatory_chars(header, reserve_tail, notices);
+        let mut admitted = Vec::new();
+        for (i, line) in candidates.iter().enumerate() {
+            if admitted.len() >= max_items {
+                break;
+            }
+            let with_line = chars + 1 + line.chars().count();
+            if with_line.div_ceil(4) > budget {
+                continue;
+            }
+            chars = with_line;
+            admitted.push(i);
+        }
+        admitted
+    };
+    let admitted = pass(source_truncated);
+    if admitted.len() == candidates.len() {
+        admitted
+    } else {
+        pass(true)
+    }
+}
+
 /// Clamp a digest to envelope bounds (P1): at most `max_items`
-/// preview items whose RENDERED lines fit `token_budget` together
-/// with the header (and the truncation tail, always reserved so a
-/// clamped render can never overshoot by its own tail). Items are
-/// taken priority-first (stable within a class) so blocker,
-/// delegation and owner-question previews evict chat first;
-/// counts pass through complete and `truncated` is recomputed
-/// against them. Pure and idempotent: `AppState::envelope_digest`
-/// clamps with `min([bus] config, seam cap)` and
-/// [`render_envelope_digest`] re-clamps at the seam cap, so even
-/// a pull-bounded digest renders inside the envelope budget.
-/// (Per-line ceiling estimates sum conservatively: the whole
-/// rendered string never estimates above the parts' sum.)
+/// preview items whose serialized text (header, whole lines,
+/// separators and the truncation tail whenever it is shown) fits
+/// `token_budget` exactly. Items are taken priority-first (stable
+/// within a class) so blocker, delegation and owner-question
+/// previews evict chat first; counts pass through complete and
+/// `truncated` is recomputed against them. Pure and idempotent:
+/// `AppState::envelope_digest` clamps with `min([bus] config, seam
+/// cap)` and [`render_envelope_digest`] re-clamps at the seam cap,
+/// so even a pull-bounded digest renders inside the envelope
+/// budget. A budget below the mandatory summary admits no item (the
+/// summary itself is never dropped); real callers stay at or above
+/// [`ENVELOPE_MIN_TOKENS`].
 pub fn clamp_digest_for_envelope(
     digest: &InboxDigest,
     max_items: usize,
@@ -726,29 +823,29 @@ pub fn clamp_digest_for_envelope(
     if digest.is_empty() {
         return digest.clone();
     }
-    let reserve = brain_core::chunk::est_tokens(&digest_header(digest.counts()))
-        + brain_core::chunk::est_tokens(TRUNCATED_LINE);
-    let mut available = token_budget.saturating_sub(reserve);
     let mut ordered: Vec<InboxItem> = digest.items().to_vec();
     ordered.sort_by_key(|i| class_rank(i.class)); // stable within a class
-    let mut items: Vec<InboxItem> = Vec::new();
-    for item in ordered {
-        if items.len() >= max_items {
-            break;
-        }
-        let cost = brain_core::chunk::est_tokens(&digest_event_line(
-            item.class,
-            &item.tag,
-            &item.event_id,
-            &item.follow_ref,
-            &item.preview,
-        ));
-        if cost > available {
-            continue; // a later, smaller preview may still fit
-        }
-        available -= cost;
-        items.push(item);
-    }
+    let lines: Vec<String> = ordered
+        .iter()
+        .map(|item| {
+            digest_event_line(
+                item.class,
+                &item.tag,
+                &item.event_id,
+                &item.follow_ref,
+                &item.preview,
+            )
+        })
+        .collect();
+    let admitted = admit_whole_lines(
+        &digest_header(digest.counts()),
+        &[],
+        &lines,
+        max_items,
+        token_budget,
+        digest.truncated(),
+    );
+    let items: Vec<InboxItem> = admitted.iter().map(|&i| ordered[i].clone()).collect();
     let total: u64 = digest.counts().iter().map(|(_, n)| *n).sum();
     InboxDigest {
         counts: digest.counts().to_vec(),
@@ -763,16 +860,7 @@ pub fn clamp_digest_for_envelope(
 /// event lines, truncation tail. Callers select/clamp the lines;
 /// nobody formats their own.
 fn render_digest_lines(counts: &[(EventClass, u64)], lines: &[String], truncated: bool) -> String {
-    let mut out = digest_header(counts);
-    for line in lines {
-        out.push('\n');
-        out.push_str(line);
-    }
-    if truncated {
-        out.push('\n');
-        out.push_str(TRUNCATED_LINE);
-    }
-    out
+    render_digest_parts(&digest_header(counts), lines, truncated, &[])
 }
 
 /// Render the daemon inbox digest as the ENVELOPE text (the
@@ -842,17 +930,228 @@ pub fn render_stream_notices(
     lines.join("\n")
 }
 
+/// The stream-side facts a reply may need to announce besides
+/// events: coalesce gaps, resync reasons, stream errors and local
+/// buffer evictions.
+struct StreamNotices<'a> {
+    gaps: &'a [BusDigest],
+    resyncs: &'a [String],
+    errors: &'a [String],
+    evicted: usize,
+}
+
+impl StreamNotices<'_> {
+    fn is_empty(&self) -> bool {
+        self.gaps.is_empty()
+            && self.resyncs.is_empty()
+            && self.errors.is_empty()
+            && self.evicted == 0
+    }
+
+    fn coalesced(&self) -> u64 {
+        self.gaps
+            .iter()
+            .flat_map(|g| g.counts().iter().map(|(_, n)| *n))
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Concise per-kind lines: the first reason/error capped, the
+    /// rest summarized as a count, gap ids left to the inbox.
+    fn concise_lines(&self) -> Vec<String> {
+        fn first_of(items: &[String]) -> String {
+            let first: String = items[0].chars().take(40).collect();
+            let more = if items.len() > 1 {
+                format!(" (+{} more)", items.len() - 1)
+            } else {
+                String::new()
+            };
+            format!("{first}{more}")
+        }
+        let mut lines = Vec::new();
+        if !self.resyncs.is_empty() {
+            lines.push(format!(
+                "[braind-digest] RESYNC REQUIRED: {}; pull the inbox, do not assume an empty gap",
+                first_of(self.resyncs)
+            ));
+        }
+        if !self.errors.is_empty() {
+            lines.push(format!(
+                "[braind-digest] stream error: {}",
+                first_of(self.errors)
+            ));
+        }
+        if !self.gaps.is_empty() {
+            lines.push(format!(
+                "[braind-digest] the daemon coalesced {} oldest event(s) off this stream; \
+                 they remain in the inbox",
+                self.coalesced()
+            ));
+        }
+        if self.evicted > 0 {
+            lines.push(format!(
+                "[braind-digest] {} oldest buffered event(s) evicted locally; \
+                 they remain in the inbox",
+                self.evicted
+            ));
+        }
+        lines
+    }
+
+    /// The notice tiers, best first: the concise per-kind lines, then
+    /// the ONE minimal line (counts only, bounded size, a resync still
+    /// loud). No notices is the single empty tier.
+    fn tiers(&self) -> Vec<Vec<String>> {
+        if self.is_empty() {
+            return vec![Vec::new()];
+        }
+        vec![
+            self.concise_lines(),
+            vec![minimal_notice_line(
+                self.resyncs.len(),
+                self.errors.len(),
+                self.coalesced() as usize,
+                self.evicted,
+            )],
+        ]
+    }
+
+    /// The notice lines for a reply with NO event lines (header plus
+    /// notices only): the first tier that fits `budget`, else the
+    /// minimal one.
+    fn lines_for(&self, header: &str, budget: usize) -> Vec<String> {
+        let mut tiers = self.tiers();
+        let last = tiers.pop().unwrap_or_default();
+        tiers
+            .into_iter()
+            .find(|t| mandatory_chars(header, false, t).div_ceil(4) <= budget)
+            .unwrap_or(last)
+    }
+}
+
+/// Exact serialized size, in chars, of the mandatory part of a reply:
+/// header, the truncation tail when `with_tail`, and notice lines,
+/// newline-separated.
+fn mandatory_chars(header: &str, with_tail: bool, notices: &[String]) -> usize {
+    let mut chars = header.chars().count();
+    if with_tail {
+        chars += 1 + TRUNCATED_LINE.chars().count();
+    }
+    chars + notices.iter().map(|l| 1 + l.chars().count()).sum::<usize>()
+}
+
+/// The single-line fallback notice when the concise lines do not fit
+/// the envelope budget beside the mandatory summary: counts only, so
+/// its size is bounded; a resync still says so.
+pub fn minimal_notice_line(
+    resyncs: usize,
+    errors: usize,
+    coalesced: usize,
+    evicted: usize,
+) -> String {
+    let mut parts = Vec::new();
+    for (name, n) in [
+        ("resync", resyncs),
+        ("errors", errors),
+        ("coalesced", coalesced),
+        ("evicted", evicted),
+    ] {
+        if n > 0 {
+            parts.push(format!("{name}={n}"));
+        }
+    }
+    let loud = if resyncs > 0 { "RESYNC REQUIRED; " } else { "" };
+    format!(
+        "[braind-digest] {loud}notices {}; pull the inbox, do not assume an empty gap",
+        parts.join(" ")
+    )
+}
+
+/// ONE budget at final composition (item 66 F3): header, whole event
+/// lines, truncation tail and notices share [`ENVELOPE_TOKEN_BUDGET`]
+/// measured as exact serialized text. Notices are reserved first (a
+/// resync is never the line the budget drops), the remaining room
+/// admits whole event lines in the given priority order, and omitted
+/// lines surface as the loud truncation tail.
+fn assemble_final_digest(
+    header: &str,
+    candidates: &[String],
+    source_truncated: bool,
+    notices: &StreamNotices<'_>,
+) -> String {
+    // Pick the notice tier that keeps the most whole event lines (a
+    // blocker/owner-question preview is worth more than the long form
+    // of a coalesce notice); a tier too big for the mandatory summary
+    // is skipped unless it is the last (minimal) one.
+    let tiers = notices.tiers();
+    let last = tiers.len() - 1;
+    let mut best: Option<(Vec<String>, Vec<usize>)> = None;
+    for (n, tier) in tiers.into_iter().enumerate() {
+        if n != last && mandatory_chars(header, true, &tier).div_ceil(4) > ENVELOPE_TOKEN_BUDGET {
+            continue;
+        }
+        let admitted = admit_whole_lines(
+            header,
+            &tier,
+            candidates,
+            SEAM_MAX_ITEMS,
+            ENVELOPE_TOKEN_BUDGET,
+            source_truncated,
+        );
+        if best.as_ref().is_none_or(|(_, b)| admitted.len() > b.len()) {
+            best = Some((tier, admitted));
+        }
+    }
+    let (notice_lines, admitted) = best.unwrap_or_default();
+    let lines: Vec<String> = admitted.iter().map(|&i| candidates[i].clone()).collect();
+    let truncated = source_truncated || lines.len() < candidates.len();
+    render_digest_parts(header, &lines, truncated, &notice_lines)
+}
+
+/// Compose the daemon's terminal-envelope digest with the shim's
+/// stream notices under the ONE envelope budget. The terminal text
+/// is the daemon's own render (header, whole event lines, optional
+/// truncation tail); it is re-admitted line by line beside the
+/// concise notices, never appended past the cap. With no notices a
+/// compliant terminal digest comes back unchanged.
+pub fn compose_terminal_digest(
+    terminal: &str,
+    gaps: &[BusDigest],
+    resync_reasons: &[String],
+    errors: &[String],
+    evicted: usize,
+) -> String {
+    let mut parts = terminal.lines();
+    let header = parts.next().unwrap_or("");
+    let mut candidates = Vec::new();
+    let mut source_truncated = false;
+    for line in parts {
+        if line == TRUNCATED_LINE {
+            source_truncated = true;
+        } else if !line.is_empty() {
+            candidates.push(line.to_string());
+        }
+    }
+    let notices = StreamNotices {
+        gaps,
+        resyncs: resync_reasons,
+        errors,
+        evicted,
+    };
+    assemble_final_digest(header, &candidates, source_truncated, &notices)
+}
+
 /// Render the shim's buffered stream state when no daemon envelope
 /// digest rode the reply (skew/fallback — the same header and event
 /// lines as [`render_envelope_digest`], counts computed from the
 /// buffer, then stream notices and local-buffer evictions). The
-/// buffer renders through the SAME envelope clamp (P1): at most
-/// [`SEAM_MAX_ITEMS`] priority-first lines inside
-/// [`ENVELOPE_TOKEN_BUDGET`] (notices reserved first — a resync is
-/// never the line the budget drops; omitted previews truncate
-/// loudly instead). Byte-identical to the envelope render for the
-/// same state when no notices/evictions ride along. Events stay
-/// in the buffer after rendering: showing is not acking.
+/// buffer renders through the SAME final composition (P1 + item 66):
+/// at most [`SEAM_MAX_ITEMS`] whole priority-first lines, notices
+/// reserved first, all measured as exact text inside
+/// [`ENVELOPE_TOKEN_BUDGET`]; omitted previews truncate loudly. The
+/// notices-only reply (no buffered events) is clamped the same way.
+/// Byte-identical to the envelope render for the same state when no
+/// notices/evictions ride along. Events stay in the buffer after
+/// rendering: showing is not acking.
 pub fn render_stream_digest(
     events: &[BusEvent],
     gaps: &[BusDigest],
@@ -860,18 +1159,25 @@ pub fn render_stream_digest(
     errors: &[String],
     evicted: usize,
 ) -> String {
-    let notices = render_stream_notices(gaps, resync_reasons, errors);
+    let notices = StreamNotices {
+        gaps,
+        resyncs: resync_reasons,
+        errors,
+        evicted,
+    };
     if events.is_empty() {
-        if notices.is_empty() && evicted == 0 {
-            return String::new();
-        }
-        if notices.is_empty() {
+        if gaps.is_empty() && resync_reasons.is_empty() && errors.is_empty() {
+            if evicted == 0 {
+                return String::new();
+            }
             return format!(
                 "{DIGEST_HEADER_PREFIX} 0 shown; {evicted} buffered event(s) evicted \
                  locally — pull the inbox"
             );
         }
-        return format!("{DIGEST_HEADER_PREFIX} stream notices\n{notices}");
+        let header = format!("{DIGEST_HEADER_PREFIX} stream notices");
+        let lines = notices.lines_for(&header, ENVELOPE_TOKEN_BUDGET);
+        return render_digest_parts(&header, &[], false, &lines);
     }
     let counts: Vec<(EventClass, u64)> = EventClass::ALL
         .iter()
@@ -880,49 +1186,13 @@ pub fn render_stream_digest(
             (n > 0).then_some((*class, n))
         })
         .collect();
-    // Envelope clamp over the buffer: priority-first (stable
-    // within a class), header + truncation tail + notices
-    // reserved against the same envelope budget.
-    let evicted_line = (evicted > 0).then(|| {
-        format!(
-            "[braind-digest] {evicted} oldest buffered event(s) evicted locally; \
-             they remain in the inbox"
-        )
-    });
-    let reserve = brain_core::chunk::est_tokens(&digest_header(&counts))
-        + brain_core::chunk::est_tokens(TRUNCATED_LINE)
-        + brain_core::chunk::est_tokens(&notices)
-        + evicted_line
-            .as_deref()
-            .map(brain_core::chunk::est_tokens)
-            .unwrap_or(0);
-    let mut available = ENVELOPE_TOKEN_BUDGET.saturating_sub(reserve);
     let mut ordered: Vec<&BusEvent> = events.iter().collect();
     ordered.sort_by_key(|e| class_rank(e.class)); // stable within a class
-    let mut lines: Vec<String> = Vec::new();
-    for ev in ordered {
-        if lines.len() >= SEAM_MAX_ITEMS {
-            break;
-        }
-        let line = digest_event_line(ev.class, &ev.tag, &ev.event_id, &ev.follow_ref, &ev.preview);
-        let cost = brain_core::chunk::est_tokens(&line);
-        if cost > available {
-            continue; // a later, smaller preview may still fit
-        }
-        available -= cost;
-        lines.push(line);
-    }
-    let truncated = lines.len() < events.len();
-    let mut out = render_digest_lines(&counts, &lines, truncated);
-    if !notices.is_empty() {
-        out.push('\n');
-        out.push_str(&notices);
-    }
-    if let Some(line) = evicted_line {
-        out.push('\n');
-        out.push_str(&line);
-    }
-    out
+    let candidates: Vec<String> = ordered
+        .iter()
+        .map(|ev| digest_event_line(ev.class, &ev.tag, &ev.event_id, &ev.follow_ref, &ev.preview))
+        .collect();
+    assemble_final_digest(&digest_header(&counts), &candidates, false, &notices)
 }
 
 /// Per-session volatile delivery evidence: what `subscribe` /
@@ -1801,10 +2071,7 @@ impl AppState {
         Ok(clamp_digest_for_envelope(
             &full,
             self.config.bus.digest_max_items.min(SEAM_MAX_ITEMS),
-            self.config
-                .bus
-                .digest_token_budget
-                .min(ENVELOPE_TOKEN_BUDGET),
+            envelope_budget(self.config.bus.digest_token_budget),
         ))
     }
 
@@ -4111,11 +4378,11 @@ mod tests {
     #[test]
     fn seam_pointer_text_is_bounded_and_counted_in_budget() {
         assert!(SEAM_POINTER_TEXT.is_ascii(), "len==chars accounting");
-        assert_eq!(
-            brain_core::chunk::est_tokens(SEAM_POINTER_TEXT),
-            SEAM_POINTER_TOKENS,
-            "the counted pointer cost must be the estimator's cost"
+        assert!(
+            brain_core::chunk::est_tokens(SEAM_POINTER_TEXT) < SEAM_POINTER_TOKENS,
+            "the bus pointer is one part of the reserved hook output"
         );
+        const { assert!(ENVELOPE_MIN_TOKENS <= ENVELOPE_TOKEN_BUDGET) };
         assert_eq!(
             SEAM_POINTER_TOKENS + ENVELOPE_TOKEN_BUDGET,
             SEAM_TOKEN_BUDGET,
@@ -4123,7 +4390,7 @@ mod tests {
         );
         assert_eq!(SEAM_TOKEN_BUDGET, 300);
         assert_eq!(SEAM_MAX_ITEMS, 5);
-        for needle in ["digest", "inbox", "no delivery-time bound", "subordinate"] {
+        for needle in ["digest", "inbox", "no delivery-time bound", "Subordinate"] {
             assert!(
                 SEAM_POINTER_TEXT.contains(needle),
                 "pointer must say {needle:?}: {SEAM_POINTER_TEXT}"
@@ -4156,6 +4423,313 @@ mod tests {
             SEAM_POINTER_TEXT.contains("queued durably"),
             "{SEAM_POINTER_TEXT}"
         );
+    }
+
+    // ---- item 66 (review codex-20261204-060313-9026 F1-F3) ----
+
+    fn est(s: &str) -> usize {
+        brain_core::chunk::est_tokens(s)
+    }
+
+    /// Run one shipped hook script with `payload` on stdin and return
+    /// the context text it injects (Claude/Codex/Muse
+    /// `additionalContext`, agy `injectSteps` systemMessage).
+    fn run_hook(script: &str, payload: &str) -> String {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../clients")
+            .join(script);
+        let mut child = Command::new("bash")
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {path:?}: {e} (hook tests need bash + jq)"));
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{script} emitted no JSON ({e}); needs jq on PATH"));
+        v.pointer("/hookSpecificOutput/additionalContext")
+            .or_else(|| v.pointer("/injectSteps/0/systemMessage/systemMessage"))
+            .and_then(|t| t.as_str())
+            .unwrap_or_else(|| panic!("{script}: no injected context in {v}"))
+            .to_string()
+    }
+
+    /// Every harness's FULL SessionStart seam output per branch: the
+    /// sum of every hook that injects at that seam (Claude and agy
+    /// each fire two). (label, estimated tokens of everything emitted)
+    fn emitted_seam_costs() -> Vec<(&'static str, usize)> {
+        let startup = r#"{"hook_event_name":"SessionStart","source":"startup"}"#;
+        let compact = r#"{"hook_event_name":"SessionStart","source":"compact"}"#;
+        let agy = r#"{"hookEventName":"SessionStart"}"#;
+        let cost = |scripts: &[(&str, &str)]| -> usize {
+            scripts.iter().map(|(s, p)| est(&run_hook(s, p))).sum()
+        };
+        let claude_s1 = "claude-code/hooks/scripts/braind-session-start.sh";
+        let claude_bus = "claude-code/hooks/scripts/braind-bus-session-start.sh";
+        vec![
+            (
+                "muse",
+                cost(&[("muse/hooks/scripts/braind-session-start.sh", "{}")]),
+            ),
+            (
+                "codex startup",
+                cost(&[("codex/hooks/scripts/braind-session-start.sh", startup)]),
+            ),
+            (
+                "codex compact",
+                cost(&[("codex/hooks/scripts/braind-session-start.sh", compact)]),
+            ),
+            (
+                "agy",
+                cost(&[
+                    ("agy/hooks/scripts/braind-session-start.sh", agy),
+                    ("agy/hooks/scripts/braind-bus-pointer.sh", agy),
+                ]),
+            ),
+            (
+                "claude startup",
+                cost(&[(claude_s1, startup), (claude_bus, startup)]),
+            ),
+            (
+                "claude compact",
+                cost(&[(claude_s1, compact), (claude_bus, compact)]),
+            ),
+        ]
+    }
+
+    // F1: the renderer reserves what the hooks REALLY emit (measured
+    // from the shipped scripts, not the bare pointer constant), and
+    // every harness's seam output + a nonempty first-reply digest
+    // stays inside the ONE 300-token total.
+    #[test]
+    fn emitted_seam_output_plus_digest_fits_300_per_harness() {
+        let costs = emitted_seam_costs();
+        let worst = costs.iter().map(|(_, c)| *c).max().unwrap();
+        assert!(
+            worst <= SEAM_POINTER_TOKENS,
+            "the renderer reserves {SEAM_POINTER_TOKENS} tokens but a harness really \
+             emits {worst}: {costs:?}"
+        );
+        assert!(
+            SEAM_POINTER_TOKENS - worst < 12,
+            "the reserve {SEAM_POINTER_TOKENS} is loose against the real worst case \
+             {worst} (digest room wasted): {costs:?}"
+        );
+        // Ordinary first-reply digests: the recorded owner question,
+        // and a clamp-filling heavy digest.
+        let ordinary = render_envelope_digest(&InboxDigest {
+            counts: vec![(EventClass::OwnerQuestion, 1)],
+            items: vec![p1_item("q1", EventClass::OwnerQuestion, "owner, decide?")],
+            truncated: false,
+        });
+        let heavy = render_envelope_digest(&p1_digest());
+        assert!(!ordinary.is_empty());
+        for (label, emitted) in &costs {
+            for digest in [&ordinary, &heavy] {
+                let total = emitted + est(digest);
+                assert!(
+                    total <= SEAM_TOKEN_BUDGET,
+                    "{label}: hook output {emitted} + digest {} = {total} > \
+                     {SEAM_TOKEN_BUDGET}:\n{digest}",
+                    est(digest)
+                );
+            }
+        }
+    }
+
+    /// Reviewer's F2 shape: ten chats tagged `space`, 26-char event
+    /// ids, 49-char previews.
+    fn f2_digest() -> InboxDigest {
+        let items: Vec<InboxItem> = (0..10)
+            .map(|i| {
+                let mut it = p1_item(
+                    &format!("01M8ZV9YBREAW194XVN9K{i:05}"),
+                    EventClass::Chat,
+                    &"p".repeat(49),
+                );
+                it.follow_ref = format!("space:events:{}", it.event_id);
+                it
+            })
+            .collect();
+        InboxDigest {
+            counts: vec![(EventClass::Chat, 10)],
+            items,
+            truncated: false,
+        }
+    }
+
+    // F2 (boundary 1): the clamp measures the EXACT serialized text
+    // (newline separators included) before admitting each whole line,
+    // at every budget that can hold the mandatory summary.
+    #[test]
+    fn clamp_measures_exact_serialized_text_including_separators() {
+        let digest = f2_digest();
+        for budget in ENVELOPE_MIN_TOKENS..=400 {
+            let clamped = clamp_digest_for_envelope(&digest, 10, budget);
+            let lines: Vec<String> = clamped
+                .items()
+                .iter()
+                .map(|i| digest_event_line(i.class, &i.tag, &i.event_id, &i.follow_ref, &i.preview))
+                .collect();
+            let text = render_digest_lines(clamped.counts(), &lines, clamped.truncated());
+            assert!(
+                est(&text) <= budget,
+                "budget {budget}: serialized digest is {} tokens:\n{text}",
+                est(&text)
+            );
+        }
+        // And through the real renderer at the shipped seam cap.
+        let text = render_envelope_digest(&digest);
+        assert!(
+            est(&text) <= ENVELOPE_TOKEN_BUDGET,
+            "{}:\n{text}",
+            est(&text)
+        );
+    }
+
+    // F2 (boundary 2): a configured budget too small for the
+    // mandatory summary (header + truncation marker) is raised to the
+    // documented floor, so the envelope never exceeds the budget it
+    // actually uses; worst-case realistic counts fit the floor.
+    #[test]
+    fn tiny_configured_budget_is_floored_not_exceeded() {
+        assert_eq!(envelope_budget(16), ENVELOPE_MIN_TOKENS);
+        assert_eq!(envelope_budget(1), ENVELOPE_MIN_TOKENS);
+        assert_eq!(envelope_budget(1024), ENVELOPE_TOKEN_BUDGET);
+        assert_eq!(
+            envelope_budget(ENVELOPE_TOKEN_BUDGET),
+            ENVELOPE_TOKEN_BUDGET
+        );
+        let tiny = clamp_digest_for_envelope(&f2_digest(), 5, envelope_budget(16));
+        let text = render_digest_lines(tiny.counts(), &[], tiny.truncated());
+        assert!(tiny.truncated(), "{text}");
+        assert!(
+            est(&text) <= ENVELOPE_MIN_TOKENS,
+            "{} tok:\n{text}",
+            est(&text)
+        );
+        // Worst realistic counts: all six classes at 1e6 unacked, with
+        // the minimal notice line riding along.
+        let worst: Vec<(EventClass, u64)> =
+            EventClass::ALL.iter().map(|c| (*c, 1_000_000)).collect();
+        let summary = format!("{}\n{TRUNCATED_LINE}", digest_header(&worst));
+        let minimal = minimal_notice_line(1_000_000, 1_000_000, 1_000_000, 1_000_000);
+        assert!(
+            est(&format!("{summary}\n{minimal}")) <= ENVELOPE_MIN_TOKENS,
+            "mandatory summary + minimal notice exceeds the floor {ENVELOPE_MIN_TOKENS}"
+        );
+    }
+
+    fn gap20() -> BusDigest {
+        let ids: Vec<String> = (0..20)
+            .map(|i| format!("01M8ZV9YBREAW194XVN9K{i:05}"))
+            .collect();
+        BusDigest::new(vec![(EventClass::Chat, 40)], ids, true).unwrap()
+    }
+
+    /// The recorded owner-question digest, as the daemon renders it
+    /// into the terminal envelope.
+    fn owner_terminal() -> String {
+        render_envelope_digest(&InboxDigest {
+            counts: vec![(EventClass::OwnerQuestion, 1)],
+            items: vec![p1_item("q1", EventClass::OwnerQuestion, "owner, decide?")],
+            truncated: false,
+        })
+    }
+
+    // F3 (a): terminal digest + a 20-id coalescing gap + resync is
+    // ONE budget at final composition; the gap/resync stay loud and
+    // only whole event lines survive.
+    #[test]
+    fn terminal_digest_plus_gap_is_one_budget() {
+        let terminal = owner_terminal();
+        let out = compose_terminal_digest(
+            &terminal,
+            &[gap20()],
+            &["cursor pre-window".into()],
+            &["boom".into()],
+            0,
+        );
+        assert!(
+            est(&out) <= ENVELOPE_TOKEN_BUDGET,
+            "final composition {} tok > {ENVELOPE_TOKEN_BUDGET}:\n{out}",
+            est(&out)
+        );
+        assert!(out.starts_with("braind-digest: 1 unacked"), "{out}");
+        assert!(out.contains("RESYNC REQUIRED"), "{out}");
+        assert!(out.contains("coalesced"), "{out}");
+        assert!(
+            out.contains("event_id=q1"),
+            "the owner-question preview outranks the long notice form: {out}"
+        );
+        for line in out.lines().filter(|l| l.starts_with("- ")) {
+            assert!(
+                terminal.contains(line),
+                "event line must stay whole: {line}"
+            );
+        }
+        // No notices: the daemon's compliant digest passes unchanged.
+        assert_eq!(
+            compose_terminal_digest(&terminal, &[], &[], &[], 0),
+            terminal
+        );
+        // A fat terminal digest still yields to the notice (event
+        // lines dropped whole, loudly truncated), counts intact.
+        let fat = render_envelope_digest(&f2_digest());
+        let out = compose_terminal_digest(&fat, &[gap20()], &["x".repeat(500)], &[], 7);
+        assert!(
+            est(&out) <= ENVELOPE_TOKEN_BUDGET,
+            "{} tok:\n{out}",
+            est(&out)
+        );
+        assert!(out.contains("RESYNC REQUIRED"), "{out}");
+        assert!(out.contains("truncated"), "{out}");
+        assert!(
+            out.starts_with("braind-digest: 10 unacked (chat=10)"),
+            "{out}"
+        );
+    }
+
+    // F3 (b): the notices-only reply is clamped too (many ids, long
+    // reasons, several errors) and still names the resync; so is the
+    // stream fallback with events and notices.
+    #[test]
+    fn notices_only_reply_is_clamped() {
+        let errors: Vec<String> = (0..6)
+            .map(|i| format!("stream error {i} {}", "e".repeat(200)))
+            .collect();
+        let out = render_stream_digest(
+            &[],
+            &[gap20(), gap20()],
+            &["cursor pre-window ".repeat(20), "second".into()],
+            &errors,
+            3,
+        );
+        assert!(
+            est(&out) <= ENVELOPE_TOKEN_BUDGET,
+            "notices-only reply {} tok:\n{out}",
+            est(&out)
+        );
+        assert!(out.contains("RESYNC REQUIRED"), "{out}");
+        let events: Vec<BusEvent> = (0..4)
+            .map(|i| ev(&format!("e{i}"), EventClass::Chat, "space"))
+            .collect();
+        let out = render_stream_digest(&events, &[gap20()], &["cursor".into()], &errors, 5);
+        assert!(
+            est(&out) <= ENVELOPE_TOKEN_BUDGET,
+            "{} tok:\n{out}",
+            est(&out)
+        );
+        assert!(out.contains("RESYNC REQUIRED"), "{out}");
     }
 
     // Turn-2 finding 1: an ABSENT cursor replays from the start,

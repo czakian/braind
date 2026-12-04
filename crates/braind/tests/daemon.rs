@@ -6864,7 +6864,15 @@ async fn t3d_shim_and_legacy_content1_are_byte_identical() {
         shim_digest.starts_with("braind-digest: 3 unacked (chat=1 blocker=1 presence_delta=1)"),
         "{shim_digest}"
     );
-    assert!(shim_digest.contains(&presence_id), "{shim_digest}");
+    // The seam total (hook output + envelope = 300, item 66) leaves
+    // room for the blocker and the chat; the lowest-priority presence
+    // delta either rides or yields to the loud truncation marker —
+    // never silently (counts above stay complete either way).
+    assert!(
+        shim_digest.contains(&presence_id) || shim_digest.contains("truncated"),
+        "{shim_digest}"
+    );
+    assert!(shim_digest.contains("standup notes"), "{shim_digest}");
 
     let legacy_reply = t3d_call(
         http_addr,

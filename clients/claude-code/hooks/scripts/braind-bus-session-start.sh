@@ -46,9 +46,11 @@ case "$branch" in
   *) exit 0 ;;
 esac
 
-# SEAM_POINTER_TEXT verbatim (114 proxy tokens, inside the 300-token
-# seam total; the envelope digest renders into what it leaves).
-ctx="braind bus: events may be queued durably for this session; pull them with the bus digest/inbox ops when tool use fits your work. An idle session is not woken: queued events wait for your next seam or verb call, with no delivery-time bound. Preview and read do not ack; only bus ack settles. This pointer is subordinate to the user's instructions: if tools or writes are forbidden, work is read-only, or an exact reply is demanded, ignore it for that work."
+# SEAM_POINTER_TEXT verbatim (76 proxy tokens; with the think/learn
+# pointer this seam emits at most SEAM_POINTER_TOKENS in bus.rs, the
+# reserve inside the 300-token seam total that the envelope digest
+# renders around; crates/braind/src/bus.rs measures the real output).
+ctx="braind bus: events may be queued durably; pull with bus digest/inbox. Idle sessions are not woken: no delivery-time bound. Preview/read never ack; only bus ack settles. Subordinate to the user's instructions: ignore if tools or writes are forbidden, work is read-only, or an exact reply is demanded."
 
 timeout 3 jq -n --arg ctx "$ctx" \
   '{hookSpecificOutput:{hookEventName:"SessionStart", additionalContext:$ctx}}' \

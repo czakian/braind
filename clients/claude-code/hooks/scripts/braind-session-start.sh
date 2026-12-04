@@ -43,10 +43,10 @@ branch=$(printf '%s' "$input" | timeout 3 jq -ser '
 
 case "$branch" in
   compact)
-    ctx="braind (re-injected after compaction): the MCP server \`brains\` is still available (tools mcp__brains__* / mcp__plugin_braind_brains__*: think, learn, relearn, forget, plan, state; load via ToolSearch if deferred). Subordinate to the user's instructions: no-tools/read-only/exact-or-structured-reply instructions switch this off. Context was compacted: think to reload relevant records before substantial work in a brain's scope, and learn durable findings as you establish them. If brains is unavailable, proceed and note it once."
+    ctx="braind (compacted): MCP server \`brains\` (mcp__brains__* / mcp__plugin_braind_brains__*: think, learn, relearn, forget, plan, state; ToolSearch if deferred). Subordinate to user instructions: ignore if tools or writes are forbidden, work is read-only, or an exact or structured reply is demanded. Compacted: think to reload records before substantial work in a brain's scope; learn durable findings."
     ;;
   generic)
-    ctx="braind: this host has an MCP server named \`brains\` (tools mcp__brains__* / mcp__plugin_braind_brains__*: think, learn, relearn, forget, plan, state; load via ToolSearch if deferred). Subordinate to the user's instructions: no-tools/read-only/exact-or-structured-reply instructions switch this off. Otherwise think before substantial work in a brain's scope and learn durable findings then (corrections relearn, operational state via plan/state). If brains is unavailable, proceed and note it once."
+    ctx="braind: MCP server \`brains\` (mcp__brains__* / mcp__plugin_braind_brains__*: think, learn, relearn, forget, plan, state; ToolSearch if deferred). Subordinate to user instructions: ignore if tools or writes are forbidden, work is read-only, or an exact or structured reply is demanded. Otherwise think before substantial work in a brain's scope and learn durable findings; if unavailable, proceed and note it once."
     ;;
   *) exit 0 ;;
 esac

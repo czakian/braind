@@ -73,14 +73,14 @@ branch=$(printf '%s' "$input" | timeout 3 jq -ser '
 # SEAM_POINTER_TEXT, copied verbatim from crates/braind/src/bus.rs
 # (P1, item 44) — the one daemon-owned seam string. Do not fork its
 # wording; if bus.rs changes it, re-copy it here unchanged.
-bus_pointer="braind bus: events may be queued durably for this session; pull them with the bus digest/inbox ops when tool use fits your work. An idle session is not woken: queued events wait for your next seam or verb call, with no delivery-time bound. Preview and read do not ack; only bus ack settles. This pointer is subordinate to the user's instructions: if tools or writes are forbidden, work is read-only, or an exact reply is demanded, ignore it for that work."
+bus_pointer="braind bus: events may be queued durably; pull with bus digest/inbox. Idle sessions are not woken: no delivery-time bound. Preview/read never ack; only bus ack settles. Subordinate to the user's instructions: ignore if tools or writes are forbidden, work is read-only, or an exact reply is demanded."
 
 case "$branch" in
   compact)
-    ctx="braind (re-injected after compaction): the registered MCP server named \`brains\` is available (tools surface as mcp__brains__think, mcp__brains__learn, mcp__brains__relearn, mcp__brains__forget, mcp__brains__plan, mcp__brains__state, mcp__brains__bus). This pointer is subordinate to the user's instructions: if the user forbids tools or writes, asks for read-only work, or demands an exact or structured reply, ignore this pointer for that work. Context was compacted: before continuing substantial work in a brain's scope, mcp__brains__think to reload relevant records instead of the summary alone, and mcp__brains__learn durable findings. If the brains tools are unavailable, proceed without them and note it once."
+    ctx="braind (re-injected after compaction): MCP server \`brains\` still available (mcp__brains__<verb>: think, learn, relearn, forget, plan, state, bus). Subordinate to user instructions: ignore if tools or writes are forbidden, work is read-only, or an exact or structured reply is demanded. Compacted: think to reload records before substantial work in a brain's scope; learn durable findings."
     ;;
   generic)
-    ctx="braind: this host has a registered MCP server named \`brains\` (tools surface as mcp__brains__think, mcp__brains__learn, mcp__brains__relearn, mcp__brains__forget, mcp__brains__plan, mcp__brains__state, mcp__brains__bus). This pointer is subordinate to the user's instructions: if the user forbids tools or writes, asks for read-only work, or demands an exact or structured reply, ignore this pointer for that work. Otherwise, before substantial work in a brain's scope, mcp__brains__think for relevant records; when you establish something durable, mcp__brains__learn it then (corrections relearn, deletions forget, operational state via plan/state). If the brains tools are unavailable, proceed without them and note it once."
+    ctx="braind: MCP server \`brains\` (mcp__brains__<verb>: think, learn, relearn, forget, plan, state, bus). Subordinate to user instructions: ignore if tools or writes are forbidden, work is read-only, or an exact or structured reply is demanded. Otherwise think before substantial work in a brain's scope and learn durable findings; if unavailable, proceed and note it once."
     ;;
   *) exit 0 ;;
 esac

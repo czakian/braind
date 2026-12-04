@@ -154,11 +154,12 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   a **separate named hook**, not an append to the item-25 pointer:
   the item-29 Stop sweep gates its rendered reason on that
   pointer's pinned 147 proxy tokens (`147+rtok<300`), so growing it
-  by this text's 114 would silently disable the sweep. This
-  pointer is accounted in P1's own seam budget (its 114 proxy
-  tokens are counted inside the 300-token pointer+envelope total);
-  measured honestly, the two SessionStart injections together put
-  261 proxy tokens into context. Daemon-free static text (never a
+  by this text would shrink the sweep's headroom (the pinned 147 is
+  now a conservative upper bound: the item-25 pointer was shortened
+  in item 66). This pointer is accounted in P1's own seam budget:
+  the two SessionStart injections together put 176 proxy tokens
+  into context, inside the `SEAM_POINTER_TOKENS` (180) hook reserve
+  that the envelope digest renders around within the 300 total. Daemon-free static text (never a
   daemon query), same strict-guard fail-open as item 25, asserts
   no counts so it cannot go stale after ack. `injectSteps` persist
   in agy history and SessionStart does not fire on
@@ -348,6 +349,7 @@ clients/agy/install.sh [--dry-run] --uninstall-hooks
   with the Stop checks, and plan/braind-next item 48 adds
   `hooks/tests/test_bus_pointer.sh` (the P5 contract: pointer
   byte-identical to `SEAM_POINTER_TEXT` extracted from `bus.rs`,
-  no-counts copy lint, 114 tokens inside P1's 300 seam budget with the
-  item-25 pointer pinned unchanged at 147, daemon-free surface check,
+  no-counts copy lint, the combined S1 + bus injection inside the
+  `SEAM_POINTER_TOKENS` hook reserve of P1's 300 seam budget with the
+  item-25 pointer at or below its pinned 147, daemon-free surface check,
   K2/N1 exactly-once replays, byte-count fail-open).

@@ -11,8 +11,12 @@
 # Two kinds of rows (manifest.tsv):
 #   file   — byte-copied; restore puts the bytes and the mode back
 #            (a source ABSENT at capture is removed again at restore).
+#   absent-registration — the claude user config was missing at capture:
+#            evidence only, never a file row. Restore leaves any file
+#            Claude created since untouched (it holds unrelated settings).
 #   query  — read-only query output kept as evidence (muse / claude
-#            registration listings). Restore does NOT apply these:
+#            registration listings). A query that FAILS at capture makes
+#            capture and verify exit non-zero. Restore does NOT apply these:
 #            re-registration is the harness CLI's own step, and the
 #            printed note says so loudly. Nothing is silently skipped.
 #
@@ -83,14 +87,19 @@ capture() {
 $(file_rows)
 EOF
   # Query rows: harness registration listings (evidence, not applied).
+  # A failed required query is recorded and diagnosed, the rest of the
+  # set is still captured, and capture then exits non-zero: a set with
+  # no registration snapshot must never look like a usable backup.
+  local query_failed=0 qerr
   if command -v muse >/dev/null 2>&1; then
-    if muse mcp list --user --json >"$dest/query/muse-mcp-list.json" 2>/dev/null; then
+    if qerr="$(muse mcp list --user --json 2>&1 >"$dest/query/muse-mcp-list.json")"; then
       printf 'query\tmuse-registration\tmuse mcp list --user --json\tmuse-mcp-list.json\t%s\t-\n' "$(sha "$dest/query/muse-mcp-list.json")" >>"$manifest"
       echo "  captured query muse-registration"
     else
       rm -f "$dest/query/muse-mcp-list.json"
       printf 'query-failed\tmuse-registration\tmuse mcp list --user --json\t-\t-\t-\n' >>"$manifest"
-      echo "  QUERY FAILED   muse-registration (recorded in the manifest, not hidden)" >&2
+      echo "  QUERY FAILED   muse-registration (recorded in the manifest, not hidden): $qerr" >&2
+      query_failed=1
     fi
   else
     printf 'absent\tmuse-registration\tmuse CLI not on PATH\t-\t-\t-\n' >>"$manifest"
@@ -107,9 +116,13 @@ PY
     printf 'query\tclaude-registration\t%s mcpServers excerpt\tclaude-mcpServers.json\t%s\t-\n' "$T5_CLAUDE_JSON" "$(sha "$dest/query/claude-mcpServers.json")" >>"$manifest"
     echo "  captured query claude-registration (mcpServers excerpt of $T5_CLAUDE_JSON)"
   else
-    printf 'absent\tclaude-registration\t%s\t-\t-\t-\n' "$T5_CLAUDE_JSON" >>"$manifest"
-    echo "  absent         claude-registration ($T5_CLAUDE_JSON)"
+    # Registration evidence only: the config is not a restorable file
+    # row (the mcpServers excerpt is all we track), so rollback must
+    # never rm a file Claude creates later with unrelated settings.
+    printf 'absent-registration\tclaude-registration\t%s\t-\t-\t-\n' "$T5_CLAUDE_JSON" >>"$manifest"
+    echo "  absent         claude-registration ($T5_CLAUDE_JSON; evidence only, never removed at restore)"
   fi
+  [ "$query_failed" = 0 ] || die "a required registration query failed (see QUERY FAILED above); $dest is NOT a usable backup set — fix the harness CLI and capture into a fresh dir"
   echo "t5-backup: set captured in $dest (manifest: $manifest)"
 }
 
@@ -123,6 +136,7 @@ verify() {
         if [ ! -f "$src" ]; then echo "  MISSING $label ($src)"; bad=1
         elif [ "$(sha "$src")" != "$sum" ]; then echo "  DIFF    $label ($src)"; bad=1
         else echo "  same    $label"; fi ;;
+      absent-registration) echo "  noted   $label (no registration at capture: $src)" ;;
       absent)
         # An absent row whose source is now a file is a state change,
         # unless the row recorded a non-path source (a CLI listing).
@@ -132,7 +146,7 @@ verify() {
           *) echo "  noted   $label (was: $src)" ;;
         esac ;;
       query) echo "  noted   $label (query evidence in query/$name — re-run the query to compare)" ;;
-      query-failed) echo "  noted   $label (query FAILED at capture)" ;;
+      query-failed) echo "  QUERY-FAILED $label (registration was not captured; this set is not usable)"; bad=1 ;;
       *) die "unknown manifest row kind: $kind" ;;
     esac
   done <"$manifest"
@@ -154,9 +168,15 @@ restore() {
         chmod "$m" "$src"
         [ "$(sha "$src")" = "$sum" ] || die "restore of $label did not land byte-identical at $src"
         echo "  restored $label -> $src" ;;
+      absent-registration)
+        echo "  NOT APPLIED $label: no registration existed at capture ($src); the file is left untouched — Claude owns it" ;;
       absent)
         case "$src" in /*)
-          if [ -e "$src" ]; then rm -f "$src"; echo "  removed  $label ($src was absent at capture)"; fi ;;
+          # A pre-fix manifest recorded the absent Claude config as a
+          # generic absent row; it is registration evidence, never ours to rm.
+          if [ "$label" = claude-registration ]; then
+            echo "  NOT APPLIED $label: no registration existed at capture ($src); the file is left untouched — Claude owns it"
+          elif [ -e "$src" ]; then rm -f "$src"; echo "  removed  $label ($src was absent at capture)"; fi ;;
           *) echo "  noted    $label (was: $src)" ;;
         esac ;;
       query|query-failed)

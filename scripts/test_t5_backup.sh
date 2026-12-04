@@ -120,4 +120,49 @@ ok "capture fails non-zero when the muse registration query fails, diagnostic ke
 bash "$HERE/t5-backup.sh" verify "$BK3" >/dev/null 2>&1 \
   && fail "verify exited 0 on a set whose registration query failed"
 ok "verify fails non-zero on a query-failed row"
+
+# F14 follow-up (codex review a90eab2 P2): restore must REFUSE a set that
+# carries a query-failed row, before writing any path and without invoking
+# any registration CLI. Drift every target first so a partial apply would
+# be visible, then hash the whole scratch install before/after.
+CALLS="$SCRATCH/registration-calls.log"
+for cli in claude codex agy; do
+  printf '#!/bin/sh\necho "%s $*" >>"%s"\nexit 0\n' "$cli" "$CALLS" >"$SCRATCH/failbin/$cli"
+  chmod +x "$SCRATCH/failbin/$cli"
+done
+cat >"$SCRATCH/failbin/muse" <<EOF
+#!/bin/sh
+echo "muse \$*" >>"$CALLS"
+echo "muse: boom (stub failure)" >&2
+exit 7
+EOF
+chmod +x "$SCRATCH/failbin/muse"
+BK4="$SCRATCH/backup-muse-fails-restore"
+PATH="$SCRATCH/failbin:$PATH" bash "$HERE/t5-backup.sh" capture "$BK4" >/dev/null 2>&1 \
+  && fail "capture exited 0 although the muse registration query failed"
+: >"$CALLS"   # only calls made by restore count
+printf 'DRIFTED\n' >"$SCRATCH/bin/braind"; chmod 644 "$SCRATCH/bin/braind"
+printf 'DRIFTED\n' >"$SCRATCH/home/config.toml"
+rm -f "$SCRATCH/codex/config.toml"
+printf 'now I exist\n' >"$SCRATCH/unit/braind.service"
+tree_hash() {
+  local f
+  for f in bin/braind bin/helper home/config.toml home/BRAIND.md unit/braind.service \
+           codex/config.toml agy/mcp_config.json claude.json repo/clients/claude-code/.mcp.json; do
+    if [ -e "$SCRATCH/$f" ]; then
+      printf '%s %s %s\n' "$f" "$(sha256sum <"$SCRATCH/$f" | cut -d' ' -f1)" "$(stat -c %a "$SCRATCH/$f")"
+    else
+      printf '%s ABSENT\n' "$f"
+    fi
+  done
+}
+BEFORE="$(tree_hash)"
+rc=0
+PATH="$SCRATCH/failbin:$PATH" T5_RESTORE_OK=1 bash "$HERE/t5-backup.sh" restore "$BK4" \
+  >"$SCRATCH/rst4.out" 2>"$SCRATCH/rst4.err" || rc=$?
+[ "$rc" -ne 0 ] || fail "restore exited 0 on a set with a query-failed row"
+grep -q "NOT a usable backup set" "$SCRATCH/rst4.err" || fail "restore refusal lacks the 'NOT a usable backup set' message"
+[ "$BEFORE" = "$(tree_hash)" ] || fail "restore wrote paths before refusing a query-failed set"
+[ ! -s "$CALLS" ] || fail "restore invoked a registration command: $(cat "$CALLS")"
+ok "restore refuses a query-failed set non-zero, writes nothing, invokes no registration CLI"
 echo "PASS test_t5_backup"

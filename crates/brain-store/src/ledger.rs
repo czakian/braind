@@ -769,6 +769,10 @@ impl Ledger<'_> {
         // Claim/proposal columns have no `ItemUpdate` field at all,
         // and look-alike keys in `data` stay inert JSON.
         let mut void_lapsed_claim = false;
+        // The status the row actually lands in: the requested one,
+        // except that recovering a lapsed claim into `in_progress`
+        // lands `open` (below).
+        let mut landed_status = u.status.clone();
         if let Some(next) = &u.status {
             if next == "awaiting_review" && current.status != "awaiting_review" {
                 return Err(StoreError::TransitionRefused {
@@ -797,7 +801,11 @@ impl Ledger<'_> {
             // resolve does), so accept still revalidates them. (2) A
             // BLOCKED claim whose lease has lapsed is no longer held:
             // expiry freezes blocked rows, so without this nothing but
-            // the dead holder's own session could ever move it.
+            // the dead holder's own session could ever move it. That
+            // includes the former holder: its toggle right ends with
+            // its lease, so a resume cannot revive the stale claim and
+            // epoch — it recovers like any other caller and must
+            // re-claim.
             let lapsed_blocked = current.status == "blocked"
                 && current
                     .lease_until
@@ -805,7 +813,8 @@ impl Ledger<'_> {
                     .map(parse_time)
                     .transpose()?
                     .is_some_and(|lease| lease <= Utc::now());
-            let holder_toggle = u.holder_agent_id.is_some()
+            let holder_toggle = !lapsed_blocked
+                && u.holder_agent_id.is_some()
                 && u.holder_agent_id == current.claim_agent_id
                 && matches!(
                     (current.status.as_str(), next.as_str()),
@@ -828,10 +837,15 @@ impl Ledger<'_> {
                     ),
                 });
             }
-            void_lapsed_claim = lapsed_blocked
-                && !holder_toggle
-                && next != &current.status
-                && current.claim_agent_id.is_some();
+            void_lapsed_claim =
+                lapsed_blocked && next != &current.status && current.claim_agent_id.is_some();
+            // A voided claim has no holder, so `in_progress` would be
+            // an unclaimable orphan (a claim starts only from `open`):
+            // the work returns to the frontier, as an expired
+            // in_progress claim does, and is claimed afresh.
+            if void_lapsed_claim && next == "in_progress" {
+                landed_status = Some("open".into());
+            }
         }
 
         tx.execute(
@@ -853,14 +867,14 @@ impl Ledger<'_> {
                 id,
                 u.title,
                 u.description,
-                u.status,
+                landed_status,
                 u.priority,
                 u.data,
                 now,
                 void_lapsed_claim
             ],
         )?;
-        if let Some(next) = &u.status {
+        if let Some(next) = &landed_status {
             if next != &current.status {
                 tx.execute(
                     "INSERT INTO item_events (item_id, at, actor, from_status, to_status, note)
@@ -3098,6 +3112,43 @@ mod tests {
         );
         // A live (unlapsed) blocked claim stays held against non-holders
         // — covered by i72_holder_toggles_held_claim_only.
+    }
+
+    // Codex P2 on 0b1d75f: the former holder's toggle right ends with
+    // its lease — resuming a lapsed blocked claim is a recovery.
+    #[test]
+    fn i72_former_holder_resume_of_lapsed_blocked_claim_recovers() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "lapsed holder");
+        // T_LEASE is long past the wall clock `update` reads; nothing
+        // sweeps.
+        claim_as(&p, a.id, "agent-1", Some("read"), None, None).unwrap();
+        p.ledger()
+            .transition(a.id, Transition::Block { event_id: None }, "agent-1", T0)
+            .unwrap();
+        let resumed = p
+            .ledger()
+            .update(
+                a.id,
+                &ItemUpdate {
+                    status: Some("in_progress".into()),
+                    actor: "agent-1".into(),
+                    holder_agent_id: Some("agent-1".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .0;
+        assert_eq!(resumed.status, "open", "recovery, not a revived claim");
+        assert_eq!(resumed.claim_agent_id, None);
+        assert_eq!(resumed.lease_until, None);
+        assert_eq!(resumed.claim_epoch, 2);
+        // The late propose under the old epoch cannot bind.
+        assert!(propose(&p, a.id, "agent-1").is_err());
+        // Re-claiming lands a newer epoch and holds again.
+        let again = claim_as(&p, a.id, "agent-1", Some("read"), None, Some(2)).unwrap();
+        assert_eq!(again.status, "in_progress");
+        assert_eq!(again.claim_epoch, 3);
     }
 
     // F9 support: only a pristine creation can be retracted.

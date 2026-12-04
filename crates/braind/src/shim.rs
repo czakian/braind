@@ -83,7 +83,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt as _;
 
-use crate::bus::{render_stream_digest, BusDigest, BusEvent, EventClass};
+use crate::bus::{compose_terminal_digest, render_stream_digest, BusDigest, BusEvent, EventClass};
 use crate::grpc::pb::{client_frame, server_frame};
 use crate::grpc::{
     bus_event_from_frame, collect, connect, digest_from_frame, AckFrame, Client, ClientFrame,
@@ -995,11 +995,13 @@ impl ShimClient {
             )
         };
         if !terminal_digest.trim().is_empty() {
-            let extra = render_stream_digest(&[], &gaps, &resyncs, &errors, evicted);
-            if extra.is_empty() {
-                return Some(terminal_digest.to_string());
-            }
-            return Some(format!("{terminal_digest}\n{extra}"));
+            return Some(compose_terminal_digest(
+                terminal_digest,
+                &gaps,
+                &resyncs,
+                &errors,
+                evicted,
+            ));
         }
         let rendered = render_stream_digest(&events, &gaps, &resyncs, &errors, evicted);
         (!rendered.is_empty()).then_some(rendered)
@@ -1210,6 +1212,60 @@ mod tests {
         assert_eq!(content[0]["text"], "body");
         assert_eq!(content[1]["type"], "text");
         assert_eq!(content[1]["text"], "braind-digest: 1 unacked");
+    }
+
+    /// Item 66 F3 at the shim seam: the daemon-rendered terminal digest
+    /// plus a buffered 20-id coalescing gap and a resync are composed
+    /// under ONE envelope budget, and the notices-only reply is bounded
+    /// too (the final composition, not the daemon's own clamp, is what
+    /// the agent reads).
+    #[test]
+    fn compose_digest_applies_one_budget_to_terminal_plus_gap() {
+        use crate::bus::{BusDigest, ENVELOPE_TOKEN_BUDGET};
+        let est = brain_core::chunk::est_tokens;
+        let ids: Vec<String> = (0..20)
+            .map(|i| format!("01M8ZV9YBREAW194XVN9K{i:05}"))
+            .collect();
+        let gap = BusDigest::new(vec![(EventClass::Chat, 40)], ids, true).unwrap();
+        let terminal = "braind-digest: 1 unacked (owner_question=1)\n\
+             - owner_question tag=space event_id=q1 ref=space:events:q1 preview=\"owner, decide?\"";
+        let mut client = ShimClient::with_session_id(
+            "http://127.0.0.1:1".into(),
+            ShimLabels::default(),
+            "budget-sess".into(),
+        );
+        {
+            let mut b = client.stream_buffer.lock().unwrap();
+            b.gaps.push_back(gap.clone());
+            b.resyncs.push("cursor pre-window".into());
+        }
+        let out = client.compose_digest(terminal).expect("digest");
+        assert!(
+            est(&out) <= ENVELOPE_TOKEN_BUDGET,
+            "{} tok over the envelope budget:\n{out}",
+            est(&out)
+        );
+        assert!(
+            out.contains("RESYNC REQUIRED") && out.contains("coalesced"),
+            "{out}"
+        );
+        assert!(out.contains("event_id=q1"), "whole event line kept: {out}");
+
+        // Notices-only reply (no terminal digest, no buffered events).
+        {
+            let mut b = client.stream_buffer.lock().unwrap();
+            b.gaps.push_back(gap.clone());
+            b.gaps.push_back(gap);
+            b.resyncs.push("r".repeat(300));
+            b.errors.push("e".repeat(300));
+        }
+        let out = client.compose_digest("").expect("notices-only digest");
+        assert!(
+            est(&out) <= ENVELOPE_TOKEN_BUDGET,
+            "{} tok over the envelope budget:\n{out}",
+            est(&out)
+        );
+        assert!(out.contains("RESYNC REQUIRED"), "{out}");
     }
 
     /// Compose order: terminal digest verbatim first, else the

@@ -93,15 +93,15 @@ for SRC in startup resume compact; do
   TOK=$(printf '%s' "$CTX" | ptokens)
   [[ $TOK -gt 0 && $TOK -lt 300 ]]; check "session-start($SRC) pointer <300 proxy tokens ($TOK)" $?
   # C1 codex identifiers + registered server name, in codex spelling only
-  [[ "$CTX" == *'`brains`'* && "$CTX" == *'mcp__brains__think'* && "$CTX" == *'mcp__brains__learn'* ]]; check "session-start($SRC) names brains server + codex mcp__brains__think/__learn" $?
+  [[ "$CTX" == *'`brains`'* && "$CTX" == *'mcp__brains__<verb>: think, learn,'* ]]; check "session-start($SRC) names brains server + codex mcp__brains__think/__learn" $?
   [[ "$CTX" != *'mcp__brains.'* ]]; check "session-start($SRC) no muse-spelling mcp__brains.<verb>" $?
   # Explicit subordination: no-tools / read-only / exact-output switch it off
-  [[ "$CTX" == *'subordinate'* && "$CTX" == *'forbids tools'* && "$CTX" == *'read-only'* && "$CTX" == *'structured'* && "$CTX" == *'ignore this pointer'* ]]; check "session-start($SRC) pointer subordinate to user instructions" $?
+  [[ "$CTX" == *'ubordinate'* && "$CTX" == *'forbidden'* && "$CTX" == *'read-only'* && "$CTX" == *'structured'* && "$CTX" == *'ignore if'* ]]; check "session-start($SRC) pointer subordinate to user instructions" $?
   [[ "$CTX" != *'bypass-hook-trust'* ]]; check "session-start($SRC) pointer never mentions hook-trust bypass" $?
   # Item 47 (P4): P1 seam text verbatim in the emitted context, and
   # the codex-spelled bus tool that makes its pull ops actionable.
   [[ -n "$SEAM" && "$CTX" == *"$SEAM"* ]]; check "session-start($SRC) contains SEAM_POINTER_TEXT verbatim from bus.rs" $?
-  [[ "$CTX" == *'mcp__brains__bus'* ]]; check "session-start($SRC) names mcp__brains__bus" $?
+  [[ "$CTX" == *'mcp__brains__<verb>:'* && "$CTX" == *', bus)'* ]]; check "session-start($SRC) names mcp__brains__bus" $?
   CTX_BY_SOURCE="$CTX_BY_SOURCE
 $SRC=$CTX"
 done

@@ -76,5 +76,5 @@ dup=$(timeout 3 jq --stream -se '
 ' <"$tmp" 2>/dev/null) || exit 0
 [[ "$dup" == "true" ]] || exit 0
 
-timeout 3 jq -n '{injectSteps:[{systemMessage:{systemMessage:"braind: this host has an MCP server `brains` (call_mcp_tool {ServerName: brains, ToolName: think|learn|relearn|forget|discover|attach|plan|state|query}). This pointer is subordinate to the user'\''s instructions: if the user forbids tools or writes, asks read-only work, or demands an exact or structured reply, ignore it for that work. Otherwise, before substantial work in a brain'\''s scope, think for records; when you establish something durable, learn it then (corrections relearn, deletions forget, state via plan/state). If brains tools are unavailable, proceed anyway and note it once."}}]}' 2>/dev/null || true
+timeout 3 jq -n '{injectSteps:[{systemMessage:{systemMessage:"braind: MCP server `brains` (call_mcp_tool {ServerName: brains, ToolName: think|learn|relearn|forget|discover|attach|plan|state|query}). Subordinate to user instructions: ignore if tools or writes are forbidden, work is read-only, or an exact or structured reply is demanded. Otherwise think before substantial work in a brain'\''s scope and learn durable findings; if unavailable, proceed and note it once."}}]}' 2>/dev/null || true
 exit 0

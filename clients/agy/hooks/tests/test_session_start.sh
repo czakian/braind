@@ -60,9 +60,9 @@ check "session-start exits 0" $EC
 PTR=$(pointer_of "$OUT")
 [[ -n "$PTR" ]]; check "systemMessage pointer text present" $?
 [[ "$PTR" == *'`brains`'* && "$PTR" == *'call_mcp_tool'* && "$PTR" == *'ServerName: brains'* ]]; check "pointer names brains via probe-proven call_mcp_tool/ServerName spelling" $?
-[[ "$PTR" == *'ToolName'* && "$PTR" == *'think'* && "$PTR" == *'learn'* && "$PTR" == *'relearn'* && "$PTR" == *'forget'* && "$PTR" == *'plan/state'* ]]; check "pointer names probe-proven ToolName verbs (think/learn/...)" $?
+[[ "$PTR" == *'ToolName'* && "$PTR" == *'think'* && "$PTR" == *'learn'* && "$PTR" == *'relearn'* && "$PTR" == *'forget'* && "$PTR" == *'plan'* && "$PTR" == *'state'* ]]; check "pointer names probe-proven ToolName verbs (think/learn/...)" $?
 [[ "$PTR" != *'mcp__brains'* ]]; check "pointer carries no foreign mcp__brains spelling" $?
-[[ "$PTR" == *'subordinate'* && "$PTR" == *'forbids tools'* && "$PTR" == *'read-only'* && "$PTR" == *'structured'* && "$PTR" == *'ignore'* ]]; check "pointer subordinate: no-tools/read-only/exact-or-structured switches it off" $?
+[[ "$PTR" == *'ubordinate'* && "$PTR" == *'forbidden'* && "$PTR" == *'read-only'* && "$PTR" == *'structured'* && "$PTR" == *'ignore'* ]]; check "pointer subordinate: no-tools/read-only/exact-or-structured switches it off" $?
 [[ "$PTR" == *'before substantial work'* && "$PTR" == *'durable'* ]]; check "pointer: think-before-substantial-work / learn-when-durable" $?
 [[ "$PTR" == *'unavailable'* && "$PTR" == *'note it once'* ]]; check "pointer: tools-unavailable = proceed + note once" $?
 SSTOK=$(printf '%s' "$PTR" | ptokens)

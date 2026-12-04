@@ -31,7 +31,7 @@ export HOME="$TMPH/home"; mkdir -p "$HOME"
 # The P1 pointer, copied verbatim from SEAM_POINTER_TEXT. This pin is
 # the test's expected bytes; the cross-check below fails if the pin
 # drifts from the daemon constant when bus.rs is reachable.
-POINTER='braind bus: events may be queued durably for this session; pull them with the bus digest/inbox ops when tool use fits your work. An idle session is not woken: queued events wait for your next seam or verb call, with no delivery-time bound. Preview and read do not ack; only bus ack settles. This pointer is subordinate to the user'\''s instructions: if tools or writes are forbidden, work is read-only, or an exact reply is demanded, ignore it for that work.'
+POINTER='braind bus: events may be queued durably; pull with bus digest/inbox. Idle sessions are not woken: no delivery-time bound. Preview/read never ack; only bus ack settles. Subordinate to the user'\''s instructions: ignore if tools or writes are forbidden, work is read-only, or an exact reply is demanded.'
 
 run_hook(){ OUT=$(printf '%s' "$2" | BRAIND_HOME="${3:-$TMPH/braind-home}" bash "$1" 2>/dev/null); EC=$?; }
 ctx_of(){ printf '%s' "$OUT" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null; }

@@ -194,7 +194,7 @@ CTX=$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.additionalContext // empty
 [[ $(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.hookEventName // empty' 2>/dev/null) == "SessionStart" ]]; check "session-start hookEventName" $?
 [[ "$CTX" == *'mcp__brains'* && "$CTX" == *'`brains`'* ]]; check "session-start names registered brains server" $?
 [[ "$CTX" == *'learn'* && "$CTX" == *'think'* ]]; check "session-start points at think/learn" $?
-[[ "$CTX" == *'subordinate'* && "$CTX" == *'forbids tools'* && "$CTX" == *'structured'* ]]; check "session-start pointer subordinate to user instructions (H1)" $?
+[[ "$CTX" == *'ubordinate'* && "$CTX" == *'forbidden'* && "$CTX" == *'structured'* ]]; check "session-start pointer subordinate to user instructions (H1)" $?
 SSTOK=$(printf '%s' "$CTX" | ptokens)
 SS_OUT="$OUT"
 
@@ -205,12 +205,12 @@ SS_OUT="$OUT"
 # bus.rs itself, so wording drift on either side fails here. Legacy
 # pointer bytes stay an untouched prefix; the two share the ratified
 # 300 proxy-token seam total (budget asserted with the Stop block).
-SEAM_PIN="braind bus: events may be queued durably for this session; pull them with the bus digest/inbox ops when tool use fits your work. An idle session is not woken: queued events wait for your next seam or verb call, with no delivery-time bound. Preview and read do not ack; only bus ack settles. This pointer is subordinate to the user's instructions: if tools or writes are forbidden, work is read-only, or an exact reply is demanded, ignore it for that work."
+SEAM_PIN="braind bus: events may be queued durably; pull with bus digest/inbox. Idle sessions are not woken: no delivery-time bound. Preview/read never ack; only bus ack settles. Subordinate to the user's instructions: ignore if tools or writes are forbidden, work is read-only, or an exact reply is demanded."
 BUSRS="$HERE/../../../../crates/braind/src/bus.rs"
 SEAM_SRC=$(python3 -c 'import re,sys; m=re.search(r"pub const SEAM_POINTER_TEXT: &str = \"([^\"]*)\";", open(sys.argv[1]).read()); print(m.group(1) if m else "")' "$BUSRS" 2>/dev/null)
 [[ -n "$SEAM_SRC" && "$SEAM_SRC" == "$SEAM_PIN" ]]; check "P2 seam pin == SEAM_POINTER_TEXT in bus.rs (verbatim source)" $?
 [[ "$CTX" == *"note it once. $SEAM_PIN" ]]; check "session-start APPENDS seam pointer verbatim after legacy pointer (P2)" $?
-[[ "$CTX" == 'braind: this host has a registered MCP server'* ]]; check "session-start legacy pointer prefix unchanged (P2)" $?
+[[ "$CTX" == 'braind: MCP server `brains`'* ]]; check "session-start legacy pointer prefix unchanged (P2)" $?
 SEAMTOK=$(printf '%s' "$SEAM_PIN" | ptokens)
 echo "  token proxy (ceil chars/4): seam pointer=$SEAMTOK (inside the 300 seam total)"
 # Byte-stable + input/daemon independent: malformed or empty stdin

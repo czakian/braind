@@ -14,7 +14,7 @@
 #  - A SEPARATE named hook from item-25 braind-session-start: the
 #    item-29 Stop sweep gates on the item-25 pointer's pinned 147
 #    proxy tokens (147+rtok<300 in braind-stop-sweep.sh); appending
-#    the 114-token bus pointer there would silently disable the
+#    the bus pointer there would shrink the Stop sweep's headroom or disable the
 #    sweep. The bus pointer is accounted in P1's own seam budget
 #    (pointer + envelope digest <= 300; SEAM_POINTER_TOKENS in
 #    bus.rs), asserted below; the combined SessionStart injection
@@ -78,8 +78,12 @@ fi
 echo "  token proxy (ceil chars/4): bus pointer=$BTOK (P1 seam budget <=300 incl. envelope); item-25 S1=$SSTOK; combined SessionStart injection=$((BTOK+SSTOK))"
 [[ $BTOK -lt 300 ]]; check "bus pointer $BTOK < 300 P1 seam budget (pointer counted inside it)" $?
 WANTTOK=$(python3 -c 'import math,sys; print(math.ceil(len(sys.argv[1])/4))' "$WANT")
-[[ "$BTOK" == "$WANTTOK" ]]; check "bus pointer tokens == SEAM_POINTER_TOKENS proxy ($WANTTOK)" $?
-[[ $SSTOK -eq 147 ]]; check "item-25 S1 pointer unchanged at pinned 147 (item-29 Stop gate stays valid, got $SSTOK)" $?
+[[ "$BTOK" == "$WANTTOK" ]]; check "bus pointer tokens == estimate of SEAM_POINTER_TEXT ($WANTTOK)" $?
+[[ $SSTOK -le 147 ]]; check "item-25 S1 pointer at or below the Stop gate's pinned 147 (item-29 gate stays conservative, got $SSTOK)" $?
+# Item 66 F1: the real combined SessionStart injection (S1 + this bus
+# pointer) fits the reserve the envelope renderer leaves for hook text.
+RESERVE=$(python3 -c 'import re,sys; m=re.search(r"pub const SEAM_POINTER_TOKENS: usize = (\d+);", open(sys.argv[1]).read()); print(m.group(1) if m else 0)' "$REPO/crates/braind/src/bus.rs" 2>/dev/null)
+[[ "$RESERVE" -gt 0 && $((BTOK+SSTOK)) -le $RESERVE ]]; check "combined S1+bus injection $((BTOK+SSTOK)) <= SEAM_POINTER_TOKENS reserve ($RESERVE) in bus.rs" $?
 
 # --- Daemon-free: no network/daemon surface in the script, and it
 # emits identically with a nonexistent BRAIND_HOME (daemon-down =

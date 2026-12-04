@@ -8,6 +8,7 @@
 //! panic is caught into the no-op. Harness logic lives in adapters; this
 //! module only parses, bounds stdin and dispatches.
 
+pub mod muse;
 pub mod runtime;
 
 use std::io::Write;
@@ -78,11 +79,12 @@ fn dispatch(inv: &Invocation) -> Option<String> {
         return None;
     }
     let which = seam(inv)?;
-    let _input = runtime::read_stdin()?;
+    let input = runtime::read_stdin()?;
     // The adapters land with items 45 (agy), 46 (muse) and 47 (codex);
     // until then every seam answers the no-op.
     match which {
-        Seam::StopAgy | Seam::StopMuse | Seam::SessionStartCodex => None,
+        Seam::StopMuse => muse::stop(&input),
+        Seam::StopAgy | Seam::SessionStartCodex => None,
     }
 }
 

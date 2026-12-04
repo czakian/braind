@@ -2628,7 +2628,7 @@ impl AppState {
 // first. A lease that elapsed while nothing touched the brain
 // releases at the next touch — never silently mid-read elsewhere.
 
-use brain_store::ledger::Transition;
+use brain_store::ledger::{DocketExtras, Transition};
 use brain_store::{Item, Pointer};
 use chrono::Utc;
 
@@ -2670,6 +2670,21 @@ impl AppState {
         t: Transition,
         actor: &str,
     ) -> Result<Item, StoreError> {
+        self.docket_transition_with(brain, id, t, actor, &DocketExtras::default())
+            .await
+    }
+
+    /// [`AppState::docket_transition`] with the [`DocketExtras`] that
+    /// commit or roll back in the transition's own transaction (item
+    /// 64 F4): the propose epoch check and a claim/propose checklist.
+    pub async fn docket_transition_with(
+        &self,
+        brain: &BrainName,
+        id: i64,
+        t: Transition,
+        actor: &str,
+        extras: &DocketExtras,
+    ) -> Result<Item, StoreError> {
         let b = self.brain(brain).await?;
         let now_dt = Utc::now();
         let now = now_dt.to_rfc3339();
@@ -2705,8 +2720,8 @@ impl AppState {
             other => other,
         };
         let emit = match &t {
-            Transition::Accept => Some(self.completion_emit(&b, brain, id, "accept", actor)),
-            Transition::Cancel => Some(self.completion_emit(&b, brain, id, "cancel", actor)),
+            Transition::Accept => Some(self.completion_emit(brain, id, "accept", actor)),
+            Transition::Cancel => Some(self.completion_emit(brain, id, "cancel", actor)),
             _ => None,
         };
         let completes = emit.is_some();
@@ -2716,13 +2731,14 @@ impl AppState {
             // it returns) never observes an unreleased stale lease
             // in this brain.
             b.partition.ledger().expire_leases(EXPIRY_ACTOR, &now)?;
-            b.partition.ledger().transition_guarded(
+            b.partition.ledger().transition_with(
                 id,
                 t,
                 actor,
                 &now,
                 &self.config.bus.guards(),
                 emit.as_ref(),
+                extras,
             )?
         };
         if completes {
@@ -2748,12 +2764,17 @@ impl AppState {
     /// this event. Addressing is routing only: space subscribers
     /// still see it via their subscription, and an item with no
     /// delegator in `data` (every non-delegation docket) keeps the
-    /// unaddressed D2 shape byte-for-byte. A missing/unreadable item
-    /// here is not decided here: the transition right after refuses
-    /// it by name, and this emit is discarded with that refusal.
+    /// unaddressed D2 shape byte-for-byte.
+    ///
+    /// The recipient is NOT looked up here (item 64 F7): this emit is
+    /// built before the transition lock, so a lookup here could fail
+    /// (or race) independently of the transition and silently
+    /// downgrade the completion to unaddressed. The ledger derives
+    /// the recipient from the item row it reads INSIDE the
+    /// transition transaction and propagates any read/decode error,
+    /// refusing the accept/cancel instead of committing a downgrade.
     fn completion_emit(
         &self,
-        brain_handle: &crate::state::OpenBrain,
         brain: &BrainName,
         id: i64,
         transition: &'static str,
@@ -2766,19 +2787,6 @@ impl AppState {
             format!("item {transition} in {brain}: {brain}:items:{id}"),
         );
         emit.data = serde_json::json!({"transition": transition, "actor": actor});
-        if let Ok(detail) = brain_handle.partition.ledger().get(id) {
-            if let Some(delegator) = serde_json::from_str::<serde_json::Value>(&detail.item.data)
-                .ok()
-                .and_then(|d| {
-                    d.get("delegator_agent_id")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                })
-                .filter(|s| !s.trim().is_empty())
-            {
-                emit.recipient_agent_id = Some(delegator);
-            }
-        }
         emit
     }
 
@@ -5962,7 +5970,11 @@ mod tests {
             .state
             .unwrap();
         let cur = brain_store::Cursor::decode_opt(row.cursor_blob.as_deref()).unwrap();
-        assert_eq!(cur.position(&canon_a), 1, "checkpoint unchanged by recovery");
+        assert_eq!(
+            cur.position(&canon_a),
+            1,
+            "checkpoint unchanged by recovery"
+        );
     }
 
     // 2f7b turn-2 F2: the delivery token is captured before

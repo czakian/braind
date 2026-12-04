@@ -665,9 +665,23 @@ async fn delegate(state: &AppState, session_id: &str, a: BusArgs) -> Result<Valu
                     Some(&item.projection_text()),
                 )
                 .await;
-                let mut heal_tags = Vec::new();
+                // The ORIGINAL call's tags: its explicit ones (stored
+                // in data at creation) plus the persona tag, exactly
+                // as the first append would have carried them.
+                let mut heal_tags: Vec<String> = data
+                    .get("tags")
+                    .and_then(|t| t.as_array())
+                    .map(|t| {
+                        t.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 if let Some(persona) = data_field(&data, "to_persona") {
-                    heal_tags.push(persona_tag(persona)?);
+                    let tag = persona_tag(persona)?;
+                    if !heal_tags.contains(&tag) {
+                        heal_tags.push(tag);
+                    }
                 }
                 append_delegation(
                     state,
@@ -701,6 +715,12 @@ async fn delegate(state: &AppState, session_id: &str, a: BusArgs) -> Result<Valu
     if let Some(persona) = &a.to_persona {
         data.insert("to_persona".into(), json!(persona));
     }
+    // The caller's explicit routing tags are part of the original
+    // call's event intent: recovery (the request_id retry that
+    // completes a missing event) replays them (item 64 F9).
+    if !a.tags.is_empty() {
+        data.insert("tags".into(), json!(a.tags));
+    }
     if let Some(from) = a.from_item {
         data.insert("from_item".into(), json!(from));
     }
@@ -723,15 +743,23 @@ async fn delegate(state: &AppState, session_id: &str, a: BusArgs) -> Result<Valu
         &actor,
     )?;
     ensure_event_ref(&brain, &item, &event_ref, &actor)?;
-    let _ = project_deferred(
-        state,
-        &brain,
-        &crate::projection::item_ref(item.id),
-        Some(&item.projection_text()),
-    )
-    .await;
+    // A KEYED call keeps its item across an append refusal: the
+    // request_id retry finds it and completes the event (recovery
+    // below), so it is projected up front. An UNKEYED call has no
+    // retry identity, so a refusal must leave nothing behind —
+    // projection waits until the event has landed.
+    let keyed = a.request_id.is_some();
+    if keyed {
+        let _ = project_deferred(
+            state,
+            &brain,
+            &crate::projection::item_ref(item.id),
+            Some(&item.projection_text()),
+        )
+        .await;
+    }
     // The event lands LAST.
-    append_delegation(
+    if let Err(refused) = append_delegation(
         state,
         &brain,
         &event_id,
@@ -739,7 +767,26 @@ async fn delegate(state: &AppState, session_id: &str, a: BusArgs) -> Result<Valu
         a.to_agent_id.clone(),
         tags,
         &item,
-    )?;
+    ) {
+        if !keyed {
+            // Item 64 F9: roll the unkeyed creation back, or an
+            // ordinary retry after a capacity refusal would create
+            // a SECOND task for the same delegation.
+            if let Err(e) = brain.partition.ledger().retract_unstarted(item.id) {
+                tracing::warn!(item = item.id, error = %e, "could not retract the item of a refused unkeyed delegation");
+            }
+        }
+        return Err(refused);
+    }
+    if !keyed {
+        let _ = project_deferred(
+            state,
+            &brain,
+            &crate::projection::item_ref(item.id),
+            Some(&item.projection_text()),
+        )
+        .await;
+    }
     let fresh = brain.partition.ledger().get(item.id)?.item;
     Ok(delegate_result(&name, &fresh, &event_id, false))
 }

@@ -354,6 +354,25 @@ impl Default for DocketGuards {
     }
 }
 
+/// Inputs that must commit or roll back WITH one transition, in its
+/// ONE Immediate transaction (item 64 F4) — never as a separate
+/// write ahead of it, where a refused transition would still have
+/// destroyed the current holder's state.
+#[derive(Debug, Default, Clone)]
+pub struct DocketExtras {
+    /// A replace-all checklist, applied inside the `Claim` (initial
+    /// checklist, after the claim holds) or `Propose` (before the
+    /// digest the proposal binds) transaction. Ignored by every
+    /// other transition.
+    pub checklist: Option<Vec<(String, bool)>>,
+    /// `Propose` only: the claim epoch the proposer worked under.
+    /// Checked against the row read inside the transaction; a
+    /// mismatch refuses [`StoreError::EpochStale`] before anything
+    /// is written, so a stale proposal can neither replace the new
+    /// holder's checklist nor bind to the new holder's epoch.
+    pub expected_epoch: Option<i64>,
+}
+
 impl Transition {
     fn name(&self) -> &'static str {
         match self {
@@ -414,6 +433,49 @@ fn checklist_rows_tx(conn: &Connection, id: i64) -> Result<Vec<ChecklistEntry>> 
         })
     })?;
     rows.map(|r| Ok(r?)).collect()
+}
+
+/// Replace-all checklist write on an open transaction (idx assigned
+/// in order) — shared by [`Ledger::replace_checklist`] and the
+/// docket transitions that must land it atomically.
+fn replace_checklist_tx<S: AsRef<str>>(
+    conn: &Connection,
+    id: i64,
+    entries: &[(S, bool)],
+    now: &str,
+) -> Result<()> {
+    conn.execute("DELETE FROM item_checklist WHERE item_id = ?1", params![id])?;
+    for (idx, (text, done)) in entries.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO item_checklist (item_id, idx, text, done, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, idx as i64, text.as_ref(), *done as i64, now],
+        )?;
+    }
+    Ok(())
+}
+
+/// Who a completion of `item` is addressed to: the delegator its
+/// delegation stamped into `data.delegator_agent_id`. An item with no
+/// delegator keeps the unaddressed D2 shape. A DELEGATION item whose
+/// data does not decode refuses (item 64 F7): its recipient cannot
+/// be established, and committing the completion anyway would strand
+/// the delegator that waits on exactly this event.
+fn completion_recipient(item: &Item) -> Result<Option<String>> {
+    match serde_json::from_str::<serde_json::Value>(&item.data) {
+        Ok(v) => Ok(v
+            .get("delegator_agent_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)),
+        Err(e) if item.item_type == "delegation" => Err(StoreError::TransitionRefused {
+            id: item.id,
+            reason: format!(
+                "delegation recipient cannot be established: item data does not decode ({e})"
+            ),
+        }),
+        Err(_) => Ok(None),
+    }
 }
 
 /// The frozen proposal digest: sha256 hex over `idx|done|text`
@@ -713,6 +775,25 @@ impl Ledger<'_> {
                         .into(),
                 });
             }
+            // A HELD claim (a managed docket item) moves only through
+            // its docket ops (item 64 F5): a plain update would skip
+            // the blocker, proposal and gate checks and emit no
+            // addressed completion. Ordinary items — and docket items
+            // whose claim was released or expired — keep legacy update.
+            if next != &current.status
+                && current.claim_agent_id.is_some()
+                && matches!(current.status.as_str(), "in_progress" | "blocked")
+            {
+                return Err(StoreError::TransitionRefused {
+                    id,
+                    reason: format!(
+                        "item is held by a docket claim ({} -> {next} by plain update refused): \
+                         finish it with plan propose then the gate's plan accept, or hand it \
+                         back with plan release",
+                        current.status
+                    ),
+                });
+            }
         }
 
         tx.execute(
@@ -838,6 +919,47 @@ impl Ledger<'_> {
         rows.map(|r| Ok(r?)).collect()
     }
 
+    /// Undo a creation that never took effect (item 64 F9): remove an
+    /// item together with its own rows, in one transaction, but ONLY
+    /// while it is still the pristine creation — `open`, never
+    /// claimed, and no other item depending on it. Anything else
+    /// refuses and is left untouched.
+    pub fn retract_unstarted(&self, id: i64) -> Result<()> {
+        let mut conn = self.p.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let item = get_item_tx(&tx, id)?.ok_or(StoreError::ItemNotFound(id))?;
+        let depended_on: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM item_deps WHERE requires_id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        if item.status != "open"
+            || item.claim_epoch != 0
+            || item.claim_agent_id.is_some()
+            || depended_on > 0
+        {
+            return Err(StoreError::TransitionRefused {
+                id,
+                reason: "only a pristine, unclaimed, undepended-on item can be retracted".into(),
+            });
+        }
+        for table in [
+            "item_deps",
+            "item_events",
+            "item_refs",
+            "item_checklist",
+            "item_blockers",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE item_id = ?1"),
+                params![id],
+            )?;
+        }
+        tx.execute("DELETE FROM items WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Add dependency edges; refuses cycles (the DAG is a correctness
     /// constraint, not a suggestion).
     pub fn link(&self, id: i64, requires: &[i64]) -> Result<()> {
@@ -893,14 +1015,7 @@ impl Ledger<'_> {
         let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         get_item_tx(&tx, id)?.ok_or(StoreError::ItemNotFound(id))?;
-        tx.execute("DELETE FROM item_checklist WHERE item_id = ?1", params![id])?;
-        for (idx, (text, done)) in entries.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO item_checklist (item_id, idx, text, done, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, idx as i64, text, *done as i64, now],
-            )?;
-        }
+        replace_checklist_tx(&tx, id, entries, &now)?;
         tx.commit()?;
         Ok(())
     }
@@ -979,6 +1094,23 @@ impl Ledger<'_> {
         guards: &DocketGuards,
         emit: Option<&OutboxEmit>,
     ) -> Result<Item> {
+        self.transition_with(id, t, actor, now, guards, emit, &DocketExtras::default())
+    }
+
+    /// [`Ledger::transition_guarded`] plus the [`DocketExtras`] that
+    /// ride the same transaction: the propose epoch check, and the
+    /// replace-all checklist of a claim or propose.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_with(
+        &self,
+        id: i64,
+        t: Transition,
+        actor: &str,
+        now: &str,
+        guards: &DocketGuards,
+        emit: Option<&OutboxEmit>,
+        extras: &DocketExtras,
+    ) -> Result<Item> {
         // Validate caller-shaped inputs before opening the tx.
         let now_ts = parse_time(now)?;
         if let Transition::Claim {
@@ -1048,6 +1180,20 @@ impl Ledger<'_> {
                 });
             }
         }
+        // A proposer that names the epoch it worked under loses
+        // loudly when that claim no longer holds (item 64 F4). Read
+        // inside this Immediate tx, BEFORE any write: nothing — not
+        // the checklist, not the proposal columns — can bind to a
+        // successor's claim.
+        if let (Transition::Propose { .. }, Some(expected)) = (&t, extras.expected_epoch) {
+            if current.claim_epoch != expected {
+                return Err(StoreError::EpochStale {
+                    id,
+                    proposal_epoch: Some(expected),
+                    claim_epoch: current.claim_epoch,
+                });
+            }
+        }
         // The epoch the claim UPDATE's WHERE clause binds (the CAS);
         // `None` for every non-claim row.
         let mut claim_cas_epoch: Option<i64> = None;
@@ -1093,10 +1239,15 @@ impl Ledger<'_> {
                             reason: "an edit claim requires a worktree".into(),
                         });
                     };
+                    // Only EDIT claims own a worktree (item 64 F12):
+                    // a read/ask holder that happens to name the same
+                    // path (including rows stored before this rule)
+                    // never excludes an editor.
                     let holder: Option<i64> = tx
                         .query_row(
                             "SELECT id FROM items
-                             WHERE status = 'in_progress' AND worktree = ?1 AND id <> ?2
+                             WHERE status = 'in_progress' AND mode = 'edit'
+                               AND worktree = ?1 AND id <> ?2
                              ORDER BY id LIMIT 1",
                             params![wt, id],
                             |r| r.get(0),
@@ -1110,10 +1261,16 @@ impl Ledger<'_> {
                         });
                     }
                 }
-                // read/ask claims ignore worktree entirely. The CAS
-                // binds the epoch this tx read (== expected when the
-                // caller named one, checked above).
+                // read/ask claims ignore worktree entirely: none is
+                // stored (item 64 F12), so they never appear as an
+                // owner. The CAS binds the epoch this tx read (==
+                // expected when the caller named one, checked above).
                 claim_cas_epoch = Some(expected_epoch.unwrap_or(current.claim_epoch));
+                let owned_worktree = if mode.as_deref() == Some("edit") {
+                    worktree.clone()
+                } else {
+                    None
+                };
                 Some((
                     "status = 'in_progress', claim_agent_id = ?2, claim_epoch = claim_epoch + 1, \
                      lease_until = ?3, mode = ?4, gate_agent_id = ?5, worktree = ?6, \
@@ -1124,7 +1281,7 @@ impl Ledger<'_> {
                         Box::new(lease_until.clone()),
                         Box::new(mode.clone()),
                         Box::new(gate_agent_id.clone()),
-                        Box::new(worktree.clone()),
+                        Box::new(owned_worktree),
                     ],
                 ))
             }
@@ -1154,6 +1311,13 @@ impl Ledger<'_> {
                 // proposal_epoch = claim_epoch in the UPDATE itself:
                 // the binding is the CURRENT epoch by construction,
                 // whatever the caller believed it was.
+                // The replace-all checklist lands HERE, in this tx
+                // and only once the transition is legal, so the
+                // digest bound below is this list's and a refusal
+                // above leaves the holder's checklist untouched.
+                if let Some(entries) = &extras.checklist {
+                    replace_checklist_tx(&tx, id, entries, now)?;
+                }
                 let digest = checklist_digest_of(&checklist_rows_tx(&tx, id)?);
                 let evidence_json =
                     serde_json::to_string(evidence).expect("a Vec<String> always serializes");
@@ -1280,11 +1444,22 @@ impl Ledger<'_> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![id, now, actor, current.status, t.target(), t.name()],
         )?;
+        // A claim's initial checklist lands once the claim holds —
+        // in this same tx, so a claim never commits half-initialized.
+        if let (Transition::Claim { .. }, Some(entries)) = (&t, &extras.checklist) {
+            replace_checklist_tx(&tx, id, entries, now)?;
+        }
         // Completion seam (D2 on E3): accept/cancel write their
         // outbox row in THIS transaction — a refusal above rolled
-        // the whole thing back, emit included.
+        // the whole thing back, emit included. The recipient is
+        // derived from the row THIS transaction read (item 64 F7),
+        // never from an earlier lookup whose failure could have
+        // been swallowed into an unaddressed completion.
         if let Some(emit) = emit {
-            let emit = resolve_emit_data(source.as_ref(), emit, id, actor, &current.title);
+            let mut emit = resolve_emit_data(source.as_ref(), emit, id, actor, &current.title);
+            if emit.recipient_agent_id.is_none() {
+                emit.recipient_agent_id = completion_recipient(&current)?;
+            }
             insert_outbox_tx(&tx, &emit, Some(id), now)?;
         }
         let item = get_item_tx(&tx, id)?.expect("transitioned");
@@ -2502,6 +2677,299 @@ mod tests {
                 .status,
             "done"
         );
+    }
+
+    // ── item 64 (review codex-20261204-060313-de0a, bus) ───────────────
+
+    // F12: worktree ownership belongs to EDIT claims alone, in either
+    // claim order, and a read row that already carries a worktree
+    // (stored before this rule) never excludes an editor either.
+    #[test]
+    fn i64_read_claim_never_blocks_editor_in_either_order() {
+        let (_d, p) = partition();
+        let (r1, e1, r2, e2) = (
+            add_task(&p, "reader first"),
+            add_task(&p, "editor after reader"),
+            add_task(&p, "legacy reader row"),
+            add_task(&p, "editor after legacy row"),
+        );
+        // Reader first, then an editor on the same path.
+        claim_as(
+            &p,
+            r1.id,
+            "agent-r",
+            Some("read"),
+            Some("/wt/a".into()),
+            None,
+        )
+        .unwrap();
+        claim_as(
+            &p,
+            e1.id,
+            "agent-e",
+            Some("edit"),
+            Some("/wt/a".into()),
+            None,
+        )
+        .expect("a read holder never owns the worktree");
+        // Editor first, then a reader (already legal) — and a second
+        // editor still conflicts with the real owner.
+        let err = claim_as(
+            &p,
+            add_task(&p, "e").id,
+            "agent-x",
+            Some("edit"),
+            Some("/wt/a".into()),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, StoreError::WorktreeHeld { held_by, .. } if held_by == e1.id),
+            "the edit owner, not the reader, is named: {err}"
+        );
+        // A pre-existing read row carrying a worktree string.
+        claim_as(&p, r2.id, "agent-r2", Some("read"), None, None).unwrap();
+        p.conn()
+            .execute(
+                "UPDATE items SET worktree = '/wt/legacy' WHERE id = ?1",
+                params![r2.id],
+            )
+            .unwrap();
+        claim_as(
+            &p,
+            e2.id,
+            "agent-e2",
+            Some("edit"),
+            Some("/wt/legacy".into()),
+            None,
+        )
+        .expect("a legacy read row with a worktree never excludes an editor");
+        // Read/ask claims no longer store a worktree at all.
+        assert_eq!(p.ledger().get(r1.id).unwrap().item.worktree, None);
+    }
+
+    // F4: the epoch check, the checklist replacement and the proposal
+    // are ONE transaction — a stale propose leaves the holder's
+    // checklist and row untouched; a fresh one binds this checklist.
+    #[test]
+    fn i64_propose_epoch_and_checklist_are_one_guarded_transaction() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "guarded propose");
+        claim_as(&p, a.id, "agent-1", Some("read"), None, None).unwrap();
+        p.ledger()
+            .replace_checklist(a.id, &[("holder item", false)])
+            .unwrap();
+        let propose_with = |epoch: Option<i64>, checklist: Vec<(String, bool)>| {
+            p.ledger().transition_with(
+                a.id,
+                Transition::Propose {
+                    evidence: vec!["plan/b:items:1".into()],
+                },
+                "agent-1",
+                T0,
+                &DocketGuards::default(),
+                None,
+                &DocketExtras {
+                    checklist: Some(checklist),
+                    expected_epoch: epoch,
+                },
+            )
+        };
+        let err = propose_with(Some(7), vec![("stale".into(), true)]).unwrap_err();
+        assert!(
+            matches!(err, StoreError::EpochStale { claim_epoch: 1, .. }),
+            "{err}"
+        );
+        let after = p.ledger().get(a.id).unwrap();
+        assert_eq!(after.item.status, "in_progress");
+        assert_eq!(after.item.proposal_epoch, None);
+        let texts: Vec<_> = p
+            .ledger()
+            .checklist(a.id)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.text)
+            .collect();
+        assert_eq!(texts, ["holder item"], "refusal wrote nothing");
+
+        let ok = propose_with(Some(1), vec![("fresh".into(), true)]).unwrap();
+        assert_eq!(ok.status, "awaiting_review");
+        assert_eq!(ok.proposal_epoch, Some(1));
+        assert_eq!(
+            ok.proposal_checklist_digest.as_deref(),
+            Some(p.ledger().checklist_digest(a.id).unwrap().as_str()),
+            "the digest bound is the replaced list's"
+        );
+        // An illegal propose (not in_progress) with a checklist
+        // leaves the checklist alone too.
+        let err = propose_with(None, vec![("again".into(), true)]).unwrap_err();
+        assert!(matches!(err, StoreError::IllegalTransition { .. }), "{err}");
+        assert_eq!(p.ledger().checklist(a.id).unwrap()[0].text, "fresh");
+    }
+
+    // F4: a claim's initial checklist commits with the claim, and a
+    // refused claim leaves the checklist alone.
+    #[test]
+    fn i64_claim_checklist_rides_the_claim_transaction() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "claim with checklist");
+        let claim = |agent: &str| {
+            p.ledger().transition_with(
+                a.id,
+                Transition::Claim {
+                    agent_id: agent.into(),
+                    lease_until: T_LEASE.into(),
+                    mode: Some("read".into()),
+                    gate_agent_id: None,
+                    worktree: None,
+                    expected_epoch: None,
+                },
+                agent,
+                T0,
+                &DocketGuards::default(),
+                None,
+                &DocketExtras {
+                    checklist: Some(vec![(format!("{agent}-step"), false)]),
+                    expected_epoch: None,
+                },
+            )
+        };
+        claim("agent-1").unwrap();
+        assert_eq!(p.ledger().checklist(a.id).unwrap()[0].text, "agent-1-step");
+        assert!(claim("agent-2").is_err(), "already held");
+        assert_eq!(
+            p.ledger().checklist(a.id).unwrap()[0].text,
+            "agent-1-step",
+            "the refused claim never replaced the holder's checklist"
+        );
+    }
+
+    // F7: the completion recipient comes from the row read INSIDE the
+    // transition tx; an undecodable delegation refuses, and ordinary
+    // items keep the unaddressed shape.
+    #[test]
+    fn i64_completion_recipient_is_derived_in_the_transition_tx() {
+        use crate::bus::EventClass;
+        let (_d, p) = partition();
+        p.set_source_name(BrainName::parse("plan/b").unwrap());
+        let mk = |title: &str, item_type: &str, data: &str| {
+            p.ledger()
+                .add(
+                    &NewItem {
+                        item_type: item_type.into(),
+                        title: title.into(),
+                        data: Some(data.into()),
+                        ..Default::default()
+                    },
+                    "orch",
+                )
+                .unwrap()
+        };
+        let emit = |id: &str| {
+            let mut e = OutboxEmit::new(id, "plan/b", EventClass::Completion, "done");
+            e.data = serde_json::json!({"transition": "accept"});
+            e
+        };
+        let accept = |item: &Item, e: &OutboxEmit| {
+            p.ledger().transition_guarded(
+                item.id,
+                Transition::Accept,
+                "gate-1",
+                T0,
+                &DocketGuards::default(),
+                Some(e),
+            )
+        };
+        let ready = |item: &Item| {
+            claim_as(&p, item.id, "agent-1", Some("read"), None, None).unwrap();
+            propose(&p, item.id, "agent-1").unwrap();
+        };
+        let delegated = mk("d", "delegation", r#"{"delegator_agent_id":"dlg-1"}"#);
+        ready(&delegated);
+        accept(&delegated, &emit("01M8D2000000000000000000B1")).unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&rows[0].payload_json).unwrap();
+        assert_eq!(payload["recipient_agent_id"], "dlg-1");
+        p.bus()
+            .mark_published(&rows[0].source_event_id, "01M8D2000000000000000000C1")
+            .unwrap();
+
+        let plain = mk("p", "task", "{}");
+        ready(&plain);
+        accept(&plain, &emit("01M8D2000000000000000000B2")).unwrap();
+        let rows = p.bus().drain_outbox(10).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&rows[0].payload_json).unwrap();
+        assert_eq!(payload["recipient_agent_id"], serde_json::Value::Null);
+        p.bus()
+            .mark_published(&rows[0].source_event_id, "01M8D2000000000000000000C2")
+            .unwrap();
+
+        let broken = mk("b", "delegation", "not json {");
+        ready(&broken);
+        let err = accept(&broken, &emit("01M8D2000000000000000000B3")).unwrap_err();
+        assert!(matches!(err, StoreError::TransitionRefused { .. }), "{err}");
+        assert_eq!(
+            p.ledger().get(broken.id).unwrap().item.status,
+            "awaiting_review"
+        );
+        assert!(p.bus().drain_outbox(10).unwrap().is_empty());
+    }
+
+    // F5: a held claim moves only through its docket ops; released
+    // and ordinary items keep legacy update.
+    #[test]
+    fn i64_update_refuses_status_moves_of_a_held_claim() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "held");
+        claim_as(&p, a.id, "agent-1", Some("read"), None, None).unwrap();
+        let set = |id: i64, s: &str| {
+            p.ledger().update(
+                id,
+                &ItemUpdate {
+                    status: Some(s.into()),
+                    actor: "x".into(),
+                    ..Default::default()
+                },
+            )
+        };
+        for target in ["done", "open", "dropped", "blocked"] {
+            let err = set(a.id, target).unwrap_err();
+            assert!(
+                matches!(&err, StoreError::TransitionRefused { reason, .. }
+                    if reason.contains("propose") && reason.contains("accept")),
+                "{target}: {err}"
+            );
+        }
+        assert_eq!(p.ledger().get(a.id).unwrap().item.status, "in_progress");
+        // Same-status rewrite and non-status fields stay legal.
+        set(a.id, "in_progress").unwrap();
+        // Released: legacy update applies again.
+        p.ledger()
+            .transition(a.id, Transition::Release, "agent-1", T0)
+            .unwrap();
+        assert_eq!(set(a.id, "dropped").unwrap().0.status, "dropped");
+        // Ordinary item.
+        let b = add_task(&p, "plain");
+        assert_eq!(set(b.id, "done").unwrap().0.status, "done");
+    }
+
+    // F9 support: only a pristine creation can be retracted.
+    #[test]
+    fn i64_retract_unstarted_only_for_pristine_items() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "pristine");
+        p.ledger().retract_unstarted(a.id).unwrap();
+        assert!(matches!(
+            p.ledger().get(a.id),
+            Err(StoreError::ItemNotFound(_))
+        ));
+        let b = add_task(&p, "claimed");
+        claim_as(&p, b.id, "agent-1", Some("read"), None, None).unwrap();
+        assert!(matches!(
+            p.ledger().retract_unstarted(b.id),
+            Err(StoreError::TransitionRefused { .. })
+        ));
+        assert_eq!(p.ledger().get(b.id).unwrap().item.status, "in_progress");
     }
 
     // (e) Hop and slot caps refuse loudly (never queue), per-agent.

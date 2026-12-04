@@ -1043,33 +1043,78 @@ impl AppState {
     /// counts), then each catalog row's manifest kind. Name
     /// spellings compare local, localized, and canonical — the
     /// stored `bundle_space`, this host's local name, and the
-    /// space's canonical name are one partition (§2). A partition
-    /// that will not open proves nothing and is skipped loudly,
-    /// exactly like the catalog scan that keeps its row.
+    /// space's canonical name are one partition (§2).
+    ///
+    /// A candidate whose relationship cannot be established REFUSES
+    /// the delete (item 64 F3) — an unestablished candidate is never
+    /// "no dependency", or the delete would orphan a bundle that
+    /// still names this space and needs it to close out. Candidates
+    /// are every catalog row PLUS every directory the rescan skipped
+    /// (a copied-in partition that failed to open has no fresh row).
+    /// The manifest is read independently of a writable open: a
+    /// failed open (e.g. a faulted migration) falls back to the
+    /// read-only kind lookup the delete gate itself uses, and only a
+    /// partition neither read can classify refuses as indeterminate.
     fn bundles_naming_space(&self, space: &BrainName) -> Result<Vec<String>, StoreError> {
-        self.catalog.rescan(&self.home.brains_dir())?;
+        let report = self.catalog.rescan(&self.home.brains_dir())?;
         let canonical = self
             .catalog
             .get(space)?
             .and_then(|e| space.canonical(&e.origin).ok());
-        let mut out = Vec::new();
-        for entry in self.catalog.list()? {
-            if entry.name == *space {
-                continue;
+        let mut candidates: Vec<(String, std::path::PathBuf)> = self
+            .catalog
+            .list()?
+            .into_iter()
+            .filter(|e| e.name != *space)
+            .map(|e| (e.name.to_string(), e.path))
+            .collect();
+        for skipped in &report.skipped {
+            let dir = self.home.brains_dir().join(skipped);
+            if skipped != space.as_str()
+                && dir.join(STATE_DB).is_file()
+                && !candidates.iter().any(|(n, _)| n == skipped)
+            {
+                candidates.push((skipped.clone(), dir));
             }
-            let p = match Partition::open_in(&self.home.brains_dir(), &entry.path) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(dir = %entry.name, error = %e, "space gate: skipping unopenable partition");
-                    continue;
+        }
+        let mut out = Vec::new();
+        for (name, dir) in candidates {
+            let indeterminate = |why: String| StoreError::CloseoutRefused {
+                brain: space.to_string(),
+                detail: format!(
+                    "cannot establish whether {name} names this space as its bundle_space ({why}); \
+                     nothing was removed"
+                ),
+            };
+            let named = match Partition::open_in(&self.home.brains_dir(), &dir) {
+                Ok(p) => match p.partition_kind() {
+                    Ok(PartitionKind::Bundle { space: named }) => Some(named),
+                    Ok(_) => None,
+                    Err(e) => return Err(indeterminate(format!("kind unreadable: {e}"))),
+                },
+                Err(open_error) => {
+                    match brain_store::bus::read_only_partition_kind(&dir.join(STATE_DB)) {
+                        Some((Ok(PartitionKind::Bundle { space: named }), _)) => Some(named),
+                        Some((Ok(_), _)) => None,
+                        Some((Err(broken), _)) => {
+                            return Err(indeterminate(format!(
+                                "open failed: {open_error}; kind keys broken: {broken}"
+                            )))
+                        }
+                        None => {
+                            return Err(indeterminate(format!(
+                                "open failed: {open_error}; manifest unreadable"
+                            )))
+                        }
+                    }
                 }
             };
-            if let Ok(PartitionKind::Bundle { space: named }) = p.partition_kind() {
+            if let Some(named) = named {
                 if named == *space
                     || named.localize(&self.origin) == *space
                     || canonical.as_ref() == Some(&named)
                 {
-                    out.push(entry.name.to_string());
+                    out.push(name);
                 }
             }
         }
@@ -3774,6 +3819,59 @@ mod tests {
         st.delete_brain(&bundle).await.unwrap();
         st.delete_brain(&space).await.unwrap();
         assert!(!home.path().join("brains/team/state.sqlite").is_file());
+    }
+
+    // (item 64 F3) A dependent bundle whose partition open fails
+    // (faulted migration) or whose manifest cannot be read at all
+    // never reads as "no dependency": the space refuses to delete,
+    // with every store intact. Both with a surviving catalog row
+    // and for a copied-in bundle that has no row (catalog rebuilt).
+    #[tokio::test]
+    async fn d3_space_delete_refuses_when_dependent_bundle_unreadable() {
+        let home = tempfile::tempdir().unwrap();
+        let space_db = home.path().join("brains/team/state.sqlite");
+        let bundle_db = home.path().join("brains/plan/run/state.sqlite");
+        let space = BrainName::parse("team").unwrap();
+        {
+            let st = open_state(home.path());
+            d3_space_and_bundle(&st).await;
+        }
+        // (1) failed open, manifest still readable read-only: the
+        // bundle is PROVEN to name the space.
+        fault_v10_upgrade(&bundle_db);
+        {
+            let st = open_state(home.path());
+            let err = st.delete_brain(&space).await.unwrap_err();
+            assert!(
+                matches!(&err, StoreError::SpaceInUse { bundles, .. } if bundles == &["plan/run"]),
+                "faulted-open bundle still names the space: {err}"
+            );
+            assert!(space_db.is_file(), "space survives");
+        }
+        // (2) the same bundle with NO catalog row (catalog derived,
+        // rebuilt): the skipped directory is still a candidate.
+        std::fs::remove_file(home.path().join("catalog.sqlite")).unwrap();
+        {
+            let st = open_state(home.path());
+            let err = st.delete_brain(&space).await.unwrap_err();
+            assert!(
+                matches!(&err, StoreError::SpaceInUse { bundles, .. } if bundles == &["plan/run"]),
+                "row-less faulted bundle still names the space: {err}"
+            );
+            assert!(space_db.is_file(), "space survives");
+        }
+        // (3) a manifest nothing can read: relationship
+        // indeterminate, so the delete refuses (never "no bundle").
+        std::fs::write(&bundle_db, b"this is not a database").unwrap();
+        {
+            let st = open_state(home.path());
+            let err = st.delete_brain(&space).await.unwrap_err();
+            assert!(
+                matches!(&err, StoreError::CloseoutRefused { .. }),
+                "unestablishable dependent refuses: {err}"
+            );
+            assert!(space_db.is_file(), "space survives");
+        }
     }
 
     // (e) Exactly one space closeout completion, including after a

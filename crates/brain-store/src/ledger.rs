@@ -805,8 +805,15 @@ impl Ledger<'_> {
             // includes the former holder: its toggle right ends with
             // its lease, so a resume cannot revive the stale claim and
             // epoch — it recovers like any other caller and must
-            // re-claim.
+            // re-claim. Recovery is narrow: only `open`/`in_progress`
+            // are accepted (see `lapsed_blocked`).
+            // Recovery only returns the item to the claimable
+            // frontier (`open`, or `in_progress` which lands `open`
+            // below). `done`/`dropped` stay behind propose/accept
+            // (item 64) and the explicit cancel path: a lapsed claim
+            // is no licence to skip the gate's checks.
             let lapsed_blocked = current.status == "blocked"
+                && matches!(next.as_str(), "open" | "in_progress")
                 && current
                     .lease_until
                     .as_deref()
@@ -3149,6 +3156,57 @@ mod tests {
         let again = claim_as(&p, a.id, "agent-1", Some("read"), None, Some(2)).unwrap();
         assert_eq!(again.status, "in_progress");
         assert_eq!(again.claim_epoch, 3);
+    }
+
+    // Codex P2 on e6613f6: recovering a lapsed blocked claim may only
+    // return the item to the claimable frontier. `done`/`dropped` stay
+    // behind propose/accept (item 64) and the explicit cancel path.
+    #[test]
+    fn i72_lapsed_blocked_claim_recovers_only_to_open() {
+        let (_d, p) = partition();
+        let lapsed = |title: &str| {
+            let a = add_task(&p, title);
+            // T_LEASE is long past the wall clock `update` reads.
+            claim_as(&p, a.id, "agent-1", Some("read"), None, None).unwrap();
+            p.ledger()
+                .transition(a.id, Transition::Block { event_id: None }, "agent-1", T0)
+                .unwrap();
+            a.id
+        };
+        let set = |id: i64, s: &str| {
+            p.ledger().update(
+                id,
+                &ItemUpdate {
+                    status: Some(s.into()),
+                    actor: "orch".into(),
+                    ..Default::default()
+                },
+            )
+        };
+        // done / dropped: refused, the claim and epoch untouched.
+        for target in ["done", "dropped"] {
+            let id = lapsed(target);
+            let err = set(id, target).unwrap_err();
+            assert!(
+                matches!(&err, StoreError::TransitionRefused { reason, .. }
+                    if reason.contains("propose") && reason.contains("accept")),
+                "{target}: {err}"
+            );
+            let row = p.ledger().get(id).unwrap().item;
+            assert_eq!(row.status, "blocked", "{target}");
+            assert_eq!(row.claim_agent_id.as_deref(), Some("agent-1"), "{target}");
+            assert_eq!(row.claim_epoch, 1, "{target}");
+        }
+        // open / in_progress: both land `open` with the claim voided
+        // (an in_progress row without a holder would be unclaimable).
+        for target in ["open", "in_progress"] {
+            let id = lapsed(&format!("recover-{target}"));
+            let row = set(id, target).unwrap().0;
+            assert_eq!(row.status, "open", "{target}");
+            assert_eq!(row.claim_agent_id, None, "{target}");
+            assert_eq!(row.lease_until, None, "{target}");
+            assert_eq!(row.claim_epoch, 2, "{target}");
+        }
     }
 
     // F9 support: only a pristine creation can be retracted.

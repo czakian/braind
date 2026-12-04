@@ -42,6 +42,12 @@ else
   fail "hooks/tests/test_install_hooks.sh"
 fi
 
+if bash "$ROOT/scripts/test_owner_inbox_verify.sh" >/dev/null 2>&1; then
+  ok "scripts/test_owner_inbox_verify.sh (P6 verifier: tool results only, page ack)"
+else
+  fail "scripts/test_owner_inbox_verify.sh (P6 verifier: tool results only, page ack)"
+fi
+
 if bash "$ROOT/hooks/tests/test_dispatch_hooks.sh" >/dev/null 2>&1; then
   ok "hooks/tests/test_dispatch_hooks.sh (item-15 scratch-installed)"
 else

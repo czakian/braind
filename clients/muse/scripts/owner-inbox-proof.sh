@@ -15,7 +15,9 @@
 # (digest still shows it), answers via reply_to, acks (digest drops
 # it), pins the answered question into a think-discoverable
 # decision; the asker's fresh session pulls the answer at its next
-# seam. Timestamps in evidence/timeline.txt make the idle gap
+# seam and acks the whole inbox page holding it (the cursor is
+# contiguous; owner-inbox-verify.py asserts both from tool-result
+# records only). Timestamps in evidence/timeline.txt make the idle gap
 # explicit — no push is assumed anywhere.
 #
 # P2 (item 45, the shipped hook appending the seam pointer) has not
@@ -167,8 +169,8 @@ sleep "$IDLE"
 cat > "$EV/phaseC.prompt.txt" <<'PROMPT'
 P6 proof, asker-return phase. Use ONLY the mcp__brains tools; do these steps in order and report each verbatim.
 1. attach with brains=["p6room"], agent={"harness":"muse","subscriptions":["p6room"]}
-2. bus with op="inbox" — find the item whose preview contains "Owner answer"; report its event_id, class, state and preview verbatim (or NO-ANSWER-IN-INBOX).
-3. bus with op="ack", event_ids=[that event_id] (only if found).
+2. bus with op="inbox" — find the item whose preview contains "Owner answer"; report its event_id, class, state and preview verbatim (or NO-ANSWER-IN-INBOX). Also list every event_id the inbox page returned, in the order returned.
+3. Only if the answer was found: bus with op="ack", event_ids=[EVERY event_id that inbox page returned, in the order returned] — ack the whole page handed to you, not just the answer (the bus cursor is contiguous: acking a later event while an earlier one on the page is unacked is refused as "non-contiguous ack"). Report the ack result verbatim.
 Also quote verbatim any "braind-digest:" text any tool result carried, naming the step, or write NO-DIGEST-SEEN. Nobody pushed this answer to you; it waited durably until this pull.
 PROMPT
 settings "" "p6room"; run_muse phaseC
@@ -178,61 +180,6 @@ for d in "$SCRATCH"/xdg-data/muse/sessions/*/*/*/*/; do
   [ -f "$d/session.jsonl" ] && cp "$d/session.jsonl" "$EV/session-$(basename "$d").jsonl"
 done
 
-python3 - "$EV" <<'PY'
-import glob, json, os, re, sys
-ev = sys.argv[1]
-fails = []
-def step(name, cond, detail=""):
-    print(f"{'  ok ' if cond else ' FAIL'} {name}" + (f" — {detail}" if detail else ""))
-    if not cond: fails.append(name)
-def strings(pat):
-    """Every string value in every JSONL doc, unescaped — digests ride
-    inside JSON strings, so raw-line greps would miss across \\n."""
-    out = []
-    def walk(v):
-        if isinstance(v, str): out.append(v)
-        elif isinstance(v, list):
-            for x in v: walk(x)
-        elif isinstance(v, dict):
-            for x in v.values(): walk(x)
-    for f in sorted(glob.glob(os.path.join(ev, pat))):
-        for line in open(f, errors="replace"):
-            line = line.strip()
-            if not line: continue
-            try: walk(json.loads(line))
-            except Exception: out.append(line)
-    return out
-A, B, C, S = strings("phaseA.jsonl"), strings("phaseB.jsonl"), strings("phaseC.jsonl"), strings("session-*.jsonl")
-a, b, c, s = "\n".join(A), "\n".join(B), "\n".join(C), "\n".join(S)
-m = re.search(r"p6room:events:([0-9A-HJKMNP-TV-Z]{26})", a)
-qid = m.group(1) if m else None
-step("A publish returned event ref", bool(qid), qid or "no ref in phaseA transcript")
-step("B session context-presented the seam pointer", "queued durably" in s and "no delivery-time bound" in s)
-step("B transcript names the question event", bool(qid) and qid in b)
-digests = [t for t in B + S if t.startswith("braind-digest:") or "\nbraind-digest:" in t]
-step("B envelope digest (content[1]) named the question",
-     bool(qid) and any(qid in d and "owner_question" in d for d in digests),
-     (digests[0][:200] if digests else "no digest text found"))
-# Read-vs-ack from the tool RESULTS themselves (not the model's
-# tokens, and the prompt text must never satisfy these): a digest
-# pull whose items carry state=read yet still list the question,
-# then — after an ack result naming the question — an empty digest.
-def is_digest_pull(s):
-    return s.startswith('{"counts":')
-read_listed = [i for i, s in enumerate(B) if is_digest_pull(s) and qid and qid in s and '"state":"read"' in s]
-ack_at = [i for i, s in enumerate(B) if s.startswith('{"acked":') and qid and qid in s]
-empty_after = [i for i, s in enumerate(B) if is_digest_pull(s) and '"counts":{}' in s and ack_at and i > ack_at[0]]
-step("read_ack keeps it in digest (state=read, still listed)", bool(read_listed))
-step("ack drops it from digest (empty pull after ack)", bool(empty_after))
-dm = re.search(r"p6room:(?!events:)([0-9A-HJKMNP-TV-Z]{26})", b)
-step("pin produced a think-found decision ref", bool(dm), dm.group(0) if dm else "")
-step("C pulled the owner answer", "Owner answer: yes, ship on Friday" in c)
-with open(os.path.join(ev, "SUMMARY.txt"), "w") as f:
-    f.write(f"question_event_id={qid}\ndecision_ref={dm.group(0) if dm else None}\n")
-    for d in digests[:2]: f.write(f"\n[digest]\n{d[:1500]}\n")
-    for label, txt, needle in [("B", b, "AFTER-READACK"), ("B", b, "AFTER-ACK"), ("C", c, "Owner answer")]:
-        for line in txt.splitlines():
-            if needle in line: f.write(f"\n[{label}] {line[:1500]}\n"); break
-print(f"=== owner-inbox proof: {'PASS' if not fails else 'FAIL: ' + ', '.join(fails)} ===")
-sys.exit(1 if fails else 0)
-PY
+# Verify from the evidence alone (tool-result records only; see the
+# verifier docstring). Re-runnable on a copy of any evidence dir.
+python3 "$REPO/clients/muse/scripts/owner-inbox-verify.py" "$EV"

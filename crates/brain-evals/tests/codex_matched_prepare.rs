@@ -597,6 +597,18 @@ fn a_plugins_path_through_a_file_refuses_instead_of_an_empty_plugin_cache() {
 }
 
 #[test]
+fn a_dangling_live_codex_home_refuses_instead_of_an_empty_plugin_cache() {
+    let w = World::new();
+    let flags = external_inputs(&w);
+    fs::remove_dir_all(w.codex()).unwrap();
+    symlink("no-such-codex-home", w.codex()).unwrap();
+    let err = assert_refused(&prepare_with(&w, &flags));
+    assert!(err.contains(".codex"), "{err}");
+    assert!(err.contains("live codex home"), "{err}");
+    assert!(!w.scratch().exists(), "nothing may be written");
+}
+
+#[test]
 fn an_unreadable_live_codex_home_refuses_instead_of_an_empty_plugin_cache() {
     let w = World::new();
     let flags = external_inputs(&w);
@@ -616,6 +628,23 @@ fn an_unreadable_live_codex_home_refuses_instead_of_an_empty_plugin_cache() {
 }
 
 // 9. Copied plugin files are frozen read-only (item 69) -----------------------
+
+#[test]
+fn an_executable_plugin_file_stays_executable_but_loses_its_write_bits() {
+    let w = World::new();
+    seed_live_plugins(&w);
+    let hook = w.codex().join("plugins/cache/vendor/plug/hook.sh");
+    fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let o = w.prepare(&[]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let frozen = w
+        .scratch()
+        .join("home/.codex/plugins/cache/vendor/plug/hook.sh");
+    let mode = fs::metadata(&frozen).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o555, "0755 source must freeze to 0555, got {mode:o}");
+    assert!(Command::new(&frozen).status().unwrap().success());
+}
 
 #[test]
 fn copied_plugin_files_are_read_only_not_just_their_directories() {

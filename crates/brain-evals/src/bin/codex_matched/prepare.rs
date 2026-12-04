@@ -131,7 +131,21 @@ fn live_plugins_state(path: &Path) -> Result<PluginsSource, String> {
         )
     };
     match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PluginsSource::Absent),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // NotFound is also what a dangling live codex home reports for
+            // every path beneath it; only a real parent makes it genuine.
+            let home = path.parent().unwrap_or(path);
+            return match fs::metadata(home) {
+                Ok(m) if m.is_dir() => Ok(PluginsSource::Absent),
+                _ => Err(format!(
+                    "refusing: the live codex home {} is not a readable directory (dangling \
+                     link or missing), so the absence of {} proves nothing about the plugin \
+                     cache",
+                    home.display(),
+                    path.display()
+                )),
+            };
+        }
         Err(e) => return Err(refuse(format!("cannot be inspected ({e})"))),
         Ok(_) => {}
     }
@@ -437,7 +451,7 @@ fn write_layout(plan: &Plan) -> Result<(), String> {
 /// roots and T02-T10 five because Codex populated plugins/cache during T01).
 /// The live tree is copied with links dereferenced, verified against the
 /// phase-1 fingerprint, then every directory (0555) and
-/// regular file (0444) is made read-only. An absent live
+/// regular file loses its write bits (mode & !0o222, so 0755 -> 0555). An absent live
 /// tree freezes as an empty read-only directory.
 fn freeze_plugins(plan: &Plan, dst: &Path) -> Result<(), String> {
     match live_plugins_state(&plan.plugins_src)? {
@@ -466,8 +480,13 @@ fn freeze_plugins(plan: &Plan, dst: &Path) -> Result<(), String> {
         }
         Ok(())
     })?;
+    // Only the write bits go: an executable plugin hook or helper must still run.
     for f in &files {
-        set_mode(f, 0o444)?;
+        let mode = fs::metadata(f)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode();
+        set_mode(f, mode & 0o7777 & !0o222)?;
     }
     // Deepest first, so a directory is frozen only after its children.
     for d in dirs.iter().rev() {

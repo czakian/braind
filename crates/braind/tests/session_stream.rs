@@ -1051,3 +1051,51 @@ async fn resync_cursor_never_advances_an_unaffected_source() {
     assert!(got.contains(&b1) && got.contains(&b2), "{got:?}");
     assert_quiet(&mut st, 300).await;
 }
+
+/// item 69 F1 over the gRPC stream: a late publish (old source
+/// `created_at`, HIGH seq) is archived by the age sweep while LOWER
+/// seqs stay live. The Resync's recovery cursor never passes those
+/// live rows: the stream delivers them after the one notice, and a
+/// later live event still acks across the archived slot.
+#[tokio::test]
+async fn resync_over_an_aged_archived_event_still_delivers_lower_live_rows() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    let low1 = publish(&state, A, 700, StoreClass::Chat, "live one").await;
+    let low2 = publish(&state, A, 701, StoreClass::Chat, "live two").await;
+    // The late publish: inside the 90-day window at append (so it
+    // lands live), aged out by the sweep two days on.
+    let aged = {
+        let b = state.brain(&BrainName::parse(A).unwrap()).await.unwrap();
+        let mut ev = brain_store::NewEvent::new(eid(702), StoreClass::Chat, "late publish");
+        ev.created_at = Some((chrono::Utc::now() - chrono::Duration::days(89)).to_rfc3339());
+        let id = b
+            .partition
+            .bus()
+            .append_with_caps(&ev, &state.config.bus.caps(), chrono::Utc::now())
+            .unwrap()
+            .event_id;
+        b.partition
+            .bus()
+            .archive_sweep(
+                chrono::Utc::now() + chrono::Duration::days(2),
+                &state.config.bus.caps(),
+            )
+            .unwrap();
+        assert_eq!(b.partition.bus().window_floor_seq().unwrap(), 3);
+        id
+    };
+
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, _) = register_stream(&mut client, "sess-hole", &[A], vec![]).await;
+    expect_one_resync_then_events(&mut st, 1, &aged, &[&low1, &low2]).await;
+    let live = publish(&state, A, 703, StoreClass::Chat, "live three").await;
+    assert_eq!(next_event(&mut st).await.event_id, live);
+    // The archived slot sits between low2 (seq 2) and live (seq 4):
+    // the notice covered it, so the ack crosses it.
+    send(&st, ack(&[&low1, &low2, &live])).await;
+    assert_eq!(settled_position(&state, "sess-hole", A, 4).await, 4);
+    assert_quiet(&mut st, 300).await;
+}

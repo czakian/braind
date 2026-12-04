@@ -1229,6 +1229,19 @@ struct BusSessionDelivery {
     // never an ack. Volatile on purpose - a restarted daemon
     // simply surfaces the notice again, loudly.
     recovery: Option<Cursor>,
+    // How far the archive this session has been TOLD about, per
+    // source and bound to that log's incarnation (item 69): archived
+    // events at or below it were surfaced by a resync notice, so
+    // replay no longer re-refuses over them and an ack may cross
+    // them. An archived eligible event ABOVE it was never surfaced:
+    // it still resyncs the pull and still blocks the ack. Volatile
+    // like `recovery`: a restarted daemon surfaces the notice again.
+    told: BTreeMap<BrainName, (String, i64)>,
+    // The delivery scope (see `eligibility_scope`) `told` and
+    // `recovery` were recorded under. Eligibility is scope-relative:
+    // an archived event a resync covered under one subscription set
+    // may become owed under another, so any scope change clears both.
+    scope: String,
 }
 
 impl BusSessionRegistry {
@@ -1253,6 +1266,8 @@ impl BusSessionRegistry {
                 delivered_inc: HashMap::new(),
                 superseded: HashSet::new(),
                 recovery: None,
+                told: BTreeMap::new(),
+                scope: String::new(),
             });
         if entry.agent_key != agent_key {
             entry.agent_key = agent_key.to_string();
@@ -1261,14 +1276,84 @@ impl BusSessionRegistry {
         f(entry)
     }
 
+    /// Pin the session's resync memory (`told`, `recovery`) to the
+    /// delivery `scope` it is read or written under: a changed scope
+    /// (subscriptions, attachments, agent identity) forgets both, so
+    /// an archived event newly eligible under the new scope is
+    /// surfaced by a fresh notice, never suppressed by the old
+    /// floor. Worst case one extra, loud notice.
+    fn align_scope(&self, session_id: &str, agent_key: &str, scope: &str) {
+        self.with(session_id, agent_key, |d| {
+            if d.scope != scope {
+                d.scope = scope.to_string();
+                d.told.clear();
+                d.recovery = None;
+            }
+        });
+    }
+
     fn recovery(&self, session_id: &str, agent_key: &str) -> Option<Cursor> {
         self.with(session_id, agent_key, |d| d.recovery.clone())
     }
 
+    /// Record that a resync notice covered `source`'s archive through
+    /// `floor` in log `incarnation`. Only ever UP within one
+    /// incarnation; a different incarnation replaces the entry.
+    /// Conditional on `scope` (the fingerprint the pull aligned
+    /// under) still being the registry's, checked under the SAME
+    /// lock as the write: a pull overtaken by a scope change must
+    /// not attribute its old-scope floor to the new scope. A
+    /// dropped note costs at most one extra notice.
+    fn note_told(
+        &self,
+        session_id: &str,
+        agent_key: &str,
+        scope: &str,
+        source: &BrainName,
+        incarnation: &str,
+        floor: i64,
+    ) {
+        self.with(session_id, agent_key, |d| {
+            if d.scope != scope {
+                return;
+            }
+            let entry = d
+                .told
+                .entry(source.clone())
+                .or_insert_with(|| (incarnation.to_string(), 0));
+            if entry.0 != incarnation {
+                *entry = (incarnation.to_string(), 0);
+            }
+            entry.1 = entry.1.max(floor);
+        });
+    }
+
+    /// The archive seq this session was told through for `source` in
+    /// the LIVE log `incarnation` (0: nothing; a dead incarnation's
+    /// entry never counts).
+    fn told_through(
+        &self,
+        session_id: &str,
+        agent_key: &str,
+        source: &BrainName,
+        incarnation: Option<&str>,
+    ) -> i64 {
+        self.with(session_id, agent_key, |d| {
+            match (d.told.get(source), incarnation) {
+                (Some((inc, floor)), Some(live)) if inc == live => *floor,
+                _ => 0,
+            }
+        })
+    }
+
     /// Record the replay positions an archive resync surfaced.
     /// Floors only rise: a source keeps the higher position.
-    fn note_recovery(&self, session_id: &str, agent_key: &str, surfaced: &Cursor) {
+    /// Conditional on `scope` exactly like [`Self::note_told`].
+    fn note_recovery(&self, session_id: &str, agent_key: &str, scope: &str, surfaced: &Cursor) {
         self.with(session_id, agent_key, |d| {
+            if d.scope != scope {
+                return;
+            }
             let mut merged = d.recovery.take().unwrap_or_else(Cursor::new);
             for (source, pos) in surfaced.positions() {
                 let Some(inc) = surfaced.incarnation(source) else {
@@ -1381,6 +1466,24 @@ impl BusSessionRegistry {
 /// agent_id, or — for a legacy unregistered session, whose cursor
 /// still advances per session — a namespaced session key that can
 /// never collide with a daemon-assigned agent_id.
+/// Everything that decides which events a session is OWED: its
+/// subscription set, its attachments (the addressed routes), and the
+/// identity `addressed_to` matches. A fingerprint, compared for
+/// equality only.
+fn eligibility_scope(session: &Session) -> String {
+    let mut subs = session.subscriptions.clone();
+    subs.sort();
+    let attachments: Vec<String> = session
+        .attachments
+        .iter()
+        .map(|a| format!("{:?}", a.spec))
+        .collect();
+    format!(
+        "{subs:?}|{attachments:?}|{:?}|{:?}",
+        session.agent_id, session.persona
+    )
+}
+
 fn agent_key(session_id: &str, session: &Session) -> String {
     session
         .agent_id
@@ -1475,8 +1578,9 @@ const FOLLOWABLE_IDS_MAX: usize = 10;
 /// reports, per affected source, the exact count of archived events
 /// the session was owed and (bounded by `FOLLOWABLE_IDS_MAX` across
 /// the notice) their oldest ids as followable refs, and the recovery cursor is `base` with
-/// ONLY the affected sources positioned at their oldest LIVE
-/// position (the window floor). It is a replay point, not an ack:
+/// ONLY the affected sources positioned just below their oldest LIVE
+/// row (the gap's `resume_seq`: the window floor when no live row
+/// lies under it, never past a live row). It is a replay point, not an ack:
 /// unaffected sources ride verbatim, nothing is checkpointed, and
 /// an ack of what replays crosses the archived prefix
 /// ([`brain_store::Bus::skippable_between`]).
@@ -1485,7 +1589,7 @@ fn archive_resync(base: &Cursor, gaps: &[(BrainName, brain_store::ArchiveGap)]) 
     let mut parts = Vec::with_capacity(gaps.len());
     let mut id_budget = FOLLOWABLE_IDS_MAX;
     for (local, gap) in gaps {
-        recovery = recovery.with_recovery_position(&gap.source, gap.floor_seq, &gap.incarnation);
+        recovery = recovery.with_recovery_position(&gap.source, gap.resume_seq, &gap.incarnation);
         let refs: Vec<String> = gap
             .followable_ids
             .iter()
@@ -1502,11 +1606,12 @@ fn archive_resync(base: &Cursor, gaps: &[(BrainName, brain_store::ArchiveGap)]) 
         parts.push(format!(
             "{count} archived event{plural} owed to this session in {local} \
              (seq {first}..={floor}) are past the live window and will not replay; \
-             replay resumes at seq {floor}; followable: {refs}{more}",
+             replay resumes at seq {resume}; followable: {refs}{more}",
             count = gap.eligible_archived,
             plural = if gap.eligible_archived == 1 { "" } else { "s" },
             first = gap.from_seq + 1,
             floor = gap.floor_seq,
+            resume = gap.resume_seq,
             refs = refs.join(", "),
         ));
     }
@@ -1738,14 +1843,28 @@ impl AppState {
     /// with every source this session was told an archive resync
     /// for lifted to its recovery position (only ever UP; an
     /// unaffected source is never touched).
-    fn recovery_base(&self, session_id: &str, key: &str, stored: &Cursor) -> Cursor {
+    fn recovery_base(
+        &self,
+        session_id: &str,
+        key: &str,
+        session: &Session,
+        stored: &Cursor,
+    ) -> Cursor {
+        self.bus_sessions()
+            .align_scope(session_id, key, &eligibility_scope(session));
         let Some(told) = self.bus_sessions().recovery(session_id, key) else {
             return stored.clone();
         };
         let mut base = stored.clone();
         for (source, pos) in told.positions() {
             if let Some(inc) = told.incarnation(source) {
-                if *pos > base.position(source) {
+                // Higher within one incarnation, or ANY position in a
+                // different one: positions of different incarnations
+                // are incomparable, so a recreated source's recovery
+                // must replace a stale checkpoint whose seq happens
+                // to be larger (item 69 F2) - else the next pull
+                // reconciles it back to zero and repeats the notice.
+                if *pos > base.position(source) || base.incarnation(source) != Some(inc) {
                     base = base.with_recovery_position(source, *pos, inc);
                 }
             }
@@ -1785,6 +1904,40 @@ impl AppState {
         }
     }
 
+    /// What this session is still OWED from one source (item 69 F3):
+    /// [`AppState::delivery_eligibility`], minus ARCHIVED events a
+    /// resync notice already covered (`seq` at or below the told
+    /// floor of the live incarnation). The pull's pre-window check
+    /// and gap report, and the ack's crossable-slot rule, all ask
+    /// THIS predicate: a told archived event no longer re-refuses
+    /// the replay and may be crossed by an ack; an archived eligible
+    /// event never surfaced still resyncs the pull and still blocks
+    /// the ack as a gap.
+    fn owed_events<'a>(
+        &'a self,
+        session_id: &str,
+        session: &'a Session,
+        subs: &'a [NameSpec],
+        brain: &OpenBrain,
+        attached: bool,
+        addressed: bool,
+    ) -> impl Fn(&SourcedEvent) -> bool + 'a {
+        let key = agent_key(session_id, session);
+        self.bus_sessions()
+            .align_scope(session_id, &key, &eligibility_scope(session));
+        let incarnation = brain.partition.bus().source_incarnation().ok();
+        let told = self.bus_sessions().told_through(
+            session_id,
+            &key,
+            &brain.canonical,
+            incarnation.as_deref(),
+        );
+        let eligible = self.delivery_eligibility(session, subs, attached, addressed);
+        move |ev: &SourcedEvent| {
+            eligible(ev) && !(ev.event.archived_at.is_some() && ev.event.seq <= told)
+        }
+    }
+
     /// Merged unacked eligible events from `scanned` after `base`:
     /// subscription-matched (source or tag), plus — when
     /// `addressed` — events addressed to the session's agent in
@@ -1810,7 +1963,8 @@ impl AppState {
             // per-source half of the addressed route): only an
             // archived event this predicate accepts may resync
             // the whole merged collection.
-            let eligible = self.delivery_eligibility(session, subs, sb.attached, addressed);
+            let eligible =
+                self.owed_events(session_id, session, subs, &sb.brain, sb.attached, addressed);
             // Eligibility filters BEFORE the merge (b149 turn-5
             // F4): the merge's cross-source identity check only
             // ever sees rows this subscriber could be delivered,
@@ -1861,6 +2015,20 @@ impl AppState {
             pages.push(page);
         }
         if !gaps.is_empty() {
+            // The notice IS the surfacing: from here the session is
+            // told through each gap's floor (see `owed_events`).
+            let key = agent_key(session_id, session);
+            let scope = eligibility_scope(session);
+            for (_, gap) in &gaps {
+                self.bus_sessions().note_told(
+                    session_id,
+                    &key,
+                    &scope,
+                    &gap.source,
+                    &gap.incarnation,
+                    gap.floor_seq,
+                );
+            }
             return Err(archive_resync(base, &gaps));
         }
         // Every page was already filtered by its own source's
@@ -1897,8 +2065,12 @@ impl AppState {
             // next pull, so the refusal is never the same twice.
             Err(BusError::ResyncRequired { reason, cursor }) => {
                 if let Ok(surfaced) = Cursor::decode(cursor.as_bytes()) {
-                    self.bus_sessions()
-                        .note_recovery(session_id, &key, &surfaced);
+                    self.bus_sessions().note_recovery(
+                        session_id,
+                        &key,
+                        &eligibility_scope(&session),
+                        &surfaced,
+                    );
                 }
                 return Err(BusError::ResyncRequired { reason, cursor });
             }
@@ -1978,7 +2150,7 @@ impl AppState {
         // An archive resync this session was already told about
         // (and whose recovery positions it now pulls from) moves
         // the REPLAY base only; the checkpoint stays put.
-        let base = self.recovery_base(session_id, &key, &stored);
+        let base = self.recovery_base(session_id, &key, session, &stored);
         let events =
             self.collect_unacked(session_id, session, &scanned, &base, &stored, &subs, true)?;
         let by_source: HashMap<&BrainName, &ScannedBrain> =
@@ -2970,7 +3142,14 @@ impl AppState {
         }
         let mut skip = brain_store::SkipSlots::new();
         for (source, (upto, brain, local)) in highest {
-            let eligible = self.delivery_eligibility(&session, &subs, session.covers(local), true);
+            let eligible = self.owed_events(
+                session_id,
+                &session,
+                &subs,
+                brain,
+                session.covers(local),
+                true,
+            );
             let crossable = brain
                 .partition
                 .bus()
@@ -7053,5 +7232,51 @@ mod tests {
             .pending_presented()
             .unwrap()
             .is_empty());
+    }
+
+    // ── item 69 (codex review of 05fde0e, P2): a resync note is
+    // ── valid only for the scope its pull aligned under ──
+
+    /// Deterministic interleaving, no sleeps: pull 1 aligned under
+    /// scope A; a subscription change plus pull 2 then aligned the
+    /// registry to scope B (clearing the resync memory); pull 1's
+    /// note arrives LAST. Its A-scope floor must not be attributed
+    /// to B: B's archived event stays owed (told-through 0), so the
+    /// B pull surfaces a notice and the ack refuses until it.
+    #[test]
+    fn stale_scope_told_note_is_dropped_not_attributed_to_the_new_scope() {
+        let reg = BusSessionRegistry::default();
+        let src = BrainName::parse("tester/testhost/room").unwrap();
+        reg.align_scope("s", "agent", "scope-a"); // pull 1 aligns
+        reg.align_scope("s", "agent", "scope-b"); // change + pull 2 aligns
+        reg.note_told("s", "agent", "scope-a", &src, "inc-1", 5); // pull 1's late note
+        assert_eq!(
+            reg.told_through("s", "agent", &src, Some("inc-1")),
+            0,
+            "an A-scope floor must not suppress anything under B"
+        );
+        // Control: a note under the CURRENT scope still lands.
+        reg.note_told("s", "agent", "scope-b", &src, "inc-1", 5);
+        assert_eq!(reg.told_through("s", "agent", &src, Some("inc-1")), 5);
+    }
+
+    /// Same shape for the replay base: a stale scope's recovery note
+    /// must not lift scope B's replay position past an unsurfaced
+    /// archived event.
+    #[test]
+    fn stale_scope_recovery_note_is_dropped_not_attributed_to_the_new_scope() {
+        let reg = BusSessionRegistry::default();
+        let src = BrainName::parse("tester/testhost/room").unwrap();
+        let surfaced = Cursor::new().with_recovery_position(&src, 5, "inc-1");
+        reg.align_scope("s", "agent", "scope-a");
+        reg.align_scope("s", "agent", "scope-b");
+        reg.note_recovery("s", "agent", "scope-a", &surfaced);
+        assert!(
+            reg.recovery("s", "agent").is_none(),
+            "an A-scope replay position must not lift scope B"
+        );
+        // Control: a note under the CURRENT scope still lands.
+        reg.note_recovery("s", "agent", "scope-b", &surfaced);
+        assert!(reg.recovery("s", "agent").is_some());
     }
 }

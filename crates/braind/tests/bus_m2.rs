@@ -931,3 +931,252 @@ async fn m2_tag_filtered_ack_skips_only_ineligible_then_next_message_after_resta
     let after = dispatch(&st, "sess-tag", "bus", json!({ "op": "inbox" })).await;
     assert!(inbox_items(&after).is_empty(), "{after}");
 }
+
+// ── item 69: the recovery cursor never skips live rows; recovery
+// ── applies across incarnations; an ack never crosses an eligible
+// ── archived event it was not told about ──
+
+fn pub_eid(n: u128) -> String {
+    ulid::Ulid::from(n).to_string()
+}
+
+/// Append straight into `room` with a source `created_at` 89 days in
+/// the past (inside the 90-day live window, so the append itself
+/// keeps it live): the outbox publisher stamps the SOURCE mutation's
+/// time, so a late publish is an old-`created_at` row with a HIGH
+/// seq that a LATER age sweep archives while lower seqs stay live.
+async fn append_aged(st: &AppState, n: u128, body: &str) -> String {
+    let room = BrainName::parse("room").unwrap();
+    let brain = st.brain(&room).await.unwrap();
+    let mut ev = brain_store::NewEvent::new(pub_eid(n), brain_store::EventClass::Chat, body);
+    ev.created_at = Some((chrono::Utc::now() - chrono::Duration::days(89)).to_rfc3339());
+    brain
+        .partition
+        .bus()
+        .append_with_caps(&ev, &st.config.bus.caps(), chrono::Utc::now())
+        .unwrap()
+        .event_id
+}
+
+/// The age-based retention sweep two days on: archives exactly the
+/// rows [`append_aged`] made (now-89d < now+2d-90d), nothing fresh.
+async fn sweep_aged(st: &AppState) -> i64 {
+    let room = BrainName::parse("room").unwrap();
+    let brain = st.brain(&room).await.unwrap();
+    brain
+        .partition
+        .bus()
+        .archive_sweep(
+            chrono::Utc::now() + chrono::Duration::days(2),
+            &st.config.bus.caps(),
+        )
+        .unwrap();
+    brain.partition.bus().window_floor_seq().unwrap()
+}
+
+/// Ack every id the page delivered, in delivered order.
+async fn ack_page(st: &AppState, session: &str, page: &Value) {
+    let ids: Vec<String> = inbox_ids(page).iter().map(|s| s.to_string()).collect();
+    dispatch(st, session, "bus", json!({ "op": "ack", "event_ids": ids })).await;
+}
+
+/// F1 (floor hole): a late publish carries an old `created_at` and a
+/// high seq, so the age sweep archives it while LOWER seqs stay
+/// live. The resync's recovery position must never pass those live
+/// rows: after the one notice the session receives them.
+#[tokio::test]
+async fn item69_resync_never_skips_live_rows_below_an_aged_archived_floor() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-pub", &["room"], &["room"], None).await;
+    register(&st, "sess-sub", &["room"], &["room"], None).await;
+    let low = publish_chat(&st, "sess-pub", "live low seq", json!([])).await;
+    let aged = append_aged(&st, 9001, "late publish, old created_at").await;
+    let high = publish_chat(&st, "sess-pub", "live high seq", json!([])).await;
+    let floor = sweep_aged(&st).await;
+    let room = st.brain(&BrainName::parse("room").unwrap()).await.unwrap();
+    let low_seq = room.partition.bus().get(&low).unwrap().unwrap().seq;
+    assert_eq!(
+        room.partition.bus().get(&aged).unwrap().unwrap().seq,
+        floor,
+        "only the aged event was archived"
+    );
+    assert!(low_seq < floor, "a live row sits below the floor");
+
+    let notice = dispatch_err(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert!(notice.contains("archived event"), "{notice}");
+    let page = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    let ids = inbox_ids(&page);
+    assert!(
+        ids.contains(&low.as_str()),
+        "live row below the floor delivered: {page}"
+    );
+    assert!(ids.contains(&high.as_str()), "{page}");
+    // The resync told the session about the archived event: the whole
+    // delivered run acks across it, once, and the inbox then drains.
+    ack_page(&st, "sess-sub", &page).await;
+    let after = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert!(inbox_items(&after).is_empty(), "{after}");
+}
+
+/// F2 (incarnation loop): the room is deleted and recreated; the
+/// session's old checkpoint seq is ABOVE the new incarnation's
+/// recovery floor. The notice must surface once, the next pull must
+/// deliver live events (not the same notice forever), and an ack
+/// must advance.
+#[tokio::test]
+async fn item69_recovery_applies_when_the_old_checkpoint_seq_exceeds_the_new_floor() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-pub", &["room"], &["room"], None).await;
+    register(&st, "sess-sub", &["room"], &["room"], None).await;
+    for i in 0..8 {
+        publish_chat(&st, "sess-pub", &format!("old log {i}"), json!([])).await;
+    }
+    let page = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert!(inbox_ids(&page).len() >= 8, "{page}");
+    ack_page(&st, "sess-sub", &page).await;
+
+    // Same name, new incarnation: a short fresh log, then archived.
+    st.delete_brain(&BrainName::parse("room").unwrap())
+        .await
+        .unwrap();
+    register(&st, "sess-pub", &["room"], &["room"], None).await;
+    for i in 0..3 {
+        publish_chat(&st, "sess-pub", &format!("new log {i}"), json!([])).await;
+    }
+    let floor = archive_room_but(&st, 1).await;
+    let live = publish_chat(&st, "sess-pub", "live in the new log", json!([])).await;
+    let checkpoint = {
+        let blob = st.session("sess-sub").cursor_blob.expect("checkpoint");
+        *brain_store::Cursor::decode(&blob)
+            .unwrap()
+            .positions()
+            .values()
+            .max()
+            .unwrap()
+    };
+    assert!(
+        checkpoint > floor,
+        "old checkpoint {checkpoint} above new floor {floor}"
+    );
+
+    let notice = dispatch_err(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert!(notice.contains("archived event"), "{notice}");
+    // ONE notice: the next pull delivers live events, never the
+    // same archive resync again.
+    let page = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert!(
+        inbox_ids(&page).contains(&live.as_str()),
+        "live delivered after one notice: {page}"
+    );
+    ack_page(&st, "sess-sub", &page).await;
+    let after = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert!(inbox_items(&after).is_empty(), "ack advanced: {after}");
+}
+
+/// F3: events 1 and 2 are delivered, the retention sweep archives
+/// only 1, and the session acks only 2. The archived eligible event
+/// it was never told about is NOT silently crossed: the ack refuses
+/// as a gap, the next pull surfaces the resync, and then the same
+/// ack succeeds.
+#[tokio::test]
+async fn item69_ack_refuses_to_cross_an_eligible_archived_event_until_resync() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-pub", &["room"], &["room"], None).await;
+    register(&st, "sess-sub", &["room"], &["room"], None).await;
+    // Everything owed before the interesting pair is delivered and
+    // acked first, so only the pair is in question.
+    let setup = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    ack_page(&st, "sess-sub", &setup).await;
+
+    let first = append_aged(&st, 9101, "event one, old created_at").await;
+    let second = publish_chat(&st, "sess-pub", "event two", json!([])).await;
+    let page = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(
+        inbox_ids(&page),
+        vec![first.as_str(), second.as_str()],
+        "{page}"
+    );
+    sweep_aged(&st).await; // archives only `first`
+
+    let err = dispatch_err(
+        &st,
+        "sess-sub",
+        "bus",
+        json!({ "op": "ack", "event_ids": [second.clone()] }),
+    )
+    .await;
+    assert!(
+        err.contains("non-contiguous"),
+        "no silent skip of the archived event: {err}"
+    );
+    // The next pull surfaces the resync for it.
+    let notice = dispatch_err(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert!(notice.contains("archived event"), "{notice}");
+    assert!(
+        notice.contains(&first),
+        "names the archived event: {notice}"
+    );
+    // Now told: the pull delivers the live event and its ack crosses
+    // the archived slot.
+    let page = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(inbox_ids(&page), vec![second.as_str()], "{page}");
+    dispatch(
+        &st,
+        "sess-sub",
+        "bus",
+        json!({ "op": "ack", "event_ids": [second] }),
+    )
+    .await;
+    let after = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert!(inbox_items(&after).is_empty(), "{after}");
+}
+
+/// Eligibility is scope-relative: a resync notice covers an archived
+/// event only under the subscriptions the session had WHEN it was
+/// told. A session subscribed to tag X is told about archived X
+/// events; once it also subscribes to Y, an archived Y event becomes
+/// owed and must NOT be suppressed by the old told-through floor
+/// (nor jumped by the old recovery position): the ack refuses to
+/// cross it and the next pull surfaces a notice that names it.
+#[tokio::test]
+async fn item69_subscription_change_resets_told_archive_floor() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-pub", &["room"], &["room"], None).await;
+    register(&st, "sess-a", &["room"], &["topic/x"], None).await;
+    let ex = publish_chat(&st, "sess-pub", "archived x", json!(["topic/x"])).await;
+    let ey = publish_chat(&st, "sess-pub", "archived y", json!(["topic/y"])).await;
+    let z = publish_chat(&st, "sess-pub", "live x", json!(["topic/x"])).await;
+    archive_room_but(&st, 1).await;
+
+    // Tag X only: told about the archived X event (Y is not owed).
+    let notice = dispatch_err(&st, "sess-a", "bus", json!({ "op": "inbox" })).await;
+    assert!(notice.contains(&ex), "{notice}");
+    assert!(!notice.contains(&ey), "Y is not owed yet: {notice}");
+    let page = dispatch(&st, "sess-a", "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(inbox_ids(&page), vec![z.as_str()], "{page}");
+
+    // The session now subscribes to Y as well: the archived Y event
+    // is newly owed. Crossing it silently at ack is refused...
+    register(&st, "sess-a", &["room"], &["topic/x", "topic/y"], None).await;
+    let err = dispatch_err(
+        &st,
+        "sess-a",
+        "bus",
+        json!({ "op": "ack", "event_ids": [z.clone()] }),
+    )
+    .await;
+    assert!(err.contains("non-contiguous"), "{err}");
+    // ...and the next pull surfaces a notice covering it.
+    let notice = dispatch_err(&st, "sess-a", "bus", json!({ "op": "inbox" })).await;
+    assert!(notice.contains(&ey), "notice covers the Y event: {notice}");
+    // Once told, the delivered event acks across it and the inbox drains.
+    let page = dispatch(&st, "sess-a", "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(inbox_ids(&page), vec![z.as_str()], "{page}");
+    ack_page(&st, "sess-a", &page).await;
+    let after = dispatch(&st, "sess-a", "bus", json!({ "op": "inbox" })).await;
+    assert!(inbox_items(&after).is_empty(), "{after}");
+}

@@ -20,9 +20,8 @@
 //!   * Timestamps: every RFC 3339 datetime becomes `<TS>`.
 //!   * Down-daemon test only: the configured address substring
 //!     (`http://127.0.0.1:<port>` for the shim, `127.0.0.1:<port>`
-//!     for connect) becomes `<ADDR>`; the rest of the message may
-//!     name its transport, so that test compares error SHAPE plus
-//!     the shared "cannot reach the daemon at <ADDR>" core.
+//!     for connect) becomes `<ADDR>`; the whole JSON-RPC reply must
+//!     then be identical (transport diagnostics go to stderr).
 //!
 //! Any other divergence is a T2a/T2b bug to file back — never a new
 //! normalization entry. Resume/restart transcripts are out (T4c);
@@ -853,23 +852,23 @@ async fn down_daemon_error_shape_matches() {
         assert_eq!(v["error"]["code"], -32000, "{name}: {v}");
         assert!(v.get("result").is_none(), "{name}: no result on error: {v}");
     }
-    // Message: after the ONE declared normalization (the address
-    // substring), both carry the same "cannot reach the daemon"
-    // core; the rest may name the transport that failed.
-    let norm = |v: &Value, addr: &str| {
-        v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .replace(addr, "<ADDR>")
-    };
-    let (sm, lm) = (norm(&shim, &shim_addr), norm(&legacy, &legacy_addr));
-    for (name, m) in [("shim", &sm), ("connect", &lm)] {
-        assert!(
-            m.contains("cannot reach the daemon at <ADDR>"),
-            "{name}: {m}"
-        );
-        assert!(m.contains("is braind running?"), "{name}: {m}");
-    }
+    // The WHOLE caller-visible reply is equal after the ONE declared
+    // normalization (each edge's own address becomes `<ADDR>`):
+    // diagnostics that name the transport belong on stderr, never in
+    // the JSON-RPC reply (plan/braind-next item 65, F10).
+    let norm = |line: &str, addr: &str| normalize(&line.replace(addr, "<ADDR>"));
+    let (sm, lm) = (
+        norm(&shim_line, &shim_addr),
+        norm(&legacy_line, &legacy_addr),
+    );
+    assert_eq!(
+        sm, lm,
+        "down-daemon replies must be identical after address normalization\n shim:    {sm}\n connect: {lm}"
+    );
+    assert!(
+        lm.contains("cannot reach the daemon at <ADDR>") && lm.contains("is braind running?"),
+        "{lm}"
+    );
 }
 
 // ── drop-reply receipt replay (shim only) ───────────────────────────

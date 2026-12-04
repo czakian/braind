@@ -1070,3 +1070,207 @@ async fn m4_delegated_walk_grpc_delegator_http_worker() {
         assert_eq!(hits.len(), 1, "same completion on both transports: {page}");
     }
 }
+
+// ── plan/braind-next item 64 F13: mixed-transport blocker restart walk ──
+
+/// One daemon incarnation over `home`: a real gRPC listener and a
+/// real `/mcp` HTTP listener on one AppState.
+struct Daemon {
+    state: Arc<AppState>,
+    grpc: Client,
+    http_addr: std::net::SocketAddr,
+    servers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+async fn start_daemon(home: &std::path::Path) -> Daemon {
+    let mut config = Config::default();
+    config.origin.user = Some("tester".into());
+    config.origin.host = Some("testhost".into());
+    config.bus.burst = 1_000_000;
+    config.bus.rate_per_min = 1_000_000;
+    let e = Arc::new(HashEmbedder::new(64));
+    let state = AppState::open(BraindHome::new(home), config, e.clone(), e).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serve_state = state.clone();
+    let grpc_task =
+        tokio::spawn(async move { serve_with(serve_state, listener, BUDGET).await.unwrap() });
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_router = braind::mcp::router(state.clone(), HTTP_TOKEN.to_string());
+    let http_task = tokio::spawn(async move {
+        axum::serve(http_listener, http_router).await.unwrap();
+    });
+    let grpc = connect(&format!("http://{addr}")).await.unwrap();
+    Daemon {
+        state,
+        grpc,
+        http_addr,
+        servers: vec![grpc_task, http_task],
+    }
+}
+
+/// The daemon process dies: both servers stop and every handle to
+/// its AppState drops before the next incarnation opens the home.
+async fn stop_daemon(d: Daemon) {
+    for task in &d.servers {
+        task.abort();
+    }
+    for task in d.servers {
+        let _ = task.await;
+    }
+    drop(d.grpc);
+    drop(d.state);
+}
+
+/// Blocker later-seam round-trip across a daemon restart over OPPOSITE
+/// real transports: the worker publishes the blocker over gRPC on the
+/// first daemon; after the restart a differently-labeled gate pulls
+/// and resolves it over MCP-HTTP on the second; the original worker
+/// session (still gRPC) then pulls the threaded reply. The gate row
+/// survives the restart and clears on resolve, and the thread pins
+/// into a decision that remains discoverable.
+#[tokio::test]
+async fn m4_blocker_restart_walk_grpc_publisher_http_resolver() {
+    let home = tempfile::tempdir().unwrap();
+    let (blocker_id, item_id, worker_agent);
+    {
+        let mut d1 = start_daemon(home.path()).await;
+        let w = registered_grpc_ok(
+            &mut d1.grpc,
+            "m4-blk-worker",
+            "attach",
+            json!({ "brains": ["room"], "create": true,
+                    "agent": { "harness": "muse", "persona": "implementer",
+                               "subscriptions": ["room"] } }),
+        )
+        .await;
+        worker_agent = w["agent"]["agent_id"].as_str().unwrap().to_string();
+        let added = registered_grpc_ok(
+            &mut d1.grpc,
+            "m4-blk-worker",
+            "plan",
+            json!({ "brain": "room", "op": "add", "item_type": "task",
+                    "title": "ship the release" }),
+        )
+        .await;
+        item_id = added["id"].as_i64().unwrap();
+        let published = registered_grpc_ok(
+            &mut d1.grpc,
+            "m4-blk-worker",
+            "bus",
+            json!({ "op": "publish", "brain": "room", "class": "blocker",
+                    "body": "waiting on signing credentials", "item_id": item_id }),
+        )
+        .await;
+        blocker_id = published["ref"]
+            .as_str()
+            .unwrap()
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .to_string();
+        stop_daemon(d1).await;
+    }
+
+    let mut d2 = start_daemon(home.path()).await;
+    // The gate registers and acts over HTTP only.
+    registered_mcp_ok(
+        d2.http_addr,
+        "m4-blk-gate",
+        "attach",
+        json!({ "brains": ["room"],
+                "agent": { "harness": "codex", "persona": "orchestrator",
+                           "subscriptions": ["room"] } }),
+    )
+    .await;
+    let page =
+        registered_mcp_ok(d2.http_addr, "m4-blk-gate", "bus", json!({ "op": "inbox" })).await;
+    let seen = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["event_id"] == json!(blocker_id))
+        .unwrap_or_else(|| panic!("blocker pulled over HTTP after restart: {page}"));
+    assert_eq!(seen["class"], "blocker");
+    assert_eq!(seen["from"], json!(worker_agent));
+    let brain = d2
+        .state
+        .brain(&brain_core::BrainName::parse("room").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        brain
+            .partition
+            .ledger()
+            .unresolved_blockers(item_id)
+            .unwrap(),
+        vec![blocker_id.clone()],
+        "the gate row survived the restart"
+    );
+
+    let resolved = registered_mcp_ok(
+        d2.http_addr,
+        "m4-blk-gate",
+        "bus",
+        json!({ "op": "resolve", "brain": "room", "event_id": blocker_id,
+                "body": "credentials landed" }),
+    )
+    .await;
+    assert_eq!(resolved["resolved"], true, "{resolved}");
+    assert!(brain
+        .partition
+        .ledger()
+        .unresolved_blockers(item_id)
+        .unwrap()
+        .is_empty());
+
+    // The ORIGINAL worker session, still on gRPC, receives the
+    // resolution threaded onto its pre-restart blocker.
+    let page = registered_grpc_ok(
+        &mut d2.grpc,
+        "m4-blk-worker",
+        "bus",
+        json!({ "op": "inbox" }),
+    )
+    .await;
+    let reply = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["preview"] == "credentials landed")
+        .unwrap_or_else(|| panic!("worker pulls the resolve reply over gRPC: {page}"));
+    let followed = registered_grpc_ok(
+        &mut d2.grpc,
+        "m4-blk-worker",
+        "think",
+        json!({ "ref": reply["ref"].as_str().unwrap() }),
+    )
+    .await;
+    assert!(
+        followed.to_string().contains(&blocker_id),
+        "the reply threads onto the pre-restart blocker: {followed}"
+    );
+
+    // Pin survival: the gate pins the blocker thread over HTTP; the
+    // worker finds the single decision over gRPC, and a re-pin from
+    // the other transport returns the SAME decision.
+    let pinned = registered_mcp_ok(
+        d2.http_addr,
+        "m4-blk-gate",
+        "bus",
+        json!({ "op": "pin", "brain": "room", "event_id": blocker_id }),
+    )
+    .await;
+    let decision_ref = pinned["ref"].as_str().unwrap().to_string();
+    let repinned = registered_grpc_ok(
+        &mut d2.grpc,
+        "m4-blk-worker",
+        "bus",
+        json!({ "op": "pin", "brain": "room", "event_id": blocker_id,
+                "title": "a second title must not mint a second decision" }),
+    )
+    .await;
+    assert_eq!(repinned["ref"], json!(decision_ref), "{repinned}");
+    stop_daemon(d2).await;
+}

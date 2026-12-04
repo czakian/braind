@@ -897,3 +897,376 @@ async fn m3_release_reject_and_legacy_get_shape() {
     .await;
     assert!(err.contains("claim"), "closed op list: {err}");
 }
+
+// ── plan/braind-next item 64 (review codex-20261204-060313-de0a, bus) ──
+
+fn plan_get_args(id: i64) -> Value {
+    json!({ "brain": "room", "op": "get", "id": id, "related": false })
+}
+
+/// F4: a stale propose that carries a replacement checklist refuses
+/// WITHOUT touching the current holder's checklist.
+#[tokio::test]
+async fn i64_stale_propose_with_checklist_keeps_holder_checklist() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let (a, b, c) = ("sess-a", "sess-b", "sess-c");
+    register(&st, a, None, &["room"]).await;
+    let agent_b = register(&st, b, None, &["room"]).await;
+    register(&st, c, None, &["room"]).await;
+    let first = dispatch(&st, a, "bus", delegate_args(&agent_b, "i64-f4")).await;
+    let id = first["item_id"].as_i64().unwrap();
+
+    // B claims with an elapsing lease; the sweep releases it; C
+    // claims (epoch 3) with its own initial checklist.
+    dispatch(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": id, "lease_secs": 0 }),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    dispatch(&st, a, "plan", plan_get_args(id)).await;
+    dispatch(
+        &st,
+        c,
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": id, "lease_secs": 3600,
+                "checklist": [{ "text": "c-one", "done": false },
+                              { "text": "c-two", "done": true }] }),
+    )
+    .await;
+
+    let err = dispatch_err(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "propose", "id": id, "expected_epoch": 1,
+                "evidence": [format!("room:items:{id}")],
+                "checklist": [{ "text": "stale overwrite", "done": true }] }),
+    )
+    .await;
+    assert!(err.contains("stale"), "{err}");
+    let got = dispatch(&st, a, "plan", plan_get_args(id)).await;
+    let texts: Vec<&str> = got["checklist"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        ["c-one", "c-two"],
+        "holder's checklist intact: {got}"
+    );
+    assert_eq!(got["status"], "in_progress", "{got}");
+}
+
+/// F5: a plain `plan update` cannot finish (or otherwise move) a
+/// claimed delegation — here one with an open blocker — and the
+/// refusal names the docket ops; ordinary items keep legacy update.
+#[tokio::test]
+async fn i64_plain_update_cannot_complete_claimed_delegation() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let (a, b) = ("sess-a", "sess-b");
+    register(&st, a, None, &["room"]).await;
+    let agent_b = register(&st, b, None, &["room"]).await;
+    let first = dispatch(&st, a, "bus", delegate_args(&agent_b, "i64-f5")).await;
+    let id = first["item_id"].as_i64().unwrap();
+    dispatch(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": id, "lease_secs": 3600 }),
+    )
+    .await;
+    dispatch(
+        &st,
+        b,
+        "bus",
+        json!({ "op": "publish", "brain": "room", "class": "blocker",
+                "body": "need creds", "item_id": id }),
+    )
+    .await;
+
+    let err = dispatch_err(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "update", "id": id, "status": "done" }),
+    )
+    .await;
+    assert!(
+        err.contains("propose") && err.contains("accept"),
+        "the refusal names the docket ops: {err}"
+    );
+    let got = dispatch(&st, a, "plan", plan_get_args(id)).await;
+    assert_eq!(got["status"], "in_progress", "{got}");
+    let brain = st
+        .brain(&brain_core::BrainName::parse("room").unwrap())
+        .await
+        .unwrap();
+    assert!(
+        brain
+            .partition
+            .bus()
+            .after(0, 1000)
+            .unwrap()
+            .iter()
+            .all(|e| e.class != brain_store::EventClass::Completion),
+        "no completion was emitted"
+    );
+
+    // Non-status updates of a managed item stay legal.
+    dispatch(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "update", "id": id, "note": "n", "priority": 3 }),
+    )
+    .await;
+    // An ordinary (never-claimed) item keeps legacy status update.
+    let plain = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "add", "item_type": "task", "title": "plain" }),
+    )
+    .await;
+    let done = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "update", "id": plain["id"], "status": "done" }),
+    )
+    .await;
+    assert_eq!(done["status"], "done");
+    // A released delegation is no longer held: legacy update applies.
+    dispatch(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "release", "id": id }),
+    )
+    .await;
+    let dropped = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "update", "id": id, "status": "dropped" }),
+    )
+    .await;
+    assert_eq!(dropped["status"], "dropped");
+}
+
+/// F7: a delegation whose recipient cannot be established (its data
+/// does not decode) refuses accept — no downgraded, unaddressed
+/// completion commits, and the proposal stays frozen for the gate.
+#[tokio::test]
+async fn i64_accept_with_undecodable_delegation_data_refuses() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let (a, b) = ("sess-a", "sess-b");
+    register(&st, a, None, &["room"]).await;
+    let agent_b = register(&st, b, None, &["room"]).await;
+    let first = dispatch(&st, a, "bus", delegate_args(&agent_b, "i64-f7")).await;
+    let id = first["item_id"].as_i64().unwrap();
+    dispatch(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": id, "lease_secs": 3600 }),
+    )
+    .await;
+    dispatch(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "propose", "id": id,
+                "evidence": [format!("room:items:{id}")] }),
+    )
+    .await;
+    let brain = st
+        .brain(&brain_core::BrainName::parse("room").unwrap())
+        .await
+        .unwrap();
+    brain
+        .partition
+        .ledger()
+        .update(
+            id,
+            &brain_store::ledger::ItemUpdate {
+                data: Some("not json {".into()),
+                actor: "test-corrupt".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let err = dispatch_err(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "accept", "id": id }),
+    )
+    .await;
+    assert!(
+        err.contains("delegat"),
+        "names the undecodable recipient: {err}"
+    );
+    let got = dispatch(&st, a, "plan", plan_get_args(id)).await;
+    assert_eq!(got["status"], "awaiting_review", "{got}");
+    assert!(
+        brain
+            .partition
+            .bus()
+            .after(0, 1000)
+            .unwrap()
+            .iter()
+            .all(|e| e.class != brain_store::EventClass::Completion),
+        "no downgraded completion committed"
+    );
+}
+
+/// An unregistered session creates `room` (no agent identity: the
+/// delegations below address plain agent-id strings).
+async fn make_room(state: &AppState) {
+    dispatch(
+        state,
+        "sess-room",
+        "attach",
+        json!({ "brains": ["room"], "create": true }),
+    )
+    .await;
+}
+
+/// F9: a rate-refused UNKEYED delegation leaves no orphan item, and
+/// the retry (capacity restored) produces exactly one item + event.
+#[tokio::test]
+async fn i64_rate_refused_delegation_leaves_no_orphan() {
+    let home = tempfile::tempdir().unwrap();
+    {
+        let st = test_state(home.path());
+        make_room(&st).await;
+    }
+    let args = json!({ "op": "delegate", "brain": "room", "to_agent_id": "agent-b",
+                       "title": "unkeyed work", "description": "d", "mode": "read" });
+    let list = json!({ "brain": "room", "op": "list", "item_type": "delegation" });
+    {
+        let st = test_state_with(home.path(), |cfg| {
+            cfg.bus.burst = 0;
+            cfg.bus.rate_per_min = 0;
+        });
+        let err = dispatch_err(&st, "sess-a", "bus", args.clone()).await;
+        assert!(
+            err.to_lowercase().contains("rate"),
+            "capacity refusal: {err}"
+        );
+        let listed = dispatch(&st, "sess-a", "plan", list.clone()).await;
+        assert!(
+            listed["items"].as_array().unwrap().is_empty(),
+            "no orphan item after a refused unkeyed delegation: {listed}"
+        );
+    }
+    let st = test_state(home.path());
+    dispatch(&st, "sess-a", "bus", args).await;
+    let listed = dispatch(&st, "sess-a", "plan", list).await;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1, "{listed}");
+}
+
+/// F9: a KEYED delegation refused at capacity keeps its item for
+/// request_id recovery, and the recovered event keeps the explicit
+/// tag routing of the original call (the retry names no tags).
+#[tokio::test]
+async fn i64_recovered_delegation_keeps_explicit_tags() {
+    let home = tempfile::tempdir().unwrap();
+    {
+        let st = test_state(home.path());
+        make_room(&st).await;
+    }
+    {
+        let st = test_state_with(home.path(), |cfg| {
+            cfg.bus.burst = 0;
+            cfg.bus.rate_per_min = 0;
+        });
+        dispatch_err(
+            &st,
+            "sess-a",
+            "bus",
+            json!({ "op": "delegate", "brain": "room", "to_persona": "implementer",
+                    "tags": ["topic/x"], "title": "tagged work", "description": "d",
+                    "mode": "read", "request_id": "i64-f9-tags" }),
+        )
+        .await;
+    }
+    let st = test_state(home.path());
+    let retry = dispatch(
+        &st,
+        "sess-a",
+        "bus",
+        json!({ "op": "delegate", "brain": "room", "to_persona": "implementer",
+                "title": "tagged work", "description": "d",
+                "mode": "read", "request_id": "i64-f9-tags" }),
+    )
+    .await;
+    assert_eq!(retry["deduplicated"], true, "{retry}");
+    let brain = st
+        .brain(&brain_core::BrainName::parse("room").unwrap())
+        .await
+        .unwrap();
+    let stored = brain
+        .partition
+        .bus()
+        .get(retry["event_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        stored.tags.iter().any(|t| t == "topic/x"),
+        "explicit tag survives recovery: {:?}",
+        stored.tags
+    );
+    assert!(
+        stored.tags.iter().any(|t| t.contains("implementer")),
+        "persona tag survives recovery: {:?}",
+        stored.tags
+    );
+}
+
+/// F11: `plan list` (and its ready frontier) releases an expired
+/// claim on an already-open brain with NO get/claim touching it.
+#[tokio::test]
+async fn i64_list_ready_sweeps_expired_claims() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let (a, b) = ("sess-a", "sess-b");
+    register(&st, a, None, &["room"]).await;
+    let agent_b = register(&st, b, None, &["room"]).await;
+    let first = dispatch(&st, a, "bus", delegate_args(&agent_b, "i64-f11")).await;
+    let id = first["item_id"].as_i64().unwrap();
+    dispatch(
+        &st,
+        b,
+        "plan",
+        json!({ "brain": "room", "op": "claim", "id": id, "lease_secs": 0 }),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let ready = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "list", "ready": true }),
+    )
+    .await;
+    let ids: Vec<i64> = ready["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_i64().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&id),
+        "expired claim is back on the frontier: {ready}"
+    );
+}

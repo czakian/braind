@@ -436,6 +436,15 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
             Ok(v)
         }
         "list" => {
+            // Lazy expiry runs before claim state is listed or the
+            // ready frontier is computed (item 64 F11): there is no
+            // background timer, so a scheduler polling only `list`
+            // would otherwise never see a crashed worker's expired
+            // claim return to `open`.
+            brain
+                .partition
+                .ledger()
+                .expire_leases(crate::bus::EXPIRY_ACTOR, &chrono::Utc::now().to_rfc3339())?;
             let items = brain.partition.ledger().list(&ItemFilter {
                 item_type: a.item_type,
                 status: a.status,
@@ -458,14 +467,20 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
         // `AppState::docket_transition` runs the lazy expiry sweep
         // first, so a claim never observes an unreleased stale lease.
         op @ ("claim" | "release" | "propose" | "accept" | "reject") => {
-            use brain_store::ledger::Transition;
+            use brain_store::ledger::{DocketExtras, Transition};
             let id = require(a.id, "id", op)?;
             let actor_str = actor.expect("docket ops constructed an actor above");
-            let replace_checklist = |entries: &[ChecklistArg]| -> Result<()> {
-                let rows: Vec<(&str, bool)> =
-                    entries.iter().map(|e| (e.text.as_str(), e.done)).collect();
-                brain.partition.ledger().replace_checklist(id, &rows)?;
-                Ok(())
+            // The checklist and the propose epoch check ride the
+            // transition's ONE transaction (item 64 F4): a refused
+            // claim/propose never touches the holder's checklist.
+            let extras = DocketExtras {
+                checklist: a.checklist.as_ref().map(|entries| {
+                    entries
+                        .iter()
+                        .map(|e| (e.text.clone(), e.done))
+                        .collect::<Vec<_>>()
+                }),
+                expected_epoch: (op == "propose").then_some(a.expected_epoch).flatten(),
             };
             let transition = match op {
                 "claim" => {
@@ -515,50 +530,20 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
                     }
                 }
                 "release" => Transition::Release,
-                "propose" => {
-                    // The replace-all checklist lands BEFORE the
-                    // transition so the digest propose binds (inside
-                    // its own transaction) is this list's.
-                    if let Some(entries) = &a.checklist {
-                        replace_checklist(entries)?;
-                    }
-                    // A proposer that names the epoch it worked under
-                    // loses loudly if that claim no longer holds —
-                    // the proposal must never silently rebind to a
-                    // re-claimed epoch (checked after the same lazy
-                    // sweep the transition itself runs).
-                    if let Some(expected) = a.expected_epoch {
-                        brain.partition.ledger().expire_leases(
-                            crate::bus::EXPIRY_ACTOR,
-                            &chrono::Utc::now().to_rfc3339(),
-                        )?;
-                        let current = brain.partition.ledger().get(id)?;
-                        if current.item.claim_epoch != expected {
-                            return Err(ToolError::from(StoreError::EpochStale {
-                                id,
-                                proposal_epoch: Some(expected),
-                                claim_epoch: current.item.claim_epoch,
-                            }));
-                        }
-                    }
-                    Transition::Propose {
-                        evidence: a.evidence.clone(),
-                    }
-                }
+                // A proposer that names the epoch it worked under
+                // loses loudly if that claim no longer holds (the
+                // store checks it inside the transition's tx, after
+                // the same lazy sweep `docket_transition` runs).
+                "propose" => Transition::Propose {
+                    evidence: a.evidence.clone(),
+                },
                 "accept" => Transition::Accept,
                 "reject" => Transition::Reject,
                 _ => unreachable!("the arm pattern is the closed list"),
             };
             let item = state
-                .docket_transition(&name, id, transition, &actor_str)
+                .docket_transition_with(&name, id, transition, &actor_str, &extras)
                 .await?;
-            // A claim's initial checklist lands only once the claim
-            // holds (propose replaced above, before its digest).
-            if op == "claim" {
-                if let Some(entries) = &a.checklist {
-                    replace_checklist(entries)?;
-                }
-            }
             serde_json::to_value(&item).map_err(|e| refuse(e.to_string()))
         }
         other => Err(refuse(format!(

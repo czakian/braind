@@ -81,9 +81,77 @@ fn is_agents_wrapper(text: &str, agents: &str) -> bool {
         && t[open + OPEN.len()..close].trim() == agents.trim()
 }
 
+/// Elements codex writes in `<environment_context>` (observed in all ten parked BEFORE
+/// rollouts; run_arm.py:2420-2440 strips the same block): `cwd shell current_date
+/// timezone filesystem{workspace_roots{root} permission_profile{file_system}}`.
+/// `Some(true)` = text leaf, `Some(false)` = container, `None` = not allowed under `parent`.
+fn env_child(parent: &str, tag: &str) -> Option<bool> {
+    let ok = match parent {
+        "environment_context" => matches!(
+            tag,
+            "cwd" | "shell" | "current_date" | "timezone" | "filesystem"
+        ),
+        "filesystem" => matches!(tag, "workspace_roots" | "permission_profile"),
+        "workspace_roots" => tag == "root",
+        "permission_profile" => tag == "file_system",
+        _ => false,
+    };
+    ok.then_some(matches!(
+        tag,
+        "cwd" | "shell" | "current_date" | "timezone" | "root"
+    ))
+}
+
+/// A wrapper is codex's own only if it holds nothing but those elements: leaf text is one
+/// whitespace-free token, `type="word"` is the only attribute, no stray text anywhere.
 fn is_environment_wrapper(text: &str) -> bool {
+    const OPEN: &str = "<environment_context>";
+    const CLOSE: &str = "</environment_context>";
     let t = text.trim();
-    t.starts_with("<environment_context>") && t.ends_with("</environment_context>")
+    let Some(mut rest) = t.strip_prefix(OPEN).and_then(|r| r.strip_suffix(CLOSE)) else {
+        return false;
+    };
+    let mut stack: Vec<(&str, bool)> = vec![("environment_context", false)];
+    while let Some(lt) = rest.find('<') {
+        let (text, tag) = rest.split_at(lt);
+        let in_leaf = stack.last().is_some_and(|&(_, leaf)| leaf);
+        let text_ok = if in_leaf {
+            !text.is_empty() && !text.contains(char::is_whitespace)
+        } else {
+            text.trim().is_empty()
+        };
+        let Some(gt) = tag.find('>').filter(|_| text_ok) else {
+            return false;
+        };
+        let inner = &tag[1..gt];
+        rest = &tag[gt + 1..];
+        if let Some(name) = inner.strip_prefix('/') {
+            if stack.len() < 2 || stack.pop().map(|(n, _)| n) != Some(name) {
+                return false;
+            }
+            continue;
+        }
+        let (body, empty) = inner
+            .strip_suffix('/')
+            .map_or((inner, false), |b| (b, true));
+        let (name, attrs) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
+        let attrs = attrs.trim();
+        let attrs_ok = attrs.is_empty()
+            || attrs
+                .strip_prefix("type=\"")
+                .and_then(|a| a.strip_suffix('"'))
+                .is_some_and(|v| {
+                    !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                });
+        let parent = stack.last().map_or("", |&(n, _)| n);
+        let Some(leaf) = env_child(parent, name).filter(|_| attrs_ok && !in_leaf) else {
+            return false;
+        };
+        if !empty {
+            stack.push((name, leaf));
+        }
+    }
+    stack.len() == 1 && rest.trim().is_empty()
 }
 
 /// Does `path` certify the task whose workspace is `repo` and prompt `prompt`?

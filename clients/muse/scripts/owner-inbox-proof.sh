@@ -15,7 +15,7 @@
 # (digest still shows it), answers via reply_to, acks (digest drops
 # it), pins the answered question into a think-discoverable
 # decision; the asker's fresh session pulls the answer at its next
-# seam. Timestamps in evidence/timeline.txt make the idle gap
+# seam and acks it (both asserted from raw tool results). Timestamps in evidence/timeline.txt make the idle gap
 # explicit — no push is assumed anywhere.
 #
 # P2 (item 45, the shipped hook appending the seam pointer) has not
@@ -226,7 +226,26 @@ step("read_ack keeps it in digest (state=read, still listed)", bool(read_listed)
 step("ack drops it from digest (empty pull after ack)", bool(empty_after))
 dm = re.search(r"p6room:(?!events:)([0-9A-HJKMNP-TV-Z]{26})", b)
 step("pin produced a think-found decision ref", bool(dm), dm.group(0) if dm else "")
-step("C pulled the owner answer", "Owner answer: yes, ship on Friday" in c)
+# Phase C from the tool RESULTS too: the answer must come back in an
+# inbox result (not merely in model tokens or a digest preview), and an
+# ack result must name that answer's event_id. A refused ack (e.g. the
+# "non-contiguous ack" the 2026-12-02 run hit) is a FAIL, not a pass.
+def result_json(s, key):
+    """The JSON object a tool result leads with (an envelope digest may
+    follow on later lines), when it is keyed `key`; else None."""
+    head = s.split("\n", 1)[0]
+    if not head.startswith('{"%s":' % key): return None
+    try: return json.loads(head)
+    except Exception: return None
+answers = [it for s in C for doc in [result_json(s, "items")] if doc
+           for it in doc.get("items", []) if str(it.get("preview", "")).startswith("Owner answer:")]
+aid = answers[0].get("event_id") if answers else None
+step("C inbox result carried the owner answer", bool(aid) and aid != qid,
+     f"event_id={aid} state={answers[0].get('state')}" if answers else "no inbox item previewing 'Owner answer:'")
+acked = [doc for s in C for doc in [result_json(s, "acked")] if doc and aid and aid in doc.get("acked", [])]
+refused = [s.split("\n", 1)[0] for s in C if s.startswith("tool failed:") and aid and aid in s]
+step("C ack result acknowledged the answer", bool(acked),
+     str(acked[0]) if acked else (refused[0][:200] if refused else "no ack result naming the answer"))
 with open(os.path.join(ev, "SUMMARY.txt"), "w") as f:
     f.write(f"question_event_id={qid}\ndecision_ref={dm.group(0) if dm else None}\n")
     for d in digests[:2]: f.write(f"\n[digest]\n{d[:1500]}\n")

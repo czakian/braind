@@ -78,4 +78,46 @@ grep -q "NOT APPLIED claude-registration" "$SCRATCH/restore.log" || fail "claude
 [ ! -e "$SCRATCH/unit/braind.service" ] || fail "absent-at-capture unit not removed"
 bash "$HERE/t5-backup.sh" verify "$BK" >/dev/null || fail "verify after restore"
 ok "restore: bytes + modes back, deleted recreated, absent removed, verify green"
+
+# F13: a Claude user config absent at capture is registration evidence,
+# never a file to delete. Claude creates it later with unrelated
+# settings; rollback must leave those settings alone.
+BK2="$SCRATCH/backup-claude-absent"
+CJ="$SCRATCH/claude-later.json"
+T5_CLAUDE_JSON="$CJ" bash "$HERE/t5-backup.sh" capture "$BK2" >/dev/null || fail "capture with absent claude config"
+printf '{"unrelated":{"keep":"me"}}\n' >"$CJ"
+T5_CLAUDE_JSON="$CJ" bash "$HERE/t5-backup.sh" verify "$BK2" >/dev/null 2>&1 \
+  || fail "verify must tolerate a claude config created after capture (registration is evidence, not a file row)"
+T5_RESTORE_OK=1 T5_CLAUDE_JSON="$CJ" bash "$HERE/t5-backup.sh" restore "$BK2" >"$SCRATCH/restore2.log" \
+  || fail "restore with absent claude config"
+[ -f "$CJ" ] || fail "rollback deleted a Claude config created after capture"
+grep -q '"keep"' "$CJ" || fail "Claude config settings not preserved across rollback"
+grep -q "NOT APPLIED claude-registration" "$SCRATCH/restore2.log" || fail "absent claude registration not loudly unapplied"
+ok "absent claude config is registration evidence: rollback never deletes the later file"
+# A manifest written before the fix (generic absent row) must not delete it either.
+BK2L="$SCRATCH/backup-claude-legacy"
+mkdir -p "$BK2L/files"
+printf 'absent\tclaude-registration\t%s\t-\t-\t-\n' "$CJ" >"$BK2L/manifest.tsv"
+T5_RESTORE_OK=1 bash "$HERE/t5-backup.sh" restore "$BK2L" >/dev/null || fail "restore of legacy claude absent row"
+[ -f "$CJ" ] || fail "legacy generic absent row deleted the Claude config"
+ok "legacy absent claude-registration rows never delete the file"
+
+# F14: a failing muse registration query fails capture and verify loudly
+# (diagnostic kept), and a set captured while muse fails is never "OK".
+mkdir -p "$SCRATCH/failbin"
+cat >"$SCRATCH/failbin/muse" <<'EOF'
+#!/bin/sh
+echo "muse: boom (stub failure)" >&2
+exit 7
+EOF
+chmod +x "$SCRATCH/failbin/muse"
+BK3="$SCRATCH/backup-muse-fails"
+PATH="$SCRATCH/failbin:$PATH" bash "$HERE/t5-backup.sh" capture "$BK3" >"$SCRATCH/cap3.out" 2>"$SCRATCH/cap3.err" \
+  && fail "capture exited 0 although the muse registration query failed"
+grep -q $'^query-failed\tmuse-registration\t' "$BK3/manifest.tsv" || fail "query-failed row (diagnostic) not kept"
+grep -q "boom" "$SCRATCH/cap3.err" || fail "muse failure output not retained as diagnostic"
+ok "capture fails non-zero when the muse registration query fails, diagnostic kept"
+bash "$HERE/t5-backup.sh" verify "$BK3" >/dev/null 2>&1 \
+  && fail "verify exited 0 on a set whose registration query failed"
+ok "verify fails non-zero on a query-failed row"
 echo "PASS test_t5_backup"

@@ -1299,15 +1299,24 @@ impl BusSessionRegistry {
     /// Record that a resync notice covered `source`'s archive through
     /// `floor` in log `incarnation`. Only ever UP within one
     /// incarnation; a different incarnation replaces the entry.
+    /// Conditional on `scope` (the fingerprint the pull aligned
+    /// under) still being the registry's, checked under the SAME
+    /// lock as the write: a pull overtaken by a scope change must
+    /// not attribute its old-scope floor to the new scope. A
+    /// dropped note costs at most one extra notice.
     fn note_told(
         &self,
         session_id: &str,
         agent_key: &str,
+        scope: &str,
         source: &BrainName,
         incarnation: &str,
         floor: i64,
     ) {
         self.with(session_id, agent_key, |d| {
+            if d.scope != scope {
+                return;
+            }
             let entry = d
                 .told
                 .entry(source.clone())
@@ -1339,8 +1348,12 @@ impl BusSessionRegistry {
 
     /// Record the replay positions an archive resync surfaced.
     /// Floors only rise: a source keeps the higher position.
-    fn note_recovery(&self, session_id: &str, agent_key: &str, surfaced: &Cursor) {
+    /// Conditional on `scope` exactly like [`Self::note_told`].
+    fn note_recovery(&self, session_id: &str, agent_key: &str, scope: &str, surfaced: &Cursor) {
         self.with(session_id, agent_key, |d| {
+            if d.scope != scope {
+                return;
+            }
             let mut merged = d.recovery.take().unwrap_or_else(Cursor::new);
             for (source, pos) in surfaced.positions() {
                 let Some(inc) = surfaced.incarnation(source) else {
@@ -2005,12 +2018,12 @@ impl AppState {
             // The notice IS the surfacing: from here the session is
             // told through each gap's floor (see `owed_events`).
             let key = agent_key(session_id, session);
-            self.bus_sessions()
-                .align_scope(session_id, &key, &eligibility_scope(session));
+            let scope = eligibility_scope(session);
             for (_, gap) in &gaps {
                 self.bus_sessions().note_told(
                     session_id,
                     &key,
+                    &scope,
                     &gap.source,
                     &gap.incarnation,
                     gap.floor_seq,
@@ -2052,10 +2065,12 @@ impl AppState {
             // next pull, so the refusal is never the same twice.
             Err(BusError::ResyncRequired { reason, cursor }) => {
                 if let Ok(surfaced) = Cursor::decode(cursor.as_bytes()) {
-                    self.bus_sessions()
-                        .align_scope(session_id, &key, &eligibility_scope(&session));
-                    self.bus_sessions()
-                        .note_recovery(session_id, &key, &surfaced);
+                    self.bus_sessions().note_recovery(
+                        session_id,
+                        &key,
+                        &eligibility_scope(&session),
+                        &surfaced,
+                    );
                 }
                 return Err(BusError::ResyncRequired { reason, cursor });
             }
@@ -7217,5 +7232,51 @@ mod tests {
             .pending_presented()
             .unwrap()
             .is_empty());
+    }
+
+    // ── item 69 (codex review of 05fde0e, P2): a resync note is
+    // ── valid only for the scope its pull aligned under ──
+
+    /// Deterministic interleaving, no sleeps: pull 1 aligned under
+    /// scope A; a subscription change plus pull 2 then aligned the
+    /// registry to scope B (clearing the resync memory); pull 1's
+    /// note arrives LAST. Its A-scope floor must not be attributed
+    /// to B: B's archived event stays owed (told-through 0), so the
+    /// B pull surfaces a notice and the ack refuses until it.
+    #[test]
+    fn stale_scope_told_note_is_dropped_not_attributed_to_the_new_scope() {
+        let reg = BusSessionRegistry::default();
+        let src = BrainName::parse("tester/testhost/room").unwrap();
+        reg.align_scope("s", "agent", "scope-a"); // pull 1 aligns
+        reg.align_scope("s", "agent", "scope-b"); // change + pull 2 aligns
+        reg.note_told("s", "agent", "scope-a", &src, "inc-1", 5); // pull 1's late note
+        assert_eq!(
+            reg.told_through("s", "agent", &src, Some("inc-1")),
+            0,
+            "an A-scope floor must not suppress anything under B"
+        );
+        // Control: a note under the CURRENT scope still lands.
+        reg.note_told("s", "agent", "scope-b", &src, "inc-1", 5);
+        assert_eq!(reg.told_through("s", "agent", &src, Some("inc-1")), 5);
+    }
+
+    /// Same shape for the replay base: a stale scope's recovery note
+    /// must not lift scope B's replay position past an unsurfaced
+    /// archived event.
+    #[test]
+    fn stale_scope_recovery_note_is_dropped_not_attributed_to_the_new_scope() {
+        let reg = BusSessionRegistry::default();
+        let src = BrainName::parse("tester/testhost/room").unwrap();
+        let surfaced = Cursor::new().with_recovery_position(&src, 5, "inc-1");
+        reg.align_scope("s", "agent", "scope-a");
+        reg.align_scope("s", "agent", "scope-b");
+        reg.note_recovery("s", "agent", "scope-a", &surfaced);
+        assert!(
+            reg.recovery("s", "agent").is_none(),
+            "an A-scope replay position must not lift scope B"
+        );
+        // Control: a note under the CURRENT scope still lands.
+        reg.note_recovery("s", "agent", "scope-b", &surfaced);
+        assert!(reg.recovery("s", "agent").is_some());
     }
 }

@@ -1239,12 +1239,13 @@ impl AppState {
                 // anything is removed: one completion naming the
                 // bundle (canonical) + the probe counts, under the
                 // deterministic id derived from (bundle canonical
-                // name + bundle head seq), so a crash-then-retry
+                // name + bundle source incarnation), so a crash-then-retry
                 // re-append returns the original and can never
                 // double-record. If this append fails, the delete
                 // refuses whole — sessions and bundle untouched.
+                let incarnation = bundle.partition.bus().source_incarnation()?;
                 let event = brain_store::NewEvent::new(
-                    brain_store::bus::closeout_event_id(&bundle.canonical, bus_probe.head_seq),
+                    brain_store::bus::closeout_event_id(&bundle.canonical, &incarnation),
                     brain_store::EventClass::Completion,
                     format!(
                         "bundle {} closed out: {} {}",
@@ -3822,6 +3823,36 @@ mod tests {
         assert!(
             matches!(err, StoreError::BrainNotFound(_)),
             "second delete is ordinary not-found: {err:?}"
+        );
+    }
+
+    // Item 63 (de0a F10): the closeout identity is the bundle's
+    // durable INCARNATION, not its name + head seq. A bundle
+    // deleted and recreated under the same name (both closed at
+    // head 0) is two lifetimes: two completions, while a retry of
+    // one lifetime (test (e) above) is still exactly one.
+    #[tokio::test]
+    async fn d3_closeout_completion_is_keyed_by_bundle_incarnation() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let (space, bundle) = d3_space_and_bundle(&st).await;
+        st.delete_brain(&bundle).await.unwrap();
+        st.create_brain_with_kind(
+            &bundle,
+            "b again",
+            &PartitionKind::Bundle {
+                space: space.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        st.delete_brain(&bundle).await.unwrap();
+        let sp = st.brain(&space).await.unwrap();
+        let events = d3_closeout_events(&sp);
+        assert_eq!(
+            events.len(),
+            2,
+            "two bundle lifetimes under one name record two closeouts: {events:?}"
         );
     }
 

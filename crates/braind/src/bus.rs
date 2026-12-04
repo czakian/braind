@@ -473,7 +473,7 @@ pub trait EventSource: Send + Sync {
 // seqs of its source still refuses to ack across the gap — that is
 // the one cursor rule, not a second daemon rule.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use brain_core::{BrainName, NameSpec};
@@ -954,6 +954,11 @@ struct BusSessionDelivery {
     // ambiguous and refuses — fresh, incarnation-bound
     // authorization is required.
     superseded: HashSet<String>,
+    // The archive-resync recovery positions this session was last
+    // TOLD about (item 63): a replay base, never a checkpoint and
+    // never an ack. Volatile on purpose - a restarted daemon
+    // simply surfaces the notice again, loudly.
+    recovery: Option<Cursor>,
 }
 
 impl BusSessionRegistry {
@@ -977,12 +982,34 @@ impl BusSessionRegistry {
                 delivered: HashMap::new(),
                 delivered_inc: HashMap::new(),
                 superseded: HashSet::new(),
+                recovery: None,
             });
         if entry.agent_key != agent_key {
             entry.agent_key = agent_key.to_string();
             entry.sent = SentIds::new(session_id, agent_key);
         }
         f(entry)
+    }
+
+    fn recovery(&self, session_id: &str, agent_key: &str) -> Option<Cursor> {
+        self.with(session_id, agent_key, |d| d.recovery.clone())
+    }
+
+    /// Record the replay positions an archive resync surfaced.
+    /// Floors only rise: a source keeps the higher position.
+    fn note_recovery(&self, session_id: &str, agent_key: &str, surfaced: &Cursor) {
+        self.with(session_id, agent_key, |d| {
+            let mut merged = d.recovery.take().unwrap_or_else(Cursor::new);
+            for (source, pos) in surfaced.positions() {
+                let Some(inc) = surfaced.incarnation(source) else {
+                    continue;
+                };
+                if *pos > merged.position(source) || merged.incarnation(source) != Some(inc) {
+                    merged = merged.with_recovery_position(source, *pos, inc);
+                }
+            }
+            d.recovery = Some(merged);
+        });
     }
 
     fn delivered(
@@ -1165,6 +1192,57 @@ fn stored_cursor(session: &Session) -> Result<Cursor, BusError> {
         reason: format!("stored session cursor unusable: {e}"),
         cursor: OpaqueCursor(Cursor::new().encode()),
     })
+}
+
+/// How many followable archived ids one resync notice names IN
+/// TOTAL, oldest first across sources (every count stays exact; the
+/// notice rides the seam envelope, so it is bounded however many
+/// sources a session spans).
+const FOLLOWABLE_IDS_MAX: usize = 10;
+
+/// The ONE archive-resync refusal (item 63, de0a F2): the notice
+/// reports, per affected source, the exact count of archived events
+/// the session was owed and (bounded by `FOLLOWABLE_IDS_MAX` across
+/// the notice) their oldest ids as followable refs, and the recovery cursor is `base` with
+/// ONLY the affected sources positioned at their oldest LIVE
+/// position (the window floor). It is a replay point, not an ack:
+/// unaffected sources ride verbatim, nothing is checkpointed, and
+/// an ack of what replays crosses the archived prefix
+/// ([`brain_store::Bus::skippable_between`]).
+fn archive_resync(base: &Cursor, gaps: &[(BrainName, brain_store::ArchiveGap)]) -> BusError {
+    let mut recovery = base.clone();
+    let mut parts = Vec::with_capacity(gaps.len());
+    let mut id_budget = FOLLOWABLE_IDS_MAX;
+    for (local, gap) in gaps {
+        recovery = recovery.with_recovery_position(&gap.source, gap.floor_seq, &gap.incarnation);
+        let refs: Vec<String> = gap
+            .followable_ids
+            .iter()
+            .take(id_budget)
+            .map(|id| format!("{local}:events:{id}"))
+            .collect();
+        id_budget -= refs.len();
+        let more = gap.eligible_archived as usize - refs.len();
+        let more = if more > 0 {
+            format!(" (+{more} more)")
+        } else {
+            String::new()
+        };
+        parts.push(format!(
+            "{count} archived event{plural} owed to this session in {local} \
+             (seq {first}..={floor}) are past the live window and will not replay; \
+             replay resumes at seq {floor}; followable: {refs}{more}",
+            count = gap.eligible_archived,
+            plural = if gap.eligible_archived == 1 { "" } else { "s" },
+            first = gap.from_seq + 1,
+            floor = gap.floor_seq,
+            refs = refs.join(", "),
+        ));
+    }
+    BusError::ResyncRequired {
+        reason: format!("archive resync: {}", parts.join("; ")),
+        cursor: OpaqueCursor(recovery.encode()),
+    }
 }
 
 /// One scanned source brain, with whether the session ATTACHES it
@@ -1385,6 +1463,25 @@ impl AppState {
         Ok(out)
     }
 
+    /// The replay base the inbox pulls from: the stored checkpoint,
+    /// with every source this session was told an archive resync
+    /// for lifted to its recovery position (only ever UP; an
+    /// unaffected source is never touched).
+    fn recovery_base(&self, session_id: &str, key: &str, stored: &Cursor) -> Cursor {
+        let Some(told) = self.bus_sessions().recovery(session_id, key) else {
+            return stored.clone();
+        };
+        let mut base = stored.clone();
+        for (source, pos) in told.positions() {
+            if let Some(inc) = told.incarnation(source) {
+                if *pos > base.position(source) {
+                    base = base.with_recovery_position(source, *pos, inc);
+                }
+            }
+        }
+        base
+    }
+
     /// The session's inbox specs: attachments + stored subscriptions.
     fn inbox_specs(session: &Session) -> Result<(Vec<NameSpec>, Vec<NameSpec>), BusError> {
         let subs = parse_specs(&session.subscriptions)?;
@@ -1392,6 +1489,29 @@ impl AppState {
             session.attachments.iter().map(|a| a.spec.clone()).collect();
         expand.extend(subs.iter().cloned());
         Ok((expand, subs))
+    }
+
+    /// THE delivery-eligibility predicate (item 63, de0a F1): is
+    /// `ev` something this session's inbox can deliver - matched by
+    /// a subscription (source or tag), or, when `addressed` and the
+    /// session ATTACHES this source (`attached`), addressed to it?
+    /// The inbox/subscribe collection and the ack's gap rule both
+    /// ask THIS function, so a page the inbox delivers can never
+    /// hold a gap its own ack refuses: a slot ineligible here is
+    /// skippable at ack, an eligible unacked one is not.
+    fn delivery_eligibility<'a>(
+        &'a self,
+        session: &'a Session,
+        subs: &'a [NameSpec],
+        attached: bool,
+        addressed: bool,
+    ) -> impl Fn(&SourcedEvent) -> bool + 'a {
+        move |ev: &SourcedEvent| {
+            ev.matches_any_on_host(subs, &self.origin)
+                || (addressed
+                    && attached
+                    && addressed_to(session, ev.event.recipient_agent_id.as_deref()))
+        }
     }
 
     /// Merged unacked eligible events from `scanned` after `base`:
@@ -1412,19 +1532,14 @@ impl AppState {
     ) -> Result<Vec<SourcedEvent>, BusError> {
         let agents = receipt_agents(session_id, session);
         let mut pages = Vec::with_capacity(scanned.len());
+        let mut gaps: Vec<(BrainName, brain_store::ArchiveGap)> = Vec::new();
         for sb in scanned {
             // The same predicate the filter below applies to
             // this source's events (its `attached` flag is the
             // per-source half of the addressed route): only an
             // archived event this predicate accepts may resync
             // the whole merged collection.
-            let attached = sb.attached;
-            let eligible = |ev: &SourcedEvent| {
-                ev.matches_any_on_host(subs, &self.origin)
-                    || (addressed
-                        && attached
-                        && addressed_to(session, ev.event.recipient_agent_id.as_deref()))
-            };
+            let eligible = self.delivery_eligibility(session, subs, sb.attached, addressed);
             // Eligibility filters BEFORE the merge (b149 turn-5
             // F4): the merge's cross-source identity check only
             // ever sees rows this subscriber could be delivered,
@@ -1448,26 +1563,38 @@ impl AppState {
                 .bus()
                 .reconciled_cursor_for(base, &agents)
                 .map_err(|e| map_store_err(e, stored))?;
-            let mut page = all_after(&sb.brain, &base_sb, &eligible, &agents)
-                .map_err(|e| map_store_err(e, stored))?;
+            let mut page = match all_after(&sb.brain, &base_sb, &eligible, &agents) {
+                Ok(page) => page,
+                // An ELIGIBLE event past this position was archived:
+                // not a refusal to repeat but a gap to reconcile.
+                // Every affected source is collected (one converging
+                // Resync), never just the first.
+                Err(refusal @ StoreError::ResyncRequired { .. }) => {
+                    let gap = sb
+                        .brain
+                        .partition
+                        .bus()
+                        .archive_gap_for(&base_sb, &agents, &eligible, FOLLOWABLE_IDS_MAX)
+                        .map_err(|e| map_store_err(e, stored))?;
+                    match gap {
+                        Some(gap) => {
+                            gaps.push((sb.local.clone(), gap));
+                            continue;
+                        }
+                        None => return Err(map_store_err(refusal, stored)),
+                    }
+                }
+                Err(e) => return Err(map_store_err(e, stored)),
+            };
             page.retain(&eligible);
             pages.push(page);
         }
-        let merged = brain_store::merge_pages(pages).map_err(|e| map_store_err(e, stored))?;
-        let attached_sources: HashSet<&BrainName> = scanned
-            .iter()
-            .filter(|sb| sb.attached)
-            .map(|sb| &sb.brain.canonical)
-            .collect();
-        Ok(merged
-            .into_iter()
-            .filter(|ev| {
-                ev.matches_any_on_host(subs, &self.origin)
-                    || (addressed
-                        && addressed_to(session, ev.event.recipient_agent_id.as_deref())
-                        && attached_sources.contains(&ev.source))
-            })
-            .collect())
+        if !gaps.is_empty() {
+            return Err(archive_resync(base, &gaps));
+        }
+        // Every page was already filtered by its own source's
+        // `eligible` above; the merge only orders.
+        brain_store::merge_pages(pages).map_err(|e| map_store_err(e, stored))
     }
 
     /// One merged page of the session's unacked inbox (see the E5
@@ -1492,7 +1619,20 @@ impl AppState {
         let stored = stored_cursor(&session)?;
         self.seed_checkpoint_evidence(session_id, &key, &stored)
             .await?;
-        let (collected, scanned) = self.collect_inbox_scanned(session_id, &session).await?;
+        let (collected, scanned) = match self.collect_inbox_scanned(session_id, &session).await {
+            Ok(got) => got,
+            // The notice IS this pull's answer; the recovery
+            // positions it names become the replay base of the
+            // next pull, so the refusal is never the same twice.
+            Err(BusError::ResyncRequired { reason, cursor }) => {
+                if let Ok(surfaced) = Cursor::decode(cursor.as_bytes()) {
+                    self.bus_sessions()
+                        .note_recovery(session_id, &key, &surfaced);
+                }
+                return Err(BusError::ResyncRequired { reason, cursor });
+            }
+            Err(e) => return Err(e),
+        };
         let page: Vec<(SourcedEvent, InboxItem)> = collected.into_iter().take(limit).collect();
         // The handoff registration is serialized with retirement
         // (b149 turn-5 F3): delivered+sent evidence is registered
@@ -1563,9 +1703,13 @@ impl AppState {
         let (expand, subs) = Self::inbox_specs(session)?;
         let scanned = self.scanned_brains(session, &expand).await?;
         let stored = stored_cursor(session)?;
-        let events =
-            self.collect_unacked(session_id, session, &scanned, &stored, &stored, &subs, true)?;
         let key = agent_key(session_id, session);
+        // An archive resync this session was already told about
+        // (and whose recovery positions it now pulls from) moves
+        // the REPLAY base only; the checkpoint stays put.
+        let base = self.recovery_base(session_id, &key, &stored);
+        let events =
+            self.collect_unacked(session_id, session, &scanned, &base, &stored, &subs, true)?;
         let by_source: HashMap<&BrainName, &ScannedBrain> =
             scanned.iter().map(|sb| (&sb.brain.canonical, sb)).collect();
         let mut out = Vec::with_capacity(events.len());
@@ -1974,15 +2118,35 @@ impl EventSource for AppState {
         let session = self.session_snapshot(session_id);
         let key = agent_key(session_id, &session);
         let stored = stored_cursor(&session)?;
-        let base = match cursor {
+        let supplied = match cursor {
+            None => None,
+            Some(c) => Some(Cursor::decode(c.as_bytes()).map_err(|e| map_store_err(e, &stored))?),
+        };
+        let specs = parse_specs(prefixes)?;
+        let scanned = self.scanned_brains(&session, &specs).await?;
+        let base = match supplied {
             None => Cursor::new(),
-            Some(c) => {
-                let decoded =
-                    Cursor::decode(c.as_bytes()).map_err(|e| map_store_err(e, &stored))?;
+            Some(decoded) => {
+                // A position past the checkpoint is lawful ONLY as
+                // an archive-resync recovery point: bound to the
+                // live incarnation and at or below the window
+                // floor, so every slot it skips is archived (the
+                // notice that issued it said so) and nothing live
+                // is jumped (item 63, de0a F2).
+                let recovery_point = |src: &BrainName, n: i64| {
+                    scanned
+                        .iter()
+                        .find(|sb| &sb.brain.canonical == src)
+                        .is_some_and(|sb| {
+                            let bus = sb.brain.partition.bus();
+                            decoded.incarnation(src) == bus.source_incarnation().ok().as_deref()
+                                && bus.window_floor_seq().is_ok_and(|floor| n <= floor)
+                        })
+                };
                 if let Some((src, n)) = decoded
                     .positions()
                     .iter()
-                    .find(|(src, n)| **n > stored.position(src))
+                    .find(|(src, n)| **n > stored.position(src) && !recovery_point(src, **n))
                 {
                     return Err(BusError::ResyncRequired {
                         reason: format!(
@@ -1995,8 +2159,6 @@ impl EventSource for AppState {
                 decoded
             }
         };
-        let specs = parse_specs(prefixes)?;
-        let scanned = self.scanned_brains(&session, &specs).await?;
         // Turn-7 F1: the raw-seq comparison above is not enough
         // across a source recreation — equal seqs in DIFFERENT
         // incarnations are incomparable. Both cursors are
@@ -2042,7 +2204,14 @@ impl EventSource for AppState {
                 let stored_eff = bus
                     .effective_position(&stored, &agents)
                     .map_err(|e| map_store_err(e, &stored))?;
-                if supplied_eff > stored_eff {
+                // The same recovery-point law as the raw guard above:
+                // a position at or below the window floor in the
+                // LIVE incarnation skips archived slots only.
+                let recovery_point = supplied_eff
+                    <= bus
+                        .window_floor_seq()
+                        .map_err(|e| map_store_err(e, &stored))?;
+                if supplied_eff > stored_eff && !recovery_point {
                     return Err(BusError::ResyncRequired {
                         reason: format!(
                             "cursor position {supplied_eff} for {} is ahead of session \
@@ -2514,8 +2683,35 @@ impl AppState {
         let sent = self
             .bus_sessions()
             .with(session_id, &key, |d| d.sent.clone());
+        // Gap rule (item 63, de0a F1): between a source's position
+        // and its highest acked slot, a slot this session was never
+        // owed (ineligible under the SAME predicate the inbox
+        // delivers by, or archived below the live window) is
+        // crossable; an eligible unacked slot still refuses.
+        let (_, subs) = Self::inbox_specs(&session)?;
+        let mut highest: BTreeMap<&BrainName, (i64, &Arc<OpenBrain>, &BrainName)> = BTreeMap::new();
+        for (ev, brain, local) in &resolved {
+            let entry = highest
+                .entry(&ev.source)
+                .or_insert((ev.event.seq, brain, local));
+            if ev.event.seq > entry.0 {
+                entry.0 = ev.event.seq;
+            }
+        }
+        let mut skip = brain_store::SkipSlots::new();
+        for (source, (upto, brain, local)) in highest {
+            let eligible = self.delivery_eligibility(&session, &subs, session.covers(local), true);
+            let crossable = brain
+                .partition
+                .bus()
+                .skippable_between(reconciled.position(source), upto, &eligible)
+                .map_err(|e| map_store_err(e, &stored))?;
+            if !crossable.is_empty() {
+                skip.insert(source.clone(), crossable);
+            }
+        }
         let validated = stored
-            .validate_ack_reconciled(&reconciled, &sourced, &sent)
+            .validate_ack_reconciled_skipping(&reconciled, &sourced, &sent, &skip)
             .map_err(|e| map_store_err(e, &stored))?;
         let by_source: HashMap<BrainName, Arc<OpenBrain>> = resolved
             .iter()

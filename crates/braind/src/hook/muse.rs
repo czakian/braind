@@ -20,7 +20,9 @@ const HARNESS: &str = "muse";
 const NON_INTERACTIVE: [&str; 5] = ["exec", "serve", "acp", "mxp", "attach"];
 
 /// The consumed fields of Muse's snake_case Stop payload (the rest is
-/// ignored). A missing or mistyped one fails the parse: no-op.
+/// ignored). A missing or mistyped one fails the parse, and a failed parse
+/// is the no-op; so does a duplicate key (serde's derive refuses one), so a
+/// later `stop_hook_active:false` can never override an earlier `true`.
 #[derive(Deserialize)]
 struct Stop {
     hook_event_name: String,
@@ -33,13 +35,12 @@ struct Stop {
 }
 
 fn parse(input: &[u8]) -> Option<Stop> {
-    // Through `Value` so a JSON array can never satisfy the struct
-    // positionally.
-    let value: serde_json::Value = serde_json::from_slice(input).ok()?;
-    if !value.is_object() {
+    // A derived struct also deserializes from a JSON array, positionally;
+    // only an object is a payload.
+    if input.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return None;
     }
-    let stop: Stop = serde_json::from_value(value).ok()?;
+    let stop: Stop = serde_json::from_slice(input).ok()?;
     (stop.hook_event_name == "Stop" && !stop.stop_hook_active && !stop.session_id.trim().is_empty())
         .then_some(stop)
 }
@@ -129,6 +130,15 @@ mod tests {
             br#"{"hook_event_name":"Stop","stop_hook_active":"false","session_id":"s","cwd":"/x"}"#
         )
         .is_none());
+    }
+
+    #[test]
+    fn parse_refuses_duplicate_keys_and_a_positional_array() {
+        let dup_guard = br#"{"hook_event_name":"Stop","stop_hook_active":true,"stop_hook_active":false,"session_id":"s","cwd":"/x"}"#;
+        assert!(parse(dup_guard).is_none());
+        let dup_session = br#"{"hook_event_name":"Stop","stop_hook_active":false,"session_id":"s","session_id":"t","cwd":"/x"}"#;
+        assert!(parse(dup_session).is_none());
+        assert!(parse(br#"  ["Stop",false,"s","/x"]"#).is_none());
     }
 
     #[test]

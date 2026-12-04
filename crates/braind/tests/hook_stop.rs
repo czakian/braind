@@ -231,6 +231,25 @@ mod muse {
     }
 
     #[test]
+    fn duplicate_keys_are_silent_so_the_loop_guard_cannot_be_overridden() {
+        let w = world("proj");
+        let cwd = w.marked.display();
+        let bad = [
+            // The guard is true first, false last: a last-wins parse would block.
+            format!(
+                r#"{{"hook_event_name":"Stop","stop_hook_active":true,"stop_hook_active":false,"cwd":"{cwd}","session_id":"s1"}}"#
+            ),
+            format!(
+                r#"{{"hook_event_name":"Stop","stop_hook_active":false,"cwd":"{cwd}","session_id":"s1","session_id":"s2"}}"#
+            ),
+        ];
+        for body in &bad {
+            silent(&hook(&w, body, Run::default()));
+        }
+        assert!(ledger(&w).is_empty());
+    }
+
+    #[test]
     fn malformed_payloads_are_silent() {
         let w = world("proj");
         let cwd = w.marked.display();

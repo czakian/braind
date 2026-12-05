@@ -9,6 +9,7 @@
 //! module only parses, bounds stdin and dispatches.
 
 pub mod agy;
+pub mod claude;
 pub mod codex;
 pub mod muse;
 pub mod runtime;
@@ -69,6 +70,8 @@ enum Seam {
     StopMuse,
     StopCodex,
     SessionStartCodex,
+    StopClaude,
+    SessionStartClaude,
 }
 
 fn seam(inv: &Invocation) -> Option<Seam> {
@@ -77,6 +80,8 @@ fn seam(inv: &Invocation) -> Option<Seam> {
         ("stop", "muse") => Some(Seam::StopMuse),
         ("stop", "codex") => Some(Seam::StopCodex),
         ("session-start", "codex") => Some(Seam::SessionStartCodex),
+        ("stop", "claude") => Some(Seam::StopClaude),
+        ("session-start", "claude") => Some(Seam::SessionStartClaude),
         _ => None,
     }
 }
@@ -103,6 +108,8 @@ fn dispatch(inv: &Invocation) -> Option<String> {
         Seam::StopMuse => muse::stop(&input),
         Seam::StopCodex => codex::stop(&input),
         Seam::SessionStartCodex => codex::session_start(&input),
+        Seam::StopClaude => claude::stop(&input),
+        Seam::SessionStartClaude => claude::session_start(&input),
     }
 }
 
@@ -179,7 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn exactly_four_pairs_are_seams() {
+    fn exactly_six_pairs_are_seams() {
         let s = |a: &[&str]| seam(&parse(&argv(a)));
         assert_eq!(s(&["stop", "--harness", "agy"]), Some(Seam::StopAgy));
         assert_eq!(s(&["stop", "--harness", "muse"]), Some(Seam::StopMuse));
@@ -188,6 +195,11 @@ mod tests {
             Some(Seam::SessionStartCodex)
         );
         assert_eq!(s(&["stop", "--harness", "codex"]), Some(Seam::StopCodex));
+        assert_eq!(s(&["stop", "--harness", "claude"]), Some(Seam::StopClaude));
+        assert_eq!(
+            s(&["session-start", "--harness", "claude"]),
+            Some(Seam::SessionStartClaude)
+        );
         assert_eq!(s(&["session-start", "--harness", "agy"]), None);
         assert_eq!(s(&["stop"]), None);
     }

@@ -174,13 +174,13 @@ fn proc_argv(proc_root: &Path, pid: u32) -> Option<Vec<String>> {
 
 /// Walk `start` and its ancestors (at most `max_levels` processes) in the
 /// process table under `proc_root`; the first whose argv[0] basename
-/// satisfies `matches` yields its full argv.
-pub fn find_ancestor_argv(
+/// satisfies `matches` yields its pid and full argv.
+pub fn find_ancestor(
     proc_root: &Path,
     start: u32,
     max_levels: usize,
     matches: &dyn Fn(&str) -> bool,
-) -> Option<Vec<String>> {
+) -> Option<(u32, Vec<String>)> {
     let mut pid = start;
     for _ in 0..max_levels {
         if pid <= 1 {
@@ -192,7 +192,7 @@ pub fn find_ancestor_argv(
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
             if matches(base) {
-                return Some(argv);
+                return Some((pid, argv));
             }
         }
         pid = proc_ppid(proc_root, pid)?;
@@ -200,14 +200,42 @@ pub fn find_ancestor_argv(
     None
 }
 
-/// The argv of this hook's harness ancestor, starting at its parent.
-pub fn harness_argv(matches: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
-    find_ancestor_argv(
+/// [`find_ancestor`], argv only.
+pub fn find_ancestor_argv(
+    proc_root: &Path,
+    start: u32,
+    max_levels: usize,
+    matches: &dyn Fn(&str) -> bool,
+) -> Option<Vec<String>> {
+    find_ancestor(proc_root, start, max_levels, matches).map(|(_, argv)| argv)
+}
+
+/// The pid and argv of this hook's harness ancestor, starting at its parent.
+pub fn harness_ancestor(matches: &dyn Fn(&str) -> bool) -> Option<(u32, Vec<String>)> {
+    find_ancestor(
         Path::new("/proc"),
         std::os::unix::process::parent_id(),
         MAX_ANCESTOR_LEVELS,
         matches,
     )
+}
+
+/// The argv of this hook's harness ancestor, starting at its parent.
+pub fn harness_argv(matches: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
+    harness_ancestor(matches).map(|(_, argv)| argv)
+}
+
+/// Whether process `pid` has a terminal for stdout: `<proc_root>/<pid>/fd/1`
+/// resolves to a `/dev/pts/*` or `/dev/tty*` device. A pipe, socket, file,
+/// /dev/null, an unreadable link or a missing process is not a terminal.
+pub fn stdout_is_tty(proc_root: &Path, pid: u32) -> bool {
+    std::fs::read_link(proc_root.join(pid.to_string()).join("fd/1"))
+        .ok()
+        .and_then(|t| {
+            t.to_str()
+                .map(|t| t.starts_with("/dev/pts/") || t.starts_with("/dev/tty"))
+        })
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------- stdin
@@ -570,6 +598,64 @@ mod tests {
         let argv = got.expect("the muse-bin ancestor");
         assert_eq!(&argv[1..], ["-c", "sleep 30; true", "exec", "--print"]);
         assert!(argv[0].ends_with("muse-bin-1.4.25"));
+    }
+
+    #[test]
+    fn find_ancestor_returns_the_pid_of_the_first_matching_ancestor() {
+        let p = tempfile::tempdir().unwrap();
+        fake_proc(p.path(), 100, 60, &["/usr/bin/braind", "hook"]);
+        fake_proc(p.path(), 60, 50, &["/bin/sh", "-c", "x"]);
+        fake_proc(p.path(), 50, 40, &["/opt/a/claude", "-p"]);
+        fake_proc(p.path(), 40, 30, &["/opt/b/claude", "--print"]);
+        fake_proc(p.path(), 30, 1, &["/sbin/init"]);
+        let is_claude = |b: &str| b == "claude";
+        let (pid, argv) = find_ancestor(p.path(), 100, 8, &is_claude).unwrap();
+        assert_eq!((pid, argv), (50, vec!["/opt/a/claude".into(), "-p".into()]));
+        assert_eq!(find_ancestor(p.path(), 100, 8, &|b| b == "agy"), None);
+        // the argv wrapper agrees
+        assert_eq!(
+            find_ancestor_argv(p.path(), 100, 8, &is_claude),
+            Some(vec!["/opt/a/claude".to_string(), "-p".to_string()])
+        );
+    }
+
+    fn fake_fd1(root: &Path, pid: u32, target: &str) {
+        let fd = root.join(pid.to_string()).join("fd");
+        std::fs::create_dir_all(&fd).unwrap();
+        std::os::unix::fs::symlink(target, fd.join("1")).unwrap();
+    }
+
+    #[test]
+    fn stdout_is_tty_only_for_a_pts_or_tty_device() {
+        let p = tempfile::tempdir().unwrap();
+        for (pid, target, want) in [
+            (1001, "/dev/pts/3", true),
+            (1002, "/dev/tty1", true),
+            (1003, "/dev/tty", true),
+            (1004, "pipe:[123]", false),
+            (1005, "socket:[9]", false),
+            (1006, "/tmp/answer.txt", false),
+            (1007, "/dev/null", false),
+            (1008, "/dev/ptsx/3", false),
+            (1009, "/tmp/dev/pts/3", false),
+        ] {
+            fake_fd1(p.path(), pid, target);
+            assert_eq!(stdout_is_tty(p.path(), pid), want, "{target}");
+        }
+    }
+
+    #[test]
+    fn stdout_is_tty_is_false_when_fd1_or_the_process_is_missing() {
+        let p = tempfile::tempdir().unwrap();
+        // no process at all, a process without fd/, and fd/ without a 1
+        assert!(!stdout_is_tty(p.path(), 2001));
+        std::fs::create_dir_all(p.path().join("2002")).unwrap();
+        assert!(!stdout_is_tty(p.path(), 2002));
+        std::fs::create_dir_all(p.path().join("2003/fd")).unwrap();
+        assert!(!stdout_is_tty(p.path(), 2003));
+        // fd/1 that is a regular file, not a link (unreadable as a link)
+        std::fs::write(p.path().join("2003/fd/1"), "x").unwrap();
+        assert!(!stdout_is_tty(p.path(), 2003));
     }
 
     // ---- stdin

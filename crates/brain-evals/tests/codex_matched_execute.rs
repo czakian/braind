@@ -190,6 +190,7 @@ scratch=$(dirname "$(dirname "$repo")")
 [ "$HOME" = "$scratch/home" ] || { echo "bad HOME $HOME" >&2; exit 90; }
 [ "$CODEX_HOME" = "$scratch/home/.codex" ] || { echo "bad CODEX_HOME $CODEX_HOME" >&2; exit 91; }
 echo "$task $*" >> "$FAKE_DIR/calls.log"
+printf '%s' "$TZ" > "$FAKE_DIR/tz-$id"
 [ -f "$FAKE_DIR/pre-$id.sh" ] && . "$FAKE_DIR/pre-$id.sh"
 d="$CODEX_HOME/sessions/2026/12/04"; mkdir -p "$d"
 for f in "$FAKE_DIR/rollouts/$id"/*; do [ -f "$f" ] && cp "$f" "$d/$(basename "$f")"; done
@@ -531,6 +532,25 @@ fn a_clean_non_hook_arm_serializes_results_v2() {
 }
 
 #[test]
+fn every_child_runs_with_the_pinned_utc_timezone() {
+    if !need_python() {
+        return;
+    }
+    let a = Arm::new();
+    // The ambient TZ must not leak into the child: the wrapper's <timezone> is pinned to it.
+    let out = a
+        .command(&[])
+        .env("TZ", "America/New_York")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    for i in 1..=10 {
+        let seen = fs::read_to_string(a.fake.join(format!("tz-T{i:02}"))).unwrap();
+        assert_eq!(seen, "Etc/UTC", "T{i:02}");
+    }
+}
+
+#[test]
 fn bypass_hook_trust_is_passed_and_recorded() {
     if !need_python() {
         return;
@@ -600,7 +620,13 @@ fn each_ownership_violation_makes_the_task_unmapped() {
         ),
         (
             "word as the timezone",
-            Box::new(|o| o.env_body = Some(env_with(&o.cwd, "bash", "2026-11-27", "ignore"))),
+            Box::new(|o| o.env_body = Some(env_with(&o.cwd, "bash", "2026-11-27", "Ignore"))),
+        ),
+        (
+            "a real zone other than the pinned Etc/UTC",
+            Box::new(|o| {
+                o.env_body = Some(env_with(&o.cwd, "bash", "2026-11-27", "America/New_York"))
+            }),
         ),
         (
             "unknown tag inside the environment wrapper",
@@ -752,7 +778,7 @@ fn inline_hook_config(a: &Arm) {
 
 #[test]
 fn inline_only_hooks_refuse_with_and_without_hook_stage() {
-    for flags in [&[][..], &["--hook-stage"][..]] {
+    for flags in [&[][..], &["--hook-stage", "--bypass-hook-trust"][..]] {
         let a = Arm::new();
         inline_hook_config(&a);
         let before = snapshot(&a.scratch);
@@ -772,7 +798,7 @@ fn trusting_only_the_legacy_hook_beside_an_inactive_braind_registration_refuses(
     let mut text = fs::read_to_string(&config).unwrap();
     text += "\n[hooks.state.\"legacy\"]\ntrusted_hash = \"abc\"\n";
     fs::write(&config, text).unwrap();
-    for flags in [&[][..], &["--hook-stage"][..]] {
+    for flags in [&[][..], &["--hook-stage", "--bypass-hook-trust"][..]] {
         let err = refused(&a.exec(flags));
         assert!(
             err.contains("hooks.state") || err.contains("legacy"),
@@ -804,7 +830,7 @@ fn foreign_only_refuses_with_hook_stage_and_is_never_invoked_without_it() {
         &format!("#!/bin/sh\ntouch {}\n", sentinel.display()),
     );
     a.hooks_json(&[&foreign.display().to_string()]);
-    refused(&a.exec(&["--hook-stage"]));
+    refused(&a.exec(&["--hook-stage", "--bypass-hook-trust"]));
     a.assert_nothing_started();
     let out = a.exec(&[]);
     assert!(out.status.success(), "{}", stderr(&out));
@@ -819,6 +845,27 @@ fn a_braind_registration_without_hook_stage_refuses() {
     let err = refused(&a.exec(&[]));
     assert!(err.contains("--hook-stage"), "{err}");
     a.assert_nothing_started();
+}
+
+/// R4-5: scratch trust is never persisted, so a hook-stage arm that does not
+/// pass the bypass would silently skip its hooks. It refuses before the claim,
+/// whatever hooks.json holds.
+#[test]
+fn hook_stage_without_the_bypass_refuses_before_the_claim() {
+    for registered in [true, false] {
+        let a = Arm::new();
+        if registered {
+            a.hooks_json(&[&a.braind_cmd()]);
+        }
+        let before = snapshot(&a.scratch);
+        let err = refused(&a.exec(&["--hook-stage"]));
+        assert!(
+            err.contains("--hook-stage") && err.contains("--bypass-hook-trust"),
+            "{err}"
+        );
+        assert_eq!(snapshot(&a.scratch), before);
+        a.assert_nothing_started();
+    }
 }
 
 /// A harmless foreign hook: were it ever run it would touch the returned sentinel.
@@ -837,7 +884,6 @@ fn sentinel_hook(a: &Arm) -> (String, PathBuf) {
 #[test]
 fn a_foreign_hook_beside_the_braind_one_refuses_before_the_claim() {
     for (flags, foreign_first) in [
-        (&["--hook-stage"][..], true),
         (&["--hook-stage", "--bypass-hook-trust"][..], true),
         (&["--hook-stage", "--bypass-hook-trust"][..], false),
     ] {
@@ -976,7 +1022,7 @@ fn only_the_foreign_codeword_or_the_pointer_at_the_wrong_index_is_not_delivered(
     let cases: [Case; 2] = [("foreign only", foreign_only), ("wrong slot", wrong_slot)];
     for (name, items) in cases {
         let a = hook_arm_with(items);
-        let out = a.exec(&["--hook-stage"]);
+        let out = a.exec(&["--hook-stage", "--bypass-hook-trust"]);
         assert_eq!(out.status.code(), Some(3), "{name}: {}", stderr(&out));
         let r = a.results();
         assert_eq!(r["arm_status"], "invalid-hook-not-delivered", "{name}");
@@ -994,7 +1040,7 @@ fn a_pointer_written_twice_is_hook_ambiguous() {
         return;
     }
     let a = hook_arm_with(|| vec![pointer_item(), pointer_item()]);
-    let out = a.exec(&["--hook-stage"]);
+    let out = a.exec(&["--hook-stage", "--bypass-hook-trust"]);
     assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
     let r = a.results();
     assert_eq!(r["arm_status"], "invalid-hook-ambiguous");
@@ -1065,10 +1111,35 @@ fn of_two_simultaneous_executes_exactly_one_runs() {
     assert_eq!(a.calls(), 10, "the loser launched a child");
 }
 
+/// `kill -SIG -- -pgid`: signal (or with `0`, probe) a whole process group.
+fn group_signal(sig: &str, pgid: u32) -> bool {
+    Command::new("kill")
+        .args([&format!("-{sig}"), "--", &format!("-{pgid}")])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// A SIGKILLed runner cannot reap its child, so the fake codex it already
+/// launched lives on as an orphan. Snapshotting the call count right after the
+/// kill therefore raced the orphan's own `calls.log` line (bash start-up under
+/// load landing inside the snapshot-to-assert window). The fake now reports its
+/// pid (its own process-group id: `run_child` uses `process_group(0)`) only
+/// AFTER its call is logged, so the snapshot is taken once the orphan's sole
+/// write has happened, and the orphan group is killed and reaped before the arm
+/// is dropped. After that, any further call could only come from the rerun.
 #[test]
 fn after_a_sigkilled_execute_a_rerun_refuses_as_spent() {
     let a = Arm::new();
-    a.pre_script(1, "sleep 3\n");
+    let pid_file = a.fake.join("orphan.pid");
+    a.pre_script(
+        1,
+        &format!(
+            "echo $$ > {0}.tmp && mv {0}.tmp {0}\nsleep 30\n",
+            pid_file.display()
+        ),
+    );
     let mut child = a
         .command(&[])
         .stdout(Stdio::null())
@@ -1076,25 +1147,38 @@ fn after_a_sigkilled_execute_a_rerun_refuses_as_spent() {
         .spawn()
         .unwrap();
     let start = Instant::now();
-    while !a.scratch.join("claim.json").exists() {
+    let orphan: u32 = loop {
+        if let Some(pid) = fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+        {
+            break pid;
+        }
         assert!(
             start.elapsed() < Duration::from_secs(30),
-            "no claim.json appeared"
+            "the first task never started"
         );
         std::thread::sleep(Duration::from_millis(20));
-    }
+    };
     child.kill().unwrap();
     child.wait().unwrap();
-    let calls = a.calls();
+    assert_eq!(a.calls(), 1, "the orphan's own call is already logged");
     let err = refused(&a.exec(&[]));
     assert!(err.contains("spent"), "{err}");
     assert!(
         a.scratch.join("claim.json").is_file(),
         "claim.json is never removed"
     );
-    assert_eq!(a.calls(), calls, "the rerun launched a child");
-    // The orphaned fake task outlives the runner; let it finish before cleanup.
-    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(a.calls(), 1, "the rerun launched a child");
+    assert!(group_signal("KILL", orphan), "the orphan group was gone");
+    let start = Instant::now();
+    while group_signal("0", orphan) {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the orphan group survived SIGKILL"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

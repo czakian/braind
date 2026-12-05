@@ -104,7 +104,7 @@ fn env_child(parent: &str, tag: &str) -> Option<bool> {
 
 /// The value a leaf element may hold. `cwd`/`root` are exactly the task's repo path (spaces
 /// included); `shell` is one of codex's shells; `current_date` is `YYYY-MM-DD`; `timezone` is
-/// an IANA-style name (`UTC`, `Etc/UTC`, `America/New_York`). Anything else is authored text.
+/// exactly `Etc/UTC`, the zone `execute` launches every child with. Anything else is authored text.
 fn leaf_value_ok(tag: &str, text: &str, repo: &str) -> bool {
     let date = || {
         let b = text.as_bytes();
@@ -120,22 +120,11 @@ fn leaf_value_ok(tag: &str, text: &str, repo: &str) -> bool {
             && (1..=12).contains(&num(5..7))
             && (1..=31).contains(&num(8..10))
     };
-    let zone = || {
-        let mut parts = text.split('/');
-        let first = parts.next().unwrap_or_default();
-        first.starts_with(|c: char| c.is_ascii_uppercase())
-            && first.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
-            && parts.all(|p| {
-                !p.is_empty()
-                    && p.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'))
-            })
-    };
     match tag {
         "cwd" | "root" => !repo.is_empty() && text == repo,
         "shell" => ["bash", "zsh", "sh", "fish", "dash"].contains(&text),
         "current_date" => date(),
-        "timezone" => zone(),
+        "timezone" => text == crate::execute::CHILD_TZ,
         _ => false,
     }
 }
@@ -325,9 +314,6 @@ mod tests {
         assert!(["bash", "zsh", "sh", "fish", "dash"]
             .iter()
             .all(|s| ok(s, "Etc/UTC")));
-        assert!(["UTC", "America/Argentina/Buenos_Aires", "Etc/GMT+5"]
-            .iter()
-            .all(|tz| ok("bash", tz)));
     }
 
     #[test]
@@ -339,6 +325,9 @@ mod tests {
             (REPO, "bash", "2026-13-01", "Etc/UTC"),
             (REPO, "bash", "2026-1-1", "Etc/UTC"),
             (REPO, "bash", "2026-11-27", "ignore"),
+            (REPO, "bash", "2026-11-27", "Ignore"),
+            (REPO, "bash", "2026-11-27", "UTC"),
+            (REPO, "bash", "2026-11-27", "America/New_York"),
             (REPO, "bash", "2026-11-27", "Etc//UTC"),
             (REPO, "bash", "2026-11-27", "Etc/"),
         ];

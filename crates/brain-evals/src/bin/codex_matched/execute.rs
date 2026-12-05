@@ -164,7 +164,16 @@ pub fn layer(codex_home: &Path, scratch: &Path) -> Result<Layer, String> {
     })
 }
 
+/// The zone every codex child runs in; `rollout` accepts only this `<timezone>`.
+pub const CHILD_TZ: &str = "Etc/UTC";
+
 fn validate(args: &Args) -> Result<Plan, String> {
+    if args.hook_stage && !args.bypass_hook_trust {
+        return Err(refuse(
+            "--hook-stage requires --bypass-hook-trust: scratch trust is never persisted, so \
+             without the bypass codex would silently skip the registered hooks",
+        ));
+    }
     let env = Env::from_process()?;
     let matched = tasks::default_matched_dir();
     let scratch = fs::canonicalize(&args.scratch).map_err(|e| {
@@ -443,6 +452,7 @@ fn run_task(plan: &Plan, args: &Args, task: &'static Task) -> Result<Row, String
     cmd.arg(&prompt)
         .env("HOME", plan.scratch.join("home"))
         .env("CODEX_HOME", &plan.codex_home)
+        .env("TZ", CHILD_TZ)
         .stdin(Stdio::null())
         .stdout(fs::File::create(&events).map_err(|e| e.to_string())?)
         .stderr(fs::File::create(&stderr).map_err(|e| e.to_string())?);

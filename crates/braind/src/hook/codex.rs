@@ -128,12 +128,7 @@ impl Context {
 /// the contract's order; the compiled interactive policy is N, so codex is
 /// default-on and only the switch turns it off.
 pub fn decide(input: &[u8], cx: &Context) -> Option<String> {
-    // A derived struct also deserializes from a JSON array, positionally;
-    // only an object is a payload.
-    if input.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-        return None;
-    }
-    let p: StopPayload = serde_json::from_slice(input).ok()?;
+    let p: StopPayload = runtime::parse_object(input)?;
     if !p.eligible() || headless(cx.argv.as_ref()?) || !cx.switch.enabled(true) {
         return None;
     }

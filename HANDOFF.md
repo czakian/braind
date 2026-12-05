@@ -1,130 +1,148 @@
-# Handoff — braind three-plan orchestration (updated 2026-12-03)
+# Handoff — braind launch orchestration (updated 2026-12-05)
 
-You are picking up a `/dev orchestrator` session. The 2026-11-27
-pause state below was RESUMED 2026-12-02 and driven through four
-more waves; the "State of main" section is the current truth.
-Read this file first, then follow the pointers into the
-two plan brains. Do not re-derive state from old session transcripts.
+You are picking up a `/dev orchestrator` session driving the pure-Rust
+hooks port (`plan/braind-hooks`) and the bus / gRPC transport
+(`plan/braind-next`) to launch. Read this file first, then follow the
+pointers into the two plan brains. Do not re-derive state from old
+session transcripts; the ledgers are the source of truth.
 
-## The three parallel plans (do not confuse them)
+## The goal and what is pre-approved
 
-There are THREE concurrent plans, tracked in TWO plan brains:
+LAUNCH GOAL: `plan/braind-hooks:01M903BSYG1KCMSKVH5BKDWNQN`, "deployed +
+switched". Everything merged and gate-green; braind deployed on onyx;
+scratch proofs passed; live switchovers done at the owner-go points,
+through soak closeout (next gate 61, hooks gate 66); ledgers reconciled;
+this file refreshed; main pushed.
 
-| # | Plan | Plan brain | Stage branch | Scope |
-|---|------|-----------|--------------|-------|
-| 1 | Hooks / directives / personas / breadcrumbs | `plan/braind-hooks` | `stage/braind-hooks` | Make existing braind verbs, personas and KBs actually fire across muse, claude, codex, agy via rare lifecycle seams, AGENTS layers, skill stubs, calibrated breadcrumbs. |
-| 2 | Coordination bus | `plan/braind-next` (bus items) | `stage/braind-bus` | Registry/presence, per-space event log, cursors, outbox, dockets, message classes. Trusted-local: labels are addressing/provenance only, NO identity/auth/token/confidentiality machinery. |
-| 3 | Pure-Rust gRPC transport | `plan/braind-next` (transport items) | `stage/braind-grpc` | tonic/prost front-end, `braind shim`, receipts, session stream, provenance, per-harness migration, eventual `/mcp` retirement only after the G6 soak gate. |
+Pre-approved by the owner (no need to ask):
+- Deploy to onyx via hooks item 52, including restarting `braind.service`.
+- Paid model runs in SCRATCH homes only.
+- Push `main` once the final integrated gate is green.
+- Deleting agent worktrees once merged.
 
-Plans 2 and 3 were designed to interlock (bus feeds the session
-stream) but are sequenced independently; plan 1 is the fine-tuning
-stage that was supposed to land first and is the least complete.
+Still pauses for the owner: any LIVE hook-config write (~/.claude,
+~/.codex, ~/.gemini, ~/.config/muse), `/hooks` trust, gate 60,
+braind-next gate 50, the T5 live flips, and anything not listed above.
 
-Session conventions (mandatory): mount brains with
-`attach {brains:["plan/braind-next","plan/braind-hooks","braind","toolbox","personas","skills/"]}`
-(or pass explicit `brains`/`brain` on every call), dispatch sub-agents
-by `brain + item id` only, keep each stage on its own
-branch/worktree, TDD for builders, `/codex-review` per milestone
-after plan/brain write-backs, and clean each worktree's `target/`
-when its stack lands (disk filled once already — see Hygiene).
+## Owner rulings in force (binding; all recorded in plan/braind-hooks)
 
-## Where instructions come from
+- **Skip reviews; behavioral tests are the bar** (2026-12-05,
+  `01M91YYHAGP9D4VXA9JBQXK2E0`). No agent-review design/code reviews.
+  An item is done on its red→green tests + the integrated gate + the
+  scratch proofs it already names. Gate 43b (item 68) closed on this.
+  Commit-hook Codex reviews still fire from the owner's harness config:
+  present them briefly, do not fix unless the owner asks, do not gate.
+- "The writes to braind ARE the journal" — hook ops are convergent and
+  idempotent, recorded in the `hook-ops` brain; no blob store, no
+  journal files; braind never writes codex trust (config.toml).
+- 2026-12-05 rulings `01M91Y25T9BMBQKVQ32W58ZNG2`: trust trade-off
+  accepted (a revert may need `/hooks` re-trust, printed); codex eval
+  children pinned to `TZ=Etc/UTC`; unsettled legacy v2 codex state
+  refuses; user-added empty groups / user-replaced hooks.json are KEPT
+  (delete only with `installed_sha256` continuity); runner cap 3100.
+- Install cap `crates/braind/src/install/*.rs` <= 1050
+  (`01M92KZ3BXHQQX77T14WHHTGNE`). Runtime+adapters cap 1300 unchanged.
+- Policy N+C (`01M8ZZAW24ZV574KTGGK7Y2SZ8`); parity across all four
+  harnesses (`01M90067E9GRS57VWEES8HNEV4`); Option A closure bar
+  (single-owner, trusted-local).
 
-- Global AGENTS (canonical, version-controlled): repo-root
-  `AGENTS.md`, installed by `install.sh` to `~/.agents/AGENTS.md`.
-  Harness links: `~/.claude/CLAUDE.md` (Muse + Claude loader),
-  `~/.codex/AGENTS.md`, `~/.gemini/config/AGENTS.md` — all symlinks
-  to the stable file. Installed and verified live 2026-11-27.
-- User-scope rules also load from `~/.claude/CLAUDE.md` (the symlink
-  above) in Muse sessions.
+## State of main (2026-12-05)
 
-## State of main (2026-12-03)
+`main` = `699c494`, 69 commits ahead of `origin/main` (NOT pushed; push
+is pre-approved only at the end, after the final gate). Last integrated
+gate on `699c494` (`/tmp/claude-1000/s/267192922449/scratchpad/gate.sh`):
+fmt clean, core 797/0, evals 73/0, default-feature build, t5 backup,
+agy bus pointer 43, claude session-start 28, codex lifecycle 74, muse
+lifecycle 777, agy stop sweep 1297, muse smoke 71, agy smoke 35 — all 0
+failed. The gate script lives in the session scratchpad: recreate it if
+the scratchpad is gone (it runs `cargo fmt --check`, `cargo test
+--workspace --features grpc`, `cargo test -p brain-evals`, a default
+build, `scripts/test_t5_backup.sh`, the five client hook suites and the
+muse/agy `smoke.sh`).
 
-Everything below is merged to `main` and pushed. Last integrated
-gate: `cargo test --workspace --features grpc` 514 passed /
-0 failed, fmt clean, all client shell suites green. Plan items
-stay `in_progress` until their Codex re-checks pass (reviews are
-deferred by owner quota direction — ledger records:
-`plan/braind-next:01M8TYJDDE22P7ZEKXVF277Y6V`,
-`plan/braind-hooks:01M8TYJDZX4ZT8D61TJNSBBS9Q`).
+Done this session (plan/braind-hooks): 44–51, 68 (gate 43b), 69, 71,
+74, 79; plan/braind-next: 69, 71, 72.
+- Hook runtime `crates/braind/src/hook/`: compiled N+C policy; shared
+  `runtime::parse_object` (object-only typed parse) used by every
+  adapter; adapters agy, muse, codex (Stop + session-start), claude
+  (Stop + session-start, positive-TTY interactive gate).
+- Codex stage-2 installer `crates/braind/src/install/hooks.rs` (item 49
+  + item 79: planned-write accessors, unsettled-v2 refusal,
+  continuity-gated deletion; unit tests in `install/hooks/tests.rs`).
+- `codex-matched` Rust runner `crates/brain-evals/src/bin/codex_matched/`
+  (item 51: execute, rollout ownership, frozen probe, hook-stage behind
+  an exact allowlist + required `--bypass-hook-trust`, UTC-pinned
+  children, results@2, report). 2869 lines.
+- `install.sh` (`97b2e24`): the braind unit restarts on ANY exit with
+  exponential backoff (2s → 2min, `StartLimitIntervalSec=0`). Live unit
+  on onyx updated and reloaded the same day.
 
-Implemented on main, by plan:
+## Open findings the owner has NOT yet ruled on (do not fix unasked)
 
-- **Bus**: registry R1–R4 (17–20), event log E1–E5 (21/25/26/34/35:
-  store, cursor/ack, outbox, caps/archive/resync, inbox+digest
-  with the 1,000-chat think-identity gate), dockets D1–D3
-  (27/36/39: schema, claim CAS/gates, space/bundle closeout),
-  message classes M1–M3 (40–42: `bus` verb — the ratified 12th —
-  chat/blocker/owner_question/resolve/pin-as-decision/delegate).
-  M4 (43, presence_delta + integration gate) in flight.
-- **Transport**: T0/T1 dual-serve, T2a–T2d shim + durable
-  receipts + parent-key resume + real-shim G1 transcript gate,
-  T3a–T3d Session stream (daemon service, shim client with
-  content[1] digest, legacy /mcp parity), T4a–T4c provenance +
-  restore-status + restart matrix. T5 decomposed (51–61):
-  preflight (51) and muse dry-run (52) done; live flips are
-  owner-gated per harness (53/55/57/59). `/mcp` removal (T6,
-  item 14) only after the soak gate (61).
-- **Presentation (epic 15)**: decomposed into P1–P7 (44–50);
-  P1 renderer+clamp, P2 muse, P3 Muse, P4 codex, P5 agy,
-  P6 owner-inbox proofs merged. P7 (owner-gate evidence matrix)
-  in flight. Ratified: `plan/braind-next:01M8W8Y95F1EPVNGZ1M5PBZJFS`
-  (daemon-free pointers, envelope-only clamp, brains-shim).
-- **Hooks**: global AGENTS live; BRAIND.md draft + installer
-  mechanics (item 6 remainder, NOT live-published); persona
-  stanza drafts (item 7, not applied); Muse lifecycle hooks,
-  Claude SessionStart/Stop/compact-observe (default-off where
-  proven-risky), Codex skills/SessionStart/C3 agent/C6 staged
-  installer/C7 protocol, Agy skills/S1/Stop/installer/AGENTS
-  snippet, S5/S6 dispatch+planning-exit. Deferred-review audit
-  (2026-12-02) found all pre-pause findings closed on main
-  except two residuals, both fixed (`bad195a`); b55f's 11 C6
-  findings fixed test-first (`07414d0`).
-
-Still OWNER-GATED (do not cross without the owner):
-hooks item 14 (schema proposal, PreCompact strength, per-prompt
-tier, first-slice live adoption — gates BRAIND.md/persona
-publication, KB pilot item 11, live smoke items 34/36, final
-acceptance 13/16); T5 live flips + soak window; T6 `/mcp`
-removal; formal Codex re-reviews for every in_progress item.
-
-Environment note (2026-12-03): the systemd user manager died
-under build load and took the braind service with it; the daemon
-was restarted detached (`setsid`, same ExecStart/env, log at
-`/tmp/braind-daemon.log`) and is listening on 127.0.0.1:27246.
-It is NOT under systemd until the user session recovers.
+Commit-hook Codex P2s, each a small fix plus a red test:
+1. Item 79 `hooks.rs` (~:444): `plan_install` re-stamps
+   `installed_sha256` when it rewrites a file that carries a user-added
+   empty group (e.g. braind binary path changed), so a later uninstall
+   deletes the file AND the user's group. Violates the owner's
+   keep-user-groups ruling. Recommended fix: keep the prior stamp when a
+   rewrite carries content braind did not write. FIX BEFORE item 64.
+2. Item 51 `prepare.rs:388`: an unreadable / dangling `auth.json` is
+   silently omitted instead of refused.
+3. Item 51 `execute.rs:523`: a bare `--codex-bin` not on PATH spends the
+   claim before failing.
+4. `install.sh`: `RestartSteps`/`RestartMaxDelaySec` need systemd >= 254;
+   older systemd would restart every 2s forever. onyx runs 259 —
+   unaffected.
 
 ## Next steps (in order)
 
-1. Land M4 (43) + P7 (50); run the integrated gate; close epics
-   whose frontier tasks are all merged (orchestrator call, on
-   M4's evidence record).
-2. Owner decisions: hooks item 14 forks; T5 first live flip
-   (item 53, incl. soak window); when reviewer quota returns,
-   run the deferred re-checks in the two ledger records and
-   close items only on ready verdicts.
-3. Owner steers still binding: trusted-local (no security
-   theatre), liberal breadcrumb capture trusting embeddings,
-   partition for term overloading, silent persona adoption with
-   orchestrator-owned persona updates, rare hooks only,
-   Muse live Stop stays disabled until its gate passes.
+1. Ask the owner about the open findings above (recommend fixing #1
+   before item 64; offer one builder for #1–#3).
+2. Build frontier (Sonnet builders, Junior dev persona, TDD, braind-agent
+   in isolated worktrees, dispatched by brain + item id): item 64 (ops
+   settle/revert/abandon for codex; requires 49, 68, 79 — all done),
+   item 78 (stage-3 pre-flight: add the Stop entry to item 51's
+   allowlist), item 75, then 53–56, 58. Check `plan list ready:true`.
+3. Paid scratch proofs (pre-approved): 70 (observe), 57, 72 (Claude
+   scratch rehearsal), hooks 26 (codex dispatch); braind-next 49 (Muse
+   scratch rerun — Muse quota is out until 2026-12-07).
+4. Deploy to onyx: hooks item 52 (procedure `01M90064DRJX5VPXGTJE3MSXBF`
+   rev 5; bare `braind` stays in the Claude plugin, resolved via PATH).
+5. Owner-gated live: 60 (gate), 61/62/63/66/73/76/77; braind-next 50,
+   T5 flips, soak gate 61; braind-next 68 needs a live P6 re-run.
+6. Closeout: final gate, refresh this file, clean `~/code/braind-release`
+   (detached at 4c9e177) and `~/.cache/braind-tgt-*`, push main.
 
-## Hygiene (learned the hard way)
+Watch points (designed stops, not defects):
+- Item 54: Muse must load a Stop group `{matcher, hooks: []}` (the F2
+  fix leaves such groups). If Muse rejects it, stop for an architect
+  revision.
+- Item 64 test 4 assumes the live hooks.json still has continuity; on
+  2026-12-05 the v2 `installed_sha256` equalled the live file
+  (661fe819…).
+- Owner questions still open from earlier: hooks 15 (recommended:
+  wait for the Rust version) and hooks 6 (recommended: no review item).
 
-- Worktrees: at pause all subagent worktrees were removed; only
-  the root checkout remains. Stage branch refs
-  (`stage/braind-bus`, `stage/braind-grpc`, `stage/braind-hooks`)
-  were fast-forwarded to the merged `main` tip before removal;
-  recreate worktrees from them as needed.
-- Every agent worktree that runs cargo creates a multi-GB
-  `target/`. Use one shared `CARGO_TARGET_DIR` on disk (not
-  `/tmp` tmpfs — 16G quota) and delete it after gates; require
-  sub-agents to `cargo clean` before their final message.
-- `/tmp` also holds review request/result JSONs and probe
-  artifacts (`/tmp/firing-baseline-v13`, `/tmp/agy*`,
-  `/tmp/codex-before-item21`); the repo copies under
-  `evals/firing-baseline/` are the durable ones.
-- Codex review runner: `~/.agents/review/agent-review`
-  (`start`/`reply --detach`, then `wait`, parse with
-  `show --json`). Threads cap at 8 turns; start a fresh thread
-  and cite the old one instead of replying past the cap.
+## Environment and hygiene
+
+- braind: `BRAIND_HOME=~/.braind`, MCP 127.0.0.1:27246, gRPC 27247,
+  `systemctl --user {status,restart} braind`. On 2026-12-05 01:36
+  earlyoom SIGTERMed it (memory + swap exhausted by parallel builds,
+  agy and chrome); the old `Restart=on-failure` left it down. Fixed —
+  see `install.sh` above. If the brains MCP tools vanish mid-session,
+  check `systemctl --user status braind` first; an agent can still
+  reach the daemon through `braind connect` (stdio MCP).
+- Memory is tight on onyx: run builds with `CARGO_BUILD_JOBS=4`, one
+  cargo build per builder, and keep parallel builders to a few.
+- Disk 77% at handoff. All agent worktrees were merged and removed;
+  only `~/.cache/braind-tgt-main` remains as a build cache. Builders
+  `cargo clean` their own target dir (never `rm -rf`).
+- Builder rules pack: `/tmp/claude-1000/s/267192922449/scratchpad/common_pack.txt`
+  (session scratch; if gone, the rules are: TDD red→green, own target
+  dir, CARGO_BUILD_JOBS=4, `cargo clean` at end, commit with the
+  Sonnet trailer, never push/merge, report sha + test output + wc).
+- Personas: Junior dev `personas:01KWMH77TZAW6KEAV20TVN65QJ`, Architect
+  `personas:01KWMH77TZZ015C7VAH8QPE5JA`, Orchestrator
+  `personas:01KWMH77TZFNDVEYXH9BKP6EQJ`.
+- Mount brains: `plan/braind-hooks`, `plan/braind-next`, `braind`,
+  `personas`, `skills/` (explicit `brains`/`brain` on every call).

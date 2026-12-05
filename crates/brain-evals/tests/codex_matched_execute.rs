@@ -821,31 +821,133 @@ fn a_braind_registration_without_hook_stage_refuses() {
     a.assert_nothing_started();
 }
 
+/// A harmless foreign hook: were it ever run it would touch the returned sentinel.
+fn sentinel_hook(a: &Arm) -> (String, PathBuf) {
+    let sentinel = a.tmp.path().join("foreign-ran");
+    let foreign = a.fake.join("foreign.sh");
+    write_exe(
+        &foreign,
+        &format!("#!/bin/sh\ntouch {}\n", sentinel.display()),
+    );
+    (foreign.display().to_string(), sentinel)
+}
+
+/// R5-8: the bypass runs every enabled hook, so a foreign hook beside the braind
+/// one refuses before the claim and before any child, whatever its position.
 #[test]
-fn mixed_foreign_and_braind_texts_at_their_own_indices_are_delivered() {
+fn a_foreign_hook_beside_the_braind_one_refuses_before_the_claim() {
+    for (flags, foreign_first) in [
+        (&["--hook-stage"][..], true),
+        (&["--hook-stage", "--bypass-hook-trust"][..], true),
+        (&["--hook-stage", "--bypass-hook-trust"][..], false),
+    ] {
+        let a = Arm::new();
+        let (foreign, sentinel) = sentinel_hook(&a);
+        let cmds = [foreign.as_str(), a.braind_cmd().leak() as &str];
+        let order = if foreign_first { [0, 1] } else { [1, 0] };
+        a.hooks_json(&[cmds[order[0]], cmds[order[1]]]);
+        let before = snapshot(&a.scratch);
+        let err = refused(&a.exec(flags));
+        assert!(
+            err.contains("allowlist") && err.contains("foreign.sh"),
+            "{err}"
+        );
+        assert_eq!(snapshot(&a.scratch), before);
+        a.assert_nothing_started();
+        assert!(!sentinel.exists(), "the foreign hook was invoked");
+    }
+}
+
+/// The bypass alone (no --hook-stage) also runs every enabled hook: none may exist.
+#[test]
+fn the_bypass_without_a_hook_stage_refuses_any_registered_hook() {
+    let a = Arm::new();
+    let (foreign, sentinel) = sentinel_hook(&a);
+    a.hooks_json(&[&foreign]);
+    let err = refused(&a.exec(&["--bypass-hook-trust"]));
+    assert!(err.contains("allowlist"), "{err}");
+    a.assert_nothing_started();
+    assert!(!sentinel.exists());
+}
+
+/// Hook sets that differ from the stage 2 allowlist in some way other than a
+/// foreign command: duplicate, extra event, matcher, extra key, non-command.
+fn off_allowlist_sets(a: &Arm) -> Vec<(&'static str, Value)> {
+    let cmd = a.braind_cmd();
+    let hook = |c: &str| json!({"type": "command", "command": c});
+    let start = || json!([{"hooks": [hook(&cmd)]}]);
+    let stop = format!(
+        "{} hook stop --harness codex",
+        cmd.split(' ').next().unwrap()
+    );
+    vec![
+        (
+            "duplicate",
+            json!({"hooks": {"SessionStart": [
+            {"hooks": [hook(&cmd)]}, {"hooks": [hook(&cmd)]}]}}),
+        ),
+        (
+            "stop entry",
+            json!({"hooks": {
+            "SessionStart": start(), "Stop": [{"hooks": [hook(&stop)]}]}}),
+        ),
+        (
+            "other event",
+            json!({"hooks": {"SessionStart": start(), "PreToolUse": start()}}),
+        ),
+        (
+            "matcher",
+            json!({"hooks": {"SessionStart": [
+            {"matcher": "startup", "hooks": [hook(&cmd)]}]}}),
+        ),
+        (
+            "extra hook key",
+            json!({"hooks": {"SessionStart": [
+            {"hooks": [{"type": "command", "command": cmd, "async": true}]}]}}),
+        ),
+        (
+            "non-command hook",
+            json!({"hooks": {"SessionStart": [
+            {"hooks": [hook(&cmd), {"type": "prompt", "prompt": "x"}]}]}}),
+        ),
+        (
+            "wrong args",
+            json!({"hooks": {"SessionStart": [
+            {"hooks": [hook(&format!("{cmd} --extra"))]}]}}),
+        ),
+    ]
+}
+
+#[test]
+fn a_set_that_is_not_exactly_the_stage_allowlist_refuses() {
+    for i in 0..off_allowlist_sets(&Arm::new()).len() {
+        let a = Arm::new();
+        let (name, doc) = off_allowlist_sets(&a).swap_remove(i);
+        fs::write(a.codex_home().join("hooks.json"), doc.to_string()).unwrap();
+        let err = refused(&a.exec(&["--hook-stage", "--bypass-hook-trust"]));
+        assert!(err.contains("hooks.json"), "{name}: {err}");
+        a.assert_nothing_started();
+    }
+}
+
+/// The exact allowlist (one unfiltered braind SessionStart) runs with the bypass.
+#[test]
+fn the_exact_allowlist_runs_with_the_bypass_and_is_delivered() {
     if !need_python() {
         return;
     }
     let a = Arm::new();
-    let foreign = a.fake.join("foreign.sh");
-    write_exe(&foreign, "#!/bin/sh\nexit 0\n");
-    a.hooks_json(&[&foreign.display().to_string(), &a.braind_cmd()]);
+    a.hooks_json(&[&a.braind_cmd()]);
     for i in 1..=10 {
-        a.install(i, |o| {
-            o.dev.push((
-                vec!["hooks.additional_context", "hooks.additional_context"],
-                vec![FOREIGN.into(), POINTER.into()],
-            ))
-        });
+        a.install(i, |o| o.dev = vec![pointer_item()]);
     }
-    let out = a.exec(&["--hook-stage"]);
+    let out = a.exec(&["--hook-stage", "--bypass-hook-trust"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let r = a.results();
     assert_eq!(r["arm_status"], "ok");
     assert_eq!(r["hook_stage"]["braind_command"], a.braind_cmd());
-    for i in 1..=10 {
-        assert_eq!(task_row(&r, i)["hook_delivery"], "delivered");
-    }
+    let argv = fs::read_to_string(a.fake.join("calls.log")).unwrap();
+    assert_eq!(argv.matches("--dangerously-bypass-hook-trust").count(), 10);
 }
 
 fn hook_arm_with(items: impl Fn() -> DevItems) -> Arm {

@@ -5,12 +5,25 @@
 //! at an index whose `content[index].text` EQUALS the pointer exactly. The
 //! inline-`[hooks]` detection mirrors install.sh:4350-4370.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
+
+/// hooks.json parsed; an absent file is `None`, an unparsable one refuses (the
+/// hook set could not be established).
+fn read_hooks_json(path: &Path) -> Result<Option<Value>, String> {
+    match fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b)
+            .map(Some)
+            .map_err(|e| format!("refusing: {} is not valid JSON ({e})", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
+}
 
 pub struct Discovery {
     /// The braind SessionStart registration command, when hooks.json holds one.
@@ -20,14 +33,9 @@ pub struct Discovery {
 /// `(event, command)` for every command in hooks.json. An absent file has none;
 /// an unparsable one refuses, since the hook set could not be established.
 pub fn hook_commands(codex_home: &Path) -> Result<Vec<(String, String)>, String> {
-    let path = codex_home.join("hooks.json");
-    let bytes = match fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    let Some(doc) = read_hooks_json(&codex_home.join("hooks.json"))? else {
+        return Ok(Vec::new());
     };
-    let doc: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("refusing: {} is not valid JSON ({e})", path.display()))?;
     fn walk(v: &Value, event: &str, out: &mut Vec<(String, String)>) {
         match v {
             Value::Object(m) => {
@@ -69,12 +77,57 @@ fn names_braind(word: &str, bin: &Path) -> bool {
     Path::new(word) == bin || fs::canonicalize(word).is_ok_and(|c| c == bin)
 }
 
+/// The stage's WHOLE enabled-hook allowlist: `(event, args after the braind
+/// binary)`. Stage 3 (`--stop-hook`, item 78) appends its `Stop` entry here.
+fn allowlist() -> Vec<(&'static str, &'static [&'static str])> {
+    vec![(
+        "SessionStart",
+        &["hook", "session-start", "--harness", "codex"],
+    )]
+}
+
+/// A hooks.json group the allowlist can see through: unfiltered (no matcher), and
+/// only bare `{type: command, command}` entries. Any other key refuses to parse.
+#[derive(serde::Deserialize)]
+#[allow(dead_code)] // parsed only to prove the shape
+#[serde(deny_unknown_fields)]
+struct Group {
+    hooks: Vec<Hook>,
+}
+
+#[derive(serde::Deserialize)]
+#[allow(dead_code)]
+#[serde(deny_unknown_fields, tag = "type", rename_all = "lowercase")]
+enum Hook {
+    Command { command: String },
+}
+
+/// Refuses a hooks.json whose shape could hide a hook from the allowlist.
+fn assert_plain_hooks(codex_home: &Path) -> Result<(), String> {
+    let path = codex_home.join("hooks.json");
+    let Some(doc) = read_hooks_json(&path)? else {
+        return Ok(());
+    };
+    serde_json::from_value::<BTreeMap<String, Vec<Group>>>(doc.get("hooks").unwrap_or(&doc).clone())
+        .map(drop)
+        .map_err(|e| {
+            format!(
+                "refusing: {} is not plain unfiltered command hooks ({e})",
+                path.display()
+            )
+        })
+}
+
 /// Read-only discovery over `config` (the parsed config.toml) and hooks.json.
+/// `bypass`: codex will run EVERY enabled hook (`--dangerously-bypass-hook-trust`,
+/// which does not select the braind command), so with a hook stage or the bypass
+/// the whole hooks.json must EQUAL the stage allowlist (R5-8).
 pub fn discover(
     codex_home: &Path,
     config: &toml::Table,
     braind_bin: &Path,
     hook_stage: bool,
+    bypass: bool,
 ) -> Result<Discovery, String> {
     if let Some(hooks) = config.get("hooks") {
         let table = hooks.as_table();
@@ -96,7 +149,11 @@ pub fn discover(
             );
         }
     }
-    let mut registered = Vec::new();
+    let strict = hook_stage || bypass;
+    if strict {
+        assert_plain_hooks(codex_home)?;
+    }
+    let (mut remaining, mut foreign, mut command) = (allowlist(), Vec::new(), None);
     for (event, cmd) in hook_commands(codex_home)? {
         if cmd.contains("braind-session-start.sh") || cmd.contains("clients/codex/hooks/scripts/") {
             return Err(format!(
@@ -106,34 +163,44 @@ pub fn discover(
         }
         let words = shlex::split(&cmd)
             .ok_or_else(|| format!("refusing: hook command {cmd:?} cannot be parsed"))?;
-        if event == "SessionStart"
-            && words.len() == 5
-            && names_braind(&words[0], braind_bin)
-            && words[1..] == ["hook", "session-start", "--harness", "codex"]
-        {
-            registered.push(cmd);
+        let slot = remaining.iter().position(|(e, args)| {
+            *e == event
+                && words.len() == args.len() + 1
+                && names_braind(&words[0], braind_bin)
+                && words[1..] == **args
+        });
+        match slot {
+            Some(i) => {
+                remaining.remove(i);
+                command = Some(cmd);
+            }
+            None => foreign.push(format!("{event}: {cmd}")),
         }
     }
-    if registered.len() > 1 {
+    if command.is_some() && !hook_stage {
         return Err(
-            "refusing: hooks.json registers the braind SessionStart hook more than once".into(),
-        );
-    }
-    match (registered.pop(), hook_stage) {
-        (None, true) => Err(format!(
-            "refusing: --hook-stage was given but hooks.json holds no SessionStart registration \
-             of `{} hook session-start --harness codex`",
-            braind_bin.display()
-        )),
-        (Some(_), false) => Err(
             "refusing: hooks.json registers the braind hook but --hook-stage was not given; \
              execute measures the layer, so the label must say so"
                 .into(),
-        ),
-        (cmd, _) => Ok(Discovery {
-            braind_command: cmd,
-        }),
+        );
     }
+    if strict && !foreign.is_empty() {
+        return Err(format!(
+            "refusing: hooks.json holds hooks outside the stage allowlist (foreign, duplicate or \
+             another event) and the bypass would run them all: {}",
+            foreign.join("; ")
+        ));
+    }
+    if hook_stage && !remaining.is_empty() {
+        return Err(format!(
+            "refusing: --hook-stage was given but hooks.json holds no SessionStart registration \
+             of `{} hook session-start --harness codex`",
+            braind_bin.display()
+        ));
+    }
+    Ok(Discovery {
+        braind_command: command,
+    })
 }
 
 /// The expected pointer: the shipped braind hook's SessionStart output, run once.

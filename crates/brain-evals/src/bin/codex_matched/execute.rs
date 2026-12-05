@@ -243,7 +243,13 @@ fn validate(args: &Args) -> Result<Plan, String> {
             bin_arg.display()
         ))
     })?;
-    let discovery = hookstage::discover(&codex_home, &config, &bin, args.hook_stage)?;
+    let discovery = hookstage::discover(
+        &codex_home,
+        &config,
+        &bin,
+        args.hook_stage,
+        args.bypass_hook_trust,
+    )?;
     let pointer = hookstage::pointer(&bin, &scratch.join("home"), &codex_home)?;
     let braind = Braind {
         sha256: sha256_file(&bin)?,

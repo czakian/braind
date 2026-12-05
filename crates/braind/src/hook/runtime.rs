@@ -11,6 +11,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use brain_core::BrainName;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Hard cap on what a hook reads from stdin.
@@ -68,6 +69,18 @@ pub const INTERACTIVE: Interactive = Interactive::Narrow;
 pub const DEDUP: Dedup = Dedup::Cooldown;
 
 /// The one line `braind hook policy` prints.
+/// A Stop payload: exactly one JSON object of type `T`, else `None` (the
+/// no-op). A derived struct also deserializes from a JSON array,
+/// positionally, so the first non-whitespace byte must be `{`; `T`'s derive
+/// refuses a missing, mistyped or duplicate field, and `from_slice` refuses
+/// trailing bytes.
+pub fn parse_object<T: DeserializeOwned>(input: &[u8]) -> Option<T> {
+    if input.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return None;
+    }
+    serde_json::from_slice(input).ok()
+}
+
 pub fn policy_line(interactive: Interactive, dedup: Dedup) -> String {
     format!(
         "{{\"interactive\":\"{}\",\"dedup\":\"{}\"}}",

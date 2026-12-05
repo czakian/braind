@@ -221,6 +221,20 @@ mod agy {
         continued(&e.run(&[], &p, &[]));
     }
 
+    #[test]
+    fn a_positional_array_payload_gets_the_exact_allow() {
+        // a derived struct also deserializes from a JSON array, in field order
+        let e = env();
+        let cwd = e.cwd.path();
+        let array = json!(["Stop", false, 0, true, "", "conv-1", cwd, [cwd]]).to_string();
+        for stdin in [array.clone(), format!("  \n\t{array}")] {
+            assert_allow(&e.run_as("agy", &[], stdin.as_bytes(), &[]));
+        }
+        assert!(e.ledger_lines().is_empty());
+        // control: the same values as an object continue
+        continued(&e.run(&[], &e.payload(), &[]));
+    }
+
     // 5
     #[test]
     fn malformed_payloads_get_the_exact_allow() {
@@ -604,6 +618,8 @@ mod muse {
         argv: &'a [&'a str],
         env: &'a [(&'a str, &'a str)],
         home: Option<PathBuf>,
+        /// The hook process's own working directory (default: the test's).
+        workdir: Option<PathBuf>,
     }
 
     impl Default for Run<'_> {
@@ -613,6 +629,7 @@ mod muse {
                 argv: &[],
                 env: &[],
                 home: None,
+                workdir: None,
             }
         }
     }
@@ -638,6 +655,9 @@ mod muse {
                 c
             }
         };
+        if let Some(dir) = &r.workdir {
+            cmd.current_dir(dir);
+        }
         cmd.env("BRAIND", braind)
             .env("BRAIND_HOME", &home)
             .env_remove("BRAIND_STOP_SWEEP")
@@ -793,6 +813,28 @@ mod muse {
         for body in &bad {
             silent(&hook(&w, body, Run::default()));
         }
+        assert!(ledger(&w).is_empty());
+    }
+
+    #[test]
+    fn an_empty_cwd_is_silent_even_with_a_marker_in_the_process_cwd() {
+        // PathBuf::from("") resolves to the hook's own cwd, so an accepted
+        // empty cwd would sweep on a malformed payload.
+        let w = world("proj");
+        let body = valid_stop(&w.marked, "t1").replacen(
+            &format!("\"cwd\":\"{}\"", w.marked.display()),
+            "\"cwd\":\"\"",
+            1,
+        );
+        assert!(body.contains("\"cwd\":\"\""), "{body}");
+        silent(&hook(
+            &w,
+            &body,
+            Run {
+                workdir: Some(w.root.join("brainws")),
+                ..Run::default()
+            },
+        ));
         assert!(ledger(&w).is_empty());
     }
 

@@ -23,6 +23,8 @@ const NON_INTERACTIVE: [&str; 5] = ["exec", "serve", "acp", "mxp", "attach"];
 /// ignored). A missing or mistyped one fails the parse, and a failed parse
 /// is the no-op; so does a duplicate key (serde's derive refuses one), so a
 /// later `stop_hook_active:false` can never override an earlier `true`.
+/// An empty `cwd` is also the no-op: `PathBuf::from("")` would resolve to
+/// the hook process's own directory.
 #[derive(Deserialize)]
 struct Stop {
     hook_event_name: String,
@@ -35,14 +37,12 @@ struct Stop {
 }
 
 fn parse(input: &[u8]) -> Option<Stop> {
-    // A derived struct also deserializes from a JSON array, positionally;
-    // only an object is a payload.
-    if input.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-        return None;
-    }
-    let stop: Stop = serde_json::from_slice(input).ok()?;
-    (stop.hook_event_name == "Stop" && !stop.stop_hook_active && !stop.session_id.trim().is_empty())
-        .then_some(stop)
+    let stop: Stop = runtime::parse_object(input)?;
+    (stop.hook_event_name == "Stop"
+        && !stop.stop_hook_active
+        && !stop.session_id.trim().is_empty()
+        && !stop.cwd.is_empty())
+    .then_some(stop)
 }
 
 fn is_muse(basename: &str) -> bool {

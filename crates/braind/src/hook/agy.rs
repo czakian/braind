@@ -150,7 +150,7 @@ impl Context {
 
 /// The hook's stdout: `Some(continue line)`, or `None` for the allow.
 pub fn decide(input: &[u8], cx: &Context) -> Option<String> {
-    let p: StopPayload = serde_json::from_slice(input).ok()?;
+    let p: StopPayload = runtime::parse_object(input)?;
     if !p.eligible() {
         return None;
     }

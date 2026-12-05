@@ -48,9 +48,8 @@ braind-next gate 50, the T5 live flips, and anything not listed above.
 
 ## State of main (2026-12-05)
 
-`main` = `699c494` + the handoff commit, ~70 commits ahead of
-`origin/main` (NOT pushed; push is pre-approved only at the end, after
-the final gate). Last integrated gate on `699c494`: fmt clean, core
+`main` = `699c494` + the handoff commits, pushed to `origin/main` on
+2026-12-05 at the owner's request (fast-forward 7e4f223..04e0db7). Last integrated gate on `699c494`: fmt clean, core
 797/0, evals 73/0, default-feature build, t5 backup, agy bus pointer 43,
 claude session-start 28, codex lifecycle 74, muse lifecycle 777, agy
 stop sweep 1297, muse smoke 71, agy smoke 35 — all 0 failed.

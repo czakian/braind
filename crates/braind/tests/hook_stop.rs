@@ -1340,3 +1340,484 @@ mod codex {
         assert_ne!(braind::hook::codex::reason_sha256(), hex(&format!("{r} ")));
     }
 }
+
+/// `mod claude` covers contract plan/braind-hooks:01M900DEQMNJJ4Q5EVHRYRWWB1
+/// (rev 3, R4-1): the Stop sweep under N + C for a `claude` ancestor whose
+/// stdout is a terminal. The fake ancestor is `/bin/sh` under the name
+/// `claude`; its stdout is a real pseudo-terminal (util-linux `script`), a
+/// pipe, a file or /dev/null, and the hook's own stdin/stdout/exit code go
+/// through files so the ancestor's stdout stays what the case says.
+mod claude {
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use serde_json::{json, Value};
+
+    /// The fake `claude` records what its own fd 1 is, so a negative can
+    /// never pass for the wrong reason, then runs the hook below an inner
+    /// shell (the trailing `true` keeps the outer one from exec-optimizing
+    /// away). The redirections live in the INNER shell on purpose: dash
+    /// applies a command's redirections in the parent shell for the
+    /// command's duration, which would repoint the ancestor's own fd 1.
+    const SCRIPT: &str = r#"fd1=$(readlink /proc/$$/fd/1); echo "$fd1" > "$FD1"; /bin/sh -c '"$HOOK_BIN" hook stop --harness claude < "$PAYLOAD" > "$OUT" 2> "$ERR"; echo $? > "$RC"'; true"#;
+    /// What `script -c` runs: the fake ancestor with its argv tokens.
+    const UNDER_PTY: &str = r#""$FAKE" -c "$SCRIPT" $CLAUDE_ARGV"#;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Stdout {
+        Pty,
+        Pipe,
+        File,
+        Null,
+    }
+
+    struct Env {
+        home: tempfile::TempDir,
+        cwd: tempfile::TempDir,
+        bin: tempfile::TempDir,
+        work: tempfile::TempDir,
+    }
+
+    struct Ran {
+        stdout: String,
+        stderr: String,
+        rc: String,
+        /// Where the fake ancestor's own fd 1 pointed.
+        fd1: String,
+    }
+
+    fn marked(dir: &Path, brain: &str) {
+        std::fs::create_dir_all(dir.join(".braind")).unwrap();
+        std::fs::write(
+            dir.join(".braind/brain.toml"),
+            format!("brain = \"{brain}\"\n"),
+        )
+        .unwrap();
+    }
+
+    fn env() -> Env {
+        let e = Env {
+            home: tempfile::tempdir().unwrap(),
+            cwd: tempfile::tempdir().unwrap(),
+            bin: tempfile::tempdir().unwrap(),
+            work: tempfile::tempdir().unwrap(),
+        };
+        marked(e.cwd.path(), "proj");
+        for name in ["claude", "notclaude"] {
+            symlink("/bin/sh", e.bin.path().join(name)).unwrap();
+        }
+        e
+    }
+
+    /// Whether a pseudo-terminal can be opened here; otherwise the pty
+    /// cases announce, loudly, that they did not run.
+    fn pty_available() -> bool {
+        let ok = Command::new("script")
+            .args(["-q", "-e", "-c", "true", "/dev/null"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            eprintln!(
+                "\n!!!!!! SKIPPED (pty cases NOT RUN): util-linux `script` is absent or cannot open a pty !!!!!!\n"
+            );
+        }
+        ok
+    }
+
+    impl Env {
+        fn payload(&self) -> Value {
+            json!({
+                "hook_event_name": "Stop",
+                "session_id": "sess-1",
+                "stop_hook_active": false,
+                "cwd": self.cwd.path(),
+                // never read: present so a parser that peeked would be caught
+                "transcript_path": "/nonexistent/transcript.jsonl",
+                "permission_mode": "default",
+            })
+        }
+
+        fn ledger_lines(&self) -> Vec<Value> {
+            std::fs::read_to_string(self.home.path().join("hooks/counters.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        }
+
+        /// `ancestor` (a name under `bin`) runs the hook with `argv` tokens
+        /// and the given stdout kind; `stdin` is the hook's payload.
+        fn run_as(
+            &self,
+            ancestor: &str,
+            argv: &[&str],
+            kind: Stdout,
+            stdin: &[u8],
+            vars: &[(&str, &str)],
+        ) -> Ran {
+            self.exec(ancestor, argv, kind, stdin, vars, false)
+        }
+
+        /// Like `run_as`, but the whole chain is detached (`setsid -f`) so
+        /// it is reparented to init and no real `claude` (the one this
+        /// suite may itself run under) can sit above the fake ancestor.
+        fn run_orphan(&self, ancestor: &str, kind: Stdout, stdin: &[u8]) -> Ran {
+            self.exec(ancestor, &[], kind, stdin, &[], true)
+        }
+
+        fn exec(
+            &self,
+            ancestor: &str,
+            argv: &[&str],
+            kind: Stdout,
+            stdin: &[u8],
+            vars: &[(&str, &str)],
+            orphan: bool,
+        ) -> Ran {
+            let w = self.work.path();
+            std::fs::write(w.join("payload"), stdin).unwrap();
+            for f in ["out", "err", "rc", "fd1"] {
+                let _ = std::fs::remove_file(w.join(f));
+            }
+            let fake = self.bin.path().join(ancestor);
+            let (program, args): (&str, Vec<&str>) = match kind {
+                Stdout::Pty => ("script", vec!["-q", "-e", "-c", UNDER_PTY, "/dev/null"]),
+                _ => (fake.to_str().unwrap(), [&["-c", SCRIPT][..], argv].concat()),
+            };
+            let mut cmd = if orphan {
+                let mut c = Command::new("setsid");
+                c.arg("-f").arg(program).args(&args);
+                c
+            } else {
+                let mut c = Command::new(program);
+                c.args(&args);
+                c
+            };
+            cmd.env("HOOK_BIN", env!("CARGO_BIN_EXE_braind"))
+                .env("FAKE", &fake)
+                .env("SCRIPT", SCRIPT)
+                .env("CLAUDE_ARGV", argv.join(" "))
+                .env("PAYLOAD", w.join("payload"))
+                .env("OUT", w.join("out"))
+                .env("ERR", w.join("err"))
+                .env("RC", w.join("rc"))
+                .env("FD1", w.join("fd1"))
+                .env("BRAIND_HOME", self.home.path())
+                .env_remove("BRAIND_STOP_SWEEP")
+                .env_remove("BRAIND_STOP_SWEEP_COOLDOWN_SECS")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null());
+            for (k, v) in vars {
+                cmd.env(k, v);
+            }
+            match kind {
+                Stdout::Pty | Stdout::Null => cmd.stdout(Stdio::null()),
+                Stdout::Pipe => cmd.stdout(Stdio::piped()),
+                Stdout::File => cmd.stdout(std::fs::File::create(w.join("claude-stdout")).unwrap()),
+            };
+            let status = cmd.spawn().unwrap().wait_with_output().unwrap().status;
+            assert!(status.success(), "{status:?}");
+            if orphan {
+                for _ in 0..200 {
+                    if std::fs::read_to_string(w.join("rc")).is_ok_and(|s| !s.is_empty()) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            let read = |f: &str| std::fs::read_to_string(w.join(f)).unwrap_or_default();
+            let ran = Ran {
+                stdout: read("out"),
+                stderr: read("err"),
+                rc: read("rc").trim().to_string(),
+                fd1: read("fd1").trim().to_string(),
+            };
+            assert_eq!(ran.rc, "0", "the hook must exit 0: {:?}", ran.stderr);
+            assert!(ran.stderr.is_empty(), "stderr not silent: {:?}", ran.stderr);
+            // the case's stdout kind is what the ancestor really had
+            match kind {
+                Stdout::Pty => assert!(ran.fd1.starts_with("/dev/pts/"), "{}", ran.fd1),
+                Stdout::Pipe => assert!(ran.fd1.starts_with("pipe:"), "{}", ran.fd1),
+                Stdout::File => assert!(ran.fd1.ends_with("claude-stdout"), "{}", ran.fd1),
+                Stdout::Null => assert_eq!(ran.fd1, "/dev/null"),
+            }
+            ran
+        }
+
+        /// The interactive case: the ancestor's stdout is a pty.
+        fn run(&self, argv: &[&str], payload: &Value, vars: &[(&str, &str)]) -> Ran {
+            self.run_as(
+                "claude",
+                argv,
+                Stdout::Pty,
+                payload.to_string().as_bytes(),
+                vars,
+            )
+        }
+    }
+
+    fn assert_silent(r: &Ran) {
+        assert_eq!(r.stdout, "", "{:?}", r.stdout);
+    }
+
+    /// The decoded block answer: exactly `{decision, reason}`, one line.
+    fn blocked(r: &Ran) -> String {
+        assert!(
+            r.stdout.ends_with('\n') && r.stdout.matches('\n').count() == 1,
+            "{:?}",
+            r.stdout
+        );
+        let v: Value = serde_json::from_str(&r.stdout).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 2, "{v}");
+        assert_eq!(v["decision"], "block");
+        v["reason"].as_str().unwrap().to_string()
+    }
+
+    // 1
+    #[test]
+    fn an_interactive_stop_on_a_pty_blocks_and_ledgers_one_claude_sweep() {
+        if !pty_available() {
+            return;
+        }
+        for argv in [&[][..], &["--model", "opus"], &["--continue"], &["fix"]] {
+            let e = env();
+            let reason = blocked(&e.run(argv, &e.payload(), &[]));
+            let lines = e.ledger_lines();
+            assert_eq!(lines.len(), 1, "{argv:?}: {lines:?}");
+            assert_eq!(lines[0]["event"], "StopSweep");
+            assert_eq!(lines[0]["harness"], "claude");
+            assert_eq!(lines[0]["session_id"], "sess-1");
+            assert!(lines[0]["turn_id"].is_null());
+            assert_eq!(lines[0]["brain"], "proj");
+            // the marker brain is named only in the fallback clause
+            assert_eq!(reason.matches("proj").count(), 1, "{reason}");
+            let (head, fallback) = reason.split_once("no write target").unwrap();
+            assert!(
+                !head.contains("proj") && fallback.contains("proj"),
+                "{reason}"
+            );
+        }
+    }
+
+    // 2: R4-1 negatives
+    #[test]
+    fn a_pipe_a_file_or_dev_null_for_the_ancestors_stdout_is_silent() {
+        let e = env();
+        let stdin = e.payload().to_string();
+        for kind in [Stdout::Pipe, Stdout::File, Stdout::Null] {
+            assert_silent(&e.run_as("claude", &[], kind, stdin.as_bytes(), &[]));
+            // an explicit switch-on does not substitute for a terminal
+            assert_silent(&e.run_as(
+                "claude",
+                &[],
+                kind,
+                stdin.as_bytes(),
+                &[("BRAIND_STOP_SWEEP", "1")],
+            ));
+        }
+        assert!(e.ledger_lines().is_empty(), "{:?}", e.ledger_lines());
+    }
+
+    // 3
+    #[test]
+    fn guard_fields_and_malformed_payloads_stay_silent() {
+        if !pty_available() {
+            return;
+        }
+        let e = env();
+        let good = e.payload().to_string();
+        let mut cases: Vec<Vec<u8>> = vec![
+            b"not json".to_vec(),
+            b"\xff\xfe".to_vec(),
+            b"".to_vec(),
+            b"[]".to_vec(),
+            format!("{good}{good}").into_bytes(),
+            // a duplicate of a consumed field refuses; never "last wins"
+            good.replacen(
+                "\"stop_hook_active\":false",
+                "\"stop_hook_active\":true,\"stop_hook_active\":false",
+                1,
+            )
+            .into_bytes(),
+        ];
+        for (field, value) in [
+            ("stop_hook_active", json!(true)),
+            ("stop_hook_active", json!("false")),
+            ("stop_hook_active", json!(null)),
+            ("hook_event_name", json!("SubagentStop")),
+            ("hook_event_name", json!("stop")),
+            ("session_id", json!("")),
+            ("session_id", json!(" \t ")),
+            ("session_id", json!(7)),
+            ("cwd", json!("")),
+            ("cwd", json!(7)),
+            ("background_tasks", json!([{"id": "b1"}])),
+            ("background_tasks", json!("none")),
+            ("background_tasks", json!(null)),
+        ] {
+            let mut p = e.payload();
+            p[field] = value;
+            cases.push(p.to_string().into_bytes());
+        }
+        for field in ["hook_event_name", "session_id", "stop_hook_active", "cwd"] {
+            let mut p = e.payload();
+            p.as_object_mut().unwrap().remove(field);
+            cases.push(p.to_string().into_bytes());
+        }
+        for stdin in cases {
+            assert_silent(&e.run_as("claude", &[], Stdout::Pty, &stdin, &[]));
+        }
+        assert!(e.ledger_lines().is_empty(), "{:?}", e.ledger_lines());
+    }
+
+    #[test]
+    fn a_positional_array_is_silent_and_an_empty_background_list_or_leading_space_is_fine() {
+        if !pty_available() {
+            return;
+        }
+        let e = env();
+        let array = json!(["Stop", "sess-1", false, e.cwd.path()]).to_string();
+        for stdin in [array.clone(), format!("  \n\t{array}")] {
+            assert_silent(&e.run_as("claude", &[], Stdout::Pty, stdin.as_bytes(), &[]));
+        }
+        assert!(e.ledger_lines().is_empty());
+        // controls: an object blocks, with an empty background list too
+        let mut p = e.payload();
+        p["background_tasks"] = json!([]);
+        blocked(&e.run(&[], &p, &[]));
+        let e = env();
+        blocked(&e.run_as(
+            "claude",
+            &[],
+            Stdout::Pty,
+            format!("\n  {}", e.payload()).as_bytes(),
+            &[],
+        ));
+    }
+
+    // 4
+    #[test]
+    fn every_headless_flag_form_is_silent_even_on_a_pty_with_zero_ledger_lines() {
+        if !pty_available() {
+            return;
+        }
+        let e = env();
+        for argv in [
+            &["-p"][..],
+            &["-p", "hi"],
+            &["--print"],
+            &["--print", "hi"],
+            &["--output-format", "json"],
+            &["--output-format=stream-json"],
+            &["--input-format", "stream-json"],
+            &["--input-format=stream-json"],
+            &["--json-schema", "{}"],
+            &["--json-schema={}"],
+            // a headless flag among interactive ones still suppresses
+            &["--model", "opus", "-p"],
+        ] {
+            assert_silent(&e.run(argv, &e.payload(), &[]));
+        }
+        assert!(e.ledger_lines().is_empty(), "{:?}", e.ledger_lines());
+        // an explicit switch-on does not lift the headless gate
+        assert_silent(&e.run(&["-p"], &e.payload(), &[("BRAIND_STOP_SWEEP", "1")]));
+        assert!(e.ledger_lines().is_empty());
+    }
+
+    // 5
+    #[test]
+    fn no_marker_no_claude_ancestor_switch_off_or_unwritable_home_is_silent() {
+        if !pty_available() {
+            return;
+        }
+        let e = env();
+        std::fs::remove_dir_all(e.cwd.path().join(".braind")).unwrap();
+        assert_silent(&e.run(&[], &e.payload(), &[]));
+
+        // No `claude` ancestor, on a terminal. The chain is detached so a
+        // real `claude` above this suite cannot satisfy the walk; the
+        // control, same detached chain with the basename `claude`, blocks.
+        let c = env();
+        let stdin = c.payload().to_string();
+        blocked(&c.run_orphan("claude", Stdout::Pty, stdin.as_bytes()));
+        let n = env();
+        let stdin = n.payload().to_string();
+        assert_silent(&n.run_orphan("notclaude", Stdout::Pty, stdin.as_bytes()));
+        assert!(n.ledger_lines().is_empty());
+
+        let e = env();
+        for off in ["0", "false", "no", "off"] {
+            assert_silent(&e.run(&[], &e.payload(), &[("BRAIND_STOP_SWEEP", off)]));
+        }
+        assert!(e.ledger_lines().is_empty());
+
+        // BRAIND_HOME is a file: the ledger append fails, so no block
+        let file = e.work.path().join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        assert_silent(&e.run(
+            &[],
+            &e.payload(),
+            &[("BRAIND_HOME", file.to_str().unwrap())],
+        ));
+    }
+
+    // 6
+    #[test]
+    fn a_second_stop_in_the_window_is_silent_and_window_zero_blocks() {
+        if !pty_available() {
+            return;
+        }
+        let e = env();
+        blocked(&e.run(&[], &e.payload(), &[]));
+        assert_silent(&e.run(&[], &e.payload(), &[]));
+        assert_eq!(e.ledger_lines().len(), 1);
+        let mut other = e.payload();
+        other["session_id"] = json!("sess-2");
+        blocked(&e.run(&[], &other, &[]));
+        blocked(&e.run(
+            &[],
+            &e.payload(),
+            &[("BRAIND_STOP_SWEEP_COOLDOWN_SECS", "0")],
+        ));
+        assert_eq!(e.ledger_lines().len(), 3);
+    }
+
+    // 7
+    #[test]
+    fn the_reason_pins_both_claude_tool_spellings_and_fits_the_budget() {
+        if !pty_available() {
+            return;
+        }
+        let e = env();
+        let reason = blocked(&e.run(&[], &e.payload(), &[]));
+        assert!(
+            reason.contains(
+                "the brains MCP server's `learn` tool (mcp__brains__learn or mcp__plugin_braind_brains__learn) {title,body,kind,evidence}"
+            ),
+            "{reason}"
+        );
+        // learn has no `brain` key; the one brain argument is the fallback retry
+        assert!(
+            !reason.contains("{title,body,kind,evidence,brain"),
+            "{reason}"
+        );
+        assert!(reason.contains("omit brain"), "{reason}");
+        assert!(reason.contains("`relearn`"), "{reason}");
+        assert!(reason.contains("{ref,changes:{body},reason}"), "{reason}");
+        assert!(reason.contains("user's instructions override"), "{reason}");
+        assert!(!reason.contains("call_mcp_tool"), "{reason}");
+
+        let long = "a".repeat(64);
+        let e = env();
+        marked(e.cwd.path(), &long);
+        let reason = blocked(&e.run(&[], &e.payload(), &[]));
+        assert!(reason.contains(&long));
+        let tokens = brain_core::chunk::est_tokens(&reason);
+        assert!(tokens <= 200, "{tokens} est_tokens: {reason}");
+    }
+}

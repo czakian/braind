@@ -47,7 +47,7 @@ impl StopPayload {
 
 /// Go-flag style names of an argv (after argv[0]): one or two leading
 /// dashes stripped, cut at the first `=`. Bare tokens are not flags.
-fn flag_names(argv: &[String]) -> impl Iterator<Item = &str> {
+pub(super) fn flag_names(argv: &[String]) -> impl Iterator<Item = &str> {
     argv.iter().skip(1).filter_map(|tok| {
         let name = tok.strip_prefix('-')?;
         let name = name.strip_prefix('-').unwrap_or(name);

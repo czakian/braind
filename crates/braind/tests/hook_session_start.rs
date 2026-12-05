@@ -179,8 +179,7 @@ fn a_present_source_that_is_not_a_string_is_silent() {
 fn only_the_codex_pair_speaks() {
     let body = payload("startup");
     for args in [
-        &["session-start", "--harness", "claude"][..],
-        &["session-start", "--harness", "agy"],
+        &["session-start", "--harness", "agy"][..],
         &["session-start"],
         &["stop", "--harness", "codex"],
     ] {
@@ -239,6 +238,127 @@ fn golden_equivalence_with_the_shell_script() {
         assert_eq!(
             old_json["hookSpecificOutput"]["additionalContext"],
             emitted(&new)["hookSpecificOutput"]["additionalContext"]
+        );
+    }
+}
+
+/// `braind hook session-start --harness claude` (contract
+/// plan/braind-hooks:01M900DEQMNJJ4Q5EVHRYRWWB1 rev 3, SESSION-START): the
+/// bus seam pointer for startup, resume and compact; no terminal gate.
+mod claude {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    use braind::bus::SEAM_POINTER_TEXT;
+    use serde_json::json;
+
+    /// (exit code, stderr, stdout); stdout is a pipe, or a regular file
+    /// when `to_file` (neither is a terminal).
+    fn run(stdin: &[u8], to_file: bool) -> (Option<i32>, String, Vec<u8>) {
+        let home = tempfile::tempdir().unwrap();
+        let outfile = home.path().join("stdout");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_braind"));
+        cmd.args(["hook", "session-start", "--harness", "claude"])
+            .env("BRAIND_HOME", home.path())
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped());
+        if to_file {
+            cmd.stdout(std::fs::File::create(&outfile).unwrap());
+        } else {
+            cmd.stdout(Stdio::piped());
+        }
+        let mut child = cmd.spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(stdin);
+        let out = child.wait_with_output().unwrap();
+        let stdout = if to_file {
+            std::fs::read(&outfile).unwrap()
+        } else {
+            out.stdout.clone()
+        };
+        (
+            out.status.code(),
+            String::from_utf8(out.stderr).unwrap(),
+            stdout,
+        )
+    }
+
+    fn payload(source: serde_json::Value) -> String {
+        json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "s-test",
+            "transcript_path": "/nonexistent/t.jsonl",
+            "cwd": "/tmp/work",
+            "source": source,
+        })
+        .to_string()
+    }
+
+    fn expected() -> String {
+        format!(
+            "{}\n",
+            json!({"hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": SEAM_POINTER_TEXT,
+            }})
+        )
+    }
+
+    #[test]
+    fn startup_resume_and_compact_give_exactly_the_pointer_json() {
+        for source in ["startup", "resume", "compact"] {
+            for to_file in [false, true] {
+                let (code, stderr, stdout) = run(payload(json!(source)).as_bytes(), to_file);
+                assert_eq!(code, Some(0), "{source}");
+                assert!(stderr.is_empty(), "{source}: {stderr}");
+                assert_eq!(String::from_utf8(stdout).unwrap(), expected(), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_other_source_event_or_input_is_empty_stdout_and_exit_zero() {
+        let mut cases = vec![
+            payload(json!("clear")),
+            payload(json!("Startup")),
+            payload(json!("")),
+            payload(json!(7)),
+            payload(json!(null)),
+            payload(json!(["startup"])),
+            payload(json!("startup")).replace("SessionStart", "Stop"),
+            payload(json!("startup")).replace("SessionStart", "SessionEnd"),
+            // a duplicate key and trailing bytes refuse
+            payload(json!("clear")).replacen(
+                "\"source\":\"clear\"",
+                "\"source\":\"clear\",\"source\":\"startup\"",
+                1,
+            ),
+            format!("{0}{0}", payload(json!("startup"))),
+            "[\"SessionStart\",\"startup\"]".to_string(),
+            "not json".to_string(),
+            String::new(),
+        ];
+        for missing in ["source", "hook_event_name"] {
+            let mut p: serde_json::Value =
+                serde_json::from_str(&payload(json!("startup"))).unwrap();
+            p.as_object_mut().unwrap().remove(missing);
+            cases.push(p.to_string());
+        }
+        for body in cases {
+            let (code, stderr, stdout) = run(body.as_bytes(), false);
+            assert_eq!(code, Some(0), "{body}");
+            assert!(stderr.is_empty() && stdout.is_empty(), "{body}: {stdout:?}");
+        }
+        let (code, stderr, stdout) = run(b"\xff\xfe", false);
+        assert_eq!(code, Some(0));
+        assert!(stderr.is_empty() && stdout.is_empty());
+    }
+
+    #[test]
+    fn leading_whitespace_is_fine() {
+        let body = format!("\n  {}", payload(json!("startup")));
+        assert_eq!(
+            String::from_utf8(run(body.as_bytes(), false).2).unwrap(),
+            expected()
         );
     }
 }

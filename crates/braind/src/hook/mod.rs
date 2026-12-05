@@ -10,6 +10,7 @@
 
 pub mod agy;
 pub mod codex;
+pub mod muse;
 pub mod runtime;
 
 use std::io::Write;
@@ -81,11 +82,9 @@ fn dispatch(inv: &Invocation) -> Option<String> {
     }
     let which = seam(inv)?;
     let input = runtime::read_stdin()?;
-    // The muse adapter lands with item 46; until then its seam answers
-    // the no-op.
     match which {
         Seam::StopAgy => agy::stop(&input),
-        Seam::StopMuse => None,
+        Seam::StopMuse => muse::stop(&input),
         Seam::SessionStartCodex => codex::session_start(&input),
     }
 }

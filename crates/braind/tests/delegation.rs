@@ -1421,6 +1421,39 @@ async fn i72_lapsed_blocked_claim_is_recoverable() {
     assert_eq!(got["status"], "in_progress", "{got}");
 }
 
+/// Codex P2 on e6613f6: recovering a lapsed blocked claim returns the
+/// item to the frontier only. `done` and `dropped` over the wire stay
+/// behind propose/accept; the refused attempts change nothing, and
+/// `in_progress` recovers to `open`.
+#[tokio::test]
+async fn i72_lapsed_blocked_claim_refuses_done_and_dropped_over_the_wire() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let id = held_delegation(&st, 0, "i72-lapsed-complete").await;
+    let (a, b) = ("sess-a", "sess-b");
+    plan_status(&st, b, id, "blocked").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let before = dispatch(&st, a, "plan", plan_get_args(id)).await;
+    assert_eq!(before["status"], "blocked", "{before}");
+
+    for who in [a, b, "sess-c"] {
+        for target in ["done", "dropped"] {
+            let err = plan_status(&st, who, id, target).await.unwrap_err();
+            assert!(
+                err.contains("propose") && err.contains("accept"),
+                "{who} {target}: {err}"
+            );
+        }
+    }
+    let got = dispatch(&st, a, "plan", plan_get_args(id)).await;
+    assert_eq!(got["status"], "blocked", "{got}");
+    assert_eq!(got["claim"], before["claim"], "claim untouched: {got}");
+
+    // The one way out is back to the frontier.
+    let recovered = plan_status(&st, a, id, "in_progress").await.unwrap();
+    assert_eq!(recovered["status"], "open", "{recovered}");
+}
+
 /// Codex P2 on 0b1d75f: the FORMER holder's pause/resume right ends
 /// with its lease. A blocked claim whose lease lapsed (nothing swept
 /// it) cannot be resumed under the stale claim and epoch: the

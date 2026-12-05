@@ -22,6 +22,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 struct Invocation {
     event: Option<String>,
     harness: Option<String>,
+    /// `--reason <name>`: which sweep reason `policy` digests.
+    reason: Option<String>,
     /// Anything unparseable: no dispatch, only the harness no-op.
     bad: bool,
 }
@@ -33,6 +35,11 @@ fn parse(args: &[String]) -> Invocation {
         if arg == "--harness" {
             match (it.next(), &inv.harness) {
                 (Some(v), None) => inv.harness = Some(v.clone()),
+                _ => inv.bad = true,
+            }
+        } else if arg == "--reason" {
+            match (it.next(), &inv.reason) {
+                (Some(v), None) => inv.reason = Some(v.clone()),
                 _ => inv.bad = true,
             }
         } else if arg.starts_with('-') {
@@ -60,6 +67,7 @@ fn noop(harness: Option<&str>) -> &'static str {
 enum Seam {
     StopAgy,
     StopMuse,
+    StopCodex,
     SessionStartCodex,
 }
 
@@ -67,6 +75,7 @@ fn seam(inv: &Invocation) -> Option<Seam> {
     match (inv.event.as_deref()?, inv.harness.as_deref()?) {
         ("stop", "agy") => Some(Seam::StopAgy),
         ("stop", "muse") => Some(Seam::StopMuse),
+        ("stop", "codex") => Some(Seam::StopCodex),
         ("session-start", "codex") => Some(Seam::SessionStartCodex),
         _ => None,
     }
@@ -75,9 +84,16 @@ fn seam(inv: &Invocation) -> Option<Seam> {
 /// The stdout of an invocation: `Some(text)` to print, `None` for the no-op.
 fn dispatch(inv: &Invocation) -> Option<String> {
     if inv.event.as_deref() == Some("policy") && inv.harness.is_none() && !inv.bad {
-        return Some(runtime::policy_line(runtime::INTERACTIVE, runtime::DEDUP) + "\n");
+        return match inv.reason.as_deref() {
+            None => Some(runtime::policy_line(runtime::INTERACTIVE, runtime::DEDUP) + "\n"),
+            Some("codex") => Some(format!(
+                "{{\"reason_sha256\":\"{}\"}}\n",
+                codex::reason_sha256()
+            )),
+            Some(_) => None,
+        };
     }
-    if inv.bad {
+    if inv.bad || inv.reason.is_some() {
         return None;
     }
     let which = seam(inv)?;
@@ -85,6 +101,7 @@ fn dispatch(inv: &Invocation) -> Option<String> {
     match which {
         Seam::StopAgy => agy::stop(&input),
         Seam::StopMuse => muse::stop(&input),
+        Seam::StopCodex => codex::stop(&input),
         Seam::SessionStartCodex => codex::session_start(&input),
     }
 }
@@ -162,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn exactly_three_pairs_are_seams() {
+    fn exactly_four_pairs_are_seams() {
         let s = |a: &[&str]| seam(&parse(&argv(a)));
         assert_eq!(s(&["stop", "--harness", "agy"]), Some(Seam::StopAgy));
         assert_eq!(s(&["stop", "--harness", "muse"]), Some(Seam::StopMuse));
@@ -170,7 +187,7 @@ mod tests {
             s(&["session-start", "--harness", "codex"]),
             Some(Seam::SessionStartCodex)
         );
-        assert_eq!(s(&["stop", "--harness", "codex"]), None);
+        assert_eq!(s(&["stop", "--harness", "codex"]), Some(Seam::StopCodex));
         assert_eq!(s(&["session-start", "--harness", "agy"]), None);
         assert_eq!(s(&["stop"]), None);
     }

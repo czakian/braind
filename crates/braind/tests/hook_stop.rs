@@ -915,3 +915,428 @@ mod muse {
         assert!(!reason[..learn_shape].contains("brain:"));
     }
 }
+
+/// The codex module covers contract plan/braind-hooks:01M900EEEANZD7NEJG92RK5C30
+/// (rev 3: codex Stop wire, the conditional keep-the-answer reason R_CODEX,
+/// the nearest-`codex`-ancestor headless gate) under the owner pair N + C
+/// (01M8ZZAW24ZV574KTGGK7Y2SZ8). A fake `codex` launcher (a symlink to
+/// /bin/sh) is the ancestor; no real codex binary is ever involved, and
+/// nothing here reads a transcript.
+mod codex {
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+    use std::process::{Command, Output, Stdio};
+
+    use serde_json::{json, Value};
+
+    /// The hook runs under a shell that is not exec-optimized away, so its
+    /// parent is the fake `codex`; a non-zero hook exit lands on stderr.
+    const SCRIPT: &str = r#""$HOOK_BIN" hook stop --harness codex; rc=$?; [ "$rc" -eq 0 ] || echo "hook exit $rc" >&2; true"#;
+    /// An outer fake launcher that starts the inner one as its child.
+    const NEST: &str = r#""$INNER" -c "$INNER_SCRIPT" $INNER_ARGS; true"#;
+
+    struct Env {
+        home: tempfile::TempDir,
+        cwd: tempfile::TempDir,
+        bin: tempfile::TempDir,
+    }
+
+    fn marked(dir: &Path, brain: &str) {
+        std::fs::create_dir_all(dir.join(".braind")).unwrap();
+        std::fs::write(
+            dir.join(".braind/brain.toml"),
+            format!("brain = \"{brain}\"\n"),
+        )
+        .unwrap();
+    }
+
+    fn env() -> Env {
+        let e = Env {
+            home: tempfile::tempdir().unwrap(),
+            cwd: tempfile::tempdir().unwrap(),
+            bin: tempfile::tempdir().unwrap(),
+        };
+        marked(e.cwd.path(), "proj");
+        for name in ["codex", "notcodex"] {
+            symlink("/bin/sh", e.bin.path().join(name)).unwrap();
+        }
+        // a second launcher so a chain can hold two `codex` basenames
+        std::fs::create_dir(e.bin.path().join("outer")).unwrap();
+        symlink("/bin/sh", e.bin.path().join("outer/codex")).unwrap();
+        e
+    }
+
+    impl Env {
+        fn payload(&self) -> Value {
+            json!({
+                "hook_event_name": "Stop",
+                "session_id": "sess-1",
+                "turn_id": "turn-1",
+                "stop_hook_active": false,
+                "last_assistant_message": "Here is the answer.",
+                "cwd": self.cwd.path(),
+                // never read: present so a parser that peeked would be caught
+                "transcript_path": "/nonexistent/rollout.jsonl",
+            })
+        }
+
+        fn ledger_lines(&self) -> Vec<Value> {
+            std::fs::read_to_string(self.home.path().join("hooks/counters.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        }
+
+        fn run_as(
+            &self,
+            ancestor: &str,
+            argv: &[&str],
+            stdin: &[u8],
+            vars: &[(&str, &str)],
+        ) -> Output {
+            let mut cmd = Command::new(self.bin.path().join(ancestor));
+            cmd.arg("-c").arg(SCRIPT).args(argv);
+            self.spawn(cmd, stdin, vars)
+        }
+
+        fn run(&self, argv: &[&str], payload: &Value, vars: &[(&str, &str)]) -> Output {
+            self.run_as("codex", argv, payload.to_string().as_bytes(), vars)
+        }
+
+        /// An `outer_argv` codex launcher above an `inner_argv` codex
+        /// launcher above the hook.
+        fn run_nested(&self, outer_argv: &[&str], inner_argv: &[&str], payload: &Value) -> Output {
+            let mut cmd = Command::new(self.bin.path().join("outer/codex"));
+            cmd.arg("-c").arg(NEST).args(outer_argv);
+            let inner_args = inner_argv.join(" ");
+            self.spawn(
+                cmd,
+                payload.to_string().as_bytes(),
+                &[
+                    ("INNER", self.bin.path().join("codex").to_str().unwrap()),
+                    ("INNER_SCRIPT", SCRIPT),
+                    ("INNER_ARGS", &inner_args),
+                ],
+            )
+        }
+
+        fn spawn(&self, mut cmd: Command, stdin: &[u8], vars: &[(&str, &str)]) -> Output {
+            cmd.env("HOOK_BIN", env!("CARGO_BIN_EXE_braind"))
+                .env("BRAIND_HOME", self.home.path())
+                .env_remove("BRAIND_STOP_SWEEP")
+                .env_remove("BRAIND_STOP_SWEEP_COOLDOWN_SECS")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            for (k, v) in vars {
+                cmd.env(k, v);
+            }
+            let mut child = cmd.spawn().unwrap();
+            let _ = child.stdin.take().unwrap().write_all(stdin);
+            child.wait_with_output().unwrap()
+        }
+    }
+
+    fn stdout(out: &Output) -> String {
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stderr.is_empty(), "stderr not silent: {out:?}");
+        String::from_utf8(out.stdout.clone()).unwrap()
+    }
+
+    /// The no-op is empty stdout, exit 0.
+    fn assert_silent(out: &Output) {
+        assert_eq!(stdout(out), "", "{out:?}");
+    }
+
+    /// The decoded block answer: exactly `{decision, reason}`, one line.
+    fn blocked(out: &Output) -> String {
+        let text = stdout(out);
+        assert!(
+            text.ends_with('\n') && text.matches('\n').count() == 1,
+            "{text:?}"
+        );
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 2, "{v}");
+        assert_eq!(v["decision"], "block");
+        v["reason"].as_str().unwrap().to_string()
+    }
+
+    // 1
+    #[test]
+    fn an_interactive_stop_blocks_and_ledgers_one_codex_sweep() {
+        for argv in [&[][..], &["fix the bug"], &["resume"]] {
+            let e = env();
+            blocked(&e.run(argv, &e.payload(), &[]));
+            let lines = e.ledger_lines();
+            assert_eq!(lines.len(), 1, "{argv:?}: {lines:?}");
+            assert_eq!(lines[0]["event"], "StopSweep");
+            assert_eq!(lines[0]["harness"], "codex");
+            assert_eq!(lines[0]["session_id"], "sess-1");
+            assert_eq!(lines[0]["turn_id"], "turn-1");
+            assert_eq!(lines[0]["brain"], "proj");
+        }
+    }
+
+    // 2
+    #[test]
+    fn guard_fields_and_malformed_payloads_stay_silent() {
+        let e = env();
+        let good = e.payload().to_string();
+        let mut cases: Vec<Vec<u8>> = vec![
+            b"not json".to_vec(),
+            b"\xff\xfe".to_vec(),
+            b"".to_vec(),
+            b"[]".to_vec(),
+            format!("{good}{good}").into_bytes(),
+            // a duplicate of a consumed field refuses; never "last wins"
+            good.replacen(
+                "\"stop_hook_active\":false",
+                "\"stop_hook_active\":true,\"stop_hook_active\":false",
+                1,
+            )
+            .into_bytes(),
+            good.replacen(
+                "\"turn_id\":\"turn-1\"",
+                "\"turn_id\":\"a\",\"turn_id\":\"turn-1\"",
+                1,
+            )
+            .into_bytes(),
+        ];
+        for (field, value) in [
+            ("stop_hook_active", json!(true)),
+            ("stop_hook_active", json!("false")),
+            ("hook_event_name", json!("SubagentStop")),
+            ("last_assistant_message", json!("")),
+            ("last_assistant_message", json!(null)),
+            ("last_assistant_message", json!(7)),
+            ("session_id", json!("")),
+            ("session_id", json!(" \t ")),
+            ("session_id", json!(7)),
+            ("turn_id", json!(7)),
+            ("cwd", json!(7)),
+        ] {
+            let mut p = e.payload();
+            p[field] = value;
+            cases.push(p.to_string().into_bytes());
+        }
+        for field in [
+            "hook_event_name",
+            "session_id",
+            "stop_hook_active",
+            "last_assistant_message",
+            "cwd",
+        ] {
+            let mut p = e.payload();
+            p.as_object_mut().unwrap().remove(field);
+            cases.push(p.to_string().into_bytes());
+        }
+        for stdin in cases {
+            assert_silent(&e.run_as("codex", &[], &stdin, &[]));
+        }
+        assert!(e.ledger_lines().is_empty());
+    }
+
+    #[test]
+    fn a_positional_array_payload_is_silent() {
+        // a derived struct also deserializes from a JSON array, in field order
+        let e = env();
+        let cwd = e.cwd.path();
+        let array = json!([
+            "Stop",
+            "sess-1",
+            "turn-1",
+            false,
+            "Here is the answer.",
+            cwd
+        ])
+        .to_string();
+        for stdin in [array.clone(), format!("  \n\t{array}")] {
+            assert_silent(&e.run_as("codex", &[], stdin.as_bytes(), &[]));
+        }
+        assert!(e.ledger_lines().is_empty());
+        // control: the same values as an object block
+        blocked(&e.run(&[], &e.payload(), &[]));
+    }
+
+    #[test]
+    fn a_missing_turn_id_is_allowed_and_ledgers_null() {
+        let e = env();
+        let mut p = e.payload();
+        p.as_object_mut().unwrap().remove("turn_id");
+        blocked(&e.run(&[], &p, &[]));
+        assert!(e.ledger_lines()[0]["turn_id"].is_null());
+    }
+
+    // 3
+    #[test]
+    fn every_headless_argv_token_is_silent_with_zero_ledger_lines() {
+        let e = env();
+        for argv in [
+            &["exec", "x"][..],
+            &["e", "x"],
+            &["review"],
+            &["review", "--uncommitted"],
+            &["app-server"],
+            &["mcp-server"],
+            &["mcp"],
+            &["--json"],
+            &["--output-last-message", "x"],
+            &["--output-last-message=x"],
+            &["--output-schema", "x"],
+            // a token among interactive ones still suppresses
+            &["--model", "m", "exec"],
+        ] {
+            assert_silent(&e.run(argv, &e.payload(), &[]));
+        }
+        assert!(e.ledger_lines().is_empty(), "{:?}", e.ledger_lines());
+        // an explicit switch-on does not lift the headless gate
+        assert_silent(&e.run(&["exec", "x"], &e.payload(), &[("BRAIND_STOP_SWEEP", "1")]));
+        assert!(e.ledger_lines().is_empty());
+    }
+
+    #[test]
+    fn the_nearest_codex_ancestor_decides_a_nested_chain() {
+        // an app-server nearest the hook is headless, whatever sits above
+        let e = env();
+        assert_silent(&e.run_nested(&[], &["app-server"], &e.payload()));
+        assert!(e.ledger_lines().is_empty());
+        // a TUI nearest the hook is interactive even under an app-server
+        let e = env();
+        blocked(&e.run_nested(&["app-server"], &[], &e.payload()));
+        assert_eq!(e.ledger_lines().len(), 1);
+    }
+
+    // 4
+    #[test]
+    fn no_marker_no_codex_ancestor_or_switch_off_is_silent() {
+        let e = env();
+        std::fs::remove_dir_all(e.cwd.path().join(".braind")).unwrap();
+        assert_silent(&e.run(&[], &e.payload(), &[]));
+
+        let e = env();
+        assert_silent(&e.run_as("notcodex", &[], e.payload().to_string().as_bytes(), &[]));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_braind"));
+        cmd.args(["hook", "stop", "--harness", "codex"]);
+        assert_silent(&e.spawn(cmd, e.payload().to_string().as_bytes(), &[]));
+
+        for off in ["0", "false", "no", "off"] {
+            assert_silent(&e.run(&[], &e.payload(), &[("BRAIND_STOP_SWEEP", off)]));
+        }
+        assert!(e.ledger_lines().is_empty());
+    }
+
+    // 5
+    #[test]
+    fn a_second_stop_in_the_window_is_silent_and_window_zero_blocks() {
+        let e = env();
+        blocked(&e.run(&[], &e.payload(), &[]));
+        assert_silent(&e.run(&[], &e.payload(), &[]));
+        // option C: a new turn id of the same session is still inside the window
+        let mut next = e.payload();
+        next["turn_id"] = json!("turn-2");
+        assert_silent(&e.run(&[], &next, &[]));
+        assert_eq!(e.ledger_lines().len(), 1);
+        let mut other = e.payload();
+        other["session_id"] = json!("sess-2");
+        blocked(&e.run(&[], &other, &[]));
+        blocked(&e.run(
+            &[],
+            &e.payload(),
+            &[("BRAIND_STOP_SWEEP_COOLDOWN_SECS", "0")],
+        ));
+        assert_eq!(e.ledger_lines().len(), 3);
+    }
+
+    // 6
+    #[test]
+    fn the_reason_is_the_conditional_keep_the_answer_text() {
+        let e = env();
+        let reason = blocked(&e.run(&[], &e.payload(), &[]));
+        assert!(
+            reason.starts_with("If the session instructions allow it, "),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(
+                "Skip this if nothing durable was established or I restricted tools, writes or output."
+            ),
+            "{reason}"
+        );
+        assert!(
+            reason.ends_with("Keep the answer to my original question in your final reply."),
+            "{reason}"
+        );
+        for banned in ["confirm", "No record", "status"] {
+            assert!(!reason.contains(banned), "{banned}: {reason}");
+        }
+        // the marker brain appears once, only in the no-write-target fallback
+        assert_eq!(reason.matches("proj").count(), 1, "{reason}");
+        let (head, fallback) = reason.split_once("`no write target`").unwrap();
+        assert!(
+            !head.contains("proj") && fallback.contains("brain:\"proj\""),
+            "{reason}"
+        );
+        // learn omits brain and carries evidence; relearn has its shape
+        assert!(
+            head.contains(
+                "`learn` tool {title,body,kind,evidence} with evidence you read, omitting brain"
+            ),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("`relearn {ref,changes:{body},reason}`"),
+            "{reason}"
+        );
+        assert!(!reason.contains("<marker>"), "{reason}");
+    }
+
+    #[test]
+    fn the_reason_fits_two_hundred_tokens_for_a_64_char_brain_name() {
+        let long = "a".repeat(64);
+        let e = env();
+        marked(e.cwd.path(), &long);
+        let reason = blocked(&e.run(&[], &e.payload(), &[]));
+        assert!(reason.contains(&long));
+        let tokens = brain_core::chunk::est_tokens(&reason);
+        assert!(tokens <= 200, "{tokens} est_tokens");
+    }
+
+    // 7
+    #[test]
+    fn policy_reason_codex_prints_a_stable_digest_of_the_unsubstituted_reason() {
+        let policy = |args: &[&str]| {
+            let out = Command::new(env!("CARGO_BIN_EXE_braind"))
+                .args(["hook", "policy"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            assert!(out.stderr.is_empty(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let first = policy(&["--reason", "codex"]);
+        assert_eq!(first, policy(&["--reason", "codex"]));
+        let v: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 1, "{v}");
+        let digest = v["reason_sha256"].as_str().unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()), "{digest}");
+        assert_eq!(digest, braind::hook::codex::reason_sha256());
+        // the placeholder stays unsubstituted in the digested text
+        assert!(braind::hook::codex::R_CODEX.contains("<marker>"));
+        // an unknown reason is the no-op; the bare policy line is unchanged
+        assert_eq!(policy(&["--reason", "nope"]), "");
+        assert_eq!(policy(&[]), "{\"interactive\":\"N\",\"dedup\":\"C\"}\n");
+    }
+
+    #[test]
+    fn the_digest_follows_the_reason_text() {
+        use sha2::{Digest, Sha256};
+        let hex = |s: &str| format!("{:x}", Sha256::digest(s.as_bytes()));
+        let r = braind::hook::codex::R_CODEX;
+        assert_eq!(braind::hook::codex::reason_sha256(), hex(r));
+        assert_ne!(braind::hook::codex::reason_sha256(), hex(&format!("{r} ")));
+    }
+}

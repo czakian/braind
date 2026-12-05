@@ -381,12 +381,20 @@ $MARKER
 [Unit]
 Description=braind v1 knowledge daemon ($NAME)
 After=network.target
+# Never give up restarting: the backoff below paces retries instead.
+StartLimitIntervalSec=0
 
 [Service]
 Environment="BRAIND_HOME=$HOME_DIR"
 ExecStart="$BIN/$NAME" serve
-Restart=on-failure
+# Restart on ANY exit, including a SIGTERM from earlyoom or a clean exit
+# (on-failure treats SIGTERM as clean and leaves the daemon down). An
+# explicit `systemctl --user stop` still stops it. Exponential backoff:
+# 2s growing over 8 restarts to at most 2 min between attempts.
+Restart=always
 RestartSec=2
+RestartSteps=8
+RestartMaxDelaySec=120
 
 [Install]
 WantedBy=default.target

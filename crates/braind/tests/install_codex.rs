@@ -559,7 +559,7 @@ fn stage2_session_start_command_is_exactly_m_and_never_the_shell_script() {
     );
     assert_eq!(
         s.state_value(),
-        serde_json::json!({"version":3,"created_hooks_json":true,"commands":[want]})
+        serde_json::json!({"version":3,"created_hooks_json":true,"installed_sha256":sha(&fs::read(s.hooks_json()).unwrap()),"commands":[want]})
     );
 }
 
@@ -875,14 +875,21 @@ fn stage2_legacy_v2_active_is_rewritten_in_place_then_deleted_as_scaffolding() {
     assert_eq!(session_start_commands(&v), [m()], "rewritten in place");
     assert_eq!(
         s.state_value(),
-        serde_json::json!({"version":3,"created_hooks_json":true,"commands":[m()]})
+        serde_json::json!({"version":3,"created_hooks_json":true,"installed_sha256":sha(&fs::read(s.hooks_json()).unwrap()),"commands":[m()]})
     );
     ok(&s.uninstall(&["--stage", "2"]));
     assert!(!s.hooks_json().exists(), "provable scaffolding is deleted");
 
-    // The 07414d0 description is scaffolding too.
+    // The 07414d0 description is scaffolding too, when the v2 record vouches
+    // for the file's bytes; a record whose sha no longer matches keeps the file.
     s.put_hooks(&legacy_hooks(DESC_LEGACY));
-    s.put_state(v2_active(true));
+    let mut v2 = v2_active(true);
+    s.put_state(v2.clone());
+    ok(&s.uninstall(&["--stage", "2"]));
+    assert!(s.hooks_json().exists(), "no continuity: the file is kept");
+    s.put_hooks(&legacy_hooks(DESC_LEGACY));
+    v2["installed_sha256"] = sha(&fs::read(s.hooks_json()).unwrap()).into();
+    s.put_state(v2);
     ok(&s.uninstall(&["--stage", "2"]));
     assert!(!s.hooks_json().exists());
 }
@@ -916,7 +923,7 @@ fn stage2_a_retired_record_no_longer_manages_an_old_command_on_reinstall() {
     );
     assert_eq!(
         s.state_value(),
-        serde_json::json!({"version":3,"created_hooks_json":false,"commands":[m()]})
+        serde_json::json!({"version":3,"created_hooks_json":false,"installed_sha256":sha(&fs::read(s.hooks_json()).unwrap()),"commands":[m()]})
     );
 }
 
@@ -1076,7 +1083,7 @@ fn stage2_shell_uninstall_then_rust_install_adopts_the_settled_retirement() {
     );
     assert_eq!(
         s.state_value(),
-        serde_json::json!({"version":3,"created_hooks_json":false,"commands":[m()]})
+        serde_json::json!({"version":3,"created_hooks_json":false,"installed_sha256":sha(&fs::read(s.hooks_json()).unwrap()),"commands":[m()]})
     );
     ok(&s.uninstall(&["--stage", "2"]));
     let v = s.hooks_value();

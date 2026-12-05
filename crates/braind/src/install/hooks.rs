@@ -1,6 +1,6 @@
 //! Stage 2 of `braind install codex`: the SessionStart registration in
 //! `$CODEX_HOME/hooks.json` (contract plan/braind-hooks:01M8ZTH4TFBPZ2S3RCKP1R6CEE
-//! rev 4). The registration is one group whose command is M, the shell-quoted
+//! rev 5). The registration is one group whose command is M, the shell-quoted
 //! canonical path of this binary plus ` hook session-start --harness codex`.
 //! Ownership is by exact command identity: the MANAGED SET is M, the commands
 //! the state file recorded, and a v2 shell-installer's recorded commands. Only
@@ -17,7 +17,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::codex::{backup_once, io_err, read, write_atomic};
+use super::codex::{backup_once, io_err, read, sha, write_atomic};
 
 const STATE: &str = ".braind-codex-hooks-state.json";
 const BACKUP_SUFFIX: &str = ".bak-braind-hooks";
@@ -73,6 +73,8 @@ fn render(doc: &J) -> String {
 struct StateV3<'a> {
     version: u8,
     created_hooks_json: bool,
+    /// sha256 of the hooks.json bytes braind last wrote; null = no continuity.
+    installed_sha256: Option<String>,
     commands: [&'a str; 1],
 }
 
@@ -82,6 +84,8 @@ struct State {
     present: bool,
     /// hooks.json did not exist before the installer created it.
     created: bool,
+    /// Continuity: the hex sha256 of the hooks.json bytes braind last wrote.
+    installed_sha256: Option<String>,
     commands: Vec<String>,
     /// A prior stage-2 install is on record (v3, or a v2 with installed
     /// commands); a v2 settled retirement owns nothing.
@@ -121,6 +125,12 @@ fn load_state(home: &Path) -> Result<State, String> {
         {
             c if c.is_empty() && v["settled"] == true => (c, false),
             c if c.is_empty() => return Err(bad("empty installed list but not settled")),
+            _ if v["settled"] != true => {
+                return Err(bad(
+                    "an unsettled legacy record is an interrupted shell install; \
+                     finish or undo it with clients/codex/install.sh first",
+                ))
+            }
             c => (c, true),
         },
         _ => return Err(bad("unknown version")),
@@ -128,6 +138,7 @@ fn load_state(home: &Path) -> Result<State, String> {
     Ok(State {
         present: true,
         created,
+        installed_sha256: v["installed_sha256"].as_str().map(String::from),
         commands,
         recorded,
     })
@@ -275,6 +286,10 @@ impl Plan {
         }
     }
 
+    /// Writes in a fixed order: hooks.json first, then the state file (write
+    /// or remove). A crash between the two leaves the new hooks.json beside
+    /// the old record, so a rerun must not re-plan the state from the file:
+    /// settle from the planned text (`planned_state`) instead.
     pub fn apply(&self, dry_run: bool) -> Result<(), String> {
         let mutates =
             !matches!(self.file, FileOp::Keep) || self.state_write.is_some() || self.state_remove;
@@ -304,6 +319,43 @@ impl Plan {
             fs::remove_file(&self.state_path).map_err(|e| io_err("remove", &self.state_path, e))?;
         }
         Ok(())
+    }
+}
+
+/// What a plan will do to one file, readable before `apply`. Item 64's
+/// settle consumes it (and the read-only accessors below); until then only
+/// tests read it.
+#[allow(dead_code)]
+pub enum Planned<'a> {
+    Keep,
+    Write(&'a str),
+    Remove,
+}
+
+#[allow(dead_code)]
+impl Plan {
+    pub fn planned_file(&self) -> Planned<'_> {
+        match &self.file {
+            FileOp::Keep => Planned::Keep,
+            FileOp::Write(text) => Planned::Write(text),
+            FileOp::Remove => Planned::Remove,
+        }
+    }
+
+    pub fn planned_state(&self) -> Planned<'_> {
+        match (&self.state_write, self.state_remove) {
+            (Some(text), _) => Planned::Write(text),
+            (None, true) => Planned::Remove,
+            (None, false) => Planned::Keep,
+        }
+    }
+
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
+    pub fn state_path(&self) -> &Path {
+        &self.state_path
     }
 }
 
@@ -385,12 +437,17 @@ pub fn plan_install(home: &Path, m: &str) -> Result<Plan, String> {
             doc
         }
     };
+    // A kept file carries the prior stamp: re-stamping would vouch for edits.
+    let mut installed_sha256 = st.installed_sha256;
     if changed {
-        plan.file = FileOp::Write(render(&doc));
+        let text = render(&doc);
+        installed_sha256 = Some(sha(text.as_bytes()));
+        plan.file = FileOp::Write(text);
     }
     let state = serde_json::to_string_pretty(&StateV3 {
         version: 3,
         created_hooks_json: created,
+        installed_sha256,
         commands: [m],
     })
     .expect("serializes")
@@ -433,7 +490,10 @@ pub fn plan_uninstall(home: &Path, m: &str) -> Result<Plan, String> {
         groups[gi] = group_with(Vec::new());
     }
     plan.state_remove = st.present;
-    if st.created && is_scaffolding(&doc) {
+    // Delete only what braind made, unedited since it last wrote it.
+    let unedited = st.installed_sha256.is_some()
+        && st.installed_sha256 == read(&target)?.map(|bytes| sha(&bytes));
+    if st.created && unedited && is_scaffolding(&doc) {
         plan.file = FileOp::Remove;
         plan.msgs
             .push("remove hooks.json (installer-created; only scaffolding remains)".into());
@@ -493,3 +553,6 @@ pub fn trust_step(home: &Path) {
          change to the command (a moved binary, a reinstall from another path) needs /hooks re-review."
     );
 }
+
+#[cfg(test)]
+mod tests;

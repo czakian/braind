@@ -888,6 +888,58 @@ fn stage2_legacy_v2_active_is_rewritten_in_place_then_deleted_as_scaffolding() {
 }
 
 #[test]
+fn stage2_uninstall_retires_the_record_when_the_user_deleted_hooks_json() {
+    let s = Scratch::new();
+    ok(&s.hooks_install(&[]));
+    assert!(s.state().exists());
+    fs::remove_file(s.hooks_json()).unwrap();
+    ok(&s.uninstall(&[]));
+    assert!(!s.hooks_json().exists(), "uninstall must not recreate it");
+    assert!(!s.state().exists(), "the stale ownership record is retired");
+}
+
+#[test]
+fn stage2_a_retired_record_no_longer_manages_an_old_command_on_reinstall() {
+    let s = Scratch::new();
+    // A prior install (legacy shape) owned `legacy_cmd()`; the user then deleted hooks.json.
+    s.put_state(v2_active(false));
+    ok(&s.uninstall(&["--stage", "2"]));
+    assert!(!s.state().exists());
+    // A later user-authored file registers that same command in their own group.
+    s.put_hooks(&legacy_hooks(DESC_7E4F223));
+    ok(&s.hooks_install(&[]));
+    let v = s.hooks_value();
+    assert_eq!(
+        session_start_commands(&v),
+        [legacy_cmd().to_string(), m()],
+        "the old command is foreign again: kept, with M appended beside it"
+    );
+    assert_eq!(
+        s.state_value(),
+        serde_json::json!({"version":3,"created_hooks_json":false,"commands":[m()]})
+    );
+}
+
+#[test]
+fn stage2_uninstall_with_no_hooks_json_and_no_record_is_a_noop() {
+    let s = Scratch::new();
+    fs::create_dir_all(s.home()).unwrap();
+    let o = s.uninstall(&["--stage", "2"]);
+    ok(&o);
+    assert!(!s.hooks_json().exists() && !s.state().exists());
+}
+
+#[test]
+fn stage2_uninstall_dry_run_with_no_hooks_json_keeps_the_record() {
+    let s = Scratch::new();
+    ok(&s.hooks_install(&[]));
+    fs::remove_file(s.hooks_json()).unwrap();
+    let before = s.snapshot();
+    ok(&s.uninstall(&["--stage", "2", "--dry-run"]));
+    assert_eq!(s.snapshot(), before, "dry run writes nothing");
+}
+
+#[test]
 fn stage2_legacy_v2_active_with_edited_description_keeps_the_file() {
     let s = Scratch::new();
     s.put_hooks(&legacy_hooks("edited by the user"));

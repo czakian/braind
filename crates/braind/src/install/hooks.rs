@@ -407,7 +407,11 @@ pub fn plan_uninstall(home: &Path, m: &str) -> Result<Plan, String> {
     let found = read_target(&target)?;
     let mut plan = Plan::new(home, found.is_some());
     let Some(mut doc) = found else {
-        plan.msgs.push("no hooks.json; nothing to remove".into());
+        // The registration is already gone; a stale record would let a later
+        // install treat its old command as managed.
+        plan.state_remove = st.present;
+        plan.msgs
+            .push("no hooks.json; nothing to remove (a stale ownership record is retired)".into());
         return Ok(plan);
     };
     let f = scan(&mut doc, &managed_set(m, &st), m)?;

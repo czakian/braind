@@ -19,6 +19,9 @@ brain-search = { workspace = true }
 brain-store = { workspace = true }
 braind = { path = "../braind" }
 chrono = { workspace = true }
+csv = "1"
+libc = "0.2"
+shlex = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

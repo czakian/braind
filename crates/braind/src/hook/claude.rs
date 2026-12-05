@@ -17,12 +17,6 @@ use super::agy::{flag_names, reason_with};
 use super::runtime::{self, Dedup, Ledger, SweepLine, Switch};
 use crate::bus::SEAM_POINTER_TEXT;
 
-/// A derived struct also deserializes from a JSON array, positionally;
-/// only an object is a payload.
-fn is_object(input: &[u8]) -> bool {
-    input.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
-}
-
 // ---------------------------------------------------------------- session-start
 
 /// The consumed SessionStart fields; unknown ones are ignored, and a
@@ -37,10 +31,7 @@ struct StartPayload {
 /// the bus seam pointer on a session's first turn, a resume or a
 /// compaction. Static text only, so a down daemon cannot affect it.
 pub fn session_start(input: &[u8]) -> Option<String> {
-    if !is_object(input) {
-        return None;
-    }
-    let p: StartPayload = serde_json::from_slice(input).ok()?;
+    let p: StartPayload = runtime::parse_object(input)?;
     if p.hook_event_name != "SessionStart"
         || !["startup", "resume", "compact"].contains(&p.source.as_str())
     {
@@ -146,10 +137,7 @@ impl Context {
 /// the contract's order; the compiled interactive policy is N, so claude is
 /// default-on and only the switch turns it off.
 pub fn decide(input: &[u8], cx: &Context) -> Option<String> {
-    if !is_object(input) {
-        return None;
-    }
-    let p: StopPayload = serde_json::from_slice(input).ok()?;
+    let p: StopPayload = runtime::parse_object(input)?;
     let ancestor = cx.ancestor.as_ref()?;
     if !p.eligible() || headless(&ancestor.argv) || !ancestor.stdout_tty || !cx.switch.enabled(true)
     {

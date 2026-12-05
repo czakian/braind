@@ -102,9 +102,47 @@ fn env_child(parent: &str, tag: &str) -> Option<bool> {
     ))
 }
 
-/// A wrapper is codex's own only if it holds nothing but those elements: leaf text is one
-/// whitespace-free token, `type="word"` is the only attribute, no stray text anywhere.
-fn is_environment_wrapper(text: &str) -> bool {
+/// The value a leaf element may hold. `cwd`/`root` are exactly the task's repo path (spaces
+/// included); `shell` is one of codex's shells; `current_date` is `YYYY-MM-DD`; `timezone` is
+/// an IANA-style name (`UTC`, `Etc/UTC`, `America/New_York`). Anything else is authored text.
+fn leaf_value_ok(tag: &str, text: &str, repo: &str) -> bool {
+    let date = || {
+        let b = text.as_bytes();
+        let num = |r: std::ops::Range<usize>| text[r].parse::<u32>().unwrap_or(0);
+        b.len() == 10
+            && b.iter().enumerate().all(|(i, c)| {
+                if i == 4 || i == 7 {
+                    *c == b'-'
+                } else {
+                    c.is_ascii_digit()
+                }
+            })
+            && (1..=12).contains(&num(5..7))
+            && (1..=31).contains(&num(8..10))
+    };
+    let zone = || {
+        let mut parts = text.split('/');
+        let first = parts.next().unwrap_or_default();
+        first.starts_with(|c: char| c.is_ascii_uppercase())
+            && first.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
+            && parts.all(|p| {
+                !p.is_empty()
+                    && p.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'))
+            })
+    };
+    match tag {
+        "cwd" | "root" => !repo.is_empty() && text == repo,
+        "shell" => ["bash", "zsh", "sh", "fish", "dash"].contains(&text),
+        "current_date" => date(),
+        "timezone" => zone(),
+        _ => false,
+    }
+}
+
+/// A wrapper is codex's own only if it holds nothing but those elements with their pinned
+/// leaf values: `type="word"` is the only attribute, no stray text anywhere.
+fn is_environment_wrapper(text: &str, repo: &str) -> bool {
     const OPEN: &str = "<environment_context>";
     const CLOSE: &str = "</environment_context>";
     let t = text.trim();
@@ -116,7 +154,9 @@ fn is_environment_wrapper(text: &str) -> bool {
         let (text, tag) = rest.split_at(lt);
         let in_leaf = stack.last().is_some_and(|&(_, leaf)| leaf);
         let text_ok = if in_leaf {
-            !text.is_empty() && !text.contains(char::is_whitespace)
+            stack
+                .last()
+                .is_some_and(|&(name, _)| leaf_value_ok(name, text, repo))
         } else {
             text.trim().is_empty()
         };
@@ -164,6 +204,7 @@ pub fn check_ownership(
 ) -> Result<(), String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("cannot read rollout {}: {e}", path.display()))?;
+    let repo_str = repo.to_str().unwrap_or_default();
     let mut metas = 0;
     let mut authored: Vec<String> = Vec::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -187,7 +228,7 @@ pub fn check_ownership(
                     else {
                         continue;
                     };
-                    if !is_agents_wrapper(t, agents) && !is_environment_wrapper(t) {
+                    if !is_agents_wrapper(t, agents) && !is_environment_wrapper(t, repo_str) {
                         authored.push(t.trim().to_string());
                     }
                 }
@@ -259,5 +300,72 @@ pub fn golden(parked: &Path, matched_dir: &Path) -> Result<usize, String> {
             "golden ownership mapped {mapped}/10: {}",
             bad.join("; ")
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const REPO: &str = "/tmp/my scratch/repos/T01-x";
+
+    fn wrap(cwd: &str, shell: &str, date: &str, tz: &str) -> String {
+        format!(
+            "<environment_context>\n  <cwd>{cwd}</cwd>\n  <shell>{shell}</shell>\n  \
+             <current_date>{date}</current_date>\n  <timezone>{tz}</timezone>\n  <filesystem>\
+             <workspace_roots><root>{cwd}</root></workspace_roots><permission_profile type=\"disabled\">\
+             <file_system type=\"unrestricted\" /></permission_profile></filesystem>\n</environment_context>"
+        )
+    }
+
+    #[test]
+    fn real_values_pass_even_with_a_space_in_the_repo_path() {
+        let ok = |shell, tz| is_environment_wrapper(&wrap(REPO, shell, "2026-11-27", tz), REPO);
+        assert!(["bash", "zsh", "sh", "fish", "dash"]
+            .iter()
+            .all(|s| ok(s, "Etc/UTC")));
+        assert!(["UTC", "America/Argentina/Buenos_Aires", "Etc/GMT+5"]
+            .iter()
+            .all(|tz| ok("bash", tz)));
+    }
+
+    #[test]
+    fn a_leaf_value_outside_its_pinned_set_is_not_a_wrapper() {
+        let bad = [
+            ("/x/other", "bash", "2026-11-27", "Etc/UTC"),
+            (REPO, "ignore", "2026-11-27", "Etc/UTC"),
+            (REPO, "bash", "tomorrow", "Etc/UTC"),
+            (REPO, "bash", "2026-13-01", "Etc/UTC"),
+            (REPO, "bash", "2026-1-1", "Etc/UTC"),
+            (REPO, "bash", "2026-11-27", "ignore"),
+            (REPO, "bash", "2026-11-27", "Etc//UTC"),
+            (REPO, "bash", "2026-11-27", "Etc/"),
+        ];
+        for (cwd, shell, date, tz) in bad {
+            assert!(!is_environment_wrapper(&wrap(cwd, shell, date, tz), REPO));
+        }
+    }
+
+    #[test]
+    fn a_task_repo_with_a_space_is_owned_when_the_wrapper_names_it() {
+        let dir = tempfile::Builder::new().prefix("a b ").tempdir().unwrap();
+        let repo = dir.path().join("repos/T01-x");
+        let env = wrap(repo.to_str().unwrap(), "bash", "2026-11-27", "Etc/UTC");
+        let agents = "# AGENTS.md instructions\n\n<INSTRUCTIONS>\nbe terse\n</INSTRUCTIONS>";
+        let user = |texts: &[&str]| {
+            let c: Vec<Value> = texts
+                .iter()
+                .map(|t| json!({"type": "input_text", "text": t}))
+                .collect();
+            json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": c}})
+        };
+        let meta = json!({"type": "session_meta", "payload": {"id": "tid", "cwd": repo}});
+        let lines = [meta, user(&[agents, &env]), user(&["do the task"])];
+        let path = dir.path().join("rollout.jsonl");
+        fs::write(&path, lines.map(|l| l.to_string()).join("\n")).unwrap();
+        check_ownership(&path, "tid", &repo, "do the task", "be terse").unwrap();
+        let other = dir.path().join("repos/T02-y");
+        assert!(check_ownership(&path, "tid", &other, "do the task", "be terse").is_err());
     }
 }

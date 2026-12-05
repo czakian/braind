@@ -653,6 +653,7 @@ dependencies = [
  "chrono",
  "futures",
  "http-body-util",
+ "indexmap 2.14.0",
  "prost",
  "rusqlite",
  "schemars 1.2.1",

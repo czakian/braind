@@ -16,7 +16,7 @@ this file refreshed; main pushed.
 
 Pre-approved by the owner (no need to ask):
 - Deploy to onyx via hooks item 52, including restarting `braind.service`.
-- Paid model runs in SCRATCH homes only.
+- Paid model runs in SCRATCH homes only, for hooks items 57, 72, 76 and 78.
 - Push `main` once the final integrated gate is green.
 - Deleting agent worktrees once merged.
 
@@ -48,17 +48,22 @@ braind-next gate 50, the T5 live flips, and anything not listed above.
 
 ## State of main (2026-12-05)
 
-`main` = `699c494`, 69 commits ahead of `origin/main` (NOT pushed; push
-is pre-approved only at the end, after the final gate). Last integrated
-gate on `699c494` (`/tmp/claude-1000/s/267192922449/scratchpad/gate.sh`):
-fmt clean, core 797/0, evals 73/0, default-feature build, t5 backup,
-agy bus pointer 43, claude session-start 28, codex lifecycle 74, muse
-lifecycle 777, agy stop sweep 1297, muse smoke 71, agy smoke 35 — all 0
-failed. The gate script lives in the session scratchpad: recreate it if
-the scratchpad is gone (it runs `cargo fmt --check`, `cargo test
---workspace --features grpc`, `cargo test -p brain-evals`, a default
-build, `scripts/test_t5_backup.sh`, the five client hook suites and the
-muse/agy `smoke.sh`).
+`main` = `699c494` + the handoff commit, ~70 commits ahead of
+`origin/main` (NOT pushed; push is pre-approved only at the end, after
+the final gate). Last integrated gate on `699c494`: fmt clean, core
+797/0, evals 73/0, default-feature build, t5 backup, agy bus pointer 43,
+claude session-start 28, codex lifecycle 74, muse lifecycle 777, agy
+stop sweep 1297, muse smoke 71, agy smoke 35 — all 0 failed.
+
+CAUTION — the gate script used this session
+(`/tmp/claude-1000/s/267192922449/scratchpad/gate.sh`, session scratch)
+PRINTS pass/fail counts but ALWAYS EXITS 0, and its core step runs
+`-p brain-store -p braind --features grpc`, not the whole workspace. Its
+output was read by hand each time. Before the final push, run a gate
+that exits nonzero on any failure or skip:
+`cargo fmt --all --check && cargo test --workspace --features grpc && cargo test -p brain-evals && cargo build --workspace && scripts/test_t5_backup.sh`
+plus the five client hook suites and `clients/{muse,agy}/scripts/smoke.sh`,
+each checked for exit status (or make the script `set -euo pipefail`).
 
 Done this session (plan/braind-hooks): 44–51, 68 (gate 43b), 69, 71,
 74, 79; plan/braind-next: 69, 71, 72.
@@ -94,24 +99,47 @@ Commit-hook Codex P2s, each a small fix plus a red test:
    older systemd would restart every 2s forever. onyx runs 259 —
    unaffected.
 
-## Next steps (in order)
+## Next steps (in ledger dependency order)
+
+The ledger `requires` edges are authoritative; `plan list ready:true`
+gives the frontier. Order checked against item_deps on 2026-12-05:
 
 1. Ask the owner about the open findings above (recommend fixing #1
    before item 64; offer one builder for #1–#3).
-2. Build frontier (Sonnet builders, Junior dev persona, TDD, braind-agent
-   in isolated worktrees, dispatched by brain + item id): item 64 (ops
-   settle/revert/abandon for codex; requires 49, 68, 79 — all done),
-   item 78 (stage-3 pre-flight: add the Stop entry to item 51's
-   allowlist), item 75, then 53–56, 58. Check `plan list ready:true`.
-3. Paid scratch proofs (pre-approved): 70 (observe), 57, 72 (Claude
-   scratch rehearsal), hooks 26 (codex dispatch); braind-next 49 (Muse
-   scratch rerun — Muse quota is out until 2026-12-07).
-4. Deploy to onyx: hooks item 52 (procedure `01M90064DRJX5VPXGTJE3MSXBF`
-   rev 5; bare `braind` stays in the Claude plugin, resolved via PATH).
-5. Owner-gated live: 60 (gate), 61/62/63/66/73/76/77; braind-next 50,
-   T5 flips, soak gate 61; braind-next 68 needs a live P6 re-run.
-6. Closeout: final gate, refresh this file, clean `~/code/braind-release`
-   (detached at 4c9e177) and `~/.cache/braind-tgt-*`, push main.
+2. Ready now: item 64 (codex ops settle/revert/abandon; requires
+   49, 68, 79 — done); item 57 (runner pre-flight, PAID scratch,
+   pre-approved); item 70 (observe, scratch). Item 26 is ready but
+   its codex dispatch run is NOT pre-approved spend — ask first.
+3. Then 75 (requires 64, 74) → 78 (stage-3 pre-flight; requires 75;
+   PAID scratch, pre-approved) and 52 DEPLOY to onyx (requires 64 + 75;
+   pre-approved; procedure `01M90064DRJX5VPXGTJE3MSXBF` rev 5; bare
+   `braind` stays in the Claude plugin, resolved via PATH).
+4. After the deploy (52): 53, 54, 72 (Claude scratch rehearsal, PAID,
+   pre-approved); 55 (also requires 64, 70); 58 (requires 57, 70).
+5. Gate 60 (OWNER; requires 53, 54, 55, 57, 72) → owner-gated live
+   61, 62, 63, 73 → 56 (deletes legacy scripts; requires 53–55 AND the
+   live dispositions 61–63) → 59, 77.
+6. Gate 66 (codex stage-2/3 canary) also requires items 21 and 33, both
+   still BLOCKED: 21 closes via item 58; 33 via gate 67 (requires 26 and
+   55). Close those before entering 66; item 76 runs within 66 (requires
+   60, 63, 75, 78).
+7. braind-next: T5 is a strict chain — 54 codex dry-run → 55 codex LIVE
+   flip (owner) → 56 agy dry-run → 57 agy LIVE flip (owner) → 58 claude
+   dry-run → 59 claude LIVE flip (owner); 60 non-harness caller proof
+   (requires 51); soak gate 61 requires 59 AND 60. Gate 50 (owner)
+   requires 45–49; item 49 (Muse scratch rerun) is blocked and its paid
+   rerun is NOT pre-approved even after the Muse quota returns
+   (2026-12-07) — ask first. Item 68 is in_progress and needs a live P6
+   re-run.
+8. Closeout: final gate (see CAUTION above), refresh this file, push
+   main. Clean ONLY what this launch owns, after checking it is idle
+   (no process using it): `~/.cache/braind-tgt-main` (`cargo clean`
+   with that CARGO_TARGET_DIR) and `~/code/braind-release` (detached at
+   4c9e177; ask the owner before removing it).
+
+PAID RUNS: the launch goal pre-approves scratch spend ONLY for hooks
+items 57, 72, 76 and 78. Anything else (hooks 26, next 49, …) needs the
+owner's go first.
 
 Watch points (designed stops, not defects):
 - Item 54: Muse must load a Stop group `{matcher, hooks: []}` (the F2

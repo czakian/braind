@@ -792,3 +792,102 @@ fn a_directory_at_auth_json_refuses_instead_of_silently_omitting_it() {
     assert!(err.contains("auth.json"), "{err}");
     assert!(!w.scratch().exists(), "nothing may be written");
 }
+
+// 12. System skills (.system/) are frozen read-only while skills/ stays writable
+
+#[test]
+fn prepare_freezes_system_skills_read_only_while_leaving_skills_root_writable() {
+    let w = World::new();
+    let sys = w.skills().join(".system");
+    fs::create_dir_all(sys.join("skill-installer/scripts")).unwrap();
+    let marker = sys.join(".codex-system-skills.marker");
+    let skill_md = sys.join("skill-installer/SKILL.md");
+    let script = sys.join("skill-installer/scripts/install.sh");
+    fs::write(&marker, "0.171.0\n").unwrap();
+    fs::write(&skill_md, "# system skill\n").unwrap();
+    fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Update the pin to match the skills tree including .system/.
+    let fp = w.fingerprint(&w.skills());
+    let pin = serde_json::json!({
+        "agents_sha256": sha(AGENTS),
+        "model": "gpt-test",
+        "effort": "high",
+        "approval_policy": "never",
+        "sandbox_mode": "danger-full-access",
+        "skills": fp,
+    });
+    fs::write(&w.pin, serde_json::to_vec_pretty(&pin).unwrap()).unwrap();
+    let live_skills_before = snapshot(&w.skills());
+
+    let o = w.prepare(&[]);
+    assert!(o.status.success(), "{}", stderr(&o));
+
+    let copied_skills = w.scratch().join("home/.codex/skills");
+    let copied_sys = copied_skills.join(".system");
+    assert!(copied_sys.is_dir());
+
+    // Every directory under .system/ (including .system itself) must be 0555,
+    // and every regular file must have write bits (0222) cleared.
+    let mut dirs = 0;
+    let mut files = 0;
+    for p in all_paths(&copied_sys) {
+        let md = fs::symlink_metadata(&p).unwrap();
+        let mode = md.permissions().mode() & 0o777;
+        if md.is_dir() {
+            dirs += 1;
+            assert_eq!(mode, 0o555, "{} must be 0555, got {mode:o}", p.display());
+        } else if md.file_type().is_file() {
+            files += 1;
+            assert_eq!(
+                mode & 0o222,
+                0,
+                "{} must have write bits cleared, got {mode:o}",
+                p.display()
+            );
+            if !is_root() {
+                assert!(
+                    fs::OpenOptions::new().write(true).open(&p).is_err(),
+                    "{} opened for write",
+                    p.display()
+                );
+            }
+        }
+    }
+    assert_eq!(dirs, 3, "expected .system, skill-installer, and scripts");
+    assert_eq!(files, 3, "expected marker, SKILL.md, and install.sh");
+
+    // Executable script inside .system/ stays executable while losing write bits.
+    let copied_script = copied_sys.join("skill-installer/scripts/install.sh");
+    assert_eq!(
+        fs::metadata(&copied_script).unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+    assert!(Command::new(&copied_script).status().unwrap().success());
+
+    // Creating a file inside .system/ is rejected (when not root).
+    if !is_root() {
+        assert!(
+            fs::write(copied_sys.join("new.marker"), "0.174.0\n").is_err(),
+            ".system/ must reject new file writes"
+        );
+    }
+
+    // skills/ itself remains writable so `braind install codex` can layer stage-1 skills.
+    assert!(
+        !is_readonly(&copied_skills),
+        "home/.codex/skills/ must remain writable"
+    );
+    let installed = copied_skills.join("attach");
+    fs::create_dir(&installed).expect("braind install codex must be able to create skills/attach");
+    fs::write(installed.join("SKILL.md"), "# attach\n")
+        .expect("braind install codex must be able to write skills/attach/SKILL.md");
+
+    // Live source skills tree is never mutated or frozen.
+    assert_eq!(snapshot(&w.skills()), live_skills_before);
+    assert!(
+        !is_readonly(&sys),
+        "live skills/.system must remain untouched"
+    );
+}

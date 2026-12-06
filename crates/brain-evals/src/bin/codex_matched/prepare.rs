@@ -435,6 +435,10 @@ fn write_layout(plan: &Plan) -> Result<(), String> {
             plan.pin.skills_aggregate
         ));
     }
+    let system_skills = skills.join(".system");
+    if system_skills.is_dir() {
+        freeze_readonly(&system_skills)?;
+    }
 
     freeze_plugins(plan, &codex.join("plugins"))?;
 
@@ -501,6 +505,13 @@ fn freeze_plugins(plan: &Plan, dst: &Path) -> Result<(), String> {
             plan.plugins_aggregate
         ));
     }
+    freeze_readonly(dst)
+}
+
+/// Freeze every directory under `dst` (including `dst` itself) to `0555` and
+/// strip write bits (`0222`) from every regular file, deepest-first so a
+/// directory is frozen only after its children.
+fn freeze_readonly(dst: &Path) -> Result<(), String> {
     let mut dirs = vec![dst.to_path_buf()];
     let mut files = Vec::new();
     walk_followed(dst, &mut |e| {
@@ -512,7 +523,7 @@ fn freeze_plugins(plan: &Plan, dst: &Path) -> Result<(), String> {
         }
         Ok(())
     })?;
-    // Only the write bits go: an executable plugin hook or helper must still run.
+    // Only the write bits go: an executable hook or helper must still run.
     for f in &files {
         let mode = fs::metadata(f)
             .map_err(|e| e.to_string())?

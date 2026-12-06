@@ -19,8 +19,8 @@ use serde_json::Value;
 
 use super::codex::{backup_once, io_err, read, sha, write_atomic};
 
-const STATE: &str = ".braind-codex-hooks-state.json";
-const BACKUP_SUFFIX: &str = ".bak-braind-hooks";
+pub(super) const STATE: &str = ".braind-codex-hooks-state.json";
+pub(super) const BACKUP_SUFFIX: &str = ".bak-braind-hooks";
 const SUBCOMMAND: &str = " hook session-start --harness codex";
 /// The description the shell installer shipped at 07414d0 and the one in
 /// clients/codex/hooks/hooks.json@7e4f223: the only descriptions that count
@@ -322,17 +322,13 @@ impl Plan {
     }
 }
 
-/// What a plan will do to one file, readable before `apply`. Item 64's
-/// settle consumes it (and the read-only accessors below); until then only
-/// tests read it.
-#[allow(dead_code)]
+/// What a plan will do to one file, readable before `apply`.
 pub enum Planned<'a> {
     Keep,
     Write(&'a str),
     Remove,
 }
 
-#[allow(dead_code)]
 impl Plan {
     pub fn planned_file(&self) -> Planned<'_> {
         match &self.file {
@@ -357,6 +353,182 @@ impl Plan {
     pub fn state_path(&self) -> &Path {
         &self.state_path
     }
+
+    pub(super) fn existed(&self) -> bool {
+        self.existed
+    }
+
+    pub(super) fn msgs(&self) -> &[String] {
+        &self.msgs
+    }
+}
+
+/// Owned file plan for revert/settle on hooks.json.
+pub(super) enum PlannedOwned {
+    Keep,
+    Write(String),
+    Remove,
+}
+
+/// One owned registration inside hooks.json, preserving key order via `group_raw`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct OwnedEntry {
+    pub event: String,
+    pub g: usize,
+    pub h: usize,
+    pub group_raw: String,
+}
+
+pub(super) fn managed_commands(home: &Path, m: &str) -> Result<Vec<String>, String> {
+    let mut cmds: Vec<String> = managed_set(m, &load_state(home)?).into_iter().collect();
+    cmds.sort();
+    Ok(cmds)
+}
+
+fn unfiltered_entries(group: &J) -> Option<&[J]> {
+    match group
+        .obj()
+        .filter(|m| !m.contains_key("matcher"))?
+        .get("hooks")?
+    {
+        J::Arr(entries) => Some(entries),
+        _ => None,
+    }
+}
+
+fn is_managed_entry(entry: &J, managed: &HashSet<String>) -> bool {
+    entry
+        .obj()
+        .and_then(|e| e.get("command"))
+        .and_then(J::str)
+        .is_some_and(|c| managed.contains(c))
+}
+
+/// Owned registrations in `hooks.json` under SessionStart/Stop (unfiltered groups carrying a managed command).
+pub(super) fn observe_slice(
+    bytes: Option<&[u8]>,
+    managed: &HashSet<String>,
+) -> Result<Vec<OwnedEntry>, String> {
+    let Some(bytes) = bytes else {
+        return Ok(Vec::new());
+    };
+    let doc: J = serde_json::from_slice(bytes).map_err(|e| format!("hooks.json: {e}"))?;
+    let mut out = Vec::new();
+    let Some(events) = doc.obj().and_then(|t| t.get("hooks")).and_then(J::obj) else {
+        return Ok(out);
+    };
+    for event in ["SessionStart", "Stop"] {
+        let Some(J::Arr(groups)) = events.get(event) else {
+            continue;
+        };
+        for (g, group) in groups.iter().enumerate() {
+            for (h, entry) in unfiltered_entries(group).into_iter().flatten().enumerate() {
+                if is_managed_entry(entry, managed) {
+                    out.push(OwnedEntry {
+                        event: event.into(),
+                        g,
+                        h,
+                        group_raw: serde_json::to_string(group).expect("serializes"),
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Canonical-JSON sha256 of the owned slice (Value uses BTreeMap-sorted keys).
+pub(super) fn slice_digest(entries: &[OwnedEntry]) -> String {
+    let canon: Vec<Value> = entries
+        .iter()
+        .map(|e| {
+            let group: Value = serde_json::from_str(&e.group_raw).unwrap_or(Value::Null);
+            serde_json::json!({ "event": e.event, "g": e.g, "h": e.h, "group": group })
+        })
+        .collect();
+    sha(serde_json::to_string(&canon)
+        .expect("serializes")
+        .as_bytes())
+}
+
+/// Compute the hooks.json write/remove needed to restore `pre_entries` (or `whole_file` if absent).
+pub(super) fn plan_revert_hooks(
+    home: &Path,
+    existed_before: bool,
+    whole_file: Option<&str>,
+    pre_entries: &[OwnedEntry],
+    managed: &HashSet<String>,
+) -> Result<PlannedOwned, String> {
+    let Some((mut doc, _)) = read_target(&home.join("hooks.json"))? else {
+        if let Some(text) = whole_file {
+            return Ok(PlannedOwned::Write(text.into()));
+        }
+        if pre_entries.is_empty() {
+            return Ok(PlannedOwned::Keep);
+        }
+        let mut doc = J::Obj(Map::new());
+        apply_pre_entries(&mut doc, pre_entries)?;
+        return Ok(PlannedOwned::Write(render(&doc)));
+    };
+    if let J::Obj(top) = &mut doc {
+        if let Some(J::Obj(events)) = top.get_mut("hooks") {
+            for event in ["SessionStart", "Stop"] {
+                let Some(J::Arr(groups)) = events.get_mut(event) else {
+                    continue;
+                };
+                for gi in (0..groups.len()).rev() {
+                    let hit = unfiltered_entries(&groups[gi])
+                        .is_some_and(|es| es.iter().any(|e| is_managed_entry(e, managed)));
+                    if hit {
+                        if gi + 1 == groups.len() {
+                            groups.pop();
+                        } else {
+                            groups[gi] = group_with(Vec::new());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !pre_entries.is_empty() {
+        apply_pre_entries(&mut doc, pre_entries)?;
+    }
+    if !existed_before && pre_entries.is_empty() && is_installer_shape(&doc, &[]) {
+        Ok(PlannedOwned::Remove)
+    } else {
+        Ok(PlannedOwned::Write(render(&doc)))
+    }
+}
+
+fn apply_pre_entries(doc: &mut J, pre_entries: &[OwnedEntry]) -> Result<(), String> {
+    let J::Obj(top) = doc else {
+        return Err("hooks.json: top level is not an object".into());
+    };
+    let J::Obj(events) = top
+        .entry("hooks".into())
+        .or_insert_with(|| J::Obj(Map::new()))
+    else {
+        return Err("hooks.json: hooks is not an object".into());
+    };
+    for e in pre_entries {
+        let J::Arr(groups) = events
+            .entry(e.event.clone())
+            .or_insert_with(|| J::Arr(Vec::new()))
+        else {
+            return Err(format!("hooks.json: hooks.{} is not an array", e.event));
+        };
+        let group: J = serde_json::from_str(&e.group_raw)
+            .map_err(|err| format!("saved inverse group invalid JSON: {err}"))?;
+        while groups.len() < e.g {
+            groups.push(group_with(Vec::new()));
+        }
+        if e.g < groups.len() {
+            groups[e.g] = group;
+        } else {
+            groups.push(group);
+        }
+    }
+    Ok(())
 }
 
 /// The hook command M: the shell-quoted canonical executable plus the

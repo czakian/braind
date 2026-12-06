@@ -21,7 +21,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "\"$BRAIND_REPO/clients/agy/hooks/scripts/braind-stop-sweep.sh\"",
+        "command": "\"$BRAIND_BIN\" hook stop --harness agy",
         "timeout": 10
       }
     ]

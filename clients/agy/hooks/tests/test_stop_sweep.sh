@@ -3491,7 +3491,7 @@ import json, sys
 h = json.load(open(sys.argv[1]))
 cmds = [x.get("command", "") for x in h.get("braind-stop-sweep", {}).get("Stop", [])
         if isinstance(x, dict)]
-print("WIRED" if any("braind-stop-sweep.sh" in c for c in cmds) else "MISSING")
+print("WIRED" if any(("braind-stop-sweep.sh" in c or '"$BRAIND_BIN" hook stop --harness agy' in c) for c in cmds) else "MISSING")
 PY
 )
 [[ "$WIRED" == "WIRED" ]]; check "hooks.json braind-stop-sweep Stop entry wired ($WIRED)" $?

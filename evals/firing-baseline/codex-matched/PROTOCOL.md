@@ -480,6 +480,81 @@ owner/Analyst and is untouched by this amendment.
    the mtime prefilter described there is Claude's
    (`scan_claude`). No count changed.
 
+## Amendment 10 (2026-12-06, item 58, after gate #57 PASS, before any AFTER arm)
+
+Runner mechanics only: no frozen prompt, fixture, task, margin,
+verdict, sample rule or count changed. The live-revert comparator
+question remains OPEN for the owner/Analyst (gate 66) and is
+untouched by this amendment. The retired Python runner and its test
+suite are deleted after the Rust runner passed pre-flight gate `#57`
+(`plan/braind-hooks:01M95HTJYR4HG07CFNTDW9Q9FD`, 10/10 pass,
+`T=0 L=0 Z=10`, `arm_status=ok`, `sample_status=complete`).
+
+1. **Rust runner.** The runner is
+   `cargo run -p brain-evals --bin codex-matched`
+   (`prepare` / `execute` / `observe` / `report`); its normative
+   contracts are runner parts 1–5 in `plan/braind-hooks`. The frozen
+   probe (`../probe.py`, `../test_probe.py`, `../METHOD.md`,
+   `../agy_v1_roster.json`), frozen tasks (`tasks/`,
+   `tasks-manifest.json`), `pinned-before-inputs.json`, and
+   `RESULTS-before.md` remain unchanged.
+2. **Single-shot arms.** `execute` validates all inputs read-only,
+   then claims the scratch atomically and persistently before
+   launching any child. A failed or interrupted arm is rerun into a
+   fresh scratch; arm resume/repair machinery is retired.
+3. **Wrapper-aware ownership and golden check.** Rollout ownership
+   strips verified `AGENTS` and environment wrappers (A7.3). The
+   golden check (`golden-ownership`) maps the ten parked BEFORE
+   rollouts 10/10.
+4. **System-skills read-only freeze (`6cfa24db`).** `prepare` freezes
+   `skills/.system/` read-only so host `codex-cli 0.174.0` preserves
+   parity with the parked `0.171.0` BEFORE inputs and cannot
+   auto-upgrade system skills mid-arm (verified in gate `#57`,
+   `plan/braind-hooks:01M95HTJYR4HG07CFNTDW9Q9FD`).
+5. **Superseded provisions.** This amendment SUPERSEDES the
+   in-place retry, cohort-merge, published-copy, and recovery
+   provisions of Amendments 3–9:
+   - A3.3 (*Retries keep every attempt*),
+   - A4.2 (*Binding-cohort replacement*),
+   - A5.3 (*Legacy fingerprints stay absent*),
+   - A5.5 (*One publication point*),
+   - A6.2 (*Bad retries cannot unbind a failure*),
+   - A6.4 (*Published probe views hold copies*),
+   - A6.5 (*Attempt ids survive publication failure*),
+   - A7.1 (*Competing retry rows are resolved together*),
+   - A7.2 (*Unpublished attempts rejoin the binding cohort*),
+   - A7.5 (*Probe staging checks its destination first*),
+   - A8.1 (*Recovery re-verifies provenance; the manifest must describe its rows*),
+   - A8.2 (*Invalid contenders are removed before collisions are resolved*),
+   - A9.1 (*Published copies are authoritative on every retry*),
+   - A9.2 (*Final staged rows are re-verified before publication*),
+   - A9.3 (*Trust derives from the locked scratch*).
+6. **Stricter A8.4.** A8.4 (*Compressed rollouts get the same
+   ownership checks*) is satisfied more strictly: a `.zst` rollout
+   leaves its task unmapped rather than decoding compressed
+   rollouts.
+7. **Carried-forward provisions.** Every other provision carries
+   forward unchanged, notably: A1 (sandbox settings
+   `danger-full-access` and `approval_policy=never`); A2.1–A2.4
+   (pinned BEFORE inputs, prepare/execute split, active-layer
+   verification and thread-id rollout selection, scratch guard and
+   `python3 -E -B` checker); A3.1 (*Effective instructions*), A3.2
+   (*Execute inherits prepared settings*), A3.4 (*File-level write
+   guard*); A4.1 (*Attempt config fingerprint*), A4.3 (*Rollout
+   accounting*); A5.1 (*Probe eligibility is joined at the runner*),
+   A5.2 (*Rollout ownership*), A5.4 (*Hook scripts are fingerprinted
+   by content*); A6.1 (*Authored prompts must be the frozen
+   prompt*), A6.3 (*Primary-root eligibility*); A7.3 (*Ownership
+   requires the frozen prompt and the arm boundary*), A7.4 (*The
+   manifest derives from its staged probe view*); A8.3 (*Manifest
+   and frozen scanner count the same roots*); A9.4 (*Discovery
+   covers both session trees*), A9.5 (*Refused prepare writes
+   nothing*); the plugin-root freeze before T01; and the
+   braind-only hook-stage identity.
+8. **Accepted residuals.** Accepted residuals under the single-shot
+   Rust runner are recorded in charter triage record
+   `plan/braind-hooks:01M8ZTE9KYC0Z7QJ8RD467FB4N`.
+
 ## Metrics (per arm)
 
 Repo probe over the arm's selected rollouts (`HOME=<scratch

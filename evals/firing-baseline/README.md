@@ -39,4 +39,13 @@ python3 probe.py --start 2026-10-28T00:00:00Z --end 2026-11-27T00:00:00Z --out /
 ```
 
 `codex-matched/` holds the predeclared Codex matched-task regression
-protocol (item 21) and its frozen tasks, runner and BEFORE results.
+protocol (item 21, `PROTOCOL.md` incl. Amendment 10), its frozen tasks
+(`tasks/`, `tasks-manifest.json`), `pinned-before-inputs.json`, and
+BEFORE results (`RESULTS-before.md`). The matched-task runner is the
+Rust binary in `crates/brain-evals`:
+
+```sh
+cargo run -p brain-evals --bin codex-matched -- prepare --scratch DIR
+cargo run -p brain-evals --bin codex-matched -- execute --scratch DIR
+cargo run -p brain-evals --bin codex-matched -- report --scratch DIR
+```

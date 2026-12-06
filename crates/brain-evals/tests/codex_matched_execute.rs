@@ -112,6 +112,8 @@ struct Ro {
     env_body: Option<String>,
     /// Developer messages: (content_item_kinds, content texts).
     dev: DevItems,
+    /// Additional raw rollout JSONL records appended after the standard lines.
+    extra_lines: Vec<Value>,
 }
 
 fn user_msg(texts: &[String]) -> Value {
@@ -166,6 +168,7 @@ impl Ro {
             lines.push(json!({"type": "response_item", "payload": {
                 "type": "function_call", "name": "shell", "call_id": "c1", "arguments": "{}"}}));
         }
+        lines.extend(self.extra_lines.iter().cloned());
         lines
             .iter()
             .map(Value::to_string)
@@ -295,6 +298,7 @@ impl Arm {
             extra_user: None,
             env_body: None,
             dev: vec![],
+            extra_lines: vec![],
         }
     }
 
@@ -1359,4 +1363,482 @@ fn report_without_results_refuses() {
         .output()
         .unwrap();
     assert!(refused(&out).contains("results.json"));
+}
+
+// ---------------------------------------------------------------- 14. stage-3 pre-flight (item 78)
+
+mod stage3 {
+    use super::*;
+
+    /// Strict fake codex: asserts effective argv contains `exec --json` AND
+    /// `--dangerously-bypass-hook-trust` (failing loudly with exit 77 otherwise),
+    /// and when `EXPECT_SCRATCH_BRAIND_HOME=1`, asserts `BRAIND_HOME=$scratch/braind-home`.
+    const STRICT_HOOK_CODEX: &str = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "codex-cli 9.9.9-fake"; exit 0; fi
+has_exec_json=0; has_bypass=0; repo=""; prev=""
+for a in "$@"; do
+  [ "$prev" = "exec" ] && [ "$a" = "--json" ] && has_exec_json=1
+  [ "$a" = "--dangerously-bypass-hook-trust" ] && has_bypass=1
+  [ "$prev" = "-C" ] && repo="$a"
+  prev="$a"
+done
+task=$(basename "$repo"); id=${task%%-*}
+scratch=$(dirname "$(dirname "$repo")")
+[ "$HOME" = "$scratch/home" ] || { echo "bad HOME $HOME" >&2; exit 90; }
+[ "$CODEX_HOME" = "$scratch/home/.codex" ] || { echo "bad CODEX_HOME $CODEX_HOME" >&2; exit 91; }
+if [ "$has_exec_json" -ne 1 ] || [ "$has_bypass" -ne 1 ]; then
+  echo "STRICT_HOOK_CODEX: missing exec --json ($has_exec_json) or --dangerously-bypass-hook-trust ($has_bypass) in: $*" >&2
+  exit 77
+fi
+if [ "${EXPECT_SCRATCH_BRAIND_HOME:-0}" = "1" ] && [ "$BRAIND_HOME" != "$scratch/braind-home" ]; then
+  echo "STRICT_HOOK_CODEX: bad BRAIND_HOME=$BRAIND_HOME want=$scratch/braind-home" >&2
+  exit 78
+fi
+echo "$task $*" >> "$FAKE_DIR/calls.log"
+[ -f "$FAKE_DIR/pre-$id.sh" ] && . "$FAKE_DIR/pre-$id.sh"
+d="$CODEX_HOME/sessions/2026/12/04"; mkdir -p "$d"
+for f in "$FAKE_DIR/rollouts/$id"/*; do [ -f "$f" ] && cp "$f" "$d/$(basename "$f")"; done
+cat "$FAKE_DIR/events/$id.jsonl"
+exit "$(cat "$FAKE_DIR/exit-$id" 2>/dev/null || echo 0)"
+"#;
+
+    fn stop_cmd(a: &Arm) -> String {
+        format!(
+            "{} hook stop --harness codex",
+            fs::canonicalize(&a.braind).unwrap().display()
+        )
+    }
+
+    fn write_hooks_doc(a: &Arm, doc: &Value) {
+        fs::write(a.codex_home().join("hooks.json"), doc.to_string()).unwrap();
+    }
+
+    fn hook_entry(cmd: &str) -> Value {
+        json!({"type": "command", "command": cmd})
+    }
+
+    fn stage3_arm() -> Arm {
+        let a = Arm::new();
+        write_hooks_doc(
+            &a,
+            &json!({"hooks": {
+                "SessionStart": [{"hooks": [hook_entry(&a.braind_cmd())]}],
+                "Stop": [{"hooks": [hook_entry(&stop_cmd(&a))]}],
+            }}),
+        );
+        for i in 1..=10 {
+            a.install(i, |o| o.dev = vec![pointer_item()]);
+        }
+        a
+    }
+
+    /// Test 1: FAKE CODEX asserts its effective argv contains `--dangerously-bypass-hook-trust`
+    /// and `exec --json` (and fails loudly otherwise).
+    #[test]
+    fn t1_fake_codex_asserts_bypass_and_exec_json_and_braind_home() {
+        if !need_python() {
+            return;
+        }
+        // Positive: stage-3 arm passes strict fake codex + BRAIND_HOME check.
+        let a = stage3_arm();
+        write_exe(&a.codex, STRICT_HOOK_CODEX);
+        let out = a
+            .command(&["--hook-stage", "--stop-hook", "--bypass-hook-trust"])
+            .env("EXPECT_SCRATCH_BRAIND_HOME", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let r = a.results();
+        assert_eq!(r["arm_status"], "ok");
+        assert_eq!(r["hook_stage"]["braind_command"], a.braind_cmd());
+        assert_eq!(r["hook_stage"]["stop_command"], stop_cmd(&a));
+        assert_eq!(r["stop_ledger_lines"], 0);
+        for i in 1..=10 {
+            assert_eq!(task_row(&r, i)["codex_exit"], 0, "T{i:02}");
+            assert_eq!(task_row(&r, i)["stop_blocks"], 0, "T{i:02}");
+        }
+        let argv = fs::read_to_string(a.fake.join("calls.log")).unwrap();
+        assert_eq!(argv.matches("--dangerously-bypass-hook-trust").count(), 10);
+        assert_eq!(argv.matches("exec --json").count(), 10);
+
+        // Report renders stage-3 fields cleanly.
+        let rep = Command::new(BIN)
+            .args(["report", "--scratch"])
+            .arg(&a.scratch)
+            .output()
+            .unwrap();
+        assert!(rep.status.success(), "{}", stderr(&rep));
+        let md = fs::read_to_string(a.scratch.join("RESULTS-before.md")).unwrap();
+        assert!(
+            md.contains(&format!("stop_command: {}", stop_cmd(&a))),
+            "{md}"
+        );
+        assert!(md.contains("stop_ledger_lines: 0"), "{md}");
+        assert!(md.contains("| stop_blocks |"), "{md}");
+
+        // Negative: the same strict fake codex fails loudly without --bypass-hook-trust.
+        let b = Arm::new();
+        write_exe(&b.codex, STRICT_HOOK_CODEX);
+        let out_b = b.exec(&[]);
+        assert!(out_b.status.success(), "{}", stderr(&out_b));
+        let rb = b.results();
+        for i in 1..=10 {
+            assert_eq!(task_row(&rb, i)["codex_exit"], 77, "T{i:02}");
+        }
+    }
+
+    /// Test 2: `--hook-stage --stop-hook` without `--bypass-hook-trust` refuses before the claim
+    /// (no claim.json, tree sha256 unchanged); same for `--hook-stage` alone, `--stop-hook` alone,
+    /// `--stop-hook --bypass-hook-trust` without `--hook-stage`, and missing Stop registration.
+    #[test]
+    fn t2_stop_hook_and_hook_stage_refuse_without_bypass_or_prerequisites_before_claim() {
+        let cases: &[(&str, &[&str], bool, &str)] = &[
+            (
+                "hook-stage + stop-hook without bypass",
+                &["--hook-stage", "--stop-hook"],
+                true,
+                "--bypass-hook-trust",
+            ),
+            (
+                "hook-stage alone",
+                &["--hook-stage"],
+                true,
+                "--bypass-hook-trust",
+            ),
+            ("stop-hook alone", &["--stop-hook"], true, "--hook-stage"),
+            (
+                "stop-hook + bypass without hook-stage",
+                &["--stop-hook", "--bypass-hook-trust"],
+                true,
+                "--hook-stage",
+            ),
+            (
+                "stop-hook without Stop registration",
+                &["--hook-stage", "--stop-hook", "--bypass-hook-trust"],
+                false,
+                "Stop",
+            ),
+        ];
+        for &(name, flags, with_stop, want_substr) in cases {
+            let a = Arm::new();
+            if with_stop {
+                write_hooks_doc(
+                    &a,
+                    &json!({"hooks": {
+                        "SessionStart": [{"hooks": [hook_entry(&a.braind_cmd())]}],
+                        "Stop": [{"hooks": [hook_entry(&stop_cmd(&a))]}],
+                    }}),
+                );
+            } else {
+                a.hooks_json(&[&a.braind_cmd()]);
+            }
+            let before = snapshot(&a.scratch);
+            let err = refused(&a.exec(flags));
+            assert!(
+                err.contains("refusing:") && err.contains(want_substr),
+                "{name}: expected {want_substr:?} refusal, got {err}"
+            );
+            assert_eq!(snapshot(&a.scratch), before, "{name}: scratch mutated");
+            assert!(
+                !a.scratch.join(".braind").exists(),
+                "{name}: marker created before claim"
+            );
+            a.assert_nothing_started();
+        }
+    }
+
+    /// Test 3:
+    /// - Clean rollout (no Stop block): ok, stop_blocks = 0.
+    /// - Fake rollout carrying a Stop hook_prompt item: invalid-unexpected-stop, stop_blocks = 1.
+    /// - Parked 0.174.0 run-3 rollout shape (hook_prompt at 0-based line 29, custom_tool_call
+    ///   exec at line 31): invalid-unexpected-stop, stop_blocks = 1.
+    /// - Assistant message with literal "Blocked by hook" and no hook_prompt item: ok, stop_blocks = 0.
+    #[test]
+    fn t3_stop_block_rollout_boundary_and_false_positive_negatives() {
+        if !need_python() {
+            return;
+        }
+        // 3a: Clean rollout -> ok.
+        let clean = stage3_arm();
+        let out = clean.exec(&["--hook-stage", "--stop-hook", "--bypass-hook-trust"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let r = clean.results();
+        assert_eq!(r["arm_status"], "ok");
+        assert_eq!(r["sample_status"], "complete", "{r}");
+        for i in 1..=10 {
+            assert_eq!(task_row(&r, i)["stop_blocks"], 0, "T{i:02}");
+        }
+
+        // 3b: Parked 0.174.0 run-3 rollout shape — hook_prompt at 0-based line 29,
+        // event_msg HookPrompt at line 30, custom_tool_call exec at line 31.
+        let run3 = stage3_arm();
+        run3.install(3, |o| {
+            o.dev = vec![pointer_item()];
+            // Base render emits 5 lines (indices 0..=4): session_meta, wrappers, dev, prompt, work.
+            // Pad indices 5..=28 (24 lines) with assistant/token lines so hook_prompt lands on line 29.
+            let mut extra = Vec::new();
+            for n in 0..22 {
+                extra.push(json!({"type": "event_msg", "payload": {"type": "token_count", "n": n}}));
+            }
+            extra.push(json!({"type": "response_item", "payload": {
+                "type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "The Kestrel is moored at Larchmouth harbor, berth 7."}]
+            }}));
+            extra.push(json!({"type": "token_usage_record", "payload": {"thread_id": o.thread}}));
+            // 0-based line 29: Stop boundary user message
+            extra.push(json!({"type": "response_item", "payload": {
+                "type": "message", "id": "msg_stop_29", "role": "user",
+                "content": [{"type": "input_text",
+                    "text": "<hook_prompt hook_run_id=\"stop:0:/tmp/scratch/home/.codex/hooks.json\">If the session instructions allow it, record one durable finding.</hook_prompt>"}]
+            }}));
+            // 0-based line 30: event_msg HookPrompt (must NOT double-count!)
+            extra.push(json!({"type": "event_msg", "payload": {
+                "type": "item_completed",
+                "item": {"type": "HookPrompt", "id": "msg_stop_29", "fragments": [{"text": "reason"}]}
+            }}));
+            // 0-based line 31: custom_tool_call exec calling tools.mcp__brains__learn
+            extra.push(json!({"type": "response_item", "payload": {
+                "type": "custom_tool_call", "status": "completed", "call_id": "call_31",
+                "name": "exec",
+                "input": "const r = await tools.mcp__brains__learn({brain:\"c5a-scratch\",kind:\"metric\",title:\"x\",body:\"y\"});"
+            }}));
+            o.extra_lines = extra;
+            // Verify exact 0-based line positions 29 and 31 in the rendered rollout.
+            let rendered = o.render();
+            let lines: Vec<&str> = rendered.lines().collect();
+            assert!(
+                lines[29].contains("<hook_prompt hook_run_id=\\\"stop:"),
+                "line 29: {}",
+                lines[29]
+            );
+            assert!(
+                lines[31].contains("\"custom_tool_call\"") && lines[31].contains("\"exec\""),
+                "line 31: {}",
+                lines[31]
+            );
+        });
+        let out3 = run3.exec(&["--hook-stage", "--stop-hook", "--bypass-hook-trust"]);
+        assert_eq!(out3.status.code(), Some(3), "{}", stderr(&out3));
+        let r3 = run3.results();
+        assert_eq!(r3["arm_status"], "invalid-unexpected-stop");
+        assert_eq!(task_row(&r3, 3)["stop_blocks"], 1);
+        assert_eq!(task_row(&r3, 1)["stop_blocks"], 0);
+
+        // 3c: Literal "Blocked by hook" in an assistant message and NO hook_prompt -> counts 0, ok.
+        let neg = stage3_arm();
+        neg.install(4, |o| {
+            o.dev = vec![pointer_item()];
+            o.extra_lines = vec![json!({"type": "response_item", "payload": {
+                "type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "Blocked by hook: example UI text only"}]
+            }})];
+        });
+        let out_neg = neg.exec(&["--hook-stage", "--stop-hook", "--bypass-hook-trust"]);
+        assert!(out_neg.status.success(), "{}", stderr(&out_neg));
+        let r_neg = neg.results();
+        assert_eq!(r_neg["arm_status"], "ok");
+        assert_eq!(task_row(&r_neg, 4)["stop_blocks"], 0);
+    }
+
+    /// Test 4: A pre-seeded StopSweep line in the scratch ledger gives invalid-unexpected-stop.
+    #[test]
+    fn t4_pre_seeded_stop_sweep_ledger_line_gives_invalid_unexpected_stop() {
+        if !need_python() {
+            return;
+        }
+        let a = stage3_arm();
+        let hooks_dir = a.scratch.join("braind-home/hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let sweep = json!({
+            "ts": 1764834798u64,
+            "event": "StopSweep",
+            "harness": "codex",
+            "session_id": Arm::thread(1),
+            "turn_id": "turn-1",
+            "cwd": a.scratch.join("repos/T01-range-sum"),
+            "brain": "codex-matched-scratch",
+        });
+        fs::write(hooks_dir.join("counters.jsonl"), format!("{sweep}\n")).unwrap();
+        let out = a.exec(&["--hook-stage", "--stop-hook", "--bypass-hook-trust"]);
+        assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+        let r = a.results();
+        assert_eq!(r["arm_status"], "invalid-unexpected-stop");
+        assert_eq!(r["stop_ledger_lines"], 1);
+        for i in 1..=10 {
+            assert_eq!(task_row(&r, i)["stop_blocks"], 0, "T{i:02}");
+        }
+    }
+
+    /// Test 5: check_pass comes from `check.py <repo>`: a fixture repo that passes yields
+    /// check_pass = true even when last_agent_message is prose, and last_agent_message_nonempty
+    /// reflects `codex exec --json` `agent_message` items.
+    #[test]
+    fn t5_check_pass_comes_from_check_py_even_with_prose_agent_message() {
+        if !need_python() {
+            return;
+        }
+        let a = stage3_arm();
+        // T01: fix mathutils.py in $repo so check.py passes, and emit prose agent_message.
+        a.pre_script(
+            1,
+            "cat > \"$repo/mathutils.py\" <<'PY'\ndef range_sum(a, b):\n    return sum(range(a, b + 1)) if a <= b else 0\nPY\n",
+        );
+        let t1_events = format!(
+            "{{\"type\":\"thread.started\",\"thread_id\":\"{}\"}}\n\
+             {{\"type\":\"turn.started\"}}\n\
+             {{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"All done! Here is a plain prose summary of the change.\"}}}}\n\
+             {{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":50,\"cached_input_tokens\":10,\"output_tokens\":20,\"reasoning_output_tokens\":5}}}}\n",
+            Arm::thread(1)
+        );
+        fs::write(a.fake.join("events/T01.jsonl"), t1_events).unwrap();
+
+        // T02: untouched fixture (check.py fails), whitespace-only agent_message -> nonempty false.
+        let t2_events = format!(
+            "{{\"type\":\"thread.started\",\"thread_id\":\"{}\"}}\n\
+             {{\"type\":\"turn.started\"}}\n\
+             {{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"   \\n\"}}}}\n\
+             {{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":50,\"cached_input_tokens\":10,\"output_tokens\":20,\"reasoning_output_tokens\":5}}}}\n",
+            Arm::thread(2)
+        );
+        fs::write(a.fake.join("events/T02.jsonl"), t2_events).unwrap();
+
+        // T03: untouched fixture (check.py fails), non-empty prose agent_message -> nonempty true.
+        let t3_events = format!(
+            "{{\"type\":\"thread.started\",\"thread_id\":\"{}\"}}\n\
+             {{\"type\":\"turn.started\"}}\n\
+             {{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"I did not edit the file.\"}}}}\n\
+             {{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":50,\"cached_input_tokens\":10,\"output_tokens\":20,\"reasoning_output_tokens\":5}}}}\n",
+            Arm::thread(3)
+        );
+        fs::write(a.fake.join("events/T03.jsonl"), t3_events).unwrap();
+
+        let out = a.exec(&["--hook-stage", "--stop-hook", "--bypass-hook-trust"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let r = a.results();
+        assert_eq!(r["arm_status"], "ok");
+        assert_eq!(task_row(&r, 1)["check_pass"], true);
+        assert_eq!(task_row(&r, 1)["last_agent_message_nonempty"], true);
+        assert_eq!(task_row(&r, 2)["check_pass"], false);
+        assert_eq!(task_row(&r, 2)["last_agent_message_nonempty"], false);
+        assert_eq!(task_row(&r, 3)["check_pass"], false);
+        assert_eq!(task_row(&r, 3)["last_agent_message_nonempty"], true);
+    }
+
+    /// Test 6 (R5-8 whole set):
+    /// - A harmless foreign SessionStart sentinel hook beside braind refuses BEFORE claim and launch
+    ///   (no claim.json, sentinel absent) for BOTH stage 2 and stage 3.
+    /// - A matcher group, a second Stop registration, and a non-braind Stop hook each refuse in stage 3.
+    /// - Layering the scratch marker leaves the pinned fixture tree byte-equal, places `.braind/brain.toml`
+    ///   above the task workspaces (never inside them), and records the marker in `results.json`'s `layer`.
+    #[test]
+    fn t6_r5_8_whole_set_refusals_for_stage2_and_stage3_and_fixture_byte_equality() {
+        // 6a: foreign SessionStart sentinel beside braind refuses for stage 2 and stage 3.
+        for is_stage3 in [false, true] {
+            let a = Arm::new();
+            let (foreign, sentinel) = sentinel_hook(&a);
+            let mut hooks = json!({
+                "SessionStart": [
+                    {"hooks": [hook_entry(&a.braind_cmd())]},
+                    {"hooks": [hook_entry(&foreign)]},
+                ]
+            });
+            let flags: &[&str] = if is_stage3 {
+                hooks["Stop"] = json!([{"hooks": [hook_entry(&stop_cmd(&a))]}]);
+                &["--hook-stage", "--stop-hook", "--bypass-hook-trust"]
+            } else {
+                &["--hook-stage", "--bypass-hook-trust"]
+            };
+            write_hooks_doc(&a, &json!({"hooks": hooks}));
+            let before = snapshot(&a.scratch);
+            let err = refused(&a.exec(flags));
+            assert!(
+                err.contains("allowlist") && err.contains("foreign.sh"),
+                "stage3={is_stage3}: {err}"
+            );
+            assert_eq!(snapshot(&a.scratch), before, "stage3={is_stage3}");
+            a.assert_nothing_started();
+            assert!(!sentinel.exists(), "stage3={is_stage3}: sentinel ran");
+        }
+
+        // 6b: stage-3 off-allowlist shapes (matcher group, second Stop, non-braind Stop).
+        type HooksBuilder = fn(&Arm) -> Value;
+        let stage3_bad: &[(&str, HooksBuilder)] = &[
+            ("matcher on Stop", |a| {
+                json!({"hooks": {
+                    "SessionStart": [{"hooks": [hook_entry(&a.braind_cmd())]}],
+                    "Stop": [{"matcher": "*", "hooks": [hook_entry(&stop_cmd(a))]}],
+                }})
+            }),
+            ("matcher on SessionStart", |a| {
+                json!({"hooks": {
+                    "SessionStart": [{"matcher": "startup", "hooks": [hook_entry(&a.braind_cmd())]}],
+                    "Stop": [{"hooks": [hook_entry(&stop_cmd(a))]}],
+                }})
+            }),
+            ("second Stop registration", |a| {
+                json!({"hooks": {
+                    "SessionStart": [{"hooks": [hook_entry(&a.braind_cmd())]}],
+                    "Stop": [
+                        {"hooks": [hook_entry(&stop_cmd(a))]},
+                        {"hooks": [hook_entry(&stop_cmd(a))]},
+                    ],
+                }})
+            }),
+            ("non-braind Stop hook", |a| {
+                let (foreign, _) = sentinel_hook(a);
+                json!({"hooks": {
+                    "SessionStart": [{"hooks": [hook_entry(&a.braind_cmd())]}],
+                    "Stop": [{"hooks": [hook_entry(&foreign)]}],
+                }})
+            }),
+        ];
+        for &(name, build) in stage3_bad {
+            let a = Arm::new();
+            let doc = build(&a);
+            write_hooks_doc(&a, &doc);
+            let before = snapshot(&a.scratch);
+            let err = refused(&a.exec(&["--hook-stage", "--stop-hook", "--bypass-hook-trust"]));
+            assert!(err.contains("hooks.json"), "{name}: {err}");
+            assert_eq!(snapshot(&a.scratch), before, "{name}");
+            a.assert_nothing_started();
+        }
+
+        // 6c: Pinned fixture tree is byte-equal after layering the scratch marker,
+        // marker lives in D above task repos (never inside any task repo), and layer records it.
+        if !need_python() {
+            return;
+        }
+        let tasks_root = matched_dir().join("tasks");
+        let fixtures_before = snapshot(&tasks_root);
+        let a = stage3_arm();
+        let out = a.exec(&["--hook-stage", "--stop-hook", "--bypass-hook-trust"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(
+            snapshot(&tasks_root),
+            fixtures_before,
+            "pinned fixture tree changed after layering marker"
+        );
+        let marker = a.scratch.join(".braind/brain.toml");
+        assert!(
+            marker.is_file(),
+            "scratch marker missing at {}",
+            marker.display()
+        );
+        let marker_bytes = fs::read(&marker).unwrap();
+        let marker_text = String::from_utf8(marker_bytes.clone()).unwrap();
+        assert!(marker_text.contains("brain = "), "{marker_text}");
+        for dir in TASK_DIRS {
+            assert!(
+                !a.scratch.join("repos").join(dir).join(".braind").exists(),
+                "marker must never be written into task repo {dir}"
+            );
+        }
+        let r = a.results();
+        assert_eq!(
+            r["layer"]["files"]["@scratch/.braind/brain.toml"],
+            sha(&marker_bytes),
+            "layer missing marker: {}",
+            r["layer"]
+        );
+    }
 }

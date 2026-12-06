@@ -7,7 +7,7 @@
 //! codex-matched fingerprint DIR     # the pinned tree fingerprint, as JSON
 //! codex-matched task-manifest       # regenerate tasks-manifest.json from the tasks tree
 //! codex-matched execute --scratch DIR [--codex-bin P] [--braind-bin B] [--pin F]
-//!                       [--task-timeout SECS] [--hook-stage] [--bypass-hook-trust]
+//!                       [--task-timeout SECS] [--hook-stage] [--stop-hook] [--bypass-hook-trust]
 //! codex-matched report --scratch DIR
 //! codex-matched golden-ownership [--parked DIR]   # the ten parked BEFORE rollouts map 10/10
 //! codex-matched observe --rollout R --producer <label>=<command> [--producer ...]
@@ -100,7 +100,7 @@ fn run(args: Vec<String>) -> Result<bool, String> {
             "usage: codex-matched prepare --scratch DIR [--pin F] [--agents-file F] \
                   [--skills-dir D] [--extra-config F]... [--arm LABEL] | fingerprint DIR | \
                   task-manifest | execute --scratch DIR [--codex-bin P] [--braind-bin B] [--pin F] \
-                  [--task-timeout SECS] [--hook-stage] [--bypass-hook-trust] | report --scratch DIR | \
+                  [--task-timeout SECS] [--hook-stage] [--stop-hook] [--bypass-hook-trust] | report --scratch DIR | \
                   golden-ownership [--parked DIR] | observe --rollout R --producer LABEL=CMD..."
                 .into(),
         ),
@@ -146,6 +146,7 @@ fn parse_execute(args: &[String]) -> Result<execute::Args, String> {
         pin: None,
         task_timeout: 900,
         hook_stage: false,
+        stop_hook: false,
         bypass_hook_trust: false,
     };
     let mut scratch = None;
@@ -167,6 +168,7 @@ fn parse_execute(args: &[String]) -> Result<execute::Args, String> {
                     .map_err(|_| "--task-timeout needs whole seconds".to_string())?
             }
             "--hook-stage" => out.hook_stage = true,
+            "--stop-hook" => out.stop_hook = true,
             "--bypass-hook-trust" => out.bypass_hook_trust = true,
             other => return Err(format!("unknown execute argument {other:?}")),
         }

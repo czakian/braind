@@ -48,6 +48,16 @@ pub fn render(results: &Value) -> Result<(String, String), String> {
     );
     let _ = writeln!(
         md,
+        "- stop_command: {}",
+        cell(&results["hook_stage"]["stop_command"])
+    );
+    let _ = writeln!(
+        md,
+        "- stop_ledger_lines: {}",
+        cell(&results["stop_ledger_lines"])
+    );
+    let _ = writeln!(
+        md,
         "- braind sha256: {}",
         cell(&results["braind"]["sha256"])
     );
@@ -65,8 +75,8 @@ pub fn render(results: &Value) -> Result<(String, String), String> {
         let _ = writeln!(md, "- insufficient: {id} ({})", cell(why));
     }
     md.push_str(
-        "\n| task | stratum | family | exit | sec | check | probe_eligible | hook_delivery | in | out |\n\
-         |---|---|---|---|---|---|---|---|---|---|\n",
+        "\n| task | stratum | family | exit | sec | check | probe_eligible | hook_delivery | stop_blocks | in | out |\n\
+         |---|---|---|---|---|---|---|---|---|---|---|\n",
     );
     for t in results["tasks"]
         .as_array()
@@ -74,7 +84,7 @@ pub fn render(results: &Value) -> Result<(String, String), String> {
     {
         let _ = writeln!(
             md,
-            "| {}-{} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {}-{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             cell(&t["id"]),
             cell(&t["slug"]),
             cell(&t["stratum"]),
@@ -84,6 +94,7 @@ pub fn render(results: &Value) -> Result<(String, String), String> {
             cell(&t["check_pass"]),
             cell(&t["probe_eligible"]),
             cell(&t["hook_delivery"]),
+            cell(&t["stop_blocks"]),
             cell(&t["usage"]["input_tokens"]),
             cell(&t["usage"]["output_tokens"]),
         );

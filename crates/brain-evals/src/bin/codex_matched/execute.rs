@@ -29,6 +29,7 @@ pub struct Args {
     pub pin: Option<PathBuf>,
     pub task_timeout: u64,
     pub hook_stage: bool,
+    pub stop_hook: bool,
     pub bypass_hook_trust: bool,
 }
 
@@ -46,6 +47,7 @@ struct Braind {
     sha256: String,
     pointer: String,
     command: Option<String>,
+    stop_command: Option<String>,
 }
 
 struct Plan {
@@ -154,6 +156,10 @@ pub fn layer(codex_home: &Path, scratch: &Path) -> Result<Layer, String> {
             }
         }
     }
+    let marker = scratch.join(".braind/brain.toml");
+    if exists(&marker) {
+        files.insert("@scratch/.braind/brain.toml".into(), sha256_file(&marker)?);
+    }
     // An unparsable hooks.json (a mid-arm edit) already moved its own digest above.
     for exe in hookstage::hook_executables(codex_home).unwrap_or_default() {
         let sha = sha256_file(&exe).unwrap_or_else(|_| "MISSING".into());
@@ -169,6 +175,11 @@ pub fn layer(codex_home: &Path, scratch: &Path) -> Result<Layer, String> {
 pub const CHILD_TZ: &str = "Etc/UTC";
 
 fn validate(args: &Args) -> Result<Plan, String> {
+    if args.stop_hook && !args.hook_stage {
+        return Err(refuse(
+            "--stop-hook requires --hook-stage and --bypass-hook-trust",
+        ));
+    }
     if args.hook_stage && !args.bypass_hook_trust {
         return Err(refuse(
             "--hook-stage requires --bypass-hook-trust: scratch trust is never persisted, so \
@@ -258,6 +269,7 @@ fn validate(args: &Args) -> Result<Plan, String> {
         &config,
         &bin,
         args.hook_stage,
+        args.stop_hook,
         args.bypass_hook_trust,
     )?;
     let pointer = hookstage::pointer(&bin, &scratch.join("home"), &codex_home)?;
@@ -266,6 +278,7 @@ fn validate(args: &Args) -> Result<Plan, String> {
         bin,
         pointer,
         command: discovery.braind_command,
+        stop_command: discovery.stop_command,
     };
     let codex_bin = hookstage::resolve_executable(&args.codex_bin)
         .map_err(|why| refuse(format!("codex binary {why}")))?;
@@ -382,7 +395,7 @@ fn run_child(cmd: &mut Command, timeout: Duration) -> Result<i32, String> {
     }
 }
 
-fn parse_events(text: &str) -> (Option<String>, BTreeMap<&'static str, u64>) {
+fn parse_events(text: &str) -> (Option<String>, BTreeMap<&'static str, u64>, bool) {
     const KEYS: [&str; 4] = [
         "input_tokens",
         "cached_input_tokens",
@@ -390,6 +403,7 @@ fn parse_events(text: &str) -> (Option<String>, BTreeMap<&'static str, u64>) {
         "reasoning_output_tokens",
     ];
     let mut thread = None;
+    let mut last_agent_msg: Option<String> = None;
     let mut usage: BTreeMap<&'static str, u64> = KEYS.iter().map(|k| (*k, 0)).collect();
     for ev in text
         .lines()
@@ -400,11 +414,26 @@ fn parse_events(text: &str) -> (Option<String>, BTreeMap<&'static str, u64>) {
                 thread = Some(t.to_string());
             }
         }
+        if ev["type"] == "item.completed" && ev["item"]["type"] == "agent_message" {
+            last_agent_msg = ev["item"]["text"].as_str().map(str::to_owned);
+        }
         for k in KEYS {
             *usage.get_mut(k).expect("seeded") += ev["usage"][k].as_u64().unwrap_or(0);
         }
     }
-    (thread, usage)
+    let nonempty = last_agent_msg
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    (thread, usage, nonempty)
+}
+
+fn ledger_lines(scratch: &Path) -> Result<usize, String> {
+    let path = scratch.join("braind-home/hooks/counters.jsonl");
+    match fs::read_to_string(&path) {
+        Ok(t) => Ok(t.lines().filter(|l| !l.trim().is_empty()).count()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
 }
 
 // ------------------------------------------------------------ the arm
@@ -420,6 +449,8 @@ struct Row {
     check_tail: String,
     usage: BTreeMap<&'static str, u64>,
     delivery: &'static str,
+    stop_blocks: usize,
+    last_agent_message_nonempty: bool,
 }
 
 fn run_task(plan: &Plan, args: &Args, task: &'static Task) -> Result<Row, String> {
@@ -453,6 +484,9 @@ fn run_task(plan: &Plan, args: &Args, task: &'static Task) -> Result<Row, String
     if args.bypass_hook_trust {
         cmd.arg("--dangerously-bypass-hook-trust");
     }
+    if args.stop_hook {
+        cmd.env("BRAIND_HOME", plan.scratch.join("braind-home"));
+    }
     cmd.arg(&prompt)
         .env("HOME", plan.scratch.join("home"))
         .env("CODEX_HOME", &plan.codex_home)
@@ -463,7 +497,7 @@ fn run_task(plan: &Plan, args: &Args, task: &'static Task) -> Result<Row, String
     let t0 = Instant::now();
     let codex_exit = run_child(&mut cmd, Duration::from_secs(args.task_timeout))?;
     let seconds = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
-    let (thread_id, usage) = parse_events(&String::from_utf8_lossy(
+    let (thread_id, usage, last_agent_message_nonempty) = parse_events(&String::from_utf8_lossy(
         &fs::read(&events).map_err(|e| e.to_string())?,
     ));
 
@@ -478,7 +512,10 @@ fn run_task(plan: &Plan, args: &Args, task: &'static Task) -> Result<Row, String
     .ok();
     // The count needs only a readable single rollout; ownership is separate.
     let counted = rollout::unique_plain(&plan.codex_home, thread_id.as_deref()).ok();
-    let n = counted.map_or(0, |p| hookstage::delivery_count(&p, &plan.braind.pointer));
+    let n = counted
+        .as_deref()
+        .map_or(0, |p| hookstage::delivery_count(p, &plan.braind.pointer));
+    let stop_blocks = counted.as_deref().map_or(0, hookstage::stop_block_count);
     Ok(Row {
         task,
         meta,
@@ -490,6 +527,8 @@ fn run_task(plan: &Plan, args: &Args, task: &'static Task) -> Result<Row, String
         check_tail,
         usage,
         delivery: hookstage::delivery_status(args.hook_stage, n),
+        stop_blocks,
+        last_agent_message_nonempty,
     })
 }
 
@@ -523,9 +562,21 @@ fn run_check(plan: &Plan, task_dir: &Path, repo: &Path, run_dir: &Path) -> (Opti
 
 /// Returns true when the arm is valid (`arm_status == ok`).
 pub fn run(args: &Args) -> Result<bool, String> {
-    let plan = validate(args)?;
+    let mut plan = validate(args)?;
     let started = chrono::Utc::now();
     claim(&plan.scratch, &started.to_rfc3339())?;
+    if args.stop_hook {
+        let marker_dir = plan.scratch.join(".braind");
+        fs::create_dir_all(&marker_dir).map_err(|e| format!("create marker dir: {e}"))?;
+        fs::write(
+            marker_dir.join("brain.toml"),
+            "brain = \"codex-matched-scratch\"\n",
+        )
+        .map_err(|e| format!("write scratch marker: {e}"))?;
+        fs::create_dir_all(plan.scratch.join("braind-home"))
+            .map_err(|e| format!("create scratch BRAIND_HOME: {e}"))?;
+        plan.layer = layer(&plan.codex_home, &plan.scratch)?;
+    }
     let version = Command::new(&plan.codex_bin)
         .arg("--version")
         .env("HOME", plan.scratch.join("home"))
@@ -600,6 +651,8 @@ pub fn run(args: &Args) -> Result<bool, String> {
             "usage": r.usage,
             "probe_eligible": probe_row.map(|p| p.eligible),
             "hook_delivery": r.delivery,
+            "stop_blocks": r.stop_blocks,
+            "last_agent_message_nonempty": r.last_agent_message_nonempty,
         }));
     }
     for t in TASKS.iter().skip(rows.len()) {
@@ -610,12 +663,22 @@ pub fn run(args: &Args) -> Result<bool, String> {
     } else {
         "insufficient-sample"
     };
+    let stop_ledger_lines = if args.stop_hook {
+        ledger_lines(&plan.scratch)?
+    } else {
+        0
+    };
     let arm_status = if drift {
         "invalid-layer-drift"
+    } else if let Some(s) = rows.iter().find_map(|r| {
+        hookstage::arm_status_for(r.delivery)
+            .or_else(|| (r.stop_blocks > 0).then_some("invalid-unexpected-stop"))
+    }) {
+        s
+    } else if stop_ledger_lines > 0 {
+        "invalid-unexpected-stop"
     } else {
-        rows.iter()
-            .find_map(|r| hookstage::arm_status_for(r.delivery))
-            .unwrap_or("ok")
+        "ok"
     };
 
     let results = json!({
@@ -633,7 +696,11 @@ pub fn run(args: &Args) -> Result<bool, String> {
             "sha256": plan.braind.sha256,
             "pointer_sha256": sha256_hex(plan.braind.pointer.as_bytes()),
         },
-        "hook_stage": plan.braind.command.as_ref().map(|c| json!({ "braind_command": c })),
+        "hook_stage": plan.braind.command.as_ref().map(|c| json!({
+            "braind_command": c,
+            "stop_command": plan.braind.stop_command,
+        })),
+        "stop_ledger_lines": stop_ledger_lines,
         "bypass_hook_trust": args.bypass_hook_trust,
         "launch_settings": {
             "approval_policy": plan.settings.0, "sandbox_mode": plan.settings.1,

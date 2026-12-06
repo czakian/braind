@@ -1,5 +1,5 @@
-//! `braind install codex`: stage-1 skills/agent + stage-2 SessionStart hook,
-//! recorded write-ahead in `hook-ops` (`hook_ops`) via `ops.rs`.
+//! `braind install codex`: stage-1 skills/agent + stage-2 SessionStart +
+//! stage-3 Stop hook, recorded write-ahead in `hook-ops` (`hook_ops`) via `ops.rs`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -15,11 +15,10 @@ use super::{hooks, ops};
 pub(super) const MANIFEST: &str = ".braind-codex-manifest.json";
 pub(super) const LOCK: &str = ".braind-install.lock";
 pub(super) const BACKUP_SUFFIX: &str = ".bak-braind";
-pub(super) const UNINSTALL_ORDER: [u8; 2] = [2, 1];
 
 const USAGE: &str = "\
-usage: braind install codex [--hooks] [--dry-run] [--force] [--ops-brain <B>] [--unrecorded]
-       braind install codex --uninstall [--stage 1|2] [--dry-run] [--offline] [--ops-brain <B>] [--unrecorded]
+usage: braind install codex [--hooks] [--stop-hook] [--dry-run] [--force] [--ops-brain <B>] [--unrecorded]
+       braind install codex --uninstall [--stage 1|2|3] [--dry-run] [--offline] [--ops-brain <B>] [--unrecorded]
        braind install codex --revert <op> [--ops-brain <B>]
        braind install codex --abandon <op> [--ops-brain <B>]";
 
@@ -49,6 +48,7 @@ pub(super) struct Manifest {
 #[derive(Default)]
 pub(super) struct Opts {
     pub hooks: bool,
+    pub stop_hook: bool,
     pub dry_run: bool,
     pub force: bool,
     pub uninstall: bool,
@@ -74,6 +74,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--hooks" => o.hooks = true,
+            "--stop-hook" => {
+                o.stop_hook = true;
+                o.hooks = true;
+            }
             "--dry-run" => o.dry_run = true,
             "--force" => o.force = true,
             "--uninstall" => o.uninstall = true,
@@ -83,7 +87,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 o.stage = Some(match it.next().map(String::as_str) {
                     Some("1") => 1,
                     Some("2") => 2,
-                    _ => return Err(format!("--stage takes 1 or 2\n{USAGE}")),
+                    Some("3") => 3,
+                    _ => return Err(format!("--stage takes 1, 2 or 3\n{USAGE}")),
                 })
             }
             "--exe" => o.exe = Some(PathBuf::from(next_val("--exe", &mut it)?)),
@@ -101,8 +106,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         }
     };
     reject(
-        o.uninstall && o.hooks,
-        "--uninstall does not take --hooks (use --stage)",
+        o.uninstall && (o.hooks || o.stop_hook),
+        "--uninstall does not take --hooks or --stop-hook (use --stage)",
     )?;
     reject(
         o.stage.is_some() && !o.uninstall,
@@ -132,6 +137,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         (o.revert.is_some() || o.abandon.is_some())
             && (o.uninstall
                 || o.hooks
+                || o.stop_hook
                 || o.force
                 || o.stage.is_some()
                 || o.offline
@@ -181,29 +187,29 @@ fn run_unrecorded(home: &Path, o: &Opts) -> Result<(), String> {
         return Ok(());
     }
     let _lock = (!o.dry_run).then(|| lock(home)).transpose()?;
-    let mut hooks_plan = if stage_selected(o, 2) {
-        let m = hooks::hook_command(o.exe.as_deref())?;
+    let events = selected_hook_events(o);
+    let hooks_plan = if !events.is_empty() {
         Some(if o.uninstall {
-            hooks::plan_uninstall(home, &m)?
+            hooks::plan_uninstall_events(home, &events, o.exe.as_deref())?
         } else {
-            hooks::plan_install(home, &m)?
+            hooks::plan_install_events(home, &events, o.exe.as_deref())?
         })
     } else {
         None
     };
-    let order: &[u8] = if o.uninstall {
-        &UNINSTALL_ORDER
+    if o.uninstall {
+        if let Some(hp) = hooks_plan {
+            hp.apply(o.dry_run)?;
+        }
+        if stage_selected(o, 1) {
+            apply_s1_uninstall(home, o.dry_run)?;
+        }
     } else {
-        &[1, 2]
-    };
-    for &st in order.iter().filter(|s| stage_selected(o, **s)) {
-        match (st, o.uninstall) {
-            (1, false) => apply_s1_install(home, o)?,
-            (1, true) => apply_s1_uninstall(home, o.dry_run)?,
-            _ => hooks_plan
-                .take()
-                .expect("stage 2 planned")
-                .apply(o.dry_run)?,
+        if stage_selected(o, 1) {
+            apply_s1_install(home, o)?;
+        }
+        if let Some(hp) = hooks_plan {
+            hp.apply(o.dry_run)?;
         }
     }
     if o.hooks && !o.dry_run {
@@ -212,11 +218,32 @@ fn run_unrecorded(home: &Path, o: &Opts) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn selected_hook_events(o: &Opts) -> Vec<hooks::HookEvent> {
+    let (s2, s3) = (stage_selected(o, 2), stage_selected(o, 3));
+    let raw = if o.uninstall {
+        [
+            s3.then_some(hooks::HookEvent::Stop),
+            s2.then_some(hooks::HookEvent::SessionStart),
+        ]
+    } else {
+        [
+            s2.then_some(hooks::HookEvent::SessionStart),
+            s3.then_some(hooks::HookEvent::Stop),
+        ]
+    };
+    raw.into_iter().flatten().collect()
+}
+
 pub(super) fn stage_selected(o: &Opts, stage: u8) -> bool {
     if o.uninstall {
         o.stage.is_none_or(|s| s == stage)
     } else {
-        stage == 1 || o.hooks
+        match stage {
+            1 => true,
+            2 => o.hooks,
+            3 => o.stop_hook,
+            _ => false,
+        }
     }
 }
 

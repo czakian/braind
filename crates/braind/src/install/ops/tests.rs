@@ -139,12 +139,18 @@ fn hook_ops_schema_is_valid_and_has_all_contract_fields() {
 #[test]
 fn owned_slice_excludes_foreign_groups_and_detects_owned_edits() {
     let m = "/opt/braind hook session-start --harness codex";
-    let managed: HashSet<String> = [m.to_string()].into_iter().collect();
+    let m_stop = "/opt/braind hook stop --harness codex";
+    let managed = hooks::ManagedSets::from_vecs(&[m.to_string()], &[m_stop.to_string()]);
     let base = json!({
         "hooks": {
             "SessionStart": [
                 {"hooks": [{"type": "command", "command": m}]},
-                {"hooks": [{"type": "command", "command": "SENTINEL_FOREIGN"}]}
+                {"hooks": [{"type": "command", "command": "SENTINEL_FOREIGN"}]},
+                {"hooks": [{"type": "command", "command": m_stop}]}
+            ],
+            "Stop": [
+                {"hooks": [{"type": "command", "command": m}]},
+                {"hooks": [{"type": "command", "command": m_stop}]}
             ]
         }
     });
@@ -152,7 +158,12 @@ fn owned_slice_excludes_foreign_groups_and_detects_owned_edits() {
         "hooks": {
             "SessionStart": [
                 {"hooks": [{"type": "command", "command": m}]},
-                {"hooks": [{"type": "command", "command": "OTHER_FOREIGN"}]}
+                {"hooks": [{"type": "command", "command": "OTHER_FOREIGN"}]},
+                {"hooks": [{"type": "command", "command": m_stop}]}
+            ],
+            "Stop": [
+                {"hooks": [{"type": "command", "command": m}]},
+                {"hooks": [{"type": "command", "command": m_stop}]}
             ]
         }
     });
@@ -160,7 +171,12 @@ fn owned_slice_excludes_foreign_groups_and_detects_owned_edits() {
         "hooks": {
             "SessionStart": [
                 {"hooks": [{"type": "command", "command": m, "timeout": 42}]},
-                {"hooks": [{"type": "command", "command": "SENTINEL_FOREIGN"}]}
+                {"hooks": [{"type": "command", "command": "SENTINEL_FOREIGN"}]},
+                {"hooks": [{"type": "command", "command": m_stop}]}
+            ],
+            "Stop": [
+                {"hooks": [{"type": "command", "command": m}]},
+                {"hooks": [{"type": "command", "command": m_stop}]}
             ]
         }
     });
@@ -171,6 +187,10 @@ fn owned_slice_excludes_foreign_groups_and_detects_owned_edits() {
     )
     .unwrap();
     let s3 = hooks::observe_slice(Some(edited_owned.to_string().as_bytes()), &managed).unwrap();
+    // Event scope: only (SessionStart, 0) and (Stop, 1) are owned; cross-event entries excluded.
+    assert_eq!(s1.len(), 2);
+    assert_eq!((s1[0].event.as_str(), s1[0].g), ("SessionStart", 0));
+    assert_eq!((s1[1].event.as_str(), s1[1].g), ("Stop", 1));
     assert_eq!(hooks::slice_digest(&s1), hooks::slice_digest(&s2));
     assert_ne!(hooks::slice_digest(&s1), hooks::slice_digest(&s3));
     assert!(!serde_json::to_string(&s1)

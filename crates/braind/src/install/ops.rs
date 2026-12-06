@@ -1,7 +1,7 @@
 //! Convergent braind-recorded hook-config operations (contract
 //! plan/braind-hooks:01M8ZWZWS63X749WW7GEJHMKR8 rev 10).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -14,10 +14,10 @@ use serde_json::{json, Value};
 use super::codex::{
     self, backup_once, io_err, load_manifest, payload_by_sha, plan_stage1_install,
     plan_stage1_uninstall, read, refused_err, remove_stage1_file, render_manifest, save_manifest,
-    sha, stage_selected, write_atomic, Manifest, Opts, Stage1Act, Stage1Plan, BACKUP_SUFFIX, LOCK,
-    MANIFEST, UNINSTALL_ORDER,
+    selected_hook_events, sha, stage_selected, write_atomic, Manifest, Opts, Stage1Act, Stage1Plan,
+    BACKUP_SUFFIX, LOCK, MANIFEST,
 };
-use super::hooks::{self, OwnedEntry, Planned, PlannedOwned};
+use super::hooks::{self, HookEvent, ManagedSets, OwnedEntry, Planned, PlannedOwned};
 use crate::client::McpClient;
 use crate::config::Config;
 
@@ -244,6 +244,8 @@ struct InverseData {
     hooks_entries: Vec<OwnedEntry>,
     hooks_whole_file: Option<String>,
     managed_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stop_managed_commands: Vec<String>,
     force: bool,
     exe: Option<String>,
 }
@@ -337,8 +339,32 @@ impl OpRow {
         })
     }
 
-    fn managed_set(&self) -> HashSet<String> {
-        self.inverse.managed_commands.iter().cloned().collect()
+    fn managed_sets(&self) -> ManagedSets {
+        ManagedSets::from_vecs(
+            &self.inverse.managed_commands,
+            &self.inverse.stop_managed_commands,
+        )
+    }
+
+    fn hook_events(&self) -> Vec<HookEvent> {
+        let mut has2 = false;
+        let mut has3 = false;
+        for tok in self.stage.as_deref().unwrap_or("").split(',') {
+            has2 |= tok == "2";
+            has3 |= tok == "3";
+        }
+        let raw = if self.op == "uninstall" {
+            [
+                has3.then_some(HookEvent::Stop),
+                has2.then_some(HookEvent::SessionStart),
+            ]
+        } else {
+            [
+                has2.then_some(HookEvent::SessionStart),
+                has3.then_some(HookEvent::Stop),
+            ]
+        };
+        raw.into_iter().flatten().collect()
     }
 }
 
@@ -567,7 +593,7 @@ pub async fn ops_init(args: &[String]) -> Result<(), String> {
 
 // ── Observation, trust_seen, classification ─────────────────────────────────
 
-fn observe_part(home: &Path, part: &str, managed: &HashSet<String>) -> Result<String, String> {
+fn observe_part(home: &Path, part: &str, managed: &ManagedSets) -> Result<String, String> {
     if part == "hooks.json" {
         Ok(hooks::slice_digest(&hooks::observe_slice(
             read(&home.join("hooks.json"))?.as_deref(),
@@ -618,7 +644,7 @@ fn classify(
     part: &str,
     pd: &PartDigest,
 ) -> Result<(PartState, String), String> {
-    let obs = observe_part(home, part, &row.managed_set())?;
+    let obs = observe_part(home, part, &row.managed_sets())?;
     let st = if obs == pd.planned {
         PartState::AtPlanned
     } else if obs == pd.pre {
@@ -685,7 +711,7 @@ fn slots_of_hooks(home: &Path, row: &OpRow) -> Vec<(String, usize, usize)> {
         .map(|e| (e.event.clone(), e.g, e.h))
         .collect();
     if let Ok(Some(bytes)) = read(&home.join("hooks.json")) {
-        for e in hooks::observe_slice(Some(&bytes), &row.managed_set()).unwrap_or_default() {
+        for e in hooks::observe_slice(Some(&bytes), &row.managed_sets()).unwrap_or_default() {
             set.push((e.event, e.g, e.h));
         }
     }
@@ -717,19 +743,23 @@ struct BuiltPlan {
 }
 
 fn build_install_or_uninstall(home: &Path, o: &Opts, args: &[String]) -> Result<BuiltPlan, String> {
-    let (sel1, sel2) = (stage_selected(o, 1), stage_selected(o, 2));
+    let (sel1, sel2, sel3) = (
+        stage_selected(o, 1),
+        stage_selected(o, 2),
+        stage_selected(o, 3),
+    );
+    let events = selected_hook_events(o);
     let state_path = home.join(hooks::STATE);
-    if sel2 {
+    if !events.is_empty() {
         if let Some(b) = read(&state_path)? {
             check_state_journalable(&state_path, &b)?;
         }
     }
-    let s2 = if sel2 {
-        let m = hooks::hook_command(o.exe.as_deref())?;
+    let s2 = if !events.is_empty() {
         Some(if o.uninstall {
-            hooks::plan_uninstall(home, &m)?
+            hooks::plan_uninstall_events(home, &events, o.exe.as_deref())?
         } else {
-            hooks::plan_install(home, &m)?
+            hooks::plan_install_events(home, &events, o.exe.as_deref())?
         })
     } else {
         None
@@ -759,10 +789,18 @@ fn build_install_or_uninstall(home: &Path, o: &Opts, args: &[String]) -> Result<
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
 
     if let Some(hp) = &s2 {
-        stages.push("2");
-        let managed_vec = hooks::managed_commands(home, &hooks::hook_command(o.exe.as_deref())?)?;
-        let managed: HashSet<String> = managed_vec.iter().cloned().collect();
-        inverse.managed_commands = managed_vec;
+        if sel2 {
+            stages.push("2");
+            inverse.managed_commands =
+                hooks::managed_commands_for(home, HookEvent::SessionStart, o.exe.as_deref())?;
+        }
+        if sel3 {
+            stages.push("3");
+            inverse.stop_managed_commands =
+                hooks::managed_commands_for(home, HookEvent::Stop, o.exe.as_deref())?;
+        }
+        let managed =
+            ManagedSets::from_vecs(&inverse.managed_commands, &inverse.stop_managed_commands);
         let pre_hooks = read(hp.target())?;
         let pre_entries = hooks::observe_slice(pre_hooks.as_deref(), &managed)?;
         trust_slots.extend(pre_entries.iter().map(|e| (e.event.clone(), e.g, e.h)));
@@ -831,16 +869,12 @@ fn build_install_or_uninstall(home: &Path, o: &Opts, args: &[String]) -> Result<
         }
     }
 
-    for &st in if o.uninstall {
-        &UNINSTALL_ORDER[..]
+    if o.uninstall {
+        forward.write_order.append(&mut s2_order);
+        forward.write_order.append(&mut s1_order);
     } else {
-        &[1, 2][..]
-    } {
-        if st == 1 {
-            forward.write_order.append(&mut s1_order);
-        } else if st == 2 {
-            forward.write_order.append(&mut s2_order);
-        }
+        forward.write_order.append(&mut s1_order);
+        forward.write_order.append(&mut s2_order);
     }
     stages.sort();
     trust_slots.sort();
@@ -884,7 +918,9 @@ async fn execute_parts(
         p1.msgs.iter().for_each(|m| println!("{m}"));
     }
     if let Some(p2) = &pre_s2 {
-        p2.msgs().iter().for_each(|m| println!("stage 2: {m}"));
+        p2.msgs()
+            .iter()
+            .for_each(|(st, m)| println!("stage {st}: {m}"));
     }
 
     let mut states = BTreeMap::new();
@@ -905,7 +941,7 @@ async fn execute_parts(
     let mut live_manifest = load_manifest(home).unwrap_or_default();
     let (mut stage1_touched, mut manifest_written, mut hooks_changed) = (false, false, false);
     let write_order = row.forward.write_order.clone();
-    let managed = row.managed_set();
+    let managed = row.managed_sets();
     let orig_for_revert = if row.op == "revert" && pre_revert_hooks.is_none() {
         match (client, row.reverts.as_deref()) {
             (Some(c), Some(rid)) => Some(c.get(rid).await?),
@@ -1011,7 +1047,7 @@ fn resolve_hooks_action(
     home: &Path,
     row: &mut OpRow,
     pd: &PartDigest,
-    managed: &HashSet<String>,
+    managed: &ManagedSets,
     pre_s2: Option<hooks::Plan>,
     pre_revert: Option<PlannedOwned>,
     orig: Option<&OpRow>,
@@ -1031,11 +1067,7 @@ fn resolve_hooks_action(
     }
     if row.op == "revert" {
         let orig = orig.ok_or("cannot re-plan revert hooks.json without original row")?;
-        let mset: HashSet<String> = managed
-            .iter()
-            .chain(&orig.inverse.managed_commands)
-            .cloned()
-            .collect();
+        let mset = managed.union(&orig.managed_sets());
         let act = hooks::plan_revert_hooks(
             home,
             orig.inverse.hooks_file_existed,
@@ -1046,11 +1078,12 @@ fn resolve_hooks_action(
         check_slice(&act, &target, managed, &pd.planned)?;
         return Ok((act, cur_exists));
     }
-    let m = hooks::hook_command(row.inverse.exe.as_deref().map(Path::new))?;
+    let events = row.hook_events();
+    let exe = row.inverse.exe.as_deref().map(Path::new);
     let hp = if row.op == "uninstall" {
-        hooks::plan_uninstall(home, &m)?
+        hooks::plan_uninstall_events(home, &events, exe)?
     } else {
-        hooks::plan_install(home, &m)?
+        hooks::plan_install_events(home, &events, exe)?
     };
     let act = to_owned(hp.planned_file());
     check_slice(&act, &target, managed, &pd.planned)?;
@@ -1066,7 +1099,7 @@ fn resolve_hooks_action(
 fn planned_slice_digest(
     act: &PlannedOwned,
     target: &Path,
-    managed: &HashSet<String>,
+    managed: &ManagedSets,
 ) -> Result<String, String> {
     match act {
         PlannedOwned::Write(t) => Ok(hooks::slice_digest(&hooks::observe_slice(
@@ -1084,7 +1117,7 @@ fn planned_slice_digest(
 fn check_slice(
     act: &PlannedOwned,
     target: &Path,
-    managed: &HashSet<String>,
+    managed: &ManagedSets,
     want: &str,
 ) -> Result<(), String> {
     let got = planned_slice_digest(act, target, managed)?;
@@ -1127,6 +1160,20 @@ pub(super) async fn run_recorded(home: &Path, o: &Opts, args: &[String]) -> Resu
     }
     let built = build_install_or_uninstall(home, o, args)?;
     let mut row = built.row;
+    if row.parts.is_empty() {
+        if let Some(p1) = &built.s1 {
+            p1.msgs.iter().for_each(|m| println!("{m}"));
+        }
+        if let Some(p2) = &built.s2 {
+            p2.msgs()
+                .iter()
+                .for_each(|(st, m)| println!("stage {st}: {m}"));
+        }
+        if o.hooks && !o.uninstall {
+            hooks::trust_step(home);
+        }
+        return Ok(());
+    }
     client.put(&row).await?;
     execute_parts(
         home,
@@ -1254,7 +1301,7 @@ pub(super) async fn run_revert(
         return Err(format!("cannot revert abandoned operation {op_id}"));
     }
 
-    let orig_managed = orig.managed_set();
+    let orig_managed = orig.managed_sets();
     let mut obs_map = BTreeMap::new();
     let mut all_at_pre = true;
     for (part, pd) in &orig.parts {
@@ -1287,6 +1334,7 @@ pub(super) async fn run_revert(
     let mut forward = ForwardData::default();
     let mut inverse = InverseData {
         managed_commands: orig.inverse.managed_commands.clone(),
+        stop_managed_commands: orig.inverse.stop_managed_commands.clone(),
         ..Default::default()
     };
     let mut revert_hooks_plan = None;
@@ -1417,7 +1465,7 @@ fn print_revert_footer(home: &Path, row: &OpRow, hooks_changed: bool) {
         && read(&home.join("hooks.json"))
             .ok()
             .flatten()
-            .and_then(|b| hooks::observe_slice(Some(&b), &row.managed_set()).ok())
+            .and_then(|b| hooks::observe_slice(Some(&b), &row.managed_sets()).ok())
             .is_some_and(|s| !s.is_empty())
     {
         hooks::trust_step(home);

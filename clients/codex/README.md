@@ -63,12 +63,14 @@ Stages match the item-21 regression protocol exactly; never bundle
 stages, and a regression revert is one command per stage.
 
 ```sh
-clients/codex/install.sh                    # stage 1: nine skills + braind-agent agent
-clients/codex/install.sh --hooks            # stage 2: + SessionStart in $CODEX_HOME/hooks.json
-clients/codex/install.sh --hooks --stop-hook  # stage 3: REFUSED today (item 31 floor; no Stop ships)
-clients/codex/install.sh --uninstall --stage 2   # revert stage 2 only
-clients/codex/install.sh --uninstall --stage 1   # revert stage 1 only
-clients/codex/install.sh --uninstall             # revert everything managed
+braind install codex                             # stage 1: nine skills + braind-agent agent
+braind install codex --hooks                     # stage 2: + SessionStart in $CODEX_HOME/hooks.json
+braind install codex --stop-hook                 # stage 3: + Stop in $CODEX_HOME/hooks.json (implies --hooks)
+braind install codex --uninstall --stage 3       # uninstall stage 3 (Stop) only
+braind install codex --uninstall --stage 2       # uninstall stage 2 (SessionStart) only
+braind install codex --uninstall --stage 1       # uninstall stage 1 (skills + agent) only
+braind install codex --uninstall                 # full uninstall: stages 3, 2, 1 as one recorded op
+braind install codex --revert <op>               # revert a recorded op by id
 ```
 
 Target is `$CODEX_HOME` (default `~/.codex`; set-but-empty is

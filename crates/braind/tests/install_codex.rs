@@ -477,6 +477,17 @@ fn m_for(exe: &str) -> String {
     format!("{} hook session-start --harness codex", quote(exe))
 }
 
+/// M_stop for a given executable path, as the contract defines it.
+fn m_stop_for(exe: &str) -> String {
+    format!("{} hook stop --harness codex", quote(exe))
+}
+
+/// M_stop for the binary under test (canonical path).
+fn m_stop() -> String {
+    let exe = fs::canonicalize(env!("CARGO_BIN_EXE_braind")).unwrap();
+    m_stop_for(exe.to_str().unwrap())
+}
+
 /// M for the binary under test (canonical path).
 fn m() -> String {
     let exe = fs::canonicalize(env!("CARGO_BIN_EXE_braind")).unwrap();
@@ -1226,7 +1237,7 @@ mod recorded {
 
     const TOKEN: &str = "recorded-test-token";
 
-    struct TestDaemon {
+    pub(super) struct TestDaemon {
         _dir: tempfile::TempDir,
         braind_home: PathBuf,
         state: Arc<AppState>,
@@ -1247,7 +1258,7 @@ mod recorded {
     }
 
     impl TestDaemon {
-        fn start() -> Self {
+        pub(super) fn start() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let braind_home = dir.path().to_path_buf();
             let mut config = Config::default();
@@ -1352,7 +1363,7 @@ mod recorded {
             c
         }
 
-        fn ops_init(&self, fake_home: &Path, extra: &[&str]) -> Output {
+        pub(super) fn ops_init(&self, fake_home: &Path, extra: &[&str]) -> Output {
             let mut c = Command::new(env!("CARGO_BIN_EXE_braind"));
             c.env("HOME", fake_home)
                 .env("BRAIND_HOME", &self.braind_home)
@@ -1361,7 +1372,7 @@ mod recorded {
             c.output().unwrap()
         }
 
-        fn codex(&self, codex_home: &Path, fake_home: &Path, args: &[&str]) -> Output {
+        pub(super) fn codex(&self, codex_home: &Path, fake_home: &Path, args: &[&str]) -> Output {
             self.cmd(codex_home, fake_home)
                 .args(["install", "codex"])
                 .args(args)
@@ -1369,7 +1380,7 @@ mod recorded {
                 .unwrap()
         }
 
-        fn codex_fault(
+        pub(super) fn codex_fault(
             &self,
             codex_home: &Path,
             fake_home: &Path,
@@ -1384,7 +1395,7 @@ mod recorded {
                 .unwrap()
         }
 
-        fn rows(&self, brain: &str) -> Vec<(String, Value)> {
+        pub(super) fn rows(&self, brain: &str) -> Vec<(String, Value)> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1414,7 +1425,7 @@ mod recorded {
         }
     }
 
-    fn owned_tree_hash(dir: &Path) -> Option<String> {
+    pub(super) fn owned_tree_hash(dir: &Path) -> Option<String> {
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             for e in fs::read_dir(dir).unwrap() {
                 let p = e.unwrap().path();
@@ -1443,7 +1454,7 @@ mod recorded {
         Some(format!("{:x}", h.finalize()))
     }
 
-    fn cfg_bytes(home: &Path) -> Option<Vec<u8>> {
+    pub(super) fn cfg_bytes(home: &Path) -> Option<Vec<u8>> {
         fs::read(home.join("config.toml")).ok()
     }
 
@@ -1465,7 +1476,7 @@ mod recorded {
         .unwrap();
     }
 
-    fn seed_state_b(home: &Path) {
+    pub(super) fn seed_state_b(home: &Path) {
         fs::create_dir_all(home).unwrap();
         fs::write(home.join("config.toml"), "model = \"gpt-5\"\n").unwrap();
     }
@@ -2586,6 +2597,949 @@ mod recorded {
         let rev = d.codex(&h, &fh, &["--revert", &op2]);
         assert!(!rev.status.success(), "revert of abandoned op must refuse");
         assert_eq!(tree_hash(&h), before_ab2);
+        assert_eq!(cfg_bytes(&h), orig_cfg);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: `braind install codex --stop-hook`, `--uninstall --stage 3`, and
+// full bare `--uninstall` (stages 3, 2, 1 as one convergent recorded op).
+// Contracts: 01M900EEEANZD7NEJG92RK5C30 rev 5, 01M8ZTGS8BNSVKGFXT50WRKDDB rev 3,
+// 01M8ZTH4TFBPZ2S3RCKP1R6CEE rev 5, 01M8ZWZWS63X749WW7GEJHMKR8 rev 10.
+// ---------------------------------------------------------------------------
+mod stage3 {
+    use super::recorded::{cfg_bytes, seed_state_b, TestDaemon};
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    use serde_json::json;
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn tree_hash_without_cfg_and_lock(dir: &Path) -> Option<String> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for e in fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if matches!(
+                    p.file_name().and_then(|n| n.to_str()),
+                    Some(".braind-install.lock" | "config.toml")
+                ) {
+                    continue;
+                }
+                out.push(p.clone());
+                if p.is_dir() {
+                    walk(&p, out);
+                }
+            }
+        }
+        if !dir.exists() {
+            return None;
+        }
+        let mut paths = Vec::new();
+        walk(dir, &mut paths);
+        paths.sort();
+        let mut h = Sha256::new();
+        for p in paths {
+            h.update(p.strip_prefix(dir).unwrap().to_string_lossy().as_bytes());
+            if p.is_file() {
+                h.update(fs::read(&p).unwrap());
+            }
+        }
+        Some(format!("{:x}", h.finalize()))
+    }
+
+    fn stop_commands(v: &Value) -> Vec<String> {
+        v["hooks"]["Stop"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|g| g["hooks"].as_array().into_iter().flatten())
+            .filter_map(|h| h["command"].as_str().map(String::from))
+            .collect()
+    }
+
+    fn target_rows(d: &TestDaemon, h: &Path) -> Vec<(String, Value)> {
+        let canon = fs::canonicalize(h)
+            .unwrap_or_else(|_| h.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        d.rows("hook-ops")
+            .into_iter()
+            .filter(|(_, b)| b["target"] == canon)
+            .collect()
+    }
+
+    // 1. Install on a stage-2 home appends one owned Stop group last;
+    //    SessionStart untouched; rerun no-op.
+    #[test]
+    fn test_01_install_on_stage2_home_appends_stop_and_rerun_is_noop() {
+        let d = TestDaemon::start();
+        let s = Scratch::new();
+        let h = s.home();
+        let fh = s.root.join("fh");
+        ok(&d.ops_init(&fh, &[]));
+        seed_state_b(&h);
+        let orig_cfg = cfg_bytes(&h);
+
+        ok(&d.codex(&h, &fh, &["--hooks"]));
+        let ss_before = read_json(&h.join("hooks.json"))["hooks"]["SessionStart"].clone();
+
+        let out = d.codex(&h, &fh, &["--stop-hook"]);
+        ok(&out);
+        assert!(text(&out).contains("/hooks"), "prints /hooks trust step");
+        let hv = read_json(&h.join("hooks.json"));
+        assert_eq!(
+            hv["hooks"]["SessionStart"], ss_before,
+            "SessionStart untouched"
+        );
+        assert_eq!(
+            hv["hooks"]["Stop"],
+            json!([{"hooks": [{"type": "command", "command": m_stop()}]}]),
+            "one owned Stop group appended last"
+        );
+        let st = read_json(&h.join(STATE));
+        assert_eq!(st["version"], 3);
+        assert_eq!(st["created_hooks_json"], true);
+        assert_eq!(st["commands"], json!([m()]));
+        assert_eq!(st["stop_commands"], json!([m_stop()]));
+        assert_eq!(
+            st["installed_sha256"],
+            sha(&fs::read(h.join("hooks.json")).unwrap())
+        );
+        assert_eq!(cfg_bytes(&h), orig_cfg);
+
+        // Rerun is a no-op (tree unchanged, no new row).
+        let before_rerun = tree_hash(&h);
+        let rows_before = target_rows(&d, &h).len();
+        ok(&d.codex(&h, &fh, &["--stop-hook"]));
+        assert_eq!(
+            tree_hash(&h),
+            before_rerun,
+            "rerun no-op leaves tree unchanged"
+        );
+        assert_eq!(
+            target_rows(&d, &h).len(),
+            rows_before,
+            "rerun no-op records no new row"
+        );
+        assert_eq!(cfg_bytes(&h), orig_cfg);
+    }
+
+    // 2. A foreign Stop group before/after ours keeps value and order;
+    //    --uninstall --stage 3 removes only ours (`{"hooks":[]}` if not last); stage 2 stays.
+    #[test]
+    fn test_02_foreign_stop_groups_preserve_order_and_stage3_uninstall_keeps_stage2() {
+        let d = TestDaemon::start();
+        let fh_init = Scratch::new();
+        ok(&d.ops_init(&fh_init.root.join("fh"), &[]));
+
+        // 2a: Foreign Stop BEFORE ours -> ours is last -> popped on uninstall.
+        let s1 = Scratch::new();
+        let h1 = s1.home();
+        let fh1 = s1.root.join("fh");
+        seed_state_b(&h1);
+        let orig_cfg1 = cfg_bytes(&h1);
+        let foreign_raw = r#"{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "timeout": 7,
+            "command": "/tools/stop-before.sh",
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}
+"#;
+        fs::write(h1.join("hooks.json"), foreign_raw).unwrap();
+        ok(&d.codex(&h1, &fh1, &["--hooks"]));
+        ok(&d.codex(&h1, &fh1, &["--stop-hook"]));
+
+        let raw_after = fs::read_to_string(h1.join("hooks.json")).unwrap();
+        let t_pos = raw_after.find("\"timeout\": 7").unwrap();
+        let c_pos = raw_after.find("/tools/stop-before.sh").unwrap();
+        assert!(
+            t_pos < c_pos,
+            "foreign Stop field order preserved: {raw_after}"
+        );
+        let hv = read_json(&h1.join("hooks.json"));
+        assert_eq!(stop_commands(&hv), ["/tools/stop-before.sh", &m_stop()]);
+
+        ok(&d.codex(&h1, &fh1, &["--uninstall", "--stage", "3"]));
+        let hv = read_json(&h1.join("hooks.json"));
+        assert_eq!(stop_commands(&hv), ["/tools/stop-before.sh"]);
+        assert_eq!(hv["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert_eq!(session_start_commands(&hv), [m()], "stage 2 stays");
+        let st = read_json(&h1.join(STATE));
+        assert_eq!(st["commands"], json!([m()]));
+        assert!(st.get("stop_commands").is_none());
+        assert_eq!(cfg_bytes(&h1), orig_cfg1);
+
+        // 2b: Foreign Stop BEFORE AND AFTER ours -> ours is NOT last -> replaced with `{"hooks":[]}`.
+        let s2 = Scratch::new();
+        let h2 = s2.home();
+        let fh2 = s2.root.join("fh");
+        seed_state_b(&h2);
+        let orig_cfg2 = cfg_bytes(&h2);
+        fs::write(h2.join("hooks.json"), foreign_raw).unwrap();
+        ok(&d.codex(&h2, &fh2, &["--stop-hook"]));
+
+        // Append a foreign Stop group after ours.
+        let mut hv = read_json(&h2.join("hooks.json"));
+        let foreign_after = json!({"hooks": [{"type": "command", "command": "/tools/stop-after.sh", "timeout": 12}]});
+        hv["hooks"]["Stop"]
+            .as_array_mut()
+            .unwrap()
+            .push(foreign_after.clone());
+        fs::write(
+            h2.join("hooks.json"),
+            serde_json::to_string_pretty(&hv).unwrap() + "\n",
+        )
+        .unwrap();
+
+        ok(&d.codex(&h2, &fh2, &["--uninstall", "--stage", "3"]));
+        let hv = read_json(&h2.join("hooks.json"));
+        let stop_groups = hv["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop_groups.len(), 3, "slot indices preserved");
+        assert_eq!(
+            stop_groups[0]["hooks"][0]["command"],
+            "/tools/stop-before.sh"
+        );
+        assert_eq!(
+            stop_groups[1],
+            json!({"hooks": []}),
+            "empty slot left in middle"
+        );
+        assert_eq!(stop_groups[2], foreign_after, "foreign after kept");
+        assert_eq!(session_start_commands(&hv), [m()], "stage 2 stays");
+        assert!(h2.join("skills/learn/SKILL.md").exists(), "stage 1 stays");
+        assert_eq!(cfg_bytes(&h2), orig_cfg2);
+    }
+
+    // 3. Two managed Stop candidates refuse; a matcher-group candidate is listed, never mutated.
+    #[test]
+    fn test_03_two_managed_stop_candidates_refuse_and_matcher_candidate_is_listed() {
+        let d = TestDaemon::start();
+        let fh_init = Scratch::new();
+        ok(&d.ops_init(&fh_init.root.join("fh"), &[]));
+
+        // 3a: Two unfiltered managed Stop candidates refuse both install and uninstall.
+        let s1 = Scratch::new();
+        let h1 = s1.home();
+        let fh1 = s1.root.join("fh");
+        seed_state_b(&h1);
+        let orig_cfg1 = cfg_bytes(&h1);
+        ok(&d.codex(&h1, &fh1, &["--hooks"]));
+        let mut hv = read_json(&h1.join("hooks.json"));
+        let owned = json!({"hooks": [{"type": "command", "command": m_stop()}]});
+        hv["hooks"]["Stop"] = json!([owned.clone(), owned]);
+        fs::write(
+            h1.join("hooks.json"),
+            serde_json::to_string_pretty(&hv).unwrap() + "\n",
+        )
+        .unwrap();
+
+        let before = tree_hash(&h1);
+        let rows_before = target_rows(&d, &h1).len();
+        for args in [&["--stop-hook"][..], &["--uninstall", "--stage", "3"][..]] {
+            let o = d.codex(&h1, &fh1, args);
+            assert!(
+                !o.status.success(),
+                "two Stop candidates must refuse: {args:?}"
+            );
+            assert_eq!(tree_hash(&h1), before, "tree unchanged on refusal");
+            assert_eq!(target_rows(&d, &h1).len(), rows_before, "no row on refusal");
+            assert_eq!(cfg_bytes(&h1), orig_cfg1);
+        }
+
+        // 3b: Matcher-group Stop candidate with no prior stage-3 install: listed, never mutated.
+        let s2 = Scratch::new();
+        let h2 = s2.home();
+        let fh2 = s2.root.join("fh");
+        seed_state_b(&h2);
+        let orig_cfg2 = cfg_bytes(&h2);
+        ok(&d.codex(&h2, &fh2, &["--hooks"]));
+        let matcher_group =
+            json!({"matcher": "end-turn", "hooks": [{"type": "command", "command": m_stop()}]});
+        let mut hv = read_json(&h2.join("hooks.json"));
+        hv["hooks"]["Stop"] = json!([matcher_group.clone()]);
+        fs::write(
+            h2.join("hooks.json"),
+            serde_json::to_string_pretty(&hv).unwrap() + "\n",
+        )
+        .unwrap();
+
+        let o = d.codex(&h2, &fh2, &["--stop-hook"]);
+        ok(&o);
+        assert!(text(&o).contains("end-turn"), "lists matcher: {}", text(&o));
+        let hv = read_json(&h2.join("hooks.json"));
+        assert_eq!(
+            hv["hooks"]["Stop"][0], matcher_group,
+            "matcher group unmutated"
+        );
+        assert_eq!(
+            hv["hooks"]["Stop"][1],
+            json!({"hooks": [{"type": "command", "command": m_stop()}]})
+        );
+
+        let o = d.codex(&h2, &fh2, &["--uninstall", "--stage", "3"]);
+        ok(&o);
+        assert!(
+            text(&o).contains("end-turn"),
+            "lists matcher on uninstall: {}",
+            text(&o)
+        );
+        let hv = read_json(&h2.join("hooks.json"));
+        assert_eq!(hv["hooks"]["Stop"], json!([matcher_group]));
+        assert_eq!(cfg_bytes(&h2), orig_cfg2);
+
+        // 3c: User adds matcher to the sole installer-owned Stop group (prior stage 3 on record):
+        //     --stop-hook refuses; --uninstall --stage 3 exits 0, lists matcher, changes nothing.
+        let s3 = Scratch::new();
+        let h3 = s3.home();
+        let fh3 = s3.root.join("fh");
+        seed_state_b(&h3);
+        let orig_cfg3 = cfg_bytes(&h3);
+        ok(&d.codex(&h3, &fh3, &["--stop-hook"]));
+        let mut hv = read_json(&h3.join("hooks.json"));
+        hv["hooks"]["Stop"][0]["matcher"] = "custom-stop".into();
+        fs::write(
+            h3.join("hooks.json"),
+            serde_json::to_string_pretty(&hv).unwrap() + "\n",
+        )
+        .unwrap();
+        let before3 = tree_hash(&h3);
+        let rows3 = target_rows(&d, &h3).len();
+        let o = d.codex(&h3, &fh3, &["--stop-hook"]);
+        assert!(
+            !o.status.success(),
+            "matcher on sole recorded Stop group must refuse"
+        );
+        assert!(text(&o).contains("matcher"), "{}", text(&o));
+        assert_eq!(tree_hash(&h3), before3);
+        assert_eq!(target_rows(&d, &h3).len(), rows3);
+
+        let o = d.codex(&h3, &fh3, &["--uninstall", "--stage", "3"]);
+        ok(&o);
+        assert!(text(&o).contains("custom-stop"), "{}", text(&o));
+        assert_eq!(tree_hash(&h3), before3);
+        assert_eq!(cfg_bytes(&h3), orig_cfg3);
+    }
+
+    // 4. R4-2 FULL UNINSTALL: stage-1+2 home with a foreign SessionStart group and a foreign
+    //    Stop group; --stop-hook; bare --uninstall: both owned slots, the ten payload files
+    //    and the manifest entries gone; both foreign groups keep value and order; state per
+    //    the stage-2 scaffolding rule. Bare --uninstall AGAIN: exit 0, tree unchanged, no row.
+    //    Variant: two managed Stop candidates make bare --uninstall refuse with NOTHING removed.
+    #[test]
+    fn test_04_r4_2_full_uninstall_and_atomic_refusal_variant() {
+        let d = TestDaemon::start();
+        let fh_init = Scratch::new();
+        ok(&d.ops_init(&fh_init.root.join("fh"), &[]));
+
+        let s = Scratch::new();
+        let h = s.home();
+        let fh = s.root.join("fh");
+        seed_state_b(&h);
+        let orig_cfg = cfg_bytes(&h);
+        let foreign_hooks = r#"{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "timeout": 5,
+            "command": "/tools/foreign-ss.sh",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "timeout": 9,
+            "command": "/tools/foreign-stop.sh",
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}
+"#;
+        fs::write(h.join("hooks.json"), foreign_hooks).unwrap();
+        ok(&d.codex(&h, &fh, &["--hooks"]));
+        ok(&d.codex(&h, &fh, &["--stop-hook"]));
+
+        let rows_before = target_rows(&d, &h).len();
+        ok(&d.codex(&h, &fh, &["--uninstall"]));
+        let rows_after = target_rows(&d, &h);
+        assert_eq!(rows_after.len(), rows_before + 1, "one recorded op row");
+        assert_eq!(rows_after[0].1["op"], "uninstall");
+        assert_eq!(rows_after[0].1["stage"], "1,2,3");
+        assert_eq!(rows_after[0].1["status"], "done");
+
+        // Both owned slots, the ten payload files, manifest, and state file gone; foreign kept.
+        let raw = fs::read_to_string(h.join("hooks.json")).unwrap();
+        assert!(raw.find("\"timeout\": 5").unwrap() < raw.find("/tools/foreign-ss.sh").unwrap());
+        assert!(raw.find("\"timeout\": 9").unwrap() < raw.find("/tools/foreign-stop.sh").unwrap());
+        let hv = read_json(&h.join("hooks.json"));
+        assert_eq!(session_start_commands(&hv), ["/tools/foreign-ss.sh"]);
+        assert_eq!(stop_commands(&hv), ["/tools/foreign-stop.sh"]);
+        assert!(
+            !h.join(STATE).exists(),
+            "state retired per scaffolding rule"
+        );
+        assert!(!h.join(MANIFEST).exists(), "manifest gone");
+        for (rel, _) in payload() {
+            assert!(!h.join(&rel).exists(), "{rel} gone");
+        }
+        assert_eq!(cfg_bytes(&h), orig_cfg);
+
+        // Bare --uninstall AGAIN: exit 0, tree unchanged, no row.
+        let tree_after = tree_hash(&h);
+        let rows_count = target_rows(&d, &h).len();
+        ok(&d.codex(&h, &fh, &["--uninstall"]));
+        assert_eq!(
+            tree_hash(&h),
+            tree_after,
+            "second bare uninstall leaves tree unchanged"
+        );
+        assert_eq!(
+            target_rows(&d, &h).len(),
+            rows_count,
+            "second bare uninstall records no row"
+        );
+        assert_eq!(cfg_bytes(&h), orig_cfg);
+
+        // Variant: two managed Stop candidates make bare --uninstall refuse with NOTHING removed.
+        let sv = Scratch::new();
+        let hv_dir = sv.home();
+        let fhv = sv.root.join("fh");
+        seed_state_b(&hv_dir);
+        let orig_cfg_v = cfg_bytes(&hv_dir);
+        fs::write(hv_dir.join("hooks.json"), foreign_hooks).unwrap();
+        ok(&d.codex(&hv_dir, &fhv, &["--stop-hook"]));
+        let mut doc = read_json(&hv_dir.join("hooks.json"));
+        doc["hooks"]["Stop"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"hooks": [{"type": "command", "command": m_stop()}]}));
+        fs::write(
+            hv_dir.join("hooks.json"),
+            serde_json::to_string_pretty(&doc).unwrap() + "\n",
+        )
+        .unwrap();
+
+        let before_v = tree_hash(&hv_dir);
+        let rows_v = target_rows(&d, &hv_dir).len();
+        let o = d.codex(&hv_dir, &fhv, &["--uninstall"]);
+        assert!(
+            !o.status.success(),
+            "two Stop candidates must refuse bare --uninstall"
+        );
+        assert_eq!(tree_hash(&hv_dir), before_v, "NOTHING removed on refusal");
+        assert_eq!(
+            target_rows(&d, &hv_dir).len(),
+            rows_v,
+            "no row created on refusal"
+        );
+        assert!(hv_dir.join("skills/learn/SKILL.md").exists());
+        assert_eq!(cfg_bytes(&hv_dir), orig_cfg_v);
+    }
+
+    // 5. R5-1 INTERRUPTED FULL UNINSTALL: same home; fault right after the hooks state-file
+    //    update (and, as a property, after every write k); any other recorded op refuses naming
+    //    `braind install codex --uninstall`; re-running bare `--uninstall` finishes the SAME row;
+    //    then `--revert <that op>`: both registrations back at their slots, the v3 state with
+    //    both lists, the ten payload files and manifest entries; both hooks.state keys untouched.
+    #[test]
+    fn test_05_r5_1_interrupted_full_uninstall_and_revert() {
+        let d = TestDaemon::start();
+        let fh_init = Scratch::new();
+        ok(&d.ops_init(&fh_init.root.join("fh"), &[]));
+
+        let setup = |h: &Path, fh: &Path| -> (String, String, Vec<u8>) {
+            fs::create_dir_all(h).unwrap();
+            fs::write(
+                h.join("hooks.json"),
+                serde_json::to_string_pretty(&json!({
+                    "hooks": {
+                        "SessionStart": [{"hooks": [{"type": "command", "command": "/tools/f-ss.sh"}]}],
+                        "Stop": [{"hooks": [{"type": "command", "command": "/tools/f-stop.sh"}]}]
+                    }
+                }))
+                .unwrap()
+                    + "\n",
+            )
+            .unwrap();
+            fs::write(h.join("config.toml"), "model = \"gpt-5\"\n").unwrap();
+            ok(&d.codex(h, fh, &["--hooks"]));
+            ok(&d.codex(h, fh, &["--stop-hook"]));
+            let canon_hooks = fs::canonicalize(h.join("hooks.json")).unwrap();
+            let k_ss = format!("{}:session_start:1:0", canon_hooks.display());
+            let k_stop = format!("{}:stop:1:0", canon_hooks.display());
+            let cfg = format!(
+                "[hooks.state.{k_ss:?}]\ntrusted_hash = \"sha256:aaaa1111\"\n\n\
+                 [hooks.state.{k_stop:?}]\ntrusted_hash = \"sha256:bbbb2222\"\n"
+            );
+            fs::write(h.join("config.toml"), &cfg).unwrap();
+            (k_ss, k_stop, cfg.into_bytes())
+        };
+
+        // Uninterrupted reference run (hooks.json + state + 10 payload files + manifest = 13 writes).
+        let ref_s = Scratch::new();
+        let ref_h = ref_s.home();
+        let ref_fh = ref_s.root.join("fh");
+        let (_, _, ref_cfg) = setup(&ref_h, &ref_fh);
+        ok(&d.codex(&ref_h, &ref_fh, &["--uninstall"]));
+        let want_tree = tree_hash_without_cfg_and_lock(&ref_h);
+        assert_eq!(cfg_bytes(&ref_h), Some(ref_cfg));
+
+        const N_WRITES: usize = 13; // 1: hooks.json, 2: state file, 3..=12: 10 payload files, 13: manifest
+        for k in 1..=N_WRITES {
+            let s = Scratch::new();
+            let h = s.home();
+            let fh = s.root.join("fh");
+            let (k_ss, k_stop, orig_cfg) = setup(&h, &fh);
+            let pre_hooks = fs::read(h.join("hooks.json")).unwrap();
+            let pre_state = fs::read(h.join(STATE)).unwrap();
+            let pre_manifest = fs::read(h.join(MANIFEST)).unwrap();
+            let before_rows = target_rows(&d, &h).len();
+
+            // Fault after write k (k=2 is right after the state-file update/removal).
+            let o = d.codex_fault(&h, &fh, &["--uninstall"], k);
+            assert!(!o.status.success(), "k={k} should fault");
+            let rows = target_rows(&d, &h);
+            assert_eq!(rows.len(), before_rows + 1, "k={k} one begun row");
+            let op_id = rows[0].0.clone();
+            assert_eq!(rows[0].1["status"], "begun", "k={k} begun");
+
+            // Any other recorded op refuses naming `braind install codex --uninstall`.
+            let mid_tree = tree_hash(&h);
+            let blk = d.codex(&h, &fh, &["--stop-hook"]);
+            assert!(!blk.status.success(), "k={k} other op must refuse");
+            let btxt = text(&blk);
+            assert!(
+                btxt.contains(&op_id) && btxt.contains("braind install codex --uninstall"),
+                "k={k} refusal must name op and argv: {btxt}"
+            );
+            assert_eq!(tree_hash(&h), mid_tree, "k={k} refusal writes nothing");
+
+            // Re-running bare --uninstall finishes the SAME row.
+            ok(&d.codex(&h, &fh, &["--uninstall"]));
+            let rows2 = target_rows(&d, &h);
+            assert_eq!(rows2.len(), before_rows + 1, "k={k} same row");
+            assert_eq!(rows2[0].0, op_id);
+            assert_eq!(rows2[0].1["status"], "done");
+            assert_eq!(
+                tree_hash_without_cfg_and_lock(&h),
+                want_tree,
+                "k={k} matches uninterrupted"
+            );
+            let ts_un: Value =
+                serde_json::from_str(rows2[0].1["trust_seen"].as_str().unwrap()).unwrap();
+            assert_eq!(ts_un[&k_ss]["trusted_hash"], "sha256:aaaa1111");
+            assert_eq!(ts_un[&k_stop]["trusted_hash"], "sha256:bbbb2222");
+
+            // --revert <that op>: both registrations back at their slots, v3 state with both
+            // lists, ten payload files and manifest entries, both hooks.state keys untouched.
+            ok(&d.codex(&h, &fh, &["--revert", &op_id]));
+            assert_eq!(
+                fs::read(h.join("hooks.json")).unwrap(),
+                pre_hooks,
+                "k={k} hooks.json restored at exact slots"
+            );
+            let st_back = read_json(&h.join(STATE));
+            assert_eq!(st_back["commands"], json!([m()]), "k={k} commands restored");
+            assert_eq!(
+                st_back["stop_commands"],
+                json!([m_stop()]),
+                "k={k} stop_commands restored"
+            );
+            assert_eq!(
+                fs::read(h.join(STATE)).unwrap(),
+                pre_state,
+                "k={k} v3 state restored byte-equal"
+            );
+            for (rel, bytes) in payload() {
+                assert_eq!(fs::read(h.join(&rel)).unwrap(), bytes, "k={k} {rel}");
+            }
+            assert_eq!(
+                fs::read(h.join(MANIFEST)).unwrap(),
+                pre_manifest,
+                "k={k} manifest restored"
+            );
+            assert_eq!(
+                cfg_bytes(&h),
+                Some(orig_cfg),
+                "k={k} config.toml (both hooks.state keys) untouched"
+            );
+        }
+    }
+
+    // 6. R5-3 EVENT SCOPE: on a stage-2 home the user adds an UNFILTERED Stop group whose
+    //    command is exactly the registered SessionStart command M: --stop-hook appends its own
+    //    Stop group and leaves the user's; --uninstall --stage 3 and bare --uninstall leave the
+    //    user's Stop group value-equal (stage 3 never installed: bare uninstall removes only
+    //    SessionStart and stage 1). Mirror: M_stop inside a foreign SessionStart group is
+    //    untouched by every stage-2 op. A v2 state with a command also present under Stop:
+    //    adoption owns only the SessionStart entry.
+    #[test]
+    fn test_06_r5_3_event_scoped_identities() {
+        let d = TestDaemon::start();
+        let fh_init = Scratch::new();
+        ok(&d.ops_init(&fh_init.root.join("fh"), &[]));
+
+        // 6a: Stage-2 home + user unfiltered Stop group with command == M.
+        //     First, with stage 3 NEVER installed: bare --uninstall removes only SessionStart & stage 1.
+        let s1 = Scratch::new();
+        let h1 = s1.home();
+        let fh1 = s1.root.join("fh");
+        seed_state_b(&h1);
+        let orig_cfg1 = cfg_bytes(&h1);
+        ok(&d.codex(&h1, &fh1, &["--hooks"]));
+        let user_stop_m = json!({"hooks": [{"type": "command", "command": m()}]});
+        let mut hv = read_json(&h1.join("hooks.json"));
+        hv["hooks"]["Stop"] = json!([user_stop_m.clone()]);
+        fs::write(
+            h1.join("hooks.json"),
+            serde_json::to_string_pretty(&hv).unwrap() + "\n",
+        )
+        .unwrap();
+
+        ok(&d.codex(&h1, &fh1, &["--uninstall"]));
+        let hv = read_json(&h1.join("hooks.json"));
+        assert!(
+            session_start_commands(&hv).is_empty(),
+            "SessionStart removed"
+        );
+        assert_eq!(
+            hv["hooks"]["Stop"],
+            json!([user_stop_m]),
+            "user Stop group with command M preserved"
+        );
+        assert!(
+            !h1.join("skills/learn/SKILL.md").exists(),
+            "stage 1 removed"
+        );
+        assert_eq!(cfg_bytes(&h1), orig_cfg1);
+
+        // 6b: Now install stage 2 + add user Stop group with command M + install --stop-hook ->
+        //     appends M_stop leaving user's M; --uninstall --stage 3 and bare --uninstall leave user's M.
+        let s2 = Scratch::new();
+        let h2 = s2.home();
+        let fh2 = s2.root.join("fh");
+        seed_state_b(&h2);
+        let orig_cfg2 = cfg_bytes(&h2);
+        ok(&d.codex(&h2, &fh2, &["--hooks"]));
+        let mut hv = read_json(&h2.join("hooks.json"));
+        hv["hooks"]["Stop"] = json!([user_stop_m.clone()]);
+        fs::write(
+            h2.join("hooks.json"),
+            serde_json::to_string_pretty(&hv).unwrap() + "\n",
+        )
+        .unwrap();
+
+        ok(&d.codex(&h2, &fh2, &["--stop-hook"]));
+        let hv = read_json(&h2.join("hooks.json"));
+        assert_eq!(
+            hv["hooks"]["Stop"][0], user_stop_m,
+            "user Stop group untouched"
+        );
+        assert_eq!(
+            hv["hooks"]["Stop"][1],
+            json!({"hooks": [{"type": "command", "command": m_stop()}]})
+        );
+
+        ok(&d.codex(&h2, &fh2, &["--uninstall", "--stage", "3"]));
+        let hv = read_json(&h2.join("hooks.json"));
+        assert_eq!(hv["hooks"]["Stop"], json!([user_stop_m]));
+        assert_eq!(session_start_commands(&hv), [m()]);
+
+        ok(&d.codex(&h2, &fh2, &["--stop-hook"]));
+        ok(&d.codex(&h2, &fh2, &["--uninstall"]));
+        let hv = read_json(&h2.join("hooks.json"));
+        assert!(session_start_commands(&hv).is_empty());
+        assert_eq!(hv["hooks"]["Stop"], json!([user_stop_m]));
+        assert!(!h2.join("skills/learn/SKILL.md").exists());
+        assert_eq!(cfg_bytes(&h2), orig_cfg2);
+
+        // 6c: Mirror: M_stop inside a foreign SessionStart group is untouched by every stage-2 op.
+        let s3 = Scratch::new();
+        let h3 = s3.home();
+        let fh3 = s3.root.join("fh");
+        seed_state_b(&h3);
+        let orig_cfg3 = cfg_bytes(&h3);
+        let foreign_ss_mstop = json!({"hooks": [{"type": "command", "command": m_stop()}]});
+        fs::write(
+            h3.join("hooks.json"),
+            serde_json::to_string_pretty(&json!({
+                "hooks": { "SessionStart": [foreign_ss_mstop.clone()] }
+            }))
+            .unwrap()
+                + "\n",
+        )
+        .unwrap();
+        ok(&d.codex(&h3, &fh3, &["--hooks"]));
+        let hv = read_json(&h3.join("hooks.json"));
+        assert_eq!(hv["hooks"]["SessionStart"][0], foreign_ss_mstop);
+        assert_eq!(
+            hv["hooks"]["SessionStart"][1],
+            json!({"hooks": [{"type": "command", "command": m()}]})
+        );
+        ok(&d.codex(&h3, &fh3, &["--uninstall", "--stage", "2"]));
+        let hv = read_json(&h3.join("hooks.json"));
+        assert_eq!(hv["hooks"]["SessionStart"], json!([foreign_ss_mstop]));
+        assert_eq!(cfg_bytes(&h3), orig_cfg3);
+
+        // 6d: v2 state with a command also present under Stop: adoption owns ONLY SessionStart.
+        let s4 = Scratch::new();
+        let h4 = s4.home();
+        let fh4 = s4.root.join("fh");
+        seed_state_b(&h4);
+        let orig_cfg4 = cfg_bytes(&h4);
+        let v2_stop_group = json!({"hooks": [{"type": "command", "command": legacy_cmd()}]});
+        let v2_hooks = serde_json::to_string_pretty(&json!({
+            "hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": legacy_cmd()}]}],
+                "Stop": [v2_stop_group.clone()]
+            }
+        }))
+        .unwrap()
+            + "\n";
+        fs::write(h4.join("hooks.json"), &v2_hooks).unwrap();
+        let v2_st = v2_active(false);
+        fs::write(
+            h4.join(STATE),
+            serde_json::to_string_pretty(&v2_st).unwrap() + "\n",
+        )
+        .unwrap();
+
+        ok(&d.codex(&h4, &fh4, &["--stop-hook"]));
+        let hv = read_json(&h4.join("hooks.json"));
+        assert_eq!(
+            session_start_commands(&hv),
+            [m()],
+            "SessionStart adopted and rewritten"
+        );
+        assert_eq!(
+            hv["hooks"]["Stop"][0], v2_stop_group,
+            "v2 Stop entry NOT adopted"
+        );
+        assert_eq!(
+            hv["hooks"]["Stop"][1],
+            json!({"hooks": [{"type": "command", "command": m_stop()}]})
+        );
+        ok(&d.codex(&h4, &fh4, &["--uninstall"]));
+        let hv = read_json(&h4.join("hooks.json"));
+        assert!(session_start_commands(&hv).is_empty());
+        assert_eq!(hv["hooks"]["Stop"], json!([v2_stop_group]));
+        assert_eq!(cfg_bytes(&h4), orig_cfg4);
+    }
+
+    // 7. An interrupted stage-3 install and a real write error leave a `begun` row; re-running
+    //    `--stop-hook` finishes it. F4: on a home WITHOUT hooks.json, `--stop-hook` faulted
+    //    right after hooks.json is published (state not yet written): the rerun writes the row's
+    //    `forward` state (v3 with `created_hooks_json: true`, `commands` and `stop_commands`),
+    //    equal to an uninterrupted run's; the following bare `--uninstall` deletes hooks.json.
+    #[test]
+    fn test_07_interrupted_stage3_real_write_error_and_f4() {
+        let d = TestDaemon::start();
+        let fh_init = Scratch::new();
+        ok(&d.ops_init(&fh_init.root.join("fh"), &[]));
+
+        // 7a: Interrupted stage-3 install on stage-2 home (fault at k=1 -> hooks.json published).
+        let s1 = Scratch::new();
+        let h1 = s1.home();
+        let fh1 = s1.root.join("fh");
+        seed_state_b(&h1);
+        let orig_cfg1 = cfg_bytes(&h1);
+        ok(&d.codex(&h1, &fh1, &["--hooks"]));
+        let o = d.codex_fault(&h1, &fh1, &["--stop-hook"], 1);
+        assert!(!o.status.success());
+        let op1 = target_rows(&d, &h1)[0].0.clone();
+        assert_eq!(target_rows(&d, &h1)[0].1["status"], "begun");
+        ok(&d.codex(&h1, &fh1, &["--stop-hook"]));
+        assert_eq!(target_rows(&d, &h1)[0].0, op1);
+        assert_eq!(target_rows(&d, &h1)[0].1["status"], "done");
+        assert_eq!(
+            read_json(&h1.join(STATE))["stop_commands"],
+            json!([m_stop()])
+        );
+        assert_eq!(cfg_bytes(&h1), orig_cfg1);
+
+        // 7b: Real write error (chmod 0555 on CODEX_HOME; skip as root).
+        use std::os::unix::fs::MetadataExt;
+        if fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0) != 0 {
+            let s2 = Scratch::new();
+            let h2 = s2.home();
+            let fh2 = s2.root.join("fh");
+            seed_state_b(&h2);
+            let orig_cfg2 = cfg_bytes(&h2);
+            ok(&d.codex(&h2, &fh2, &["--hooks"]));
+
+            fs::set_permissions(&h2, fs::Permissions::from_mode(0o555)).unwrap();
+            let o = d.codex(&h2, &fh2, &["--stop-hook"]);
+            fs::set_permissions(&h2, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                !o.status.success(),
+                "chmod 0555 must cause real write error"
+            );
+            let rows = target_rows(&d, &h2);
+            let op2 = rows[0].0.clone();
+            assert_eq!(rows[0].1["status"], "begun");
+
+            ok(&d.codex(&h2, &fh2, &["--stop-hook"]));
+            let rows_done = target_rows(&d, &h2);
+            assert_eq!(rows_done[0].0, op2, "same row finished");
+            assert_eq!(rows_done[0].1["status"], "done");
+            assert_eq!(
+                stop_commands(&read_json(&h2.join("hooks.json"))),
+                [m_stop()]
+            );
+            assert_eq!(
+                read_json(&h2.join(STATE))["stop_commands"],
+                json!([m_stop()])
+            );
+            assert_eq!(cfg_bytes(&h2), orig_cfg2);
+        }
+
+        // 7c: F4 on a home WITHOUT hooks.json:
+        //     Uninterrupted reference run (stage 1 already landed so write 1 = hooks.json, write 2 = state).
+        let s_ref = Scratch::new();
+        let h_ref = s_ref.home();
+        let fh_ref = s_ref.root.join("fh");
+        seed_state_b(&h_ref);
+        ok(&d.codex(&h_ref, &fh_ref, &[]));
+        ok(&d.codex(&h_ref, &fh_ref, &["--stop-hook"]));
+        let ref_state_bytes = fs::read(h_ref.join(STATE)).unwrap();
+
+        let s3 = Scratch::new();
+        let h3 = s3.home();
+        let fh3 = s3.root.join("fh");
+        seed_state_b(&h3);
+        let orig_cfg3 = cfg_bytes(&h3);
+        ok(&d.codex(&h3, &fh3, &[]));
+        assert!(!h3.join("hooks.json").exists());
+
+        let o = d.codex_fault(&h3, &fh3, &["--stop-hook"], 1);
+        assert!(!o.status.success());
+        assert!(
+            h3.join("hooks.json").exists(),
+            "hooks.json published at k=1"
+        );
+        assert!(!h3.join(STATE).exists(), "state not yet written at k=1");
+        let op3 = target_rows(&d, &h3)[0].0.clone();
+        assert_eq!(target_rows(&d, &h3)[0].1["status"], "begun");
+
+        ok(&d.codex(&h3, &fh3, &["--stop-hook"]));
+        assert_eq!(target_rows(&d, &h3)[0].0, op3);
+        assert_eq!(target_rows(&d, &h3)[0].1["status"], "done");
+        let st_bytes = fs::read(h3.join(STATE)).unwrap();
+        assert_eq!(
+            st_bytes, ref_state_bytes,
+            "F4: settled state must equal uninterrupted run's state"
+        );
+        let st = read_json(&h3.join(STATE));
+        assert_eq!(st["created_hooks_json"], true);
+        assert_eq!(st["commands"], json!([m()]));
+        assert_eq!(st["stop_commands"], json!([m_stop()]));
+
+        // Following bare --uninstall deletes hooks.json!
+        ok(&d.codex(&h3, &fh3, &["--uninstall"]));
+        assert!(
+            !h3.join("hooks.json").exists(),
+            "F4: bare --uninstall deletes hooks.json"
+        );
+        assert!(!h3.join(STATE).exists());
+        assert!(!h3.join(MANIFEST).exists());
+        assert_eq!(cfg_bytes(&h3), orig_cfg3);
+    }
+
+    // 8. F8 THIRD VALUE: `--uninstall --stage 3` faulted after hooks.json; the owner re-adds
+    //    the managed Stop group with an edited timeout: the rerun refuses naming
+    //    `braind install codex --abandon <op>`, row and tree unchanged; re-added UNEDITED
+    //    (slice = pre) the rerun removes it and finishes.
+    #[test]
+    fn test_08_f8_third_value_stage3_uninstall() {
+        let d = TestDaemon::start();
+        let s = Scratch::new();
+        let h = s.home();
+        let fh = s.root.join("fh");
+        ok(&d.ops_init(&fh, &[]));
+        seed_state_b(&h);
+        let orig_cfg = cfg_bytes(&h);
+
+        fs::write(
+            h.join("hooks.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/tools/f-stop.sh"}]}]}}"#,
+        )
+        .unwrap();
+        ok(&d.codex(&h, &fh, &["--stop-hook"]));
+
+        // Fault --uninstall --stage 3 after k=1 (hooks.json written, state still has stop_commands).
+        let o = d.codex_fault(&h, &fh, &["--uninstall", "--stage", "3"], 1);
+        assert!(!o.status.success());
+        let op_id = target_rows(&d, &h)[0].0.clone();
+        assert_eq!(target_rows(&d, &h)[0].1["status"], "begun");
+        assert_eq!(
+            read_json(&h.join(STATE))["stop_commands"],
+            json!([m_stop()]),
+            "state not yet updated at k=1"
+        );
+
+        // Owner re-adds the managed Stop group with an EDITED timeout.
+        let mut hv = read_json(&h.join("hooks.json"));
+        hv["hooks"]["Stop"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"hooks": [{"type": "command", "command": m_stop(), "timeout": 42}]}));
+        fs::write(
+            h.join("hooks.json"),
+            serde_json::to_string_pretty(&hv).unwrap() + "\n",
+        )
+        .unwrap();
+
+        let before_refuse = tree_hash(&h);
+        let r = d.codex(&h, &fh, &["--uninstall", "--stage", "3"]);
+        assert!(!r.status.success(), "third value must refuse");
+        let msg = text(&r);
+        let expect_abandon = format!("braind install codex --abandon {op_id}");
+        assert!(
+            msg.contains(&expect_abandon) && msg.contains("hooks.json"),
+            "must name `{expect_abandon}` and hooks.json: {msg}"
+        );
+        assert_eq!(tree_hash(&h), before_refuse, "tree unchanged on refusal");
+        assert_eq!(target_rows(&d, &h)[0].1["status"], "begun");
+
+        // Re-added UNEDITED (slice == pre): rerun removes it and finishes the SAME row.
+        let mut hv = read_json(&h.join("hooks.json"));
+        hv["hooks"]["Stop"][1] = json!({"hooks": [{"type": "command", "command": m_stop()}]});
+        fs::write(
+            h.join("hooks.json"),
+            serde_json::to_string_pretty(&hv).unwrap() + "\n",
+        )
+        .unwrap();
+
+        ok(&d.codex(&h, &fh, &["--uninstall", "--stage", "3"]));
+        let rows_done = target_rows(&d, &h);
+        assert_eq!(rows_done[0].0, op_id, "same row finished");
+        assert_eq!(rows_done[0].1["status"], "done");
+        let hv = read_json(&h.join("hooks.json"));
+        assert_eq!(stop_commands(&hv), ["/tools/f-stop.sh"]);
+        assert_eq!(session_start_commands(&hv), [m()], "stage 2 stays");
+        let st = read_json(&h.join(STATE));
+        assert_eq!(st["commands"], json!([m()]));
+        assert!(st.get("stop_commands").is_none());
         assert_eq!(cfg_bytes(&h), orig_cfg);
     }
 }

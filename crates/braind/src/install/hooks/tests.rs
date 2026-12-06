@@ -288,3 +288,45 @@ fn rewriting_with_extra_event_or_reformatted_file_never_restamps_but_clean_reloc
         "untouched installer-created file still removes cleanly after relocation"
     );
 }
+
+#[test]
+fn stage3_continuity_survives_stage3_then_stage2_uninstall_and_v3_without_stop_commands_loads() {
+    const M_STOP: &str = "/opt/braind hook stop --harness codex";
+    let h = home();
+    // Existing v3 state without `stop_commands` loads cleanly.
+    live(h.path(), Some(&sha(scaffold(0).as_bytes())));
+    let st = load_state(h.path()).unwrap();
+    assert_eq!(st.commands, vec![M]);
+    assert!(st.stop_commands.is_empty());
+
+    // Install stage 3 on stage-2 created home -> continuity updates.
+    let p_add = plan_install_cmds(
+        h.path(),
+        &[
+            (HookEvent::SessionStart, M.into()),
+            (HookEvent::Stop, M_STOP.into()),
+        ],
+    )
+    .unwrap();
+    let st_add = state_json(&p_add);
+    assert_eq!(st_add["commands"], json!([M]));
+    assert_eq!(st_add["stop_commands"], json!([M_STOP]));
+    assert_eq!(
+        st_add["installed_sha256"],
+        sha(write_text(p_add.planned_file()).as_bytes())
+    );
+    p_add.apply(false).unwrap();
+
+    // Uninstall stage 3 only -> keeps hooks.json & SessionStart, updates continuity, drops stop_commands.
+    let p_u3 = plan_uninstall_cmds(h.path(), &[(HookEvent::Stop, M_STOP.into())]).unwrap();
+    assert!(matches!(p_u3.planned_file(), Planned::Write(_)));
+    let st_u3 = state_json(&p_u3);
+    assert_eq!(st_u3["commands"], json!([M]));
+    assert!(st_u3.get("stop_commands").is_none());
+    p_u3.apply(false).unwrap();
+
+    // Subsequent uninstall stage 2 still has continuity and removes hooks.json + state.
+    let p_u2 = plan_uninstall(h.path(), M).unwrap();
+    assert!(matches!(p_u2.planned_file(), Planned::Remove));
+    assert!(matches!(p_u2.planned_state(), Planned::Remove));
+}

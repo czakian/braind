@@ -38,10 +38,11 @@ USAGE:
   braind hook <event> --harness <name> | braind hook policy
                                       harness hook entry point: always exits 0 (fail-open);
                                       `policy` prints the compiled owner-policy constants
-  braind install codex [--hooks] [--dry-run] [--force] | --uninstall [--stage 1|2] [--offline]
+  braind install codex [--hooks] [--stop-hook] [--dry-run] [--force]
+                 | --uninstall [--stage 1|2|3] [--offline]
                  | --revert <op> | --abandon <op> | ops-init [--ops-brain <brain>]
-                                      install/uninstall/revert codex skills + agent (stage 1) and
-                                      SessionStart hook (stage 2) in $CODEX_HOME, recorded in hook-ops
+                                      install/uninstall/revert codex skills + agent (stage 1),
+                                      SessionStart (stage 2) and Stop (stage 3) hooks in $CODEX_HOME
   braind help | --version
 
 ENVIRONMENT:

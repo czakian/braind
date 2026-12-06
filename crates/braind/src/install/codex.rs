@@ -1,5 +1,5 @@
-//! `braind install codex`: stage-1 skills/agent + stage-2 SessionStart hook,
-//! recorded write-ahead in `hook-ops` (`hook_ops`) via `ops.rs`.
+//! `braind install codex`: stage-1 skills/agent + stage-2 SessionStart +
+//! stage-3 Stop hook, recorded write-ahead in `hook-ops` (`hook_ops`) via `ops.rs`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -15,11 +15,10 @@ use super::{hooks, ops};
 pub(super) const MANIFEST: &str = ".braind-codex-manifest.json";
 pub(super) const LOCK: &str = ".braind-install.lock";
 pub(super) const BACKUP_SUFFIX: &str = ".bak-braind";
-pub(super) const UNINSTALL_ORDER: [u8; 2] = [2, 1];
 
 const USAGE: &str = "\
-usage: braind install codex [--hooks] [--dry-run] [--force] [--ops-brain <B>] [--unrecorded]
-       braind install codex --uninstall [--stage 1|2] [--dry-run] [--offline] [--ops-brain <B>] [--unrecorded]
+usage: braind install codex [--hooks] [--stop-hook] [--dry-run] [--force] [--ops-brain <B>] [--unrecorded]
+       braind install codex --uninstall [--stage 1|2|3] [--dry-run] [--offline] [--ops-brain <B>] [--unrecorded]
        braind install codex --revert <op> [--ops-brain <B>]
        braind install codex --abandon <op> [--ops-brain <B>]";
 
@@ -49,6 +48,7 @@ pub(super) struct Manifest {
 #[derive(Default)]
 pub(super) struct Opts {
     pub hooks: bool,
+    pub stop_hook: bool,
     pub dry_run: bool,
     pub force: bool,
     pub uninstall: bool,
@@ -74,6 +74,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--hooks" => o.hooks = true,
+            "--stop-hook" => {
+                o.stop_hook = true;
+                o.hooks = true;
+            }
             "--dry-run" => o.dry_run = true,
             "--force" => o.force = true,
             "--uninstall" => o.uninstall = true,
@@ -83,7 +87,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 o.stage = Some(match it.next().map(String::as_str) {
                     Some("1") => 1,
                     Some("2") => 2,
-                    _ => return Err(format!("--stage takes 1 or 2\n{USAGE}")),
+                    Some("3") => 3,
+                    _ => return Err(format!("--stage takes 1, 2 or 3\n{USAGE}")),
                 })
             }
             "--exe" => o.exe = Some(PathBuf::from(next_val("--exe", &mut it)?)),
@@ -93,52 +98,52 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
     }
-    let reject = |bad: bool, msg: &str| {
+    for (bad, msg) in [
+        (
+            o.uninstall && (o.hooks || o.stop_hook),
+            "--uninstall does not take --hooks or --stop-hook (use --stage)",
+        ),
+        (
+            o.stage.is_some() && !o.uninstall,
+            "--stage applies to --uninstall",
+        ),
+        (
+            o.uninstall && o.force,
+            "--force does not apply to --uninstall",
+        ),
+        (
+            o.offline && !o.uninstall,
+            "--offline applies only to --uninstall",
+        ),
+        (
+            o.offline && (o.unrecorded || o.ops_brain.is_some() || o.dry_run),
+            "--offline cannot combine with --unrecorded, --ops-brain or --dry-run",
+        ),
+        (
+            o.unrecorded && o.ops_brain.is_some(),
+            "--unrecorded cannot combine with --ops-brain",
+        ),
+        (
+            o.revert.is_some() && o.abandon.is_some(),
+            "--revert and --abandon are mutually exclusive",
+        ),
+        (
+            (o.revert.is_some() || o.abandon.is_some())
+                && (o.uninstall
+                    || o.hooks
+                    || o.stop_hook
+                    || o.force
+                    || o.stage.is_some()
+                    || o.offline
+                    || o.unrecorded
+                    || o.dry_run),
+            "--revert/--abandon cannot combine with install/uninstall/dry-run/unrecorded flags",
+        ),
+    ] {
         if bad {
-            Err(format!("{msg}\n{USAGE}"))
-        } else {
-            Ok(())
+            return Err(format!("{msg}\n{USAGE}"));
         }
-    };
-    reject(
-        o.uninstall && o.hooks,
-        "--uninstall does not take --hooks (use --stage)",
-    )?;
-    reject(
-        o.stage.is_some() && !o.uninstall,
-        "--stage applies to --uninstall",
-    )?;
-    reject(
-        o.uninstall && o.force,
-        "--force does not apply to --uninstall",
-    )?;
-    reject(
-        o.offline && !o.uninstall,
-        "--offline applies only to --uninstall",
-    )?;
-    reject(
-        o.offline && (o.unrecorded || o.ops_brain.is_some() || o.dry_run),
-        "--offline cannot combine with --unrecorded, --ops-brain or --dry-run",
-    )?;
-    reject(
-        o.unrecorded && o.ops_brain.is_some(),
-        "--unrecorded cannot combine with --ops-brain",
-    )?;
-    reject(
-        o.revert.is_some() && o.abandon.is_some(),
-        "--revert and --abandon are mutually exclusive",
-    )?;
-    reject(
-        (o.revert.is_some() || o.abandon.is_some())
-            && (o.uninstall
-                || o.hooks
-                || o.force
-                || o.stage.is_some()
-                || o.offline
-                || o.unrecorded
-                || o.dry_run),
-        "--revert/--abandon cannot combine with install/uninstall/dry-run/unrecorded flags",
-    )?;
+    }
     Ok(o)
 }
 
@@ -157,6 +162,10 @@ fn codex_home() -> Result<PathBuf, String> {
 }
 
 pub async fn run(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return Ok(());
+    }
     let o = parse(args)?;
     let home = codex_home()?;
     ops::guard_live(&home, o.unrecorded, o.ops_brain.is_some())?;
@@ -181,29 +190,24 @@ fn run_unrecorded(home: &Path, o: &Opts) -> Result<(), String> {
         return Ok(());
     }
     let _lock = (!o.dry_run).then(|| lock(home)).transpose()?;
-    let mut hooks_plan = if stage_selected(o, 2) {
-        let m = hooks::hook_command(o.exe.as_deref())?;
-        Some(if o.uninstall {
-            hooks::plan_uninstall(home, &m)?
-        } else {
-            hooks::plan_install(home, &m)?
-        })
+    let events = selected_hook_events(o);
+    let hp = (!events.is_empty())
+        .then(|| hooks::plan_events(home, &events, o.exe.as_deref(), o.uninstall))
+        .transpose()?;
+    let s1 = stage_selected(o, 1);
+    if o.uninstall {
+        if let Some(p) = hp {
+            p.apply(o.dry_run)?;
+        }
+        if s1 {
+            apply_s1_uninstall(home, o.dry_run)?;
+        }
     } else {
-        None
-    };
-    let order: &[u8] = if o.uninstall {
-        &UNINSTALL_ORDER
-    } else {
-        &[1, 2]
-    };
-    for &st in order.iter().filter(|s| stage_selected(o, **s)) {
-        match (st, o.uninstall) {
-            (1, false) => apply_s1_install(home, o)?,
-            (1, true) => apply_s1_uninstall(home, o.dry_run)?,
-            _ => hooks_plan
-                .take()
-                .expect("stage 2 planned")
-                .apply(o.dry_run)?,
+        if s1 {
+            apply_s1_install(home, o)?;
+        }
+        if let Some(p) = hp {
+            p.apply(o.dry_run)?;
         }
     }
     if o.hooks && !o.dry_run {
@@ -212,11 +216,29 @@ fn run_unrecorded(home: &Path, o: &Opts) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn hook_events_for(s2: bool, s3: bool, uninstall: bool) -> Vec<hooks::HookEvent> {
+    let mut out = Vec::new();
+    if s2 {
+        out.push(hooks::HookEvent::SessionStart);
+    }
+    if s3 {
+        out.push(hooks::HookEvent::Stop);
+    }
+    if uninstall {
+        out.reverse();
+    }
+    out
+}
+
+pub(super) fn selected_hook_events(o: &Opts) -> Vec<hooks::HookEvent> {
+    hook_events_for(stage_selected(o, 2), stage_selected(o, 3), o.uninstall)
+}
+
 pub(super) fn stage_selected(o: &Opts, stage: u8) -> bool {
     if o.uninstall {
         o.stage.is_none_or(|s| s == stage)
     } else {
-        stage == 1 || o.hooks
+        stage == 1 || (stage == 2 && o.hooks) || (stage == 3 && o.stop_hook)
     }
 }
 
@@ -350,10 +372,14 @@ pub(super) struct Stage1Plan {
     pub steps: Vec<Stage1Step>,
     pub pre_manifest: Option<String>,
     pub planned_manifest: Option<String>,
-    pub manifest_mutates: bool,
     pub pre_manifest_data: Manifest,
     pub refused: Vec<&'static str>,
     pub msgs: Vec<String>,
+}
+
+fn read_manifest_pair(home: &Path) -> Result<(Option<String>, Manifest), String> {
+    let raw = read(&home.join(MANIFEST))?.map(|b| String::from_utf8_lossy(&b).into_owned());
+    Ok((raw, load_manifest(home)?))
 }
 
 pub(super) fn plan_stage1_install(
@@ -361,30 +387,35 @@ pub(super) fn plan_stage1_install(
     force: bool,
     dry_run: bool,
 ) -> Result<Stage1Plan, String> {
-    let pre_manifest =
-        read(&home.join(MANIFEST))?.map(|b| String::from_utf8_lossy(&b).into_owned());
-    let pre_data = load_manifest(home)?;
-    let (mut next, mut steps, mut refused, mut msgs) =
-        (pre_data.clone(), Vec::new(), Vec::new(), Vec::new());
+    let (pre_manifest, pre_manifest_data) = read_manifest_pair(home)?;
+    let (mut next, mut steps, mut refused, mut msgs) = (
+        pre_manifest_data.clone(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
     let w = if dry_run { "would " } else { "" };
 
     for (rel, content) in PAYLOAD {
         let cur = read(&home.join(rel))?;
-        let pre = cur.as_deref().map(sha);
-        let want = sha(content.as_bytes());
+        let (pre, want) = (cur.as_deref().map(sha), sha(content.as_bytes()));
+        let mut add = |msg: String, act| {
+            msgs.push(msg);
+            steps.push(Stage1Step {
+                rel: rel.into(),
+                pre: pre.clone(),
+                planned: Some(want.clone()),
+                act,
+            });
+            next.files.insert(rel.into(), want.clone());
+        };
         match cur {
-            None => {
-                msgs.push(format!("  {w}install {rel}"));
-                steps.push(Stage1Step {
-                    rel: rel.into(),
-                    pre,
-                    planned: Some(want.clone()),
-                    act: Stage1Act::Write(content.as_bytes()),
-                });
-                next.files.insert(rel.into(), want);
-            }
+            None => add(
+                format!("  {w}install {rel}"),
+                Stage1Act::Write(content.as_bytes()),
+            ),
             Some(b) if b == content.as_bytes() => {
-                if pre_data.files.contains_key(rel) {
+                if pre_manifest_data.files.contains_key(rel) {
                     msgs.push(format!("  unchanged {rel}"));
                     next.files.insert(rel.into(), want);
                 } else {
@@ -393,26 +424,21 @@ pub(super) fn plan_stage1_install(
                     ));
                 }
             }
-            Some(b) if pre_data.files.get(rel).is_some_and(|d| *d == sha(&b)) => {
-                msgs.push(format!("  {w}update {rel}"));
-                steps.push(Stage1Step {
-                    rel: rel.into(),
-                    pre,
-                    planned: Some(want.clone()),
-                    act: Stage1Act::Write(content.as_bytes()),
-                });
-                next.files.insert(rel.into(), want);
+            Some(b)
+                if pre_manifest_data
+                    .files
+                    .get(rel)
+                    .is_some_and(|d| *d == sha(&b)) =>
+            {
+                add(
+                    format!("  {w}update {rel}"),
+                    Stage1Act::Write(content.as_bytes()),
+                )
             }
-            Some(_) if force => {
-                msgs.push(format!("  {w}replace (original kept as .bak-braind) {rel}"));
-                steps.push(Stage1Step {
-                    rel: rel.into(),
-                    pre,
-                    planned: Some(want.clone()),
-                    act: Stage1Act::ForceReplace(content.as_bytes()),
-                });
-                next.files.insert(rel.into(), want);
-            }
+            Some(_) if force => add(
+                format!("  {w}replace (original kept as .bak-braind) {rel}"),
+                Stage1Act::ForceReplace(content.as_bytes()),
+            ),
             Some(_) => {
                 msgs.push(format!(
                     "  REFUSED (edited or foreign; --force backs it up and replaces it) {rel}"
@@ -421,33 +447,28 @@ pub(super) fn plan_stage1_install(
             }
         }
     }
-    let planned_manifest = render_manifest(&next);
-    let manifest_mutates = pre_manifest != planned_manifest;
     Ok(Stage1Plan {
         steps,
         pre_manifest,
-        planned_manifest,
-        manifest_mutates,
-        pre_manifest_data: pre_data,
+        planned_manifest: render_manifest(&next),
+        pre_manifest_data,
         refused,
         msgs,
     })
 }
 
 pub(super) fn plan_stage1_uninstall(home: &Path, dry_run: bool) -> Result<Stage1Plan, String> {
-    let pre_manifest =
-        read(&home.join(MANIFEST))?.map(|b| String::from_utf8_lossy(&b).into_owned());
-    let pre_data = load_manifest(home)?;
-    let (mut next, mut steps, mut msgs) = (pre_data.clone(), Vec::new(), Vec::new());
+    let (pre_manifest, pre_manifest_data) = read_manifest_pair(home)?;
+    let (mut next, mut steps, mut msgs) = (pre_manifest_data.clone(), Vec::new(), Vec::new());
     let w = if dry_run { "would " } else { "" };
 
-    if pre_data.files.is_empty() {
+    if pre_manifest_data.files.is_empty() {
         msgs.push(format!(
             "stage 1: no manifest entries in {}; nothing is installer-owned",
             home.display()
         ));
     } else {
-        for (rel, digest) in &pre_data.files {
+        for (rel, digest) in &pre_manifest_data.files {
             if !confined(rel) {
                 msgs.push(format!("  kept {rel} (outside skills/ and agents/)"));
                 continue;
@@ -470,14 +491,11 @@ pub(super) fn plan_stage1_uninstall(home: &Path, dry_run: bool) -> Result<Stage1
             next.files.remove(rel);
         }
     }
-    let planned_manifest = render_manifest(&next);
-    let manifest_mutates = pre_manifest != planned_manifest;
     Ok(Stage1Plan {
         steps,
         pre_manifest,
-        planned_manifest,
-        manifest_mutates,
-        pre_manifest_data: pre_data,
+        planned_manifest: render_manifest(&next),
+        pre_manifest_data,
         refused: Vec::new(),
         msgs,
     })
@@ -565,7 +583,7 @@ fn apply_s1_uninstall(home: &Path, dry_run: bool) -> Result<(), String> {
         let next = plan
             .planned_manifest
             .as_deref()
-            .map(|t| serde_json::from_str::<Manifest>(t).expect("valid"))
+            .map(|t| serde_json::from_str(t).expect("valid"))
             .unwrap_or_default();
         save_manifest(home, &next)?;
     }

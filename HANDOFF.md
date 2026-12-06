@@ -1,4 +1,4 @@
-# Handoff — braind launch orchestration (updated 2026-12-05)
+# Handoff — braind launch orchestration (updated 2026-12-06)
 
 You are picking up a `/dev orchestrator` session driving the pure-Rust
 hooks port (`plan/braind-hooks`) and the bus / gRPC transport
@@ -54,15 +54,31 @@ braind-next gate 50, the T5 live flips, and anything not listed above.
 claude session-start 28, codex lifecycle 74, muse lifecycle 777, agy
 stop sweep 1297, muse smoke 71, agy smoke 35 — all 0 failed.
 
-CAUTION — the gate script used this session
+CAUTION — the gate script used in the 2026-12-05 session
 (`/tmp/claude-1000/s/267192922449/scratchpad/gate.sh`, session scratch)
-PRINTS pass/fail counts but ALWAYS EXITS 0, and its core step runs
-`-p brain-store -p braind --features grpc`, not the whole workspace. Its
-output was read by hand each time. Before the final push, run a gate
-that exits nonzero on any failure or skip:
-`cargo fmt --all --check && cargo test --workspace --features grpc && cargo test -p brain-evals && cargo build --workspace && scripts/test_t5_backup.sh`
-plus the five client hook suites and `clients/{muse,agy}/scripts/smoke.sh`,
-each checked for exit status (or make the script `set -euo pipefail`).
+PRINTS pass/fail counts but ALWAYS EXITS 0 (`|| echo` masks failures,
+and a quiet build can trip `pipefail` with a false failure), and its
+core step runs `-p brain-store -p braind --features grpc`, not the
+whole workspace. Do NOT rely on patching `gate.sh` with
+`set -euo pipefail`. Before the final push, run each gate check
+directly and verify its own exit status:
+- `cargo fmt --all --check`
+- `cargo test --workspace --features grpc`
+- `cargo test -p brain-evals`
+- `cargo build --workspace`
+- `scripts/test_t5_backup.sh`
+- The surviving client hook test suites (after item 56 deletes the
+  non-retained legacy suites `clients/agy/hooks/tests/test_stop_sweep.sh`,
+  `clients/codex/hooks/tests/test_install_hooks.sh`, and
+  `clients/codex/hooks/tests/test_lifecycle_hooks.sh`, run only the
+  suites that remain — e.g. `clients/agy/hooks/tests/test_bus_pointer.sh`,
+  `clients/claude-code/hooks/tests/test_session_start.sh`,
+  `clients/muse/hooks/tests/test_lifecycle_hooks.sh`, plus any retained
+  seam's suite)
+- Updated `clients/{agy,muse,codex}/scripts/smoke.sh`, requiring
+  `command -v muse` on `PATH` (because `clients/muse/scripts/smoke.sh`
+  otherwise skips `muse skills validate` and exits 0; if a run ever
+  intentionally omits Muse, record that skip explicitly as allowed).
 
 Done this session (plan/braind-hooks): 44–51, 68 (gate 43b), 69, 71,
 74, 79; plan/braind-next: 69, 71, 72.
@@ -81,60 +97,71 @@ Done this session (plan/braind-hooks): 44–51, 68 (gate 43b), 69, 71,
   exponential backoff (2s → 2min, `StartLimitIntervalSec=0`). Live unit
   on onyx updated and reloaded the same day.
 
-## Open findings the owner has NOT yet ruled on (do not fix unasked)
+## Open findings — dispositioned 2026-12-06
 
-Commit-hook Codex P2s, each a small fix plus a red test:
+Commit-hook Codex P2s (owner approved fixing #1–#3 in one builder; #4 skipped):
 1. Item 79 `hooks.rs` (~:444): `plan_install` re-stamps
    `installed_sha256` when it rewrites a file that carries a user-added
    empty group (e.g. braind binary path changed), so a later uninstall
    deletes the file AND the user's group. Violates the owner's
-   keep-user-groups ruling. Recommended fix: keep the prior stamp when a
-   rewrite carries content braind did not write. FIX BEFORE item 64.
+   keep-user-groups ruling. Fix before item 64: keep the prior stamp
+   when a rewrite carries content braind did not write.
 2. Item 51 `prepare.rs:388`: an unreadable / dangling `auth.json` is
    silently omitted instead of refused.
 3. Item 51 `execute.rs:523`: a bare `--codex-bin` not on PATH spends the
    claim before failing.
 4. `install.sh`: `RestartSteps`/`RestartMaxDelaySec` need systemd >= 254;
    older systemd would restart every 2s forever. onyx runs 259 —
-   unaffected.
+   unaffected (no fix).
 
 ## Next steps (in ledger dependency order)
 
 The ledger `requires` edges are authoritative; `plan list ready:true`
-gives the frontier. Order checked against item_deps on 2026-12-05:
+gives the frontier. Order verified against `item_deps` on 2026-12-06:
 
-1. Ask the owner about the open findings above (recommend fixing #1
-   before item 64; offer one builder for #1–#3).
-2. Ready now: item 64 (codex ops settle/revert/abandon; requires
-   49, 68, 79 — done); item 57 (runner pre-flight, PAID scratch,
-   pre-approved); item 70 (observe, scratch). Item 26 is ready but
-   its codex dispatch run is NOT pre-approved spend — ask first.
+1. Fix open P2s #1–#3 in one builder (approved 2026-12-06; #1 before
+   item 64), in parallel with ready zero-spend item 70 (`codex-matched
+   observe`). Item 26 closed `done` on 2026-12-06 (owner waived the
+   scratch dispatched run).
+2. Ready next: item 64 (codex ops settle/revert/abandon; after P2 #1)
+   and item 57 (runner pre-flight, PAID scratch, pre-approved; after P2
+   #2–#3).
 3. Then 75 (requires 64, 74) → 78 (stage-3 pre-flight; requires 75;
    PAID scratch, pre-approved) and 52 DEPLOY to onyx (requires 64 + 75;
    pre-approved; procedure `01M90064DRJX5VPXGTJE3MSXBF` rev 5; bare
    `braind` stays in the Claude plugin, resolved via PATH).
 4. After the deploy (52): 53, 54, 72 (Claude scratch rehearsal, PAID,
    pre-approved); 55 (also requires 64, 70); 58 (requires 57, 70).
+   Gate 67 closes blocked item 33 once 55 is done (item 26 is done);
+   item 58 closes blocked item 21.
 5. Gate 60 (OWNER; requires 53, 54, 55, 57, 72) → owner-gated live
-   61, 62, 63, 73 → 56 (deletes legacy scripts; requires 53–55 AND the
-   live dispositions 61–63) → 59, 77.
-6. Gate 66 (codex stage-2/3 canary) also requires items 21 and 33, both
-   still BLOCKED: 21 closes via item 58; 33 via gate 67 (requires 26 and
-   55). Close those before entering 66; item 76 runs within 66 (requires
-   60, 63, 75, 78).
-7. braind-next: T5 is a strict chain — 54 codex dry-run → 55 codex LIVE
-   flip (owner) → 56 agy dry-run → 57 agy LIVE flip (owner) → 58 claude
-   dry-run → 59 claude LIVE flip (owner); 60 non-harness caller proof
-   (requires 51); soak gate 61 requires 59 AND 60. Gate 50 (owner)
-   requires 45–49; item 49 (Muse scratch rerun) is blocked and its paid
-   rerun is NOT pre-approved even after the Muse quota returns
-   (2026-12-07) — ask first. Item 68 is in_progress and needs a live P6
+   61 (agy), 62 (muse), 73 (claude) AND Gate 66 (codex live canary;
+   requires 21, 33, 60, 65, 68).
+6. Inside Gate 66: item 63 (codex stage-2 live disposition) runs first,
+   then item 76 (codex stage-3 live enablement; requires 60, 63, 75,
+   78; case (c) exact-reply already ruled in
+   `plan/braind-hooks:01M91TZ6XHEYV7JGZRMGJYAZP6` point 4 — exact
+   `last_agent_message`, `learn`/`relearn` allowed, no second owner
+   pause on case (c)).
+7. Item 56 (deletes legacy scripts for non-retained seams) runs ONLY
+   after 53–55 AND all three live dispositions 61, 62, and 63 have
+   recorded their outcomes → then 59, 77.
+8. braind-next: T5 is a strict chain — 54 codex dry-run (paid scratch;
+   needs explicit owner go) → 55 codex LIVE flip (owner) → 56 agy
+   dry-run → 57 agy LIVE flip (owner) → 58 claude dry-run → 59 claude
+   LIVE flip (owner); 60 non-harness caller proof (ready now, zero
+   spend; requires 51); soak gate 61 requires 59 AND 60. Gate 50
+   (owner) requires 45–49; item 49 (Muse scratch rerun) is blocked and
+   its paid rerun is NOT pre-approved even after the Muse quota returns
+   (2026-12-07) — ask first. Item 68 is in_progress and awaits the P6
    re-run.
-8. Closeout: final gate (see CAUTION above), refresh this file, push
-   main. Clean ONLY what this launch owns, after checking it is idle
-   (no process using it): `~/.cache/braind-tgt-main` (`cargo clean`
-   with that CARGO_TARGET_DIR) and `~/code/braind-release` (detached at
-   4c9e177; ask the owner before removing it).
+9. Closeout: final gate (run each check directly per CAUTION above,
+   using only the post-56 surviving suites + updated smoke scripts with
+   `muse` on PATH), refresh this file, push main. Clean ONLY what this
+   launch owns, after checking it is idle (no process using it):
+   `~/.cache/braind-tgt-main` (`cargo clean` with that CARGO_TARGET_DIR)
+   and `~/code/braind-release` (detached at 4c9e177; ask the owner
+   before removing it).
 
 PAID RUNS: the launch goal pre-approves scratch spend ONLY for hooks
 items 57, 72, 76 and 78. Anything else (hooks 26, next 49, …) needs the
@@ -147,8 +174,9 @@ Watch points (designed stops, not defects):
 - Item 64 test 4 assumes the live hooks.json still has continuity; on
   2026-12-05 the v2 `installed_sha256` equalled the live file
   (661fe819…).
-- Owner questions still open from earlier: hooks 15 (recommended:
-  wait for the Rust version) and hooks 6 (recommended: no review item).
+- Owner rulings recorded 2026-12-06: hooks 15 waits for the Rust port
+  in epic 59; hooks 6 needs no review item; hooks 26 scratch dispatch
+  run waived (item 26 marked `done`).
 
 ## Environment and hygiene
 

@@ -8,7 +8,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
@@ -203,23 +205,57 @@ pub fn discover(
     })
 }
 
-/// The expected pointer: the shipped braind hook's SessionStart output, run once.
-pub fn pointer(braind_bin: &Path, home: &Path, codex_home: &Path) -> Result<String, String> {
-    let fail = |why: String| format!("refusing: the braind pointer probe {why}");
-    let mut child = Command::new(braind_bin)
-        .args(["hook", "session-start", "--harness", "codex"])
-        .env("HOME", home)
-        .env("CODEX_HOME", codex_home)
+const SESSION_START_STDIN: &[u8] = br#"{"hook_event_name":"SessionStart","source":"startup"}"#;
+
+fn is_executable_file(p: &Path) -> bool {
+    fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+/// Resolve an executable: explicit paths must be executable files; bare command
+/// names are resolved on non-empty `PATH` entries (never searching cwd via an
+/// empty `PATH` or empty `PATH` segment).
+pub fn resolve_executable(bin: &Path) -> Result<PathBuf, String> {
+    let mut comps = bin.components();
+    let is_bare = !bin.as_os_str().as_bytes().contains(&b'/')
+        && matches!(comps.next(), Some(Component::Normal(_)))
+        && comps.next().is_none();
+    if is_bare {
+        return std::env::var_os("PATH")
+            .filter(|p| !p.is_empty())
+            .and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map(|d| d.join(bin))
+                    .find(|c| is_executable_file(c))
+            })
+            .ok_or_else(|| format!("{} not found on PATH (or not executable)", bin.display()));
+    }
+    if is_executable_file(bin) {
+        Ok(bin.to_path_buf())
+    } else {
+        Err(format!(
+            "{} does not exist or is not executable",
+            bin.display()
+        ))
+    }
+}
+
+/// Run a SessionStart hook command once with the pinned startup stdin and return
+/// its non-empty `hookSpecificOutput.additionalContext` string.
+pub fn probe_additional_context(cmd: &mut Command, subject: &str) -> Result<String, String> {
+    let fail = |why: String| format!("refusing: {subject} {why}");
+    let prog = cmd.get_program().to_string_lossy().into_owned();
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| fail(format!("cannot run {}: {e}", braind_bin.display())))?;
+        .map_err(|e| fail(format!("cannot run {prog}: {e}")))?;
     let _ = child
         .stdin
         .take()
-        .ok_or("no stdin")?
-        .write_all(br#"{"hook_event_name":"SessionStart","source":"startup"}"#);
+        .ok_or_else(|| fail("no stdin".into()))?
+        .write_all(SESSION_START_STDIN);
     let out = child.wait_with_output().map_err(|e| fail(e.to_string()))?;
     if !out.status.success() {
         return Err(fail(format!("exited {:?}", out.status.code())));
@@ -232,11 +268,18 @@ pub fn pointer(braind_bin: &Path, home: &Path, codex_home: &Path) -> Result<Stri
     }
 }
 
-/// N: how many developer `hooks.additional_context` slots carry exactly `pointer`.
-pub fn delivery_count(rollout: &Path, pointer: &str) -> usize {
-    let Ok(text) = fs::read_to_string(rollout) else {
-        return 0;
-    };
+/// The expected pointer: the shipped braind hook's SessionStart output, run once.
+pub fn pointer(braind_bin: &Path, home: &Path, codex_home: &Path) -> Result<String, String> {
+    let mut cmd = Command::new(braind_bin);
+    cmd.args(["hook", "session-start", "--harness", "codex"])
+        .env("HOME", home)
+        .env("CODEX_HOME", codex_home);
+    probe_additional_context(&mut cmd, "the braind pointer probe")
+}
+
+/// Count top-level developer `hooks.additional_context` string slots in rollout text;
+/// when `pointer` is `Some(want)`, count only slots whose text equals `want`.
+pub fn count_hook_slots(text: &str, pointer: Option<&str>) -> usize {
     let mut n = 0;
     for v in text
         .lines()
@@ -249,12 +292,21 @@ pub fn delivery_count(rollout: &Path, pointer: &str) -> usize {
         let kinds =
             p["internal_chat_message_metadata_passthrough"]["content_item_kinds"].as_array();
         for (i, kind) in kinds.into_iter().flatten().enumerate() {
-            if kind == "hooks.additional_context" && p["content"][i]["text"] == pointer {
+            if kind == "hooks.additional_context"
+                && p["content"][i]["text"]
+                    .as_str()
+                    .is_some_and(|t| pointer.is_none_or(|want| t == want))
+            {
                 n += 1;
             }
         }
     }
     n
+}
+
+/// N: how many developer `hooks.additional_context` slots carry exactly `pointer`.
+pub fn delivery_count(rollout: &Path, pointer: &str) -> usize {
+    fs::read_to_string(rollout).map_or(0, |text| count_hook_slots(&text, Some(pointer)))
 }
 
 /// Per-task `hook_delivery` (part 4 vocabulary).

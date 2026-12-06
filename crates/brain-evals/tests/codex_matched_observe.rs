@@ -543,3 +543,37 @@ fn t9_zst_or_missing_rollout_refuses() {
         "observe should refuse a missing/.zst rollout before running any producer"
     );
 }
+
+/// 10. Empty PATH or an empty PATH segment must not search cwd for a bare producer name.
+#[test]
+fn t10_empty_path_or_empty_path_segment_does_not_search_cwd() {
+    let f = Fixture::new();
+    let rollout = f.tmp.path().join("rollout.jsonl");
+    write_rollout(
+        &rollout,
+        &[dev_line(&["hooks.additional_context"], &[RUST_TEXT])],
+    );
+    let cwd_dir = f.tmp.path().join("cwd-trap");
+    let trap = cwd_dir.join("cwd-only-producer");
+    write_exe(&trap, &producer_script("cwd trap text", None));
+
+    for bad_path in ["", ":/nonexistent-dir-xyz", "/nonexistent-dir-xyz:"] {
+        let out = Command::new(BIN)
+            .current_dir(&cwd_dir)
+            .env("PATH", bad_path)
+            .args([
+                "observe",
+                "--rollout",
+                rollout.to_str().unwrap(),
+                "--producer",
+                "trap=cwd-only-producer",
+            ])
+            .output()
+            .unwrap();
+        let err = assert_refused(&out);
+        assert!(
+            err.contains("trap") && err.contains("PATH"),
+            "PATH={bad_path:?}: expected PATH refusal naming producer, got: {err}"
+        );
+    }
+}

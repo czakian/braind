@@ -7,10 +7,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -170,45 +168,6 @@ pub fn layer(codex_home: &Path, scratch: &Path) -> Result<Layer, String> {
 /// The zone every codex child runs in; `rollout` accepts only this `<timezone>`.
 pub const CHILD_TZ: &str = "Etc/UTC";
 
-fn is_executable_file(p: &Path) -> bool {
-    fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-}
-
-/// Resolve `--codex-bin` before the scratch is claimed: explicit paths must be
-/// executable files; bare command names are resolved on `PATH`.
-fn resolve_codex_bin(bin: &Path) -> Result<PathBuf, String> {
-    let mut comps = bin.components();
-    let is_bare = !bin.as_os_str().as_bytes().contains(&b'/')
-        && matches!(comps.next(), Some(Component::Normal(_)))
-        && comps.next().is_none();
-    if is_bare {
-        if let Some(paths) = std::env::var_os("PATH").filter(|p| !p.is_empty()) {
-            for dir in std::env::split_paths(&paths) {
-                let cand = if dir.as_os_str().is_empty() {
-                    PathBuf::from(".").join(bin)
-                } else {
-                    dir.join(bin)
-                };
-                if is_executable_file(&cand) {
-                    return Ok(cand);
-                }
-            }
-        }
-        return Err(refuse(format!(
-            "codex binary {} not found on PATH (or not executable)",
-            bin.display()
-        )));
-    }
-    if is_executable_file(bin) {
-        Ok(bin.to_path_buf())
-    } else {
-        Err(refuse(format!(
-            "codex binary {} does not exist or is not executable",
-            bin.display()
-        )))
-    }
-}
-
 fn validate(args: &Args) -> Result<Plan, String> {
     if args.hook_stage && !args.bypass_hook_trust {
         return Err(refuse(
@@ -308,7 +267,8 @@ fn validate(args: &Args) -> Result<Plan, String> {
         pointer,
         command: discovery.braind_command,
     };
-    let codex_bin = resolve_codex_bin(&args.codex_bin)?;
+    let codex_bin = hookstage::resolve_executable(&args.codex_bin)
+        .map_err(|why| refuse(format!("codex binary {why}")))?;
     let layer = layer(&codex_home, &scratch)?;
     Ok(Plan {
         settings: (pin.approval_policy.clone(), pin.sandbox_mode.clone()),

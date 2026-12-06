@@ -4,17 +4,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::fingerprint::{sha256_file, sha256_hex};
 use crate::hookstage;
-
-const STDIN: &[u8] = br#"{"hook_event_name":"SessionStart","source":"startup"}"#;
 
 pub struct Args {
     pub rollout: PathBuf,
@@ -59,9 +55,14 @@ pub fn run(args: &Args) -> Result<String, String> {
             .ok_or_else(|| {
                 format!("refusing: producer {label:?} command {command:?} unparsable")
             })?;
-        let bin = resolve_first_word(label, &words[0])?;
+        let bin = hookstage::resolve_executable(Path::new(&words[0]))
+            .and_then(|p| fs::canonicalize(&p).map_err(|e| format!("{}: {e}", p.display())))
+            .map_err(|why| format!("refusing: producer {label:?} {why}"))?;
         let file_sha256 = sha256_file(&bin)?;
-        let pointer = probe_producer(label, &bin, &words[1..])?;
+        let mut cmd = Command::new(&bin);
+        cmd.args(&words[1..]);
+        let pointer =
+            hookstage::probe_additional_context(&mut cmd, &format!("producer {label:?}"))?;
         let pointer_sha256 = sha256_hex(pointer.as_bytes());
         if let Some(prev) = seen.insert(pointer_sha256.clone(), label.clone()) {
             return Err(format!(
@@ -70,80 +71,13 @@ pub fn run(args: &Args) -> Result<String, String> {
         }
         rows.push(json!({
             "label": label, "command": command, "file_sha256": file_sha256,
-            "pointer_sha256": pointer_sha256, "n": hookstage::delivery_count(&canon, &pointer),
+            "pointer_sha256": pointer_sha256, "n": hookstage::count_hook_slots(&text, Some(&pointer)),
         }));
     }
 
     serde_json::to_string(&json!({
         "rollout": shown, "rollout_sha256": rollout_sha256,
-        "slots_total": count_slots(&text), "producers": rows,
+        "slots_total": hookstage::count_hook_slots(&text, None), "producers": rows,
     }))
     .map_err(|e| e.to_string())
-}
-
-fn resolve_first_word(label: &str, word: &str) -> Result<PathBuf, String> {
-    let fail = |why: String| format!("refusing: producer {label:?} {why}");
-    let cand = if word.contains('/') {
-        PathBuf::from(word)
-    } else {
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .map(|d| d.join(word))
-            .find(|c| {
-                fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            })
-            .ok_or_else(|| fail(format!("executable {word:?} not on PATH")))?
-    };
-    let resolved = fs::canonicalize(&cand).map_err(|e| fail(format!("{}: {e}", cand.display())))?;
-    if !fs::metadata(&resolved).is_ok_and(|m| m.is_file()) {
-        return Err(fail(format!("{} is not a file", resolved.display())));
-    }
-    Ok(resolved)
-}
-
-fn probe_producer(label: &str, bin: &Path, args: &[String]) -> Result<String, String> {
-    let fail = |why: String| format!("refusing: producer {label:?} {why}");
-    let mut child = Command::new(bin)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| fail(format!("cannot run {}: {e}", bin.display())))?;
-    let _ = child
-        .stdin
-        .take()
-        .ok_or_else(|| fail("no stdin".into()))?
-        .write_all(STDIN);
-    let out = child.wait_with_output().map_err(|e| fail(e.to_string()))?;
-    if !out.status.success() {
-        return Err(fail(format!("exited {:?}", out.status.code())));
-    }
-    let v: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| fail(format!("printed unparsable output ({e})")))?;
-    match v["hookSpecificOutput"]["additionalContext"].as_str() {
-        Some(s) if !s.is_empty() => Ok(s.to_string()),
-        _ => Err(fail("printed no additionalContext".into())),
-    }
-}
-
-/// Every top-level developer `hooks.additional_context` slot, whatever its text.
-fn count_slots(text: &str) -> usize {
-    let mut total = 0;
-    for v in text
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-    {
-        let p = &v["payload"];
-        if v["type"] != "response_item" || p["type"] != "message" || p["role"] != "developer" {
-            continue;
-        }
-        let kinds =
-            p["internal_chat_message_metadata_passthrough"]["content_item_kinds"].as_array();
-        for (i, kind) in kinds.into_iter().flatten().enumerate() {
-            if kind == "hooks.additional_context" && p["content"][i]["text"].is_string() {
-                total += 1;
-            }
-        }
-    }
-    total
 }

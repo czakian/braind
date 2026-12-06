@@ -1,8 +1,10 @@
 //! braind — one binary, subcommands (DESIGN-v1 §8, §12): `serve` (the
 //! default) runs the daemon; the rest are tools around it. `corpus import`
-//! and `connect` are ordinary MCP clients of the running daemon; `migrate` and
-//! `reembed` run standalone, holding the home's lock while the daemon is
-//! down, with the host's encoders.
+//! (gRPC by default in `--features grpc` builds, with `--transport http`
+//! selectable through soak), `shim` (gRPC) and `connect` (legacy HTTP) are
+//! ordinary clients of the running daemon; `migrate` and `reembed` run
+//! standalone, holding the home's lock while the daemon is down, with the
+//! host's encoders.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,7 +25,9 @@ USAGE:
                                       import v0 brains (daemon stopped; --dry-run plans only)
   braind reembed (<brain>... | --all) rebuild partitions under the host model (daemon stopped)
   braind corpus import <path>... --brain <name> [--create] [--description <text>] [--update]
+                       [--transport auto|grpc|http]
                                       import seed markdown through the running daemon
+                                      (auto uses gRPC in --features grpc builds; http selectable)
   braind connect                      a stdio MCP server relayed to the running daemon, for
                                       clients without a headersHelper (codex, agy)
   braind shim [--harness <name>] [--model <name>] [--harness-session <id>] [--persona <label>]
@@ -42,6 +46,8 @@ USAGE:
 
 ENVIRONMENT:
   BRAIND_HOME   the home (default ~/.braind): brains/, catalog, config.toml, token
+  BRAIND_CORPUS_TRANSPORT
+                corpus import transport override: auto (default) | grpc | http (--transport wins)
   BRAIND_SHIM_HARNESS / BRAIND_SHIM_MODEL / BRAIND_SHIM_HARNESS_SESSION / BRAIND_SHIM_PERSONA /
   BRAIND_SHIM_CWD / BRAIND_SHIM_PARENT_AGENT_ID / BRAIND_SHIM_SUBSCRIPTIONS (comma-separated)
                 shim agent-registration labels (flags win over the environment)
@@ -520,6 +526,13 @@ async fn corpus(home: PathBuf, mut args: Args) {
     let create = args.flag("--create");
     let update = args.flag("--update");
     let description = args.value("--description");
+    let transport_arg = args
+        .value("--transport")
+        .or_else(|| std::env::var("BRAIND_CORPUS_TRANSPORT").ok());
+    let requested_transport = match transport_arg.as_deref() {
+        Some(raw) => braind::corpus::CorpusTransport::parse(raw).unwrap_or_else(|e| die(e)),
+        None => braind::corpus::CorpusTransport::Auto,
+    };
     let paths: Vec<PathBuf> = args.positional().into_iter().map(PathBuf::from).collect();
     if paths.is_empty() {
         die("corpus import needs at least one file or directory");
@@ -533,15 +546,36 @@ async fn corpus(home: PathBuf, mut args: Args) {
         .map(|f| braind::corpus::parse_seed(f, &root).unwrap_or_else(|e| die(e)))
         .collect();
     let config = load_config(&home);
-    let mut client = braind::client::McpClient::for_home(&home, &config).unwrap_or_else(|e| die(e));
-    client.initialize().await.unwrap_or_else(|e| die(e));
+    let resolved = requested_transport
+        .resolve(&config, cfg!(feature = "grpc"))
+        .unwrap_or_else(|e| die(e));
     let opts = braind::corpus::ImportOptions {
         brain,
         create,
         description,
         update,
     };
-    match braind::corpus::import(&mut client, &seeds, &opts).await {
+    let result = match resolved {
+        braind::corpus::ResolvedTransport::Grpc => {
+            #[cfg(feature = "grpc")]
+            {
+                let mut client =
+                    braind::corpus::GrpcCaller::for_config(&config).unwrap_or_else(|e| die(e));
+                braind::corpus::import(&mut client, &seeds, &opts).await
+            }
+            #[cfg(not(feature = "grpc"))]
+            {
+                unreachable!("resolve() rejects gRPC without the grpc feature")
+            }
+        }
+        braind::corpus::ResolvedTransport::Http => {
+            let mut client =
+                braind::client::McpClient::for_home(&home, &config).unwrap_or_else(|e| die(e));
+            client.initialize().await.unwrap_or_else(|e| die(e));
+            braind::corpus::import(&mut client, &seeds, &opts).await
+        }
+    };
+    match result {
         Ok(r) => print_json(&r),
         Err(e) => die(e),
     }

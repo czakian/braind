@@ -3542,4 +3542,36 @@ mod stage3 {
         assert!(st.get("stop_commands").is_none());
         assert_eq!(cfg_bytes(&h), orig_cfg);
     }
+
+    #[test]
+    fn help_flags_exit_zero_and_list_stage3_and_ops_init_usage() {
+        for flag in ["--help", "-h"] {
+            let o = Command::new(env!("CARGO_BIN_EXE_braind"))
+                .args(["install", "codex", flag])
+                .output()
+                .unwrap();
+            ok(&o);
+            let out = String::from_utf8_lossy(&o.stdout);
+            for tok in [
+                "--stop-hook",
+                "--revert",
+                "--offline",
+                "--unrecorded",
+                "--ops-brain",
+                "--stage 1|2|3",
+            ] {
+                assert!(out.contains(tok), "codex {flag} missing {tok}: {out}");
+            }
+            let o2 = Command::new(env!("CARGO_BIN_EXE_braind"))
+                .args(["install", "ops-init", flag])
+                .output()
+                .unwrap();
+            ok(&o2);
+            let out2 = String::from_utf8_lossy(&o2.stdout);
+            assert!(
+                out2.contains("braind install ops-init") && out2.contains("--ops-brain"),
+                "ops-init {flag}: {out2}"
+            );
+        }
+    }
 }

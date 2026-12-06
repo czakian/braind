@@ -40,15 +40,10 @@ impl HookEvent {
         }
     }
     pub(super) fn stage(self) -> u8 {
-        match self {
-            Self::SessionStart => 2,
-            Self::Stop => 3,
-        }
-    }
-    fn subcommand(self) -> &'static str {
-        match self {
-            Self::SessionStart => " hook session-start --harness codex",
-            Self::Stop => " hook stop --harness codex",
+        if self == Self::SessionStart {
+            2
+        } else {
+            3
         }
     }
 }
@@ -143,15 +138,14 @@ fn render_state_v3(
     commands: Vec<String>,
     stop_commands: Vec<String>,
 ) -> String {
-    serde_json::to_string_pretty(&StateV3 {
+    let st = StateV3 {
         version: 3,
         created_hooks_json,
         installed_sha256,
         commands,
         stop_commands,
-    })
-    .expect("serializes")
-        + "\n"
+    };
+    serde_json::to_string_pretty(&st).expect("serializes") + "\n"
 }
 
 /// What the state file says about stages 2 and 3 (absent: nothing recorded).
@@ -266,13 +260,13 @@ fn read_target(path: &Path) -> Result<Option<(J, String)>, String> {
 /// Read-only view of `hooks.<event>` without creating missing keys.
 fn event_groups(doc: &J, ev: HookEvent) -> Result<Option<&[J]>, String> {
     let shape = || format!("hooks.json: hooks.{} is not an array of groups", ev.name());
-    let J::Obj(top) = doc else {
+    let Some(top) = doc.obj() else {
         return Err(shape());
     };
     let Some(hv) = top.get("hooks") else {
         return Ok(None);
     };
-    let J::Obj(events) = hv else {
+    let Some(events) = hv.obj() else {
         return Err(shape());
     };
     match events.get(ev.name()) {
@@ -282,9 +276,8 @@ fn event_groups(doc: &J, ev: HookEvent) -> Result<Option<&[J]>, String> {
     }
 }
 
-/// Mutable `hooks.<event>` array, created (with `hooks`) when absent.
-fn event_groups_mut(doc: &mut J, ev: HookEvent) -> Result<&mut Vec<J>, String> {
-    let shape = || format!("hooks.json: hooks.{} is not an array of groups", ev.name());
+fn groups_mut_by_name<'a>(doc: &'a mut J, name: &str) -> Result<&'a mut Vec<J>, String> {
+    let shape = || format!("hooks.json: hooks.{name} is not an array of groups");
     let J::Obj(top) = doc else {
         return Err(shape());
     };
@@ -295,12 +288,17 @@ fn event_groups_mut(doc: &mut J, ev: HookEvent) -> Result<&mut Vec<J>, String> {
         return Err(shape());
     };
     match events
-        .entry(ev.name().into())
+        .entry(name.into())
         .or_insert_with(|| J::Arr(Vec::new()))
     {
         J::Arr(groups) => Ok(groups),
         _ => Err(shape()),
     }
+}
+
+/// Mutable `hooks.<event>` array, created (with `hooks`) when absent.
+fn event_groups_mut(doc: &mut J, ev: HookEvent) -> Result<&mut Vec<J>, String> {
+    groups_mut_by_name(doc, ev.name())
 }
 
 /// What the ownership rules find under one event.
@@ -373,22 +371,37 @@ fn scan(doc: &J, ev: HookEvent, managed: &HashSet<String>, m: &str) -> Result<Fo
     })
 }
 
-enum FileOp {
+/// Owned file plan for hooks.json (install, uninstall, settle, revert).
+pub(super) enum PlannedOwned {
     Keep,
     Write(String),
     Remove,
 }
 
+fn remove_slot(groups: &mut Vec<J>, gi: usize) {
+    if gi + 1 == groups.len() {
+        groups.pop();
+    } else {
+        groups[gi] = group_with(Vec::new());
+    }
+}
+
 /// A decided, validated hooks operation (stage 2 and/or stage 3): nothing written yet.
 pub struct Plan {
-    target: PathBuf,
-    state_path: PathBuf,
-    existed: bool,
-    file: FileOp,
-    /// `Some(text)` to write the state file, `None` to leave it.
+    pub(super) target: PathBuf,
+    pub(super) state_path: PathBuf,
+    pub(super) existed: bool,
+    pub(super) file: PlannedOwned,
     state_write: Option<String>,
     state_remove: bool,
-    msgs: Vec<(u8, String)>,
+    pub(super) msgs: Vec<(u8, String)>,
+}
+
+/// What a plan will do to one file, readable before `apply`.
+pub enum Planned<'a> {
+    Keep,
+    Write(&'a str),
+    Remove,
 }
 
 impl Plan {
@@ -397,20 +410,24 @@ impl Plan {
             target: home.join("hooks.json"),
             state_path: home.join(STATE),
             existed,
-            file: FileOp::Keep,
+            file: PlannedOwned::Keep,
             state_write: None,
             state_remove: false,
             msgs: Vec::new(),
         }
     }
 
-    /// Writes in a fixed order: hooks.json first, then the state file (write
-    /// or remove). A crash between the two leaves the new hooks.json beside
-    /// the old record, so a rerun must not re-plan the state from the file:
-    /// settle from the planned text (`planned_state`) instead.
+    fn set_state_if_changed(&mut self, state: String) -> Result<(), String> {
+        if read(&self.state_path)?.as_deref() != Some(state.as_bytes()) {
+            self.state_write = Some(state);
+        }
+        Ok(())
+    }
+
     pub fn apply(&self, dry_run: bool) -> Result<(), String> {
-        let mutates =
-            !matches!(self.file, FileOp::Keep) || self.state_write.is_some() || self.state_remove;
+        let mutates = !matches!(self.file, PlannedOwned::Keep)
+            || self.state_write.is_some()
+            || self.state_remove;
         let would = if dry_run && mutates { "would " } else { "" };
         for (st, msg) in &self.msgs {
             println!("stage {st}: {would}{msg}");
@@ -419,14 +436,14 @@ impl Plan {
             return Ok(());
         }
         match &self.file {
-            FileOp::Keep => {}
-            FileOp::Write(text) => {
+            PlannedOwned::Keep => {}
+            PlannedOwned::Write(text) => {
                 if self.existed {
                     backup_once(&self.target, BACKUP_SUFFIX)?;
                 }
                 write_atomic(&self.target, text.as_bytes())?;
             }
-            FileOp::Remove => {
+            PlannedOwned::Remove => {
                 fs::remove_file(&self.target).map_err(|e| io_err("remove", &self.target, e))?
             }
         }
@@ -438,21 +455,12 @@ impl Plan {
         }
         Ok(())
     }
-}
 
-/// What a plan will do to one file, readable before `apply`.
-pub enum Planned<'a> {
-    Keep,
-    Write(&'a str),
-    Remove,
-}
-
-impl Plan {
     pub fn planned_file(&self) -> Planned<'_> {
         match &self.file {
-            FileOp::Keep => Planned::Keep,
-            FileOp::Write(text) => Planned::Write(text),
-            FileOp::Remove => Planned::Remove,
+            PlannedOwned::Keep => Planned::Keep,
+            PlannedOwned::Write(text) => Planned::Write(text),
+            PlannedOwned::Remove => Planned::Remove,
         }
     }
 
@@ -464,28 +472,15 @@ impl Plan {
         }
     }
 
+    #[cfg(test)]
     pub fn target(&self) -> &Path {
         &self.target
     }
 
+    #[cfg(test)]
     pub fn state_path(&self) -> &Path {
         &self.state_path
     }
-
-    pub(super) fn existed(&self) -> bool {
-        self.existed
-    }
-
-    pub(super) fn msgs(&self) -> &[(u8, String)] {
-        &self.msgs
-    }
-}
-
-/// Owned file plan for revert/settle on hooks.json.
-pub(super) enum PlannedOwned {
-    Keep,
-    Write(String),
-    Remove,
 }
 
 /// One owned registration inside hooks.json, preserving key order via `group_raw`.
@@ -608,14 +603,10 @@ pub(super) fn plan_revert_hooks(
                     continue;
                 };
                 for gi in (0..groups.len()).rev() {
-                    let hit = unfiltered_entries(&groups[gi])
-                        .is_some_and(|es| es.iter().any(|e| is_managed_entry(e, ev_managed)));
-                    if hit {
-                        if gi + 1 == groups.len() {
-                            groups.pop();
-                        } else {
-                            groups[gi] = group_with(Vec::new());
-                        }
+                    if unfiltered_entries(&groups[gi])
+                        .is_some_and(|es| es.iter().any(|e| is_managed_entry(e, ev_managed)))
+                    {
+                        remove_slot(groups, gi);
                     }
                 }
             }
@@ -632,22 +623,8 @@ pub(super) fn plan_revert_hooks(
 }
 
 fn apply_pre_entries(doc: &mut J, pre_entries: &[OwnedEntry]) -> Result<(), String> {
-    let J::Obj(top) = doc else {
-        return Err("hooks.json: top level is not an object".into());
-    };
-    let J::Obj(events) = top
-        .entry("hooks".into())
-        .or_insert_with(|| J::Obj(Map::new()))
-    else {
-        return Err("hooks.json: hooks is not an object".into());
-    };
     for e in pre_entries {
-        let J::Arr(groups) = events
-            .entry(e.event.clone())
-            .or_insert_with(|| J::Arr(Vec::new()))
-        else {
-            return Err(format!("hooks.json: hooks.{} is not an array", e.event));
-        };
+        let groups = groups_mut_by_name(doc, &e.event)?;
         let group: J = serde_json::from_str(&e.group_raw)
             .map_err(|err| format!("saved inverse group invalid JSON: {err}"))?;
         while groups.len() < e.g {
@@ -680,43 +657,43 @@ pub(super) fn hook_command_for(ev: HookEvent, exe: Option<&Path>) -> Result<Stri
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
     };
-    Ok(quoted + ev.subcommand())
+    let sub = if ev == HookEvent::SessionStart {
+        " hook session-start --harness codex"
+    } else {
+        " hook stop --harness codex"
+    };
+    Ok(quoted + sub)
 }
 
 fn single_cmd(cmds: &[String]) -> Option<&str> {
     (cmds.len() == 1).then(|| cmds[0].as_str())
 }
 
-fn resolve_event_cmds(
-    events: &[HookEvent],
-    exe: Option<&Path>,
-) -> Result<Vec<(HookEvent, String)>, String> {
-    events
-        .iter()
-        .map(|&ev| Ok((ev, hook_command_for(ev, exe)?)))
-        .collect()
-}
-
-pub(super) fn plan_install_events(
+pub(super) fn plan_events(
     home: &Path,
     events: &[HookEvent],
     exe: Option<&Path>,
+    uninstall: bool,
 ) -> Result<Plan, String> {
-    plan_install_cmds(home, &resolve_event_cmds(events, exe)?)
+    let cmds: Vec<_> = events
+        .iter()
+        .map(|&ev| Ok((ev, hook_command_for(ev, exe)?)))
+        .collect::<Result<_, String>>()?;
+    if uninstall {
+        plan_uninstall_cmds(home, &cmds)
+    } else {
+        plan_install_cmds(home, &cmds)
+    }
 }
 
 pub(super) fn plan_install_cmds(home: &Path, cmds: &[(HookEvent, String)]) -> Result<Plan, String> {
     let st = load_state(home)?;
-    let target = home.join("hooks.json");
-    let found = read_target(&target)?;
+    let found = read_target(&home.join("hooks.json"))?;
     let mut plan = Plan::new(home, found.is_some());
     let created = found.is_none() || st.created;
-    let prior_continuous = match &found {
-        None => true,
-        Some((_, orig_sha)) => {
-            st.created && st.installed_sha256.as_deref() == Some(orig_sha.as_str())
-        }
-    };
+    let prior_continuous = found.as_ref().is_none_or(|(_, orig_sha)| {
+        st.created && st.installed_sha256.as_deref() == Some(orig_sha.as_str())
+    });
     let mut changed = true;
     let doc = match found {
         None => {
@@ -732,7 +709,6 @@ pub(super) fn plan_install_cmds(home: &Path, cmds: &[(HookEvent, String)]) -> Re
         }
         Some((mut doc, _)) => {
             let before = render(&doc);
-            // Scan and validate every selected event before mutating anything.
             let mut scanned = Vec::with_capacity(cmds.len());
             for (ev, m) in cmds {
                 let f = scan(&doc, *ev, &st.managed_for(*ev, m), m)?;
@@ -748,21 +724,19 @@ pub(super) fn plan_install_cmds(home: &Path, cmds: &[(HookEvent, String)]) -> Re
                 scanned.push((*ev, m.as_str(), f));
             }
             for (ev, m, f) in scanned {
-                let before_ev = render(&doc);
                 let groups = event_groups_mut(&mut doc, ev)?;
-                match f.owned {
+                let want = owned_group(m);
+                let ev_changed = match f.owned {
+                    Some(gi) if groups[gi] == want => false,
                     Some(gi) => {
-                        if let J::Obj(g) = &mut groups[gi] {
-                            if let Some(J::Arr(e)) = g.get_mut("hooks") {
-                                if let Some(J::Obj(entry)) = e.first_mut() {
-                                    entry.insert("command".into(), J::Str(m.into()));
-                                }
-                            }
-                        }
+                        groups[gi] = want;
+                        true
                     }
-                    None => groups.push(owned_group(m)),
-                }
-                let ev_changed = render(&doc) != before_ev;
+                    None => {
+                        groups.push(want);
+                        true
+                    }
+                };
                 plan.msgs.push((
                     ev.stage(),
                     if ev_changed {
@@ -780,16 +754,12 @@ pub(super) fn plan_install_cmds(home: &Path, cmds: &[(HookEvent, String)]) -> Re
             doc
         }
     };
-    let next_ss = cmds
-        .iter()
-        .find(|(ev, _)| *ev == HookEvent::SessionStart)
-        .map_or_else(|| st.commands.clone(), |(_, m)| vec![m.clone()]);
-    let next_stop = cmds
-        .iter()
-        .find(|(ev, _)| *ev == HookEvent::Stop)
-        .map_or_else(|| st.stop_commands.clone(), |(_, m)| vec![m.clone()]);
-    // Stamp only when freshly created or rewriting a purely braind-owned file
-    // with unbroken prior continuity; otherwise carry the prior stamp.
+    let next = |ev: HookEvent| {
+        cmds.iter()
+            .find(|(e, _)| *e == ev)
+            .map_or_else(|| st.cmds(ev).to_vec(), |(_, m)| vec![m.clone()])
+    };
+    let (next_ss, next_stop) = (next(HookEvent::SessionStart), next(HookEvent::Stop));
     let mut installed_sha256 = st.installed_sha256;
     if changed {
         let text = render(&doc);
@@ -798,21 +768,11 @@ pub(super) fn plan_install_cmds(home: &Path, cmds: &[(HookEvent, String)]) -> Re
         {
             installed_sha256 = Some(sha(text.as_bytes()));
         }
-        plan.file = FileOp::Write(text);
+        plan.file = PlannedOwned::Write(text);
     }
     let state = render_state_v3(created, installed_sha256, next_ss, next_stop);
-    if read(&plan.state_path)?.as_deref() != Some(state.as_bytes()) {
-        plan.state_write = Some(state);
-    }
+    plan.set_state_if_changed(state)?;
     Ok(plan)
-}
-
-pub(super) fn plan_uninstall_events(
-    home: &Path,
-    events: &[HookEvent],
-    exe: Option<&Path>,
-) -> Result<Plan, String> {
-    plan_uninstall_cmds(home, &resolve_event_cmds(events, exe)?)
 }
 
 pub(super) fn plan_uninstall_cmds(
@@ -820,24 +780,25 @@ pub(super) fn plan_uninstall_cmds(
     cmds: &[(HookEvent, String)],
 ) -> Result<Plan, String> {
     let st = load_state(home)?;
-    let target = home.join("hooks.json");
-    let found = read_target(&target)?;
+    let found = read_target(&home.join("hooks.json"))?;
     let mut plan = Plan::new(home, found.is_some());
     let keep = |drop: bool, v: &[String]| if drop { Vec::new() } else { v.to_vec() };
     let has_ev = |ev: HookEvent| cmds.iter().any(|(e, _)| *e == ev);
     let Some((mut doc, orig_sha)) = found else {
-        let next_ss = keep(has_ev(HookEvent::SessionStart), &st.commands);
-        let next_stop = keep(has_ev(HookEvent::Stop), &st.stop_commands);
+        let (next_ss, next_stop) = (
+            keep(has_ev(HookEvent::SessionStart), &st.commands),
+            keep(has_ev(HookEvent::Stop), &st.stop_commands),
+        );
         if st.present {
             if next_ss.is_empty() && next_stop.is_empty() {
                 plan.state_remove = true;
-            } else if next_ss != st.commands || next_stop != st.stop_commands {
-                plan.state_write = Some(render_state_v3(
+            } else {
+                plan.set_state_if_changed(render_state_v3(
                     st.created,
                     st.installed_sha256,
                     next_ss,
                     next_stop,
-                ));
+                ))?;
             }
         }
         plan.msgs.push((
@@ -846,10 +807,10 @@ pub(super) fn plan_uninstall_cmds(
         ));
         return Ok(plan);
     };
-    let mut scanned = Vec::with_capacity(cmds.len());
-    for (ev, m) in cmds {
-        scanned.push((*ev, scan(&doc, *ev, &st.managed_for(*ev, m), m)?));
-    }
+    let scanned: Vec<_> = cmds
+        .iter()
+        .map(|(ev, m)| Ok((*ev, scan(&doc, *ev, &st.managed_for(*ev, m), m)?)))
+        .collect::<Result<_, String>>()?;
     let (mut removed_ss, mut removed_stop) = (false, false);
     for (ev, f) in scanned {
         for note in &f.matchers {
@@ -866,12 +827,7 @@ pub(super) fn plan_uninstall_cmds(
             ));
             continue;
         };
-        let groups = event_groups_mut(&mut doc, ev)?;
-        if gi + 1 == groups.len() {
-            groups.pop();
-        } else {
-            groups[gi] = group_with(Vec::new());
-        }
+        remove_slot(event_groups_mut(&mut doc, ev)?, gi);
         match ev {
             HookEvent::SessionStart => removed_ss = true,
             HookEvent::Stop => removed_stop = true,
@@ -880,36 +836,25 @@ pub(super) fn plan_uninstall_cmds(
     if !removed_ss && !removed_stop {
         return Ok(plan);
     }
-    let next_ss = keep(removed_ss, &st.commands);
-    let next_stop = keep(removed_stop, &st.stop_commands);
+    let (next_ss, next_stop) = (
+        keep(removed_ss, &st.commands),
+        keep(removed_stop, &st.stop_commands),
+    );
     let unedited = st.installed_sha256.as_deref() == Some(orig_sha.as_str());
-    let mut emit_kept = || {
-        for (removed, ev) in [
-            (removed_stop, HookEvent::Stop),
-            (removed_ss, HookEvent::SessionStart),
-        ] {
-            if removed {
-                plan.msgs.push((
-                    ev.stage(),
-                    format!("remove the {} registration (hooks.json kept)", ev.name()),
-                ));
-            }
-        }
-    };
-    if next_ss.is_empty() && next_stop.is_empty() {
+    let all_gone = next_ss.is_empty() && next_stop.is_empty();
+    if all_gone {
         plan.state_remove = st.present;
         if st.created && unedited && is_installer_shape(&doc, None, None) {
-            plan.file = FileOp::Remove;
+            plan.file = PlannedOwned::Remove;
             plan.msgs.push((
                 if removed_ss { 2 } else { 3 },
                 "remove hooks.json (installer-created; only scaffolding remains)".into(),
             ));
-        } else {
-            plan.file = FileOp::Write(render(&doc));
-            emit_kept();
+            return Ok(plan);
         }
-    } else {
-        let text = render(&doc);
+    }
+    let text = render(&doc);
+    if !all_gone {
         let next_sha = if st.created
             && unedited
             && is_installer_shape(&doc, single_cmd(&next_ss), single_cmd(&next_stop))
@@ -918,12 +863,19 @@ pub(super) fn plan_uninstall_cmds(
         } else {
             st.installed_sha256
         };
-        plan.file = FileOp::Write(text);
-        let state = render_state_v3(st.created, next_sha, next_ss, next_stop);
-        if read(&plan.state_path)?.as_deref() != Some(state.as_bytes()) {
-            plan.state_write = Some(state);
+        plan.set_state_if_changed(render_state_v3(st.created, next_sha, next_ss, next_stop))?;
+    }
+    plan.file = PlannedOwned::Write(text);
+    for (removed, ev) in [
+        (removed_stop, HookEvent::Stop),
+        (removed_ss, HookEvent::SessionStart),
+    ] {
+        if removed {
+            plan.msgs.push((
+                ev.stage(),
+                format!("remove the {} registration (hooks.json kept)", ev.name()),
+            ));
         }
-        emit_kept();
     }
     Ok(plan)
 }

@@ -70,10 +70,10 @@ Still pauses for the owner (HARD WALL — currently paused here):
 
 ## State of main & onyx (2026-12-06)
 
-- `main` = `02c383f5` (ahead of `origin/main` `a893158`; not pushed until
-  final integrated gate passes or owner asks). Working tree clean; zero
-  agent worktrees; only the user's untouched `~/code/braind-release`
-  (`4c9e177`) remains.
+- `main` = `02c383f5` (last code commit) + handoff refresh commits (ahead
+  of `origin/main` `a893158`; not pushed until final integrated gate
+  passes or owner asks). Working tree clean; zero agent worktrees; only
+  the user's untouched `~/code/braind-release` (`4c9e177`) remains.
 - **Live onyx service (`#52` DONE, `plan/braind-hooks:01M95DR5Q74PN2B932CWJRVEYQ`)**:
   - Deployed `~/.local/bin/braind` built from `f35cc345` (`--features
     grpc,candle,cuda`, `CUDA_COMPUTE_CAP=89`, RTX 4080 SUPER) —
@@ -114,23 +114,31 @@ Still pauses for the owner (HARD WALL — currently paused here):
     + PROTOCOL Amendment 10 (`02c383f5`, protocol `01M8E3E8…` rev 4)
     closing blocked `#21`.
   - Blocked for Muse quota (`2026-12-07`): `#54` §2–§3.
-- `plan/braind-next` (**59/72 done**):
+- `plan/braind-next` (**60/72 done, 0 `in_progress`**):
   - `#60` T5j non-harness caller proof (`046a952`, holdouts wired to
     `#14` via `01M9583T…`), `#31` closed, epics `#7`–`#10` & `#13`
     closed, `#54` T5d Codex dry-run (`01M95EV0…`, PASS, live `~/.codex`
-    untouched).
+    untouched), `#68` closed (`done`; all 5 Analyst deliverables
+    `F15`/`F4`/`F5`/`F6`/`F7` merged and verified).
   - Blocked for Muse quota (`2026-12-07`) + explicit owner go: `#49`,
-    `#50` (`#68` in_progress awaiting P6 rerun).
+    `#50`.
 
 ## Next steps (in exact live execution order after Owner Go)
 
 1. **OWNER PAUSE — Partial Gate #60 + `braind-next #55` (T5e)**:
-   Collect and record a Partial Gate `#60` decision record (covering
-   Agy, Claude, Codex Starting State / `legacy n = 1` resolution, `N+C`
-   + `b1432670…` digest binding, `#76` Entry 3 scratch `/hooks` trust,
-   and Muse either kept blocked until `2026-12-07` or explicitly
-   `DEFER`), plus explicit `go` for `braind-next #55` (`T5e` live Codex
-   shim flip + post-rollback re-flip + `#61` soak window).
+   Collect and record a Partial Gate `#60` + Gate `#66` decision record
+   covering: Agy (`#61`), Claude (`#73`, `hooks-enabled.json` `4b588747…`
+   parked at `~/.local/share/braind-parked/item72-claude-20261206/`),
+   Codex Starting State (`legacy n = 1` must be cleared to `0` via
+   Starting State B `--uninstall --stage 2` or owner `/hooks` untrust
+   before `T5e`/`L`), `N+C` + `b1432670…` digest binding, `#76` Entry 3
+   scratch `/hooks` trust, post-Gate-60 paid model-spend (`#63` `2d`,
+   Gate `#66` live `codex exec` control/canary arms, `#61/#73/#76` +
+   `next #55–#59` smokes), Gate `#66` live-revert comparator ratification
+   (Stage 1 vs parked `BEFORE`; Stages 2 & 3 vs their `L`-bound live
+   matched controls), and Muse either kept blocked until `2026-12-07` or
+   explicitly `DEFER`; plus explicit `go` for `braind-next #55` (`T5e`
+   live Codex shim flip + post-rollback re-flip + `#61` soak window).
 2. **`braind-next #55` (`T5e` Codex live shim flip) FIRST** — MUST
    finish completely **before** Gate `#66` computes effective-layer
    fingerprint `L` so `~/.codex/config.toml` never mutates mid-control.
@@ -203,7 +211,8 @@ Still pauses for the owner (HARD WALL — currently paused here):
   RAYON_NUM_THREADS=4 NVCC_THREADS=2`.
 - Memory & disk hygiene: `/tmp` is tmpfs (RAM) — always put
   `CARGO_TARGET_DIR` under `~/.cache/braind-tgt-<name>` and `cargo clean`
-  on exit. Never exceed 90% disk usage (`/home` at 82%, 127 GiB free).
+  on exit. Never exceed 90% disk usage (`/home` at 85%, 108 GiB free;
+  zero `braind-tgt-*` caches; zero leaked `auth.json`).
 - Personas: Junior dev `personas:01KWMH77TZAW6KEAV20TVN65QJ`, Architect
   `personas:01KWMH77TZZ015C7VAH8QPE5JA`, Orchestrator
   `personas:01KWMH77TZFNDVEYXH9BKP6EQJ`.

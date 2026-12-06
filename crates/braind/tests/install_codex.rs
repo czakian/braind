@@ -868,7 +868,9 @@ fn legacy_hooks(desc: &str) -> String {
 fn stage2_legacy_v2_active_is_rewritten_in_place_then_deleted_as_scaffolding() {
     let s = Scratch::new();
     s.put_hooks(&legacy_hooks(DESC_7E4F223));
-    s.put_state(v2_active(true));
+    let mut v2 = v2_active(true);
+    v2["installed_sha256"] = sha(&fs::read(s.hooks_json()).unwrap()).into();
+    s.put_state(v2);
     ok(&s.hooks_install(&[]));
     let v = s.hooks_value();
     assert_eq!(v["description"], DESC_7E4F223, "description kept");
@@ -923,7 +925,7 @@ fn stage2_a_retired_record_no_longer_manages_an_old_command_on_reinstall() {
     );
     assert_eq!(
         s.state_value(),
-        serde_json::json!({"version":3,"created_hooks_json":false,"installed_sha256":sha(&fs::read(s.hooks_json()).unwrap()),"commands":[m()]})
+        serde_json::json!({"version":3,"created_hooks_json":false,"installed_sha256":null,"commands":[m()]})
     );
 }
 
@@ -1083,7 +1085,7 @@ fn stage2_shell_uninstall_then_rust_install_adopts_the_settled_retirement() {
     );
     assert_eq!(
         s.state_value(),
-        serde_json::json!({"version":3,"created_hooks_json":false,"installed_sha256":sha(&fs::read(s.hooks_json()).unwrap()),"commands":[m()]})
+        serde_json::json!({"version":3,"created_hooks_json":false,"installed_sha256":"ab","commands":[m()]})
     );
     ok(&s.uninstall(&["--stage", "2"]));
     let v = s.hooks_value();
@@ -1165,4 +1167,28 @@ fn stage2_flag_combinations_are_validated() {
         assert!(!o.status.success(), "{args:?}");
     }
     assert!(!s.home().exists());
+}
+
+#[test]
+fn stage2_reinstall_after_user_added_empty_group_keeps_hooks_json_on_uninstall() {
+    let s = Scratch::new();
+    ok(&s.hooks_install(&["--exe", "/opt/bin-a/braind"]));
+    let mut v = s.hooks_value();
+    v["hooks"]["SessionStart"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"hooks":[]}));
+    s.put_hooks_value(&v);
+
+    // Relocated binary rewrites hooks.json; must not launder continuity.
+    ok(&s.hooks_install(&["--exe", "/opt/bin-b/braind"]));
+    ok(&s.uninstall(&["--stage", "2", "--exe", "/opt/bin-b/braind"]));
+    assert!(
+        s.hooks_json().exists(),
+        "hooks.json with user-added empty group must be kept"
+    );
+    assert_eq!(
+        s.hooks_value()["hooks"]["SessionStart"],
+        serde_json::json!([{"hooks":[]}, {"hooks":[]}])
+    );
 }

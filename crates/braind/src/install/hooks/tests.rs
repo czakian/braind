@@ -198,3 +198,93 @@ fn an_unsettled_legacy_record_is_an_interrupted_shell_install_and_refuses() {
         "and its installed_sha256 gives continuity"
     );
 }
+
+#[test]
+fn rewriting_a_user_edited_file_does_not_restamp_and_keeps_user_empty_group() {
+    const M2: &str = "/opt/braind-v2 hook session-start --harness codex";
+    let h = home();
+    plan_install(h.path(), M).unwrap().apply(false).unwrap();
+    let orig_sha = sha(&fs::read(h.path().join("hooks.json")).unwrap());
+
+    // User appends an empty SessionStart group `{"hooks":[]}`.
+    let mut doc: Value =
+        serde_json::from_slice(&fs::read(h.path().join("hooks.json")).unwrap()).unwrap();
+    doc["hooks"]["SessionStart"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"hooks":[]}));
+    put(
+        h.path(),
+        "hooks.json",
+        &(serde_json::to_string_pretty(&doc).unwrap() + "\n"),
+    );
+
+    // Re-install with a relocated binary (M2) rewrites hooks.json, but must NOT
+    // re-stamp installed_sha256 over the user-edited file.
+    let re = plan_install(h.path(), M2).unwrap();
+    let rewritten = write_text(re.planned_file());
+    let st = state_json(&re);
+    assert_eq!(st["installed_sha256"], orig_sha, "must keep prior stamp");
+    assert_ne!(
+        st["installed_sha256"],
+        sha(rewritten.as_bytes()),
+        "must not vouch for user-added empty group"
+    );
+    re.apply(false).unwrap();
+
+    // Uninstall must keep hooks.json and the user's empty group.
+    let un = plan_uninstall(h.path(), M2).unwrap();
+    let kept = groups(write_text(un.planned_file()));
+    assert_eq!(kept, vec![json!({"hooks":[]}), json!({"hooks":[]})]);
+    assert!(matches!(un.planned_state(), Planned::Remove));
+}
+
+#[test]
+fn rewriting_with_extra_event_or_reformatted_file_never_restamps_but_clean_relocation_does() {
+    const M2: &str = "/opt/braind-v2 hook session-start --harness codex";
+
+    // Case 1: user adds an empty Stop event array, then binary relocates -> uninstall keeps file.
+    let h1 = home();
+    plan_install(h1.path(), M).unwrap().apply(false).unwrap();
+    let mut doc: Value =
+        serde_json::from_slice(&fs::read(h1.path().join("hooks.json")).unwrap()).unwrap();
+    doc["hooks"]["Stop"] = json!([]);
+    put(
+        h1.path(),
+        "hooks.json",
+        &(serde_json::to_string_pretty(&doc).unwrap() + "\n"),
+    );
+    plan_install(h1.path(), M2).unwrap().apply(false).unwrap();
+    let un1 = plan_uninstall(h1.path(), M2).unwrap();
+    assert!(
+        matches!(un1.planned_file(), Planned::Write(_)),
+        "extra Stop event must survive relocation + uninstall"
+    );
+
+    // Case 2: user reformats hooks.json (breaks continuity), then binary relocates -> uninstall keeps file.
+    let h2 = home();
+    plan_install(h2.path(), M).unwrap().apply(false).unwrap();
+    let doc: Value =
+        serde_json::from_slice(&fs::read(h2.path().join("hooks.json")).unwrap()).unwrap();
+    put(
+        h2.path(),
+        "hooks.json",
+        &serde_json::to_string(&doc).unwrap(),
+    );
+    plan_install(h2.path(), M2).unwrap().apply(false).unwrap();
+    let un2 = plan_uninstall(h2.path(), M2).unwrap();
+    assert!(
+        matches!(un2.planned_file(), Planned::Write(_)),
+        "user-reformatted file must survive relocation + uninstall"
+    );
+
+    // Case 3: untouched braind-created file relocates to M2 -> continuity continues -> uninstall removes file.
+    let h3 = home();
+    plan_install(h3.path(), M).unwrap().apply(false).unwrap();
+    plan_install(h3.path(), M2).unwrap().apply(false).unwrap();
+    let un3 = plan_uninstall(h3.path(), M2).unwrap();
+    assert!(
+        matches!(un3.planned_file(), Planned::Remove),
+        "untouched installer-created file still removes cleanly after relocation"
+    );
+}

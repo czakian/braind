@@ -57,7 +57,7 @@ struct Plan {
     skills_src: PathBuf,
     config_text: String,
     extra_sha256: Vec<String>,
-    live_auth: PathBuf,
+    auth_bytes: Option<Vec<u8>>,
     plugins_src: PathBuf,
     plugins_aggregate: String,
 }
@@ -98,6 +98,7 @@ fn verify(args: &Args, env: &Env, matched_dir: &Path) -> Result<Plan, String> {
         PluginsSource::Tree => fingerprint_tree(&plugins_src)?.aggregate,
         PluginsSource::Absent => aggregate(&Default::default()),
     };
+    let auth_bytes = read_live_auth(&env.live_codex.join("auth.json"))?;
 
     Ok(Plan {
         scratch,
@@ -107,10 +108,41 @@ fn verify(args: &Args, env: &Env, matched_dir: &Path) -> Result<Plan, String> {
         skills_src,
         config_text,
         extra_sha256,
-        live_auth: env.live_codex.join("auth.json"),
+        auth_bytes,
         plugins_src,
         plugins_aggregate,
     })
+}
+
+/// Only genuine absence (`symlink_metadata` NotFound) skips auth.json. A
+/// dangling symlink, non-regular file, or unreadable entry refuses loudly.
+fn read_live_auth(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "refusing: live auth.json {} cannot be inspected ({e})",
+                path.display()
+            ))
+        }
+        Ok(_) => {}
+    }
+    match fs::metadata(path) {
+        Ok(m) if m.is_file() => fs::read(path).map(Some).map_err(|e| {
+            format!(
+                "refusing: live auth.json {} cannot be read ({e})",
+                path.display()
+            )
+        }),
+        Ok(_) => Err(format!(
+            "refusing: live auth.json {} is not a regular file",
+            path.display()
+        )),
+        Err(e) => Err(format!(
+            "refusing: live auth.json {} is a dangling symlink or unreadable ({e})",
+            path.display()
+        )),
+    }
 }
 
 enum PluginsSource {
@@ -385,9 +417,9 @@ fn write_layout(plan: &Plan) -> Result<(), String> {
     fs::create_dir_all(&codex).map_err(|e| io("create CODEX_HOME", e))?;
     set_mode(&codex, 0o700)?;
 
-    if fs::metadata(&plan.live_auth).is_ok() {
+    if let Some(bytes) = &plan.auth_bytes {
         let dst = codex.join("auth.json");
-        fs::copy(&plan.live_auth, &dst).map_err(|e| io("copy auth.json", e))?;
+        fs::write(&dst, bytes).map_err(|e| io("write auth.json", e))?;
         set_mode(&dst, 0o600)?;
     }
     fs::write(codex.join("AGENTS.md"), &plan.agents_bytes).map_err(|e| io("write AGENTS.md", e))?;
@@ -582,7 +614,7 @@ mod tests {
             skills_src: skills,
             config_text: String::new(),
             extra_sha256: vec![],
-            live_auth: tmp.path().join("no-auth.json"),
+            auth_bytes: None,
             plugins_aggregate: fingerprint_tree(&plugins).unwrap().aggregate,
             plugins_src: plugins.clone(),
         };

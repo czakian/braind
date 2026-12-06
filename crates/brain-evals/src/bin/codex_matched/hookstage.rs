@@ -30,6 +30,8 @@ fn read_hooks_json(path: &Path) -> Result<Option<Value>, String> {
 pub struct Discovery {
     /// The braind SessionStart registration command, when hooks.json holds one.
     pub braind_command: Option<String>,
+    /// The braind Stop registration command, when `--stop-hook` is set.
+    pub stop_command: Option<String>,
 }
 
 /// `(event, command)` for every command in hooks.json. An absent file has none;
@@ -81,11 +83,15 @@ fn names_braind(word: &str, bin: &Path) -> bool {
 
 /// The stage's WHOLE enabled-hook allowlist: `(event, args after the braind
 /// binary)`. Stage 3 (`--stop-hook`, item 78) appends its `Stop` entry here.
-fn allowlist() -> Vec<(&'static str, &'static [&'static str])> {
-    vec![(
+fn allowlist(stop_hook: bool) -> Vec<(&'static str, &'static [&'static str])> {
+    let mut list: Vec<(&'static str, &'static [&'static str])> = vec![(
         "SessionStart",
         &["hook", "session-start", "--harness", "codex"],
-    )]
+    )];
+    if stop_hook {
+        list.push(("Stop", &["hook", "stop", "--harness", "codex"]));
+    }
+    list
 }
 
 /// A hooks.json group the allowlist can see through: unfiltered (no matcher), and
@@ -129,6 +135,7 @@ pub fn discover(
     config: &toml::Table,
     braind_bin: &Path,
     hook_stage: bool,
+    stop_hook: bool,
     bypass: bool,
 ) -> Result<Discovery, String> {
     if let Some(hooks) = config.get("hooks") {
@@ -155,7 +162,8 @@ pub fn discover(
     if strict {
         assert_plain_hooks(codex_home)?;
     }
-    let (mut remaining, mut foreign, mut command) = (allowlist(), Vec::new(), None);
+    let (mut remaining, mut foreign, mut command, mut stop_command) =
+        (allowlist(stop_hook), Vec::new(), None, None);
     for (event, cmd) in hook_commands(codex_home)? {
         if cmd.contains("braind-session-start.sh") || cmd.contains("clients/codex/hooks/scripts/") {
             return Err(format!(
@@ -173,8 +181,12 @@ pub fn discover(
         });
         match slot {
             Some(i) => {
-                remaining.remove(i);
-                command = Some(cmd);
+                let (ev, _) = remaining.remove(i);
+                if ev == "Stop" {
+                    stop_command = Some(cmd);
+                } else {
+                    command = Some(cmd);
+                }
             }
             None => foreign.push(format!("{event}: {cmd}")),
         }
@@ -194,14 +206,18 @@ pub fn discover(
         ));
     }
     if hook_stage && !remaining.is_empty() {
+        let missing: Vec<String> = remaining
+            .iter()
+            .map(|(ev, args)| format!("{ev}: `{} {}`", braind_bin.display(), args.join(" ")))
+            .collect();
         return Err(format!(
-            "refusing: --hook-stage was given but hooks.json holds no SessionStart registration \
-             of `{} hook session-start --harness codex`",
-            braind_bin.display()
+            "refusing: hooks.json is missing required stage registration(s): {}",
+            missing.join("; ")
         ));
     }
     Ok(Discovery {
         braind_command: command,
+        stop_command,
     })
 }
 
@@ -307,6 +323,31 @@ pub fn count_hook_slots(text: &str, pointer: Option<&str>) -> usize {
 /// N: how many developer `hooks.additional_context` slots carry exactly `pointer`.
 pub fn delivery_count(rollout: &Path, pointer: &str) -> usize {
     fs::read_to_string(rollout).map_or(0, |text| count_hook_slots(&text, Some(pointer)))
+}
+
+const STOP_HOOK_PROMPT_PREFIX: &str = "<hook_prompt hook_run_id=\"stop:";
+
+/// Count Stop boundary items in rollout text (contract 01M900EEEANZD7NEJG92RK5C30
+/// R4-7): user-role `response_item` messages whose first text starts with
+/// `<hook_prompt hook_run_id="stop:`. Never matches TUI-only "Blocked by hook".
+pub fn count_stop_blocks(text: &str) -> usize {
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| {
+            let p = &v["payload"];
+            v["type"] == "response_item"
+                && p["type"] == "message"
+                && p["role"] == "user"
+                && p["content"]
+                    .as_array()
+                    .and_then(|a| a.iter().find_map(|c| c["text"].as_str()))
+                    .is_some_and(|t| t.starts_with(STOP_HOOK_PROMPT_PREFIX))
+        })
+        .count()
+}
+
+pub fn stop_block_count(rollout: &Path) -> usize {
+    fs::read_to_string(rollout).map_or(0, |text| count_stop_blocks(&text))
 }
 
 /// Per-task `hook_delivery` (part 4 vocabulary).

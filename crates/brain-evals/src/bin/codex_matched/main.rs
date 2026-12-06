@@ -10,6 +10,7 @@
 //!                       [--task-timeout SECS] [--hook-stage] [--bypass-hook-trust]
 //! codex-matched report --scratch DIR
 //! codex-matched golden-ownership [--parked DIR]   # the ten parked BEFORE rollouts map 10/10
+//! codex-matched observe --rollout R --producer <label>=<command> [--producer ...]
 //! ```
 //!
 //! Only `execute` launches the codex binary it is given. Refusals and IO errors exit non-zero
@@ -18,6 +19,7 @@
 mod execute;
 mod fingerprint;
 mod hookstage;
+mod observe;
 mod pin;
 mod prepare;
 mod probe;
@@ -90,12 +92,16 @@ fn run(args: Vec<String>) -> Result<bool, String> {
             println!("golden ownership: {n}/10");
             Ok(true)
         }
+        Some("observe") => {
+            println!("{}", observe::run(&parse_observe(&args[1..])?)?);
+            Ok(true)
+        }
         _ => Err(
             "usage: codex-matched prepare --scratch DIR [--pin F] [--agents-file F] \
                   [--skills-dir D] [--extra-config F]... [--arm LABEL] | fingerprint DIR | \
                   task-manifest | execute --scratch DIR [--codex-bin P] [--braind-bin B] [--pin F] \
                   [--task-timeout SECS] [--hook-stage] [--bypass-hook-trust] | report --scratch DIR | \
-                  golden-ownership [--parked DIR]"
+                  golden-ownership [--parked DIR] | observe --rollout R --producer LABEL=CMD..."
                 .into(),
         ),
     }
@@ -167,4 +173,33 @@ fn parse_execute(args: &[String]) -> Result<execute::Args, String> {
     }
     out.scratch = scratch.ok_or("execute requires --scratch DIR")?;
     Ok(out)
+}
+
+fn parse_observe(args: &[String]) -> Result<observe::Args, String> {
+    let mut rollout = None;
+    let mut producers = Vec::new();
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let mut value = || {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        match flag.as_str() {
+            "--rollout" => rollout = Some(PathBuf::from(value()?)),
+            "--producer" => {
+                let spec = value()?;
+                let (label, cmd) = spec
+                    .split_once('=')
+                    .filter(|(l, c)| !l.is_empty() && !c.trim().is_empty())
+                    .ok_or_else(|| format!("--producer needs LABEL=COMMAND, got {spec:?}"))?;
+                producers.push((label.to_string(), cmd.to_string()));
+            }
+            other => return Err(format!("unknown observe argument {other:?}")),
+        }
+    }
+    Ok(observe::Args {
+        rollout: rollout.ok_or("observe requires --rollout R")?,
+        producers,
+    })
 }

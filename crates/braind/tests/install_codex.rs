@@ -73,12 +73,12 @@ impl Scratch {
         c
     }
     fn install(&self, args: &[&str]) -> Output {
-        self.cmd()
-            .arg("install")
-            .arg("codex")
-            .args(args)
-            .output()
-            .unwrap()
+        let mut c = self.cmd();
+        c.arg("install").arg("codex");
+        if !args.contains(&"--dry-run") {
+            c.arg("--unrecorded");
+        }
+        c.args(args).output().unwrap()
     }
 }
 
@@ -255,7 +255,14 @@ fn identical_unrecorded_copy_is_left_unowned_and_uninstall_keeps_it() {
 
     ok(&s
         .cmd()
-        .args(["install", "codex", "--uninstall", "--stage", "1"])
+        .args([
+            "install",
+            "codex",
+            "--unrecorded",
+            "--uninstall",
+            "--stage",
+            "1",
+        ])
         .output()
         .unwrap());
     assert_eq!(
@@ -279,7 +286,7 @@ fn uninstall_removes_only_digest_matching_files() {
 
     let o = s
         .cmd()
-        .args(["install", "codex", "--uninstall"])
+        .args(["install", "codex", "--unrecorded", "--uninstall"])
         .output()
         .unwrap();
     ok(&o);
@@ -359,7 +366,7 @@ fn unset_codex_home_defaults_to_home_dot_codex() {
     let o = s
         .cmd()
         .env_remove("CODEX_HOME")
-        .args(["install", "codex"])
+        .args(["install", "codex", "--unrecorded"])
         .output()
         .unwrap();
     ok(&o);
@@ -410,7 +417,7 @@ fn uninstall_on_an_absent_home_creates_nothing() {
     let s = Scratch::new();
     let o = s
         .cmd()
-        .args(["install", "codex", "--uninstall"])
+        .args(["install", "codex", "--unrecorded", "--uninstall"])
         .output()
         .unwrap();
     ok(&o);
@@ -430,7 +437,7 @@ fn one_install_lock_serializes_concurrent_operations() {
     lock.lock().unwrap();
     let mut child = s
         .cmd()
-        .args(["install", "codex"])
+        .args(["install", "codex", "--unrecorded"])
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
@@ -1191,4 +1198,1394 @@ fn stage2_reinstall_after_user_added_empty_group_keeps_hooks_json_on_uninstall()
         s.hooks_value()["hooks"]["SessionStart"],
         serde_json::json!([{"hooks":[]}, {"hooks":[]}])
     );
+}
+
+// ---------------------------------------------------------------------------
+// Recorded operations (item 64; contract plan/braind-hooks:01M8ZWZWS63X749WW7GEJHMKR8 rev 10).
+// Every test runs an in-process HTTP /mcp daemon over a temp BRAIND_HOME,
+// asserts config.toml byte-equal after every test, and asserts CODEX_HOME
+// tree sha256 unchanged on every refusal.
+// ---------------------------------------------------------------------------
+mod recorded {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::response::IntoResponse;
+    use brain_core::BrainName;
+    use brain_embed::hash_embed::HashEmbedder;
+    use brain_store::{BraindHome, CollectionSchema, FieldKind, FieldSpec};
+    use braind::config::Config;
+    use braind::state::AppState;
+    use http_body_util::BodyExt;
+    use serde_json::json;
+    use tower::util::ServiceExt;
+
+    const TOKEN: &str = "recorded-test-token";
+
+    struct TestDaemon {
+        _dir: tempfile::TempDir,
+        braind_home: PathBuf,
+        state: Arc<AppState>,
+        refuse_puts: Arc<AtomicBool>,
+        shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for TestDaemon {
+        fn drop(&mut self) {
+            if let Some(tx) = self.shutdown.take() {
+                let _ = tx.send(());
+            }
+            if let Some(h) = self.thread.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    impl TestDaemon {
+        fn start() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let braind_home = dir.path().to_path_buf();
+            let mut config = Config::default();
+            config.origin.user = Some("tester".into());
+            config.origin.host = Some("testhost".into());
+            let embedder = Arc::new(HashEmbedder::new(64));
+            let state = AppState::open(
+                BraindHome::new(&braind_home),
+                config,
+                embedder.clone(),
+                embedder,
+            )
+            .unwrap();
+            let refuse_puts = Arc::new(AtomicBool::new(false));
+            let inner_router = braind::mcp::router(state.clone(), TOKEN.to_string());
+            let flag = refuse_puts.clone();
+            let app = axum::Router::new().route(
+                "/mcp",
+                axum::routing::post(move |req: Request<Body>| {
+                    let inner = inner_router.clone();
+                    let flag = flag.clone();
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let bytes = body.collect().await.unwrap().to_bytes();
+                        if flag.load(Ordering::SeqCst) {
+                            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                                let is_put = v.pointer("/params/name").and_then(|x| x.as_str())
+                                    == Some("state")
+                                    && v.pointer("/params/arguments/op").and_then(|x| x.as_str())
+                                        == Some("put");
+                                if is_put {
+                                    let id = v.get("id").cloned().unwrap_or(json!(1));
+                                    let reply = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "isError": true,
+                                            "content": [{ "type": "text", "text": "{\"error\":\"injected daemon put refusal\"}" }]
+                                        }
+                                    });
+                                    return (
+                                        StatusCode::OK,
+                                        [("content-type", "application/json")],
+                                        reply.to_string(),
+                                    )
+                                        .into_response();
+                                }
+                            }
+                        }
+                        let rebuilt = Request::from_parts(parts, Body::from(bytes));
+                        inner.oneshot(rebuilt).await.unwrap().into_response()
+                    }
+                }),
+            );
+
+            let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
+            let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let port = listener.local_addr().unwrap().port();
+                    port_tx.send(port).unwrap();
+                    axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            let _ = shut_rx.await;
+                        })
+                        .await
+                        .unwrap();
+                });
+            });
+            let port = port_rx.recv().unwrap();
+            fs::write(
+                braind_home.join("config.toml"),
+                format!("[daemon]\nbind = \"127.0.0.1\"\nport = {port}\n"),
+            )
+            .unwrap();
+            fs::write(braind_home.join("token"), TOKEN).unwrap();
+            fs::set_permissions(braind_home.join("token"), fs::Permissions::from_mode(0o600))
+                .unwrap();
+
+            TestDaemon {
+                _dir: dir,
+                braind_home,
+                state,
+                refuse_puts,
+                shutdown: Some(shut_tx),
+                thread: Some(thread),
+            }
+        }
+
+        fn cmd(&self, codex_home: &Path, fake_home: &Path) -> Command {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_braind"));
+            c.env("HOME", fake_home)
+                .env("CODEX_HOME", codex_home)
+                .env("BRAIND_HOME", &self.braind_home)
+                .env_remove("BRAIND_INSTALL_FAULT")
+                .env_remove("BRAIND_INSTALL_PASSWD_HOME");
+            c
+        }
+
+        fn ops_init(&self, fake_home: &Path, extra: &[&str]) -> Output {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_braind"));
+            c.env("HOME", fake_home)
+                .env("BRAIND_HOME", &self.braind_home)
+                .args(["install", "ops-init"])
+                .args(extra);
+            c.output().unwrap()
+        }
+
+        fn codex(&self, codex_home: &Path, fake_home: &Path, args: &[&str]) -> Output {
+            self.cmd(codex_home, fake_home)
+                .args(["install", "codex"])
+                .args(args)
+                .output()
+                .unwrap()
+        }
+
+        fn codex_fault(
+            &self,
+            codex_home: &Path,
+            fake_home: &Path,
+            args: &[&str],
+            k: usize,
+        ) -> Output {
+            self.cmd(codex_home, fake_home)
+                .env("BRAIND_INSTALL_FAULT", format!("after:{k}"))
+                .args(["install", "codex"])
+                .args(args)
+                .output()
+                .unwrap()
+        }
+
+        fn rows(&self, brain: &str) -> Vec<(String, Value)> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let name = BrainName::parse(brain).unwrap();
+            let Ok(b) = rt.block_on(self.state.brain(&name)) else {
+                return Vec::new();
+            };
+            let Ok(mut docs) = b.partition.collections().list("hook_ops", &[], 500) else {
+                return Vec::new();
+            };
+            docs.sort_by(|a, b| b.key.cmp(&a.key));
+            docs.into_iter().map(|d| (d.key, d.body)).collect()
+        }
+
+        fn put_synthetic_row(&self, brain: &str, key: &str, body: Value) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let name = BrainName::parse(brain).unwrap();
+            let b = rt.block_on(self.state.brain(&name)).unwrap();
+            b.partition
+                .collections()
+                .put("hook_ops", key, body)
+                .unwrap();
+        }
+    }
+
+    fn owned_tree_hash(dir: &Path) -> Option<String> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for e in fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.file_name().and_then(|n| n.to_str()) == Some(".braind-install.lock") {
+                    continue;
+                }
+                out.push(p.clone());
+                if p.is_dir() {
+                    walk(&p, out);
+                }
+            }
+        }
+        if !dir.exists() {
+            return None;
+        }
+        let mut paths = Vec::new();
+        walk(dir, &mut paths);
+        paths.sort();
+        let mut h = Sha256::new();
+        for p in paths {
+            h.update(p.strip_prefix(dir).unwrap().to_string_lossy().as_bytes());
+            if p.is_file() {
+                h.update(fs::read(&p).unwrap());
+            }
+        }
+        Some(format!("{:x}", h.finalize()))
+    }
+
+    fn cfg_bytes(home: &Path) -> Option<Vec<u8>> {
+        fs::read(home.join("config.toml")).ok()
+    }
+
+    fn seed_state_a(home: &Path) {
+        fs::create_dir_all(home).unwrap();
+        let hooks = legacy_hooks(DESC_7E4F223);
+        fs::write(home.join("hooks.json"), &hooks).unwrap();
+        let mut v2 = v2_active(true);
+        v2["installed_sha256"] = sha(hooks.as_bytes()).into();
+        fs::write(
+            home.join(STATE),
+            serde_json::to_string_pretty(&v2).unwrap() + "\n",
+        )
+        .unwrap();
+        fs::write(
+            home.join("config.toml"),
+            "[projects.\"/home/tester/repo\"]\ntrust_level = \"trusted\"\n",
+        )
+        .unwrap();
+    }
+
+    fn seed_state_b(home: &Path) {
+        fs::create_dir_all(home).unwrap();
+        fs::write(home.join("config.toml"), "model = \"gpt-5\"\n").unwrap();
+    }
+
+    // 1. WRITE-AHEAD: daemon unreachable or put refused -> refuses, nothing written;
+    //    collection absent -> refuses naming ops-init; ops-init twice ok; different schema refuses.
+    #[test]
+    fn test_01_write_ahead_and_ops_init() {
+        let s = Scratch::new();
+        let home = s.home();
+        let fake_home = s.root.join("fake-home");
+        seed_state_b(&home);
+        let orig_cfg = cfg_bytes(&home);
+        let before = tree_hash(&home);
+
+        // Daemon unreachable (no daemon at bogus BRAIND_HOME).
+        let dead_braind = s.root.join("dead-braind");
+        fs::create_dir_all(&dead_braind).unwrap();
+        fs::write(
+            dead_braind.join("config.toml"),
+            "[daemon]\nbind = \"127.0.0.1\"\nport = 1\n",
+        )
+        .unwrap();
+        fs::write(dead_braind.join("token"), "tok").unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_braind"))
+            .env("HOME", &fake_home)
+            .env("CODEX_HOME", &home)
+            .env("BRAIND_HOME", &dead_braind)
+            .args(["install", "codex", "--hooks"])
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "unreachable daemon must refuse");
+        assert_eq!(tree_hash(&home), before, "nothing written when daemon down");
+        assert_eq!(cfg_bytes(&home), orig_cfg);
+
+        let d = TestDaemon::start();
+
+        // Collection absent -> refuses naming ops-init.
+        let o = d.codex(&home, &fake_home, &["--hooks"]);
+        assert!(!o.status.success());
+        assert!(text(&o).contains("ops-init"), "{}", text(&o));
+        assert_eq!(
+            tree_hash(&home),
+            before,
+            "nothing written when collection absent"
+        );
+
+        // ops-init twice ok.
+        ok(&d.ops_init(&fake_home, &[]));
+        ok(&d.ops_init(&fake_home, &[]));
+
+        // Daemon refuses put -> refuses before any write.
+        d.refuse_puts.store(true, Ordering::SeqCst);
+        let o = d.codex(&home, &fake_home, &["--hooks"]);
+        assert!(!o.status.success());
+        assert_eq!(tree_hash(&home), before, "put refusal writes nothing");
+        assert!(d.rows("hook-ops").is_empty());
+        d.refuse_puts.store(false, Ordering::SeqCst);
+
+        // Different declared schema refuses ops-init.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let bad = BrainName::parse("bad-ops").unwrap();
+        rt.block_on(d.state.create_brain(&bad, "bad")).unwrap();
+        let bad_brain = rt.block_on(d.state.brain(&bad)).unwrap();
+        bad_brain
+            .partition
+            .collections()
+            .declare(
+                "hook_ops",
+                &CollectionSchema {
+                    fields: vec![FieldSpec {
+                        name: "other".into(),
+                        kind: FieldKind::String,
+                        required: true,
+                        indexed: false,
+                        project: false,
+                    }],
+                },
+                "wrong",
+            )
+            .unwrap();
+        let o = d.ops_init(&fake_home, &["--ops-brain", "bad-ops"]);
+        assert!(!o.status.success(), "different schema must refuse");
+        assert_eq!(cfg_bytes(&home), orig_cfg);
+    }
+
+    // 2. CONVERGENCE (property, core test): stage-1 install, --hooks on state A,
+    //    --hooks on state B, --uninstall --stage 2, and --revert of each; for every k,
+    //    fault after write k; other recorded op refuses naming argv; second fault during
+    //    rerun converges; F4 PIN verified.
+    #[test]
+    fn test_02_convergence_property_and_f4_pin() {
+        let d = TestDaemon::start();
+        let root_scratch = Scratch::new();
+        ok(&d.ops_init(&root_scratch.root.join("fh"), &[]));
+
+        // Helper: run one convergence check for a setup closure + op argv + number of writes N.
+        let check_scenario = |label: &str,
+                              setup: &dyn Fn(&Path, &Path),
+                              argv: &[&str],
+                              other_argv: &[&str],
+                              n_writes: usize| {
+            // Uninterrupted reference run.
+            let ref_dir = Scratch::new();
+            let ref_home = ref_dir.home();
+            let ref_fh = ref_dir.root.join("fh");
+            setup(&ref_home, &ref_fh);
+            let orig_cfg = cfg_bytes(&ref_home);
+            ok(&d.codex(&ref_home, &ref_fh, argv));
+            let want_tree = owned_tree_hash(&ref_home);
+            assert_eq!(cfg_bytes(&ref_home), orig_cfg, "{label} ref config.toml");
+
+            for k in 1..=n_writes {
+                let s = Scratch::new();
+                let h = s.home();
+                let fh = s.root.join("fh");
+                setup(&h, &fh);
+                let init_cfg = cfg_bytes(&h);
+                let canon_target = fs::canonicalize(&h)
+                    .unwrap_or_else(|_| h.clone())
+                    .to_string_lossy()
+                    .into_owned();
+                let before_count = d
+                    .rows("hook-ops")
+                    .into_iter()
+                    .filter(|(_, b)| b["target"] == canon_target)
+                    .count();
+
+                // Fault after write k.
+                let o = d.codex_fault(&h, &fh, argv, k);
+                assert!(
+                    !o.status.success(),
+                    "{label} k={k} should fault: {}",
+                    text(&o)
+                );
+                let target_rows: Vec<_> = d
+                    .rows("hook-ops")
+                    .into_iter()
+                    .filter(|(_, b)| b["target"] == canon_target)
+                    .collect();
+                assert_eq!(target_rows.len(), before_count + 1, "{label} k={k} one row");
+                let (op_id, body) = &target_rows[0];
+                assert_eq!(body["status"], "begun", "{label} k={k} row begun");
+
+                // Another recorded op refuses naming the argv, tree unchanged.
+                let mid_tree = tree_hash(&h);
+                let block = d.codex(&h, &fh, other_argv);
+                assert!(
+                    !block.status.success(),
+                    "{label} k={k} other op must refuse"
+                );
+                let btxt = text(&block);
+                assert!(
+                    btxt.contains(op_id) && btxt.contains("braind install codex"),
+                    "{label} k={k} refusal must name op+argv: {btxt}"
+                );
+                assert_eq!(
+                    tree_hash(&h),
+                    mid_tree,
+                    "{label} k={k} refusal writes nothing"
+                );
+
+                // A second fault during the rerun also converges (when writes remain).
+                if k < n_writes {
+                    let o2 = d.codex_fault(&h, &fh, argv, 1);
+                    assert!(!o2.status.success(), "{label} k={k} 2nd fault");
+                    let rows2: Vec<_> = d
+                        .rows("hook-ops")
+                        .into_iter()
+                        .filter(|(_, b)| b["target"] == canon_target)
+                        .collect();
+                    assert_eq!(
+                        rows2.len(),
+                        before_count + 1,
+                        "{label} k={k} same row on 2nd fault"
+                    );
+                    assert_eq!(rows2[0].0, *op_id);
+                    assert_eq!(rows2[0].1["status"], "begun");
+                }
+
+                // Re-running the argv finishes the SAME row `done` and matches uninterrupted tree.
+                ok(&d.codex(&h, &fh, argv));
+                let final_rows: Vec<_> = d
+                    .rows("hook-ops")
+                    .into_iter()
+                    .filter(|(_, b)| b["target"] == canon_target)
+                    .collect();
+                assert_eq!(
+                    final_rows.len(),
+                    before_count + 1,
+                    "{label} k={k} same row finished"
+                );
+                assert_eq!(final_rows[0].0, *op_id);
+                assert_eq!(final_rows[0].1["status"], "done");
+                assert_eq!(
+                    owned_tree_hash(&h),
+                    want_tree,
+                    "{label} k={k} converged tree != uninterrupted"
+                );
+                assert_eq!(
+                    cfg_bytes(&h),
+                    init_cfg,
+                    "{label} k={k} config.toml unchanged"
+                );
+            }
+        };
+
+        // (a) Stage-1 fresh install (10 files + manifest = 11 writes).
+        check_scenario(
+            "stage1-install",
+            &|h, _| seed_state_b(h),
+            &[],
+            &["--uninstall", "--stage", "1"],
+            11,
+        );
+
+        // (b) --hooks on State A (stage 1 already installed so stage 2 has 2 writes: hooks.json + state;
+        //     also covers v2 upgrade + config.toml with project table).
+        check_scenario(
+            "stage2-state-a",
+            &|h, fh| {
+                seed_state_a(h);
+                ok(&d.codex(h, fh, &[]));
+            },
+            &["--hooks"],
+            &["--uninstall", "--stage", "2"],
+            2,
+        );
+
+        // (c) --hooks on State B (stage 1 already installed -> 2 writes: hooks.json + state).
+        check_scenario(
+            "stage2-state-b",
+            &|h, fh| {
+                seed_state_b(h);
+                ok(&d.codex(h, fh, &[]));
+            },
+            &["--hooks"],
+            &["--uninstall", "--stage", "2"],
+            2,
+        );
+
+        // (d) --uninstall --stage 2 (2 writes: hooks.json + state).
+        check_scenario(
+            "uninstall-stage2",
+            &|h, fh| {
+                seed_state_b(h);
+                ok(&d.codex(h, fh, &["--hooks"]));
+            },
+            &["--uninstall", "--stage", "2"],
+            &["--hooks"],
+            2,
+        );
+
+        // (e) --revert of each of (a), (b), (c), (d): fault after every k and converge.
+        for (label, setup_then_op, op_argv, n_writes) in [
+            ("revert-stage1", "b", vec![], 11usize),
+            ("revert-state-a", "a_s1", vec!["--hooks"], 2),
+            ("revert-state-b", "b_s1", vec!["--hooks"], 2),
+            (
+                "revert-uninstall-s2",
+                "b_hooks",
+                vec!["--uninstall", "--stage", "2"],
+                2,
+            ),
+        ] {
+            for k in 1..=n_writes {
+                let s = Scratch::new();
+                let h = s.home();
+                let fh = s.root.join("fh");
+                match setup_then_op {
+                    "b" => seed_state_b(&h),
+                    "a_s1" => {
+                        seed_state_a(&h);
+                        ok(&d.codex(&h, &fh, &[]));
+                    }
+                    "b_s1" => {
+                        seed_state_b(&h);
+                        ok(&d.codex(&h, &fh, &[]));
+                    }
+                    "b_hooks" => {
+                        seed_state_b(&h);
+                        ok(&d.codex(&h, &fh, &["--hooks"]));
+                    }
+                    _ => unreachable!(),
+                }
+                let orig_cfg = cfg_bytes(&h);
+                let pre_op_tree = owned_tree_hash(&h);
+                ok(&d.codex(&h, &fh, &op_argv));
+                let canon_target = fs::canonicalize(&h).unwrap().to_string_lossy().into_owned();
+                let op_id = d
+                    .rows("hook-ops")
+                    .into_iter()
+                    .find(|(_, b)| b["target"] == canon_target)
+                    .unwrap()
+                    .0;
+                let rev_args = ["--revert", op_id.as_str()];
+                let o = d.codex_fault(&h, &fh, &rev_args, k);
+                assert!(!o.status.success(), "{label} k={k} should fault");
+                let rev_id = d
+                    .rows("hook-ops")
+                    .into_iter()
+                    .find(|(_, b)| b["target"] == canon_target && b["status"] == "begun")
+                    .expect("begun revert row")
+                    .0;
+                // Another op refuses.
+                let mid = tree_hash(&h);
+                let blk = d.codex(&h, &fh, &["--hooks"]);
+                assert!(!blk.status.success());
+                assert!(text(&blk).contains(&rev_id));
+                assert_eq!(tree_hash(&h), mid, "{label} k={k} refusal writes nothing");
+                // Second fault during revert rerun also converges.
+                if k < n_writes {
+                    let o2 = d.codex_fault(&h, &fh, &rev_args, 1);
+                    assert!(!o2.status.success(), "{label} k={k} 2nd fault");
+                }
+                // Re-running --revert <op> converges the SAME revert row to done.
+                ok(&d.codex(&h, &fh, &rev_args));
+                let rows: Vec<_> = d
+                    .rows("hook-ops")
+                    .into_iter()
+                    .filter(|(_, b)| b["target"] == canon_target)
+                    .collect();
+                assert_eq!(rows[0].0, rev_id);
+                assert_eq!(rows[0].1["status"], "done");
+                assert_eq!(cfg_bytes(&h), orig_cfg, "{label} k={k} config.toml");
+                // Note: state A creates .bak-braind-hooks during install which survives revert,
+                // so for b / b_s1 / b_hooks check exact pre-op tree parity!
+                if setup_then_op != "a_s1" {
+                    assert_eq!(
+                        owned_tree_hash(&h),
+                        pre_op_tree,
+                        "{label} k={k} tree restored"
+                    );
+                }
+            }
+        }
+
+        // F4 PIN: State B faulted after k=1 (hooks.json published, state NOT written):
+        // rerun writes state with created_hooks_json: true; following --uninstall --stage 2
+        // DELETES hooks.json, as after an uninterrupted install.
+        let s = Scratch::new();
+        let h = s.home();
+        let fh = s.root.join("fh");
+        seed_state_b(&h);
+        let orig_cfg = cfg_bytes(&h);
+        ok(&d.codex(&h, &fh, &[])); // land stage 1 first so stage 2 write #1 is hooks.json
+        let o = d.codex_fault(&h, &fh, &["--hooks"], 1);
+        assert!(!o.status.success());
+        assert!(h.join("hooks.json").exists(), "hooks.json published at k=1");
+        assert!(!h.join(STATE).exists(), "state file not yet written at k=1");
+        ok(&d.codex(&h, &fh, &["--hooks"]));
+        let st: Value = serde_json::from_slice(&fs::read(h.join(STATE)).unwrap()).unwrap();
+        assert_eq!(
+            st["created_hooks_json"], true,
+            "F4 PIN: created_hooks_json must stay true"
+        );
+        ok(&d.codex(&h, &fh, &["--uninstall", "--stage", "2"]));
+        assert!(
+            !h.join("hooks.json").exists(),
+            "F4 PIN: following --uninstall --stage 2 must delete hooks.json"
+        );
+        assert_eq!(cfg_bytes(&h), orig_cfg);
+    }
+
+    // 3. REVERT stage-2 install on state A: shell entry back at (g,h), v2 state restored,
+    //    foreign group after ours and unrelated config.toml edit survive; rerun inert;
+    //    revert of the revert refuses.
+    #[test]
+    fn test_03_revert_stage2_state_a() {
+        let d = TestDaemon::start();
+        let s = Scratch::new();
+        let h = s.home();
+        let fh = s.root.join("fh");
+        ok(&d.ops_init(&fh, &[]));
+        seed_state_a(&h);
+        let orig_v2 = fs::read(h.join(STATE)).unwrap();
+
+        ok(&d.codex(&h, &fh, &["--hooks"]));
+        let op_id = d.rows("hook-ops")[0].0.clone();
+
+        // Append a foreign group after ours AND edit config.toml.
+        let mut hv: Value =
+            serde_json::from_slice(&fs::read(h.join("hooks.json")).unwrap()).unwrap();
+        let foreign_group = json!({"hooks": [{"type": "command", "command": "/tools/after.sh"}]});
+        hv["hooks"]["SessionStart"]
+            .as_array_mut()
+            .unwrap()
+            .push(foreign_group.clone());
+        fs::write(
+            h.join("hooks.json"),
+            serde_json::to_string_pretty(&hv).unwrap() + "\n",
+        )
+        .unwrap();
+        fs::write(
+            h.join("config.toml"),
+            "[projects.\"/home/tester/repo\"]\ntrust_level = \"trusted\"\n[other]\nk = 1\n",
+        )
+        .unwrap();
+        let cfg_after_edit = cfg_bytes(&h);
+
+        // Revert install.
+        let out = d.codex(&h, &fh, &["--revert", &op_id]);
+        ok(&out);
+        assert!(
+            text(&out).contains("/hooks"),
+            "revert changing slot prints /hooks"
+        );
+        let hv: Value = serde_json::from_slice(&fs::read(h.join("hooks.json")).unwrap()).unwrap();
+        let groups = hv["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(
+            groups[0]["hooks"][0]["command"],
+            legacy_cmd(),
+            "shell entry back at (0,0)"
+        );
+        assert_eq!(
+            groups[1], foreign_group,
+            "foreign group after ours survived"
+        );
+        assert_eq!(
+            fs::read(h.join(STATE)).unwrap(),
+            orig_v2,
+            "v2 state restored byte-equal"
+        );
+        assert_eq!(cfg_bytes(&h), cfg_after_edit, "config.toml edit survived");
+
+        // Rerun --revert <op_id> is inert.
+        let before_rerun = tree_hash(&h);
+        ok(&d.codex(&h, &fh, &["--revert", &op_id]));
+        assert_eq!(tree_hash(&h), before_rerun, "rerun inert");
+
+        // Revert of the revert refuses.
+        let rev_id = d.rows("hook-ops")[0].0.clone();
+        assert_eq!(d.rows("hook-ops")[0].1["op"], "revert");
+        let before_refuse = tree_hash(&h);
+        let o = d.codex(&h, &fh, &["--revert", &rev_id]);
+        assert!(!o.status.success(), "revert of revert must refuse");
+        assert_eq!(tree_hash(&h), before_refuse);
+        assert_eq!(cfg_bytes(&h), cfg_after_edit);
+    }
+
+    // 4. STATE B: hooks.json absent before install; revert removes file and state;
+    //    foreign-appended variant leaves `{"hooks":[]}`. Live shape: --uninstall --stage 2
+    //    deletes the file; --revert re-creates it byte-equal.
+    #[test]
+    fn test_04_state_b_and_live_shape_revert() {
+        let d = TestDaemon::start();
+        let fh_init = Scratch::new();
+        ok(&d.ops_init(&fh_init.root.join("fh"), &[]));
+
+        // 4a: State B untouched -> revert removes hooks.json and state.
+        let s1 = Scratch::new();
+        let h1 = s1.home();
+        let fh1 = s1.root.join("fh");
+        seed_state_b(&h1);
+        let c1 = cfg_bytes(&h1);
+        ok(&d.codex(&h1, &fh1, &["--hooks"]));
+        let op1 = d.rows("hook-ops")[0].0.clone();
+        ok(&d.codex(&h1, &fh1, &["--revert", &op1]));
+        assert!(!h1.join("hooks.json").exists());
+        assert!(!h1.join(STATE).exists());
+        assert_eq!(cfg_bytes(&h1), c1);
+
+        // 4b: State B with foreign group appended after ours -> revert leaves {"hooks":[]}.
+        let s2 = Scratch::new();
+        let h2 = s2.home();
+        let fh2 = s2.root.join("fh");
+        seed_state_b(&h2);
+        let c2 = cfg_bytes(&h2);
+        ok(&d.codex(&h2, &fh2, &["--hooks"]));
+        let op2 = d.rows("hook-ops")[0].0.clone();
+        let mut hv: Value =
+            serde_json::from_slice(&fs::read(h2.join("hooks.json")).unwrap()).unwrap();
+        let foreign = json!({"hooks": [{"type": "command", "command": "/tools/user.sh"}]});
+        hv["hooks"]["SessionStart"]
+            .as_array_mut()
+            .unwrap()
+            .push(foreign.clone());
+        fs::write(
+            h2.join("hooks.json"),
+            serde_json::to_string_pretty(&hv).unwrap() + "\n",
+        )
+        .unwrap();
+        ok(&d.codex(&h2, &fh2, &["--revert", &op2]));
+        let hv: Value = serde_json::from_slice(&fs::read(h2.join("hooks.json")).unwrap()).unwrap();
+        assert_eq!(hv["hooks"]["SessionStart"], json!([{"hooks": []}, foreign]));
+        assert!(!h2.join(STATE).exists());
+        assert_eq!(cfg_bytes(&h2), c2);
+
+        // 4c: Live shape (created_hooks_json, one owned group): uninstall deletes, revert re-creates byte-equal.
+        let s3 = Scratch::new();
+        let h3 = s3.home();
+        let fh3 = s3.root.join("fh");
+        seed_state_b(&h3);
+        let c3 = cfg_bytes(&h3);
+        let live_hooks = serde_json::to_string_pretty(&json!({
+            "description": DESC_7E4F223,
+            "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": m()}]}]}
+        }))
+        .unwrap()
+            + "\n";
+        fs::write(h3.join("hooks.json"), &live_hooks).unwrap();
+        let live_state = serde_json::to_string_pretty(&json!({
+            "version": 3,
+            "created_hooks_json": true,
+            "installed_sha256": sha(live_hooks.as_bytes()),
+            "commands": [m()]
+        }))
+        .unwrap()
+            + "\n";
+        fs::write(h3.join(STATE), &live_state).unwrap();
+
+        ok(&d.codex(&h3, &fh3, &["--uninstall", "--stage", "2"]));
+        assert!(!h3.join("hooks.json").exists(), "live scaffolding deleted");
+        assert!(!h3.join(STATE).exists());
+        let un_op = d.rows("hook-ops")[0].0.clone();
+
+        ok(&d.codex(&h3, &fh3, &["--revert", &un_op]));
+        assert_eq!(
+            fs::read_to_string(h3.join("hooks.json")).unwrap(),
+            live_hooks,
+            "revert re-creates live hooks.json byte-equal"
+        );
+        assert_eq!(fs::read_to_string(h3.join(STATE)).unwrap(), live_state);
+        assert_eq!(cfg_bytes(&h3), c3);
+    }
+
+    // 5. REVERT REFUSES with a diff naming the part and the newest row touching it:
+    //    owned group edited; state file hand-edited; skill deleted by owner;
+    //    a later stage-3 op changed the state file (revert that first).
+    #[test]
+    fn test_05_revert_refuses_with_diff_naming_part_and_newest_row() {
+        let d = TestDaemon::start();
+        let fh0 = Scratch::new();
+        ok(&d.ops_init(&fh0.root.join("fh"), &[]));
+
+        // 5a: owned group edited.
+        let s = Scratch::new();
+        let h = s.home();
+        let fh = s.root.join("fh");
+        seed_state_b(&h);
+        let c = cfg_bytes(&h);
+        ok(&d.codex(&h, &fh, &["--hooks"]));
+        let op1 = d.rows("hook-ops")[0].0.clone();
+        let mut hv: Value =
+            serde_json::from_slice(&fs::read(h.join("hooks.json")).unwrap()).unwrap();
+        hv["hooks"]["SessionStart"][0]["hooks"][0]["timeout"] = json!(99);
+        fs::write(
+            h.join("hooks.json"),
+            serde_json::to_string_pretty(&hv).unwrap() + "\n",
+        )
+        .unwrap();
+        let before = tree_hash(&h);
+        let o = d.codex(&h, &fh, &["--revert", &op1]);
+        assert!(!o.status.success());
+        let msg = text(&o);
+        assert!(msg.contains("hooks.json") && msg.contains(&op1), "{msg}");
+        assert_eq!(tree_hash(&h), before);
+        assert_eq!(cfg_bytes(&h), c);
+
+        // 5b: state file hand-edited.
+        let s = Scratch::new();
+        let h = s.home();
+        let fh = s.root.join("fh");
+        seed_state_b(&h);
+        let c = cfg_bytes(&h);
+        ok(&d.codex(&h, &fh, &["--hooks"]));
+        let op2 = d.rows("hook-ops")[0].0.clone();
+        fs::write(h.join(STATE), b"{\"version\":3,\"hand\":true}\n").unwrap();
+        let before = tree_hash(&h);
+        let o = d.codex(&h, &fh, &["--revert", &op2]);
+        assert!(!o.status.success());
+        let msg = text(&o);
+        assert!(msg.contains(STATE) && msg.contains(&op2), "{msg}");
+        assert_eq!(tree_hash(&h), before);
+        assert_eq!(cfg_bytes(&h), c);
+
+        // 5c: skill deleted by owner.
+        let s = Scratch::new();
+        let h = s.home();
+        let fh = s.root.join("fh");
+        seed_state_b(&h);
+        let c = cfg_bytes(&h);
+        ok(&d.codex(&h, &fh, &[]));
+        let op3 = d.rows("hook-ops")[0].0.clone();
+        fs::remove_file(h.join("skills/learn/SKILL.md")).unwrap();
+        let before = tree_hash(&h);
+        let o = d.codex(&h, &fh, &["--revert", &op3]);
+        assert!(!o.status.success());
+        let msg = text(&o);
+        assert!(
+            msg.contains("skills/learn/SKILL.md") && msg.contains(&op3),
+            "{msg}"
+        );
+        assert_eq!(tree_hash(&h), before);
+        assert_eq!(cfg_bytes(&h), c);
+
+        // 5d: later stage-3 op changed the state file -> names the stage-3 op ("revert that first").
+        let s = Scratch::new();
+        let h = s.home();
+        let fh = s.root.join("fh");
+        seed_state_b(&h);
+        let c = cfg_bytes(&h);
+        ok(&d.codex(&h, &fh, &["--hooks"]));
+        let op_s2 = d.rows("hook-ops")[0].0.clone();
+        let s2_state = fs::read(h.join(STATE)).unwrap();
+        let s3_state = b"{\"version\":3,\"created_hooks_json\":true,\"stage3\":true}\n";
+        fs::write(h.join(STATE), s3_state).unwrap();
+        let stage3_id = "99ZZZZZZZZZZZZZZZZZZZZZZZZ"; // lexicographically newest
+        let target = fs::canonicalize(&h).unwrap().to_string_lossy().into_owned();
+        d.put_synthetic_row(
+            "hook-ops",
+            stage3_id,
+            json!({
+                "harness": "codex",
+                "target": target,
+                "argv": "[\"braind\",\"install\",\"codex\",\"--stop-hook\"]",
+                "op": "install",
+                "stage": "3",
+                "status": "done",
+                "abandoned": false,
+                "reverts": null,
+                "parts": json!({
+                    STATE: {
+                        "pre": sha(&s2_state),
+                        "planned": sha(s3_state),
+                        "post": sha(s3_state)
+                    }
+                }).to_string(),
+                "inverse": "{}",
+                "forward": "{}",
+                "trust_seen": "{}",
+                "summary": "stage 3 stop hook"
+            }),
+        );
+        let before = tree_hash(&h);
+        let o = d.codex(&h, &fh, &["--revert", &op_s2]);
+        assert!(!o.status.success());
+        let msg = text(&o);
+        assert!(
+            msg.contains(STATE) && msg.contains(stage3_id),
+            "must name state file and newest stage-3 row: {msg}"
+        );
+        assert_eq!(tree_hash(&h), before);
+        assert_eq!(cfg_bytes(&h), c);
+    }
+
+    // 6. R4-3: manifest naming digest-matching skills/old-skill/notes.md and agents/old-agent.toml
+    //    (outside today's payload); recorded --uninstall --stage 1 deletes them and lists their
+    //    pre digests; revert restores the ten payload files and lists the two as not restorable.
+    #[test]
+    fn test_06_r4_3_old_manifest_entries_and_partial_restore() {
+        let d = TestDaemon::start();
+        let s = Scratch::new();
+        let h = s.home();
+        let fh = s.root.join("fh");
+        ok(&d.ops_init(&fh, &[]));
+        seed_state_b(&h);
+        let orig_cfg = cfg_bytes(&h);
+
+        ok(&d.codex(&h, &fh, &[]));
+        let old1 = "skills/old-skill/notes.md";
+        let old2 = "agents/old-agent.toml";
+        let old1_bytes = b"old skill notes\n";
+        let old2_bytes = b"name = \"old\"\n";
+        fs::create_dir_all(h.join("skills/old-skill")).unwrap();
+        fs::write(h.join(old1), old1_bytes).unwrap();
+        fs::write(h.join(old2), old2_bytes).unwrap();
+        let mut mval = manifest(&h);
+        mval["files"][old1] = sha(old1_bytes).into();
+        mval["files"][old2] = sha(old2_bytes).into();
+        fs::write(
+            h.join(MANIFEST),
+            serde_json::to_string_pretty(&mval).unwrap() + "\n",
+        )
+        .unwrap();
+
+        ok(&d.codex(&h, &fh, &["--uninstall", "--stage", "1"]));
+        assert!(!h.join(old1).exists());
+        assert!(!h.join(old2).exists());
+        assert!(!h.join("skills/learn/SKILL.md").exists());
+        assert!(!h.join(MANIFEST).exists());
+
+        let (un_id, un_body) = d.rows("hook-ops")[0].clone();
+        let parts: Value = serde_json::from_str(un_body["parts"].as_str().unwrap()).unwrap();
+        assert_eq!(parts[old1]["pre"], sha(old1_bytes));
+        assert_eq!(parts[old2]["pre"], sha(old2_bytes));
+
+        let rev = d.codex(&h, &fh, &["--revert", &un_id]);
+        ok(&rev);
+        let out = text(&rev);
+        assert!(
+            out.contains(old1) && out.contains("not restorable"),
+            "{out}"
+        );
+        assert!(out.contains(old2), "{out}");
+        for (rel, bytes) in payload() {
+            assert_eq!(fs::read(h.join(&rel)).unwrap(), bytes, "{rel} restored");
+        }
+        assert!(!h.join(old1).exists());
+        assert!(!h.join(old2).exists());
+        assert_eq!(cfg_bytes(&h), orig_cfg);
+    }
+
+    // 7. OFFLINE + LIVE: daemon down -> --uninstall --stage 2 --offline removes owned slot,
+    //    prints the row JSON; next recorded install succeeds. F3 MIXED ENVIRONMENT:
+    //    BRAIND_INSTALL_PASSWD_HOME=P, HOME=<scratch>, CODEX_HOME=P/.codex (and symlink alias):
+    //    --unrecorded and --ops-brain X refuse; P/.codex unchanged; X has no row.
+    #[test]
+    fn test_07_offline_uninstall_and_f3_live_guard() {
+        let d = TestDaemon::start();
+        let s = Scratch::new();
+        let h = s.home();
+        let fh = s.root.join("fh");
+        ok(&d.ops_init(&fh, &[]));
+        seed_state_b(&h);
+        let orig_cfg = cfg_bytes(&h);
+
+        // Install with a foreign group present so offline uninstall removes only the owned slot.
+        fs::write(
+            h.join("hooks.json"),
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/keep.sh"}]}]}}"#,
+        )
+        .unwrap();
+        ok(&d.codex(&h, &fh, &["--hooks"]));
+
+        // Daemon down: point BRAIND_HOME at unreachable port.
+        let dead = s.root.join("dead-braind");
+        fs::create_dir_all(&dead).unwrap();
+        fs::write(
+            dead.join("config.toml"),
+            "[daemon]\nbind=\"127.0.0.1\"\nport=1\n",
+        )
+        .unwrap();
+        fs::write(dead.join("token"), "tok").unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_braind"))
+            .env("HOME", &fh)
+            .env("CODEX_HOME", &h)
+            .env("BRAIND_HOME", &dead)
+            .args([
+                "install",
+                "codex",
+                "--uninstall",
+                "--stage",
+                "2",
+                "--offline",
+            ])
+            .output()
+            .unwrap();
+        ok(&o);
+        let stdout = String::from_utf8_lossy(&o.stdout);
+        let json_start = stdout.find('{').expect("offline prints row JSON");
+        let row_json: Value = serde_json::from_str(&stdout[json_start..]).unwrap();
+        assert_eq!(row_json["op"], "uninstall");
+        assert_eq!(row_json["status"], "done");
+        let hv: Value = serde_json::from_slice(&fs::read(h.join("hooks.json")).unwrap()).unwrap();
+        assert_eq!(session_start_commands(&hv), ["/tools/keep.sh"]);
+
+        // Next recorded install succeeds against the running daemon.
+        ok(&d.codex(&h, &fh, &["--hooks"]));
+        assert_eq!(cfg_bytes(&h), orig_cfg);
+
+        // F3 MIXED ENVIRONMENT: BRAIND_INSTALL_PASSWD_HOME=P, HOME=<scratch>, CODEX_HOME=P/.codex
+        // and a symlinked alias of it -> --unrecorded and --ops-brain X refuse!
+        let f3_dir = Scratch::new();
+        let p_home = f3_dir.root.join("passwd-home");
+        let p_codex = p_home.join(".codex");
+        fs::create_dir_all(&p_codex).unwrap();
+        fs::write(p_codex.join("config.toml"), "model = \"live\"\n").unwrap();
+        let alias = f3_dir.root.join("codex-alias");
+        std::os::unix::fs::symlink(&p_codex, &alias).unwrap();
+        let scratch_home = f3_dir.root.join("scratch-home");
+        ok(&d.ops_init(&scratch_home, &["--ops-brain", "scratch-x"]));
+
+        let before = tree_hash(&p_codex);
+        let live_cfg = cfg_bytes(&p_codex);
+        for target in [&p_codex, &alias] {
+            for extra in [&["--unrecorded"][..], &["--ops-brain", "scratch-x"][..]] {
+                let o = d
+                    .cmd(target, &scratch_home)
+                    .env("BRAIND_INSTALL_PASSWD_HOME", &p_home)
+                    .args(["install", "codex"])
+                    .args(extra)
+                    .output()
+                    .unwrap();
+                assert!(
+                    !o.status.success(),
+                    "live target {:?} must refuse {:?}: {}",
+                    target,
+                    extra,
+                    text(&o)
+                );
+                assert_eq!(tree_hash(&p_codex), before, "live tree untouched");
+                assert_eq!(cfg_bytes(&p_codex), live_cfg);
+            }
+        }
+        assert!(
+            d.rows("scratch-x").is_empty(),
+            "ops-brain X must have zero rows after live refusal"
+        );
+    }
+
+    // 8. NO FOREIGN CONTENT: config.toml secret and foreign hooks.json SENTINEL_FOREIGN
+    //    never appear in any row. F2: v2 state with protected or group_base refuses before begun.
+    #[test]
+    fn test_08_no_foreign_content_and_f2_refusal() {
+        let d = TestDaemon::start();
+        let s = Scratch::new();
+        let h = s.home();
+        let fh = s.root.join("fh");
+        ok(&d.ops_init(&fh, &[]));
+        fs::create_dir_all(&h).unwrap();
+        fs::write(
+            h.join("config.toml"),
+            "[mcp_servers.x.env]\nTOKEN = \"s3cret\"\n",
+        )
+        .unwrap();
+        fs::write(
+            h.join("hooks.json"),
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"SENTINEL_FOREIGN"}]}]}}"#,
+        )
+        .unwrap();
+        let orig_cfg = cfg_bytes(&h);
+
+        ok(&d.codex(&h, &fh, &["--hooks"]));
+        ok(&d.codex(&h, &fh, &["--uninstall", "--stage", "2"]));
+        let un_id = d.rows("hook-ops")[0].0.clone();
+        ok(&d.codex(&h, &fh, &["--revert", &un_id]));
+        assert_eq!(cfg_bytes(&h), orig_cfg);
+
+        for (k, body) in d.rows("hook-ops") {
+            let dump = body.to_string();
+            assert!(
+                !dump.contains("s3cret"),
+                "secret leaked into row {k}: {dump}"
+            );
+            assert!(
+                !dump.contains("SENTINEL_FOREIGN"),
+                "foreign hook leaked into row {k}: {dump}"
+            );
+        }
+
+        // F2 subcase 1: v2 state with protected entry carrying SENTINEL_FOREIGN + group_base.
+        let s1 = Scratch::new();
+        let h1 = s1.home();
+        let fh1 = s1.root.join("fh");
+        fs::create_dir_all(&h1).unwrap();
+        fs::write(h1.join("config.toml"), "model = \"x\"\n").unwrap();
+        fs::write(h1.join("hooks.json"), legacy_hooks(DESC_7E4F223)).unwrap();
+        fs::write(
+            h1.join(STATE),
+            serde_json::to_string_pretty(&json!({
+                "version": 2,
+                "created_hooks_json": false,
+                "settled": true,
+                "installed": [{"script":"s.sh","stage":"2","event":"SessionStart","command":legacy_cmd()}],
+                "protected": [{"hook":{"type":"command","command":"SENTINEL_FOREIGN"},"group_base":{"matcher":"startup"}}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let before1 = tree_hash(&h1);
+        let c1 = cfg_bytes(&h1);
+        let count_before = d.rows("hook-ops").len();
+        let o1 = d.codex(&h1, &fh1, &["--hooks"]);
+        assert!(!o1.status.success());
+        assert!(
+            text(&o1).contains("clients/codex/install.sh --uninstall-hooks"),
+            "{}",
+            text(&o1)
+        );
+        assert_eq!(tree_hash(&h1), before1);
+        assert_eq!(cfg_bytes(&h1), c1);
+        assert_eq!(
+            d.rows("hook-ops").len(),
+            count_before,
+            "no row created on F2 refusal"
+        );
+
+        // F2 subcase 2: v2 installed entry with group_base {matcher: SENTINEL_FOREIGN}.
+        let s2 = Scratch::new();
+        let h2 = s2.home();
+        let fh2 = s2.root.join("fh");
+        fs::create_dir_all(&h2).unwrap();
+        fs::write(h2.join("config.toml"), "model = \"x\"\n").unwrap();
+        fs::write(h2.join("hooks.json"), legacy_hooks(DESC_7E4F223)).unwrap();
+        fs::write(
+            h2.join(STATE),
+            serde_json::to_string_pretty(&json!({
+                "version": 2,
+                "created_hooks_json": false,
+                "settled": true,
+                "installed": [{"script":"s.sh","stage":"2","event":"SessionStart","command":legacy_cmd(),"group_base":{"matcher":"SENTINEL_FOREIGN"}}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let before2 = tree_hash(&h2);
+        let c2 = cfg_bytes(&h2);
+        let o2 = d.codex(&h2, &fh2, &["--hooks"]);
+        assert!(!o2.status.success());
+        assert!(
+            text(&o2).contains("clients/codex/install.sh --uninstall-hooks"),
+            "{}",
+            text(&o2)
+        );
+        assert_eq!(tree_hash(&h2), before2);
+        assert_eq!(cfg_bytes(&h2), c2);
+        assert_eq!(
+            d.rows("hook-ops").len(),
+            count_before,
+            "no row created on F2 refusal"
+        );
+    }
+
+    // 9. TRUST: install, fake trust at K, --uninstall --stage 2, --revert <uninstall>:
+    //    slot returns at (g,h), K untouched, trust_seen recorded.
+    #[test]
+    fn test_09_trust_seen_and_preserved() {
+        let d = TestDaemon::start();
+        let s = Scratch::new();
+        let h = s.home();
+        let fh = s.root.join("fh");
+        ok(&d.ops_init(&fh, &[]));
+        seed_state_b(&h);
+
+        ok(&d.codex(&h, &fh, &["--hooks"]));
+        let canon_hooks = fs::canonicalize(h.join("hooks.json")).unwrap();
+        let k = format!("{}:session_start:0:0", canon_hooks.display());
+        fs::write(
+            h.join("config.toml"),
+            format!("[hooks.state.{k:?}]\ntrusted_hash = \"sha256:cafebabe\"\n"),
+        )
+        .unwrap();
+        let trust_cfg = cfg_bytes(&h);
+
+        ok(&d.codex(&h, &fh, &["--uninstall", "--stage", "2"]));
+        assert_eq!(
+            cfg_bytes(&h),
+            trust_cfg,
+            "uninstall never touches config.toml"
+        );
+        let (un_id, un_body) = d.rows("hook-ops")[0].clone();
+        let ts_un: Value = serde_json::from_str(un_body["trust_seen"].as_str().unwrap()).unwrap();
+        assert_eq!(ts_un[&k]["trusted_hash"], "sha256:cafebabe");
+
+        let rev = d.codex(&h, &fh, &["--revert", &un_id]);
+        ok(&rev);
+        assert!(
+            text(&rev).contains("/hooks"),
+            "revert restoring slot prints /hooks"
+        );
+        let hv: Value = serde_json::from_slice(&fs::read(h.join("hooks.json")).unwrap()).unwrap();
+        assert_eq!(hv["hooks"]["SessionStart"][0]["hooks"][0]["command"], m());
+        assert_eq!(cfg_bytes(&h), trust_cfg, "revert never touches config.toml");
+        let (_, rev_body) = d.rows("hook-ops")[0].clone();
+        let ts_rev: Value = serde_json::from_str(rev_body["trust_seen"].as_str().unwrap()).unwrap();
+        assert_eq!(ts_rev[&k]["trusted_hash"], "sha256:cafebabe");
+    }
+
+    // 10. REAL I/O ERROR (chmod 0555 on third payload skill dir; skip as root):
+    //     install exits non-zero, row `begun`, manifest partial; chmod back;
+    //     rerun finishes the same row.
+    #[test]
+    fn test_10_real_io_error_recovery() {
+        use std::os::unix::fs::MetadataExt;
+        if fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0) == 0 {
+            return; // skip as root (chmod 0555 does not block root writes)
+        }
+        let d = TestDaemon::start();
+        let s = Scratch::new();
+        let h = s.home();
+        let fh = s.root.join("fh");
+        ok(&d.ops_init(&fh, &[]));
+        seed_state_b(&h);
+        let orig_cfg = cfg_bytes(&h);
+
+        // 3rd payload skill in PAYLOAD order is skills/create-skill.
+        let blocked_dir = h.join("skills/create-skill");
+        fs::create_dir_all(&blocked_dir).unwrap();
+        fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let o = d.codex(&h, &fh, &[]);
+        assert!(!o.status.success(), "chmod 0555 must fail install");
+        let rows = d.rows("hook-ops");
+        assert_eq!(rows.len(), 1);
+        let op_id = rows[0].0.clone();
+        assert_eq!(rows[0].1["status"], "begun");
+        let m_partial = manifest(&h);
+        assert_eq!(
+            m_partial["files"].as_object().unwrap().len(),
+            2,
+            "partial manifest holds the 2 files that landed: {m_partial}"
+        );
+
+        // Restore permissions and rerun.
+        fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        ok(&d.codex(&h, &fh, &[]));
+        let rows2 = d.rows("hook-ops");
+        assert_eq!(rows2.len(), 1, "same row settled");
+        assert_eq!(rows2[0].0, op_id);
+        assert_eq!(rows2[0].1["status"], "done");
+        assert_eq!(manifest(&h)["files"].as_object().unwrap().len(), 10);
+        assert_eq!(cfg_bytes(&h), orig_cfg);
+    }
+
+    // 11. F8 THIRD VALUE: stage-2 --uninstall faulted after k=1; owner re-adds managed
+    //     SessionStart group with edited timeout -> rerun refuses naming --abandon, row & tree
+    //     unchanged; re-adding it UNEDITED (slice = pre) -> --abandon refuses naming argv,
+    //     rerun removes it and finishes; --abandon on edited case -> row done, abandoned,
+    //     edit untouched; --revert <op> then refuses.
+    #[test]
+    fn test_11_f8_third_value_and_abandon() {
+        let d = TestDaemon::start();
+        let s = Scratch::new();
+        let h = s.home();
+        let fh = s.root.join("fh");
+        ok(&d.ops_init(&fh, &[]));
+        seed_state_b(&h);
+        let orig_cfg = cfg_bytes(&h);
+
+        // Install stage 2 (with a foreign group so hooks.json stays on uninstall).
+        fs::write(
+            h.join("hooks.json"),
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tools/f.sh"}]}]}}"#,
+        )
+        .unwrap();
+        ok(&d.codex(&h, &fh, &["--hooks"]));
+
+        // Fault --uninstall --stage 2 after k=1 (hooks.json written, state still present).
+        let o = d.codex_fault(&h, &fh, &["--uninstall", "--stage", "2"], 1);
+        assert!(!o.status.success());
+        let op1 = d.rows("hook-ops")[0].0.clone();
+        assert_eq!(d.rows("hook-ops")[0].1["status"], "begun");
+        assert!(h.join(STATE).exists());
+
+        // Owner re-adds the managed SessionStart group with an EDITED timeout.
+        let edited_hooks = serde_json::to_string_pretty(&json!({
+            "hooks": {
+                "SessionStart": [
+                    {"hooks": [{"type": "command", "command": "/tools/f.sh"}]},
+                    {"hooks": [{"type": "command", "command": m(), "timeout": 42}]}
+                ]
+            }
+        }))
+        .unwrap()
+            + "\n";
+        fs::write(h.join("hooks.json"), &edited_hooks).unwrap();
+        let before_refuse = tree_hash(&h);
+        let r = d.codex(&h, &fh, &["--uninstall", "--stage", "2"]);
+        assert!(!r.status.success(), "third value must refuse");
+        let msg = text(&r);
+        assert!(
+            msg.contains("--abandon") && msg.contains("hooks.json"),
+            "{msg}"
+        );
+        assert_eq!(tree_hash(&h), before_refuse);
+        assert_eq!(d.rows("hook-ops")[0].1["status"], "begun");
+
+        // Owner replaces it UNEDITED (slice == pre):
+        let unedited_hooks = serde_json::to_string_pretty(&json!({
+            "hooks": {
+                "SessionStart": [
+                    {"hooks": [{"type": "command", "command": "/tools/f.sh"}]},
+                    {"hooks": [{"type": "command", "command": m()}]}
+                ]
+            }
+        }))
+        .unwrap()
+            + "\n";
+        fs::write(h.join("hooks.json"), &unedited_hooks).unwrap();
+        // --abandon on a row with NO third-value part refuses naming the argv.
+        let before_ab = tree_hash(&h);
+        let ab_ref = d.codex(&h, &fh, &["--abandon", &op1]);
+        assert!(
+            !ab_ref.status.success(),
+            "abandon without third-value part must refuse"
+        );
+        assert!(
+            text(&ab_ref).contains("braind install codex --uninstall --stage 2"),
+            "{}",
+            text(&ab_ref)
+        );
+        assert_eq!(tree_hash(&h), before_ab);
+        assert_eq!(d.rows("hook-ops")[0].1["status"], "begun");
+
+        // Re-run removes it and finishes the SAME row `done`.
+        ok(&d.codex(&h, &fh, &["--uninstall", "--stage", "2"]));
+        assert_eq!(d.rows("hook-ops")[0].0, op1);
+        assert_eq!(d.rows("hook-ops")[0].1["status"], "done");
+        assert!(!h.join(STATE).exists());
+        let hv: Value = serde_json::from_slice(&fs::read(h.join("hooks.json")).unwrap()).unwrap();
+        assert_eq!(session_start_commands(&hv), ["/tools/f.sh"]);
+
+        // Now repeat the edited case and run --abandon <op2>.
+        ok(&d.codex(&h, &fh, &["--hooks"]));
+        let o = d.codex_fault(&h, &fh, &["--uninstall", "--stage", "2"], 1);
+        assert!(!o.status.success());
+        let op2 = d.rows("hook-ops")[0].0.clone();
+        fs::write(h.join("hooks.json"), &edited_hooks).unwrap();
+        let before_ab2 = tree_hash(&h);
+
+        ok(&d.codex(&h, &fh, &["--abandon", &op2]));
+        assert_eq!(
+            tree_hash(&h),
+            before_ab2,
+            "abandon writes no target; edit untouched"
+        );
+        let (k2, b2) = d.rows("hook-ops")[0].clone();
+        assert_eq!(k2, op2);
+        assert_eq!(b2["status"], "done");
+        assert_eq!(b2["abandoned"], true);
+
+        // --revert <op2> then refuses.
+        let rev = d.codex(&h, &fh, &["--revert", &op2]);
+        assert!(!rev.status.success(), "revert of abandoned op must refuse");
+        assert_eq!(tree_hash(&h), before_ab2);
+        assert_eq!(cfg_bytes(&h), orig_cfg);
+    }
 }

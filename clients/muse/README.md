@@ -43,7 +43,14 @@ Code plugin.
   naming the registered `brains` server, with the P1 bus seam pointer
   `SEAM_POINTER_TEXT` appended verbatim — daemon-free, both pointers
   inside the 300 proxy-token seam total; presentation never acks),
-  `braind-stop-sweep.sh` (Stop
+  `hooks/hooks.json` Stop entry (item 54): now ships
+  `"$BRAIND_BIN" hook stop --harness muse` (`decision:block`
+  learn-sweep, **default-on** in `.braind/brain.toml` marker
+  workspaces under policy N/C; `BRAIND_STOP_SWEEP=0` disables it, and
+  headless `muse exec` plus `serve`/`acp`/`mxp`/`attach` stay silent).
+  The legacy shell script `braind-stop-sweep.sh` remains in-tree until
+  live disposition (item 62 / item 56), with its original opt-in shell
+  behavior (Stop
   `decision:block` learn-sweep — the proven re-entry channel, made
   explicitly opt-in and reply-safe per the 74cd review: the sweep is
   **default-off** and stays inert until a workspace opts in with a
@@ -152,17 +159,31 @@ Code plugin.
   matcher not fired-proven; live `--hooks` install of the item-15 seam
   is gated on item 14). Muse reads hooks from its settings;
   `clients/muse/install.sh --hooks` merges `hooks/hooks.json` into
-  `~/.config/muse/settings.json` (exact managed identities only,
-  shell-quoted paths, atomic write under Muse's own settings flock
-  plus the installer lock — for symlinked settings both Muse and
-  the installer resolve the link first, so they hold the same
-  `.<target>.lock` while the resolved target is replaced — with a
-  best-effort recheck-and-recompute, contents and permissions
-  refreshed together, if a lock-ignoring writer raced the merge;
-  that retry cannot close the final compare-to-rename interval.
-  The original pre-hooks backup is taken
-  once and preserved; `--uninstall-hooks` removes only managed entries;
-  the rustfmt hook needs the extra `--rustfmt-hook` opt-in). All hooks
+  `~/.config/muse/settings.json` (event-scoped exact managed identities
+  only — legacy single-token scripts under `clients/muse/hooks/scripts/`
+  on any event, and the Rust `<quoted braind> hook stop --harness muse`
+  under `Stop` ONLY, resolving `$BRAIND_BIN` from env or
+  `command -v braind` — shell-quoted paths, atomic write under Muse's
+  own settings flock plus the installer lock — for symlinked settings
+  both Muse and the installer resolve the link first, so they hold the
+  same `.<target>.lock` while the resolved target is replaced — with a
+  best-effort recheck-and-recompute, contents and permissions refreshed
+  together, if a lock-ignoring writer raced the merge; that retry cannot
+  close the final compare-to-rename interval. The original pre-hooks
+  backup is taken once and preserved; `--uninstall-hooks` removes only
+  managed entries; the rustfmt hook needs the extra `--rustfmt-hook`
+  opt-in). Locked Stop-only operations (item 54) —
+  `--replace-stop-hook rust`, `--replace-stop-hook legacy=<cmd>`,
+  `--remove-stop-hook`, and `--reinsert-stop-hook FILE` (with common
+  `--dry-run` and `--expect-sha256 H`) — run ONLY the locked
+  read-modify-write on `MUSE_SETTINGS` and exit (no `muse skills
+  install`, no snippet merge, `mcpServers` and other events untouched;
+  `--remove-stop-hook` drops a Stop group only when it is exactly
+  `{"hooks":[<managed>]}` and otherwise keeps user fields / siblings
+  in place, recording only `surviving_group_sha256` with no foreign
+  values; every op record carries `slice_before_sha256` /
+  `slice_after_sha256` over managed Stop `[group_index, hook_index,
+  hook]` tuples and reruns are convergent no-ops). All hooks
   are fail-open and none talks to the daemon. The codex-review hooks
   have no Muse equivalent (they gate Claude's ExitPlanMode through the
   Codex plugin) and are not ported.

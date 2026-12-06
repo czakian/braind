@@ -4773,9 +4773,9 @@ run_hook "$STOP" "$(STOPTP "$OPTCWD" "$TPBAD")"
 WIRED=$(python3 - "$HERE/../hooks.json" <<'PY'
 import json,sys
 h=json.load(open(sys.argv[1]))["hooks"]
-want={"SessionStart":"braind-session-start.sh","Stop":"braind-stop-sweep.sh",
-      "PreCompact":"braind-compact-observe.sh","PostCompact":"braind-compact-observe.sh"}
-bad=[ev for ev,s in want.items() if not any(s in x.get("command","") for g in h.get(ev,[]) for x in g.get("hooks",[]))]
+want={"SessionStart":("braind-session-start.sh",),"Stop":("braind-stop-sweep.sh",'"$BRAIND_BIN" hook stop --harness muse'),
+      "PreCompact":("braind-compact-observe.sh",),"PostCompact":("braind-compact-observe.sh",)}
+bad=[ev for ev,pats in want.items() if not any(any(p in x.get("command","") for p in pats) for g in h.get(ev,[]) for x in g.get("hooks",[]))]
 print("ALLWIRED" if not bad else "MISSING:"+",".join(bad))
 PY
 )

@@ -51,11 +51,21 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   stdout. The pointer measures 147 proxy tokens (pinned
   ceil(chars/4), reported by the tests) of the S1+S2 <300 combined
   budget, leaving 153 for the item-29 Stop sweep.
-- **`hooks/` — S2 Stop learn-sweep (item 29):** the named
-  `braind-stop-sweep` Stop entry runs
-  `hooks/scripts/braind-stop-sweep.sh`. It continues the model once
-  (exact `{"decision":"allow"}` otherwise — Stop requires a decision)
-  only when every shell-side gate passes: strict payload (consumed
+- **`hooks/` — S2 Stop learn-sweep (items 29 & 53):** the shipped named
+  `braind-stop-sweep` Stop entry in `hooks/hooks.json` now runs
+  `"$BRAIND_BIN" hook stop --harness agy` (`timeout: 10`). Under
+  policy N/C (default-on in `.braind/brain.toml` marker workspaces, no
+  opt-in file; `BRAIND_STOP_SWEEP=0` disables), headless flags
+  (`-p`/`--print`/`--prompt`/`--output-format`/`--input-format`/`--json-schema`)
+  and `agy acp` are silent (`{"decision":"allow"}`), while an eligible
+  interactive turn continues once (`{"decision":"continue","reason":…}`)
+  so the model can record durable findings via `brains` `learn`/`relearn`
+  (omitting `brain` first, falling back to the marker brain on
+  `no write target`). The legacy shell implementation
+  `hooks/scripts/braind-stop-sweep.sh` (item 29, detailed below) remains
+  in-tree until live disposition (item 61 / item 56): it continues the
+  model once (exact `{"decision":"allow"}` otherwise — Stop requires a
+  decision) only when every shell-side gate passes: strict payload (consumed
   types, duplicates, NUL, `NaN`/`Infinity` all rejected pre-extraction;
   `error` must be empty on the decoded JSON and extracted strings keep
   trailing newlines, so a newline-only error or newline-suffixed
@@ -273,6 +283,9 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
 ```sh
 clients/agy/install.sh [--dry-run] [--hooks]   # skills (+ hooks)
 clients/agy/install.sh [--dry-run] --uninstall-hooks
+clients/agy/install.sh [--dry-run] [--expect-sha256 H] --replace-stop-hook rust|legacy=<cmd>
+clients/agy/install.sh [--dry-run] [--expect-sha256 H] --remove-stop-hook
+clients/agy/install.sh [--dry-run] [--expect-sha256 H] --reinsert-stop-hook FILE
 ```
 
 - **Skills:** the nine skills and thirty aliases are copied into
@@ -287,20 +300,35 @@ clients/agy/install.sh [--dry-run] --uninstall-hooks
   (the same hint the root `install.sh` prints). It never edits
   `mcp_config.json`.
 - **`--hooks`** merges the `hooks/hooks.json` named-hook snippet
-  (both `braind-session-start` and the shipped item-29
-  `braind-stop-sweep`) into `$AGY_CONFIG_DIR/hooks.json`, mirroring
-  the Muse installer's guarantees: only exact managed identities
-  are replaced or removed — a named key `braind-*` *and* a single
-  shell token that is the absolute, normalized path under
-  `clients/agy/hooks/scripts/` (wrappers, extra args, same-directory
-  foreign scripts, near-miss paths, and that exact path under a
-  foreign key are foreign and kept, cad-mcp's `eng-guard-*` groups
-  included); commands are shell-quoted once from absolute paths;
-  the write is atomic (same-directory temp, fsync, rename onto the
-  symlink-resolved target, mode preserved, advisory lock held
-  across the read-modify-write with a best-effort changed-on-disk
-  recheck); the original `hooks.json.bak-braind-hooks` backup is
-  created once and never overwritten.
+  (`braind-session-start`, `braind-bus-pointer`, and the Rust
+  `braind-stop-sweep` resolving `$BRAIND_BIN` from env or
+  `command -v braind`) into `$AGY_CONFIG_DIR/hooks.json`, mirroring
+  the Muse installer's guarantees: only exact, key+event-scoped
+  managed identities are replaced or removed — either a legacy single
+  shell token under key `braind-*` pointing at
+  `clients/agy/hooks/scripts/<managed script>`, or the Rust identity
+  `<quoted braind> hook stop --harness agy` under key
+  `braind-stop-sweep` and event `Stop` ONLY (anywhere else — another
+  key or another event — it is foreign and kept, along with wrappers,
+  extra args, same-directory foreign scripts, near-miss paths, and
+  cad-mcp's `eng-guard-*` groups); commands are shell-quoted once from
+  absolute paths; the write is atomic (same-directory temp, fsync,
+  rename onto the symlink-resolved target, mode preserved, advisory
+  lock held across the read-modify-write with a best-effort
+  changed-on-disk recheck); the original `hooks.json.bak-braind-hooks`
+  backup is created once and never overwritten.
+- **Locked Stop-only operations (item 53):** `--replace-stop-hook rust`,
+  `--replace-stop-hook legacy=<cmd>`, `--remove-stop-hook`, and
+  `--reinsert-stop-hook FILE` run ONLY the locked read-modify-write on
+  `$AGY_CONFIG_DIR/hooks.json` and exit (no skills copy, no snippet
+  merge, no other key or event touched; mutually exclusive with each
+  other, `--hooks`, and `--uninstall-hooks`). Each prints a single-line
+  JSON record carrying `before_sha256`, `after_sha256`,
+  `slice_before_sha256`, `slice_after_sha256` (the `jq -cS` sha256 of
+  managed `[index, entry]` pairs under `braind-stop-sweep`/`Stop`),
+  and `noop`. `--dry-run` prints the complete record without writing;
+  `--expect-sha256 H` checks the file digest under the lock; reruns
+  after taking effect are convergent no-ops (`"noop":true`).
 - **`--uninstall-hooks`** removes only the managed entries and does
   no skill work; **`--dry-run`** writes nothing at all.
 - **Refusals:** the installer never writes `settings.json` (agy

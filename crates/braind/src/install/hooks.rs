@@ -145,7 +145,7 @@ fn load_state(home: &Path) -> Result<State, String> {
 }
 
 /// `Ok(None)` when hooks.json is absent. A symlink or invalid JSON is refused.
-fn read_target(path: &Path) -> Result<Option<J>, String> {
+fn read_target(path: &Path) -> Result<Option<(J, String)>, String> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => {
             return Err(format!(
@@ -165,7 +165,7 @@ fn read_target(path: &Path) -> Result<Option<J>, String> {
         )
     };
     match serde_json::from_slice::<J>(&bytes).map_err(|e| invalid(&e))? {
-        doc @ J::Obj(_) => Ok(Some(doc)),
+        doc @ J::Obj(_) => Ok(Some((doc, sha(&bytes)))),
         _ => Err(invalid(&"the top level is not an object")),
     }
 }
@@ -391,6 +391,12 @@ pub fn plan_install(home: &Path, m: &str) -> Result<Plan, String> {
     let found = read_target(&target)?;
     let mut plan = Plan::new(home, found.is_some());
     let created = found.is_none() || st.created;
+    let prior_continuous = match &found {
+        None => true,
+        Some((_, orig_sha)) => {
+            st.created && st.installed_sha256.as_deref() == Some(orig_sha.as_str())
+        }
+    };
     let mut changed = true;
     let doc = match found {
         None => {
@@ -400,7 +406,7 @@ pub fn plan_install(home: &Path, m: &str) -> Result<Plan, String> {
             session_start(&mut doc)?.push(owned_group(m));
             doc
         }
-        Some(mut doc) => {
+        Some((mut doc, _)) => {
             let before = render(&doc);
             let f = scan(&mut doc, &managed_set(m, &st), m)?;
             let groups = session_start(&mut doc)?;
@@ -437,11 +443,15 @@ pub fn plan_install(home: &Path, m: &str) -> Result<Plan, String> {
             doc
         }
     };
-    // A kept file carries the prior stamp: re-stamping would vouch for edits.
+    // Stamp only when freshly created or rewriting a purely braind-owned file
+    // with unbroken prior continuity; otherwise carry the prior stamp so user
+    // edits, extra groups, or foreign keys are never vouched for.
     let mut installed_sha256 = st.installed_sha256;
     if changed {
         let text = render(&doc);
-        installed_sha256 = Some(sha(text.as_bytes()));
+        if prior_continuous && is_installer_shape(&doc, &[owned_group(m)]) {
+            installed_sha256 = Some(sha(text.as_bytes()));
+        }
         plan.file = FileOp::Write(text);
     }
     let state = serde_json::to_string_pretty(&StateV3 {
@@ -463,7 +473,7 @@ pub fn plan_uninstall(home: &Path, m: &str) -> Result<Plan, String> {
     let target = home.join("hooks.json");
     let found = read_target(&target)?;
     let mut plan = Plan::new(home, found.is_some());
-    let Some(mut doc) = found else {
+    let Some((mut doc, orig_sha)) = found else {
         // The registration is already gone; a stale record would let a later
         // install treat its old command as managed.
         plan.state_remove = st.present;
@@ -491,9 +501,8 @@ pub fn plan_uninstall(home: &Path, m: &str) -> Result<Plan, String> {
     }
     plan.state_remove = st.present;
     // Delete only what braind made, unedited since it last wrote it.
-    let unedited = st.installed_sha256.is_some()
-        && st.installed_sha256 == read(&target)?.map(|bytes| sha(&bytes));
-    if st.created && unedited && is_scaffolding(&doc) {
+    let unedited = st.installed_sha256.as_deref() == Some(orig_sha.as_str());
+    if st.created && unedited && is_installer_shape(&doc, &[]) {
         plan.file = FileOp::Remove;
         plan.msgs
             .push("remove hooks.json (installer-created; only scaffolding remains)".into());
@@ -505,20 +514,23 @@ pub fn plan_uninstall(home: &Path, m: &str) -> Result<Plan, String> {
     Ok(plan)
 }
 
-/// Provable installer scaffolding: keys within {hooks, description}, a known
-/// description, and no group that is anything but `{"hooks":[]}`.
-fn is_scaffolding(doc: &J) -> bool {
-    let empty_group = group_with(Vec::new());
+/// Provable installer shape: keys within {hooks, description} with a known
+/// description, only SessionStart under hooks, and exact `want_groups`.
+fn is_installer_shape(doc: &J, want_groups: &[J]) -> bool {
     doc.obj().is_some_and(|top| {
-        top.iter().all(|(k, v)| match (k.as_str(), v) {
-            ("description", J::Str(s)) => {
-                s == LEGACY_07414D0_DESCRIPTION || s == DESCRIPTION_7E4F223
-            }
-            ("hooks", J::Obj(events)) => events
-                .values()
-                .all(|g| matches!(g, J::Arr(a) if a.iter().all(|g| *g == empty_group))),
-            _ => false,
-        })
+        top.contains_key("hooks")
+            && top.iter().all(|(k, v)| match (k.as_str(), v) {
+                ("description", J::Str(s)) => {
+                    s == LEGACY_07414D0_DESCRIPTION || s == DESCRIPTION_7E4F223
+                }
+                ("hooks", J::Obj(events)) => {
+                    events.len() == 1
+                        && events
+                            .get("SessionStart")
+                            .is_some_and(|g| matches!(g, J::Arr(a) if a.as_slice() == want_groups))
+                }
+                _ => false,
+            })
     })
 }
 

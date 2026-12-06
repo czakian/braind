@@ -1301,6 +1301,56 @@ fn report_renders_the_table_including_hook_delivery() {
 }
 
 #[test]
+fn a_bare_codex_bin_not_on_path_refuses_without_claiming_scratch() {
+    let a = Arm::new();
+    let before = snapshot(&a.scratch);
+    let out = a
+        .command(&["--codex-bin", "nonexistent-codex-xyz-99999"])
+        .output()
+        .unwrap();
+    let err = refused(&out);
+    assert!(err.contains("nonexistent-codex-xyz-99999"), "{err}");
+    a.assert_nothing_started();
+    assert_eq!(snapshot(&a.scratch), before);
+
+    // A non-executable file with that name on PATH also refuses before claim.
+    let bin_dir = a.tmp.path().join("empty-path");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let non_exec = bin_dir.join("nonexec-codex");
+    fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+    let out = a
+        .command(&["--codex-bin", "nonexec-codex"])
+        .env("PATH", &bin_dir)
+        .output()
+        .unwrap();
+    let err = refused(&out);
+    assert!(err.contains("nonexec-codex"), "{err}");
+    a.assert_nothing_started();
+    assert_eq!(snapshot(&a.scratch), before);
+}
+
+#[test]
+fn a_bare_codex_bin_found_on_path_resolves_and_runs() {
+    if !need_python() {
+        return;
+    }
+    let a = Arm::new();
+    let path = format!(
+        "{}:{}",
+        a.codex.parent().unwrap().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = a
+        .command(&["--codex-bin", "codex"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(a.results()["arm_status"], "ok");
+}
+
+#[test]
 fn report_without_results_refuses() {
     let a = Arm::new();
     let out = Command::new(BIN)

@@ -7,8 +7,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -52,6 +54,7 @@ struct Plan {
     scratch: PathBuf,
     codex_home: PathBuf,
     matched: PathBuf,
+    codex_bin: PathBuf,
     prepared: Prepared,
     agents: String,
     settings: (String, String),
@@ -167,6 +170,45 @@ pub fn layer(codex_home: &Path, scratch: &Path) -> Result<Layer, String> {
 /// The zone every codex child runs in; `rollout` accepts only this `<timezone>`.
 pub const CHILD_TZ: &str = "Etc/UTC";
 
+fn is_executable_file(p: &Path) -> bool {
+    fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+/// Resolve `--codex-bin` before the scratch is claimed: explicit paths must be
+/// executable files; bare command names are resolved on `PATH`.
+fn resolve_codex_bin(bin: &Path) -> Result<PathBuf, String> {
+    let mut comps = bin.components();
+    let is_bare = !bin.as_os_str().as_bytes().contains(&b'/')
+        && matches!(comps.next(), Some(Component::Normal(_)))
+        && comps.next().is_none();
+    if is_bare {
+        if let Some(paths) = std::env::var_os("PATH").filter(|p| !p.is_empty()) {
+            for dir in std::env::split_paths(&paths) {
+                let cand = if dir.as_os_str().is_empty() {
+                    PathBuf::from(".").join(bin)
+                } else {
+                    dir.join(bin)
+                };
+                if is_executable_file(&cand) {
+                    return Ok(cand);
+                }
+            }
+        }
+        return Err(refuse(format!(
+            "codex binary {} not found on PATH (or not executable)",
+            bin.display()
+        )));
+    }
+    if is_executable_file(bin) {
+        Ok(bin.to_path_buf())
+    } else {
+        Err(refuse(format!(
+            "codex binary {} does not exist or is not executable",
+            bin.display()
+        )))
+    }
+}
+
 fn validate(args: &Args) -> Result<Plan, String> {
     if args.hook_stage && !args.bypass_hook_trust {
         return Err(refuse(
@@ -266,6 +308,7 @@ fn validate(args: &Args) -> Result<Plan, String> {
         pointer,
         command: discovery.braind_command,
     };
+    let codex_bin = resolve_codex_bin(&args.codex_bin)?;
     let layer = layer(&codex_home, &scratch)?;
     Ok(Plan {
         settings: (pin.approval_policy.clone(), pin.sandbox_mode.clone()),
@@ -273,6 +316,7 @@ fn validate(args: &Args) -> Result<Plan, String> {
         scratch,
         codex_home,
         matched,
+        codex_bin,
         prepared,
         braind,
         layer,
@@ -438,7 +482,7 @@ fn run_task(plan: &Plan, args: &Args, task: &'static Task) -> Result<Row, String
     }
 
     let (events, stderr) = (run_dir.join("events.jsonl"), run_dir.join("stderr.txt"));
-    let mut cmd = Command::new(&args.codex_bin);
+    let mut cmd = Command::new(&plan.codex_bin);
     cmd.args(["exec", "--json", "--skip-git-repo-check", "-C"])
         .arg(&repo)
         .args(["-m", &plan.prepared.model, "-c"])
@@ -520,15 +564,9 @@ fn run_check(plan: &Plan, task_dir: &Path, repo: &Path, run_dir: &Path) -> (Opti
 /// Returns true when the arm is valid (`arm_status == ok`).
 pub fn run(args: &Args) -> Result<bool, String> {
     let plan = validate(args)?;
-    if args.codex_bin.components().count() > 1 && !args.codex_bin.is_file() {
-        return Err(refuse(format!(
-            "codex binary {} does not exist",
-            args.codex_bin.display()
-        )));
-    }
     let started = chrono::Utc::now();
     claim(&plan.scratch, &started.to_rfc3339())?;
-    let version = Command::new(&args.codex_bin)
+    let version = Command::new(&plan.codex_bin)
         .arg("--version")
         .env("HOME", plan.scratch.join("home"))
         .env("CODEX_HOME", &plan.codex_home)

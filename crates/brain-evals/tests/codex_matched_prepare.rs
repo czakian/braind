@@ -754,3 +754,41 @@ fn a_dotdot_scratch_that_stays_outside_the_live_home_still_prepares() {
     assert!(w.tmp.path().join("outside-scratch/prepared.json").is_file());
     assert!(!w.codex().join("outside-scratch").exists());
 }
+
+// 11. Live auth.json errors refuse instead of silently omitting auth.json -----
+
+#[test]
+fn a_dangling_auth_json_symlink_refuses_instead_of_silently_omitting_it() {
+    let w = World::new();
+    symlink("no-such-auth.json", w.codex().join("auth.json")).unwrap();
+    let err = assert_refused(&w.prepare(&[]));
+    assert!(err.contains("auth.json"), "{err}");
+    assert!(!w.scratch().exists(), "nothing may be written");
+}
+
+#[test]
+fn an_unreadable_auth_json_refuses_instead_of_silently_omitting_it() {
+    let w = World::new();
+    let auth = w.codex().join("auth.json");
+    fs::write(&auth, "{\"token\":\"secret\"}").unwrap();
+    fs::set_permissions(&auth, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&auth).is_ok() {
+        fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+        eprintln!("skipping: permission checks are bypassed (running as root)");
+        return;
+    }
+    let o = w.prepare(&[]);
+    fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+    let err = assert_refused(&o);
+    assert!(err.contains("auth.json"), "{err}");
+    assert!(!w.scratch().exists(), "nothing may be written");
+}
+
+#[test]
+fn a_directory_at_auth_json_refuses_instead_of_silently_omitting_it() {
+    let w = World::new();
+    fs::create_dir(w.codex().join("auth.json")).unwrap();
+    let err = assert_refused(&w.prepare(&[]));
+    assert!(err.contains("auth.json"), "{err}");
+    assert!(!w.scratch().exists(), "nothing may be written");
+}

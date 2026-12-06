@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::client::McpClient;
+use crate::config::Config;
 use crate::state::AppState;
 
 /// v0 frontmatter keys carried by the existing corpus and ignored.
@@ -33,8 +34,71 @@ const IGNORED_KEYS: &[&str] = &["requires", "see_also", "role_type", "part_of"];
 /// Hex digits of the content hash in file evidence (`path@hash`).
 const HASH_HEX: usize = 12;
 
-/// Who the importer talks to: the running daemon over MCP, or — in tests
-/// and the eval harness — the tool registry in-process.
+/// Requested transport for `braind corpus import` (T5j):
+/// - `Auto` (default): follows [`Config::grpc_enabled`] — gRPC in a
+///   `--features grpc` build unless `[grpc] enabled = false`; HTTP
+///   otherwise. Never silently falls back from gRPC to HTTP.
+/// - `Grpc`: force the `[grpc]` listener (refuses loudly without the
+///   `grpc` feature).
+/// - `Http`: force the legacy `/mcp` HTTP path (kept selectable through
+///   soak).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CorpusTransport {
+    #[default]
+    Auto,
+    Grpc,
+    Http,
+}
+
+/// The concrete transport resolved for one `corpus import` invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedTransport {
+    Grpc,
+    Http,
+}
+
+impl CorpusTransport {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(CorpusTransport::Auto),
+            "grpc" => Ok(CorpusTransport::Grpc),
+            "http" => Ok(CorpusTransport::Http),
+            other => Err(format!(
+                "unknown corpus transport {other:?} (expected auto, grpc, or http)"
+            )),
+        }
+    }
+
+    pub fn resolve(
+        self,
+        config: &Config,
+        grpc_compiled_in: bool,
+    ) -> Result<ResolvedTransport, String> {
+        match self {
+            CorpusTransport::Http => Ok(ResolvedTransport::Http),
+            CorpusTransport::Grpc => {
+                if !grpc_compiled_in {
+                    Err("corpus import --transport grpc needs the grpc feature; \
+                         rebuild with --features grpc or pass --transport http"
+                        .into())
+                } else {
+                    Ok(ResolvedTransport::Grpc)
+                }
+            }
+            CorpusTransport::Auto => {
+                if config.grpc_enabled(grpc_compiled_in)? {
+                    Ok(ResolvedTransport::Grpc)
+                } else {
+                    Ok(ResolvedTransport::Http)
+                }
+            }
+        }
+    }
+}
+
+/// Who the importer talks to: the running daemon over gRPC or legacy
+/// HTTP MCP, or — in tests and the eval harness — the tool registry
+/// in-process.
 #[async_trait::async_trait]
 pub trait Caller: Send {
     async fn call(&mut self, tool: &str, args: Value) -> Result<Value, String>;
@@ -44,6 +108,116 @@ pub trait Caller: Send {
 impl Caller for McpClient {
     async fn call(&mut self, tool: &str, args: Value) -> Result<Value, String> {
         McpClient::call(self, tool, args).await
+    }
+}
+
+#[cfg(feature = "grpc")]
+fn transport_cause(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            return io.to_string();
+        }
+        cur = err.source();
+    }
+    e.to_string()
+}
+
+/// Direct `braind.v1` gRPC caller for `braind corpus import` (T5j):
+/// reuses [`crate::grpc::connect`] and [`crate::grpc::collect`], dials
+/// only a resolved loopback `[grpc]` address (v1 bind policy), carries
+/// no bearer token, and never touches `/mcp`.
+#[cfg(feature = "grpc")]
+pub struct GrpcCaller {
+    addr: String,
+    session_id: String,
+    client: Option<crate::grpc::Client>,
+}
+
+#[cfg(feature = "grpc")]
+impl GrpcCaller {
+    pub fn new(addr: impl Into<String>) -> Self {
+        GrpcCaller {
+            addr: addr.into(),
+            session_id: ulid::Ulid::new().to_string(),
+            client: None,
+        }
+    }
+
+    pub fn for_config(config: &Config) -> Result<Self, String> {
+        let addrs = crate::config::validate_loopback(&config.grpc.bind, config.grpc.port)?;
+        Ok(Self::new(format!("http://{}", addrs[0])))
+    }
+
+    async fn grpc_client(&mut self) -> Result<crate::grpc::Client, String> {
+        if let Some(c) = &self.client {
+            return Ok(c.clone());
+        }
+        let c = crate::grpc::connect(&self.addr).await.map_err(|e| {
+            format!(
+                "cannot reach the daemon at {} ({}): is braind running?",
+                self.addr,
+                transport_cause(&e)
+            )
+        })?;
+        self.client = Some(c.clone());
+        Ok(c)
+    }
+}
+
+#[cfg(feature = "grpc")]
+#[async_trait::async_trait]
+impl Caller for GrpcCaller {
+    async fn call(&mut self, tool: &str, args: Value) -> Result<Value, String> {
+        use crate::grpc::{collect, Request, VerbRequest};
+
+        let mut client = self.grpc_client().await?;
+        let req = Request::new(VerbRequest {
+            session_id: self.session_id.clone(),
+            args_json: args.to_string(),
+            request_id: String::new(),
+        });
+        let resp = match tool {
+            "attach" => client.attach(req).await,
+            "detach" => client.detach(req).await,
+            "discover" => client.discover(req).await,
+            "delete" => client.delete(req).await,
+            "think" => client.think(req).await,
+            "learn" => client.learn(req).await,
+            "relearn" => client.relearn(req).await,
+            "forget" => client.forget(req).await,
+            "plan" => client.plan(req).await,
+            "state" => client.state(req).await,
+            "query" => client.query(req).await,
+            "bus" => client.bus(req).await,
+            other => return Err(format!("no verb RPC for tool {other:?}")),
+        }
+        .map_err(|s| {
+            self.client = None;
+            if s.code() == tonic::Code::Unavailable {
+                format!(
+                    "cannot reach the daemon at {} ({}): is braind running?",
+                    self.addr,
+                    s.message()
+                )
+            } else {
+                format!("{tool} RPC failed: {s}")
+            }
+        })?;
+        let (bytes, terminal) = collect(resp.into_inner()).await.map_err(|s| {
+            self.client = None;
+            format!("{tool} stream failed: {s}")
+        })?;
+        let text =
+            std::str::from_utf8(&bytes).map_err(|e| format!("{tool}: invalid UTF-8 reply: {e}"))?;
+        let body: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+        if terminal.is_error {
+            return Err(body["error"].as_str().unwrap_or(text).to_string());
+        }
+        if body.is_null() && text.trim() != "null" {
+            return Err(format!("{tool}: malformed JSON reply"));
+        }
+        Ok(body)
     }
 }
 
@@ -485,5 +659,28 @@ mod tests {
             let err = parse_seed(&p, d.path()).unwrap_err();
             assert!(err.contains(needle), "{bad:?}: {err}");
         }
+    }
+
+    #[test]
+    fn corpus_transport_parse_and_resolve_cover_all_modes() {
+        assert_eq!(CorpusTransport::parse(""), Ok(CorpusTransport::Auto));
+        assert_eq!(CorpusTransport::parse("auto"), Ok(CorpusTransport::Auto));
+        assert_eq!(CorpusTransport::parse("GRPC"), Ok(CorpusTransport::Grpc));
+        assert_eq!(CorpusTransport::parse(" http "), Ok(CorpusTransport::Http));
+        let err = CorpusTransport::parse("ws").unwrap_err();
+        assert!(err.contains("unknown corpus transport"), "{err}");
+
+        let mut enabled = Config::default();
+        enabled.grpc.enabled = Some(true);
+        assert!(CorpusTransport::Auto.resolve(&enabled, false).is_err());
+        assert_eq!(
+            CorpusTransport::Auto.resolve(&enabled, true),
+            Ok(ResolvedTransport::Grpc)
+        );
+        // Explicit http still overrides even when [grpc] enabled = true (soak).
+        assert_eq!(
+            CorpusTransport::Http.resolve(&enabled, true),
+            Ok(ResolvedTransport::Http)
+        );
     }
 }

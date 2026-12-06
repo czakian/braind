@@ -99,50 +99,149 @@ echo
 echo "-- live round trip"
 if [[ -z "${BRAIND_SMOKE_HOME:-}" ]]; then
     echo "  skip (set BRAIND_SMOKE_HOME to a v1 home to run it)"
-# The daemon's own reading of the config: TOML, an integer `[daemon] port`
-# (absent: the default).
-elif ! port=$(python3 - "$BRAIND_SMOKE_HOME/config.toml" <<'PY'
+# The daemon's own reading of the config: TOML `[daemon] port` and `[grpc] enabled`
+# (absent: defaults). BRAIND_SMOKE_TRANSPORT=auto|shim|http (default auto: shim
+# unless [grpc] enabled = false; http stays selectable through soak).
+elif ! cfg_out=$(python3 - "$BRAIND_SMOKE_HOME/config.toml" "${BRAIND_SMOKE_TRANSPORT:-auto}" <<'PY'
 import sys, tomllib
 try:
     with open(sys.argv[1], "rb") as f:
-        port = tomllib.load(f).get("daemon", {}).get("port", "")
+        cfg = tomllib.load(f)
 except FileNotFoundError:
-    port = ""
+    cfg = {}
+port = cfg.get("daemon", {}).get("port", "")
 if not (port == "" or (type(port) is int and 0 < port < 65536)):
     sys.exit(f"port = {port!r} is not a TCP port")
+grpc_enabled = cfg.get("grpc", {}).get("enabled", None)
+req = sys.argv[2]
+if req not in ("auto", "shim", "http"):
+    sys.exit(f"invalid BRAIND_SMOKE_TRANSPORT={req!r}")
+mode = ("http" if grpc_enabled is False else "shim") if req == "auto" else req
+print(mode)
 print(port)
 PY
 ); then
     fail "$BRAIND_SMOKE_HOME/config.toml: unreadable — skipping the live round trip"
 else
-    url="http://127.0.0.1:${port:-27246}/mcp"
-    token_file="$BRAIND_SMOKE_HOME/token"
-    hdr=$(mktemp); trap 'rm -f "$hdr"' EXIT
-    rpc() {
-        curl -fsS -D "$hdr" -H "Authorization: Bearer $(cat "$token_file")" \
-            -H "Content-Type: application/json" ${SESSION:+-H "Mcp-Session-Id: $SESSION"} \
-            -d "$1" "$url"
-    }
-    call() { rpc "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}"; }
-    SESSION=""
-    if rpc '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' >/dev/null; then
-        SESSION=$(sed -n 's/^[Mm]cp-[Ss]ession-[Ii]d:[[:space:]]*\([^[:space:]]*\).*/\1/p' "$hdr" | tr -d '\r')
-        ok "initialize ($url)"
+    mapfile -t SMOKE_CFG <<<"$cfg_out"
+    smoke_mode="${SMOKE_CFG[0]}"
+    port="${SMOKE_CFG[1]:-}"
+    if [[ "$smoke_mode" == "shim" ]]; then
+        braind_bin="${BRAIND_BIN:-$(command -v braind 2>/dev/null || echo "$HOME/.local/bin/braind")}"
+        if [[ ! -x "$braind_bin" ]]; then
+            fail "shim live round trip: braind binary not executable ($braind_bin)"
+        elif shim_report=$(BRAIND_HOME="$BRAIND_SMOKE_HOME" python3 - "$braind_bin" <<'PY'
+import json, os, subprocess, sys, time
+
+cmd = [sys.argv[1], "shim", "--harness", "claude"]
+proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, text=True, bufsize=1)
+_next = [0]
+results = []
+
+def emit(is_ok, msg):
+    results.append(("ok" if is_ok else "fail", msg))
+
+def rpc(method, params=None, notify=False):
+    _next[0] += 1
+    msg = {"jsonrpc": "2.0", "method": method}
+    if not notify:
+        msg["id"] = _next[0]
+    if params is not None:
+        msg["params"] = params
+    proc.stdin.write(json.dumps(msg) + "\n")
+    proc.stdin.flush()
+    if notify:
+        return None
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            err = proc.stderr.read() if proc.poll() is not None else ""
+            raise RuntimeError(f"shim closed stream at {method}: {err.strip()}")
+        line = line.strip()
+        if not line:
+            continue
+        doc = json.loads(line)
+        if doc.get("id") == _next[0]:
+            return doc
+
+def call(tool, args):
+    return rpc("tools/call", {"name": tool, "arguments": args})
+
+def is_ok_reply(reply):
+    return "error" not in reply and not (reply.get("result") or {}).get("isError")
+
+try:
+    init = rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "claude-smoke", "version": "1"}})
+    emit("result" in init, f"initialize (shim: {sys.argv[1]})")
+    rpc("notifications/initialized", notify=True)
+    tl = rpc("tools/list")
+    names = [t.get("name", "") for t in (tl.get("result") or {}).get("tools", [])]
+    if all(v in names for v in ("plan", "state", "query")):
+        emit(True, f"tools/list: v1 verbs ({' '.join(names)})")
+        brain = f"smoke/run-{os.getpid()}-{int(time.time())}"
+        emit(is_ok_reply(call("attach", {"brains": [brain], "create": True, "write": brain})), f"attach create {brain}")
+        emit(is_ok_reply(call("learn", {"title": "smoke fact", "kind": "fact", "body": "the smoke check writes this sentence"})), "learn")
+        th = call("think", {"query": "smoke check sentence", "brains": [brain]})
+        found = ""
+        if is_ok_reply(th):
+            body = json.loads(th["result"]["content"][0]["text"])
+            if body.get("results"):
+                found = body["results"][0].get("title", "")
+        emit(found == "smoke fact", "think finds it" if found == "smoke fact" else f"think: got {found or 'nothing'}")
+        emit(is_ok_reply(call("delete", {"brain": brain, "confirm": brain})), f"delete {brain}")
+    else:
+        emit(False, "shim does not expose the v1 verbs — refusing to write")
+except Exception as e:
+    emit(False, f"shim live round trip error: {e}")
+finally:
+    try:
+        proc.stdin.close()
+        proc.wait(timeout=10)
+    except Exception:
+        proc.kill()
+
+for kind, msg in results:
+    print(f"{kind}\t{msg}")
+PY
+        ); then
+            while IFS=$'\t' read -r kind msg; do
+                [[ -n "$kind" ]] || continue
+                if [[ "$kind" == "ok" ]]; then ok "$msg"; else fail "$msg"; fi
+            done <<<"$shim_report"
+        else
+            fail "shim live round trip failed"
+        fi
     else
-        fail "initialize: no daemon at $url"
-    fi
-    tools=$(rpc '{"jsonrpc":"2.0","id":3,"method":"tools/list"}' | python3 -c "import json,sys; print(' '.join(t['name'] for t in json.load(sys.stdin)['result']['tools']))" 2>/dev/null || true)
-    if [[ " $tools " == *" plan "* && " $tools " == *" state "* && " $tools " == *" query "* ]]; then
-        ok "tools/list: v1 verbs ($tools)"
-        brain="smoke/run-$(date +%s)"
-        body_ok() { python3 -c "import json,sys; r=json.load(sys.stdin)['result']; sys.exit(1 if r.get('isError') else 0)"; }
-        call attach "{\"brains\":[\"$brain\"],\"create\":true,\"write\":\"$brain\"}" | body_ok && ok "attach create $brain" || fail "attach create"
-        call learn '{"title":"smoke fact","kind":"fact","body":"the smoke check writes this sentence"}' | body_ok && ok "learn" || fail "learn"
-        found=$(call think "{\"query\":\"smoke check sentence\",\"brains\":[\"$brain\"]}" | python3 -c "import json,sys; r=json.loads(json.load(sys.stdin)['result']['content'][0]['text']); print(r['results'][0]['title'])" 2>/dev/null || true)
-        [[ "$found" == "smoke fact" ]] && ok "think finds it" || fail "think: got ${found:-nothing}"
-        call delete "{\"brain\":\"$brain\",\"confirm\":\"$brain\"}" | body_ok && ok "delete $brain" || fail "delete"
-    else
-        fail "the server at $url does not expose the v1 verbs (a v0 daemon?) — refusing to write"
+        url="http://127.0.0.1:${port:-27246}/mcp"
+        token_file="$BRAIND_SMOKE_HOME/token"
+        hdr=$(mktemp); trap 'rm -f "$hdr"' EXIT
+        rpc() {
+            curl -fsS -D "$hdr" -H "Authorization: Bearer $(cat "$token_file")" \
+                -H "Content-Type: application/json" ${SESSION:+-H "Mcp-Session-Id: $SESSION"} \
+                -d "$1" "$url"
+        }
+        call() { rpc "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}"; }
+        SESSION=""
+        if rpc '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' >/dev/null; then
+            SESSION=$(sed -n 's/^[Mm]cp-[Ss]ession-[Ii]d:[[:space:]]*\([^[:space:]]*\).*/\1/p' "$hdr" | tr -d '\r')
+            ok "initialize ($url)"
+        else
+            fail "initialize: no daemon at $url"
+        fi
+        tools=$(rpc '{"jsonrpc":"2.0","id":3,"method":"tools/list"}' | python3 -c "import json,sys; print(' '.join(t['name'] for t in json.load(sys.stdin)['result']['tools']))" 2>/dev/null || true)
+        if [[ " $tools " == *" plan "* && " $tools " == *" state "* && " $tools " == *" query "* ]]; then
+            ok "tools/list: v1 verbs ($tools)"
+            brain="smoke/run-$(date +%s)"
+            body_ok() { python3 -c "import json,sys; r=json.load(sys.stdin)['result']; sys.exit(1 if r.get('isError') else 0)"; }
+            call attach "{\"brains\":[\"$brain\"],\"create\":true,\"write\":\"$brain\"}" | body_ok && ok "attach create $brain" || fail "attach create"
+            call learn '{"title":"smoke fact","kind":"fact","body":"the smoke check writes this sentence"}' | body_ok && ok "learn" || fail "learn"
+            found=$(call think "{\"query\":\"smoke check sentence\",\"brains\":[\"$brain\"]}" | python3 -c "import json,sys; r=json.loads(json.load(sys.stdin)['result']['content'][0]['text']); print(r['results'][0]['title'])" 2>/dev/null || true)
+            [[ "$found" == "smoke fact" ]] && ok "think finds it" || fail "think: got ${found:-nothing}"
+            call delete "{\"brain\":\"$brain\",\"confirm\":\"$brain\"}" | body_ok && ok "delete $brain" || fail "delete"
+        else
+            fail "the server at $url does not expose the v1 verbs (a v0 daemon?) — refusing to write"
+        fi
     fi
 fi
 

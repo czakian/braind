@@ -4699,19 +4699,23 @@ mod tests {
         };
         let claude_s1 = "claude-code/hooks/scripts/braind-session-start.sh";
         let claude_bus = "claude-code/hooks/scripts/braind-bus-session-start.sh";
+        let codex_cost = |payload: &str| -> usize {
+            let out = crate::hook::codex::session_start(payload.as_bytes())
+                .expect("codex session_start emitted no JSON");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            let ctx = v
+                .pointer("/hookSpecificOutput/additionalContext")
+                .and_then(|t| t.as_str())
+                .unwrap_or_else(|| panic!("codex session_start: no injected context in {v}"));
+            est(ctx)
+        };
         vec![
             (
                 "muse",
                 cost(&[("muse/hooks/scripts/braind-session-start.sh", "{}")]),
             ),
-            (
-                "codex startup",
-                cost(&[("codex/hooks/scripts/braind-session-start.sh", startup)]),
-            ),
-            (
-                "codex compact",
-                cost(&[("codex/hooks/scripts/braind-session-start.sh", compact)]),
-            ),
+            ("codex startup", codex_cost(startup)),
+            ("codex compact", codex_cost(compact)),
             (
                 "agy",
                 cost(&[

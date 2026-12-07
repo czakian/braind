@@ -34,10 +34,11 @@ hooks plan item 20), not inferred from docs or from other harnesses.
   definition (`clients/codex/agents/braind-agent.toml`, item 26)
   installs at stage 1 alongside the nine skills; `smoke.sh` requires
   it, and the installer tests assert its installed and reverted state.
-- **`hooks/scripts/braind-session-start.sh`** — the S1 SessionStart
+- **`hooks/hooks.json` (`"$BRAIND_BIN" hook session-start --harness codex`)** — the S1 SessionStart
   pointer (fail-open, <300 tokens, self-subordinating, never talks
   to the daemon), shipped as the canonical `hooks/hooks.json`
-  snippet. `hooks.json` at `$CODEX_HOME` is the ONE canonical form:
+  snippet (the legacy shell script was retired under item 56 after
+  item 63 passed). `hooks.json` at `$CODEX_HOME` is the ONE canonical form:
   Codex treats an inline `[hooks]` TOML table as equivalent, and
   having both fires every hook twice. Delivery as
   `hooks.additional_context` developer items is C1-proven, salience
@@ -151,19 +152,17 @@ A merged hook is **inactive until trusted**: Codex silently skips
 non-managed hooks until the user reviews them. After a stage-2
 install, start Codex interactively, run `/hooks`, review the
 braind-session-start definition, and trust it there. Trust records a
-per-hook hash of the hook *definition* — editing the script does not
-invalidate it, but editing the definition (or reinstalling from a
-different checkout path) requires `/hooks` re-review. Never use
+per-hook hash of the hook *definition* — updating the binary does not
+invalidate it, but editing the definition (or changing the binary
+path) requires `/hooks` re-review. Never use
 `--dangerously-bypass-hook-trust` for live use; it is for scratch
-probes only (the installer's own closing verify command runs it
-against a scratch `CODEX_HOME`, parses that run's rollout JSONL,
-and prints its sentinel only when a top-level `response_item`
-carries a developer message payload whose
+probes only (verification against a scratch `CODEX_HOME` parses the
+rollout JSONL and confirms a top-level `response_item` carries a
+developer message payload whose
 `internal_chat_message_metadata_passthrough.content_item_kinds`
 names `hooks.additional_context` at an index whose corresponding
-`payload.content` text *equals exactly* the startup pointer this
-checkout's shipped script emits (the verify line computes that
-expected text live by running the script) — braind
+`payload.content` text *equals exactly* the startup pointer emitted by
+`braind hook session-start --harness codex` — braind
 strings elsewhere in a record, an unrelated sentence merely
 containing the pointer's phrases, a tool-result embedding a copied
 hook record, a probe codeword, a message merely mentioning the
@@ -177,7 +176,9 @@ with a fresh rollout).
 bash clients/codex/scripts/smoke.sh
 ```
 
-Runs the static skill checks plus both hook test files
-(`hooks/tests/test_lifecycle_hooks.sh` and
-`hooks/tests/test_install_hooks.sh`, the latter entirely against
-scratch `CODEX_HOME`s).
+Runs the static skill and agent checks, verifies `hooks/hooks.json`
+carries the Rust `braind hook session-start --harness codex` command,
+smokes the live Rust SessionStart hook against a startup payload, and
+runs `stanzas/test_stanzas.sh`. Full contract coverage for the Rust
+SessionStart hook and Codex installer lives in
+`cargo test -p braind --test hook_session_start --test install_codex`.

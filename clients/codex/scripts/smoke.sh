@@ -105,30 +105,47 @@ else
   ok "no stub carries allowed-tools/disable-model-invocation"
 fi
 
-# Installer + hook tests (item 33; muse smoke precedent). The install
-# tests run entirely against scratch CODEX_HOMEs under mktemp.
-if bash -n "$ROOT/install.sh" 2>/dev/null; then
-  ok "bash -n install.sh"
-else
-  fail "bash -n install.sh"
-fi
-
+# Rust SessionStart hook snippet + runtime smoke (item 56; item 63 installed-passed).
 if python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$ROOT/hooks/hooks.json" 2>/dev/null; then
   ok "hooks/hooks.json valid JSON"
 else
   fail "hooks/hooks.json invalid JSON"
 fi
 
-if bash "$ROOT/hooks/tests/test_lifecycle_hooks.sh" >/dev/null 2>&1; then
-  ok "hooks/tests/test_lifecycle_hooks.sh"
+if python3 - "$ROOT/hooks/hooks.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+entries = doc["hooks"]["SessionStart"]
+assert len(entries) == 1, entries
+hooks = entries[0]["hooks"]
+assert len(hooks) == 1, hooks
+assert hooks[0]["type"] == "command", hooks
+assert hooks[0]["command"] == '"$BRAIND_BIN" hook session-start --harness codex', hooks
+PY
+then
+  ok "hooks/hooks.json SessionStart uses Rust form"
 else
-  fail "hooks/tests/test_lifecycle_hooks.sh"
+  fail "hooks/hooks.json SessionStart does not use Rust form"
 fi
 
-if bash "$ROOT/hooks/tests/test_install_hooks.sh" >/dev/null 2>&1; then
-  ok "hooks/tests/test_install_hooks.sh"
+BRAIND_BIN_CMD="${BRAIND_BIN:-$(command -v braind || true)}"
+if [[ -n "$BRAIND_BIN_CMD" && -x "$BRAIND_BIN_CMD" ]]; then
+  if s1_out=$(printf '{"hook_event_name":"SessionStart","source":"startup","session_id":"smoke","cwd":"/tmp"}' | "$BRAIND_BIN_CMD" hook session-start --harness codex 2>&1) \
+    && python3 - "$s1_out" <<'PY'
+import json, sys
+doc = json.loads(sys.argv[1])
+out = doc["hookSpecificOutput"]
+assert out["hookEventName"] == "SessionStart", out
+ctx = out["additionalContext"]
+assert isinstance(ctx, str) and ctx.strip(), out
+PY
+  then
+    ok "braind hook session-start --harness codex returns non-empty additionalContext"
+  else
+    fail "braind hook session-start --harness codex unexpected output: ${s1_out:-<empty>}"
+  fi
 else
-  fail "hooks/tests/test_install_hooks.sh"
+  fail "braind binary not found (set BRAIND_BIN or put braind on PATH)"
 fi
 
 # Agent (item 26, C3). C1 verdict (item 20, fact 01M8E3WFMP36GXK3XGW9PQEBAC):

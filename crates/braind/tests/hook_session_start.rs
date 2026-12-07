@@ -1,7 +1,7 @@
 //! `braind hook session-start --harness codex` through the real binary
 //! (contract plan/braind-hooks:01M8ZTGS8BNSVKGFXT50WRKDDB, SESSION-START).
-//! Ports every case of clients/codex/hooks/tests/test_lifecycle_hooks.sh
-//! and adds a golden equivalence run against the shell script it replaces.
+//! Covers the Codex SessionStart contract (originally ported from the legacy
+//! shell suite retired under plan/braind-hooks item 56).
 
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
@@ -186,59 +186,6 @@ fn only_the_codex_pair_speaks() {
         let out = hook_args(args, body.as_bytes());
         assert_eq!(out.status.code(), Some(0));
         assert!(!String::from_utf8_lossy(&out.stdout).contains("braind: MCP"));
-    }
-}
-
-fn tool(name: &str) -> bool {
-    Command::new(name)
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-/// Item 56 deletes this test together with the script.
-#[test]
-fn golden_equivalence_with_the_shell_script() {
-    if !(tool("bash") && tool("jq") && tool("timeout")) {
-        eprintln!("skipped: bash, jq or timeout absent");
-        return;
-    }
-    let script = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../clients/codex/hooks/scripts/braind-session-start.sh"
-    );
-    for body in [
-        payload("startup"),
-        payload("compact"),
-        r#"{"hook_event_name":"SessionStart","cwd":"/tmp","session_id":"s1"}"#.to_string(),
-    ] {
-        let mut old = Command::new("bash")
-            .arg(script)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        old.stdin
-            .take()
-            .unwrap()
-            .write_all(body.as_bytes())
-            .unwrap();
-        let old = old.wait_with_output().unwrap();
-        assert!(old.status.success());
-        // The script's `jq -n` pretty-prints; the runtime contract fixes
-        // one JSON line. Byte-equality therefore holds for the
-        // compacted script output, and for the context string itself.
-        let new = session_start(&body);
-        let old_json: serde_json::Value = serde_json::from_slice(&old.stdout).unwrap();
-        let mut old_line = serde_json::to_string(&old_json).unwrap();
-        old_line.push('\n');
-        assert_eq!(String::from_utf8(new.stdout.clone()).unwrap(), old_line);
-        assert_eq!(
-            old_json["hookSpecificOutput"]["additionalContext"],
-            emitted(&new)["hookSpecificOutput"]["additionalContext"]
-        );
     }
 }
 

@@ -43,106 +43,13 @@ Code plugin.
   naming the registered `brains` server, with the P1 bus seam pointer
   `SEAM_POINTER_TEXT` appended verbatim — daemon-free, both pointers
   inside the 300 proxy-token seam total; presentation never acks),
-  `hooks/hooks.json` Stop entry (item 54): now ships
+  `hooks/hooks.json` Stop entry (item 54 / item 77): ships
   `"$BRAIND_BIN" hook stop --harness muse` (`decision:block`
   learn-sweep, **default-on** in `.braind/brain.toml` marker
   workspaces under policy N/C; `BRAIND_STOP_SWEEP=0` disables it, and
-  headless `muse exec` plus `serve`/`acp`/`mxp`/`attach` stay silent).
-  The legacy shell script `braind-stop-sweep.sh` remains in-tree until
-  live disposition (item 62 / item 56), with its original opt-in shell
-  behavior (Stop
-  `decision:block` learn-sweep — the proven re-entry channel, made
-  explicitly opt-in and reply-safe per the 74cd review: the sweep is
-  **default-off** and stays inert until a workspace opts in with a
-  `.braind/stop-sweep.enabled` marker file (or a session sets
-  `BRAIND_STOP_SWEEP=1`); an explicit per-run
-  `BRAIND_STOP_SWEEP=0`/`false` in the hook's environment overrides a
-  workspace marker — callers that need **guaranteed** no-write or
-  exact-output behavior must use that, because the text gate below is
-  only a heuristic. Even when opted in, the shell blocks only on a strictly
-  well-formed first Stop (`stop_hook_active === false`) in a session
-  that shows braind work (an actual `mcp__brains` tool call parsed from
-  the log's event kind and `tool_calls` array, or a brain cwd) whose
-  delivered user instructions the shell can verify in full — turn
-  starts **and** active-turn user steers (`user_intent` /
-  `inbox_item_queued` `user_steer` deliveries, in chronological
-  order; background/subagent inbox items are not user instructions):
-  a recognized no-tools/no-writes/read-only restriction in ANY
-  instruction binds the whole session (an ordinary follow-up never
-  lifts it), a recognized exact-output demand binds its whole
-  reply/run (turn start plus same-run steers — an additive steer
-  never clears it; only a verified new top-level turn resets it — the
-  first start confirmation for the active run retains every decoded
-  accepted block of that turn alongside intervening same-run
-  steers, and only subsequent confirmations are idempotent — a
-  delayed first confirmation for an already-started run that is no
-  longer active is recorded only and never switches the active run
-  back or unions its blocks into the active segment; materialized
-  deliveries must associate by intent/delivery ID with a decoded
-  instruction, a recognized user event with a malformed non-object
-  payload is undecodable, a drained steer's empty receiving start
-  counts as decoded for that run only when its available
-  receiving-run identifiers agree, and a split non-user drain backs
-  only its explicit target run, not the recording run — the
-  recording run is a fallback only when the target is absent, and
-  a present-but-undecodable target backs no run at all; the active
-  top-level reply is tracked independently of inbox receivers, so
-  a child drain or a delayed delivery never makes a repeated
-  started line look like a new turn, accepted blocks stay pending
-  by intent until the receiving turn is established (a partial
-  start keeps every block, an active-run delivery applies its
-  matched blocks to the receiving run, and an unresolved exact
-  demand stays silent), a present-but-invalid `run_id` never
-  consumes drain credit and an intervening drain or distinct turn
-  invalidates a pending ID-less drain, a present drain snapshot
-  with an undecodable source is unverifiable unless a decoded
-  queued delivery establishes its identity, and a run start
-  missing its prompt is unverifiable while task starts stay
-  ignored — pending accepted entries are keyed by intent/record
-  ID so a materialization consumes only its own entry (a delayed
-  confirmation never releases another intent's shared-text
-  blocks, and an ambiguous partial start retains every matching
-  intent), an identical start record replayed on either start
-  path (`turn.input.user` or `runtime.session` started) is
-  recognized by its already-processed record ID and never clears
-  the segment while a distinct-ID line remains a genuine new
-  turn, and queue recovery stores source and text together by
-  item ID (the text fallback is rejected when known item IDs
-  conflict, a matched user item's stored text is applied to the
-  receiving run even when the drain snapshot has no text, and
-  ambiguous recovery stays silent) — and, per the same review's
-  third turn, an older queued delivery's drain and a delayed start
-  for an already-started run consume a pending entry only by
-  identity, never by shared text against a newer intent, stored
-  text reaches its receiver even when the snapshot merely repeats
-  it, conflicting sources for one queue item (or a snapshot
-  contradicting the stored source) stay ambiguous rather than
-  last-write-wins, and a repeated start record ID carrying a
-  changed prompt or run is a contradiction, never a replay —
-  and, per the review's fourth turn, text plus chronology is never
-  identity (a pending entry is consumed only by an association
-  naming its owner, on drains and on delayed starts on both start
-  paths; uncertain text-only matches stay pending), both the
-  stored and snapshot decoded user texts apply to the receiving
-  run, queue conflicts carry into text-based drain recovery with
-  differing user texts for one item preserved, and a start replay
-  retains the first concrete run ID learned so a later disagreeing
-  one is unverifiable,
-  and unknown eligibility (no log, no instruction, a log beyond the
-  tail window, a malformed line, a user delivery the shell cannot
-  decode or associate) never blocks. The phrase matcher is a
-  **conservative heuristic, not a guarantee**: it covers common
-  phrasings (including "don't save this in memory" and
-  schema-conforming JSON demands) and errs on the safe side —
-  quoted or merely descriptive restriction vocabulary (e.g. writing
-  about "read-only replicas") also suppresses the sweep, which can
-  miss a capture, while an unrecognized paraphrase can slip past
-  it. What the shell enforces is only that heuristic over verifiable
-  instructions; for a hard guarantee use the per-run disable above.
-  Opting in accepts the channel's
-  limits — a sweep can duplicate/replay the final reply (Muse
-  concatenates the pre- and post-sweep answers), so never enable it
-  where terminal output must stay exact), and
+  headless `muse exec` plus `serve`/`acp`/`mxp`/`attach` stay silent;
+  the legacy shell Stop script was removed under item 77 after live
+  swap), and
   `braind-compact-observe.sh` (Pre/PostCompact are observe-only on this
   build, so it only appends a counter line to
   `$BRAIND_HOME/hooks/counters.jsonl`). Dev tooling: `rustfmt-on-write.sh`

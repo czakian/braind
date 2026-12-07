@@ -36,6 +36,31 @@ else
   fail "hooks/tests/test_lifecycle_hooks.sh"
 fi
 
+# SWAPPED disposition (item #77 / #56): shipped Stop command is the Rust form
+# and `echo '{}' | braind hook stop --harness muse` emits empty stdout (exit 0).
+if python3 - "$ROOT/hooks/hooks.json" <<'PY'
+import json, sys
+h = json.load(open(sys.argv[1]))["hooks"]
+cmds = [x.get("command", "") for g in h.get("Stop", []) for x in g.get("hooks", [])]
+assert cmds == ['"$BRAIND_BIN" hook stop --harness muse'], cmds
+PY
+then
+  ok "hooks/hooks.json Stop command is Rust form"
+else
+  fail "hooks/hooks.json Stop command is not Rust form"
+fi
+BRAIND_CMD="${BRAIND_BIN:-$(command -v braind || true)}"
+if [[ -n "$BRAIND_CMD" && -x "$BRAIND_CMD" ]]; then
+  RUST_STOP_OUT="$(printf '{}' | "$BRAIND_CMD" hook stop --harness muse 2>/dev/null)"
+  if [[ -z "$RUST_STOP_OUT" ]]; then
+    ok "braind hook stop --harness muse empty payload is silent"
+  else
+    fail "braind hook stop --harness muse unexpected stdout: $RUST_STOP_OUT"
+  fi
+else
+  fail "braind binary not found (set BRAIND_BIN or put braind on PATH)"
+fi
+
 if bash "$ROOT/hooks/tests/test_install_hooks.sh" >/dev/null 2>&1; then
   ok "hooks/tests/test_install_hooks.sh"
 else

@@ -30,6 +30,6 @@ line=$(timeout 3 jq -nc --arg ts "$ts" \
   --arg event "$event" --arg trigger "$trigger" --arg sid "$sid" \
   '{ts:$ts, event:$event, trigger:$trigger, session_id:$sid}' 2>/dev/null) || exit 0
 [[ -n "$line" ]] || exit 0
-# Open inside the timed child shell (see braind-stop-sweep.sh).
+# Open inside the timed child shell so a FIFO counter cannot stall the hook.
 printf '%s\n' "$line" | timeout 2 bash -c 'cat >> "$1"' _ "$home/hooks/counters.jsonl" 2>/dev/null || exit 0
 exit 0

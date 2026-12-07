@@ -1221,6 +1221,22 @@ mod codex {
             &["review"],
             &["review", "--uncommitted"],
             &["app-server"],
+            &["app-server", "--listen", "stdio://"],
+            &["app-server", "--managed-daemon"],
+            &["app-server", "--listen", "unix://"],
+            &[
+                "app-server",
+                "--listen",
+                "ws://127.0.0.1:8080",
+                "--managed-daemon",
+            ],
+            &[
+                "app-server",
+                "--listen",
+                "unix://",
+                "--managed-daemon",
+                "--json",
+            ],
             &["mcp-server"],
             &["mcp"],
             &["--json"],
@@ -1236,6 +1252,28 @@ mod codex {
         // an explicit switch-on does not lift the headless gate
         assert_silent(&e.run(&["exec", "x"], &e.payload(), &[("BRAIND_STOP_SWEEP", "1")]));
         assert!(e.ledger_lines().is_empty());
+    }
+
+    #[test]
+    fn tui_managed_app_server_daemon_is_interactive() {
+        for argv in [
+            &[
+                "app-server",
+                "--listen",
+                "unix://",
+                "--analytics-default-enabled",
+                "--managed-daemon",
+            ][..],
+            &[
+                "app-server",
+                "--listen=unix:///tmp/codex.sock",
+                "--managed-daemon",
+            ],
+        ] {
+            let e = env();
+            blocked(&e.run(argv, &e.payload(), &[]));
+            assert_eq!(e.ledger_lines().len(), 1, "{argv:?}");
+        }
     }
 
     #[test]

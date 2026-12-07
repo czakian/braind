@@ -90,13 +90,28 @@ impl StopPayload {
 
 /// Headless, structured and server runs must never get an extra model turn
 /// (pinned codex 0.174.0: `e` aliases `exec`, `review` is noninteractive,
-/// server modes are shared and fail closed). Any token counts, so a prompt
-/// word only suppresses.
+/// standalone/broker `app-server` and `mcp-server` fail closed). Exception
+/// (item #80, contract rev 6): interactive TUI (`feature.tui_app_server`)
+/// runs hooks under a managed unix-socket app-server daemon carrying both
+/// `--managed-daemon` and `--listen unix://...`. Any forbidden token still
+/// suppresses.
 fn headless(argv: &[String]) -> bool {
-    const TOKENS: [&str; 6] = ["exec", "e", "review", "app-server", "mcp-server", "mcp"];
-    argv.iter()
-        .skip(1)
-        .any(|t| TOKENS.contains(&t.as_str()) || t == "--json" || t.starts_with("--output-"))
+    const ALWAYS_HEADLESS: [&str; 5] = ["exec", "e", "review", "mcp-server", "mcp"];
+    let args = argv.get(1..).unwrap_or_default();
+    if args.iter().any(|t| {
+        ALWAYS_HEADLESS.contains(&t.as_str()) || t == "--json" || t.starts_with("--output-")
+    }) {
+        return true;
+    }
+    if args.iter().any(|t| t == "app-server") {
+        let managed = args.iter().any(|t| t == "--managed-daemon");
+        let unix_listen = args.iter().enumerate().any(|(i, t)| {
+            t.starts_with("--listen=unix://")
+                || (t == "--listen" && args.get(i + 1).is_some_and(|v| v.starts_with("unix://")))
+        });
+        return !(managed && unix_listen);
+    }
+    false
 }
 
 /// The runtime inputs of one decision, explicit so every policy

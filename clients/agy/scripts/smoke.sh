@@ -179,22 +179,35 @@ if [[ -z "$missing" ]]; then ok "skills/: 30 model-hidden alias dirs"; else fail
 
 if [[ -f "$ROOT/README.md" ]]; then ok "README.md present"; else fail "missing README.md"; fi
 
-# --- item29: Stop learn-sweep hook contract tests (item25 adds S1 beside) ---
+# --- item56 (SWAPPED disposition from item 61): Rust Stop hook smoke ---
 for script in "$ROOT"/hooks/scripts/*.sh "$ROOT"/hooks/tests/*.sh; do
   [[ -e "$script" ]] || continue
   if bash -n "$script" 2>/dev/null; then ok "bash -n $script"; else fail "bash -n $script"; fi
 done
-if [[ -f "$ROOT/hooks/tests/test_stop_sweep.sh" ]]; then
-  if stop_test_out=$(bash "$ROOT/hooks/tests/test_stop_sweep.sh" 2>&1); then
-    ok "hooks/tests/test_stop_sweep.sh"
+if python3 - "$ROOT/hooks/hooks.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+stop = doc["braind-stop-sweep"]["Stop"]
+assert len(stop) == 1, stop
+assert stop[0]["type"] == "command", stop
+assert stop[0]["command"] == '"$BRAIND_BIN" hook stop --harness agy', stop
+PY
+then
+  ok "hooks/hooks.json braind-stop-sweep uses Rust form"
+else
+  fail "hooks/hooks.json braind-stop-sweep does not use Rust form"
+fi
+BRAIND_BIN_CMD="${BRAIND_BIN:-$(command -v braind || true)}"
+if [[ -n "$BRAIND_BIN_CMD" && -x "$BRAIND_BIN_CMD" ]]; then
+  if stop_out=$(echo '{}' | "$BRAIND_BIN_CMD" hook stop --harness agy 2>&1) && [[ "$stop_out" == '{"decision":"allow"}' ]]; then
+    ok "braind hook stop --harness agy emits exact {\"decision\":\"allow\"}"
   else
-    fail "hooks/tests/test_stop_sweep.sh"
-    printf '%s\n' "$stop_test_out" >&2
+    fail "braind hook stop --harness agy unexpected output: ${stop_out:-<empty>}"
   fi
 else
-  fail "missing hooks/tests/test_stop_sweep.sh"
+  fail "braind binary not found (set BRAIND_BIN or put braind on PATH)"
 fi
-# --- /item29 ---
+# --- /item56 ---
 
 # --- next item 48 (P5): S1 bus seam-pointer hook contract tests ---
 if [[ -f "$ROOT/hooks/tests/test_bus_pointer.sh" ]]; then

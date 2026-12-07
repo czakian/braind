@@ -51,8 +51,8 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   stdout. The pointer measures 147 proxy tokens (pinned
   ceil(chars/4), reported by the tests) of the S1+S2 <300 combined
   budget, leaving 153 for the item-29 Stop sweep.
-- **`hooks/` — S2 Stop learn-sweep (items 29 & 53):** the shipped named
-  `braind-stop-sweep` Stop entry in `hooks/hooks.json` now runs
+- **`hooks/` — S2 Stop learn-sweep (items 29, 53, 56, 61):** the shipped
+  named `braind-stop-sweep` Stop entry in `hooks/hooks.json` runs
   `"$BRAIND_BIN" hook stop --harness agy` (`timeout: 10`). Under
   policy N/C (default-on in `.braind/brain.toml` marker workspaces, no
   opt-in file; `BRAIND_STOP_SWEEP=0` disables), headless flags
@@ -61,99 +61,10 @@ agy 1.5.18 (plan/braind-hooks fact `01M8E46Q1NM54ZD51ASDM6ES76`,
   interactive turn continues once (`{"decision":"continue","reason":…}`)
   so the model can record durable findings via `brains` `learn`/`relearn`
   (omitting `brain` first, falling back to the marker brain on
-  `no write target`). The legacy shell implementation
-  `hooks/scripts/braind-stop-sweep.sh` (item 29, detailed below) remains
-  in-tree until live disposition (item 61 / item 56): it continues the
-  model once (exact `{"decision":"allow"}` otherwise — Stop requires a
-  decision) only when every shell-side gate passes: strict payload (consumed
-  types, duplicates, NUL, `NaN`/`Infinity` all rejected pre-extraction;
-  `error` must be empty on the decoded JSON and extracted strings keep
-  trailing newlines, so a newline-only error or newline-suffixed
-  `transcriptPath` is never read as its stripped twin);
-  restrictions corroborated against the transcript's `USER_EXPLICIT`
-  turns (any explicit no-tools/no-writes/read-only/exact/structured/
-  single-word turn — including "Reply with only…", "Return JSON.",
-  "Don't write anything to memory.", "Do not make any tool calls."
-  and "Answer in one word." — matched on a typography- and
-  wrapping-normalized copy (curly apostrophes, line breaks and
-  non-breaking spaces restrict exactly as their plain spellings;
-  the original text still governs corroboration) — is sticky, the
-  last explicit turn must equal `lastUserInput`, and the real agy
-  ancestor argv in `/proc` must not be structured in any spelling
-  agy accepts: `-`/`--` × output/input-format/json-schema, separate
-  or `=` values; there is no env argv seam); scope (a
-  `.braind/brain.toml` within 9 ancestors of cwd/a workspacePath —
-  paths stay JSON array elements, newlines included — or a brains
-  call inside an observed `source=MODEL`,
-  `type=PLANNER_RESPONSE` `tool_calls` envelope); and a **confirmed
-  write destination pinned in the reason** — an acknowledged,
-  still-applicable transcript attach `write:` binding (the
-  `MODEL/GENERIC` result ack; failed/unacked requests, one-off learn
-  `brain:` values, and detached/superseded bindings never qualify)
-  or a narrow explicit user authorization —
-  because a shell hook cannot learn the daemon session write target
-  and the model must never discover or choose a brain. Both forms
-  must belong to the **governing turn** (the last explicit user
-  turn, the one `lastUserInput` was corroborated against): a
-  resumed conversation keeps the whole transcript but a new
-  `braind connect` bridge starts with no write target and the
-  transcript carries no transport-boundary marker, so an attach
-  acknowledged in an earlier turn cannot be attributed to the
-  current transport and fails closed (re-attach in the governing
-  turn re-establishes it; a confirmed delete of the bound brain
-  clears it; the daemon ack is the result body's one top-level
-  JSON value after the Agy metadata lines — only whitespace may
-  follow it, so a nested `{"details": …}` object or trailing text
-  never confirms an attach or a delete — parsed whole in any
-  member order, `agent` member included; a duplicate top-level
-  member, a malformed `attached` spec — names are full-matched
-  against the BrainName grammar, so a newline-suffixed `write` or
-  attachment is malformed, never trimmed into a valid name — or a
-  `write` no returned attachment covers (exact match, or a `prefix/` spec covering
-  itself and nested names, as the daemon's `covers()` requires)
-  is contradictory and confirms nothing; parallel read batches
-  create no pairing uncertainty). The documented authorization is
-  one complete unquoted declaration as its own line or sentence in
-  the governing turn — `Write target: <brain>` (also
-  `Destination brain:` / `Target brain:`, `=` spelling) — carrying
-  exactly one destination token, validated whole against the
-  BrainName grammar, with only a terminal `.` or `!` afterward;
-  quote/code context is preserved before sentence splitting —
-  fences and inline code close only on a delimiter of the opening
-  character and length (tilde fences, a longer fence around a
-  shorter example, multi-backtick spans); fences may open inside
-  Markdown containers (a list item's `- ~~~text`) and close only
-  within three columns of the opener's container base, so a
-  four-space-indented delimiter inside a top-level fence is
-  content, not a closer — so
-  quoted multi-sentence or code-fenced examples, questions,
-  negations, invalid or suffix-bearing tokens (`team.alpha`,
-  `team@staging`), unresolved choices (`alpha or beta`), and
-  declarations from earlier turns never authorize. The
-  brain.toml marker (parsed as the daemon parses it: TOML, `brain=`
-  over legacy `name=`, `plan--x`→`plan/x`, BrainName grammar) is
-  scope/conflict only, never a destination and never a veto; a
-  marker whose value cannot be established at all (no `tomllib`,
-  unreadable file) is unknown rather than nameless, and distinct
-  markers that cannot be compared allow — distinct by file
-  identity, so two spellings of one marker (cwd and `cwd/.`) need
-  no comparison. The
-  rendered reason must keep S1+S2 <300 proxy tokens for that
-  destination or the hook allows before any counter IO. The
-  transcript bound is enforced on the bytes the bounded read
-  actually returns, not only the pre-open size, so a transcript
-  growing past 4 MiB mid-read is never taken as its own prefix.
-  The nothing-durable escape
-  is one short, composed, no-tools sentence; agy rejects empty model
-  output, so "finish silently" is never instructed (and a canned
-  literal escape sentence became the low-effort exit in live runs,
-  so the reason fronts an explicit check-first step). **Limits, by design:** the transcript must be a
-  readable file of at most 4 MiB holding strict-UTF-8, complete
-  JSONL objects — unreadable, damaged, or oversized transcripts
-  allow (no fallback sweep), as do a nameless brain.toml, conflicting
-  destinations, and any IO failure (the counter append under
-  `$BRAIND_HOME/hooks/counters.jsonl` must succeed first). It never
-  talks to the daemon.
+  `no write target`). Live Stop was swapped to this Rust implementation
+  in item 61, and the legacy shell Stop sweep script and shell test
+  suite were deleted in item 56; Rust contract coverage lives in
+  `crates/braind/tests/hook_stop.rs`.
 - **`hooks/` — S1 bus seam pointer (plan/braind-next item 48, P5):**
   the named `braind-bus-pointer` SessionStart entry runs
   `hooks/scripts/braind-bus-pointer.sh`, emitting one `injectSteps`
@@ -373,8 +284,10 @@ clients/agy/install.sh [--dry-run] [--expect-sha256 H] --reinsert-stop-hook FILE
   SessionStart, K2/N1 sequence replays pinning the omitted
   PreInvocation arm, stdout byte-count-asserted fail-open including
   duplicate discriminators — scalar, container-valued first values,
-  and literal NUL bytes piped in raw — token budget). Item 29 extends it
-  with the Stop checks, and plan/braind-next item 48 adds
+  and literal NUL bytes piped in raw — token budget). Item 56 updates
+  the Stop checks to verify `hooks/hooks.json` carries the Rust Stop
+  command and `braind hook stop --harness agy` emits exact
+  `{"decision":"allow"}`, and plan/braind-next item 48 adds
   `hooks/tests/test_bus_pointer.sh` (the P5 contract: pointer
   byte-identical to `SEAM_POINTER_TEXT` extracted from `bus.rs`,
   no-counts copy lint, the combined S1 + bus injection inside the

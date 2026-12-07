@@ -501,11 +501,65 @@ pub async fn serve(
     serve_with(app, listener, DEFAULT_FRAME_BUDGET_BYTES).await
 }
 
+/// Validate a bearer token as an ASCII gRPC `authorization` metadata value.
+pub fn validate_bearer_token(
+    token: &str,
+) -> Result<tonic::metadata::MetadataValue<tonic::metadata::Ascii>, String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err("gRPC bearer token is empty".into());
+    }
+    format!("Bearer {trimmed}")
+        .parse()
+        .map_err(|e| format!("gRPC bearer token is not valid ASCII metadata: {e}"))
+}
+
+/// Attach `authorization: Bearer <token>` metadata when `token` is `Some`.
+pub fn attach_bearer<T>(mut req: Request<T>, token: Option<&str>) -> Result<Request<T>, Status> {
+    if let Some(tok) = token {
+        let value = validate_bearer_token(tok).map_err(Status::invalid_argument)?;
+        req.metadata_mut().insert("authorization", value);
+    }
+    Ok(req)
+}
+
+#[derive(Clone)]
+struct BearerAuth {
+    expected: Arc<str>,
+}
+
+impl tonic::service::Interceptor for BearerAuth {
+    fn call(&mut self, req: Request<()>) -> Result<Request<()>, Status> {
+        let presented = req
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if crate::constant_time_eq(presented.as_bytes(), self.expected.as_bytes()) {
+            Ok(req)
+        } else {
+            Err(Status::unauthenticated("missing or invalid bearer token"))
+        }
+    }
+}
+
 /// Serve with an explicit reply frame budget (`[grpc] frame_budget_bytes`).
 pub async fn serve_with(
     app: Arc<AppState>,
     listener: tokio::net::TcpListener,
     frame_budget: usize,
+) -> Result<(), tonic::transport::Error> {
+    serve_with_auth(app, listener, frame_budget, None).await
+}
+
+/// Serve with an explicit reply frame budget and optional mandatory bearer
+/// token authentication (required whenever `[grpc] allow_remote = true`).
+pub async fn serve_with_auth(
+    app: Arc<AppState>,
+    listener: tokio::net::TcpListener,
+    frame_budget: usize,
+    required_token: Option<String>,
 ) -> Result<(), tonic::transport::Error> {
     let svc = pb::braind_server::BraindServer::new(BraindService {
         app,
@@ -513,10 +567,24 @@ pub async fn serve_with(
     })
     .max_decoding_message_size(MAX_MESSAGE_BYTES)
     .max_encoding_message_size(MAX_MESSAGE_BYTES);
-    tonic::transport::Server::builder()
-        .add_service(svc)
-        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-        .await
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    if let Some(token) = required_token {
+        let guarded = tonic::service::interceptor::InterceptedService::new(
+            svc,
+            BearerAuth {
+                expected: token.into(),
+            },
+        );
+        tonic::transport::Server::builder()
+            .add_service(guarded)
+            .serve_with_incoming(incoming)
+            .await
+    } else {
+        tonic::transport::Server::builder()
+            .add_service(svc)
+            .serve_with_incoming(incoming)
+            .await
+    }
 }
 
 /// Bind `bind:port` (resolved addresses must be loopback, v1 policy)

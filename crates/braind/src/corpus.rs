@@ -130,6 +130,7 @@ fn transport_cause(e: &(dyn std::error::Error + 'static)) -> String {
 #[cfg(feature = "grpc")]
 pub struct GrpcCaller {
     addr: String,
+    token: Option<String>,
     session_id: String,
     client: Option<crate::grpc::Client>,
 }
@@ -139,14 +140,43 @@ impl GrpcCaller {
     pub fn new(addr: impl Into<String>) -> Self {
         GrpcCaller {
             addr: addr.into(),
+            token: None,
             session_id: ulid::Ulid::new().to_string(),
             client: None,
         }
     }
 
+    pub fn with_token(mut self, token: Option<String>) -> Result<Self, String> {
+        if let Some(tok) = &token {
+            crate::grpc::validate_bearer_token(tok)?;
+        }
+        self.token = token;
+        Ok(self)
+    }
+
     pub fn for_config(config: &Config) -> Result<Self, String> {
         let addrs = crate::config::validate_loopback(&config.grpc.bind, config.grpc.port)?;
         Ok(Self::new(format!("http://{}", addrs[0])))
+    }
+
+    pub fn for_home(
+        home: &Path,
+        config: &Config,
+        cli_remote: Option<&str>,
+    ) -> Result<Self, String> {
+        let env_remote = std::env::var("BRAIND_GRPC_URL").ok();
+        let (target, is_remote) = config
+            .grpc
+            .resolve_client_target(cli_remote, env_remote.as_deref())?;
+        let token = crate::read_token(home)?;
+        if is_remote && token.is_none() {
+            return Err(format!(
+                "remote gRPC target {target} requires a bearer token at {} \
+                 (copy the server's ~/.braind/token with mode 0600)",
+                home.join("token").display()
+            ));
+        }
+        Self::new(target).with_token(token)
     }
 
     async fn grpc_client(&mut self) -> Result<crate::grpc::Client, String> {
@@ -172,11 +202,15 @@ impl Caller for GrpcCaller {
         use crate::grpc::{collect, Request, VerbRequest};
 
         let mut client = self.grpc_client().await?;
-        let req = Request::new(VerbRequest {
-            session_id: self.session_id.clone(),
-            args_json: args.to_string(),
-            request_id: String::new(),
-        });
+        let req = crate::grpc::attach_bearer(
+            Request::new(VerbRequest {
+                session_id: self.session_id.clone(),
+                args_json: args.to_string(),
+                request_id: String::new(),
+            }),
+            self.token.as_deref(),
+        )
+        .map_err(|s| format!("{tool} RPC failed: {s}"))?;
         let resp = match tool {
             "attach" => client.attach(req).await,
             "detach" => client.detach(req).await,

@@ -41,11 +41,7 @@ fn token_ok(headers: &HeaderMap, expected: &str) -> bool {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-    let (a, b) = (presented.as_bytes(), expected.as_bytes());
-    if a.len() != b.len() || b.is_empty() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    crate::constant_time_eq(presented.as_bytes(), expected.as_bytes())
 }
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {

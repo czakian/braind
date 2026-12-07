@@ -411,6 +411,7 @@ fn handle_server_frame(
 /// shim drops its command sender.
 async fn stream_loop(
     addr: String,
+    token: Option<String>,
     session_id: String,
     labels: SharedLabels,
     buffer: SharedStreamBuffer,
@@ -460,12 +461,17 @@ async fn stream_loop(
         {
             return; // receiver vanished with the unopened stream
         }
-        let mut inbound = match client
-            .session(Request::new(tokio_stream::wrappers::ReceiverStream::new(
-                rx,
-            )))
-            .await
-        {
+        let req = match crate::grpc::attach_bearer(
+            Request::new(tokio_stream::wrappers::ReceiverStream::new(rx)),
+            token.as_deref(),
+        ) {
+            Ok(req) => req,
+            Err(status) => {
+                eprintln!("braind shim: session stream auth metadata invalid: {status}");
+                return;
+            }
+        };
+        let mut inbound = match client.session(req).await {
             Ok(resp) => resp.into_inner(),
             Err(status) => {
                 eprintln!("braind shim: session stream refused: {status}");
@@ -572,6 +578,7 @@ fn committed_labels(ack: &Value) -> Option<ShimLabels> {
 /// first forwarded call.
 pub struct ShimClient {
     addr: String,
+    token: Option<String>,
     session_id: String,
     labels: ShimLabels,
     client: Option<Client>,
@@ -640,6 +647,7 @@ impl ShimClient {
     pub fn with_session_id(addr: String, labels: ShimLabels, session_id: String) -> Self {
         ShimClient {
             addr,
+            token: None,
             session_id,
             stream_labels: Arc::new(Mutex::new(ShimLabels {
                 subscriptions: Vec::new(),
@@ -666,6 +674,17 @@ impl ShimClient {
     pub fn with_cursor(self, cursor: Vec<u8>) -> Self {
         stream_buffer_lock(&self.stream_buffer).cursor = cursor;
         self
+    }
+
+    /// Attach an optional bearer token (`<home>/token`) to every outgoing
+    /// gRPC verb RPC and `Session` stream request. Validates the token format
+    /// up front so a malformed token refuses loudly at startup.
+    pub fn with_token(mut self, token: Option<String>) -> Result<Self, String> {
+        if let Some(tok) = &token {
+            crate::grpc::validate_bearer_token(tok)?;
+        }
+        self.token = token;
+        Ok(self)
     }
 
     /// Override the local event-buffer capacity; `braind shim`
@@ -837,11 +856,18 @@ impl ShimClient {
             message,
             indeterminate: false,
         })?;
-        let req = Request::new(VerbRequest {
-            session_id: self.session_id.clone(),
-            args_json: args_json.to_string(),
-            request_id: request_id.to_string(),
-        });
+        let req = crate::grpc::attach_bearer(
+            Request::new(VerbRequest {
+                session_id: self.session_id.clone(),
+                args_json: args_json.to_string(),
+                request_id: request_id.to_string(),
+            }),
+            self.token.as_deref(),
+        )
+        .map_err(|s| AttemptFailure {
+            message: format!("{verb} RPC failed: {s}"),
+            indeterminate: false,
+        })?;
         let resp = match verb {
             "attach" => client.attach(req).await,
             "detach" => client.detach(req).await,
@@ -989,6 +1015,7 @@ impl ShimClient {
         self.stream_cmd = Some(tx);
         self.stream_task = Some(tokio::spawn(stream_loop(
             self.addr.clone(),
+            self.token.clone(),
             self.session_id.clone(),
             self.stream_labels.clone(),
             self.stream_buffer.clone(),

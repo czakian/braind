@@ -95,6 +95,16 @@ pub struct GrpcConfig {
     /// may coalesce-drop oldest with a Digest gap note, everything
     /// else backpressures the pump.
     pub session_buffer_events: usize,
+    /// Allow binding `[grpc] bind` on a non-loopback interface (e.g. a
+    /// Tailscale IP or `0.0.0.0` in a container). When true, the gRPC
+    /// listener enforces bearer-token authentication (`<home>/token`) on
+    /// every RPC and `Session` stream.
+    pub allow_remote: bool,
+    /// Client-side remote gRPC URL (e.g. `"http://100.89.137.107:27247"`).
+    /// When set (or overridden by `BRAIND_GRPC_URL` / `--remote`), `braind
+    /// shim` and `braind corpus import` dial the remote server with bearer
+    /// authentication from `<home>/token` instead of a local daemon.
+    pub remote: Option<String>,
 }
 
 /// Default `[grpc] session_buffer_events`: deep enough that a
@@ -110,8 +120,29 @@ impl Default for GrpcConfig {
             port: 27247,
             frame_budget_bytes: 256 * 1024,
             session_buffer_events: DEFAULT_SESSION_BUFFER_EVENTS,
+            allow_remote: false,
+            remote: None,
         }
     }
+}
+
+/// Normalize and validate an explicit remote gRPC URL (`http://...` or
+/// `https://...` with a non-empty host and no whitespace).
+pub fn normalize_remote_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| {
+            format!(
+                "invalid remote gRPC URL {raw:?}: must start with http:// or https:// \
+                 (e.g. http://100.x.y.z:27247)"
+            )
+        })?;
+    if rest.is_empty() || rest.chars().any(char::is_whitespace) || rest.starts_with('/') {
+        return Err(format!("invalid remote gRPC URL {raw:?}: missing host"));
+    }
+    Ok(trimmed.to_string())
 }
 
 impl GrpcConfig {
@@ -121,6 +152,9 @@ impl GrpcConfig {
         }
         if self.session_buffer_events == 0 {
             return Err("[grpc] session_buffer_events must be at least 1".into());
+        }
+        if let Some(remote) = &self.remote {
+            normalize_remote_url(remote)?;
         }
         // The budget bounds ReplyChunk.data, but tonic caps the whole
         // ENCODED ReplyChunk at the ceiling; a budget above it could
@@ -135,6 +169,54 @@ impl GrpcConfig {
             ));
         }
         Ok(())
+    }
+
+    /// Resolve `[grpc] bind:port` for the server listener: enforces loopback
+    /// unless `allow_remote = true`.
+    pub fn listener_addrs(&self) -> Result<Vec<SocketAddr>, String> {
+        if self.allow_remote {
+            resolve_bind(&self.bind, self.port)
+        } else {
+            validate_loopback(&self.bind, self.port)
+        }
+    }
+
+    /// Resolve the gRPC target URL for client commands (`shim`, `corpus import`).
+    /// Precedence: CLI `--remote` > `BRAIND_GRPC_URL` > `[grpc] remote` > local
+    /// `[grpc] bind:port`. Returns `(url, is_remote)` where `is_remote` is true
+    /// when a remote URL or non-loopback bind target was selected (requiring
+    /// `<home>/token`). When dialing a local unspecified bind (`0.0.0.0`/`::`),
+    /// rewrites to loopback (`127.0.0.1`/`[::1]`).
+    pub fn resolve_client_target(
+        &self,
+        cli_remote: Option<&str>,
+        env_remote: Option<&str>,
+    ) -> Result<(String, bool), String> {
+        let explicit = cli_remote
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| env_remote.map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                self.remote
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(raw) = explicit {
+            return Ok((normalize_remote_url(raw)?, true));
+        }
+        let addrs = self.listener_addrs()?;
+        let addr = addrs[0];
+        let dial = if addr.ip().is_unspecified() {
+            match addr {
+                SocketAddr::V4(v4) => SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, v4.port())),
+                SocketAddr::V6(v6) => SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port())),
+            }
+        } else {
+            addr
+        };
+        let is_remote = !dial.ip().is_loopback();
+        Ok((format!("http://{dial}"), is_remote))
     }
 }
 
@@ -260,10 +342,9 @@ pub fn bind_addr(bind: &str, port: u16) -> String {
     }
 }
 
-/// V1 bind policy: a listener's RESOLVED addresses must all be loopback
-/// (v4 and v6) — a config bind string alone is not a boundary, so a
-/// wildcard or a hostname resolving anywhere routable refuses.
-pub fn validate_loopback(bind: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+/// Resolve `bind:port` to one or more socket addresses (used when
+/// `[grpc] allow_remote = true` permits binding on Tailscale/LAN/0.0.0.0).
+pub fn resolve_bind(bind: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     let text = bind_addr(bind, port);
     let addrs: Vec<SocketAddr> = text
         .to_socket_addrs()
@@ -272,9 +353,19 @@ pub fn validate_loopback(bind: &str, port: u16) -> Result<Vec<SocketAddr>, Strin
     if addrs.is_empty() {
         return Err(format!("bind {text}: resolves to no address"));
     }
+    Ok(addrs)
+}
+
+/// V1 bind policy: a listener's RESOLVED addresses must all be loopback
+/// (v4 and v6) — a config bind string alone is not a boundary, so a
+/// wildcard or a hostname resolving anywhere routable refuses.
+pub fn validate_loopback(bind: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    let text = bind_addr(bind, port);
+    let addrs = resolve_bind(bind, port)?;
     if let Some(a) = addrs.iter().find(|a| !a.ip().is_loopback()) {
         return Err(format!(
-            "bind {text} resolves to non-loopback address {a}; v1 listeners must be loopback"
+            "bind {text} resolves to non-loopback address {a}; v1 listeners must be loopback \
+             (set [grpc] allow_remote = true to bind a remote/container interface with bearer auth)"
         ));
     }
     Ok(addrs)

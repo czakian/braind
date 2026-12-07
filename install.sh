@@ -9,6 +9,9 @@
 #     --prefix <dir>  binaries land in <dir>/bin    (default ~/.local): the
 #                     daemon <name> and its auth helper <name>-auth-headers
 #     --cpu           skip GPU auto-detect: candle on CPU (same geometry, slower)
+#     --client-only   install ONLY the lightweight gRPC client binary (no candle/cuda,
+#                     no local daemon or systemd unit) pointing at a remote server
+#     --remote <url>  remote gRPC endpoint for --client-only (e.g. http://100.x.y.z:27247)
 #     --start         enable + start the unit and wait for health
 #     --seed          import seeds/braind into skills/braind, seeds/review into
 #                     skills/review and personas/ into personas
@@ -52,7 +55,7 @@ NAME=braind
 HOME_DIR="$HOME/.braind"
 PORT=27246
 PREFIX="$HOME/.local"
-GPU=auto START=0 SEED=0 AGENTS=0 REPLACE=0 DRY=0 PORT_SET=0
+GPU=auto START=0 SEED=0 AGENTS=0 REPLACE=0 DRY=0 PORT_SET=0 CLIENT_ONLY=0 REMOTE_URL=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) NAME="$2"; shift 2 ;;
@@ -60,15 +63,27 @@ while [ $# -gt 0 ]; do
     --port) PORT="$2"; PORT_SET=1; shift 2 ;;
     --prefix) PREFIX="$2"; shift 2 ;;
     --cpu) GPU=0; shift ;;
+    --client-only) CLIENT_ONLY=1; shift ;;
+    --remote) REMOTE_URL="$2"; shift 2 ;;
     --start) START=1; shift ;;
     --seed) SEED=1; shift ;;
     --agents) AGENTS=1; shift ;;
     --replace) REPLACE=1; shift ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
     *) echo "install: unknown option $1" >&2; exit 2 ;;
   esac
 done
+if [ "$CLIENT_ONLY" = 1 ]; then
+  [ "$START" = 0 ] || { echo "install: --client-only cannot be combined with --start (no local daemon)" >&2; exit 2; }
+  [ "$PORT_SET" = 0 ] || { echo "install: --client-only does not use --port; pass --remote http://<host>:<port>" >&2; exit 2; }
+fi
+if [ -n "$REMOTE_URL" ]; then
+  case "$REMOTE_URL" in
+    http://*|https://*) ;;
+    *) echo "install: --remote must start with http:// or https:// (got: $REMOTE_URL)" >&2; exit 2 ;;
+  esac
+fi
 case "$NAME" in (*[!a-z0-9_-]*|'') echo "install: --name must be [a-z0-9_-]+" >&2; exit 2 ;; esac
 # <name>-auth-headers is the helper path of the daemon <name>.
 case "$NAME" in (*-auth-headers) echo "install: --name must not end in -auth-headers (another daemon's helper path)" >&2; exit 2 ;; esac
@@ -91,7 +106,24 @@ for p in "$HOME_DIR" "$PREFIX"; do
 done
 # An existing config.toml is kept, so ITS port is the daemon's: adopt it,
 # and refuse a --port that contradicts it.
-if [ -f "$HOME_DIR/config.toml" ]; then
+if [ "$CLIENT_ONLY" = 1 ]; then
+  if [ -z "$REMOTE_URL" ]; then
+    if [ -f "$HOME_DIR/config.toml" ]; then
+      CFG_REMOTE="$(python3 - "$HOME_DIR/config.toml" 2>&1 <<'PY'
+import sys, tomllib
+try:
+    with open(sys.argv[1], "rb") as f:
+        r = tomllib.load(f).get("grpc", {}).get("remote", "")
+except Exception as e:
+    sys.exit(f"not readable as TOML ({e})")
+print(r or "")
+PY
+)" || { echo "install: cannot read [grpc] remote from $HOME_DIR/config.toml: $CFG_REMOTE" >&2; exit 2; }
+      REMOTE_URL="$CFG_REMOTE"
+    fi
+    [ -n "$REMOTE_URL" ] || { echo "install: --client-only requires --remote http://<host>:27247 (or [grpc] remote in $HOME_DIR/config.toml)" >&2; exit 2; }
+  fi
+elif [ -f "$HOME_DIR/config.toml" ]; then
   # Read it as the daemon does (TOML, `[daemon] port`); a config that
   # cannot be read that way is refused rather than guessed at.
   CFG_PORT="$(python3 - "$HOME_DIR/config.toml" 2>&1 <<'PY'
@@ -232,37 +264,44 @@ fi
 # The helper has its own marker: an install from before the helper existed
 # left the binary's marker, which cannot vouch for a file at the helper's
 # path. A byte-identical copy of ours is adopted.
-if [ -e "$HELPER" ] && [ ! -e "$HELPER_MARKER" ] && [ "$REPLACE" = 0 ] \
-   && ! cmp -s "$HELPER" "$HELPER_SRC"; then
-  die "$HELPER exists and was not installed by this script. Pick another --name, or pass --replace."
-fi
-if [ -e "$UNIT" ] && ! grep -qF "$MARKER" "$UNIT" && [ "$REPLACE" = 0 ]; then
-  die "$UNIT exists and was not written by this script. Pick another --name, or pass --replace."
-fi
-if [ -d "$HOME_DIR/brains" ]; then
-  for d in "$HOME_DIR"/brains/*/; do
-    if [ -f "${d}store/records.jsonl" ]; then
-      die "$HOME_DIR holds v0 brains (${d}). Install into a new --home and import them with: $NAME migrate --from $HOME_DIR"
-    fi
-  done
-fi
-OURS_ACTIVE=0
-if command -v systemctl >/dev/null && systemctl --user is-active --quiet "$NAME.service" 2>/dev/null \
-   && [ -e "$UNIT" ] && grep -qF "$MARKER" "$UNIT"; then
-  OURS_ACTIVE=1
-fi
-if command -v ss >/dev/null && ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN \
-   && [ "$OURS_ACTIVE" = 0 ] && [ "$REPLACE" = 0 ]; then
-  die "port $PORT is in use by another process. Pick another --port, or pass --replace."
+if [ "$CLIENT_ONLY" = 0 ]; then
+  if [ -e "$HELPER" ] && [ ! -e "$HELPER_MARKER" ] && [ "$REPLACE" = 0 ] \
+     && ! cmp -s "$HELPER" "$HELPER_SRC"; then
+    die "$HELPER exists and was not installed by this script. Pick another --name, or pass --replace."
+  fi
+  if [ -e "$UNIT" ] && ! grep -qF "$MARKER" "$UNIT" && [ "$REPLACE" = 0 ]; then
+    die "$UNIT exists and was not written by this script. Pick another --name, or pass --replace."
+  fi
+  if [ -d "$HOME_DIR/brains" ]; then
+    for d in "$HOME_DIR"/brains/*/; do
+      if [ -f "${d}store/records.jsonl" ]; then
+        die "$HOME_DIR holds v0 brains (${d}). Install into a new --home and import them with: $NAME migrate --from $HOME_DIR"
+      fi
+    done
+  fi
+  OURS_ACTIVE=0
+  if command -v systemctl >/dev/null && systemctl --user is-active --quiet "$NAME.service" 2>/dev/null \
+     && [ -e "$UNIT" ] && grep -qF "$MARKER" "$UNIT"; then
+    OURS_ACTIVE=1
+  fi
+  if command -v ss >/dev/null && ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN \
+     && [ "$OURS_ACTIVE" = 0 ] && [ "$REPLACE" = 0 ]; then
+    die "port $PORT is in use by another process. Pick another --port, or pass --replace."
+  fi
 fi
 
 command -v cargo >/dev/null || die "cargo not found — install Rust first: https://rustup.rs"
 
-FEATURES=grpc,candle
-if [ "$GPU" = auto ] && command -v nvcc >/dev/null && command -v nvidia-smi >/dev/null; then
-  FEATURES=grpc,candle,cuda
+if [ "$CLIENT_ONLY" = 1 ]; then
+  FEATURES=grpc
+  say "plan (client-only): $NAME → $BIN/$NAME, home $HOME_DIR, remote $REMOTE_URL, features $FEATURES"
+else
+  FEATURES=grpc,candle
+  if [ "$GPU" = auto ] && command -v nvcc >/dev/null && command -v nvidia-smi >/dev/null; then
+    FEATURES=grpc,candle,cuda
+  fi
+  say "plan: $NAME → $BIN/$NAME, home $HOME_DIR, port $PORT, features $FEATURES"
 fi
-say "plan: $NAME → $BIN/$NAME, home $HOME_DIR, port $PORT, features $FEATURES"
 [ "$DRY" = 1 ] && say "dry run — nothing will change"
 
 # --- downstream preflight, BEFORE the AGENTS step writes anything --------
@@ -274,10 +313,14 @@ say "plan: $NAME → $BIN/$NAME, home $HOME_DIR, port $PORT, features $FEATURES"
 # probe runs the real CLI, so it is skipped in a dry run, where
 # nothing is at risk.)
 REVIEW_HARNESSES=
+MUSE_BRAINS_CMD=("$BIN/$NAME" connect)
+if [ "$CLIENT_ONLY" = 1 ]; then
+  MUSE_BRAINS_CMD=("$BIN/$NAME" shim --harness muse)
+fi
 if [ "$DRY" = 0 ] && command -v muse >/dev/null && [ "$REPLACE" = 0 ]; then
   # Anything but a proven absent/same stops the run here: `different` is
   # a known conflict, `unknown` (query or parse failure) might hide one.
-  case "$(muse_state "$MUSE_BRAINS_NAME" BRAIND_HOME "$BIN/$NAME" connect)" in
+  case "$(muse_state "$MUSE_BRAINS_NAME" BRAIND_HOME "${MUSE_BRAINS_CMD[@]}")" in
     absent|same) ;;
     different) die "muse: an MCP server named $MUSE_BRAINS_NAME already exists with a different command. Rerun with --replace to replace it." ;;
     *) die "muse: cannot determine whether an MCP server named $MUSE_BRAINS_NAME is already registered (the muse query failed or its output did not parse); nothing has been changed yet. Fix the muse CLI, or rerun with --replace to replace any such entry." ;;
@@ -342,23 +385,43 @@ braind_md_args=(--home "$HOME_DIR")
 
 # --- build + install ----------------------------------------------------
 run cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p braind --features "$FEATURES"
-run mkdir -p "$BIN" "$HOME_DIR" "$UNIT_DIR"
-run install -m755 "$REPO_ROOT/target/release/braind" "$BIN/$NAME"
-run install -m755 "$HELPER_SRC" "$HELPER"
-if [ "$DRY" = 0 ]; then
-  git -C "$REPO_ROOT" rev-parse HEAD >"$BIN_MARKER" 2>/dev/null || date -u >"$BIN_MARKER"
-  cp "$BIN_MARKER" "$HELPER_MARKER"
-  say "installed $BIN/$NAME and $HELPER"
+if [ "$CLIENT_ONLY" = 1 ]; then
+  run mkdir -p "$BIN" "$HOME_DIR"
+  run install -m755 "$REPO_ROOT/target/release/braind" "$BIN/$NAME"
+  if [ "$DRY" = 0 ]; then
+    git -C "$REPO_ROOT" rev-parse HEAD >"$BIN_MARKER" 2>/dev/null || date -u >"$BIN_MARKER"
+    say "installed client-only binary $BIN/$NAME (no local daemon)"
+  fi
+else
+  run mkdir -p "$BIN" "$HOME_DIR" "$UNIT_DIR"
+  run install -m755 "$REPO_ROOT/target/release/braind" "$BIN/$NAME"
+  run install -m755 "$HELPER_SRC" "$HELPER"
+  if [ "$DRY" = 0 ]; then
+    git -C "$REPO_ROOT" rev-parse HEAD >"$BIN_MARKER" 2>/dev/null || date -u >"$BIN_MARKER"
+    cp "$BIN_MARKER" "$HELPER_MARKER"
+    say "installed $BIN/$NAME and $HELPER"
+  fi
 fi
 
 # --- config: written once, never overwritten ------------------------------
 if [ ! -f "$HOME_DIR/config.toml" ]; then
-  DEVICE_LINE=""
-  case ",$FEATURES," in (*,cuda,*) DEVICE_LINE='device = "cuda:0"' ;; esac
-  if [ "$DRY" = 1 ]; then
-    echo "  would write $HOME_DIR/config.toml (port $PORT${DEVICE_LINE:+, $DEVICE_LINE})"
+  if [ "$CLIENT_ONLY" = 1 ]; then
+    if [ "$DRY" = 1 ]; then
+      echo "  would write $HOME_DIR/config.toml ([grpc] remote = \"$REMOTE_URL\")"
+    else
+      cat >"$HOME_DIR/config.toml" <<CFG
+[grpc]
+remote = "$REMOTE_URL"
+CFG
+      say "wrote $HOME_DIR/config.toml (remote = $REMOTE_URL)"
+    fi
   else
-    cat >"$HOME_DIR/config.toml" <<CFG
+    DEVICE_LINE=""
+    case ",$FEATURES," in (*,cuda,*) DEVICE_LINE='device = "cuda:0"' ;; esac
+    if [ "$DRY" = 1 ]; then
+      echo "  would write $HOME_DIR/config.toml (port $PORT${DEVICE_LINE:+, $DEVICE_LINE})"
+    else
+      cat >"$HOME_DIR/config.toml" <<CFG
 [daemon]
 bind = "127.0.0.1"
 port = $PORT
@@ -366,17 +429,19 @@ port = $PORT
 [model]
 $DEVICE_LINE
 CFG
-    say "wrote $HOME_DIR/config.toml"
+      say "wrote $HOME_DIR/config.toml"
+    fi
   fi
 else
   say "keeping existing $HOME_DIR/config.toml"
 fi
 
-# --- systemd user unit ----------------------------------------------------
-if [ "$DRY" = 1 ]; then
-  echo "  would write $UNIT"
-else
-  cat >"$UNIT" <<UNITFILE
+# --- systemd user unit (skipped for --client-only) ------------------------
+if [ "$CLIENT_ONLY" = 0 ]; then
+  if [ "$DRY" = 1 ]; then
+    echo "  would write $UNIT"
+  else
+    cat >"$UNIT" <<UNITFILE
 $MARKER
 [Unit]
 Description=braind v1 knowledge daemon ($NAME)
@@ -399,7 +464,8 @@ RestartMaxDelaySec=120
 [Install]
 WantedBy=default.target
 UNITFILE
-  say "wrote $UNIT"
+    say "wrote $UNIT"
+  fi
 fi
 
 if [ "$START" = 1 ]; then
@@ -445,7 +511,7 @@ fi
 # same `uvx ... serena start-mcp-server` Claude's plugin runs.
 # (Helpers are defined near the top, for the preflight there.)
 if command -v muse >/dev/null; then
-  register_muse "$MUSE_BRAINS_NAME" "BRAIND_HOME=$HOME_DIR" "$BIN/$NAME" connect
+  register_muse "$MUSE_BRAINS_NAME" "BRAIND_HOME=$HOME_DIR" "${MUSE_BRAINS_CMD[@]}"
   if command -v uvx >/dev/null; then
     register_muse serena "" uvx --from git+https://github.com/oraios/serena serena start-mcp-server
   else
@@ -456,11 +522,23 @@ else
 fi
 command -v muse >/dev/null && say "muse: install the Muse skills with clients/muse/install.sh (rerun it after pulling skill changes)"
 
-# headersHelper runs in a shell at connect time, so the token stays in the
-# home; every path is shell-quoted twice (inside the helper command, then
-# the JSON as one argument), so any prefix or home path survives.
-say "register with Claude Code (the token is read from $HOME_DIR at each connect, never stored):"
-python3 - "$NAME" "$PORT" "$HOME_DIR" "$HELPER" <<'PY'
+if [ "$CLIENT_ONLY" = 1 ]; then
+  if [ ! -f "$HOME_DIR/token" ]; then
+    say "NEXT STEP: copy the bearer token from your central braind server (0600):"
+    echo "  scp <server>:~/.braind/token $HOME_DIR/token && chmod 600 $HOME_DIR/token"
+  fi
+  say "register MCP clients against remote gRPC ($REMOTE_URL) via braind shim:"
+  H=$(printf %q "BRAIND_HOME=$HOME_DIR") B=$(printf %q "$BIN/$NAME")
+  echo "  claude mcp add -s user brains -e $H -- $B shim --harness claude"
+  echo "  codex mcp add brains --env $H -- $B shim --harness codex"
+  echo "  agy mcp add --env $H brains $B shim --harness agy"
+  echo "  muse mcp add brains --user -e $H -- $B shim --harness muse"
+else
+  # headersHelper runs in a shell at connect time, so the token stays in the
+  # home; every path is shell-quoted twice (inside the helper command, then
+  # the JSON as one argument), so any prefix or home path survives.
+  say "register with Claude Code (the token is read from $HOME_DIR at each connect, never stored):"
+  python3 - "$NAME" "$PORT" "$HOME_DIR" "$HELPER" <<'PY'
 import json, shlex, sys
 name, port, home, helper = sys.argv[1:]
 spec = {
@@ -470,10 +548,11 @@ spec = {
 }
 print(f"  claude mcp add-json -s user {shlex.quote(name)} {shlex.quote(json.dumps(spec))}")
 PY
-echo "  (or install the plugin from clients/claude-code — register one of the two, not both)"
-# Clients without a headersHelper run the binary's stdio bridge, which
-# reads the token from the home the same way.
-say "other MCP clients (codex, agy) — a stdio bridge; the token stays in $HOME_DIR:"
-H=$(printf %q "BRAIND_HOME=$HOME_DIR") B=$(printf %q "$BIN/$NAME")
-echo "  codex mcp add $NAME --env $H -- $B connect"
-echo "  agy mcp add --env $H $NAME $B connect"
+  echo "  (or install the plugin from clients/claude-code — register one of the two, not both)"
+  # Clients without a headersHelper run the binary's stdio bridge, which
+  # reads the token from the home the same way.
+  say "other MCP clients (codex, agy) — a stdio bridge; the token stays in $HOME_DIR:"
+  H=$(printf %q "BRAIND_HOME=$HOME_DIR") B=$(printf %q "$BIN/$NAME")
+  echo "  codex mcp add $NAME --env $H -- $B connect"
+  echo "  agy mcp add --env $H $NAME $B connect"
+fi

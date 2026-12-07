@@ -52,6 +52,33 @@ pub fn acquire_daemon_lock(home: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
+/// Constant-time byte comparison for bearer secrets: returns false on
+/// empty or mismatched lengths without leaking prefix matches.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() || b.is_empty() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Read `<home>/token` if present. Missing file returns `Ok(None)`; an
+/// empty or unreadable file returns an error.
+pub fn read_token(home: &Path) -> Result<Option<String>, String> {
+    let path = home.join("token");
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Err(format!("token file {} is empty", path.display()))
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
+}
+
 /// Ensure the bearer token exists (0600, created atomically) and return it.
 pub fn ensure_token(home: &Path) -> std::io::Result<String> {
     use std::io::Write as _;

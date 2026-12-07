@@ -25,15 +25,15 @@ USAGE:
                                       import v0 brains (daemon stopped; --dry-run plans only)
   braind reembed (<brain>... | --all) rebuild partitions under the host model (daemon stopped)
   braind corpus import <path>... --brain <name> [--create] [--description <text>] [--update]
-                       [--transport auto|grpc|http]
+                       [--transport auto|grpc|http] [--remote <url>]
                                       import seed markdown through the running daemon
                                       (auto uses gRPC in --features grpc builds; http selectable)
   braind connect                      a stdio MCP server relayed to the running daemon, for
                                       clients without a headersHelper (codex, agy)
-  braind shim [--harness <name>] [--model <name>] [--harness-session <id>] [--persona <label>]
-              [--parent-agent-id <id>] [--subscribe <spec>[,<spec>...]]
+  braind shim [--remote <url>] [--harness <name>] [--model <name>] [--harness-session <id>]
+              [--persona <label>] [--parent-agent-id <id>] [--subscribe <spec>[,<spec>...]]
                                       a stdio MCP server relayed to the running daemon over
-                                      gRPC ([grpc] listener; needs a --features grpc build);
+                                      gRPC ([grpc] listener or remote URL; needs --features grpc);
                                       holds the Session stream for bus digest delivery
   braind hook <event> --harness <name> | braind hook policy
                                       harness hook entry point: always exits 0 (fail-open);
@@ -47,6 +47,8 @@ USAGE:
 
 ENVIRONMENT:
   BRAIND_HOME   the home (default ~/.braind): brains/, catalog, config.toml, token
+  BRAIND_GRPC_URL
+                remote gRPC endpoint override for `shim` and `corpus import` (--remote wins)
   BRAIND_CORPUS_TRANSPORT
                 corpus import transport override: auto (default) | grpc | http (--transport wins)
   BRAIND_SHIM_HARNESS / BRAIND_SHIM_MODEL / BRAIND_SHIM_HARNESS_SESSION / BRAIND_SHIM_PERSONA /
@@ -277,8 +279,7 @@ async fn serve(home_path: PathBuf) {
         .unwrap_or_else(|e| die(e));
     if grpc_on {
         config.grpc.validate().unwrap_or_else(|e| die(e));
-        braind::config::validate_loopback(&config.grpc.bind, config.grpc.port)
-            .unwrap_or_else(|e| die(e));
+        config.grpc.listener_addrs().unwrap_or_else(|e| die(e));
     }
     // Bind the first validated address that binds (a hostname may
     // resolve to several loopback addresses); report the one that won.
@@ -295,22 +296,32 @@ async fn serve(home_path: PathBuf) {
     );
     #[cfg(feature = "grpc")]
     let grpc_task = if grpc_on {
-        let grpc_addrs = braind::config::validate_loopback(&config.grpc.bind, config.grpc.port)
-            .unwrap_or_else(|e| die(e));
+        let grpc_addrs = config.grpc.listener_addrs().unwrap_or_else(|e| die(e));
         let grpc_listener = braind::config::bind_first(&grpc_addrs)
             .await
             .unwrap_or_else(|e| die(e));
         let grpc_addr = grpc_listener
             .local_addr()
             .unwrap_or_else(|e| die(format!("grpc listener address: {e}")));
+        let required_token = if config.grpc.allow_remote {
+            Some(token.clone())
+        } else {
+            None
+        };
+        let mode = if required_token.is_some() {
+            "braind.v1, bearer auth"
+        } else {
+            "braind.v1"
+        };
         println!(
-            "braind {} listening on grpc://{grpc_addr} (braind.v1)",
+            "braind {} listening on grpc://{grpc_addr} ({mode})",
             env!("CARGO_PKG_VERSION")
         );
-        Some(tokio::spawn(braind::grpc::serve_with(
+        Some(tokio::spawn(braind::grpc::serve_with_auth(
             state.clone(),
             grpc_listener,
             config.grpc.frame_budget_bytes,
+            required_token,
         )))
     } else {
         None
@@ -448,6 +459,7 @@ async fn connect(home: PathBuf) {
 /// Registration labels come from flags over the `BRAIND_SHIM_*` env.
 #[cfg(feature = "grpc")]
 async fn shim(home: PathBuf, mut args: Args) {
+    let remote = args.value("--remote");
     let harness = args.value("--harness");
     let model = args.value("--model");
     let harness_session = args.value("--harness-session");
@@ -459,11 +471,19 @@ async fn shim(home: PathBuf, mut args: Args) {
         die(format!("unexpected arguments {extra:?}"));
     }
     let config = load_config(&home);
-    // The shim dials only a RESOLVED loopback address (v1 bind policy,
-    // the same validation `serve` applies to the listener it dials).
-    let addrs = braind::config::validate_loopback(&config.grpc.bind, config.grpc.port)
+    let env_remote = std::env::var("BRAIND_GRPC_URL").ok();
+    let (target, is_remote) = config
+        .grpc
+        .resolve_client_target(remote.as_deref(), env_remote.as_deref())
         .unwrap_or_else(|e| die(e));
-    let target = format!("http://{}", addrs[0]);
+    let token = braind::read_token(&home).unwrap_or_else(|e| die(e));
+    if is_remote && token.is_none() {
+        die(format!(
+            "remote gRPC target {target} requires a bearer token at {} \
+             (copy the server's ~/.braind/token with mode 0600)",
+            home.join("token").display()
+        ));
+    }
     let mut labels = braind::shim::ShimLabels::from_env();
     if harness.is_some() {
         labels.harness = harness;
@@ -492,6 +512,8 @@ async fn shim(home: PathBuf, mut args: Args) {
     // T3c: the local stream buffer mirrors the dialed daemon's
     // configured session buffer.
     let mut client = braind::shim::ShimClient::for_shim(&home, target, labels)
+        .unwrap_or_else(|e| die(e))
+        .with_token(token)
         .unwrap_or_else(|e| die(e))
         .with_stream_buffer_cap(config.grpc.session_buffer_events);
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
@@ -529,6 +551,7 @@ async fn corpus(home: PathBuf, mut args: Args) {
     let create = args.flag("--create");
     let update = args.flag("--update");
     let description = args.value("--description");
+    let remote = args.value("--remote");
     let transport_arg = args
         .value("--transport")
         .or_else(|| std::env::var("BRAIND_CORPUS_TRANSPORT").ok());
@@ -563,7 +586,8 @@ async fn corpus(home: PathBuf, mut args: Args) {
             #[cfg(feature = "grpc")]
             {
                 let mut client =
-                    braind::corpus::GrpcCaller::for_config(&config).unwrap_or_else(|e| die(e));
+                    braind::corpus::GrpcCaller::for_home(&home, &config, remote.as_deref())
+                        .unwrap_or_else(|e| die(e));
                 braind::corpus::import(&mut client, &seeds, &opts).await
             }
             #[cfg(not(feature = "grpc"))]

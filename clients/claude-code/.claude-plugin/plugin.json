@@ -1,6 +1,6 @@
 {
   "name": "braind",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "braind v1 client: the nine knowledge skills (create-brain, create-skill, attach, detach, learn, relearn, forget, discover, scheme) and their conversational aliases (/learned, /forgot, …), the braind-agent dispatch definition, and the host daemon's MCP server.",
   "author": {
     "name": "czakian"

@@ -33,8 +33,14 @@ Claude Code to it and carries the nine user-facing skills.
   an assignment is `brain` + item id, fetched exact with `plan get`;
   explicit `brains` / `brain` on every call (sub-agents share the
   parent's transport session, so they never `attach`).
-- **`hooks/scripts/`** — dev tooling, wired per project via
-  `.claude/settings.json` (`hooks/hooks.json` wires nothing):
+- **`hooks/hooks.json` & `hooks/scripts/`** — plugin release `1.1.0`
+  (`hooks/hooks.json`, item 73) wires the compiled Rust hooks
+  `braind hook session-start --harness claude` (`SessionStart` bus seam
+  pointer) and `braind hook stop --harness claude` (`Stop` interactive
+  learn-sweep under policy N/C; `-p` and non-tty redirected runs stay
+  silent). Legacy `braind-stop-sweep.sh` and `braind-bus-session-start.sh`
+  were removed after the 1.1.0 release. Remaining optional scripts in
+  `hooks/scripts/` (wired per project via `.claude/settings.json`):
   `rustfmt-on-write.sh`, `codex-review-on-commit.sh`,
   `codex-plan-adversarial-review.sh` (need the codex plugin; fail open),
   and the item-15 dispatch seam (advisory only, brain-enabled repos,
@@ -48,19 +54,12 @@ Claude Code to it and carries the nine user-facing skills.
   permissionDecision, so the native plan-approval prompt is
   preserved) and `braind-dispatch-return.sh` (`PostToolUse`
   `Agent|Task` — flags an executor return with no braind refs and no
-  explicit nothing-durable/read-only result). The item-8 rare seams
-  (also advisory, brain-gated, contract- and scratch-tested in
-  `hooks/tests/test_lifecycle_hooks.sh`; live wiring gated on
-  item 14): `braind-session-start.sh` (`SessionStart` — thin pointer
-  at the `brains` server, with a post-compaction re-injection text
-  for `source=compact`), `braind-stop-sweep.sh` (`Stop` — opt-in
-  only via `.braind/stop-sweep.enabled` or `BRAIND_STOP_SWEEP=1`;
-  asks the model to learn anything durable before finishing, and
-  stays silent whenever restrictions, scope or eligibility are not
-  verifiable) and `braind-compact-observe.sh` (`PreCompact`/
-  `PostCompact` — counts boundaries only; on Muse a
-  PreCompact hook's stdout reaches just the compaction summarizer,
-  so it is never a learn channel and this hook emits nothing).
+  explicit nothing-durable/read-only result). Remaining item-8 scripts
+  (tested in `hooks/tests/test_lifecycle_hooks.sh`):
+  `braind-session-start.sh` (`SessionStart` — thin pointer at the `brains`
+  server, with a post-compaction re-injection text for `source=compact`)
+  and `braind-compact-observe.sh` (`PreCompact`/`PostCompact` — counts
+  boundaries only, emits no stdout).
 
 Tool names depend on who registers the server: `mcp__brains__<verb>` for a
 user-scope registration, `mcp__plugin_braind_brains__<verb>` when this

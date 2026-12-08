@@ -4698,7 +4698,16 @@ mod tests {
             scripts.iter().map(|(s, p)| est(&run_hook(s, p))).sum()
         };
         let claude_s1 = "claude-code/hooks/scripts/braind-session-start.sh";
-        let claude_bus = "claude-code/hooks/scripts/braind-bus-session-start.sh";
+        let claude_bus_cost = |payload: &str| -> usize {
+            let out = crate::hook::claude::session_start(payload.as_bytes())
+                .expect("claude session_start emitted no JSON");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            let ctx = v
+                .pointer("/hookSpecificOutput/additionalContext")
+                .and_then(|t| t.as_str())
+                .unwrap_or_else(|| panic!("claude session_start: no injected context in {v}"));
+            est(ctx)
+        };
         let codex_cost = |payload: &str| -> usize {
             let out = crate::hook::codex::session_start(payload.as_bytes())
                 .expect("codex session_start emitted no JSON");
@@ -4725,11 +4734,11 @@ mod tests {
             ),
             (
                 "claude startup",
-                cost(&[(claude_s1, startup), (claude_bus, startup)]),
+                cost(&[(claude_s1, startup)]) + claude_bus_cost(startup),
             ),
             (
                 "claude compact",
-                cost(&[(claude_s1, compact), (claude_bus, compact)]),
+                cost(&[(claude_s1, compact)]) + claude_bus_cost(compact),
             ),
         ]
     }

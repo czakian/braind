@@ -11,8 +11,8 @@
 # counter line per boundary to $BRAIND_HOME/hooks/counters.jsonl —
 # the escalation data for classifying eligible vs missing-trace
 # compaction loss later (learns after a boundary never count
-# toward that boundary). The actionable capture seam is the Stop
-# sweep (braind-stop-sweep.sh), not compaction.
+# toward that boundary). The actionable capture seam is the Rust Stop
+# sweep (`braind hook stop --harness claude`), not compaction.
 #
 # Bounded fail-open: every step runs under `timeout`, the counter
 # file's OPEN is inside the timed process, and any failure (no jq,

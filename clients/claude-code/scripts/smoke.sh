@@ -257,10 +257,38 @@ else
     fail "hooks/tests/test_lifecycle_hooks.sh (item-8 rare seams, scratch-installed)"
 fi
 
-if bash "$PLUGIN_ROOT/hooks/tests/test_bus_session_start.sh" >/dev/null 2>&1; then
-    ok "hooks/tests/test_bus_session_start.sh (next item-46 bus seam pointer, scratch-installed)"
+# Rust plugin hooks (item #73): hooks/hooks.json wires Rust SessionStart + Stop
+# and the installed binary responds cleanly to startup and empty Stop payloads.
+if python3 - "$PLUGIN_ROOT/hooks/hooks.json" <<'PY'
+import json, sys
+h = json.load(open(sys.argv[1]))["hooks"]
+ss = [x.get("command") for g in h.get("SessionStart", []) for x in g.get("hooks", [])]
+st = [x.get("command") for g in h.get("Stop", []) for x in g.get("hooks", [])]
+assert ss == ["braind hook session-start --harness claude"], ss
+assert st == ["braind hook stop --harness claude"], st
+PY
+then
+    ok "hooks/hooks.json wires Rust SessionStart + Stop"
 else
-    fail "hooks/tests/test_bus_session_start.sh (next item-46 bus seam pointer, scratch-installed)"
+    fail "hooks/hooks.json does not wire Rust SessionStart + Stop"
+fi
+BRAIND_CMD="${BRAIND_BIN:-$(command -v braind 2>/dev/null || echo "$HOME/.local/bin/braind")}"
+if [[ -x "$BRAIND_CMD" ]]; then
+    if printf '{"hook_event_name":"SessionStart","source":"startup"}' \
+        | "$BRAIND_CMD" hook session-start --harness claude 2>/dev/null \
+        | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['hookSpecificOutput']['additionalContext'].strip()" 2>/dev/null; then
+        ok "braind hook session-start --harness claude emits pointer"
+    else
+        fail "braind hook session-start --harness claude failed"
+    fi
+    RUST_STOP_OUT="$(printf '{}' | "$BRAIND_CMD" hook stop --harness claude 2>/dev/null)"
+    if [[ -z "$RUST_STOP_OUT" ]]; then
+        ok "braind hook stop --harness claude empty payload is silent"
+    else
+        fail "braind hook stop --harness claude unexpected stdout: $RUST_STOP_OUT"
+    fi
+else
+    fail "braind binary not found (set BRAIND_BIN or put braind on PATH)"
 fi
 
 # Item-7 draft stanzas (docs/*.draft.md): canonical markers, scratch only.

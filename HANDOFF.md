@@ -7,14 +7,16 @@ The ledgers are the source of truth.
 
 ## Launch Milestone Status (2026-12-07)
 
-**Agy, Codex (SessionStart + Stage-3 Stop), Muse (Stop + shim), and remote
-gRPC bearer-auth + `install.sh --client-only` are ALL COMPLETE, VERIFIED,
-and LIVE on onyx.**
+**ALL FOUR HARNESSES (Agy, Codex, Muse, Claude Code) are now LIVE on Rust
+hooks and `braind shim` over gRPC on onyx, with remote gRPC bearer-auth +
+`install.sh --client-only` landed.**
 
-Only **Claude Code** (`plan/braind-hooks #73` live Step 4, `plan/braind-next
-#58/#59 → #61` 24h soak — blocked on expired Claude OAuth login requiring
-`claude auth login`) and **follow-up tracks** (`plan/braind-next #73` Docker +
-Tailscale containerization, `#49–#50` Muse P6/P7, and later epics
+Only **post-quota live model-turn verification for Claude Code**
+(`plan/braind-hooks #73` Step 4 fresh session to upgrade S1/S2 from
+`installed_unproven` → `installed_proven`; `plan/braind-next #58/#59`
+model-turn G5 + rollback drill → `#61` 24h soak — Claude weekly quota resets
+`2026-12-09 01:00 UTC`) and **follow-up tracks** (`plan/braind-next #73`
+Docker + Tailscale containerization, `#49–#50` Muse P6/P7, and later epics
 `#59`/`#11`/`#12`/`#14`/`#16`) remain.
 
 ### Live State on onyx (verified 2026-12-07)
@@ -54,12 +56,20 @@ Tailscale containerization, `#49–#50` Muse P6/P7, and later epics
     `01M98X0EA2AVGMAZXGAJBJMXQ5`, live check `01M98X583RFKEYWJ68P71YWZNE`).
   - Legacy `clients/muse/hooks/scripts/braind-stop-sweep.sh` deleted in
     commit `0963ee1` (`-8,724` lines); `plan/braind-hooks #77` closed `done`.
-- **Claude (READY — blocked on expired OAuth login)**:
-  - `#73` pre-live scratch rehearsal PASSED 3/3 (zero model calls) and
-    `hooks-enabled.json` (`4b588747…`) is durably parked at
-    `~/.local/share/braind-parked/item72-claude-20261206/`. Live `~/.claude`
-    (`1.0.0`, `f950cfaa…`) and `~/.claude.json` (HTTP `/mcp`) stay untouched
-    until the owner runs `claude auth login` (or `claude setup-token`).
+- **Claude (LIVE on Rust SessionStart + Rust Stop `1.1.0` + `shim`, awaiting post-quota live model-turn check)**:
+  - Plugin `braind@braind` updated `1.0.0 → 1.1.0` (`c7b2abd`, op
+    `hook-ops:hook_ops:01M99HRD8DP8D83C1KJ1TS6NKG`, `installed_plugins.json`
+    `f950cfaa… → f3207209…`, cached `hooks/hooks.json` `4b588747…`, fact
+    `plan/braind-hooks:01M99HSVV34BZBQS45AKRGQY22`), legacy
+    `braind-stop-sweep.sh` & `braind-bus-session-start.sh` deleted per owner
+    direction; registry `claude--user--S1`/`S2` at `installed_unproven` until
+    post-`2026-12-09 01:00 UTC` fresh interactive session check.
+  - `~/.claude.json` `mcpServers.brains` flipped from HTTP+`headersHelper` to
+    `braind shim --harness claude` (T5a backup at
+    `~/.local/share/braind-parked/t5i-claude-20261208`, other servers
+    unchanged `12dcbe16…`, `claude mcp get brains` = `✔ Connected`, live
+    `BRAIND_SMOKE_HOME=~/.braind clients/claude-code/scripts/smoke.sh` 41/0
+    PASS).
 - **Remote gRPC & Client-Only Install (LANDED @ `5fe5fb6`)**:
   - `[grpc] allow_remote = true` permits binding non-loopback / container
     interfaces (`0.0.0.0` or Tailscale IP) and enforces mandatory bearer-token
@@ -74,11 +84,13 @@ Tailscale containerization, `#49–#50` Muse P6/P7, and later epics
   - Follow-up `plan/braind-next #73` tracks packaging the central server as a
     self-contained CUDA Docker container with a dedicated Tailscale sidecar
     address.
-- **`hook-ops` brain (`hook_registry`, 6 rows)**:
+- **`hook-ops` brain (`hook_registry`, 8 rows)**:
   - `agy--user--S2--braind-stop-sweep`: `installed_proven` (`b1ea80fc…`)
   - `codex--user--S1--braind-session-start`: `installed_proven` (`b1ea80fc…`)
   - `codex--user--S2--braind-stop-sweep`: `installed_proven` (`b1ea80fc…`)
   - `muse--user--S2--braind-stop-sweep`: `installed_proven` (`b1ea80fc…`)
+  - `claude--user--S1--braind-session-start`: `installed_unproven` (`b1ea80fc…`, live check pending Dec 9 quota reset)
+  - `claude--user--S2--braind-stop-sweep`: `installed_unproven` (`b1ea80fc…`, live check pending Dec 9 quota reset)
   - `claude--user--S6--braind-dispatch-guard`: `installed_unproven`
   - `muse--user--S6--dispatch-guard`: `absent_proven`
 
@@ -96,14 +108,12 @@ Tailscale containerization, `#49–#50` Muse P6/P7, and later epics
 
 ## Next Steps
 
-1. **Once owner runs `claude auth login`**:
-   - Execute `plan/braind-hooks #73` live enablement (`1.0.0 → 1.1.0` commit
-     copying `~/.local/share/braind-parked/item72-claude-20261206/hooks-enabled.json`
-     `4b588747…`, recorded `plugin-set` in `hook-ops:hook_ops`, fresh tmux
-     session + `-p` & redirected negatives, `hook_registry` updates, delete
-     superseded Claude shell scripts).
-   - Execute `plan/braind-next #58` (`T5h` Claude dry-run) → `#59` (`T5i`
-     Claude LIVE flip) → **24h soak** → close Gate `#61` (`T5k`).
+1. **After Claude weekly quota resets (`2026-12-09 01:00 UTC`)**:
+   - Run `plan/braind-hooks #73` Step 4 fresh interactive Claude session check
+     (+ `-p` & redirected no-`-p` negatives) to promote `claude--user--S1`/`S2`
+     from `installed_unproven` → `installed_proven` and close `#73`.
+   - Run live Claude model-turn G5 smoke + rollback drill (`#58/#59`), then
+     24h soak → close Gate `#61` (`T5k`).
 2. **Centralized Docker + Tailscale server (`plan/braind-next #73`)**:
    - Build self-contained CUDA `Dockerfile` + `docker-compose.yml` with a
      dedicated Tailscale sidecar (`network_mode: service:tailscale`, e.g.

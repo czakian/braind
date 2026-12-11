@@ -18,7 +18,7 @@ import os, shutil, sys
 # alias -> (reviewer, reviewer display name, central-config default)
 ALIASES = {
     "claude-review": ("claude", "Claude", "claude-fable-5-2 at xhigh"),
-    "codex-review": ("codex", "Codex", "gpt-6.2-astra at xhigh"),
+    "codex-review": ("codex", "Codex", "gpt-6.3-astra at high"),
     "gemini-review": ("gemini", "Gemini", "gemini-4-neon at xhigh"),
     "muse-review": ("muse", "Muse (Meta)", "muse-wonder-full-1.0 at xhigh"),
 }

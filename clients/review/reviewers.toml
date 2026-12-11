@@ -12,8 +12,8 @@ state_dir = "~/.local/state/agent-review"
 
 [reviewers.codex]
 harness = "codex"
-model = "gpt-6.2-astra"
-effort = "xhigh"
+model = "gpt-6.3-astra"
+effort = "high"
 efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
 sandbox = "read-only"
 # MCP tools codex may call without an interactive approval (server.tool).

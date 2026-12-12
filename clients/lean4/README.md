@@ -19,6 +19,12 @@ The installer runs each harness’s user-level MCP registration command only for
 * [The example](example/) translates an actual unsigned Rust comparison, regenerates the definitions, compiles them and proves the result iff the natural number order holds. A returned error is different from returning false. For larger crates follow the [Aeneas instructions](https://github.com/AeneasVerif/aeneas#usage), review unsupported constructs and audit opaque calls. [Kani](https://model-checking.github.io/kani/install-guide.html) is a separate optional bounded Rust checker.
 * Use the pinned command line for reviewed proof replay, with exact statements and axiom review. The smoke test checks a known artifact. For untrusted submissions use isolated [challenge comparison](https://lean-lang.org/doc/reference/latest/ValidatingProofs/). Memory limits do not isolate source execution. The Aeneas proof used about 2.5 GiB peak RSS on the test host. Run serially under an OS resource limit with headroom.
 
+## Compare the statement and the proof
+
+Lean 4.36 includes `lake comparator --paranoid`. Prepare a reviewed challenge module and a separate solution module with a pinned toolchain, a manifest and a reviewer-controlled `comparator.json`. Use `lake help comparator` for the format. It compares the named statements, checks permitted axioms and runs the default kernel and five bundled external checks. It needs working Bubblewrap isolation on this Linux host. Keep challenge placeholders out of the solution. The separate `lake check` command checks the default targets. A statement can pass that command while answering a different question.
+
+Record the exact inputs, exported declarations, versions, verifier result and authority that validated it. An intact log alone establishes neither success nor applicability to a particular use. In the shared `lean4` brain search for “Lake comparator” for a worked comparison, a rejected change to the specification, and measured replay costs.
+
 ## Reuse and change impact
 
 [Hierarchy.lean](example/Hierarchy.lean) proves an 850 mA project bound from a panel, an assembly and two uses of one receiver theorem. The system result needs a wiring equation. A separate proof transfers a current budget across a mount edit while a clearance claim fails. The general reuse theorem requires proof that the chosen inputs determine the property on every admissible snapshot. A missing dependency cannot establish that premise.

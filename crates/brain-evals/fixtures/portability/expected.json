@@ -1,0 +1,10 @@
+{
+  "expected_phrases": [
+    "alpha widget ships",
+    "copper meadow cache",
+    "velvet harbor backoff",
+    "bright cedar backups"
+  ],
+  "precision_floor": 0.8,
+  "recall_floor": 0.75
+}

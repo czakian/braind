@@ -12,6 +12,7 @@ pub mod corpus;
 pub mod grpc;
 pub mod hook;
 pub mod install;
+pub mod markdown;
 pub mod marker;
 pub mod mcp;
 pub mod migrate;

@@ -1,0 +1,3 @@
+{"id":"rt1","title":"deploy endpoint note","body":"the deploy endpoint is beta ordinary production","query":"beta ordinary production","marker":"beta ordinary","topic":"ops/deploy"}
+{"id":"rt2","title":"cache ttl note","body":"cache ttl is copper meadow sixty seconds","query":"copper meadow sixty","marker":"copper meadow","topic":"ops/cache"}
+{"id":"rt3","title":"backup window note","body":"backup window is bright cedar dawn daily","query":"bright cedar dawn","marker":"bright cedar","topic":"ops/backup"}

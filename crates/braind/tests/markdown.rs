@@ -1,0 +1,343 @@
+//! M11 adoption surface (`braind markdown export|import|extract`)
+//! wired through the portability fixture cases: round-trip through
+//! the NEW surface (standalone export + daemon import via
+//! learn/relearn), conflict and tombstone refusal naming the ref,
+//! strict/dangling parity, and extraction off-by-default.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use brain_embed::hash_embed::HashEmbedder;
+use brain_store::BraindHome;
+use braind::config::Config;
+use braind::corpus::InProcess;
+use braind::markdown::{export_at, export_files, import_markdown, MarkdownImportOptions};
+use braind::state::AppState;
+use serde_json::{json, Value};
+
+fn state(home: &Path) -> Arc<AppState> {
+    let mut config = Config::default();
+    config.origin.user = Some("tester".into());
+    config.origin.host = Some("testhost".into());
+    let e = Arc::new(HashEmbedder::new(64));
+    AppState::open(BraindHome::new(home), config, e.clone(), e).unwrap()
+}
+
+async fn call(s: &AppState, tool: &str, args: Value) -> Value {
+    braind::tools::dispatch(s, "md", tool, args).await.unwrap()
+}
+
+fn fixture_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../brain-evals/fixtures/portability")
+}
+
+struct Case {
+    title: String,
+    body: String,
+    query: String,
+    marker: String,
+    topic: String,
+}
+
+fn cases() -> Vec<Case> {
+    let text = std::fs::read_to_string(fixture_dir().join("cases.jsonl")).unwrap();
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            Case {
+                title: v["title"].as_str().unwrap().into(),
+                body: v["body"].as_str().unwrap().into(),
+                query: v["query"].as_str().unwrap().into(),
+                marker: v["marker"].as_str().unwrap().into(),
+                topic: v["topic"].as_str().unwrap().into(),
+            }
+        })
+        .collect()
+}
+
+fn excerpt_has(page: &Value, marker: &str) -> bool {
+    page["results"].as_array().is_some_and(|rs| {
+        rs.iter()
+            .any(|e| e["excerpt"].as_str().unwrap_or("").contains(marker))
+    })
+}
+
+#[tokio::test]
+async fn markdown_surface_round_trip_conflict_tombstone_and_standards() {
+    let home = tempfile::tempdir().unwrap();
+    let s = state(home.path());
+    let cases = cases();
+    call(
+        &s,
+        "attach",
+        json!({ "brains": ["porta"], "create": true, "write": "porta",
+                "description": "portability fixture" }),
+    )
+    .await;
+    for c in &cases {
+        call(
+            &s,
+            "learn",
+            json!({ "title": c.title, "kind": "fact", "body": c.body,
+                    "topics": [c.topic] }),
+        )
+        .await;
+    }
+
+    // Export shape through the NEW surface's record conversion (the
+    // standalone on-disk reader is covered separately below: a live
+    // Lance dataset cannot be re-opened in the same process).
+    let name = brain_core::BrainName::parse("porta").unwrap();
+    let brain = s.brain(&name).await.unwrap();
+    let rows = brain.knowledge.scan_records().await.unwrap();
+    let records = braind::markdown::current_records("porta", rows);
+    assert_eq!(records.len(), cases.len());
+    assert!(records.iter().all(|r| r
+        .source_ref
+        .as_deref()
+        .is_some_and(|x| x.starts_with("porta:"))));
+    let subset: Vec<_> = brain_core::filter_subset_window(&records, Some("ops/cache"), None)
+        .into_iter()
+        .cloned()
+        .collect();
+    assert_eq!(subset.len(), 1);
+    assert_eq!(subset[0].title, "cache ttl note");
+    let files = export_files(&records);
+    let texts: Vec<(String, String)> = files.iter().map(|(f, t)| (f.clone(), t.clone())).collect();
+
+    // NEW surface: import into a fresh brain through learn.
+    let mut caller = InProcess {
+        state: &s,
+        session: "md".into(),
+    };
+    let reports = import_markdown(
+        &mut caller,
+        &texts,
+        &MarkdownImportOptions {
+            brain: "portb".into(),
+            create: true,
+            description: Some("portability fresh".into()),
+            strict: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        reports.iter().all(|r| r.outcome == "learned"),
+        "{reports:?}"
+    );
+    // A rerun into the same fresh brain is Unchanged (hash-planned
+    // against the duplicate-title holder), never a duplicate learn.
+    let rerun = import_markdown(
+        &mut caller,
+        &texts,
+        &MarkdownImportOptions {
+            brain: "portb".into(),
+            create: false,
+            description: None,
+            strict: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(rerun.iter().all(|r| r.outcome == "unchanged"), "{rerun:?}");
+    for c in &cases {
+        let page = call(
+            &s,
+            "think",
+            json!({ "query": c.query, "n": 5, "brains": ["portb"] }),
+        )
+        .await;
+        assert!(excerpt_has(&page, &c.marker), "{}: {page}", c.title);
+    }
+
+    // Edit one file in serialized text -> import into source updates
+    // exactly that record (rev 2); the others stay at rev 1.
+    let edited_text = texts[0].1.replace(
+        "backup window is bright cedar dawn daily",
+        "the edited record body is gamma revised entirely",
+    );
+    assert!(edited_text.contains("gamma revised"), "edit must apply");
+    let edited_ref = records[0].source_ref.clone().unwrap();
+    let upd = import_markdown(
+        &mut caller,
+        &[("edited.md".into(), edited_text.clone())],
+        &MarkdownImportOptions {
+            brain: "porta".into(),
+            create: false,
+            description: None,
+            strict: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(upd[0].outcome, "updated");
+    let chain = call(&s, "think", json!({ "ref": edited_ref, "view": "chain" })).await;
+    assert_eq!(chain["versions"].as_array().unwrap().len(), 2);
+    // The stale original now conflicts, naming the ref, and writes
+    // nothing. (Re-importing the edited file also refuses: its
+    // recorded hash predates the update it caused — the core's
+    // loud-refusal contract, never last-write-wins.)
+    let err = import_markdown(
+        &mut caller,
+        &[("stale.md".into(), texts[0].1.clone())],
+        &MarkdownImportOptions {
+            brain: "porta".into(),
+            create: false,
+            description: None,
+            strict: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains(&edited_ref), "{err}");
+    assert!(err.contains("conflict"), "{err}");
+    let chain = call(&s, "think", json!({ "ref": edited_ref, "view": "chain" })).await;
+    assert_eq!(chain["versions"].as_array().unwrap().len(), 2);
+
+    // Tombstone: forget, then re-import into the same brain refuses.
+    call(
+        &s,
+        "forget",
+        json!({ "ref": edited_ref, "reason": "markdown tombstone probe" }),
+    )
+    .await;
+    let err = import_markdown(
+        &mut caller,
+        &[("stale.md".into(), texts[0].1.clone())],
+        &MarkdownImportOptions {
+            brain: "porta".into(),
+            create: false,
+            description: None,
+            strict: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains(&edited_ref), "{err}");
+
+    // Standards parity through the NEW surface: strict refuses an
+    // unevidenced fact; dangling record evidence re-resolution fails
+    // at the daemon — pointer-like body text forges nothing.
+    let strict_md = "---\ntitle: \"strict import probe\"\nkind: \"fact\"\n---\nstrict probe body\n";
+    let err = import_markdown(
+        &mut caller,
+        &[("strict.md".into(), strict_md.into())],
+        &MarkdownImportOptions {
+            brain: "portb".into(),
+            create: false,
+            description: None,
+            strict: true,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("strict.md"), "{err}");
+    let dangling_md = "---\ntitle: \"dangling citation probe\"\nkind: \"fact\"\nevidence: [{\"type\":\"record\",\"ref\":\"portb:01ARZ3NDEKTSV4RRFFQ69G5FAV\"}]\n---\nsee portb:01ARZ3NDEKTSV4RRFFQ69G5FAV for proof\n";
+    let err = import_markdown(
+        &mut caller,
+        &[("dangling.md".into(), dangling_md.into())],
+        &MarkdownImportOptions {
+            brain: "portb".into(),
+            create: false,
+            description: None,
+            strict: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("dangling.md"), "{err}");
+}
+
+/// The standalone on-disk exporter (`braind markdown export`):
+/// reads a stopped brain's partition directly, subsets included.
+#[tokio::test]
+async fn markdown_export_at_reads_a_stopped_brain() {
+    let home = tempfile::tempdir().unwrap();
+    let cases = cases();
+    {
+        let s = state(home.path());
+        call(
+            &s,
+            "attach",
+            json!({ "brains": ["porta"], "create": true, "write": "porta",
+                    "description": "portability fixture" }),
+        )
+        .await;
+        for c in &cases {
+            call(
+                &s,
+                "learn",
+                json!({ "title": c.title, "kind": "fact", "body": c.body,
+                        "topics": [c.topic] }),
+            )
+            .await;
+        }
+    } // state dropped: the brain is stopped, as for reembed/index.
+    let bh = BraindHome::new(home.path());
+    let name = brain_core::BrainName::parse("porta").unwrap();
+    let all = export_at(&bh, &name, None, None).await.unwrap();
+    assert_eq!(all.len(), cases.len());
+    let subset = export_at(&bh, &name, Some("ops/cache"), None)
+        .await
+        .unwrap();
+    assert_eq!(subset.len(), 1);
+    assert_eq!(subset[0].title, "cache ttl note");
+    let missing = export_at(
+        &bh,
+        &brain_core::BrainName::parse("nope").unwrap(),
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(missing.contains("nope"), "{missing}");
+}
+
+#[tokio::test]
+async fn markdown_extract_cli_is_off_by_default_and_proposes_only() {
+    let doc = "# Release notes\n- alpha widget ships on tuesdays\n- beta widget uses copper meadow cache\n";
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.txt");
+    std::fs::write(&file, doc).unwrap();
+    let bin = env!("CARGO_BIN_EXE_braind");
+    let run = |args: &[&str]| {
+        std::process::Command::new(bin)
+            .args(args)
+            .env("BRAIND_HOME", dir.path())
+            .output()
+            .unwrap()
+    };
+    // Off by default: loud refusal, not an empty success.
+    let off = run(&["markdown", "extract", file.to_str().unwrap()]);
+    assert!(!off.status.success(), "{off:?}");
+    assert!(
+        String::from_utf8_lossy(&off.stderr).contains("disabled"),
+        "{off:?}"
+    );
+    // An unavailable named model also refuses loudly.
+    let unavail = run(&[
+        "markdown",
+        "extract",
+        file.to_str().unwrap(),
+        "--enable",
+        "--model",
+        "some-llm",
+    ]);
+    assert!(!unavail.status.success(), "{unavail:?}");
+    assert!(
+        String::from_utf8_lossy(&unavail.stderr).contains("unavailable"),
+        "{unavail:?}"
+    );
+    // Enabled heuristic: candidates in learn shape, nothing persisted.
+    let on = run(&["markdown", "extract", file.to_str().unwrap(), "--enable"]);
+    assert!(on.status.success(), "{on:?}");
+    let v: Value = serde_json::from_slice(&on.stdout).unwrap();
+    assert_eq!(v["persisted"], 0);
+    let cands = v["candidates"].as_array().unwrap();
+    assert_eq!(cands.len(), 2);
+    assert!(cands
+        .iter()
+        .all(|c| c["needs_evidence"] == true && c["model"] == "local-heuristic"));
+}

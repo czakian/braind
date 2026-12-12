@@ -1,0 +1,10 @@
+# Release notes
+Some introductory prose that is not a fact bullet at all.
+- alpha widget ships on tuesdays from the staging ring
+- beta widget uses copper meadow cache for sessions
+- gamma widget retries with velvet harbor backoff
+- delta widget stores bright cedar backups nightly
+- remember to water the office plants
+```
+- this fenced line is code, not a fact
+```

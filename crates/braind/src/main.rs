@@ -23,11 +23,23 @@ USAGE:
   braind migrate --from <v0-home> [--only <v0-name>]... [--rename <v0>=<v1>]...
                  [--pin <v1-name>]... [--dry-run]
                                       import v0 brains (daemon stopped; --dry-run plans only)
-  braind reembed (<brain>... | --all) rebuild partitions under the host model (daemon stopped)
+  braind reembed (<brain>... | --all) [--dry-run] rebuild partitions under the host model (daemon stopped; --dry-run counts only)
+  braind index (<brain>... | --all) [--rebuild]  build/refresh the IVF vector index (daemon stopped; BRAIND_ANN=on uses it)
   braind corpus import <path>... --brain <name> [--create] [--description <text>] [--update]
                        [--transport auto|grpc|http] [--remote <url>]
                                       import seed markdown through the running daemon
                                       (auto uses gRPC in --features grpc builds; http selectable)
+  braind markdown export --brain <name> [--topic <prefix>] [--since <rfc3339>] --out <dir>
+                                      export a brain (or topic/window subset) to Markdown
+                                      files (standalone read; no daemon needed)
+  braind markdown import <path>... --brain <name> [--create] [--description <text>] [--strict]
+                       [--transport auto|grpc|http] [--remote <url>]
+                                      import exported Markdown through the running daemon's
+                                      learn/relearn path; changed-since-export and tombstone
+                                      conflicts refuse loudly naming the ref
+  braind markdown extract <path> [--enable] [--model <name>] [--revision <rev>]
+                                      propose learn-shaped candidates from a document
+                                      (off by default, local heuristic only; persists nothing)
   braind connect                      a stdio MCP server relayed to the running daemon, for
                                       clients without a headersHelper (codex, agy)
   braind shim [--remote <url>] [--harness <name>] [--model <name>] [--harness-session <id>]
@@ -233,7 +245,9 @@ async fn main() {
         }
         "migrate" => migrate(home, args).await,
         "reembed" => reembed(home, args).await,
+        "index" => index(home, args).await,
         "corpus" => corpus(home, args).await,
+        "markdown" => markdown(home, args).await,
         "connect" => {
             args.positional();
             connect(home).await
@@ -404,11 +418,43 @@ async fn migrate(home: PathBuf, mut args: Args) {
 }
 
 async fn reembed(home: PathBuf, mut args: Args) {
+    let dry_run = args.flag("--dry-run");
     let all = args.flag("--all");
     let names = args.positional();
     // Exactly one of: brain names, or --all.
     if all != names.is_empty() {
         die(format!("reembed takes brain names or --all\n\n{USAGE}"));
+    }
+    // A dry run only reads: no daemon lock, no model load, no AppState.
+    if dry_run {
+        let bh = BraindHome::new(&home);
+        let targets: Vec<BrainName> = if all {
+            let catalog = brain_store::Catalog::open(&bh.catalog_path())
+                .unwrap_or_else(|e| die(e.to_string()));
+            catalog
+                .list()
+                .unwrap_or_else(|e| die(e.to_string()))
+                .into_iter()
+                .map(|b| b.name)
+                .collect()
+        } else {
+            names
+                .iter()
+                .map(|n| BrainName::parse(n).unwrap_or_else(|e| die(e)))
+                .collect()
+        };
+        let mut reports = Vec::new();
+        for name in &targets {
+            match braind::reembed::reembed_dry_run_at(&bh, name).await {
+                Ok(r) => reports.push(r),
+                Err(e) => {
+                    print_json(&reports);
+                    die(e)
+                }
+            }
+        }
+        print_json(&reports);
+        return;
     }
     let _lock = lock(&home);
     let config = load_config(&home);
@@ -431,7 +477,47 @@ async fn reembed(home: PathBuf, mut args: Args) {
     };
     let mut reports = Vec::new();
     for name in &targets {
-        match braind::reembed::reembed(&state, name).await {
+        let run = braind::reembed::reembed(&state, name).await;
+        match run {
+            Ok(r) => reports.push(r),
+            Err(e) => {
+                print_json(&reports);
+                die(e)
+            }
+        }
+    }
+    print_json(&reports);
+}
+
+/// M8: build/refresh the IVF index over stored dense vectors
+/// (daemon stopped; no models loaded — vectors already exist).
+async fn index(home: PathBuf, mut args: Args) {
+    let rebuild = args.flag("--rebuild");
+    let all = args.flag("--all");
+    let names = args.positional();
+    if all != names.is_empty() {
+        die(format!("index takes brain names or --all\n\n{USAGE}"));
+    }
+    let _lock = lock(&home);
+    let bh = BraindHome::new(&home);
+    let targets: Vec<brain_core::BrainName> = if all {
+        let catalog =
+            brain_store::Catalog::open(&bh.catalog_path()).unwrap_or_else(|e| die(e.to_string()));
+        catalog
+            .list()
+            .unwrap_or_else(|e| die(e.to_string()))
+            .into_iter()
+            .map(|b| b.name)
+            .collect()
+    } else {
+        names
+            .iter()
+            .map(|n| brain_core::BrainName::parse(n).unwrap_or_else(|e| die(e)))
+            .collect()
+    };
+    let mut reports = Vec::new();
+    for name in &targets {
+        match braind::reembed::index_at(&bh, name, rebuild).await {
             Ok(r) => reports.push(r),
             Err(e) => {
                 print_json(&reports);
@@ -605,5 +691,145 @@ async fn corpus(home: PathBuf, mut args: Args) {
     match result {
         Ok(r) => print_json(&r),
         Err(e) => die(e),
+    }
+}
+
+async fn markdown(home: PathBuf, mut args: Args) {
+    let sub = args.rest.first().cloned();
+    match sub.as_deref() {
+        Some("export" | "import" | "extract") => args.rest.remove(0),
+        _ => die(format!(
+            "markdown takes the export, import, or extract subcommand\n\n{USAGE}"
+        )),
+    };
+    match sub.as_deref().unwrap() {
+        "export" => {
+            let brain = args
+                .value("--brain")
+                .unwrap_or_else(|| die("markdown export needs --brain <name>"));
+            let topic = args.value("--topic");
+            let since = args.value("--since");
+            let out = args
+                .value("--out")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| die("markdown export needs --out <dir>"));
+            let extra = args.positional();
+            if !extra.is_empty() {
+                die(format!("unexpected arguments {extra:?}"));
+            }
+            let name = BrainName::parse(&brain).unwrap_or_else(|e| die(e));
+            let records = braind::markdown::export_at(
+                &BraindHome::new(&home),
+                &name,
+                topic.as_deref(),
+                since.as_deref(),
+            )
+            .await
+            .unwrap_or_else(|e| die(e));
+            std::fs::create_dir_all(&out)
+                .unwrap_or_else(|e| die(format!("{}: {e}", out.display())));
+            let files = braind::markdown::export_files(&records);
+            let mut written = Vec::new();
+            for (file, text) in &files {
+                std::fs::write(out.join(file), text)
+                    .unwrap_or_else(|e| die(format!("{file}: {e}")));
+                written.push(file.clone());
+            }
+            print_json(&serde_json::json!({
+                "brain": brain, "exported": written.len(), "files": written,
+            }));
+        }
+        "import" => {
+            let brain = args
+                .value("--brain")
+                .unwrap_or_else(|| die("markdown import needs --brain <name>"));
+            let create = args.flag("--create");
+            let strict = args.flag("--strict");
+            let description = args.value("--description");
+            let _remote = args.value("--remote");
+            let transport_arg = args
+                .value("--transport")
+                .or_else(|| std::env::var("BRAIND_CORPUS_TRANSPORT").ok());
+            let requested = match transport_arg.as_deref() {
+                Some(raw) => braind::corpus::CorpusTransport::parse(raw).unwrap_or_else(|e| die(e)),
+                None => braind::corpus::CorpusTransport::Auto,
+            };
+            let paths: Vec<PathBuf> = args.positional().into_iter().map(PathBuf::from).collect();
+            if paths.is_empty() {
+                die("markdown import needs at least one file or directory");
+            }
+            let files = braind::markdown::collect_markdown(&paths).unwrap_or_else(|e| die(e));
+            let texts: Vec<(String, String)> = files
+                .iter()
+                .map(|f| {
+                    (
+                        f.to_string_lossy().to_string(),
+                        std::fs::read_to_string(f)
+                            .unwrap_or_else(|e| die(format!("{}: {e}", f.display()))),
+                    )
+                })
+                .collect();
+            let config = load_config(&home);
+            let resolved = requested
+                .resolve(&config, cfg!(feature = "grpc"))
+                .unwrap_or_else(|e| die(e));
+            let opts = braind::markdown::MarkdownImportOptions {
+                brain,
+                create,
+                description,
+                strict,
+            };
+            let result = match resolved {
+                braind::corpus::ResolvedTransport::Grpc => {
+                    #[cfg(feature = "grpc")]
+                    {
+                        let mut client = braind::corpus::GrpcCaller::for_home(
+                            &home,
+                            &config,
+                            _remote.as_deref(),
+                        )
+                        .unwrap_or_else(|e| die(e));
+                        braind::markdown::import_markdown(&mut client, &texts, &opts).await
+                    }
+                    #[cfg(not(feature = "grpc"))]
+                    {
+                        unreachable!("resolve() rejects gRPC without the grpc feature")
+                    }
+                }
+                braind::corpus::ResolvedTransport::Http => {
+                    let mut client = braind::client::McpClient::for_home(&home, &config)
+                        .unwrap_or_else(|e| die(e));
+                    client.initialize().await.unwrap_or_else(|e| die(e));
+                    braind::markdown::import_markdown(&mut client, &texts, &opts).await
+                }
+            };
+            match result {
+                Ok(r) => print_json(&r),
+                Err(e) => die(e),
+            }
+        }
+        _ => {
+            // extract: purely local; persists nothing.
+            let enable = args.flag("--enable");
+            let model = args
+                .value("--model")
+                .unwrap_or_else(|| "local-heuristic".to_string());
+            let revision = args.value("--revision").unwrap_or_else(|| "v1".to_string());
+            let paths = args.positional();
+            if paths.len() != 1 {
+                die("markdown extract needs exactly one document file");
+            }
+            let doc =
+                braind::markdown::read_document(Path::new(&paths[0])).unwrap_or_else(|e| die(e));
+            let cfg = braind::markdown::extraction_config(enable, &model, &revision);
+            match brain_core::extract_candidates(&doc, &cfg) {
+                Ok(cands) => print_json(&serde_json::json!({
+                    "candidates": cands,
+                    "persisted": 0,
+                    "note": "proposals only — persist with an explicit learn per candidate",
+                })),
+                Err(e) => die(e.to_string()),
+            }
+        }
     }
 }

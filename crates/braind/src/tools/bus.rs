@@ -70,6 +70,8 @@ enum BusOp {
     Pin,
     /// N3 wake diagnostics: adapter outcomes for this session (never ack evidence).
     WakeDiag,
+    /// Subscribe/join: replace subscriptions (incl. `group:<name>=<filter>`) and join groups.
+    Subscribe,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -157,6 +159,15 @@ struct BusArgs {
     #[serde(default)]
     /// delegate: item_type (default delegation).
     item_type: Option<String>,
+    #[serde(default)]
+    /// ack: settlement target (`group:<name>`); absent = legacy ack.
+    target: Option<String>,
+    #[serde(default)]
+    /// ack: assignment generation for a group delivery.
+    generation: Option<u64>,
+    #[serde(default)]
+    /// subscribe: subscription set (brain/prefix or `group:<name>=<filter>`).
+    subscriptions: Vec<String>,
 }
 
 fn bus_err(e: BusError) -> ToolError {
@@ -168,7 +179,7 @@ fn need<T>(v: Option<T>, what: &str) -> Result<T> {
 }
 
 fn item_json(item: &InboxItem) -> Value {
-    json!({
+    let mut v = json!({
         "ref": item.follow_ref,
         "event_id": item.event_id,
         "class": item.class.as_str(),
@@ -178,7 +189,12 @@ fn item_json(item: &InboxItem) -> Value {
         "preview_truncated": item.preview.truncated(),
         "state": item.state.as_str(),
         "at": item.at,
-    })
+    });
+    if let Some(t) = &item.settlement_target {
+        v["settlement_target"] = json!(t);
+        v["generation"] = json!(item.generation);
+    }
+    v
 }
 
 fn digest_json(digest: &InboxDigest) -> Value {
@@ -243,10 +259,38 @@ pub async fn bus(state: &AppState, session_id: &str, args: Value) -> Result<Valu
             if a.event_ids.is_empty() {
                 return Err(refuse("bus ack requires event_ids"));
             }
-            EventSource::ack(state, session_id, &a.event_ids)
-                .await
-                .map_err(bus_err)?;
+            if a.target.is_some() || a.generation.is_some() {
+                state
+                    .ack_targeted(
+                        session_id,
+                        crate::bus::TargetedAck {
+                            event_ids: a.event_ids.clone(),
+                            target: a.target.clone(),
+                            generation: a.generation,
+                        },
+                    )
+                    .await
+                    .map_err(bus_err)?;
+            } else {
+                EventSource::ack(state, session_id, &a.event_ids)
+                    .await
+                    .map_err(bus_err)?;
+            }
             Ok(json!({ "acked": a.event_ids }))
+        }
+        BusOp::Subscribe => {
+            state
+                .set_subscriptions(session_id, a.subscriptions.clone())
+                .map_err(|e| refuse(e.to_string()))?;
+            let groups = state.ensure_group_membership(session_id).map_err(bus_err)?;
+            let names: Vec<String> = groups
+                .iter()
+                .filter_map(|s| match &s.mode {
+                    brain_store::DeliveryMode::Group(n) => Some(n.clone()),
+                    _ => None,
+                })
+                .collect();
+            Ok(json!({ "subscriptions": a.subscriptions, "groups": names }))
         }
         BusOp::ReadAck => {
             if a.event_ids.is_empty() {

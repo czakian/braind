@@ -1415,6 +1415,16 @@
             "null"
           ]
         },
+        "generation": {
+          "default": null,
+          "description": "ack: assignment generation for a group delivery.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "item_id": {
           "default": null,
           "description": "publish: ledger item id joined.",
@@ -1497,6 +1507,11 @@
               "const": "wake_diag",
               "description": "N3 wake diagnostics: adapter outcomes for this session (never ack evidence).",
               "type": "string"
+            },
+            {
+              "const": "subscribe",
+              "description": "Subscribe/join: replace subscriptions (incl. `group:<name>=<filter>`) and join groups.",
+              "type": "string"
             }
           ]
         },
@@ -1524,6 +1539,14 @@
             "null"
           ]
         },
+        "subscriptions": {
+          "default": [],
+          "description": "subscribe: subscription set (brain/prefix or `group:<name>=<filter>`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "tags": {
           "default": [],
           "description": "publish: subscription tags.",
@@ -1531,6 +1554,14 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "target": {
+          "default": null,
+          "description": "ack: settlement target (`group:<name>`); absent = legacy ack.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "title": {
           "default": null,

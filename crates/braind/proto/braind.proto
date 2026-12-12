@@ -118,6 +118,10 @@ message RegisterFrame {
 // and hook injection NEVER ack (streaming contract, final).
 message AckFrame {
   repeated string event_ids = 1;
+  // N1 group wiring (additive): settlement target (`group:<name>`)
+  // and assignment generation; absent = legacy event_ids-only ack.
+  string settlement_target = 2;
+  uint64 assignment_generation = 3;
 }
 
 // Explicit read (blocker/delegation): a distinct state that does

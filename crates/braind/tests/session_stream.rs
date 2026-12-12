@@ -147,6 +147,8 @@ fn ack(ids: &[&str]) -> ClientFrame {
     ClientFrame {
         frame: Some(client_frame::Frame::Ack(AckFrame {
             event_ids: ids.iter().map(|s| s.to_string()).collect(),
+            settlement_target: String::new(),
+            assignment_generation: 0,
         })),
     }
 }

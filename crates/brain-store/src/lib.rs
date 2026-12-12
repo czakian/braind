@@ -24,9 +24,9 @@ pub use bus::{
     recover_group_settlement, resolve_ack_target, retention_overrun, AckState, ArchiveGap, Bus,
     BusCaps, BusCloseout, BusPin, Cursor, DeliveryIdentity, DeliveryMode, Durability, Event,
     EventClass, GroupAssignment, GroupJoin, GroupRecovery, GroupRegistry, GroupScope,
-    GroupSettlement, NewEvent, OutboxEmit, OutboxRow, PendingGroupSettlement, RetentionOverrun,
-    SentIds, SettlementTarget, SkipSlots, SourcedEvent, SubscriptionSpec, ValidatedAck,
-    EVENT_BODY_MAX, EVENT_CLASSES, OUTBOX_DATA_MARKER,
+    GroupSettlement, GroupSnapshot, NewEvent, OutboxEmit, OutboxRow, PendingGroupSettlement,
+    RetentionOverrun, SentIds, SettlementTarget, SkipSlots, SourcedEvent, SubscriptionSpec,
+    ValidatedAck, EVENT_BODY_MAX, EVENT_CLASSES, OUTBOX_DATA_MARKER,
 };
 pub use catalog::{BrainEntry, Catalog, ScanReport};
 pub use collections::{
@@ -44,9 +44,9 @@ pub use partition::{
     VersionMeta,
 };
 pub use registry::{
-    AgentRow, AttachmentState, PresenceEvent, PruneReport, Receipt, ReceiptClaim, ReceiptStatus,
-    RegisterAgent, Registration, Registry, RestoredSession, RoleBinding, RoleState, SessionState,
-    ROLE_DEFAULT_LEASE, TOMBSTONE_RETENTION,
+    AgentRow, AttachmentState, GroupCheckpointRow, PresenceEvent, PruneReport, Receipt,
+    ReceiptClaim, ReceiptStatus, RegisterAgent, Registration, Registry, RestoredSession,
+    RoleBinding, RoleState, SessionState, ROLE_DEFAULT_LEASE, TOMBSTONE_RETENTION,
 };
 
 pub use brain_core::{BrainName, HostOrigin, NameSpec, Pointer};

@@ -301,6 +301,12 @@ fn store_status(context: &str) -> impl Fn(StoreError) -> Status + '_ {
 
 fn validate_prefixes(prefixes: &[String]) -> Result<(), Status> {
     for p in prefixes {
+        if p.starts_with("group:") {
+            crate::bus::parse_group_specs(std::slice::from_ref(p)).map_err(|e| {
+                Status::invalid_argument(format!("invalid subscription {p:?}: {e}"))
+            })?;
+            continue;
+        }
         NameSpec::parse(p)
             .map_err(|e| Status::invalid_argument(format!("invalid subscription {p:?}: {e}")))?;
     }
@@ -709,7 +715,25 @@ async fn handle_client_frame(
         // foreign, never-sent) answers in-stream and the stream
         // stays open with every position unmoved.
         client_frame::Frame::Ack(ack) => {
-            if let Err(e) = app.ack(session_id, &ack.event_ids).await {
+            let targeted = crate::bus::TargetedAck {
+                event_ids: ack.event_ids.clone(),
+                target: if ack.settlement_target.is_empty() {
+                    None
+                } else {
+                    Some(ack.settlement_target.clone())
+                },
+                generation: if ack.assignment_generation == 0 {
+                    None
+                } else {
+                    Some(ack.assignment_generation)
+                },
+            };
+            let ack_result = if targeted.target.is_some() || targeted.generation.is_some() {
+                app.ack_targeted(session_id, targeted).await.map(|_| ())
+            } else {
+                app.ack(session_id, &ack.event_ids).await.map(|_| ())
+            };
+            if let Err(e) = ack_result {
                 queue.push_frame(error_frame(
                     WireFrameErrorCode::AckRefused,
                     &e,

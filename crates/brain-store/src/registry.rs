@@ -33,7 +33,7 @@ use crate::error::{Result, StoreError};
 /// (the caller's explicit-resync signal).
 pub const TOMBSTONE_RETENTION: Duration = Duration::from_secs(90 * 24 * 3600);
 
-pub const REGISTRY_SCHEMA_VERSION: i32 = 3;
+pub const REGISTRY_SCHEMA_VERSION: i32 = 4;
 /// Default role lease when claimed via registration (matches session TTL default).
 pub const ROLE_DEFAULT_LEASE: Duration = Duration::from_secs(24 * 3600);
 /// `application_id` ownership magic, "BNDR" big-endian ASCII — checked
@@ -127,6 +127,27 @@ CREATE TABLE role_state (
   updated_at         TEXT NOT NULL
 );
 "#;
+
+/// v4 (N1 group wiring): durable group checkpoint state.
+const GROUPS_DDL: &str = r#"
+CREATE TABLE group_state (
+  name             TEXT PRIMARY KEY,
+  scope_json       TEXT NOT NULL,
+  checkpoint_blob  BLOB,
+  next_generation  INTEGER NOT NULL DEFAULT 0,
+  updated_at       TEXT NOT NULL
+);
+"#;
+
+/// One durable `group_state` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupCheckpointRow {
+    pub name: String,
+    pub scope_json: String,
+    pub checkpoint_blob: Option<Vec<u8>>,
+    pub next_generation: u64,
+    pub updated_at: DateTime<Utc>,
+}
 
 /// What a registering agent says about itself. Every label is
 /// self-described provenance, stored verbatim.
@@ -417,6 +438,12 @@ fn ensure_registry(conn: &mut Connection, path: &str) -> Result<()> {
             supported: REGISTRY_SCHEMA_VERSION,
         });
     }
+    if found == 3 {
+        if app != REGISTRY_APP_ID {
+            return Err(StoreError::NotAPartition(path.to_string()));
+        }
+        return migrate_registry_v3(conn, path);
+    }
     if found == 2 {
         if app != REGISTRY_APP_ID {
             return Err(StoreError::NotAPartition(path.to_string()));
@@ -455,14 +482,14 @@ fn ensure_registry(conn: &mut Connection, path: &str) -> Result<()> {
     }
     if found == 2 && app == REGISTRY_APP_ID {
         tx.execute_batch(&format!(
-            "{ROLES_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+            "{ROLES_DDL}{GROUPS_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
         ))?;
         tx.commit()?;
         return apply_pragmas(conn);
     }
     if found == 1 && app == REGISTRY_APP_ID {
         tx.execute_batch(&format!(
-            "{RECEIPTS_DDL}{ROLES_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+            "{RECEIPTS_DDL}{ROLES_DDL}{GROUPS_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
         ))?;
         tx.commit()?;
         return apply_pragmas(conn);
@@ -471,7 +498,7 @@ fn ensure_registry(conn: &mut Connection, path: &str) -> Result<()> {
         return Err(StoreError::NotAPartition(path.to_string()));
     }
     tx.execute_batch(&format!(
-        "{REGISTRY_DDL}{RECEIPTS_DDL}{ROLES_DDL}\nPRAGMA application_id = {REGISTRY_APP_ID};\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+        "{REGISTRY_DDL}{RECEIPTS_DDL}{ROLES_DDL}{GROUPS_DDL}\nPRAGMA application_id = {REGISTRY_APP_ID};\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
     ))?;
     tx.commit()?;
     apply_pragmas(conn)
@@ -492,7 +519,24 @@ fn migrate_registry_v1(conn: &mut Connection, path: &str) -> Result<()> {
         return Err(StoreError::NotAPartition(path.to_string()));
     }
     tx.execute_batch(&format!(
-        "{RECEIPTS_DDL}{ROLES_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+        "{RECEIPTS_DDL}{ROLES_DDL}{GROUPS_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+    ))?;
+    tx.commit()?;
+    apply_pragmas(conn)
+}
+
+fn migrate_registry_v3(conn: &mut Connection, path: &str) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (found, app, _) = registry_markers(&tx)?;
+    if found == REGISTRY_SCHEMA_VERSION && app == REGISTRY_APP_ID {
+        tx.rollback()?;
+        return apply_pragmas(conn);
+    }
+    if found != 3 || app != REGISTRY_APP_ID {
+        return Err(StoreError::NotAPartition(path.to_string()));
+    }
+    tx.execute_batch(&format!(
+        "{GROUPS_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
     ))?;
     tx.commit()?;
     apply_pragmas(conn)
@@ -509,7 +553,7 @@ fn migrate_registry_v2(conn: &mut Connection, path: &str) -> Result<()> {
         return Err(StoreError::NotAPartition(path.to_string()));
     }
     tx.execute_batch(&format!(
-        "{ROLES_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+        "{ROLES_DDL}{GROUPS_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
     ))?;
     tx.commit()?;
     apply_pragmas(conn)
@@ -1367,6 +1411,78 @@ impl Registry {
                 updated_at: parse_ts(&at)?,
             })),
         }
+    }
+
+    pub fn group_state(&self, name: &str) -> Result<Option<GroupCheckpointRow>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row("SELECT scope_json,checkpoint_blob,next_generation,updated_at FROM group_state WHERE name=?1", params![name], |r| Ok((r.get::<_,String>(0)?, r.get::<_,Option<Vec<u8>>>(1)?, r.get::<_,i64>(2)?, r.get::<_,String>(3)?))).optional()?;
+        match row {
+            None => Ok(None),
+            Some((s, b, g, at)) => Ok(Some(GroupCheckpointRow {
+                name: name.into(),
+                scope_json: s,
+                checkpoint_blob: b,
+                next_generation: g.max(0) as u64,
+                updated_at: parse_ts(&at)?,
+            })),
+        }
+    }
+    pub fn list_group_states(&self) -> Result<Vec<GroupCheckpointRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT name,scope_json,checkpoint_blob,next_generation,updated_at FROM group_state ORDER BY name")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        for (n, s, b, g, at) in rows {
+            out.push(GroupCheckpointRow {
+                name: n,
+                scope_json: s,
+                checkpoint_blob: b,
+                next_generation: g.max(0) as u64,
+                updated_at: parse_ts(&at)?,
+            });
+        }
+        Ok(out)
+    }
+    /// CAS publish: succeeds only when stored blob equals `expected` (None = row absent or blob NULL).
+    pub fn publish_group_checkpoint(
+        &self,
+        name: &str,
+        scope_json: &str,
+        expected: Option<&[u8]>,
+        new_blob: &[u8],
+        next_generation: u64,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cur: Option<Option<Vec<u8>>> = tx
+            .query_row(
+                "SELECT checkpoint_blob FROM group_state WHERE name=?1",
+                params![name],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()?;
+        let matches = match (&cur, expected) {
+            (None, None) => true,
+            (Some(b), e) => b.as_deref() == e,
+            _ => false,
+        };
+        if !matches {
+            return Ok(false);
+        }
+        tx.execute("INSERT INTO group_state (name,scope_json,checkpoint_blob,next_generation,updated_at) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(name) DO UPDATE SET scope_json=excluded.scope_json, checkpoint_blob=excluded.checkpoint_blob, next_generation=excluded.next_generation, updated_at=excluded.updated_at", params![name,scope_json,new_blob,next_generation as i64,fmt_ts(now)])?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Presence events older than `now - presence_ttl` are deleted;
@@ -2780,7 +2896,7 @@ CREATE INDEX idx_presence_agent ON presence_events(agent_id, id);
         let v: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, REGISTRY_SCHEMA_VERSION);
     }
 
     #[test]

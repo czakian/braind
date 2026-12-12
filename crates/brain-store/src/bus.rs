@@ -1971,9 +1971,19 @@ impl GroupRegistry {
                 found: identity.generation,
             });
         }
-        // The existing contiguous cursor rule decides advancement;
-        // a gap refuses whole and the assignment stays outstanding.
-        let next = g.checkpoint.advance(std::slice::from_ref(ev))?;
+        // The contiguous cursor rule decides advancement, with the
+        // seqs between the group checkpoint and this delivery that
+        // were never group-delivered to THIS group (presence,
+        // broadcast-only, other groups' work) crossed as skip slots:
+        // this group's checkpoint tracks its own deliveries only.
+        let mut skip = SkipSlots::new();
+        let from = g.checkpoint.position(&ev.source);
+        if ev.event.seq > from + 1 {
+            skip.insert(ev.source.clone(), (from + 1..ev.event.seq).collect());
+        }
+        let next = g
+            .checkpoint
+            .advance_skipping(std::slice::from_ref(ev), &skip)?;
         g.checkpoint = next.clone();
         g.outstanding = None;
         g.last_settled = Some(identity.clone());
@@ -1983,6 +1993,54 @@ impl GroupRegistry {
             identity: identity.clone(),
             idempotent_replay: false,
         })
+    }
+}
+
+/// Durable snapshot of one group (scope + checkpoint + generation
+/// counter) for SQLite persistence by the caller. Members and the
+/// outstanding assignment are volatile (lease-governed) and are
+/// rebuilt by re-join after a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSnapshot {
+    pub scope: GroupScope,
+    pub checkpoint: Cursor,
+    pub next_generation: u64,
+}
+
+impl GroupRegistry {
+    pub fn snapshot(&self, group: &str) -> Option<GroupSnapshot> {
+        self.groups.get(group).map(|g| GroupSnapshot {
+            scope: g.scope.clone(),
+            checkpoint: g.checkpoint.clone(),
+            next_generation: g.next_generation,
+        })
+    }
+    pub fn snapshots(&self) -> Vec<GroupSnapshot> {
+        self.groups
+            .values()
+            .map(|g| GroupSnapshot {
+                scope: g.scope.clone(),
+                checkpoint: g.checkpoint.clone(),
+                next_generation: g.next_generation,
+            })
+            .collect()
+    }
+    pub fn group_names(&self) -> Vec<String> {
+        self.groups.keys().cloned().collect()
+    }
+    /// Restore one persisted group (no members, no outstanding).
+    pub fn restore(&mut self, snap: GroupSnapshot) {
+        self.groups.insert(
+            snap.scope.name.clone(),
+            GroupState {
+                scope: snap.scope,
+                checkpoint: snap.checkpoint,
+                members: BTreeMap::new(),
+                outstanding: None,
+                next_generation: snap.next_generation,
+                last_settled: None,
+            },
+        );
     }
 }
 

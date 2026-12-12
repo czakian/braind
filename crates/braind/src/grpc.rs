@@ -1093,6 +1093,8 @@ mod tests {
             ClientFrame {
                 frame: Some(client_frame::Frame::Ack(AckFrame {
                     event_ids: vec!["e1".into(), "e2".into()],
+                    settlement_target: String::new(),
+                    assignment_generation: 0,
                 })),
             },
             ClientFrame {

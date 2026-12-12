@@ -406,6 +406,9 @@ pub struct AppState {
     /// stays in the partitions' `bus_acks` rows + `cursor_blob`;
     /// losing this map (restart) only forces redelivery.
     bus_sessions: crate::bus::BusSessionRegistry,
+    /// N1 group registry (volatile members/assignments; durable
+    /// checkpoint/scope/generation in registry `group_state`).
+    pub groups: std::sync::Mutex<Option<brain_store::GroupRegistry>>,
     /// N3 wake outcomes, kept separate from ack evidence (A6/A8).
     wake_outcomes: std::sync::Mutex<
         std::collections::HashMap<
@@ -573,6 +576,7 @@ impl AppState {
             open: RwLock::new(HashMap::new()),
             sessions: std::sync::Mutex::new(sessions),
             bus_sessions: crate::bus::BusSessionRegistry::default(),
+            groups: std::sync::Mutex::new(None),
             wake_outcomes: std::sync::Mutex::new(std::collections::HashMap::new()),
         }))
     }

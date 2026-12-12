@@ -607,6 +607,9 @@ pub struct InboxItem {
     pub state: InboxState,
     /// RFC 3339 event time.
     pub at: String,
+    /// Group assignment (assignee only): `group:<name>` + generation.
+    pub settlement_target: Option<String>,
+    pub generation: Option<u64>,
 }
 
 /// The bounded digest (E5): COMPLETE per-class unacked counts
@@ -1678,11 +1681,69 @@ fn map_store_err(e: StoreError, stored: &Cursor) -> BusError {
 
 fn parse_specs(raw: &[String]) -> Result<Vec<NameSpec>, BusError> {
     raw.iter()
+        .filter(|s| !s.starts_with("group:"))
         .map(|s| {
             NameSpec::parse(s)
                 .map_err(|e| BusError::Internal(format!("invalid subscription {s:?}: {e}")))
         })
         .collect()
+}
+
+/// Group subscription syntax on the one subscription surface:
+/// `group:<name>=<filter>[,<filter>...]` with optional `;ephemeral`
+/// suffix (default durable). Legacy entries are untouched.
+pub fn parse_group_specs(raw: &[String]) -> Result<Vec<brain_store::SubscriptionSpec>, BusError> {
+    let mut out = Vec::new();
+    for s in raw.iter().filter(|s| s.starts_with("group:")) {
+        let rest = &s["group:".len()..];
+        let (main, ephemeral) = match rest.strip_suffix(";ephemeral") {
+            Some(m) => (m, true),
+            None => (rest, false),
+        };
+        let (name, filters) = main.split_once('=').ok_or_else(|| {
+            BusError::Internal(format!(
+                "group subscription {s:?} needs group:<name>=<filter>"
+            ))
+        })?;
+        if name.is_empty() || name.contains([':', '=', ';', ',']) {
+            return Err(BusError::Internal(format!("invalid group name in {s:?}")));
+        }
+        let filters: Vec<String> = filters
+            .split(',')
+            .map(|f| f.trim().to_string())
+            .filter(|f| !f.is_empty())
+            .collect();
+        if filters.is_empty() {
+            return Err(BusError::Internal(format!(
+                "group subscription {s:?} needs at least one filter"
+            )));
+        }
+        let spec = brain_store::SubscriptionSpec::new(
+            filters,
+            brain_store::DeliveryMode::Group(name.to_string()),
+            if ephemeral {
+                brain_store::Durability::Ephemeral
+            } else {
+                brain_store::Durability::Durable
+            },
+        )
+        .map_err(|e| BusError::Internal(e.to_string()))?;
+        out.push(spec);
+    }
+    Ok(out)
+}
+
+fn group_scope_json(spec: &brain_store::SubscriptionSpec) -> String {
+    let scope = spec.group_scope().expect("group spec");
+    serde_json::json!({"filters": scope.filters, "durability": scope.durability.as_str()})
+        .to_string()
+}
+
+fn group_spec_name(spec: &brain_store::SubscriptionSpec) -> Option<String> {
+    match &spec.mode {
+        brain_store::DeliveryMode::Group(n) => Some(n.clone()),
+        _ => None,
+    }
 }
 
 /// The session's stored checkpoint, decoded by brain-store only.
@@ -1840,6 +1901,8 @@ fn inbox_item(
             InboxState::Unread
         },
         at: ev.event.created_at.clone(),
+        settlement_target: None,
+        generation: None,
     })
 }
 
@@ -2010,7 +2073,17 @@ impl AppState {
 
     /// The session's inbox specs: attachments + stored subscriptions.
     fn inbox_specs(session: &Session) -> Result<(Vec<NameSpec>, Vec<NameSpec>), BusError> {
-        let subs = parse_specs(&session.subscriptions)?;
+        let mut subs = parse_specs(&session.subscriptions)?;
+        // Group filters join eligibility/expansion; assignment gates delivery.
+        for spec in parse_group_specs(&session.subscriptions)? {
+            for f in &spec.filters {
+                let ns = NameSpec::parse(f)
+                    .map_err(|e| BusError::Internal(format!("invalid group filter {f:?}: {e}")))?;
+                if !subs.contains(&ns) {
+                    subs.push(ns);
+                }
+            }
+        }
         let mut expand: Vec<NameSpec> =
             session.attachments.iter().map(|a| a.spec.clone()).collect();
         expand.extend(subs.iter().cloned());
@@ -2172,6 +2245,269 @@ impl AppState {
         brain_store::merge_pages(pages).map_err(|e| map_store_err(e, stored))
     }
 
+    fn load_groups(&self) -> Result<(), BusError> {
+        let mut guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_some() {
+            return Ok(());
+        }
+        let mut reg = brain_store::GroupRegistry::new();
+        for row in self
+            .registry
+            .list_group_states()
+            .map_err(|e| BusError::Internal(e.to_string()))?
+        {
+            let v: serde_json::Value =
+                serde_json::from_str(&row.scope_json).unwrap_or(serde_json::json!({}));
+            let filters: Vec<String> = v
+                .get("filters")
+                .and_then(|f| serde_json::from_value(f.clone()).ok())
+                .unwrap_or_default();
+            let durability = v
+                .get("durability")
+                .and_then(|d| d.as_str())
+                .unwrap_or("durable");
+            let spec = brain_store::SubscriptionSpec::new(
+                filters,
+                brain_store::DeliveryMode::Group(row.name.clone()),
+                if durability == "ephemeral" {
+                    brain_store::Durability::Ephemeral
+                } else {
+                    brain_store::Durability::Durable
+                },
+            )
+            .map_err(|e| BusError::Internal(e.to_string()))?;
+            let scope = spec.group_scope().expect("group");
+            let checkpoint = Cursor::decode_opt(row.checkpoint_blob.as_deref())
+                .map_err(|e| BusError::Internal(e.to_string()))?;
+            reg.restore(brain_store::GroupSnapshot {
+                scope,
+                checkpoint,
+                next_generation: row.next_generation,
+            });
+        }
+        *guard = Some(reg);
+        Ok(())
+    }
+
+    fn persist_group(&self, name: &str) -> Result<(), BusError> {
+        let snap = {
+            let guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            guard.as_ref().and_then(|g| g.snapshot(name))
+        };
+        let Some(snap) = snap else { return Ok(()) };
+        let spec = brain_store::SubscriptionSpec::new(
+            snap.scope.filters.clone(),
+            brain_store::DeliveryMode::Group(snap.scope.name.clone()),
+            snap.scope.durability,
+        )
+        .map_err(|e| BusError::Internal(e.to_string()))?;
+        let expected = self
+            .registry
+            .group_state(name)
+            .map_err(|e| BusError::Internal(e.to_string()))?
+            .and_then(|r| r.checkpoint_blob);
+        let ok = self
+            .registry
+            .publish_group_checkpoint(
+                name,
+                &group_scope_json(&spec),
+                expected.as_deref(),
+                &snap.checkpoint.encode(),
+                snap.next_generation,
+                chrono::Utc::now(),
+            )
+            .map_err(|e| BusError::Internal(e.to_string()))?;
+        if !ok {
+            return Err(BusError::Internal(format!(
+                "group checkpoint CAS failed for {name}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Join this session (as its agent key) to every group it subscribes to.
+    pub fn ensure_group_membership(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<brain_store::SubscriptionSpec>, BusError> {
+        let session = self.session_snapshot(session_id);
+        let specs = parse_group_specs(&session.subscriptions)?;
+        if specs.is_empty() {
+            return Ok(specs);
+        }
+        self.load_groups()?;
+        let member = agent_key(session_id, &session);
+        let now = chrono::Utc::now().timestamp();
+        let mut created: Vec<String> = Vec::new();
+        {
+            let mut guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            let reg = guard.as_mut().expect("loaded");
+            for spec in &specs {
+                let join = reg
+                    .join(&member, spec, now + 86400, &Cursor::new())
+                    .map_err(|e| match e {
+                        StoreError::GroupScopeConflict { .. } => BusError::Internal(e.to_string()),
+                        other => BusError::Internal(other.to_string()),
+                    })?;
+                if join.created {
+                    created.push(group_spec_name(spec).expect("group"));
+                }
+            }
+        }
+        for name in created {
+            self.persist_group(&name)?;
+        }
+        Ok(specs)
+    }
+
+    fn group_match(
+        &self,
+        session: &Session,
+        ev: &SourcedEvent,
+    ) -> Option<brain_store::SubscriptionSpec> {
+        let specs = parse_group_specs(&session.subscriptions).ok()?;
+        specs.into_iter().find(|spec| {
+            let ns: Vec<NameSpec> = spec
+                .filters
+                .iter()
+                .filter_map(|f| NameSpec::parse(f).ok())
+                .collect();
+            !ns.is_empty() && ev.matches_any_on_host(&ns, &self.origin)
+        })
+    }
+
+    fn broadcast_match(&self, session: &Session, ev: &SourcedEvent) -> bool {
+        let Ok(subs) = parse_specs(&session.subscriptions) else {
+            return false;
+        };
+        ev.matches_any_on_host(&subs, &self.origin)
+    }
+
+    /// Assignment gate: Some((target,generation)) = deliver as group assignee;
+    /// None with deliver=false = withhold. Broadcast-matched events pass through.
+    fn group_gate(
+        &self,
+        session_id: &str,
+        session: &Session,
+        ev: &SourcedEvent,
+    ) -> Result<(bool, Option<String>, Option<u64>), BusError> {
+        // Presence deltas are daemon notifications, never group work items.
+        if ev.event.class == brain_store::EventClass::PresenceDelta {
+            return Ok((true, None, None));
+        }
+        let Some(spec) = self.group_match(session, ev) else {
+            return Ok((true, None, None));
+        };
+        if self.broadcast_match(session, ev) {
+            return Ok((true, None, None));
+        }
+        let name = group_spec_name(&spec).expect("group");
+        self.ensure_group_membership(session_id)?;
+        let member = agent_key(session_id, session);
+        let now = chrono::Utc::now().timestamp();
+        let mut guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let reg = guard.as_mut().expect("loaded");
+        if reg
+            .checkpoint(&name)
+            .is_some_and(|c| c.position(&ev.source) >= ev.event.seq && ev.event.seq >= 1)
+        {
+            return Ok((false, None, None));
+        }
+        if let Some(out) = reg.outstanding(&name) {
+            if out.assignee == member && out.identity.event_id == ev.event.event_id {
+                return Ok((true, Some(format!("group:{name}")), out.identity.generation));
+            }
+        }
+        match reg
+            .claim_assignment(&name, ev, &member, now, now + 300)
+            .map_err(|e| BusError::Internal(e.to_string()))?
+        {
+            Some(a) => Ok((true, Some(format!("group:{name}")), a.identity.generation)),
+            None => Ok((false, None, None)),
+        }
+    }
+
+    /// Target-aware ack (A9/A12): group target settles the durable group
+    /// checkpoint via CAS; legacy (no target) delegates to the session ack.
+    pub async fn ack_targeted(
+        &self,
+        session_id: &str,
+        ack: TargetedAck,
+    ) -> Result<OpaqueCursor, BusError> {
+        let Some(target_str) = ack.target.clone() else {
+            if ack.generation.is_some() {
+                return Err(BusError::StaleGeneration(
+                    "generation without settlement target".into(),
+                ));
+            }
+            return EventSource::ack(self, session_id, &ack.event_ids).await;
+        };
+        let target = brain_store::SettlementTarget::parse(&target_str)
+            .map_err(|e| BusError::Internal(e.to_string()))?;
+        let brain_store::SettlementTarget::Group { name } = target else {
+            return EventSource::ack(self, session_id, &ack.event_ids).await;
+        };
+        if ack.event_ids.is_empty() {
+            return Err(BusError::Internal("group ack requires event_ids".into()));
+        }
+        let session = self.session(session_id);
+        self.ensure_group_membership(session_id)?;
+        let member = agent_key(session_id, &session);
+        let resolved = self
+            .resolve_for_session(session_id, &session, &ack.event_ids, false, true)
+            .await?;
+        let now = chrono::Utc::now().timestamp();
+        for (ev, _brain, _local) in &resolved {
+            // Build identity from the live outstanding assignment.
+            let identity = {
+                let mut guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+                let reg = guard.as_mut().expect("loaded");
+                let out = reg.outstanding(&name).ok_or_else(|| {
+                    BusError::StaleGeneration(format!("group {name} has no outstanding assignment"))
+                })?;
+                if out.identity.event_id != ev.event.event_id {
+                    // Idempotent replay: already settled and checkpoint past it.
+                    if reg
+                        .checkpoint(&name)
+                        .is_some_and(|c| c.position(&ev.source) >= ev.event.seq)
+                    {
+                        continue;
+                    }
+                    return Err(BusError::StaleGeneration(format!(
+                        "outstanding assignment is for {}, not {}",
+                        out.identity.event_id, ev.event.event_id
+                    )));
+                }
+                let mut id = out.identity.clone();
+                if let Some(g) = ack.generation {
+                    id.generation = Some(g);
+                }
+                id
+            };
+            {
+                let mut guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+                let reg = guard.as_mut().expect("loaded");
+                // Skip already-settled (continue above handles via checkpoint check on retry)
+                reg.settle_ack(&name, ev, &identity, &member, now)
+                    .map_err(|e| match e {
+                        StoreError::StaleGeneration { .. } => {
+                            BusError::StaleGeneration(e.to_string())
+                        }
+                        other => BusError::Internal(other.to_string()),
+                    })?;
+            }
+            self.persist_group(&name)?;
+        }
+        let cp = {
+            let guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .and_then(|g| g.checkpoint(&name))
+                .unwrap_or_default()
+        };
+        Ok(OpaqueCursor(cp.encode()))
+    }
+
     /// One merged page of the session's unacked inbox (see the E5
     /// region notes for the routing rule), at most `limit` items in
     /// merged `(source, seq)` order. A page NEVER advances the
@@ -2212,7 +2548,19 @@ impl AppState {
             }
             Err(e) => return Err(e),
         };
-        let page: Vec<(SourcedEvent, InboxItem)> = collected.into_iter().take(limit).collect();
+        let mut page: Vec<(SourcedEvent, InboxItem)> = Vec::new();
+        for (ev, mut item) in collected.into_iter() {
+            if page.len() >= limit {
+                break;
+            }
+            let (deliver, target, generation) = self.group_gate(session_id, &session, &ev)?;
+            if !deliver {
+                continue;
+            }
+            item.settlement_target = target;
+            item.generation = generation;
+            page.push((ev, item));
+        }
         // The handoff registration is serialized with retirement
         // (b149 turn-5 F3): delivered+sent evidence is registered
         // under the retirement read guard, against the very
@@ -2700,7 +3048,16 @@ impl EventSource for AppState {
             None => None,
             Some(c) => Some(Cursor::decode(c.as_bytes()).map_err(|e| map_store_err(e, &stored))?),
         };
-        let specs = parse_specs(prefixes)?;
+        let mut specs = parse_specs(prefixes)?;
+        for spec in parse_group_specs(prefixes)? {
+            for f in &spec.filters {
+                let ns = NameSpec::parse(f)
+                    .map_err(|e| BusError::Internal(format!("invalid group filter {f:?}: {e}")))?;
+                if !specs.contains(&ns) {
+                    specs.push(ns);
+                }
+            }
+        }
         let scanned = self.scanned_brains(&session, &specs).await?;
         let base = match supplied {
             None => Cursor::new(),
@@ -2823,8 +3180,19 @@ impl EventSource for AppState {
         // (shared with the inbox path).
         self.seed_checkpoint_evidence(session_id, &key, &stored)
             .await?;
-        let events =
+        let raw_events =
             self.collect_unacked(session_id, &session, &scanned, &base, &stored, &specs, true)?;
+        // Group assignment gate (assignee only) for stream delivery.
+        let mut events: Vec<SourcedEvent> = Vec::new();
+        let mut group_marks: std::collections::HashMap<String, (Option<String>, Option<u64>)> =
+            std::collections::HashMap::new();
+        for ev in raw_events {
+            let (deliver, target, generation) = self.group_gate(session_id, &session, &ev)?;
+            if deliver {
+                group_marks.insert(ev.event.event_id.clone(), (target, generation));
+                events.push(ev);
+            }
+        }
         // Registration under the retirement guard, like the
         // inbox handoff (F3): no dead incarnation's delivered
         // evidence can be restored after its sweep.
@@ -2880,8 +3248,17 @@ impl EventSource for AppState {
             .iter()
             .map(|ev| {
                 let mut event = bus_event(by_source[&ev.source], ev);
-                // A9 broadcast settlement target for this session/agent.
-                event.settlement_target = Some(format!("broadcast:{key}"));
+                // A9: group assignee gets group target+generation; else broadcast.
+                if let Some((t, g)) = group_marks.get(&ev.event.event_id) {
+                    if t.is_some() {
+                        event.settlement_target = t.clone();
+                        event.generation = *g;
+                    } else {
+                        event.settlement_target = Some(format!("broadcast:{key}"));
+                    }
+                } else {
+                    event.settlement_target = Some(format!("broadcast:{key}"));
+                }
                 if event.incarnation.is_none() {
                     event.incarnation = tokens.get(&ev.event.event_id).cloned();
                     event.delivery_id = event
@@ -3222,6 +3599,33 @@ impl AppState {
         let resolved = self
             .resolve_for_session(session_id, &session, event_ids, false, true)
             .await?;
+        // A12: a generation-sensitive group delivery is excluded from
+        // legacy event_ids-only ack inference — name the target instead.
+        if !parse_group_specs(&session.subscriptions)?.is_empty() {
+            self.load_groups()?;
+            for (ev, _, _) in &resolved {
+                if self.group_match(&session, ev).is_some() && !self.broadcast_match(&session, ev) {
+                    let is_group = {
+                        let guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.as_ref().is_some_and(|g| {
+                            g.group_names().iter().any(|n| {
+                                g.outstanding(n)
+                                    .is_some_and(|o| o.identity.event_id == ev.event.event_id)
+                                    || g.checkpoint(n).is_some_and(|c| {
+                                        c.position(&ev.source) >= ev.event.seq && ev.event.seq >= 1
+                                    })
+                            })
+                        })
+                    };
+                    if is_group {
+                        return Err(BusError::AmbiguousAck(format!(
+                            "legacy ack cannot settle group delivery {}; name settlement target group:<name> and its generation",
+                            ev.event.event_id
+                        )));
+                    }
+                }
+            }
+        }
         // Finish any journaled incomplete settlement in the
         // resolved sources first (2f7b turn-2 F4): a prior
         // attempt whose retraction failed converges against
@@ -4628,6 +5032,8 @@ mod tests {
                 preview: preview.clone(),
                 state: InboxState::Unread,
                 at: "2026-11-27T00:00:00Z".into(),
+                settlement_target: None,
+                generation: None,
             }],
             truncated: false,
         };
@@ -4690,6 +5096,8 @@ mod tests {
             preview: EventPreview::new(body),
             state: InboxState::Unread,
             at: "2026-11-27T00:00:00Z".into(),
+            settlement_target: None,
+            generation: None,
         }
     }
 

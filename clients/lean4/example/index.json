@@ -1,0 +1,36 @@
+{"lean": "4.36.0",
+ "claims":
+ [{"theorem": "BusDemo.receiver",
+   "statement": "∀ (x : Nat), x ≤ 280 → x + 20 ≤ 300",
+   "directSelectedDependencies": [],
+   "axioms": []},
+  {"theorem": "BusDemo.assembly",
+   "statement":
+   "∀ (left right : Nat), left ≤ 280 → right ≤ 280 → left + 20 + (right + 20) ≤ 600",
+   "directSelectedDependencies": ["BusDemo.receiver"],
+   "axioms": []},
+  {"theorem": "BusDemo.panel",
+   "statement":
+   "∀ (left right auxiliary : Nat), left ≤ 280 → right ≤ 280 → auxiliary ≤ 100 → left + 20 + (right + 20) + auxiliary ≤ 700",
+   "directSelectedDependencies": ["BusDemo.assembly"],
+   "axioms": []},
+  {"theorem": "BusDemo.project",
+   "statement":
+   "∀ (left right auxiliary overhead total : Nat),\n  left ≤ 280 →\n    right ≤ 280 →\n      auxiliary ≤ 100 → overhead ≤ 150 → left + 20 + (right + 20) + auxiliary + overhead = total → total ≤ 850",
+   "directSelectedDependencies": ["BusDemo.panel"],
+   "axioms": []},
+  {"theorem": "ChangeDemo.reuse",
+   "statement":
+   "∀ {Snapshot Key : Type} (inputs : Snapshot → Key) (property : Snapshot → Prop) (rule : Key → Prop),\n  (∀ (s : Snapshot), property s ↔ rule (inputs s)) →\n    ∀ (before after : Snapshot), inputs before = inputs after → property before → property after",
+   "directSelectedDependencies": [],
+   "axioms": []},
+  {"theorem": "ChangeDemo.unchangedBudget",
+   "statement":
+   "∀ (p q : ChangeDemo.Panel), p.current = q.current → ChangeDemo.budget p → ChangeDemo.budget q",
+   "directSelectedDependencies": ["ChangeDemo.reuse"],
+   "axioms": []},
+  {"theorem": "ChangeDemo.mountEdit",
+   "statement":
+   "ChangeDemo.budget { current := 700, clearance := 0 } ∧\n  ChangeDemo.clears { current := 700, clearance := 1 } ∧ ¬ChangeDemo.clears { current := 700, clearance := 0 }",
+   "directSelectedDependencies": ["ChangeDemo.unchangedBudget"],
+   "axioms": []}]}

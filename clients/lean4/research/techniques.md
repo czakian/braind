@@ -1,3 +1,10 @@
+---
+title: "Prove the intended statement and audit its axioms"
+kind: insight
+tags: ["lean4", "techniques"]
+summary: "Pin dependencies, split the contract into named lemmas and check the domain is inhabited. Try exact?, apply?, rw?, simp? and Loogle before writing new automation. Use omega for linear integer reasoning, ring for polynomial identities and linarith for linear order reasoning. Inspect intermediate goals via a development server. Replay against a separately reviewed statement and trusted definitions, check transitive axioms and reject sorry or unjustified native evaluation. For untrusted submissions use a supported isolated Lake comparator workflow. An editor success or a clean log alone leaves statement substitution unchecked."
+---
+
 # Lean 4 proof engineering techniques
 
 ## Develop explicit contracts and small proofs

@@ -1,3 +1,10 @@
+---
+title: "Compose assumptions across assemblies and check refinements"
+kind: insight
+tags: ["lean4", "composition"]
+summary: "Derive each child assumption from the parent environment and earlier guarantees, then prove the new parent condition including wiring, shared resources and occurrences. Two true implications in a cycle do not supply a starting fact. A replacement must admit all intended environments. Model shared causes once. ScenicProver separates a union bound on events from independence of evidence procedures. Use LeanLTL for temporal properties or an external search followed by a small verified checker, following the linarith reconstruction pattern."
+---
+
 # Compositional engineering verification
 
 ## State the boundary and discharge assumptions

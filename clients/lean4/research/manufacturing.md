@@ -1,3 +1,10 @@
+---
+title: "Check GD&T, process order, coating allowance and uncertainty"
+kind: insight
+tags: ["lean4", "manufacturing"]
+summary: "Diameter intervals alone can miss a 0.01 mm coating on each side that consumes 0.02 mm clearance. Keep units, datum sequence, standard edition and operation history. Check semantic PMI exchange separately. Model fixtures and assembly order as state transitions and prove invariants over accepted traces. A verified additive interpreter in Coq and Why3 demonstrates containment, with collision and parser correctness separate. Specify covariance and the guarded acceptance rule before interpreting inspection uncertainty."
+---
+
 # Manufacturing verification with Lean 4
 
 ## Dimensions and GD&T contracts

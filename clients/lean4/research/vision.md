@@ -1,3 +1,10 @@
+---
+title: "Test visual fidelity with independent metric datums"
+kind: insight
+tags: ["lean4", "vision"]
+summary: "A 100 mm panel at 1000 mm and a 110 mm panel at 1100 mm have identical projected widths at the same focal length. A projection or inverse proof leaves common scale and origin errors unchecked. Use typed frames, check handedness separately from isometry, preserve OpenCV object-to-camera and renderer pose conventions, survey independent datums and hold out features. TEASER certifies its optimization problem. Select BOP metrics for visibility, surface or projection error and test color under separate capture conditions."
+---
+
 # Vision, registration and visual fidelity
 
 ## What Lean can establish today

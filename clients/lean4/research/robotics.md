@@ -1,3 +1,10 @@
+---
+title: "Certify a continuous robot trajectory beyond samples"
+kind: insight
+tags: ["lean4", "robotics"]
+summary: "Both endpoints of a straight path can clear while its midpoint collides. Bind transforms to frames and orientation, bound the actual geometry by proxies, cover the entire time domain and check strict separation per cell. Alternatively reconstruct polynomial positivity certificates over the exact path reparameterization. Sum-of-squares search failure is inconclusive. Review CPSLib differential invariant examples for the evolution domain and finite body assumptions. LEAP’s sampled and optional proof claims do not establish tracking or continuous separation."
+---
+
 # Robotics verification with Lean 4
 
 Sources inspected on 12 December 2026. Upstream proof sources were read, but their builds were not reproduced.

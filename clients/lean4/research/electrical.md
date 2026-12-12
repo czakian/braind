@@ -1,3 +1,10 @@
+---
+title: "Verify circuit paths, switching states and electrical budgets"
+kind: insight
+tags: ["lean4", "electrical"]
+summary: "An existential path check misses bypasses. Verify every relevant source-to-load path by disconnection under the specified switching mode. Preserve pin-to-footprint correspondence. Sum all simultaneous bounds including housekeeping and justify exclusivity over reachable states before reducing the total. Separate analog open circuits from totalized division at zero. Inspect the axioms of bit-vector and native evaluation proofs. Connectivity and arithmetic proofs still need actual component and transient evidence."
+---
+
 # Electrical verification with Lean 4
 
 ## Preserve the circuit being checked

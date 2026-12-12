@@ -1,3 +1,10 @@
+---
+title: "Prove Rust through Charon and Aeneas, Kani or Verus"
+kind: insight
+tags: ["lean4", "rust"]
+summary: "For a pure safe Rust function, pin the compiler, Charon, Aeneas and Lean support library together. Regenerate LLBC with the Aeneas preset and import generated definitions without hand edits. Prove successful Result, failure conditions and machine-width bounds. A mutable borrow also needs a backward function theorem for every replacement, as in list_nth_mut1. Kani checks finite Rust harnesses with unwinding assertions. Verus supports annotated Rust via vstd and Z3. Audit external bodies and assumptions. A checked translation still relies on correspondence of compiler, extractors, external models and deployed build."
+---
+
 # Rust verification and Lean 4
 
 ## Extract a bounded Rust core

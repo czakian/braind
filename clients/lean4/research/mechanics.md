@@ -1,3 +1,10 @@
+---
+title: "Certify finite element results and state continuum assumptions"
+kind: insight
+tags: ["lean4", "mechanics"]
+summary: "A small residual can coexist with a displacement error of 1000 for an ill-conditioned system. Require a justified inverse norm or coercivity bound, then account for discretization and model error. Stabileo’s Lean checkFEM3DP2WithInstance_sound binds a rational certificate to an independent instance. Its continuum conclusion depends on supplied ContinuumElasticityModel3DP2 fields, geometric realization and weak solution assumptions. Treat it as inspected research. A heat-flux transfer needs its own theorem. Distinguish kernel reduction from native numerical execution."
+---
+
 # Mechanics and numerical certificates
 
 ## Specify the mechanical claim

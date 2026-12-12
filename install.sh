@@ -3,6 +3,7 @@
 # as a systemd user unit, then seed the skills/braind procedures.
 #
 #   ./install.sh [options]
+#   ./install.sh --lean4 [--dry-run|--check]   standalone local proving tools
 #     --name <n>      binary + unit name            (default braind)
 #     --home <dir>    BRAIND_HOME                   (default ~/.braind)
 #     --port <p>      loopback port                 (default 27246)
@@ -51,6 +52,16 @@ set -euo pipefail
 [ -n "${HOME:-}" ] || { echo "install: HOME is empty or unset" >&2; exit 2; }
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ "${1:-}" = --lean4 ]; then
+  shift
+  # Keep the opt-in tools independent of daemon publication and its build.
+  lean_build="$(mktemp -d "${TMPDIR:-/var/tmp}/braind-lean4.XXXXXXXX")"
+  trap 'rm -rf -- "$lean_build"' EXIT
+  export PATH="$HOME/.local/bin:$PATH"
+  CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR="$lean_build" \
+    cargo run --quiet --locked --manifest-path "$REPO_ROOT/clients/lean4/Cargo.toml" -- "$@"
+  exit
+fi
 NAME=braind
 HOME_DIR="$HOME/.braind"
 PORT=27246

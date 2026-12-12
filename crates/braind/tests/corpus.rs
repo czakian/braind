@@ -806,6 +806,21 @@ mod grpc_t5j {
                                 }
                             }
                         }
+                        // M9 chain intervals are wall-clock derived:
+                        // normalize the instants (null stays null, key
+                        // presence still asserted by the comparison).
+                        if let Some(vers) = v.get_mut("versions").and_then(|r| r.as_array_mut()) {
+                            for ver in vers {
+                                if let Some(obj) = ver.as_object_mut() {
+                                    if obj.get("valid_from").is_some_and(|x| !x.is_null()) {
+                                        obj.insert("valid_from".into(), Value::String("ts".into()));
+                                    }
+                                    if obj.get("valid_to").is_some_and(|x| !x.is_null()) {
+                                        obj.insert("valid_to".into(), Value::String("ts".into()));
+                                    }
+                                }
+                            }
+                        }
                         normalize_json_ulids(&v)
                     };
                     assert_eq!(

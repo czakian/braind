@@ -2,6 +2,7 @@ use super::run;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
+    fs,
     io::{BufRead, BufReader, Write},
     path::Path,
     process::{Command, Stdio},
@@ -23,6 +24,26 @@ pub const EXAMPLE: [(&str, &str); 8] = [
         include_str!("../example/BoundProof.lean"),
     ),
 ];
+
+// Charon can exit successfully after a short write. Diagnose that here,
+// before Aeneas tries to decode an incomplete crate.
+fn check_llbc(path: &Path) -> Result<()> {
+    let bytes =
+        fs::read(path).with_context(|| format!("reading Charon output {}", path.display()))?;
+    let crate_json: Value = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "invalid Charon output {} ({} bytes). Check free space and your user quota, or set TMPDIR to a directory with room for the build",
+            path.display(),
+            bytes.len()
+        )
+    })?;
+    ensure!(
+        crate_json["has_errors"] == false && crate_json["translated"]["crate_name"] == "bound",
+        "Charon did not export an error-free bound crate to {}",
+        path.display()
+    );
+    Ok(())
+}
 
 pub fn rust_proof(data: &Path, tmp: &Path) -> Result<()> {
     let a = data.join("b89ab1e");
@@ -83,6 +104,7 @@ pub fn rust_proof(data: &Path, tmp: &Path) -> Result<()> {
         "--edition=2024",
         "bound.rs",
     ]))?;
+    check_llbc(&tmp.join("bound.llbc"))?;
     run(Command::new("aeneas")
         .current_dir(tmp)
         .args(["-backend", "lean", "bound.llbc"]))?;
@@ -193,4 +215,29 @@ pub fn mcp(client: &str, beam: &Path, tmp: &Path) -> Result<()> {
     result?;
     ensure!(status.success(), "Beam exited {status}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_short_charon_write_before_aeneas() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("bound.llbc");
+        let mut bytes = br#"{"translated":{"crate_name":"bound","data":""#.to_vec();
+        bytes.resize(20_480, b'x');
+        fs::write(&path, &bytes)?;
+        let message = check_llbc(&path).unwrap_err().to_string();
+        assert!(message.contains("20480 bytes") && message.contains("TMPDIR"));
+        bytes.extend_from_slice(br#""},"has_errors":false}"#);
+        fs::write(&path, bytes)?;
+        check_llbc(&path)?;
+        fs::write(
+            &path,
+            br#"{"translated":{"crate_name":"bound"},"has_errors":true}"#,
+        )?;
+        assert!(check_llbc(&path).is_err());
+        Ok(())
+    }
 }

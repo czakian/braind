@@ -57,7 +57,9 @@ if [ "${1:-}" = --lean4 ]; then
   # Keep the opt-in tools independent of daemon publication and its build.
   lean_build="$(mktemp -d "${TMPDIR:-/var/tmp}/braind-lean4.XXXXXXXX")"
   trap 'rm -rf -- "$lean_build"' EXIT
-  export PATH="$HOME/.local/bin:$PATH"
+  # Keep Rust, Lake and Charon on the chosen filesystem too. A separate
+  # /tmp quota can truncate Charon's output even when it exits successfully.
+  export PATH="$HOME/.local/bin:$PATH" TMPDIR="$lean_build"
   CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR="$lean_build" \
     cargo run --quiet --locked --manifest-path "$REPO_ROOT/clients/lean4/Cargo.toml" -- "$@"
   exit

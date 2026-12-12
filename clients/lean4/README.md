@@ -8,7 +8,9 @@ Run these commands from the Braind root on Linux x86-64. This is a separate clie
 ./install.sh --lean4 --check
 ```
 
-Use a normal user account with the standard home directories for Codex, Antigravity (`agy`), Claude Code and Muse. All four commands, Rustup with stable Cargo, git, curl, tar, zstd, sha256sum, rg, timeout and a working C toolchain must be available. Include `~/.local/bin` and Cargo’s bin directory on the harness PATH. The initial install requires network access and several GiB for Lean, Rust compiler support and the Mathlib closure. The check builds its small Rust client in a disposable directory. Use a disk-backed TMPDIR on constrained hosts.
+Use a normal user account with the standard home directories for Codex, Antigravity (`agy`), Claude Code and Muse. All four commands, Rustup with stable Cargo, git, curl, tar, zstd, sha256sum, rg, timeout and a working C toolchain must be available. Include `~/.local/bin` and Cargo’s bin directory on the harness PATH. The initial install requires network access and several GiB for Lean, Rust compiler support and the Mathlib closure.
+
+Both installation and verification use a private temporary directory under `/var/tmp` by default. Set `TMPDIR` to choose another writable filesystem for Cargo, Lean and Charon. Check your user quota as well as free space if Charon produces incomplete JSON or Lean cannot write an object file. The check validates `bound.llbc` before invoking Aeneas because Charon can return success after a short write.
 
 The installer runs each harness’s user-level MCP registration command only for an absent `lean4` server. A conflicting or disabled entry stops installation. The shared [skill](SKILL.md) links through `~/.agents/skills/lean4` to the installed copy, so no link depends on a temporary checkout. Start a fresh harness session for discovery. Re-running the installer resumes a partial installation. `--check` verifies configuration, skill contents, the Rust proof and each configured stdio connection. It initializes Beam, lists tools, syncs a real Lean file, checks diagnostics and drops its own temporary workspace. It makes no hosted model requests.
 

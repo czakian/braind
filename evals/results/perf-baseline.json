@@ -1,0 +1,100 @@
+{
+  "corpus": "seeded synthetic (xorshift64*, 48-word chunks from a 48-word vocab), generated on demand in a tempdir, never committed",
+  "embedder": "HashEmbedder(dim=64) — deterministic floor; candle run recorded separately in M0-EVIDENCE.md",
+  "kind": "perf-baseline",
+  "machine": {
+    "arch": "x86_64",
+    "os": "linux",
+    "parallelism": 32
+  },
+  "milestone": "M0",
+  "runs": [
+    {
+      "build_ms": 560.556999,
+      "bytes_per_chunk": {
+        "colbert_f16_blob_avg": 6400.0,
+        "dense_f32_stored": 256,
+        "lance_dir_bytes_per_chunk": 7312.902,
+        "lance_dir_bytes_total": 7312902
+      },
+      "chunks": 1000,
+      "maxsim_latency_over_100_candidates": {
+        "max_ms": 30.500463,
+        "mean_ms": 27.8893621,
+        "n": 20,
+        "p50_ms": 27.660257,
+        "p95_ms": 30.279359,
+        "p99_ms": 30.500463
+      },
+      "maxsim_share_of_think": 0.6540806184808838,
+      "peak_rss_kb": 242356,
+      "seed": 42,
+      "think_latency": {
+        "max_ms": 54.018993,
+        "mean_ms": 42.63902845,
+        "n": 20,
+        "p50_ms": 40.691007,
+        "p95_ms": 53.080024,
+        "p99_ms": 54.018993
+      }
+    },
+    {
+      "build_ms": 5872.516375,
+      "bytes_per_chunk": {
+        "colbert_f16_blob_avg": 6400.0,
+        "dense_f32_stored": 256,
+        "lance_dir_bytes_per_chunk": 7024.3742,
+        "lance_dir_bytes_total": 70243742
+      },
+      "chunks": 10000,
+      "maxsim_latency_over_100_candidates": {
+        "max_ms": 27.940983,
+        "mean_ms": 25.920415150000004,
+        "n": 20,
+        "p50_ms": 27.198168000000003,
+        "p95_ms": 27.646746999999998,
+        "p99_ms": 27.940983
+      },
+      "maxsim_share_of_think": 0.4152197148148152,
+      "peak_rss_kb": 325776,
+      "seed": 42,
+      "think_latency": {
+        "max_ms": 74.481402,
+        "mean_ms": 62.425781399999984,
+        "n": 20,
+        "p50_ms": 63.024282,
+        "p95_ms": 70.28473100000001,
+        "p99_ms": 74.481402
+      }
+    },
+    {
+      "build_ms": 28280.674383,
+      "bytes_per_chunk": {
+        "colbert_f16_blob_avg": 6400.0,
+        "dense_f32_stored": 256,
+        "lance_dir_bytes_per_chunk": 7020.70068,
+        "lance_dir_bytes_total": 351035034
+      },
+      "chunks": 50000,
+      "maxsim_latency_over_100_candidates": {
+        "max_ms": 25.313806,
+        "mean_ms": 22.7944235,
+        "n": 20,
+        "p50_ms": 22.523922,
+        "p95_ms": 24.190546,
+        "p99_ms": 25.313806
+      },
+      "maxsim_share_of_think": 0.15682717812910565,
+      "peak_rss_kb": 396756,
+      "seed": 42,
+      "think_latency": {
+        "max_ms": 181.449802,
+        "mean_ms": 145.34740580000002,
+        "n": 20,
+        "p50_ms": 142.40792399999998,
+        "p95_ms": 171.803546,
+        "p99_ms": 181.449802
+      }
+    }
+  ]
+}

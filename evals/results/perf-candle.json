@@ -1,0 +1,42 @@
+{
+  "corpus": "seeded synthetic (xorshift64*, 48-word chunks from a 48-word vocab), generated on demand in a tempdir, never committed",
+  "embedder": "candle: BAAI/bge-m3 @ 5617a9f61b028005a4858fdac845db406aefb181 (dim 1024) + ColBERT answerdotai/answerai-colbert-small-v1",
+  "kind": "perf-candle",
+  "machine": {
+    "arch": "x86_64",
+    "os": "linux",
+    "parallelism": 32
+  },
+  "milestone": "M0",
+  "runs": [
+    {
+      "build_ms": 1567607.303513,
+      "bytes_per_chunk": {
+        "colbert_f16_blob_avg": 13460.16,
+        "dense_f32_stored": 4096,
+        "lance_dir_bytes_per_chunk": 19581.79,
+        "lance_dir_bytes_total": 3916358
+      },
+      "chunks": 200,
+      "maxsim_latency_over_100_candidates": {
+        "max_ms": 106.60913199999999,
+        "mean_ms": 85.29578665000001,
+        "n": 20,
+        "p50_ms": 82.73616799999999,
+        "p95_ms": 105.224811,
+        "p99_ms": 106.60913199999999
+      },
+      "maxsim_share_of_think": 0.039713333218855354,
+      "peak_rss_kb": 2872984,
+      "seed": 42,
+      "think_latency": {
+        "max_ms": 2736.458972,
+        "mean_ms": 2147.7871469499996,
+        "n": 20,
+        "p50_ms": 2016.038495,
+        "p95_ms": 2572.308799,
+        "p99_ms": 2736.458972
+      }
+    }
+  ]
+}

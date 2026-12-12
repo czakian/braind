@@ -1,0 +1,32 @@
+{
+  "by_source": {
+    "chunk": 43,
+    "row": 25,
+    "view": 25
+  },
+  "charged_cost_tokens_est": 14053,
+  "components": {
+    "excerpt": {
+      "est_tokens": 4536,
+      "share_of_charged": 0.32277805450793423
+    },
+    "leads": {
+      "est_tokens": 0,
+      "share_of_charged": 0.0
+    },
+    "repeated_ref_brain_follow_fields": {
+      "est_tokens": 1721,
+      "share_of_charged": 0.12246495410232691
+    },
+    "view_query_result_echo": {
+      "est_tokens": 3019,
+      "share_of_charged": 0.21482957375649328
+    }
+  },
+  "envelopes": 93,
+  "fixture": "crates/brain-evals/fixtures/routing",
+  "kind": "envelope-cost",
+  "method": "real daemon in-process (tools::dispatch, HashEmbedder dim=64); charged cost is Envelope.cost as assembled by think; components use the compute_cost est_tokens terms",
+  "milestone": "M0",
+  "pages": 12
+}

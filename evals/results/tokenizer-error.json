@@ -1,0 +1,206 @@
+{
+  "classes": [
+    {
+      "class": "cjk",
+      "primary": {
+        "mean_ratio": 2.4916666666666667,
+        "n": 2,
+        "p95_ratio": 2.8333333333333335,
+        "worst_ratio": 2.8333333333333335
+      },
+      "secondary": {
+        "mean_ratio": 7.277777777777778,
+        "n": 2,
+        "p95_ratio": 9.055555555555555,
+        "worst_ratio": 9.055555555555555
+      }
+    },
+    {
+      "class": "english_prose",
+      "primary": {
+        "mean_ratio": 0.9789282627484875,
+        "n": 3,
+        "p95_ratio": 1.0337078651685394,
+        "worst_ratio": 1.0337078651685394
+      },
+      "secondary": {
+        "mean_ratio": 0.8197810429271103,
+        "n": 3,
+        "p95_ratio": 0.9101123595505618,
+        "worst_ratio": 0.9101123595505618
+      }
+    },
+    {
+      "class": "json_view",
+      "primary": {
+        "mean_ratio": 1.7894021739130435,
+        "n": 2,
+        "p95_ratio": 1.891304347826087,
+        "worst_ratio": 1.891304347826087
+      },
+      "secondary": {
+        "mean_ratio": 1.1338315217391304,
+        "n": 2,
+        "p95_ratio": 1.173913043478261,
+        "worst_ratio": 1.173913043478261
+      }
+    },
+    {
+      "class": "rust_code",
+      "primary": {
+        "mean_ratio": 1.473901098901099,
+        "n": 2,
+        "p95_ratio": 1.5961538461538463,
+        "worst_ratio": 1.5961538461538463
+      },
+      "secondary": {
+        "mean_ratio": 1.728021978021978,
+        "n": 2,
+        "p95_ratio": 1.8846153846153846,
+        "worst_ratio": 1.8846153846153846
+      }
+    },
+    {
+      "class": "urls",
+      "primary": {
+        "mean_ratio": 1.6677350427350426,
+        "n": 2,
+        "p95_ratio": 1.7777777777777777,
+        "worst_ratio": 1.7777777777777777
+      },
+      "secondary": {
+        "mean_ratio": 1.6388888888888888,
+        "n": 2,
+        "p95_ratio": 1.7777777777777777,
+        "worst_ratio": 1.7777777777777777
+      }
+    }
+  ],
+  "kind": "tokenizer-error",
+  "milestone": "M0",
+  "overall_primary": {
+    "mean_ratio": 1.616563159334288,
+    "n": 11,
+    "p95_ratio": 2.8333333333333335,
+    "worst_ratio": 2.8333333333333335
+  },
+  "ratio_definition": "real_tokens / est_tokens(chars/4); >1 = est under-counts",
+  "samples": [
+    {
+      "chars": 354,
+      "class": "english_prose",
+      "est_tokens": 89,
+      "name": "book-ch1-lamp-room",
+      "primary_tokens": 92,
+      "ratio_primary_over_est": 1.0337078651685394,
+      "secondary_tokens": 81
+    },
+    {
+      "chars": 200,
+      "class": "english_prose",
+      "est_tokens": 50,
+      "name": "routing-sqlite-decision",
+      "primary_tokens": 49,
+      "ratio_primary_over_est": 0.98,
+      "secondary_tokens": 39
+    },
+    {
+      "chars": 156,
+      "class": "english_prose",
+      "est_tokens": 39,
+      "name": "routing-compaction-insight",
+      "primary_tokens": 36,
+      "ratio_primary_over_est": 0.9230769230769231,
+      "secondary_tokens": 30
+    },
+    {
+      "chars": 362,
+      "class": "rust_code",
+      "est_tokens": 91,
+      "name": "chunker-signature",
+      "primary_tokens": 123,
+      "ratio_primary_over_est": 1.3516483516483517,
+      "secondary_tokens": 143
+    },
+    {
+      "chars": 416,
+      "class": "rust_code",
+      "est_tokens": 104,
+      "name": "envelope-cost-match",
+      "primary_tokens": 166,
+      "ratio_primary_over_est": 1.5961538461538463,
+      "secondary_tokens": 196
+    },
+    {
+      "chars": 127,
+      "class": "json_view",
+      "est_tokens": 32,
+      "name": "view-query-echo",
+      "primary_tokens": 54,
+      "ratio_primary_over_est": 1.6875,
+      "secondary_tokens": 35
+    },
+    {
+      "chars": 182,
+      "class": "json_view",
+      "est_tokens": 46,
+      "name": "view-result-echo",
+      "primary_tokens": 87,
+      "ratio_primary_over_est": 1.891304347826087,
+      "secondary_tokens": 54
+    },
+    {
+      "chars": 72,
+      "class": "cjk",
+      "est_tokens": 18,
+      "name": "cjk-zh-retrieval",
+      "primary_tokens": 51,
+      "ratio_primary_over_est": 2.8333333333333335,
+      "secondary_tokens": 163
+    },
+    {
+      "chars": 80,
+      "class": "cjk",
+      "est_tokens": 20,
+      "name": "cjk-ja-retrieval",
+      "primary_tokens": 43,
+      "ratio_primary_over_est": 2.15,
+      "secondary_tokens": 110
+    },
+    {
+      "chars": 208,
+      "class": "urls",
+      "est_tokens": 52,
+      "name": "url-list",
+      "primary_tokens": 81,
+      "ratio_primary_over_est": 1.5576923076923077,
+      "secondary_tokens": 78
+    },
+    {
+      "chars": 216,
+      "class": "urls",
+      "est_tokens": 54,
+      "name": "url-heavy-note",
+      "primary_tokens": 96,
+      "ratio_primary_over_est": 1.7777777777777777,
+      "secondary_tokens": 96
+    }
+  ],
+  "tokenizers": {
+    "add_special_tokens": false,
+    "primary": {
+      "file": "/home/czakian/.cache/huggingface/hub/models--BAAI--bge-m3/snapshots/5617a9f61b028005a4858fdac845db406aefb181/tokenizer.json",
+      "file_sha256": "21106b6d7dab2952c1d496fb21d5dc9db75c28ed361a05f5020bbba27810dd08",
+      "label": "bge-m3 XLM-R (primary)",
+      "repo": "BAAI/bge-m3",
+      "revision": "5617a9f61b028005a4858fdac845db406aefb181"
+    },
+    "secondary": {
+      "file": "/home/czakian/.cache/huggingface/hub/models--openai-community--gpt2/snapshots/607a30d783dfa663caf39e06633721c8d4cfcd7e/tokenizer.json",
+      "file_sha256": "8414cab924d8b9b33013f0d221c5862f365ee9be39c5c2bfae8a5a9e970478a6",
+      "label": "GPT-2 BPE (cross-check)",
+      "repo": "openai-community/gpt2",
+      "revision": "main"
+    }
+  }
+}

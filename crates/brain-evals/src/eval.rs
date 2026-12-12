@@ -68,16 +68,42 @@ fn titles_to_stems<'a>(
 
 /// Run one graded query through the daemon's think over the eval
 /// partition and score the ranked titles.
-pub async fn run_query(
+pub async fn run_query_sparse(
     stores: &[AttachedBrain<'_>],
     embedder: &(dyn Embedder + Send + Sync),
     encoder: &(dyn LateInteractionEncoder + Send + Sync),
     spec: &QuerySpec,
     title_to_stem: &HashMap<String, String>,
+    sparse: bool,
+) -> QueryResult {
+    run_query_cfg(
+        stores,
+        embedder,
+        encoder,
+        spec,
+        title_to_stem,
+        sparse,
+        brain_search::BlendConfig::full(sparse),
+    )
+    .await
+}
+
+/// M7: same as `run_query_sparse` with an explicit blend/pool config.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_query_cfg(
+    stores: &[AttachedBrain<'_>],
+    embedder: &(dyn Embedder + Send + Sync),
+    encoder: &(dyn LateInteractionEncoder + Send + Sync),
+    spec: &QuerySpec,
+    title_to_stem: &HashMap<String, String>,
+    sparse: bool,
+    blend: brain_search::BlendConfig,
 ) -> QueryResult {
     let args = ThinkArgs {
         query: spec.query.clone(),
         n: Some(10),
+        sparse,
+        blend: Some(blend),
         ..Default::default()
     };
     let grades_owned: HashMap<String, u8> = spec

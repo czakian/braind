@@ -3,6 +3,9 @@ name = "brain-evals"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# The §3.1 gate invokes `cargo run -p brain-evals -- --fixtures …`
+# with no --bin; keep that exact command working as bins are added.
+default-run = "brain-evals"
 
 [[bin]]
 name = "brain-evals"
@@ -11,6 +14,18 @@ path = "src/main.rs"
 [[bin]]
 name = "codex-matched"
 path = "src/bin/codex_matched/main.rs"
+
+# M0 (IMPROVEMENT-MILESTONES §4): measurement-only audit/bench tooling.
+# Zero runtime behaviour change — this binary only reads the real
+# registry, fixtures and synthetic tempdir corpora.
+[[bin]]
+name = "token-audit"
+path = "src/bin/token_audit/main.rs"
+
+[features]
+# M0 recorded candle perf run only (`token-audit perf --candle`).
+# Off by default so the §3.1 gate builds never pay the candle compile.
+candle-perf = ["brain-embed/candle"]
 
 [dependencies]
 brain-core = { workspace = true }
@@ -24,6 +39,11 @@ libc = "0.2"
 shlex = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
+# M0 real-tokenizer counting: the same crate the candle encoders use
+# (brain-embed `candle` feature); tokenizer.json files are fetched at
+# audit-run time, never vendored weights.
+tokenizers = "0.23"
+hf-hub = "0.5"
 sha2 = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }

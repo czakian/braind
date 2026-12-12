@@ -1,0 +1,4 @@
+{"id":"lf1","kind":"episode","confidence":0.1,"utility":0.0,"age_days":90.0,"cited":false,"expect_faded":false}
+{"id":"lf2","kind":"episode","confidence":0.95,"utility":0.9,"age_days":1.0,"cited":false,"expect_faded":false}
+{"id":"lf3","kind":"fact","confidence":0.0,"utility":0.0,"age_days":3650.0,"cited":true,"expect_faded":false}
+{"id":"lf4","kind":"decision","confidence":0.0,"utility":0.0,"age_days":3650.0,"cited":false,"expect_faded":false}

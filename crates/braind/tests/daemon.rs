@@ -3233,7 +3233,14 @@ async fn view_records_answer_with_their_query_run_live() {
     let v = views[0];
     assert_eq!(v["ref"], vref);
     assert_eq!(v["record"], vref);
-    assert_eq!(v["query"]["brain"], "plan/foo", "presented locally: {v}");
+    // M3: the search envelope carries only the query's stable ref, not
+    // the echo; the bounded preview stays inlined.
+    assert!(
+        v.get("query").is_none(),
+        "hashed envelope must not echo: {v}"
+    );
+    let query_ref = v["query_ref"].as_str().unwrap().to_string();
+    assert!(query_ref.starts_with("vq1:"), "{v}");
     assert_eq!(v["result"]["columns"], json!(["id", "title", "status"]));
     assert_eq!(
         v["result"]["rows"],
@@ -3259,12 +3266,32 @@ async fn view_records_answer_with_their_query_run_live() {
     );
 
     // Follow: the result by default; the descriptor itself on request.
-    let f = call(&h, s, "think", json!({ "ref": vref })).await;
+    // M3: following with the envelope's query_ref returns the identical
+    // result as the pre-change echo path, and the full query returns
+    // only here.
+    let f = call(
+        &h,
+        s,
+        "think",
+        json!({ "ref": vref, "query_ref": query_ref }),
+    )
+    .await;
     assert_eq!(
         f["result"]["rows"],
         json!([[2, "ship the exporter", "open"]])
     );
     assert_eq!(f["query"]["brain"], "plan/foo");
+    assert_eq!(f["query_ref"], query_ref);
+    // M3 negative: a tampered query_ref refuses loudly, never runs a
+    // substituted query.
+    let msg = call_err(
+        &h,
+        s,
+        "think",
+        json!({ "ref": vref, "query_ref": "vq1:0000000000000000" }),
+    )
+    .await;
+    assert!(msg.contains("does not match"), "{msg}");
     let r = call(&h, s, "think", json!({ "ref": vref, "view": "record" })).await;
     assert_eq!(r["kind"], "view");
     assert_eq!(r["query"]["brain"], "plan/foo");

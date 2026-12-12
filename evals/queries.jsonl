@@ -21,3 +21,6 @@
 {"id": "q029", "query": "patch versus supersede decision", "relevant": [{"doc": "relearn", "grade": 2}, {"doc": "learn", "grade": 1}]}
 {"id": "q032", "query": "what confidence should newly written records start at", "relevant": [{"doc": "learn", "grade": 1}, {"doc": "seed", "grade": 1}]}
 {"id": "q033", "query": "when should an agent write back to memory instead of just searching", "relevant": [{"doc": "think", "grade": 1}, {"doc": "learn", "grade": 1}]}
+{"id": "q034", "query": "budget_tokens next_offset", "relevant": [{"doc": "think", "grade": 2}]}
+{"id": "q035", "query": "needs_evidence", "relevant": [{"doc": "learn", "grade": 2}]}
+{"id": "q036", "query": "min_confidence budget_tokens", "relevant": [{"doc": "think", "grade": 2}, {"doc": "learn", "grade": 1}]}

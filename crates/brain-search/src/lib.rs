@@ -12,12 +12,17 @@ pub mod bridges;
 pub mod envelope;
 pub mod error;
 pub mod hash;
+pub mod sparse;
 pub mod think;
 
 pub use bridge::{
     bridge_for, bridges, follow, AttachedViews, Bridge, FollowOpts, Found, Space, ViewRunner,
 };
-pub use envelope::{Envelope, FocusReport, Follow, Lead, Payload, ThinkResponse};
+pub use envelope::{
+    bounded_lead_note, dedupe_leads, AbstentionMode, AbstentionSignal, Envelope, FocusReport,
+    Follow, Lead, Payload, ThinkResponse, ViewEchoMode, MAX_LEAD_NOTE_CHARS,
+};
 pub use error::{Result, SearchError};
 pub use hash::content_hash;
-pub use think::{think, AttachedBrain, ThinkArgs};
+pub use sparse::SparseMode;
+pub use think::{think, AttachedBrain, BlendConfig, ThinkArgs};

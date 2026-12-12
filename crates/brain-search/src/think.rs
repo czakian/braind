@@ -12,12 +12,17 @@ use std::collections::BTreeMap;
 
 use brain_core::{BrainName, Pointer};
 use brain_embed::codec::colbert_from_f16_bytes;
-use brain_embed::{Embedder, LateInteractionEncoder, NaiveMaxSim, Reranker, TokenMatrix};
+use brain_embed::{
+    BlockedMaxSim, Embedder, LateInteractionEncoder, MaxSimMode, NaiveMaxSim, Reranker, TokenMatrix,
+};
 use brain_store::{Knowledge, Partition, RowQuery, SearchSpec};
 
 use crate::bridge::{bridges, Bridge, Found, Space, ViewRunner, ROW_BRIDGE};
 use crate::bridges::row::RowFound;
-use crate::envelope::{FocusReport, ThinkResponse};
+use crate::envelope::{
+    bounded_lead_note, dedupe_leads, AbstentionSignal, Envelope, FocusReport, Payload,
+    ThinkResponse,
+};
 use crate::error::{invalid, Result};
 
 // §5.3: global pool size and blend weights.
@@ -28,6 +33,144 @@ const W_MAXSIM: f32 = 0.7;
 const W_CONF: f32 = 0.1;
 const W_RECENCY: f32 = 0.1;
 const W_UTILITY: f32 = 0.1;
+// M5 fusion (sparse on): MaxSim still adjudicates, sparse widens + ranks.
+const W_MAXSIM_SPARSE: f32 = 0.62;
+const W_SPARSE: f32 = 0.18;
+const W_PRIOR_SPARSE: f32 = 0.2 / 3.0;
+
+/// M7 blend/pool calibration config. `Default` is the inherited full
+/// blend (dense path); [`BlendConfig::full`] gives the sparse variant.
+/// Ablation arms differ only in these fields (plus `ThinkArgs::sparse`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlendConfig {
+    pub top_k: usize,
+    pub w_maxsim: f32,
+    pub w_confidence: f32,
+    pub w_recency: f32,
+    pub w_utility: f32,
+    pub w_sparse: f32,
+    /// Weight on z-scored `-distance` (dense-only and dense+sparse arms).
+    pub w_dense: f32,
+    /// Rank by dense distance alone (no MaxSim, no priors, no sparse).
+    pub dense_only: bool,
+    /// Include the MaxSim term (ignored when `dense_only`).
+    pub use_maxsim: bool,
+}
+
+impl Default for BlendConfig {
+    fn default() -> Self {
+        Self::full(false)
+    }
+}
+
+impl BlendConfig {
+    pub fn full(sparse: bool) -> Self {
+        if sparse {
+            Self {
+                top_k: TOP_K,
+                w_maxsim: W_MAXSIM_SPARSE,
+                w_confidence: W_PRIOR_SPARSE,
+                w_recency: W_PRIOR_SPARSE,
+                w_utility: W_PRIOR_SPARSE,
+                w_sparse: W_SPARSE,
+                w_dense: 0.0,
+                dense_only: false,
+                use_maxsim: true,
+            }
+        } else {
+            Self {
+                top_k: TOP_K,
+                w_maxsim: W_MAXSIM,
+                w_confidence: W_CONF,
+                w_recency: W_RECENCY,
+                w_utility: W_UTILITY,
+                w_sparse: 0.0,
+                w_dense: 0.0,
+                dense_only: false,
+                use_maxsim: true,
+            }
+        }
+    }
+    pub fn dense_only() -> Self {
+        Self {
+            top_k: TOP_K,
+            w_maxsim: 0.0,
+            w_confidence: 0.0,
+            w_recency: 0.0,
+            w_utility: 0.0,
+            w_sparse: 0.0,
+            w_dense: 0.0,
+            dense_only: true,
+            use_maxsim: false,
+        }
+    }
+    /// Dense + sparse only: z-scored dense distance and BM25, no
+    /// MaxSim, no priors (weights 0.5/0.5, documented simplex).
+    pub fn dense_sparse() -> Self {
+        Self {
+            w_maxsim: 0.0,
+            w_confidence: 0.0,
+            w_recency: 0.0,
+            w_utility: 0.0,
+            w_sparse: 0.5,
+            w_dense: 0.5,
+            dense_only: false,
+            use_maxsim: false,
+            ..Self::default()
+        }
+    }
+    /// Dense + MaxSim only: no priors, no sparse term.
+    pub fn maxsim_only() -> Self {
+        Self {
+            w_maxsim: 1.0,
+            w_confidence: 0.0,
+            w_recency: 0.0,
+            w_utility: 0.0,
+            w_sparse: 0.0,
+            dense_only: false,
+            use_maxsim: true,
+            ..Self::default()
+        }
+    }
+    /// Full blend minus one named prior (`confidence|recency|utility`).
+    pub fn without_prior(sparse: bool, prior: &str) -> Self {
+        let mut c = Self::full(sparse);
+        match prior {
+            "confidence" => c.w_confidence = 0.0,
+            "recency" => c.w_recency = 0.0,
+            "utility" => c.w_utility = 0.0,
+            _ => {}
+        }
+        c
+    }
+    pub fn with_top_k(mut self, top_k: usize) -> Self {
+        self.top_k = top_k.max(1);
+        self
+    }
+    /// Set W_MAXSIM on the weight simplex: clamp to [0,1] and rescale
+    /// every other non-zero weight so all weights still sum to their
+    /// previous total (1.0 for the full blend). `w=1` == `maxsim_only`.
+    pub fn with_w_maxsim(mut self, w: f32) -> Self {
+        let w = if w.is_finite() {
+            w.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let others =
+            self.w_confidence + self.w_recency + self.w_utility + self.w_sparse + self.w_dense;
+        let total = self.w_maxsim + others;
+        if others > 0.0 && total > 0.0 {
+            let scale = (total - w) / others;
+            self.w_confidence *= scale;
+            self.w_recency *= scale;
+            self.w_utility *= scale;
+            self.w_sparse *= scale;
+            self.w_dense *= scale;
+        }
+        self.w_maxsim = w;
+        self
+    }
+}
 
 /// One attached partition, with its resolved retrieval window (the daemon
 /// computes it from manifest/attach: `None` for pinned brains).
@@ -56,6 +199,17 @@ pub struct ThinkArgs {
     /// An exact row selection (`where`, §8.3): alone it is the whole
     /// search; with a query, the text ranks the rows it selects.
     pub rows: Option<RowQuery>,
+    /// M5: run the BM25 lexical leg and fuse it before MaxSim.
+    pub sparse: bool,
+    /// M7: blend/pool config. `None` resolves to `full(sparse)`, which
+    /// reproduces the pre-M7 ranking exactly.
+    pub blend: Option<BlendConfig>,
+    /// M9: answer as of this instant from derived validity intervals.
+    /// `None` (default) is byte-identical to pre-M9 behaviour.
+    pub as_of: Option<chrono::DateTime<chrono::Utc>>,
+    /// M9: emit the typed abstention signal when only shadowed/tombstoned
+    /// versions match (flag-gated, `BRAIND_ABSTENTION` at the daemon).
+    pub abstention: bool,
 }
 
 /// Population mean/σ for z-scoring the MaxSim pool (§5.3).
@@ -141,11 +295,25 @@ pub async fn think(
             }
         }
     }
-    let (candidates, ranked) = if args.query.trim().is_empty() {
+    // M9 point-in-time: derived-validity search over the append-only
+    // history. Additive — the default (no as_of) path below is unchanged.
+    if let Some(as_of) = args.as_of {
+        if args.rows.is_some() {
+            return Err(invalid(
+                "as_of scopes record history; where selects current rows — pass one or the other",
+            ));
+        }
+        if args.query.trim().is_empty() {
+            return Err(invalid("an as_of search needs a query"));
+        }
+        return historical_think(stores, embedder, args, as_of).await;
+    }
+    let (candidates, ranked, channels) = if args.query.trim().is_empty() {
         let Some(rows) = &args.rows else {
             return Err(invalid("a search needs a query, a where, or both"));
         };
-        exact_candidates(stores, rows, args)?
+        let (c, r) = exact_candidates(stores, rows, args)?;
+        (c, r, BTreeMap::new())
     } else {
         semantic_candidates(stores, embedder, encoder, args).await?
     };
@@ -216,6 +384,15 @@ pub async fn think(
         else {
             continue;
         };
+        // M3: bound lead prose and drop duplicate leads within
+        // this envelope only. Stripping a lead from a later
+        // envelope because an earlier one carried it would make
+        // each envelope's graph edges depend on page rank/offset
+        // (a follow-up page fetched alone would lose them).
+        for lead in &mut envelope.leads {
+            lead.note = bounded_lead_note(&lead.note);
+        }
+        envelope.leads = dedupe_leads(envelope.leads);
         envelope.cost = envelope.compute_cost();
         let cost = envelope.cost;
         if spent + cost > budget && !results.is_empty() {
@@ -227,13 +404,379 @@ pub async fn think(
         results.push(envelope);
     }
 
+    // M9 abstention (flag-gated): a lexical match that exists only in
+    // shadowed/tombstoned versions is signalled, never surfaced as current.
+    let abstention = if args.abstention && args.rows.is_none() {
+        detect_abstention(stores, args).await?
+    } else {
+        None
+    };
     Ok(ThinkResponse {
         results,
         truncated,
         next_offset,
         coverage,
+        channels,
         focus,
+        as_of: None,
+        abstention,
     })
+}
+
+fn parse_ts(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|t| t.with_timezone(&chrono::Utc))
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    let (mut dot, mut na, mut nb) = (0f32, 0f32, 0f32);
+    for (x, y) in a.iter().zip(b) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    if na <= 0.0 || nb <= 0.0 || !dot.is_finite() {
+        0.0
+    } else {
+        dot / (na.sqrt() * nb.sqrt())
+    }
+}
+
+/// M9: point-in-time search. For each entity the version valid at `as_of`
+/// (derived, never stored) is embedded on the fly — shadowed versions have
+/// no chunk rows left — and ranked by cosine against the query.
+async fn historical_think(
+    stores: &[AttachedBrain<'_>],
+    embedder: &dyn Embedder,
+    args: &ThinkArgs,
+    as_of: chrono::DateTime<chrono::Utc>,
+) -> Result<ThinkResponse> {
+    use brain_core::{derive_validity, version_at, VersionEvent};
+    // Windows are anchored to now by the daemon; composing them with a
+    // historical instant is refused loudly rather than silently dropped.
+    if stores.iter().any(|s| s.window_floor.is_some()) {
+        return Err(invalid(
+            "as_of does not compose with a retrieval window on an attached brain; attach without a window or drop as_of",
+        ));
+    }
+    let query_vec = embedder.embed_query(&args.query).await?;
+    let mut docs: Vec<(usize, brain_store::RecordRow, bool)> = Vec::new();
+    for (brain_idx, store) in stores.iter().enumerate() {
+        let records = store.knowledge.scan_records().await?;
+        let mut by_entity: BTreeMap<String, Vec<brain_store::RecordRow>> = BTreeMap::new();
+        for r in records {
+            by_entity.entry(r.entity_id.clone()).or_default().push(r);
+        }
+        for (entity, versions) in by_entity {
+            let events: Vec<VersionEvent> = versions
+                .iter()
+                .filter_map(|r| {
+                    parse_ts(&r.created_at).map(|created_at| VersionEvent {
+                        version_id: r.version_id.clone(),
+                        rev: r.rev,
+                        created_at,
+                        tombstone: r.tombstone,
+                    })
+                })
+                .collect();
+            // A version whose timestamp cannot be parsed is skipped on
+            // its own; it does not drop the whole entity.
+            let intervals = derive_validity(events);
+            let Some(hit) = version_at(&intervals, as_of) else {
+                continue;
+            };
+            let Some(row) = versions.iter().find(|r| r.version_id == hit.version_id) else {
+                continue;
+            };
+            // View descriptors answer live, never historically as chunks.
+            if row.kind == crate::bridges::view::VIEW_KIND {
+                continue;
+            }
+            if !row_in_scope(row, args, None) {
+                continue;
+            }
+            let is_current = store
+                .partition
+                .resolve(&entity)?
+                .is_some_and(|s| s.current_version_id == row.version_id && !s.tombstoned);
+            docs.push((brain_idx, row.clone(), !is_current));
+        }
+    }
+    // Bounded excerpts through the one embed-text composition (M4):
+    // chunk the body, take the first chunk — never the whole body.
+    let first_chunks: Vec<String> = docs
+        .iter()
+        .map(|(_, r, _)| {
+            brain_core::chunk::chunk(
+                &r.body,
+                brain_core::chunk::ContentType::Markdown,
+                brain_core::chunk::DEFAULT_MAX_TOKENS,
+            )
+            .into_iter()
+            .next()
+            .map(|c| c.text)
+            .unwrap_or_default()
+        })
+        .collect();
+    let texts: Vec<String> = docs
+        .iter()
+        .zip(&first_chunks)
+        .map(|((_, r, _), c)| brain_embed::embed_text_current(&r.title, "", c))
+        .collect();
+    let vecs = if texts.is_empty() {
+        Vec::new()
+    } else {
+        embedder.embed_docs(&texts).await?
+    };
+    let mut envelopes: Vec<Envelope> = Vec::new();
+    for (((brain_idx, row, stale), vec), excerpt) in docs.into_iter().zip(vecs).zip(first_chunks) {
+        let store = &stores[brain_idx];
+        let score = cosine(&query_vec, &vec);
+        if !score.is_finite() {
+            continue;
+        }
+        let record_ptr = Pointer::record(store.brain.clone(), &row.entity_id);
+        let chunk_ptr = Pointer::chunk(
+            store.brain.clone(),
+            &row.entity_id,
+            brain_core::ChunkRange::single(0),
+        );
+        let raw = serde_json::from_value::<brain_core::record::Kind>(serde_json::Value::String(
+            row.kind.clone(),
+        ))
+        .map(|k| k.semantics().flagged_raw)
+        .unwrap_or(true);
+        // A stale hit's chunk pointer would follow into the CURRENT
+        // version (or fail on a tombstone): follow its record instead,
+        // where record/chain views answer for the entity itself.
+        let (pointer, follow) = if stale {
+            (
+                record_ptr.clone(),
+                crate::envelope::Follow {
+                    pointer: record_ptr.clone(),
+                    views: vec!["record", "evidence", "chain"],
+                },
+            )
+        } else {
+            (
+                chunk_ptr.clone(),
+                crate::envelope::Follow {
+                    pointer: chunk_ptr,
+                    views: crate::bridges::chunk::VIEWS.to_vec(),
+                },
+            )
+        };
+        envelopes.push(Envelope {
+            pointer,
+            brain: store.brain.clone(),
+            answered_by: "semantic",
+            score,
+            cost: 0,
+            excerpt,
+            follow,
+            leads: vec![],
+            payload: Payload::Chunk {
+                record: record_ptr,
+                title: row.title.clone(),
+                kind: row.kind.clone(),
+                topics: row.topics.clone(),
+                confidence: row.confidence,
+                stale,
+                raw,
+                needs_evidence: row.needs_evidence,
+                breadcrumb: String::new(),
+                chunk_index: 0,
+            },
+        });
+    }
+    envelopes.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let n = args.n.unwrap_or(DEFAULT_N).max(1);
+    let budget = args.budget_tokens.unwrap_or(DEFAULT_BUDGET);
+    let mut coverage: BTreeMap<BrainName, f32> = BTreeMap::new();
+    for e in &envelopes {
+        let entry = coverage.entry(e.brain.clone()).or_insert(f32::NEG_INFINITY);
+        if e.score > *entry {
+            *entry = e.score;
+        }
+    }
+    let mut results = Vec::new();
+    let mut spent = 0usize;
+    let mut truncated = false;
+    let mut next_offset = None;
+    for (rank, mut e) in envelopes.into_iter().enumerate().skip(args.offset) {
+        if results.len() >= n {
+            truncated = true;
+            next_offset = Some(rank);
+            break;
+        }
+        e.cost = e.compute_cost();
+        if spent + e.cost > budget && !results.is_empty() {
+            truncated = true;
+            next_offset = Some(rank);
+            break;
+        }
+        spent += e.cost;
+        results.push(e);
+    }
+    let focus = args.focus_brain.as_ref().map(|fb| {
+        let score = coverage.get(fb).copied();
+        let best_other = coverage
+            .iter()
+            .filter(|(b, _)| *b != fb)
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(b, s)| (b.clone(), *s));
+        FocusReport {
+            brain: fb.clone(),
+            signal: match (&score, &best_other) {
+                (None, _) => "absent",
+                (Some(_), None) => "leading",
+                (Some(s), Some((_, o))) => {
+                    if s >= o {
+                        "leading"
+                    } else {
+                        "trailing"
+                    }
+                }
+            },
+            score,
+            best_other: best_other.as_ref().map(|(b, _)| b.clone()),
+            best_other_score: best_other.as_ref().map(|(_, s)| *s),
+            margin: match (score, &best_other) {
+                (Some(s), Some((_, o))) => Some(s - o),
+                _ => None,
+            },
+        }
+    });
+    Ok(ThinkResponse {
+        results,
+        truncated,
+        next_offset,
+        coverage,
+        channels: BTreeMap::new(),
+        focus,
+        as_of: Some(as_of.to_rfc3339()),
+        abstention: None,
+    })
+}
+
+/// Distinctive-token coverage: the fraction of query tokens present in
+/// the document. A match needs a majority (>0.5) — a shared generic word
+/// in a revised title/body neither answers nor suppresses abstention.
+fn doc_matches(query: &str, doc: &str) -> bool {
+    let q: std::collections::HashSet<String> = crate::sparse::tokenize(query).into_iter().collect();
+    if q.is_empty() {
+        return false;
+    }
+    let d: std::collections::HashSet<String> = crate::sparse::tokenize(doc).into_iter().collect();
+    let hits = q.iter().filter(|t| d.contains(*t)).count();
+    hits * 2 > q.len()
+}
+
+/// Whether a record row is in the caller's filtered, windowed space —
+/// the same scoping the current-version search applies, so abstention
+/// never leaks out-of-filter or out-of-window entities.
+fn row_in_scope(
+    row: &brain_store::RecordRow,
+    args: &ThinkArgs,
+    window_floor: Option<&str>,
+) -> bool {
+    if let Some(k) = &args.kind {
+        if &row.kind != k {
+            return false;
+        }
+    }
+    if !args.topics.is_empty()
+        && !row.topics.iter().any(|t| {
+            args.topics
+                .iter()
+                .any(|f| t == f || t.starts_with(&format!("{f}/")))
+        })
+    {
+        return false;
+    }
+    if !args.tags.is_empty() && !row.tags.iter().any(|t| args.tags.contains(t)) {
+        return false;
+    }
+    if let Some(mc) = args.min_confidence {
+        if row.confidence < mc {
+            return false;
+        }
+    }
+    if let Some(floor) = window_floor {
+        if row.tier != "seed" && row.created_at.as_str() < floor {
+            return false;
+        }
+    }
+    true
+}
+
+/// M9: signal only when the query's distinctive terms exist SOLELY in
+/// shadowed/tombstoned versions — no live current record in the filtered
+/// space covers them. Never runs under `where` (records are not returned
+/// there); the caller guards that.
+async fn detect_abstention(
+    stores: &[AttachedBrain<'_>],
+    args: &ThinkArgs,
+) -> Result<Option<AbstentionSignal>> {
+    let query = &args.query;
+    if crate::sparse::tokenize(query).is_empty() {
+        return Ok(None);
+    }
+    let mut refs: Vec<String> = Vec::new();
+    let (mut shadowed, mut tombstoned) = (false, false);
+    let mut any_current_answers = false;
+    for store in stores {
+        let records = store.knowledge.scan_records().await?;
+        let mut by_entity: BTreeMap<String, Vec<brain_store::RecordRow>> = BTreeMap::new();
+        for r in records {
+            by_entity.entry(r.entity_id.clone()).or_default().push(r);
+        }
+        for (entity, versions) in by_entity {
+            let Some(shadow) = store.partition.resolve(&entity)? else {
+                continue;
+            };
+            let floor = store.window_floor.as_deref();
+            // Global gate: any live current record in scope that covers
+            // the query means the query is answered, not abstained.
+            if !shadow.tombstoned {
+                if let Some(cur) = versions
+                    .iter()
+                    .find(|r| r.version_id == shadow.current_version_id)
+                {
+                    if row_in_scope(cur, args, floor)
+                        && doc_matches(query, &format!("{} {}", cur.title, cur.body))
+                    {
+                        any_current_answers = true;
+                    }
+                }
+            }
+            let stale_matches = versions
+                .iter()
+                .filter(|r| r.version_id != shadow.current_version_id || shadow.tombstoned)
+                .filter(|r| row_in_scope(r, args, floor))
+                .any(|r| doc_matches(query, &format!("{} {}", r.title, r.body)));
+            if stale_matches {
+                if shadow.tombstoned {
+                    tombstoned = true;
+                } else {
+                    shadowed = true;
+                }
+                refs.push(Pointer::record(store.brain.clone(), &entity).to_string());
+            }
+        }
+    }
+    if refs.is_empty() || any_current_answers {
+        return Ok(None);
+    }
+    refs.sort();
+    refs.dedup();
+    let reason = match (shadowed, tombstoned) {
+        (true, true) => "shadowed_and_tombstoned",
+        (true, false) => "shadowed_only",
+        _ => "tombstoned_only",
+    };
+    Ok(Some(AbstentionSignal { reason, refs }))
 }
 
 /// `where` without a query: the selected rows of every attached partition,
@@ -289,16 +832,17 @@ async fn semantic_candidates(
     embedder: &dyn Embedder,
     encoder: &dyn LateInteractionEncoder,
     args: &ThinkArgs,
-) -> Result<(Vec<Candidate>, Vec<usize>)> {
+) -> Result<(Vec<Candidate>, Vec<usize>, BTreeMap<String, usize>)> {
     let (dense, tokens) = tokio::join!(
         embedder.embed_query(&args.query),
         encoder.encode_query(&args.query)
     );
     let (query_dense, query_tokens) = (dense?, tokens?);
 
+    let blend = args.blend.unwrap_or_else(|| BlendConfig::full(args.sparse));
     // Stage 1: every bridge finds in every partition.
     let spec = SearchSpec {
-        k: TOP_K,
+        k: blend.top_k,
         window_floor: None,
         kind: args.kind.clone(),
         exclude_kind: None,
@@ -326,8 +870,44 @@ async fn semantic_candidates(
     // reranking the whole union would let an attached-but-irrelevant brain
     // shift the z-score statistics (and never read `absent` in the focus
     // report). Merge by stage-1 distance, then truncate.
+    let dense_count = candidates.len();
     candidates.sort_by(|a, b| a.found.distance.total_cmp(&b.found.distance));
-    candidates.truncate(TOP_K);
+    candidates.truncate(blend.top_k);
+
+    // M5 lexical leg: BM25 candidates widen the pool BEFORE MaxSim.
+    // A lexical hit already in the dense pool only gains its sparse score;
+    // a new hit enters with worst dense distance and is adjudicated by
+    // MaxSim + fusion below. Pure punctuation/stopword queries tokenize
+    // empty and skip the leg entirely (dense-only result set).
+    let mut channels: BTreeMap<String, usize> = BTreeMap::new();
+    channels.insert("dense".to_string(), dense_count.min(blend.top_k));
+    if args.sparse {
+        let mut sparse_count = 0usize;
+        for (brain_idx, store) in stores.iter().enumerate() {
+            for bridge in bridges() {
+                for found in bridge.find_lexical(store, &args.query, &spec).await? {
+                    sparse_count += 1;
+                    if let Some(existing) = candidates.iter_mut().find(|c| {
+                        c.brain_idx == brain_idx
+                            && c.found.pointer.to_string() == found.pointer.to_string()
+                    }) {
+                        if existing.found.sparse.is_none() {
+                            existing.found.sparse = found.sparse;
+                        }
+                    } else {
+                        candidates.push(Candidate {
+                            brain_idx,
+                            bridge,
+                            found,
+                            maxsim: None,
+                            blended: 0.0,
+                        });
+                    }
+                }
+            }
+        }
+        channels.insert("sparse".to_string(), sparse_count);
+    }
 
     // Stage 2: late-interaction rerank over the candidates that carry a
     // matrix. The matrix is OPTIONAL per source (§9): a candidate without
@@ -346,7 +926,11 @@ async fn semantic_candidates(
         .iter()
         .map(|&i| mats[i].as_ref().expect("filtered"))
         .collect();
-    let scores = NaiveMaxSim.maxsim(&query_tokens, &mat_refs);
+    // M8: blocked kernel by default; BRAIND_MAXSIM=naive is the rollback.
+    let scores = match MaxSimMode::from_env() {
+        MaxSimMode::Blocked => BlockedMaxSim.maxsim(&query_tokens, &mat_refs),
+        MaxSimMode::Naive => NaiveMaxSim.maxsim(&query_tokens, &mat_refs),
+    };
     for (&i, s) in with_matrix.iter().zip(&scores) {
         candidates[i].maxsim = Some(*s);
     }
@@ -363,22 +947,61 @@ async fn semantic_candidates(
             false
         }
     });
+    if blend.dense_only {
+        // A non-finite dense distance would leak a -inf blended score
+        // (JSON null); drop it like a non-finite MaxSim.
+        candidates.retain(|c| {
+            if c.found.distance.is_finite() {
+                true
+            } else {
+                tracing::warn!(pointer = %c.found.pointer,
+                    "dropping candidate with non-finite dense distance");
+                false
+            }
+        });
+    }
 
     // §5.3 blend: z-scored MaxSim + confidence + recency + utility, the
     // priors supplied by each candidate's bridge.
     let now = chrono::Utc::now();
     let finite: Vec<f32> = candidates.iter().filter_map(|c| c.maxsim).collect();
     let (mean, sd) = mean_sd(finite.iter());
-    for c in &mut candidates {
+    // Sparse z-scores over the full candidate pool (missing = 0.0):
+    // a hits-only population gives a lone hit no boost and ranks
+    // weak hits below zero-match candidates.
+    let sparse_z = crate::sparse::zscore_pool(
+        &candidates
+            .iter()
+            .map(|c| c.found.sparse)
+            .collect::<Vec<_>>(),
+    );
+    let dense_vals: Vec<f32> = candidates
+        .iter()
+        .map(|c| -c.found.distance)
+        .filter(|v| v.is_finite())
+        .collect();
+    let (dmean, dsd) = mean_sd(dense_vals.iter());
+    for (idx, c) in candidates.iter_mut().enumerate() {
+        if blend.dense_only {
+            c.blended = -c.found.distance;
+            continue;
+        }
         let z = match c.maxsim {
-            Some(m) if sd > 1e-6 => (m - mean) / sd,
+            Some(m) if blend.use_maxsim && sd > 1e-6 => (m - mean) / sd,
             _ => 0.0,
         };
+        let zd = if blend.w_dense != 0.0 && dsd > 1e-6 && c.found.distance.is_finite() {
+            (-c.found.distance - dmean) / dsd
+        } else {
+            0.0
+        };
         let (confidence, utility) = c.bridge.priors(&stores[c.brain_idx], &c.found)?;
-        c.blended = W_MAXSIM * z
-            + W_CONF * confidence
-            + W_RECENCY * recency(&c.found.at, now)
-            + W_UTILITY * utility;
+        c.blended = blend.w_maxsim * z
+            + blend.w_dense * zd
+            + blend.w_sparse * sparse_z[idx]
+            + blend.w_confidence * confidence
+            + blend.w_recency * recency(&c.found.at, now)
+            + blend.w_utility * utility;
     }
 
     // Best candidate per (brain, group), then rank.
@@ -394,7 +1017,7 @@ async fn semantic_candidates(
     }
     let mut ranked: Vec<usize> = best.into_values().collect();
     ranked.sort_by(|a, b| candidates[*b].blended.total_cmp(&candidates[*a].blended));
-    Ok((candidates, ranked))
+    Ok((candidates, ranked, channels))
 }
 
 #[cfg(test)]
@@ -507,6 +1130,68 @@ mod tests {
         publish(p, k, record, vec![chunk]).await.unwrap();
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn learn_timed(
+        p: &Partition,
+        k: &Knowledge,
+        embedder: &HashEmbedder,
+        entity: &str,
+        version: &str,
+        title: &str,
+        body: &str,
+        at: &str,
+        tombstone: bool,
+    ) {
+        let text = format!("{title} {body}");
+        let dense = embedder
+            .embed_docs(std::slice::from_ref(&text))
+            .await
+            .unwrap()
+            .remove(0);
+        let mat = encoder_docs(embedder, &text).await;
+        let record = RecordRow {
+            entity_id: entity.into(),
+            version_id: version.into(),
+            rev: 0,
+            created_at: at.into(),
+            kind: "insight".into(),
+            tier: "learned".into(),
+            title: title.into(),
+            body: body.into(),
+            topics: vec![],
+            tags: vec![],
+            confidence: 0.8,
+            needs_evidence: false,
+            evidence: "[]".into(),
+            links: vec![],
+            origin: "{}".into(),
+            tombstone,
+            reason: tombstone.then(|| "test".to_string()),
+            query: None,
+        };
+        let chunks = if tombstone {
+            vec![]
+        } else {
+            vec![ChunkRow {
+                version_id: version.into(),
+                entity_id: entity.into(),
+                chunk_index: 0,
+                breadcrumb: String::new(),
+                text: body.into(),
+                dense: Some(dense),
+                colbert: Some(colbert_to_f16_bytes(&mat)),
+                colbert_tokens: mat.tokens() as i32,
+                created_at: at.into(),
+                tier: "learned".into(),
+                kind: "insight".into(),
+                topics: vec![],
+                tags: vec![],
+                confidence: 0.8,
+            }]
+        };
+        publish(p, k, record, chunks).await.unwrap();
+    }
+
     async fn encoder_docs(e: &HashEmbedder, text: &str) -> TokenMatrix {
         e.encode_docs(&[text.to_string()]).await.unwrap().remove(0)
     }
@@ -589,6 +1274,287 @@ mod tests {
         assert_eq!(resp.results[0].title(), "tokio channels");
         assert!(!resp.truncated);
         assert!(resp.coverage.contains_key(&n("b")));
+    }
+
+    // M5: exact-term query — sparse leg surfaces the identifier-bearing
+    // record and reports per-channel accounting; a punctuation-only query
+    // falls back to the dense-only result set, never an error.
+    #[tokio::test]
+    async fn sparse_leg_fuses_exact_terms_and_punctuation_is_dense_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        learn(
+            &p,
+            &k,
+            &e,
+            "e1",
+            "v1",
+            "generic memory",
+            "generic discussion of recall and memory topics",
+            &[],
+            &[],
+        )
+        .await;
+        learn(
+            &p,
+            &k,
+            &e,
+            "e2",
+            "w1",
+            "paging contract",
+            "envelopes carry budget_tokens and a next_offset cursor for paging",
+            &[],
+            &[],
+        )
+        .await;
+        let stores = [store(&p, &k)];
+        let sparse = think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "budget_tokens next_offset".into(),
+                sparse: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sparse.results[0].record().unwrap().to_string(), "b:e2");
+        assert_eq!(sparse.channels.get("sparse").copied().unwrap_or(0), 1);
+        assert!(sparse.channels.contains_key("dense"));
+        let dense = think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "budget_tokens next_offset".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!dense.channels.contains_key("sparse"));
+        let punct = think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "the and of".into(),
+                sparse: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(punct.results.len(), dense.results.len().min(2));
+        // `where`-only exact query never touches the sparse leg.
+        assert!(!punct.channels.contains_key("sparse") || punct.channels.get("sparse") == Some(&0));
+    }
+
+    // M7: ablation arms differ only in the stated knob.
+    #[test]
+    fn blend_config_arms_differ_only_in_stated_knob() {
+        let full = BlendConfig::full(false);
+        assert_eq!(full, BlendConfig::default());
+        assert_eq!(
+            (
+                full.top_k,
+                full.w_maxsim,
+                full.w_confidence,
+                full.w_recency,
+                full.w_utility
+            ),
+            (100, 0.7, 0.1, 0.1, 0.1)
+        );
+        let sparse = BlendConfig::full(true);
+        assert_eq!((sparse.w_maxsim, sparse.w_sparse), (0.62, 0.18));
+        for (prior, get) in [
+            (
+                "confidence",
+                (|c: &BlendConfig| c.w_confidence) as fn(&BlendConfig) -> f32,
+            ),
+            ("recency", |c: &BlendConfig| c.w_recency),
+            ("utility", |c: &BlendConfig| c.w_utility),
+        ] {
+            let loo = BlendConfig::without_prior(false, prior);
+            assert_eq!(get(&loo), 0.0, "{prior}");
+            // Every other field is untouched.
+            let mut expect = full;
+            match prior {
+                "confidence" => expect.w_confidence = 0.0,
+                "recency" => expect.w_recency = 0.0,
+                _ => expect.w_utility = 0.0,
+            }
+            assert_eq!(loo, expect, "{prior}");
+        }
+        let d = BlendConfig::dense_only();
+        assert!(d.dense_only && !d.use_maxsim && d.w_maxsim == 0.0);
+        let m = BlendConfig::maxsim_only();
+        assert!(m.use_maxsim && m.w_confidence == 0.0 && m.w_utility == 0.0);
+        // Non-finite / empty inputs: defaults stay finite.
+        assert!(full.w_maxsim.is_finite() && sparse.w_sparse.is_finite());
+        assert_eq!(BlendConfig::default().with_top_k(0).top_k, 1);
+    }
+
+    #[tokio::test]
+    async fn ablation_arms_share_candidate_set_and_stability_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        // 12 records so top_k=5 truncates the pool.
+        for i in 0..12 {
+            learn(
+                &p,
+                &k,
+                &e,
+                &format!("e{i:02}"),
+                &format!("v{i}"),
+                &format!("topic record {i}"),
+                &format!("tokio mpsc channels async variant {i} with shared words"),
+                &[],
+                &[],
+            )
+            .await;
+        }
+        let stores = [store(&p, &k)];
+        let run_cfg = |blend: Option<BlendConfig>, sparse: bool, top_n: usize| {
+            let stores = &stores;
+            let e = &e;
+            async move {
+                think(
+                    stores,
+                    e,
+                    e,
+                    &AttachedViews(stores),
+                    &ThinkArgs {
+                        query: "tokio mpsc channels async".into(),
+                        n: Some(top_n),
+                        sparse,
+                        blend,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .results
+                .iter()
+                .map(|r| r.title().to_string())
+                .collect::<Vec<_>>()
+            }
+        };
+        // Truncated pool parity: every non-sparse arm at top_k=5 returns
+        // the same 5-candidate set (order may differ).
+        let pool = |b: BlendConfig| async move {
+            let mut v = run_cfg(Some(b.with_top_k(5)), false, 10).await;
+            v.sort();
+            v
+        };
+        let base = pool(BlendConfig::full(false)).await;
+        assert_eq!(base.len(), 5);
+        assert_eq!(pool(BlendConfig::dense_only()).await, base);
+        assert_eq!(pool(BlendConfig::maxsim_only()).await, base);
+        for prior in ["confidence", "recency", "utility"] {
+            assert_eq!(
+                pool(BlendConfig::without_prior(false, prior)).await,
+                base,
+                "{prior}"
+            );
+        }
+        // Default (None) == full, and sparse default == full(true).
+        assert_eq!(
+            run_cfg(None, false, 10).await,
+            run_cfg(Some(BlendConfig::full(false)), false, 10).await
+        );
+        assert_eq!(
+            run_cfg(None, true, 10).await,
+            run_cfg(Some(BlendConfig::full(true)), true, 10).await
+        );
+        // top_k above the per-partition fetch cap is honoured (>100 pool).
+        let wide = run_cfg(Some(BlendConfig::full(false).with_top_k(150)), false, 20).await;
+        assert_eq!(wide.len(), 12);
+    }
+
+    #[tokio::test]
+    async fn ranking_stability_high_utility_incumbent_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        // Identical title/body: dense+MaxSim tie exactly. The challenger
+        // (a1) sorts first on tie-break (group key order); only the
+        // incumbent z9's utility can hold rank 1 under the full blend.
+        learn(
+            &p,
+            &k,
+            &e,
+            "a1",
+            "v1",
+            "same title",
+            "tokio mpsc channels async shared body",
+            &[],
+            &[],
+        )
+        .await;
+        learn(
+            &p,
+            &k,
+            &e,
+            "z9",
+            "v9",
+            "same title",
+            "tokio mpsc channels async shared body",
+            &[],
+            &[],
+        )
+        .await;
+        p.record_feedback("z9", brain_store::Outcome::Used, "test", None)
+            .unwrap();
+        p.record_feedback("z9", brain_store::Outcome::Used, "test", None)
+            .unwrap();
+        assert!(
+            p.utility("z9").unwrap() > 0.9,
+            "incumbent must be high-utility"
+        );
+        assert_eq!(p.utility("a1").unwrap(), 0.0);
+        let stores = [store(&p, &k)];
+        let top = |blend: BlendConfig| {
+            let stores = &stores;
+            let e = &e;
+            async move {
+                think(
+                    stores,
+                    e,
+                    e,
+                    &AttachedViews(stores),
+                    &ThinkArgs {
+                        query: "tokio mpsc channels async".into(),
+                        n: Some(10),
+                        blend: Some(blend),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .results[0]
+                    .record()
+                    .unwrap()
+                    .to_string()
+            }
+        };
+        assert_eq!(
+            top(BlendConfig::full(false)).await,
+            "b:z9",
+            "utility must hold the incumbent"
+        );
+        // Teeth: zeroing utility lets the tie-break challenger displace it.
+        assert_eq!(
+            top(BlendConfig::without_prior(false, "utility")).await,
+            "b:a1"
+        );
     }
 
     #[tokio::test]
@@ -1334,5 +2300,476 @@ mod tests {
             .map(|l| (l.kind, l.target.as_str()))
             .collect();
         assert!(back.contains(&("backlink", "b:e9")), "{back:?}");
+    }
+
+    /// M1 contract (adversarial CJK): a budget-respecting page's charged
+    /// total never exceeds the budget (single-first-envelope exception
+    /// aside), and every CJK excerpt is charged at the corrected rate —
+    /// well above the legacy `est_tokens` price that allowed ~2.5x
+    /// overflow.
+    #[tokio::test]
+    async fn cjk_page_respects_budget_under_corrected_accounting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        let body = "向量 检索 系统 文档 ".repeat(40);
+        for i in 0..4 {
+            learn(
+                &p,
+                &k,
+                &e,
+                &format!("c{i}"),
+                &format!("cv{i}"),
+                "vector search notes",
+                &body,
+                &[],
+                &[],
+            )
+            .await;
+        }
+        let stores = [store(&p, &k)];
+        let budget = 1000usize;
+        let resp = think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "向量 检索 系统".into(),
+                n: Some(8),
+                budget_tokens: Some(budget),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!resp.results.is_empty(), "CJK records must be found");
+        let spent: usize = resp.results.iter().map(|r| r.cost).sum();
+        assert!(
+            spent <= budget || resp.results.len() == 1,
+            "page charged {spent} over budget {budget} with {} envelopes",
+            resp.results.len()
+        );
+        let legacy_mode = brain_core::chunk::AccountingMode::from_env()
+            == brain_core::chunk::AccountingMode::LegacyEst;
+        for r in &resp.results {
+            let legacy = brain_core::chunk::est_tokens(&r.excerpt);
+            if legacy_mode {
+                assert!(
+                    r.cost >= legacy + crate::envelope::LEGACY_ENVELOPE_OVERHEAD_TOKENS,
+                    "legacy cost {} vs legacy {legacy}",
+                    r.cost
+                );
+            } else {
+                assert!(
+                    r.cost > legacy + crate::envelope::ENVELOPE_OVERHEAD_TOKENS,
+                    "CJK excerpt under-corrected: cost {} vs legacy {legacy}",
+                    r.cost
+                );
+            }
+            // Recount of the serialised envelope stays within the
+            // recalibrated overhead allowance of the charged cost.
+            let serialised = serde_json::to_string(r).unwrap();
+            let recount = if legacy_mode {
+                brain_core::chunk::est_tokens(&serialised)
+            } else {
+                brain_core::chunk::TokenCounter::count_as(
+                    &serialised,
+                    brain_core::chunk::ContentClass::Json,
+                )
+            };
+            assert!(
+                recount <= r.cost + crate::envelope::envelope_overhead_tokens() + 32,
+                "recount {recount} vs charged {}",
+                r.cost
+            );
+        }
+    }
+
+    // M9: point-in-time returns the version valid then, labelled stale;
+    // current think returns the revision; as-of before any version is an
+    // empty page, not an error.
+    #[tokio::test]
+    async fn as_of_returns_version_valid_then_labelled_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        learn_timed(
+            &p,
+            &k,
+            &e,
+            "e1",
+            "v1",
+            "deploy target",
+            "alpha quixotic zephyr staging endpoint",
+            "2024-01-01T00:00:00.000000Z",
+            false,
+        )
+        .await;
+        learn_timed(
+            &p,
+            &k,
+            &e,
+            "e1",
+            "v2",
+            "deploy target",
+            "beta ordinary production endpoint",
+            "2024-06-01T00:00:00.000000Z",
+            false,
+        )
+        .await;
+        let stores = [store(&p, &k)];
+        let as_of = chrono::DateTime::parse_from_rfc3339("2024-03-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let old = think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "alpha quixotic zephyr".into(),
+                as_of: Some(as_of),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(old.as_of.as_deref(), Some("2024-03-01T00:00:00+00:00"));
+        assert_eq!(old.results.len(), 1);
+        assert!(old.results[0].excerpt.contains("alpha quixotic"));
+        match &old.results[0].payload {
+            crate::envelope::Payload::Chunk { stale, .. } => {
+                assert!(stale, "old version must be labelled stale")
+            }
+            other => panic!("expected chunk, got {other:?}"),
+        }
+        // Serialised contract: as_of carried, abstention absent.
+        let v = serde_json::to_value(&old).unwrap();
+        assert!(v.get("as_of").is_some() && v.get("abstention").is_none());
+        let now = think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "beta ordinary production".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(now.as_of.is_none());
+        assert!(now
+            .results
+            .iter()
+            .any(|r| r.excerpt.contains("beta ordinary")));
+        let before = think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "alpha".into(),
+                as_of: Some(
+                    chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
+                        .unwrap()
+                        .with_timezone(&chrono::Utc),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            before.results.is_empty(),
+            "as-of before any record: empty, not error"
+        );
+        // Negative: as_of with `where`, and as_of with an empty query,
+        // refuse loudly rather than silently ignoring one side.
+        assert!(think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "alpha".into(),
+                as_of: Some(as_of),
+                rows: Some(serde_json::from_value(serde_json::json!({})).unwrap()),
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err());
+        assert!(think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: " ".into(),
+                as_of: Some(as_of),
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err());
+        // Chain follow shows intervals.
+        let chain = crate::bridge::follow(
+            &stores[0],
+            &AttachedViews(&stores),
+            &Pointer::parse("b:e1").unwrap(),
+            Some("chain"),
+            &crate::bridge::FollowOpts::default(),
+        )
+        .await
+        .unwrap();
+        let vs = chain["versions"].as_array().unwrap();
+        assert_eq!(vs.len(), 2);
+        assert_eq!(vs[0]["valid_to"], vs[1]["valid_from"]);
+        assert!(vs[1]["valid_to"].is_null() && vs[1]["current"] == true);
+    }
+
+    // M9 abstention: shadowed-only and tombstoned-only matches signal
+    // typed abstention and never surface the stale entity as a result.
+    #[tokio::test]
+    async fn abstention_signals_shadowed_and_tombstoned_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        learn_timed(
+            &p,
+            &k,
+            &e,
+            "e1",
+            "v1",
+            "old note",
+            "xylophone quasar obsolete term",
+            "2024-01-01T00:00:00.000000Z",
+            false,
+        )
+        .await;
+        learn_timed(
+            &p,
+            &k,
+            &e,
+            "e1",
+            "v2",
+            "new note",
+            "fresh current wording here",
+            "2024-02-01T00:00:00.000000Z",
+            false,
+        )
+        .await;
+        learn_timed(
+            &p,
+            &k,
+            &e,
+            "e2",
+            "w1",
+            "gone note",
+            "zeppelin lantern forgotten term",
+            "2024-01-01T00:00:00.000000Z",
+            false,
+        )
+        .await;
+        learn_timed(
+            &p,
+            &k,
+            &e,
+            "e2",
+            "w2",
+            "gone note",
+            "",
+            "2024-02-01T00:00:00.000000Z",
+            true,
+        )
+        .await;
+        let stores = [store(&p, &k)];
+        let shadowed = think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "xylophone quasar".into(),
+                abstention: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let sig = shadowed.abstention.expect("shadowed-only must signal");
+        assert_eq!(sig.reason, "shadowed_only");
+        assert_eq!(sig.refs, vec!["b:e1".to_string()]);
+        let tomb = think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "zeppelin lantern".into(),
+                abstention: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let sig = tomb.abstention.expect("tombstoned-only must signal");
+        assert_eq!(sig.reason, "tombstoned_only");
+        assert_eq!(sig.refs, vec!["b:e2".to_string()]);
+        assert!(tomb
+            .results
+            .iter()
+            .all(|r| r.record().map(|p| p.to_string()) != Some("b:e2".to_string())));
+        // Flag off: no signal field at all (default byte-identical).
+        let off = think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "zeppelin lantern".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(off.abstention.is_none());
+        let v = serde_json::to_value(&off).unwrap();
+        assert!(v.get("abstention").is_none() && v.get("as_of").is_none());
+        // Negative control: a live record covering the query alongside a
+        // shadowed match elsewhere means the query is answered — no signal.
+        learn_timed(
+            &p,
+            &k,
+            &e,
+            "e3",
+            "x1",
+            "live note",
+            "xylophone quasar live answer",
+            "2024-01-01T00:00:00.000000Z",
+            false,
+        )
+        .await;
+        let live = think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "xylophone quasar".into(),
+                abstention: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            live.abstention.is_none(),
+            "live coverage must suppress abstention: {:?}",
+            live.abstention.map(|s| s.reason)
+        );
+        // Mixed shadowed + tombstoned in one query: both classes named.
+        learn_timed(
+            &p,
+            &k,
+            &e,
+            "e4",
+            "y1",
+            "mix old",
+            "sharedterm shadowedalpha obsolete",
+            "2024-01-01T00:00:00.000000Z",
+            false,
+        )
+        .await;
+        learn_timed(
+            &p,
+            &k,
+            &e,
+            "e4",
+            "y2",
+            "mix new",
+            "replacement wording entirely",
+            "2024-02-01T00:00:00.000000Z",
+            false,
+        )
+        .await;
+        learn_timed(
+            &p,
+            &k,
+            &e,
+            "e5",
+            "z1",
+            "mix gone",
+            "sharedterm tombedbeta obsolete",
+            "2024-01-01T00:00:00.000000Z",
+            false,
+        )
+        .await;
+        learn_timed(
+            &p,
+            &k,
+            &e,
+            "e5",
+            "z2",
+            "mix gone",
+            "",
+            "2024-02-01T00:00:00.000000Z",
+            true,
+        )
+        .await;
+        let mixed = think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "sharedterm shadowedalpha tombedbeta".into(),
+                abstention: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // Coverage needs a majority per doc: shadowed doc covers 2/3,
+        // tombstoned covers 2/3 — both signal.
+        assert_eq!(
+            mixed.abstention.as_ref().map(|s| s.reason),
+            Some("shadowed_and_tombstoned"),
+            "{:?}",
+            mixed.abstention.map(|s| s.refs)
+        );
+        // `where` hybrid never runs abstention.
+        let hybrid = think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "zeppelin lantern".into(),
+                abstention: true,
+                rows: Some(serde_json::from_value(serde_json::json!({})).unwrap()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(hybrid.abstention.is_none());
+        // Punctuation-only query: no signal, no error.
+        let punct = think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "the and of".into(),
+                abstention: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(punct.abstention.is_none());
     }
 }

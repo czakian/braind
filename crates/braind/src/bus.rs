@@ -212,6 +212,27 @@ pub struct BusEvent {
     pub follow_ref: String,
     /// RFC 3339 timestamp.
     pub at: String,
+    /// N3 (A3/A9): source incarnation, delivery id, settlement target.
+    pub incarnation: Option<String>,
+    pub delivery_id: Option<String>,
+    pub settlement_target: Option<String>,
+    pub generation: Option<u64>,
+    /// Daemon wake routing decision (A8); false = seam only.
+    pub wake_eligible: bool,
+}
+
+impl BusEvent {
+    /// Dedupe key (A3): (incarnation, event_id), never bare id.
+    pub fn dedupe_key(&self) -> (Option<String>, String) {
+        (self.incarnation.clone(), self.event_id.clone())
+    }
+    pub fn computed_delivery_id(&self) -> Option<String> {
+        self.delivery_id.clone().or_else(|| {
+            self.incarnation
+                .as_ref()
+                .map(|inc| format!("{inc}:{}", self.event_id))
+        })
+    }
 }
 
 /// The deterministic projection of an event's stored tags onto the
@@ -391,8 +412,72 @@ pub enum BusError {
         reason: String,
         cursor: OpaqueCursor,
     },
+    /// N1 (A9): a legacy event_ids-only ack could match more than
+    /// one live settlement target; refused, nothing advances.
+    #[error("ambiguous ack: {0}")]
+    AmbiguousAck(String),
+    /// N1 (A10/A12): an ack named a stale assignment generation.
+    #[error("stale assignment generation: {0}")]
+    StaleGeneration(String),
     #[error("bus: {0}")]
     Internal(String),
+}
+
+/// Target-aware ack wire/tool shape (N1, A9/A12): `target` names
+/// the settlement target (`broadcast:<owner>` | `group:<name>`);
+/// `generation` names the assignment generation for group
+/// deliveries. A legacy ack is this shape with both absent, valid
+/// ONLY for a single-target non-generation delivery.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TargetedAck {
+    pub event_ids: Vec<String>,
+    pub target: Option<String>,
+    pub generation: Option<u64>,
+}
+
+impl TargetedAck {
+    pub fn legacy(event_ids: Vec<String>) -> Self {
+        TargetedAck {
+            event_ids,
+            target: None,
+            generation: None,
+        }
+    }
+    /// Resolve this ack against the live delivery identities for
+    /// its event_ids. Delegates the single rule to brain-store
+    /// [`brain_store::resolve_ack_target`]; no second ack rule here.
+    pub fn resolve(
+        &self,
+        candidates: &[brain_store::DeliveryIdentity],
+    ) -> Result<brain_store::DeliveryIdentity, BusError> {
+        let requested = match &self.target {
+            Some(t) => Some(
+                brain_store::SettlementTarget::parse(t)
+                    .map_err(|e| BusError::Internal(e.to_string()))?,
+            ),
+            None => None,
+        };
+        let identity = brain_store::resolve_ack_target(candidates, requested.as_ref()).map_err(
+            |e| match e {
+                brain_store::StoreError::AmbiguousAck(m) => BusError::AmbiguousAck(m),
+                brain_store::StoreError::StaleGeneration { .. } => {
+                    BusError::StaleGeneration(e.to_string())
+                }
+                other => BusError::Internal(other.to_string()),
+            },
+        )?;
+        // A target-aware ack naming a generation must match it
+        // exactly; a mismatch is a stale-generation refusal (A10).
+        if let Some(gen) = self.generation {
+            if identity.generation != Some(gen) {
+                return Err(BusError::StaleGeneration(format!(
+                    "ack names generation {gen}, current is {:?}",
+                    identity.generation
+                )));
+            }
+        }
+        Ok(identity)
+    }
 }
 
 /// The contract epic 8 fills and the T3b stream service consumes.
@@ -1710,6 +1795,10 @@ fn all_after(
 }
 
 fn bus_event(local: &BrainName, ev: &SourcedEvent) -> BusEvent {
+    let incarnation = ev.incarnation.clone();
+    let delivery_id = incarnation
+        .as_ref()
+        .map(|inc| format!("{inc}:{}", ev.event.event_id));
     BusEvent {
         event_id: ev.event.event_id.clone(),
         class: daemon_class(ev.event.class),
@@ -1717,6 +1806,11 @@ fn bus_event(local: &BrainName, ev: &SourcedEvent) -> BusEvent {
         preview: EventPreview::new(&ev.event.body),
         follow_ref: format!("{local}:events:{}", ev.event.event_id),
         at: ev.event.created_at.clone(),
+        incarnation,
+        delivery_id,
+        settlement_target: None,
+        generation: None,
+        wake_eligible: false,
     }
 }
 
@@ -2729,9 +2823,8 @@ impl EventSource for AppState {
         // (shared with the inbox path).
         self.seed_checkpoint_evidence(session_id, &key, &stored)
             .await?;
-        let events = self.collect_unacked(
-            session_id, &session, &scanned, &base, &stored, &specs, false,
-        )?;
+        let events =
+            self.collect_unacked(session_id, &session, &scanned, &base, &stored, &specs, true)?;
         // Registration under the retirement guard, like the
         // inbox handoff (F3): no dead incarnation's delivered
         // evidence can be restored after its sweep.
@@ -2785,9 +2878,21 @@ impl EventSource for AppState {
             .collect();
         let frames: Vec<DeliveredBusEvent> = events
             .iter()
-            .map(|ev| DeliveredBusEvent {
-                event: bus_event(by_source[&ev.source], ev),
-                incarnation: tokens.get(&ev.event.event_id).cloned(),
+            .map(|ev| {
+                let mut event = bus_event(by_source[&ev.source], ev);
+                // A9 broadcast settlement target for this session/agent.
+                event.settlement_target = Some(format!("broadcast:{key}"));
+                if event.incarnation.is_none() {
+                    event.incarnation = tokens.get(&ev.event.event_id).cloned();
+                    event.delivery_id = event
+                        .incarnation
+                        .as_ref()
+                        .map(|inc| format!("{inc}:{}", event.event_id));
+                }
+                DeliveredBusEvent {
+                    event,
+                    incarnation: tokens.get(&ev.event.event_id).cloned(),
+                }
             })
             .collect();
         let (tx, rx) = mpsc::channel(64);
@@ -3812,6 +3917,11 @@ mod tests {
 
     fn ev(id: &str, class: EventClass, tag: &str) -> BusEvent {
         BusEvent {
+            incarnation: None,
+            delivery_id: None,
+            settlement_target: None,
+            generation: None,
+            wake_eligible: false,
             event_id: id.into(),
             class,
             tag: tag.into(),
@@ -3823,6 +3933,11 @@ mod tests {
 
     fn sev(id: &str, brain: &str) -> BusEvent {
         BusEvent {
+            incarnation: None,
+            delivery_id: None,
+            settlement_target: None,
+            generation: None,
+            wake_eligible: false,
             event_id: id.into(),
             class: EventClass::Chat,
             tag: brain.into(),
@@ -3830,6 +3945,78 @@ mod tests {
             follow_ref: format!("{brain}:events:{id}"),
             at: "2026-11-27T00:00:00Z".into(),
         }
+    }
+
+    // ── N1 tests ──────────────────────────────────────────────────
+    fn n1_identity(
+        target: brain_store::SettlementTarget,
+        generation: Option<u64>,
+    ) -> brain_store::DeliveryIdentity {
+        brain_store::DeliveryIdentity {
+            target,
+            source: BrainName::parse("alice/host1/space").unwrap(),
+            incarnation: "inc1".into(),
+            event_id: "E1".into(),
+            seq: 1,
+            generation,
+        }
+    }
+
+    #[test]
+    fn n1_targeted_ack_legacy_compat_ambiguous_and_stale() {
+        let b = n1_identity(
+            brain_store::SettlementTarget::Broadcast {
+                owner: "sess1".into(),
+            },
+            None,
+        );
+        let g = n1_identity(
+            brain_store::SettlementTarget::Group { name: "g".into() },
+            Some(3),
+        );
+        // Legacy ack, ordinary single-target session: valid.
+        assert!(TargetedAck::legacy(vec!["E1".into()])
+            .resolve(std::slice::from_ref(&b))
+            .is_ok());
+        // Legacy ack over broadcast+group overlap: ambiguous (A9).
+        assert!(matches!(
+            TargetedAck::legacy(vec!["E1".into()]).resolve(&[b.clone(), g.clone()]),
+            Err(BusError::AmbiguousAck(_))
+        ));
+        // Legacy ack over only a generation delivery: refused (A12).
+        assert!(TargetedAck::legacy(vec!["E1".into()])
+            .resolve(std::slice::from_ref(&g))
+            .is_err());
+        // Target-aware ack with the current generation resolves.
+        let ok = TargetedAck {
+            event_ids: vec!["E1".into()],
+            target: Some("group:g".into()),
+            generation: Some(3),
+        };
+        assert_eq!(ok.resolve(&[b, g.clone()]).unwrap().generation, Some(3));
+        // Target-aware ack with a stale generation refuses loudly.
+        let stale = TargetedAck {
+            event_ids: vec!["E1".into()],
+            target: Some("group:g".into()),
+            generation: Some(2),
+        };
+        assert!(matches!(
+            stale.resolve(std::slice::from_ref(&g)),
+            Err(BusError::StaleGeneration(_))
+        ));
+    }
+
+    #[test]
+    fn n1_preview_and_digest_never_ack() {
+        // Building a preview/digest is presentation only: no ack
+        // shape is constructed and no cursor type is touched.
+        let e = ev("E1", EventClass::Blocker, "space");
+        let preview = EventPreview::new("secret body");
+        assert_eq!(preview.text(), "secret body");
+        let digest =
+            BusDigest::new(vec![(EventClass::Blocker, 1)], vec!["E1".into()], false).unwrap();
+        assert_eq!(digest.oldest_unacked_event_ids(), ["E1"]);
+        let _ = e;
     }
 
     /// An event's source is the brain of its own row pointer
@@ -4447,6 +4634,11 @@ mod tests {
         let from_inbox = render_envelope_digest(&inbox);
         let from_stream = render_stream_digest(
             &[BusEvent {
+                incarnation: None,
+                delivery_id: None,
+                settlement_target: None,
+                generation: None,
+                wake_eligible: false,
                 event_id: "e9".into(),
                 class: EventClass::Blocker,
                 tag: "space/topic".into(),
@@ -4503,6 +4695,11 @@ mod tests {
 
     fn p1_event(item: &InboxItem) -> BusEvent {
         BusEvent {
+            incarnation: None,
+            delivery_id: None,
+            settlement_target: None,
+            generation: None,
+            wake_eligible: false,
             event_id: item.event_id.clone(),
             class: item.class,
             tag: item.tag.clone(),

@@ -105,6 +105,12 @@ message RegisterFrame {
   string parent_agent_id = 7;
   repeated string subscriptions = 8;
   bytes cursor = 9;
+  // N2 opt-in explicit role identity (distinct from persona); empty = no role.
+  string role = 10;
+  bool force_role = 11;
+  // N3 eager wake opt-in (A5): shim registers wake-capable at start.
+  bool wake_capable = 12;
+  string wake_adapter = 13;
 }
 
 // The ONLY cursor-advancing frame: names event_ids the agent has
@@ -130,6 +136,26 @@ message UnsubscribeFrame {
 
 message HeartbeatFrame {}
 
+// N3 adapter outcome (A6): separate from ack evidence, never advances cursor.
+enum WakeOutcomeKind {
+  WAKE_OUTCOME_UNSPECIFIED = 0;
+  WAKE_OUTCOME_ACCEPTED = 1;
+  WAKE_OUTCOME_TURN_STARTED = 2;
+  WAKE_OUTCOME_UNKNOWN = 3;
+  WAKE_OUTCOME_FAILED = 4;
+  WAKE_OUTCOME_DEFERRED_TO_SEAM = 5;
+  WAKE_OUTCOME_QUEUED = 6;
+}
+
+message WakeOutcomeFrame {
+  string event_id = 1;
+  string delivery_id = 2;
+  string source_incarnation = 3;
+  WakeOutcomeKind outcome = 4;
+  string reason = 5;
+  string adapter = 6;
+}
+
 message ClientFrame {
   oneof frame {
     RegisterFrame register = 1;
@@ -138,6 +164,7 @@ message ClientFrame {
     SubscribeFrame subscribe = 4;
     UnsubscribeFrame unsubscribe = 5;
     HeartbeatFrame heartbeat = 6;
+    WakeOutcomeFrame wake_outcome = 7;
   }
 }
 
@@ -161,6 +188,14 @@ message EventFrame {
   string follow_ref = 6;
   // RFC 3339 timestamp of the event.
   string at = 7;
+  // N3 (A3/A9): source incarnation + delivery id; shim dedupes on
+  // (source_incarnation, event_id). delivery_id = "<incarnation>:<event_id>".
+  string source_incarnation = 8;
+  string delivery_id = 9;
+  string settlement_target = 10;
+  uint64 assignment_generation = 11;
+  // Daemon routing decision (A8): false = seam/digest only, no wake attempt.
+  bool wake_eligible = 12;
 }
 
 // The client's cursor can no longer be honored (e.g. pre-window):

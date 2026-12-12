@@ -44,6 +44,7 @@ USAGE:
                                       clients without a headersHelper (codex, agy)
   braind shim [--remote <url>] [--harness <name>] [--model <name>] [--harness-session <id>]
               [--persona <label>] [--parent-agent-id <id>] [--subscribe <spec>[,<spec>...]]
+              [--wake off|seam|on] [--supervise <agy|claude>] [--supervised-program <path>]
                                       a stdio MCP server relayed to the running daemon over
                                       gRPC ([grpc] listener or remote URL; needs --features grpc);
                                       holds the Session stream for bus digest delivery
@@ -552,6 +553,9 @@ async fn shim(home: PathBuf, mut args: Args) {
     let persona = args.value("--persona");
     let parent_agent_id = args.value("--parent-agent-id");
     let subscribe = args.value("--subscribe");
+    let wake_arg = args.value("--wake");
+    let supervise = args.value("--supervise");
+    let supervised_program = args.value("--supervised-program");
     let extra = args.positional();
     if !extra.is_empty() {
         die(format!("unexpected arguments {extra:?}"));
@@ -597,11 +601,29 @@ async fn shim(home: PathBuf, mut args: Args) {
     // with `connect`) so a relaunched shim resumes its own session.
     // T3c: the local stream buffer mirrors the dialed daemon's
     // configured session buffer.
+    let wake_mode = match wake_arg.as_deref() {
+        Some(v) => braind::config::WakeMode::parse(v).unwrap_or_else(|e| die(e)),
+        None => config.bus.wake,
+    };
+    if let Some(sup) = &supervise {
+        if labels.harness.is_none() {
+            labels.harness = Some(sup.clone());
+        }
+    }
     let mut client = braind::shim::ShimClient::for_shim(&home, target, labels)
         .unwrap_or_else(|e| die(e))
         .with_token(token)
         .unwrap_or_else(|e| die(e))
-        .with_stream_buffer_cap(config.grpc.session_buffer_events);
+        .with_stream_buffer_cap(config.grpc.session_buffer_events)
+        .with_wake_mode(wake_mode);
+    if let Some(sup) = &supervise {
+        let program = supervised_program.clone().unwrap_or_else(|| sup.clone());
+        client = client.with_supervised_program(program);
+    }
+    // Eager opt-in (A5): wake-capable launches register before any tool call.
+    if wake_mode == braind::config::WakeMode::On {
+        client.start_eager_wake().await.unwrap_or_else(|e| die(e));
+    }
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     braind::shim::shim(&mut client, stdin, tokio::io::stdout())
         .await

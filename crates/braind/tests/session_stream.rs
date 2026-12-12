@@ -126,6 +126,8 @@ async fn open_stream_first(
 fn register(session: &str, subs: &[&str], cursor: Vec<u8>) -> ClientFrame {
     ClientFrame {
         frame: Some(client_frame::Frame::Register(RegisterFrame {
+            wake_capable: false,
+            wake_adapter: String::new(),
             session_id: session.to_string(),
             harness: "muse".into(),
             model: "test-model".into(),
@@ -135,6 +137,8 @@ fn register(session: &str, subs: &[&str], cursor: Vec<u8>) -> ClientFrame {
             parent_agent_id: String::new(),
             subscriptions: subs.iter().map(|s| s.to_string()).collect(),
             cursor,
+            role: String::new(),
+            force_role: false,
         })),
     }
 }
@@ -358,6 +362,11 @@ async fn unusable_cursor_resyncs_once_then_events_flow() {
 
 fn bus_ev(id: &str, class: BusClass) -> BusEvent {
     BusEvent {
+        incarnation: None,
+        delivery_id: None,
+        settlement_target: None,
+        generation: None,
+        wake_eligible: false,
         event_id: id.to_string(),
         class,
         tag: A.to_string(),

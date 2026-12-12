@@ -47,11 +47,11 @@ pub use tonic::{Code, Request};
 pub use pb::{
     AckFrame, ClassCount, ClientFrame, DigestFrame, ErrorFrame, EventFrame, HeartbeatFrame,
     ReadFrame, RegisterFrame, RegisteredFrame, ResyncFrame, ServerFrame, SubscribeFrame,
-    UnsubscribeFrame,
+    UnsubscribeFrame, WakeOutcomeFrame,
 };
 pub use pb::{
     EventClass as WireEventClass, FrameErrorCode as WireFrameErrorCode,
-    RestoreStatus as WireRestoreStatus,
+    RestoreStatus as WireRestoreStatus, WakeOutcomeKind as WireWakeOutcomeKind,
 };
 
 use crate::bus::{BusDigest, BusError, BusEvent, EventClass, EventPreview};
@@ -114,6 +114,11 @@ pub fn bus_event_frame(event: &BusEvent) -> Result<ServerFrame, BusError> {
             preview_truncated: event.preview.truncated(),
             follow_ref: event.follow_ref.clone(),
             at: event.at.clone(),
+            source_incarnation: event.incarnation.clone().unwrap_or_default(),
+            delivery_id: event.computed_delivery_id().unwrap_or_default(),
+            settlement_target: event.settlement_target.clone().unwrap_or_default(),
+            assignment_generation: event.generation.unwrap_or(0),
+            wake_eligible: event.wake_eligible,
         })),
     })
 }
@@ -140,6 +145,13 @@ pub fn bus_event_from_frame(frame: &EventFrame) -> Result<BusEvent, BusError> {
         preview,
         follow_ref: frame.follow_ref.clone(),
         at: frame.at.clone(),
+        incarnation: (!frame.source_incarnation.is_empty())
+            .then(|| frame.source_incarnation.clone()),
+        delivery_id: (!frame.delivery_id.is_empty()).then(|| frame.delivery_id.clone()),
+        settlement_target: (!frame.settlement_target.is_empty())
+            .then(|| frame.settlement_target.clone()),
+        generation: (frame.assignment_generation != 0).then_some(frame.assignment_generation),
+        wake_eligible: frame.wake_eligible,
     })
 }
 
@@ -1063,6 +1075,8 @@ mod tests {
         let clients = vec![
             ClientFrame {
                 frame: Some(client_frame::Frame::Register(RegisterFrame {
+                    wake_capable: false,
+                    wake_adapter: String::new(),
                     session_id: "s1".into(),
                     harness: "muse".into(),
                     model: "m".into(),
@@ -1072,6 +1086,8 @@ mod tests {
                     parent_agent_id: "a0".into(),
                     subscriptions: vec!["bus/".into(), "braind".into()],
                     cursor: vec![1, 2, 3],
+                    role: String::new(),
+                    force_role: false,
                 })),
             },
             ClientFrame {
@@ -1113,6 +1129,11 @@ mod tests {
             },
             ServerFrame {
                 frame: Some(server_frame::Frame::Event(EventFrame {
+                    source_incarnation: String::new(),
+                    delivery_id: String::new(),
+                    settlement_target: String::new(),
+                    assignment_generation: 0,
+                    wake_eligible: false,
                     event_id: "e1".into(),
                     class: WireEventClass::Blocker as i32,
                     tag: "bus/".into(),
@@ -1159,6 +1180,11 @@ mod tests {
     #[test]
     fn bus_event_wire_mapping_refuses_unknown_class() {
         let event = BusEvent {
+            incarnation: None,
+            delivery_id: None,
+            settlement_target: None,
+            generation: None,
+            wake_eligible: false,
             event_id: "e9".into(),
             class: EventClass::Delegation,
             tag: "plan/".into(),
@@ -1189,6 +1215,11 @@ mod tests {
     #[test]
     fn wire_preview_cap_holds_through_conversion() {
         let base = EventFrame {
+            source_incarnation: String::new(),
+            delivery_id: String::new(),
+            settlement_target: String::new(),
+            assignment_generation: 0,
+            wake_eligible: false,
             event_id: "e1".into(),
             class: WireEventClass::Chat as i32,
             tag: "bus/".into(),
@@ -1208,6 +1239,11 @@ mod tests {
         assert_eq!(wire.preview.chars().count(), 200);
 
         let over = EventFrame {
+            source_incarnation: String::new(),
+            delivery_id: String::new(),
+            settlement_target: String::new(),
+            assignment_generation: 0,
+            wake_eligible: false,
             preview: "é".repeat(201),
             preview_truncated: false,
             ..base
@@ -1225,6 +1261,11 @@ mod tests {
     #[test]
     fn absent_or_unrelated_follow_ref_refuses() {
         let bare = EventFrame {
+            source_incarnation: String::new(),
+            delivery_id: String::new(),
+            settlement_target: String::new(),
+            assignment_generation: 0,
+            wake_eligible: false,
             class: WireEventClass::Chat as i32,
             ..Default::default()
         };
@@ -1235,6 +1276,11 @@ mod tests {
         );
         for bad_ref in ["space:items:9", "space:events:e8", "space:e9", ""] {
             let wire = EventFrame {
+                source_incarnation: String::new(),
+                delivery_id: String::new(),
+                settlement_target: String::new(),
+                assignment_generation: 0,
+                wake_eligible: false,
                 event_id: "e9".into(),
                 class: WireEventClass::Chat as i32,
                 follow_ref: bad_ref.into(),
@@ -1247,6 +1293,11 @@ mod tests {
             );
         }
         let good = EventFrame {
+            source_incarnation: String::new(),
+            delivery_id: String::new(),
+            settlement_target: String::new(),
+            assignment_generation: 0,
+            wake_eligible: false,
             event_id: "e9".into(),
             class: WireEventClass::Chat as i32,
             follow_ref: "plan/space:events:e9".into(),
@@ -1264,6 +1315,11 @@ mod tests {
     #[test]
     fn outbound_event_frame_refuses_mismatched_follow_ref() {
         let base = BusEvent {
+            incarnation: None,
+            delivery_id: None,
+            settlement_target: None,
+            generation: None,
+            wake_eligible: false,
             event_id: "e9".into(),
             class: EventClass::Chat,
             tag: "bus/".into(),
@@ -1274,6 +1330,11 @@ mod tests {
         assert!(bus_event_frame(&base).is_ok(), "own row emits");
         for bad_ref in ["space:items:9", "space:events:e8", "space:e9", ""] {
             let bad = BusEvent {
+                incarnation: None,
+                delivery_id: None,
+                settlement_target: None,
+                generation: None,
+                wake_eligible: false,
                 follow_ref: bad_ref.into(),
                 ..base.clone()
             };
@@ -1284,6 +1345,11 @@ mod tests {
             );
         }
         let no_id = BusEvent {
+            incarnation: None,
+            delivery_id: None,
+            settlement_target: None,
+            generation: None,
+            wake_eligible: false,
             event_id: String::new(),
             ..base
         };

@@ -24,6 +24,7 @@ pub mod session_stream;
 pub mod shim;
 pub mod state;
 pub mod tools;
+pub mod wake;
 
 use std::fs::File;
 use std::path::Path;

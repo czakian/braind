@@ -96,6 +96,12 @@ struct AgentLabels {
     /// Persona label or record pointer.
     persona: Option<String>,
     #[serde(default)]
+    /// N2 opt-in explicit role identity (distinct from shareable persona).
+    role: Option<String>,
+    #[serde(default)]
+    /// Owner force-reassign of a live role to this session.
+    force_role: Option<bool>,
+    #[serde(default)]
     /// Spawning agent's agent_id (child sessions).
     parent_agent_id: Option<String>,
     #[serde(default)]
@@ -300,6 +306,8 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
                 cwd: labels.cwd.clone().or_else(|| a.cwd.clone()),
                 persona: labels.persona.clone(),
                 parent_agent_id: labels.parent_agent_id.clone(),
+                role: labels.role.clone(),
+                force_role: labels.force_role.unwrap_or(false),
             };
             // The stored cwd may be the attach-level fallback; the
             // session (and the ack) mirror what is registered.
@@ -366,6 +374,7 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
                     s.harness_session = labels.harness_session.clone();
                     s.cwd = labels.cwd.clone();
                     s.persona = labels.persona.clone();
+                    s.role = labels.role.clone();
                     s.parent_agent_id = labels.parent_agent_id.clone();
                     if let Some(subs) = &labels.subscriptions {
                         s.subscriptions = subs.clone();
@@ -441,6 +450,8 @@ fn agent_json(session: &Session, session_id: &str, restored: crate::state::Resto
         "harness_session": session.harness_session,
         "cwd": session.cwd,
         "persona": session.persona,
+        "role": session.role,
+        "role_generation": session.role_generation,
         "parent_agent_id": session.parent_agent_id,
         "subscriptions": session.subscriptions,
         "restored": restored_label(restored),
@@ -482,6 +493,14 @@ fn roster_json(entry: &crate::state::RosterEntry) -> Value {
         "last_heartbeat_at": a.last_heartbeat_at.to_rfc3339(),
         "ended_at": a.ended_at.map(|t| t.to_rfc3339()),
         "present": entry.present,
+        "role": entry.roles.first().map(|r| r.role.clone()),
+        "roles": entry.roles.iter().map(|r| json!({"role": r.role, "claim_generation": r.claim_generation, "lease_until": r.lease_until.to_rfc3339(), "live": r.is_live(chrono::Utc::now())})).collect::<Vec<_>>(),
+        "role_present": entry.roles.first().map(|r| entry.present && r.is_live(chrono::Utc::now())),
+        "role_generation": entry.roles.first().map(|r| r.claim_generation),
+        "role_lease_until": entry.roles.first().map(|r| r.lease_until.to_rfc3339()),
+        "wake_capable": entry.wake_capable,
+        "wake_adapter": entry.wake_adapter,
+        "wake_last_outcome": entry.wake_last_outcome,
         "attached": entry.attachments.iter().map(|x| x.spec.to_string()).collect::<Vec<_>>(),
         "write": entry.write_target.as_ref().map(|w| w.to_string()),
         "subscriptions": entry.subscriptions,

@@ -254,6 +254,37 @@ pub struct BusConfig {
     /// Docket slot cap (D2): in-progress claims one agent may hold
     /// per partition before another claim refuses.
     pub max_claims_per_agent: i64,
+    /// N3 wake mode: off (default) | seam | on. Until N5, default off.
+    #[serde(default)]
+    pub wake: WakeMode,
+}
+
+/// N3 `[bus] wake` mode (A5/A8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WakeMode {
+    #[default]
+    Off,
+    Seam,
+    On,
+}
+
+impl WakeMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WakeMode::Off => "off",
+            WakeMode::Seam => "seam",
+            WakeMode::On => "on",
+        }
+    }
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(WakeMode::Off),
+            "seam" => Ok(WakeMode::Seam),
+            "on" => Ok(WakeMode::On),
+            other => Err(format!("[bus] wake must be off|seam|on, got {other:?}")),
+        }
+    }
 }
 
 impl Default for BusConfig {
@@ -271,6 +302,7 @@ impl Default for BusConfig {
             // Frozen beside brain_store::ledger::DocketGuards::default.
             max_hops: 5,
             max_claims_per_agent: 4,
+            wake: WakeMode::Off,
         }
     }
 }
@@ -485,6 +517,11 @@ mod tests {
             .contains("[bus] docket_lease_secs"));
         let zero: Config = toml::from_str("[bus]\nmax_hops = 0\n").unwrap();
         assert!(zero.bus.validate().unwrap_err().contains("[bus] max_hops"));
+        // N3: wake defaults off, parses on/seam, refuses garbage.
+        assert_eq!(d.wake, WakeMode::Off);
+        let on: Config = toml::from_str("[bus]\nwake = \"on\"\n").unwrap();
+        assert_eq!(on.bus.wake, WakeMode::On);
+        assert!(toml::from_str::<Config>("[bus]\nwake = \"loud\"\n").is_err());
         // Unknown keys and unusable values refuse loudly.
         assert!(toml::from_str::<Config>("[bus]\nburstt = 9\n").is_err());
         let zero: Config = toml::from_str("[bus]\nburst = 0\n").unwrap();

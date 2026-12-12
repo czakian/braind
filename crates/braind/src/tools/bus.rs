@@ -68,6 +68,8 @@ enum BusOp {
     Resolve,
     /// Promote one event to one decision record.
     Pin,
+    /// N3 wake diagnostics: adapter outcomes for this session (never ack evidence).
+    WakeDiag,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -273,6 +275,24 @@ pub async fn bus(state: &AppState, session_id: &str, args: Value) -> Result<Valu
         }
         BusOp::Resolve => resolve(state, session_id, a).await,
         BusOp::Pin => pin(state, session_id, a).await,
+        BusOp::WakeDiag => {
+            let recs = state.wake_outcomes_for(session_id);
+            let mut counters = serde_json::Map::new();
+            for r in &recs {
+                let key = r.outcome.as_str().to_string();
+                let n = counters.get(&key).and_then(|v| v.as_u64()).unwrap_or(0);
+                counters.insert(key, json!(n + 1));
+            }
+            Ok(json!({
+                "wake_mode": state.config.bus.wake.as_str(),
+                "counters": Value::Object(counters),
+                "outcomes": recs.iter().map(|r| json!({
+                    "event_id": r.event_id, "delivery_id": r.delivery_id,
+                    "incarnation": r.incarnation, "outcome": r.outcome.as_str(),
+                    "reason": r.reason, "adapter": r.adapter,
+                })).collect::<Vec<_>>(),
+            }))
+        }
     }
 }
 

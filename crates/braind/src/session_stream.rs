@@ -377,9 +377,13 @@ pub async fn serve_session(
         cwd: nz(register.cwd.clone()),
         persona: nz(register.persona.clone()),
         parent_agent_id: nz(register.parent_agent_id.clone()),
+        role: nz(register.role.clone()),
+        force_role: register.force_role,
     };
     let labels = input.clone();
     let frame_subs = register.subscriptions.clone();
+    let wake_capable = register.wake_capable;
+    let wake_adapter = nz(register.wake_adapter.clone());
     // The same atomic register+scope commit as the attach agent
     // intake: labels land on the session clone, frame
     // subscriptions MERGE into the durable set (an expired/ended
@@ -392,6 +396,9 @@ pub async fn serve_session(
             s.harness_session = labels.harness_session.clone();
             s.cwd = labels.cwd.clone();
             s.persona = labels.persona.clone();
+            s.role = labels.role.clone();
+            s.wake_capable = wake_capable;
+            s.wake_adapter = wake_adapter.clone();
             s.parent_agent_id = labels.parent_agent_id.clone();
             for sub in &frame_subs {
                 if !s.subscriptions.contains(sub) {
@@ -540,16 +547,30 @@ async fn pump(
         // ref) fails the stream loudly instead of being skipped.
         let outgoing: Option<(ServerFrame, Option<String>)> = match queue.front() {
             Some(QueuedFrame::Frame(frame)) => Some((frame.clone(), None)),
-            Some(QueuedFrame::Event(event)) => match bus_event_frame(event) {
-                Ok(frame) => Some((frame, Some(event.event_id.clone()))),
-                Err(e) => {
-                    queue.pop_front();
-                    finish = Some(Finish::Failed(Status::internal(format!(
-                        "event frame encode: {e}"
-                    ))));
-                    continue;
+            Some(QueuedFrame::Event(event)) => {
+                // N3 routing (A8): daemon decides wake eligibility at delivery;
+                // fenced role holders and wake=off/seam get digest only.
+                let mut ev = event.clone();
+                ev.wake_eligible = app.wake_eligible_for(&session_id)
+                    && ev.class != crate::bus::EventClass::PresenceDelta;
+                if ev.incarnation.is_none() {
+                    ev.incarnation = queue.front_token().map(|s| s.to_string());
+                    ev.delivery_id = ev
+                        .incarnation
+                        .as_ref()
+                        .map(|inc| format!("{inc}:{}", ev.event_id));
                 }
-            },
+                match bus_event_frame(&ev) {
+                    Ok(frame) => Some((frame, Some(event.event_id.clone()))),
+                    Err(e) => {
+                        queue.pop_front();
+                        finish = Some(Finish::Failed(Status::internal(format!(
+                            "event frame encode: {e}"
+                        ))));
+                        continue;
+                    }
+                }
+            }
             None => None,
         };
         let can_send = outgoing.is_some();
@@ -757,6 +778,50 @@ async fn handle_client_frame(
         client_frame::Frame::Heartbeat(_) => {
             app.touch_session_at(session_id, chrono::Utc::now());
         }
+        // N3: adapter outcome — observability only, NEVER ack evidence.
+        client_frame::Frame::WakeOutcome(w) => {
+            if !w.event_id.is_empty() {
+                let Ok(wire) = crate::grpc::WireWakeOutcomeKind::try_from(w.outcome) else {
+                    tracing::warn!(session = %session_id, outcome = w.outcome, "unknown wake outcome kind refused");
+                    return;
+                };
+                let kind = match wire {
+                    crate::grpc::WireWakeOutcomeKind::WakeOutcomeAccepted => {
+                        crate::wake::WakeOutcomeKind::Accepted
+                    }
+                    crate::grpc::WireWakeOutcomeKind::WakeOutcomeTurnStarted => {
+                        crate::wake::WakeOutcomeKind::TurnStarted
+                    }
+                    crate::grpc::WireWakeOutcomeKind::WakeOutcomeUnknown => {
+                        crate::wake::WakeOutcomeKind::Unknown
+                    }
+                    crate::grpc::WireWakeOutcomeKind::WakeOutcomeDeferredToSeam => {
+                        crate::wake::WakeOutcomeKind::DeferredToSeam
+                    }
+                    crate::grpc::WireWakeOutcomeKind::WakeOutcomeQueued => {
+                        crate::wake::WakeOutcomeKind::Queued
+                    }
+                    crate::grpc::WireWakeOutcomeKind::WakeOutcomeFailed => {
+                        crate::wake::WakeOutcomeKind::Failed
+                    }
+                    crate::grpc::WireWakeOutcomeKind::WakeOutcomeUnspecified => {
+                        tracing::warn!(session = %session_id, "unspecified wake outcome refused");
+                        return;
+                    }
+                };
+                app.record_wake_outcome(
+                    session_id,
+                    crate::wake::WakeOutcomeRecord {
+                        event_id: w.event_id,
+                        delivery_id: w.delivery_id,
+                        incarnation: w.source_incarnation,
+                        outcome: kind,
+                        reason: w.reason,
+                        adapter: w.adapter,
+                    },
+                );
+            }
+        }
     }
 }
 
@@ -814,6 +879,11 @@ mod tests {
                 preview: EventPreview::new("body"),
                 follow_ref: format!("team/alpha:events:{id}"),
                 at: "2026-12-03T00:00:00Z".into(),
+                incarnation: incarnation.map(str::to_string),
+                delivery_id: incarnation.map(|inc| format!("{inc}:{id}")),
+                settlement_target: None,
+                generation: None,
+                wake_eligible: false,
             },
             incarnation: incarnation.map(str::to_string),
         }

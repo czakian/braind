@@ -213,6 +213,12 @@ pub struct Session {
     pub harness_session: Option<String>,
     pub cwd: Option<String>,
     pub persona: Option<String>,
+    /// N2 opt-in explicit role identity (distinct from shareable persona).
+    pub role: Option<String>,
+    pub role_generation: Option<u64>,
+    /// N3 eager wake registration (in-memory routing, not persisted scope).
+    pub wake_capable: bool,
+    pub wake_adapter: Option<String>,
     pub parent_agent_id: Option<String>,
     pub subscriptions: Vec<String>,
     /// Opaque delivery cursor (semantics owned by item 8); carried so
@@ -247,6 +253,12 @@ pub struct RosterEntry {
     pub attachments: Vec<Attachment>,
     pub write_target: Option<BrainName>,
     pub subscriptions: Vec<String>,
+    /// N2 role -> presence surface (all bindings held by this agent).
+    pub roles: Vec<brain_store::RoleBinding>,
+    /// N3 wake capability + last outcome (A6 roster surface).
+    pub wake_capable: bool,
+    pub wake_adapter: Option<String>,
+    pub wake_last_outcome: Option<String>,
 }
 
 impl Session {
@@ -394,6 +406,50 @@ pub struct AppState {
     /// stays in the partitions' `bus_acks` rows + `cursor_blob`;
     /// losing this map (restart) only forces redelivery.
     bus_sessions: crate::bus::BusSessionRegistry,
+    /// N3 wake outcomes, kept separate from ack evidence (A6/A8).
+    wake_outcomes: std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            std::collections::VecDeque<crate::wake::WakeOutcomeRecord>,
+        >,
+    >,
+}
+
+impl AppState {
+    pub fn record_wake_outcome(&self, session_id: &str, rec: crate::wake::WakeOutcomeRecord) {
+        let mut map = self.wake_outcomes.lock().unwrap_or_else(|p| p.into_inner());
+        let q = map.entry(session_id.to_string()).or_default();
+        q.push_back(rec);
+        while q.len() > 128 {
+            q.pop_front();
+        }
+    }
+    pub fn wake_outcomes_for(&self, session_id: &str) -> Vec<crate::wake::WakeOutcomeRecord> {
+        self.wake_outcomes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_id)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+    /// True when session holds a role whose generation is no longer current.
+    pub fn role_fenced(&self, session_id: &str) -> bool {
+        let s = self.session_snapshot(session_id);
+        match (&s.role, s.role_generation, &s.agent_id) {
+            (Some(role), Some(gen), Some(agent)) => self
+                .registry
+                .check_role_generation(role, agent, gen, Utc::now())
+                .is_err(),
+            _ => false,
+        }
+    }
+    pub fn wake_eligible_for(&self, session_id: &str) -> bool {
+        if self.config.bus.wake != crate::config::WakeMode::On {
+            return false;
+        }
+        let s = self.session_snapshot(session_id);
+        s.wake_capable && !self.role_fenced(session_id)
+    }
 }
 
 fn resolve_hostname() -> String {
@@ -473,10 +529,24 @@ impl AppState {
         let mut sessions = HashMap::new();
         for restored in registry.restore_all()? {
             if restored_is_live(&restored, now, ttl) {
-                sessions.insert(
-                    restored.session_id.clone(),
-                    session_from_restored(&restored),
-                );
+                let mut sess = session_from_restored(&restored);
+                if let Some(agent) = &restored.agent {
+                    if let Ok(Some(b)) = registry.role_for_agent(&agent.agent_id) {
+                        if b.is_live(now) {
+                            sess.role = Some(b.role.clone());
+                            sess.role_generation = Some(b.claim_generation);
+                            if let Ok(Some(rs)) = registry.role_state(&b.role) {
+                                if sess.subscriptions.is_empty() {
+                                    sess.subscriptions = rs.subscriptions.clone();
+                                }
+                                if sess.cursor_blob.is_none() {
+                                    sess.cursor_blob = rs.cursor_blob.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                sessions.insert(restored.session_id.clone(), sess);
             } else {
                 tracing::warn!(
                     session = %restored.session_id,
@@ -503,6 +573,7 @@ impl AppState {
             open: RwLock::new(HashMap::new()),
             sessions: std::sync::Mutex::new(sessions),
             bus_sessions: crate::bus::BusSessionRegistry::default(),
+            wake_outcomes: std::sync::Mutex::new(std::collections::HashMap::new()),
         }))
     }
 
@@ -1691,13 +1762,41 @@ impl AppState {
         blob: Vec<u8>,
     ) -> Result<Session, StoreError> {
         brain_store::Cursor::decode(&blob)?;
-        self.update_session_inner(id, None, |s| {
+        let sess = self.update_session_inner(id, None, |s| {
+            // N2 settlement fencing (A4): a fenced role holder's ack refuses.
+            if let (Some(role), Some(gen), Some(agent)) = (&s.role, s.role_generation, &s.agent_id)
+            {
+                self.registry
+                    .check_role_generation(role, agent, gen, Utc::now())?;
+            }
             if s.cursor_blob.as_deref() != expected {
                 return Err(StoreError::StaleCursor(id.to_string()));
             }
             s.cursor_blob = Some(blob);
             Ok(())
-        })
+        })?;
+        self.persist_role_state(&sess)?;
+        Ok(sess)
+    }
+
+    /// N2: write the session's role-owned subs/checkpoint fenced (no-op without a role).
+    fn persist_role_state(&self, sess: &Session) -> Result<(), StoreError> {
+        if let (Some(role), Some(gen), Some(agent)) =
+            (&sess.role, sess.role_generation, &sess.agent_id)
+        {
+            self.registry.upsert_role_state(
+                &brain_store::RoleState {
+                    role: role.clone(),
+                    subscriptions: sess.subscriptions.clone(),
+                    cursor_blob: sess.cursor_blob.clone(),
+                    updated_at: Utc::now(),
+                },
+                agent,
+                gen,
+                Utc::now(),
+            )?;
+        }
+        Ok(())
     }
 
     /// Persist a brain-store [`brain_store::ValidatedAck`]'s cursor:
@@ -1732,12 +1831,21 @@ impl AppState {
         }
         let blob = validated.next_cursor().encode();
         self.update_session_inner(id, None, |s| {
+            if let (Some(role), Some(gen), Some(agent)) = (&s.role, s.role_generation, &s.agent_id)
+            {
+                self.registry
+                    .check_role_generation(role, agent, gen, Utc::now())?;
+            }
             validated.check_checkpoint_target(id, s.agent_id.as_deref())?;
             if s.cursor_blob.as_deref() != expected {
                 return Err(StoreError::StaleCursor(id.to_string()));
             }
             s.cursor_blob = Some(blob.clone());
             Ok(())
+        })
+        .and_then(|sess| {
+            self.persist_role_state(&sess)?;
+            Ok(sess)
         })
     }
 
@@ -1861,7 +1969,17 @@ impl AppState {
         id: &str,
         subscriptions: Vec<String>,
     ) -> Result<Session, StoreError> {
-        self.update_session(id, |s| s.subscriptions = subscriptions)
+        // Fence BEFORE mutating session_state (a stale holder changes nothing).
+        let prior = self.session(id);
+        if let (Some(role), Some(gen), Some(agent)) =
+            (&prior.role, prior.role_generation, &prior.agent_id)
+        {
+            self.registry
+                .check_role_generation(role, agent, gen, Utc::now())?;
+        }
+        let sess = self.update_session(id, |s| s.subscriptions = subscriptions)?;
+        self.persist_role_state(&sess)?;
+        Ok(sess)
     }
 
     /// `update_session` with an optional registration committed in
@@ -1918,7 +2036,40 @@ impl AppState {
                         let stored = stored_state(id, &proposed, activity);
                         Ok((stored, proposed))
                     })?;
-            proposed.agent_id = Some(registration.agent_id);
+            proposed.agent_id = Some(registration.agent_id.clone());
+            if let Some(b) = &registration.role_binding {
+                proposed.role = Some(b.role.clone());
+                proposed.role_generation = Some(b.claim_generation);
+                // Role owns durable subs/checkpoint: inherit backlog, then write back fenced.
+                if let Some(rs) = self.registry.role_state(&b.role)? {
+                    if proposed.subscriptions.is_empty() {
+                        proposed.subscriptions = rs.subscriptions.clone();
+                    }
+                    if proposed.cursor_blob.is_none() {
+                        proposed.cursor_blob = rs.cursor_blob.clone();
+                    }
+                }
+                self.registry.upsert_role_state(
+                    &brain_store::RoleState {
+                        role: b.role.clone(),
+                        subscriptions: proposed.subscriptions.clone(),
+                        cursor_blob: proposed.cursor_blob.clone(),
+                        updated_at: Utc::now(),
+                    },
+                    &registration.agent_id,
+                    b.claim_generation,
+                    Utc::now(),
+                )?;
+            } else if register.is_some() {
+                // Re-attach without a role: release the DB binding too, then clear memory.
+                if let (Some(role), Some(gen)) = (proposed.role.clone(), proposed.role_generation) {
+                    let _ =
+                        self.registry
+                            .release_role(&role, &registration.agent_id, gen, Utc::now());
+                }
+                proposed.role = None;
+                proposed.role_generation = None;
+            }
             proposed.last_heartbeat_at = Some(registration.last_heartbeat_at);
             sessions.insert(id.to_string(), proposed.clone());
             return Ok(proposed);
@@ -2158,10 +2309,15 @@ impl AppState {
             .into_iter()
             .filter_map(|r| r.state.map(|s| (r.session_id, s)))
             .collect();
+        let mut roles: HashMap<String, Vec<brain_store::RoleBinding>> = HashMap::new();
+        for r in self.registry.role_bindings()? {
+            roles.entry(r.agent_id.clone()).or_default().push(r);
+        }
         self.registry
             .roster_rows()?
             .into_iter()
             .map(|agent| {
+                let roles_for_agent = roles.get(&agent.agent_id).cloned().unwrap_or_default();
                 let present = agent.is_present(now, ttl);
                 let (attachments, write_target, subscriptions) = match states.get(&agent.session_id)
                 {
@@ -2178,12 +2334,24 @@ impl AppState {
                     ),
                     None => (Vec::new(), None, Vec::new()),
                 };
+                let (wake_capable, wake_adapter, wake_last_outcome) = {
+                    let snap = self.session_snapshot(&agent.session_id);
+                    let last = self
+                        .wake_outcomes_for(&agent.session_id)
+                        .last()
+                        .map(|r| r.outcome.as_str().to_string());
+                    (snap.wake_capable, snap.wake_adapter.clone(), last)
+                };
                 Ok(RosterEntry {
                     agent,
                     present,
                     attachments,
                     write_target,
                     subscriptions,
+                    roles: roles_for_agent,
+                    wake_capable,
+                    wake_adapter,
+                    wake_last_outcome,
                 })
             })
             .collect()

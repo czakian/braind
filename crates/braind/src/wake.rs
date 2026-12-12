@@ -1,0 +1,939 @@
+//! N3 (item 77, A5/A6/A8): shim-side harness injection.
+//! Routing stays in daemon session_stream (no second router); this module
+//! is the ONE bounded serialized adapter worker the shim stream consumer
+//! feeds. Adapters NEVER auto-ack: cursor moves only on agent explicit ack.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write as _;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::bus::{BusEvent, EventClass};
+use crate::config::WakeMode;
+
+pub fn protected(class: EventClass) -> bool {
+    matches!(
+        class,
+        EventClass::Blocker
+            | EventClass::Delegation
+            | EventClass::OwnerQuestion
+            | EventClass::Completion
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeOutcomeKind {
+    Accepted,
+    TurnStarted,
+    Queued,
+    DeferredToSeam,
+    Unknown,
+    Failed,
+}
+
+impl WakeOutcomeKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::TurnStarted => "turn-started",
+            Self::Queued => "queued",
+            Self::DeferredToSeam => "deferred-to-seam",
+            Self::Unknown => "unknown",
+            Self::Failed => "failed",
+        }
+    }
+    pub fn wire_value(&self) -> i32 {
+        match self {
+            Self::Accepted => 1,
+            Self::TurnStarted => 2,
+            Self::Unknown => 3,
+            Self::Failed => 4,
+            Self::DeferredToSeam => 5,
+            Self::Queued => 6,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeOutcomeRecord {
+    pub event_id: String,
+    pub delivery_id: String,
+    pub incarnation: String,
+    pub outcome: WakeOutcomeKind,
+    pub reason: String,
+    pub adapter: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InjectOutcome {
+    Accepted,
+    TurnStarted,
+    Queued,
+    DeferredToSeam,
+    Unknown(String),
+    Failed(String),
+}
+
+impl InjectOutcome {
+    fn kind_reason(&self) -> (WakeOutcomeKind, String) {
+        match self {
+            Self::Accepted => (WakeOutcomeKind::Accepted, String::new()),
+            Self::TurnStarted => (WakeOutcomeKind::TurnStarted, String::new()),
+            Self::Queued => (WakeOutcomeKind::Queued, String::new()),
+            Self::DeferredToSeam => (WakeOutcomeKind::DeferredToSeam, String::new()),
+            Self::Unknown(r) => (WakeOutcomeKind::Unknown, r.clone()),
+            Self::Failed(r) => (WakeOutcomeKind::Failed, r.clone()),
+        }
+    }
+    fn is_success(&self) -> bool {
+        matches!(self, Self::Accepted | Self::TurnStarted | Self::Queued)
+    }
+    fn is_terminal(&self) -> bool {
+        self.is_success() || matches!(self, Self::DeferredToSeam)
+    }
+}
+
+/// Rendered wake: includes event_id + settlement target (A6/A9), never acks.
+pub fn render_wake(ev: &BusEvent) -> String {
+    let target = ev
+        .settlement_target
+        .clone()
+        .unwrap_or_else(|| "broadcast:unknown".into());
+    let delivery = ev.computed_delivery_id().unwrap_or_default();
+    format!(
+        "[braind wake] class={} tag={} event_id={} delivery_id={} settlement_target={} ref={} preview={:?}\n\
+         Read the full event via braind think follow_ref, then ack explicitly with bus op ack event_ids=[{}] (settlement target above; adapters never auto-ack).",
+        ev.class.as_str(),
+        ev.tag,
+        ev.event_id,
+        delivery,
+        target,
+        ev.follow_ref,
+        ev.preview.text(),
+        ev.event_id
+    )
+}
+
+/// Adapter interface (plan 4.4). Blocking; worker serializes calls.
+pub trait WakeAdapter: Send {
+    fn name(&self) -> &'static str;
+    fn inject(&mut self, ev: &BusEvent, rendered: &str) -> InjectOutcome;
+}
+
+pub struct SeamAdapter;
+impl WakeAdapter for SeamAdapter {
+    fn name(&self) -> &'static str {
+        "seam"
+    }
+    fn inject(&mut self, _ev: &BusEvent, _r: &str) -> InjectOutcome {
+        InjectOutcome::DeferredToSeam
+    }
+}
+
+struct CmdResult {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    timed_out: bool,
+}
+
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> CmdResult {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return CmdResult {
+                code: None,
+                stdout: String::new(),
+                stderr: e.to_string(),
+                timed_out: false,
+            }
+        }
+    };
+    // Drain stdout/stderr concurrently so a chatty child cannot deadlock.
+    let out_rx = child.stdout.take().map(|mut s| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut v = String::new();
+            let _ = s.read_to_string(&mut v);
+            let _ = tx.send(v);
+        });
+        rx
+    });
+    let err_rx = child.stderr.take().map(|mut s| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut v = String::new();
+            let _ = s.read_to_string(&mut v);
+            let _ = tx.send(v);
+        });
+        rx
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = out_rx
+                    .and_then(|r| r.recv_timeout(Duration::from_secs(1)).ok())
+                    .unwrap_or_default();
+                let err = err_rx
+                    .and_then(|r| r.recv_timeout(Duration::from_secs(1)).ok())
+                    .unwrap_or_default();
+                return CmdResult {
+                    code: status.code(),
+                    stdout: out,
+                    stderr: err,
+                    timed_out: false,
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return CmdResult {
+                        code: None,
+                        stdout: String::new(),
+                        stderr: "timeout".into(),
+                        timed_out: true,
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                return CmdResult {
+                    code: None,
+                    stdout: String::new(),
+                    stderr: e.to_string(),
+                    timed_out: false,
+                }
+            }
+        }
+    }
+}
+
+fn has_warning(r: &CmdResult) -> bool {
+    format!("{} {}", r.stdout, r.stderr)
+        .to_ascii_lowercase()
+        .contains("warning")
+}
+
+#[derive(Debug, Clone)]
+pub struct CodexAdapter {
+    pub program: String,
+    pub thread: String,
+    pub timeout: Duration,
+}
+impl WakeAdapter for CodexAdapter {
+    fn name(&self) -> &'static str {
+        "codex"
+    }
+    fn inject(&mut self, _ev: &BusEvent, rendered: &str) -> InjectOutcome {
+        let mut cmd = Command::new(&self.program);
+        cmd.args([
+            "queue",
+            "--thread",
+            &self.thread,
+            "--message",
+            rendered,
+            "--resume",
+        ]);
+        let r = run_with_timeout(cmd, self.timeout);
+        if r.timed_out {
+            return InjectOutcome::Unknown(format!(
+                "codex queue timeout after {:?}; stderr={}",
+                self.timeout, r.stderr
+            ));
+        }
+        match r.code {
+            // A6: warning+exit0 is UNKNOWN, never success.
+            Some(0) if has_warning(&r) => InjectOutcome::Unknown(format!(
+                "codex queue exit 0 with warning; stdout={} stderr={}",
+                r.stdout.trim(),
+                r.stderr.trim()
+            )),
+            Some(0) => InjectOutcome::Accepted,
+            other => InjectOutcome::Failed(format!(
+                "codex queue exit {other:?}; stderr={}",
+                r.stderr.trim()
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MuseAdapter {
+    pub program: String,
+    pub target: String,
+    pub timeout: Duration,
+}
+impl WakeAdapter for MuseAdapter {
+    fn name(&self) -> &'static str {
+        "muse"
+    }
+    fn inject(&mut self, _ev: &BusEvent, rendered: &str) -> InjectOutcome {
+        // `muse session-message send --target <id> < body`, pipes drained.
+        let mut cmd = Command::new(&self.program);
+        cmd.args(["session-message", "send", "--target", &self.target])
+            .stdin(Stdio::piped());
+        // run_with_timeout sets piped stdout/stderr and drains them.
+        // Write body via a wrapper: use sh-free direct spawn here reusing
+        // the same drain pattern by piping stdin before spawn.
+        let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            Ok(c) => c,
+            Err(e) => return InjectOutcome::Failed(format!("spawn muse: {e}")),
+        };
+        if let Some(mut s) = child.stdin.take() {
+            if let Err(e) = s.write_all(rendered.as_bytes()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return InjectOutcome::Failed(format!("muse stdin: {e}"));
+            }
+        }
+        let out_rx = child.stdout.take().map(|mut s| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                use std::io::Read as _;
+                let mut v = String::new();
+                let _ = s.read_to_string(&mut v);
+                let _ = tx.send(v);
+            });
+            rx
+        });
+        let err_rx = child.stderr.take().map(|mut s| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                use std::io::Read as _;
+                let mut v = String::new();
+                let _ = s.read_to_string(&mut v);
+                let _ = tx.send(v);
+            });
+            rx
+        });
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    let err = err_rx
+                        .and_then(|r| r.recv_timeout(Duration::from_secs(1)).ok())
+                        .unwrap_or_default();
+                    let _ = out_rx;
+                    return if st.success() {
+                        InjectOutcome::Accepted
+                    } else {
+                        InjectOutcome::Failed(format!(
+                            "muse session-message exit {:?}; stderr={}",
+                            st.code(),
+                            err.trim()
+                        ))
+                    };
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return InjectOutcome::Unknown("muse session-message timeout".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return InjectOutcome::Failed(e.to_string()),
+            }
+        }
+    }
+}
+
+/// Stream-json stdin writer (agy/claude supervised). One NDJSON user line/event.
+pub struct StreamJsonAdapter {
+    child: Arc<Mutex<Option<Child>>>,
+    pub label: String,
+}
+impl StreamJsonAdapter {
+    pub fn new(child: Arc<Mutex<Option<Child>>>, label: String) -> Self {
+        Self { child, label }
+    }
+}
+impl WakeAdapter for StreamJsonAdapter {
+    fn name(&self) -> &'static str {
+        "stream-json"
+    }
+    fn inject(&mut self, _ev: &BusEvent, rendered: &str) -> InjectOutcome {
+        let mut guard = self.child.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(child) = guard.as_mut() else {
+            return InjectOutcome::Failed("supervised harness not running".into());
+        };
+        // Process exit monitored separately; here just detect dead child.
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                return InjectOutcome::Failed(format!("supervised harness exited {st:?}"))
+            }
+            Ok(None) => {}
+            Err(e) => return InjectOutcome::Failed(e.to_string()),
+        }
+        let line = serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":rendered}]}}).to_string();
+        match child.stdin.as_mut() {
+            Some(stdin) => match writeln!(stdin, "{line}").and_then(|_| stdin.flush()) {
+                Ok(()) => InjectOutcome::Accepted,
+                Err(e) => InjectOutcome::Failed(format!("stdin write: {e}")),
+            },
+            None => InjectOutcome::Failed("supervised harness stdin unavailable".into()),
+        }
+    }
+}
+
+/// Supervised harness handle: spawn with symmetric stream-json framing,
+/// stdout/stderr drained concurrently, exit monitored separately from heartbeat.
+pub struct SupervisedHarness {
+    pub child: Arc<Mutex<Option<Child>>>,
+    pub stdout_lines: Arc<Mutex<Vec<String>>>,
+    pub stderr_lines: Arc<Mutex<Vec<String>>>,
+    pub exited: Arc<Mutex<Option<i32>>>,
+}
+
+pub fn spawn_supervised(program: &str, harness_label: &str) -> std::io::Result<SupervisedHarness> {
+    let mut cmd = Command::new(program);
+    cmd.args([
+        "--print",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let _ = harness_label;
+    let mut child = cmd.spawn()?;
+    let stdout_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let exited: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
+    if let Some(out) = child.stdout.take() {
+        let lines = stdout_lines.clone();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            for l in BufReader::new(out).lines() {
+                if let Ok(l) = l {
+                    let mut g = lines.lock().unwrap_or_else(|p| p.into_inner());
+                    if g.len() < 512 {
+                        g.push(l);
+                    }
+                } else {
+                    break;
+                }
+            }
+        });
+    }
+    if let Some(err) = child.stderr.take() {
+        let lines = stderr_lines.clone();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            for l in BufReader::new(err).lines() {
+                if let Ok(l) = l {
+                    let mut g = lines.lock().unwrap_or_else(|p| p.into_inner());
+                    if g.len() < 512 {
+                        g.push(l);
+                    }
+                } else {
+                    break;
+                }
+            }
+        });
+    }
+    let child_arc = Arc::new(Mutex::new(Some(child)));
+    {
+        let child_arc2 = child_arc.clone();
+        let exited2 = exited.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(25));
+            let mut g = child_arc2.lock().unwrap_or_else(|p| p.into_inner());
+            match g.as_mut() {
+                Some(c) => match c.try_wait() {
+                    Ok(Some(st)) => {
+                        *exited2.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(st.code().unwrap_or(-1));
+                        *g = None;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
+                },
+                None => break,
+            }
+        });
+    }
+    Ok(SupervisedHarness {
+        child: child_arc,
+        stdout_lines,
+        stderr_lines,
+        exited,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdapterKind {
+    Codex,
+    Muse,
+    StreamJson,
+    Seam,
+}
+
+impl AdapterKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Muse => "muse",
+            Self::StreamJson => "stream-json",
+            Self::Seam => "seam",
+        }
+    }
+}
+
+/// Select adapter from harness label + launch facts (A5/A6). Unverified = seam.
+pub fn select_adapter(
+    mode: WakeMode,
+    harness: Option<&str>,
+    harness_session: Option<&str>,
+    supervised: bool,
+) -> AdapterKind {
+    if mode != WakeMode::On {
+        return AdapterKind::Seam;
+    }
+    match harness.unwrap_or("") {
+        "codex" if harness_session.is_some_and(|s| !s.is_empty()) => AdapterKind::Codex,
+        "muse" if harness_session.is_some_and(|s| !s.is_empty()) => AdapterKind::Muse,
+        "agy" | "claude" if supervised => AdapterKind::StreamJson,
+        _ => AdapterKind::Seam,
+    }
+}
+
+/// Serialized dispatcher core (synchronously testable): dedupe on
+/// (incarnation,event_id), protected pending retention, outcome records.
+pub struct WakeDispatcher {
+    adapter: Box<dyn WakeAdapter>,
+    seen: HashSet<(String, String)>,
+    seen_order: VecDeque<(String, String)>,
+    pending_protected: VecDeque<BusEvent>,
+    outcomes: VecDeque<WakeOutcomeRecord>,
+    dropped_chat: usize,
+}
+
+impl WakeDispatcher {
+    pub fn new(adapter: Box<dyn WakeAdapter>) -> Self {
+        Self {
+            adapter,
+            seen: HashSet::new(),
+            seen_order: VecDeque::new(),
+            pending_protected: VecDeque::new(),
+            outcomes: VecDeque::new(),
+            dropped_chat: 0,
+        }
+    }
+    pub fn adapter_name(&self) -> &'static str {
+        self.adapter.name()
+    }
+    pub fn outcomes(&self) -> Vec<WakeOutcomeRecord> {
+        self.outcomes.iter().cloned().collect()
+    }
+    pub fn remove_pending(&mut self, ids: &[String]) {
+        self.pending_protected
+            .retain(|e| !ids.contains(&e.event_id));
+    }
+    pub fn pending_protected_ids(&self) -> Vec<String> {
+        self.pending_protected
+            .iter()
+            .map(|e| e.event_id.clone())
+            .collect()
+    }
+    pub fn dropped_chat(&self) -> usize {
+        self.dropped_chat
+    }
+
+    fn record(
+        &mut self,
+        ev: &BusEvent,
+        kind: WakeOutcomeKind,
+        reason: String,
+    ) -> WakeOutcomeRecord {
+        let rec = WakeOutcomeRecord {
+            event_id: ev.event_id.clone(),
+            delivery_id: ev.computed_delivery_id().unwrap_or_default(),
+            incarnation: ev.incarnation.clone().unwrap_or_default(),
+            outcome: kind,
+            reason,
+            adapter: self.adapter.name().to_string(),
+        };
+        self.outcomes.push_back(rec.clone());
+        while self.outcomes.len() > 128 {
+            self.outcomes.pop_front();
+        }
+        rec
+    }
+
+    /// Dispatch one event. Returns None when deduped (already seen identity).
+    pub fn dispatch(&mut self, ev: &BusEvent) -> Option<WakeOutcomeRecord> {
+        let key = (
+            ev.incarnation.clone().unwrap_or_default(),
+            ev.event_id.clone(),
+        );
+        if !self.seen.insert(key.clone()) {
+            return None;
+        }
+        self.seen_order.push_back(key);
+        while self.seen.len() > 4096 {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen.remove(&old);
+            } else {
+                break;
+            }
+        }
+        let rendered = render_wake(ev);
+        let out = self.adapter.inject(ev, &rendered);
+        let (kind, reason) = out.kind_reason();
+        if !out.is_terminal() && protected(ev.class) {
+            // Recoverable pending: never preview-buffer loss for protected.
+            if !self
+                .pending_protected
+                .iter()
+                .any(|e| e.event_id == ev.event_id && e.incarnation == ev.incarnation)
+            {
+                self.pending_protected.push_back(ev.clone());
+            }
+        }
+        Some(self.record(ev, kind, reason))
+    }
+
+    /// Redeliver pending protected at-least-once (on reconnect/retry trigger).
+    /// Seen is cleared for those identities so re-injection actually runs.
+    pub fn retry_pending(&mut self) -> Vec<WakeOutcomeRecord> {
+        let pending: Vec<BusEvent> = self.pending_protected.drain(..).collect();
+        let mut out = Vec::new();
+        for ev in pending {
+            self.seen.remove(&(
+                ev.incarnation.clone().unwrap_or_default(),
+                ev.event_id.clone(),
+            ));
+            if let Some(r) = self.dispatch(&ev) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    pub fn note_dropped_chat(&mut self) {
+        self.dropped_chat += 1;
+    }
+}
+
+/// Commands into the ONE serialized worker.
+pub enum WakeJob {
+    Event(Box<BusEvent>),
+    RetryPending,
+    Acked(Vec<String>),
+    Shutdown,
+}
+
+/// Spawn the serialized worker thread. Outcomes go to `outcome_tx`.
+pub fn spawn_worker(
+    adapter: Box<dyn WakeAdapter>,
+    cap: usize,
+    outcome_tx: tokio::sync::mpsc::Sender<WakeOutcomeRecord>,
+    _dropped: Arc<Mutex<usize>>,
+) -> std::sync::mpsc::SyncSender<WakeJob> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<WakeJob>(cap.max(1));
+    std::thread::spawn(move || {
+        let mut dispatcher = WakeDispatcher::new(adapter);
+        // Bounded queue is the sync_channel itself; protected overflow is
+        // retained inside dispatcher, chat overflow counted by sender side.
+        while let Ok(job) = rx.recv() {
+            match job {
+                WakeJob::Event(ev) => {
+                    if let Some(rec) = dispatcher.dispatch(&ev) {
+                        let _ = outcome_tx.blocking_send(rec);
+                    }
+                }
+                WakeJob::RetryPending => {
+                    for rec in dispatcher.retry_pending() {
+                        let _ = outcome_tx.blocking_send(rec);
+                    }
+                }
+                WakeJob::Acked(ids) => dispatcher.remove_pending(&ids),
+                WakeJob::Shutdown => break,
+            }
+        }
+    });
+    tx
+}
+
+/// Try-submit to bounded worker: protected never silently dropped (returns
+/// false so caller retains it), chat may be shed counted.
+pub fn try_submit(
+    tx: &std::sync::mpsc::SyncSender<WakeJob>,
+    ev: BusEvent,
+    dropped: &Arc<Mutex<usize>>,
+) -> bool {
+    use std::sync::mpsc::TrySendError;
+    match tx.try_send(WakeJob::Event(Box::new(ev.clone()))) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            if protected(ev.class) {
+                false // caller retains in pending buffer
+            } else {
+                *dropped.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+                true // shed counted, not retained
+            }
+        }
+        Err(TrySendError::Disconnected(_)) => !protected(ev.class),
+    }
+}
+
+pub type WakeCounters = Arc<Mutex<HashMap<String, u64>>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::EventPreview;
+    fn ev(id: &str, class: EventClass, inc: &str) -> BusEvent {
+        BusEvent {
+            event_id: id.into(),
+            class,
+            tag: "space/a".into(),
+            preview: EventPreview::new("hello wake"),
+            follow_ref: format!("space/a:events:{id}"),
+            at: "2026-12-12T00:00:00Z".into(),
+            incarnation: Some(inc.into()),
+            delivery_id: Some(format!("{inc}:{id}")),
+            settlement_target: Some("broadcast:agent-1".into()),
+            generation: None,
+            wake_eligible: true,
+        }
+    }
+
+    fn fake_script(dir: &std::path::Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        let mut f = std::fs::File::create(&path).unwrap();
+        writeln!(f, "#!/bin/sh").unwrap();
+        writeln!(f, "{body}").unwrap();
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn codex_idle_accepted_and_rendered_includes_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log.txt");
+        let prog = fake_script(
+            dir.path(),
+            "fake-codex",
+            &format!("echo \"$@\" >> {}", log.display()),
+        );
+        let mut d = WakeDispatcher::new(Box::new(CodexAdapter {
+            program: prog,
+            thread: "thread-1".into(),
+            timeout: Duration::from_secs(5),
+        }));
+        let rec = d.dispatch(&ev("e1", EventClass::Blocker, "inc1")).unwrap();
+        assert_eq!(rec.outcome, WakeOutcomeKind::Accepted);
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("queue --thread thread-1"), "{logged}");
+        assert!(logged.contains("--resume"), "{logged}");
+        assert!(
+            logged.contains("e1") && logged.contains("broadcast:agent-1"),
+            "{logged}"
+        );
+        // busy/duplicate: same identity queues only once
+        assert!(d.dispatch(&ev("e1", EventClass::Blocker, "inc1")).is_none());
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .matches("queue --thread")
+                .count(),
+            1
+        );
+        // new incarnation is a new delivery
+        assert!(d.dispatch(&ev("e1", EventClass::Blocker, "inc2")).is_some());
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .matches("queue --thread")
+                .count(),
+            2
+        );
+        assert!(d.pending_protected_ids().is_empty());
+    }
+
+    #[test]
+    fn codex_warning_exit0_is_unknown_and_protected_pending_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log.txt");
+        let prog = fake_script(
+            dir.path(),
+            "fake-codex-warn",
+            &format!(
+                "echo call >> {}; echo 'warning: thread busy' >&2; exit 0",
+                log.display()
+            ),
+        );
+        let mut d = WakeDispatcher::new(Box::new(CodexAdapter {
+            program: prog,
+            thread: "t".into(),
+            timeout: Duration::from_secs(5),
+        }));
+        let rec = d.dispatch(&ev("b1", EventClass::Blocker, "inc1")).unwrap();
+        assert_eq!(rec.outcome, WakeOutcomeKind::Unknown, "{rec:?}");
+        assert_eq!(d.pending_protected_ids(), vec!["b1".to_string()]);
+        // at-least-once redelivery on retry trigger: second call logged, still unknown
+        let retry = d.retry_pending();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].outcome, WakeOutcomeKind::Unknown);
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .matches("call")
+                .count(),
+            2
+        );
+        assert_eq!(
+            d.pending_protected_ids(),
+            vec!["b1".to_string()],
+            "never invisible loss"
+        );
+    }
+
+    #[test]
+    fn codex_timeout_is_unknown_not_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let prog = fake_script(dir.path(), "fake-codex-sleep", "sleep 2");
+        let mut d = WakeDispatcher::new(Box::new(CodexAdapter {
+            program: prog,
+            thread: "t".into(),
+            timeout: Duration::from_millis(200),
+        }));
+        let rec = d
+            .dispatch(&ev("b2", EventClass::Delegation, "inc1"))
+            .unwrap();
+        assert_eq!(rec.outcome, WakeOutcomeKind::Unknown);
+        assert!(rec.reason.contains("timeout"), "{rec:?}");
+        assert_eq!(d.pending_protected_ids(), vec!["b2".to_string()]);
+    }
+
+    #[test]
+    fn muse_session_message_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.txt");
+        let prog = fake_script(
+            dir.path(),
+            "fake-muse",
+            &format!("cat >> {}", log.display()),
+        );
+        let mut d = WakeDispatcher::new(Box::new(MuseAdapter {
+            program: prog,
+            target: "sess-9".into(),
+            timeout: Duration::from_secs(5),
+        }));
+        let rec = d.dispatch(&ev("e9", EventClass::Chat, "inc1")).unwrap();
+        assert_eq!(rec.outcome, WakeOutcomeKind::Accepted);
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("e9"), "{logged}");
+    }
+
+    #[test]
+    fn stream_json_supervised_accepted_and_fake_reads_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.log");
+        let prog = fake_script(
+            dir.path(),
+            "fake-stream",
+            &format!("while IFS= read -r line; do echo \"$line\" >> {}; echo '{{\"type\":\"result\"}}'; done", log.display()),
+        );
+        let harness = spawn_supervised(&prog, "agy").unwrap();
+        let mut d = WakeDispatcher::new(Box::new(StreamJsonAdapter::new(
+            harness.child.clone(),
+            prog.clone(),
+        )));
+        let rec = d.dispatch(&ev("s1", EventClass::Blocker, "inc1")).unwrap();
+        assert_eq!(rec.outcome, WakeOutcomeKind::Accepted, "{rec:?}");
+        // fake harness received one NDJSON line with the event
+        let mut logged = String::new();
+        for _ in 0..100 {
+            logged = std::fs::read_to_string(&log).unwrap_or_default();
+            if logged.contains("s1") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            logged.contains("s1") && logged.contains("broadcast:agent-1"),
+            "{logged}"
+        );
+        assert!(logged.contains("\"type\":\"user\""), "{logged}");
+        // stdout drained concurrently
+        let mut out = Vec::new();
+        for _ in 0..100 {
+            out = harness.stdout_lines.lock().unwrap().clone();
+            if !out.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!out.is_empty(), "child stdout drained");
+        // exit monitored separately
+        {
+            let mut g = harness.child.lock().unwrap();
+            if let Some(c) = g.as_mut() {
+                let _ = c.kill();
+            }
+        }
+        for _ in 0..100 {
+            if harness.exited.lock().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(harness.exited.lock().unwrap().is_some(), "exit monitored");
+    }
+
+    #[test]
+    fn seam_is_deferred_and_render_never_acks() {
+        let mut d = WakeDispatcher::new(Box::new(SeamAdapter));
+        let rec = d.dispatch(&ev("e1", EventClass::Chat, "inc1")).unwrap();
+        assert_eq!(rec.outcome, WakeOutcomeKind::DeferredToSeam);
+        let rendered = render_wake(&ev("e1", EventClass::Chat, "inc1"));
+        assert!(rendered.contains("event_id=e1"));
+        assert!(rendered.contains("settlement_target=broadcast:agent-1"));
+        assert!(rendered.contains("never auto-ack"));
+    }
+
+    #[test]
+    fn adapter_selection_rules() {
+        assert_eq!(
+            select_adapter(WakeMode::On, Some("codex"), Some("t1"), false),
+            AdapterKind::Codex
+        );
+        assert_eq!(
+            select_adapter(WakeMode::On, Some("muse"), Some("s1"), false),
+            AdapterKind::Muse
+        );
+        assert_eq!(
+            select_adapter(WakeMode::On, Some("agy"), None, true),
+            AdapterKind::StreamJson
+        );
+        assert_eq!(
+            select_adapter(WakeMode::On, Some("agy"), None, false),
+            AdapterKind::Seam
+        );
+        assert_eq!(
+            select_adapter(WakeMode::Off, Some("codex"), Some("t1"), false),
+            AdapterKind::Seam
+        );
+        assert_eq!(
+            select_adapter(WakeMode::Seam, Some("codex"), Some("t1"), false),
+            AdapterKind::Seam
+        );
+    }
+}

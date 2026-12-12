@@ -88,12 +88,18 @@ use tokio::sync::mpsc;
 use tokio_stream::StreamExt as _;
 
 use crate::bus::{compose_terminal_digest, render_stream_digest, BusDigest, BusEvent, EventClass};
+use crate::config::WakeMode;
 use crate::grpc::pb::{client_frame, server_frame};
 use crate::grpc::{
     bus_event_from_frame, collect, connect, digest_from_frame, AckFrame, Client, ClientFrame,
-    ReadFrame, RegisterFrame, Request, VerbRequest, WireRestoreStatus,
+    ReadFrame, RegisterFrame, Request, VerbRequest, WakeOutcomeFrame, WireRestoreStatus,
 };
 use crate::tools;
+use crate::wake::{
+    select_adapter, spawn_supervised, spawn_worker, try_submit, AdapterKind, CodexAdapter,
+    MuseAdapter, SeamAdapter, StreamJsonAdapter, SupervisedHarness, WakeAdapter, WakeJob,
+    WakeOutcomeRecord,
+};
 
 /// Self-described registration labels (provenance only, stored
 /// verbatim by the daemon, conferring no authority). Populated from
@@ -106,6 +112,7 @@ pub struct ShimLabels {
     pub harness_session: Option<String>,
     pub cwd: Option<String>,
     pub persona: Option<String>,
+    pub role: Option<String>,
     pub parent_agent_id: Option<String>,
     /// Bus subscription specs (bare brain = exact, trailing slash =
     /// subtree) sent with registration and every stream Register;
@@ -133,6 +140,7 @@ impl ShimLabels {
                     .map(|p| p.to_string_lossy().into_owned())
             }),
             persona: var("BRAIND_SHIM_PERSONA"),
+            role: var("BRAIND_SHIM_ROLE"),
             parent_agent_id: var("BRAIND_SHIM_PARENT_AGENT_ID"),
             subscriptions: std::env::var("BRAIND_SHIM_SUBSCRIPTIONS")
                 .ok()
@@ -160,6 +168,7 @@ impl ShimLabels {
             ("harness_session", &self.harness_session),
             ("cwd", &self.cwd),
             ("persona", &self.persona),
+            ("role", &self.role),
             ("parent_agent_id", &self.parent_agent_id),
         ] {
             if let Some(label) = label {
@@ -266,19 +275,24 @@ fn stream_droppable(class: EventClass) -> bool {
 
 impl StreamBuffer {
     fn push_event(&mut self, event: BusEvent, cap: usize) {
-        // One stream never double-delivers (daemon dedupe), and a
-        // reconnect redelivers — the same id is one buffered event.
-        if self.events.iter().any(|e| e.event_id == event.event_id) {
+        // N3 dedupe (A3): (incarnation, event_id), not bare id.
+        if self
+            .events
+            .iter()
+            .any(|e| e.dedupe_key() == event.dedupe_key())
+        {
             return;
         }
         if self.events.len() >= cap.max(1) {
-            let idx = self
-                .events
-                .iter()
-                .position(|e| stream_droppable(e.class))
-                .unwrap_or(0);
-            self.events.remove(idx);
-            self.evicted += 1;
+            if let Some(idx) = self.events.iter().position(|e| stream_droppable(e.class)) {
+                self.events.remove(idx);
+                self.evicted += 1;
+            } else if stream_droppable(event.class) {
+                self.evicted += 1;
+                return;
+            }
+            // Protected (blocker/delegation/owner_question): never preview-buffer
+            // loss — exceed the soft cap, recoverable on reconnect via unacked state.
         }
         self.events.push_back(event);
     }
@@ -293,6 +307,19 @@ impl StreamBuffer {
 }
 
 type SharedStreamBuffer = Arc<Mutex<StreamBuffer>>;
+
+/// N3 shared wake state between ShimClient, stream task and worker.
+#[derive(Default)]
+pub struct WakeShared {
+    pub mode: std::sync::Mutex<WakeMode>,
+    pub adapter_name: std::sync::Mutex<String>,
+    pub worker_tx: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<WakeJob>>>,
+    pub pending_protected: std::sync::Mutex<VecDeque<BusEvent>>,
+    pub dropped: Arc<Mutex<usize>>,
+    pub outcomes: std::sync::Mutex<VecDeque<WakeOutcomeRecord>>,
+    pub supervised_exit: Arc<Mutex<Option<i32>>>,
+}
+type SharedWake = Arc<WakeShared>;
 
 /// The labels the stream re-Registers with: the session's last
 /// ACKNOWLEDGED registration, shared with the stream task.
@@ -312,7 +339,13 @@ const STREAM_BACKOFF_MAX_MS: u64 = 5_000;
 /// F6) and NO subscriptions — Register merges, so sending the launch
 /// defaults would resurrect sets a later attach replaced (F5); the
 /// daemon's durable set is the authority the pump follows.
-fn register_frame(session_id: &str, labels: &ShimLabels, cursor: Vec<u8>) -> ClientFrame {
+fn register_frame(
+    session_id: &str,
+    labels: &ShimLabels,
+    cursor: Vec<u8>,
+    wake_capable: bool,
+    wake_adapter: &str,
+) -> ClientFrame {
     let nz = |v: &Option<String>| v.clone().unwrap_or_default();
     ClientFrame {
         frame: Some(client_frame::Frame::Register(RegisterFrame {
@@ -325,6 +358,23 @@ fn register_frame(session_id: &str, labels: &ShimLabels, cursor: Vec<u8>) -> Cli
             parent_agent_id: nz(&labels.parent_agent_id),
             subscriptions: Vec::new(),
             cursor,
+            role: nz(&labels.role),
+            force_role: false,
+            wake_capable,
+            wake_adapter: wake_adapter.to_string(),
+        })),
+    }
+}
+
+fn wake_outcome_frame(rec: &WakeOutcomeRecord) -> ClientFrame {
+    ClientFrame {
+        frame: Some(client_frame::Frame::WakeOutcome(WakeOutcomeFrame {
+            event_id: rec.event_id.clone(),
+            delivery_id: rec.delivery_id.clone(),
+            source_incarnation: rec.incarnation.clone(),
+            outcome: rec.outcome.wire_value(),
+            reason: rec.reason.clone(),
+            adapter: rec.adapter.clone(),
         })),
     }
 }
@@ -337,6 +387,7 @@ fn handle_server_frame(
     frame: crate::grpc::ServerFrame,
     buffer: &SharedStreamBuffer,
     cap: usize,
+    wake: &SharedWake,
 ) -> bool {
     match frame.frame {
         Some(server_frame::Frame::Registered(r)) => {
@@ -357,7 +408,33 @@ fn handle_server_frame(
         }
         Some(server_frame::Frame::Event(e)) => {
             match bus_event_from_frame(&e) {
-                Ok(event) => stream_buffer_lock(buffer).push_event(event, cap),
+                Ok(event) => {
+                    let eligible = event.wake_eligible;
+                    stream_buffer_lock(buffer).push_event(event.clone(), cap);
+                    // N3: daemon already decided routing; shim executes via ONE worker.
+                    if eligible
+                        && *wake.mode.lock().unwrap_or_else(|p| p.into_inner()) == WakeMode::On
+                    {
+                        let tx_opt = wake
+                            .worker_tx
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        if let Some(tx) = tx_opt {
+                            if !try_submit(&tx, event.clone(), &wake.dropped) {
+                                wake.pending_protected
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push_back(event);
+                            }
+                        } else if crate::wake::protected(event.class) {
+                            wake.pending_protected
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push_back(event);
+                        }
+                    }
+                }
                 Err(err) => {
                     eprintln!("braind shim: refused Event frame: {err}");
                     stream_buffer_lock(buffer)
@@ -409,6 +486,7 @@ fn handle_server_frame(
 /// back off and re-Register — unacked events redeliver from the
 /// daemon checkpoint, so a reconnect loses nothing. Ends when the
 /// shim drops its command sender.
+#[allow(clippy::too_many_arguments)]
 async fn stream_loop(
     addr: String,
     token: Option<String>,
@@ -417,8 +495,11 @@ async fn stream_loop(
     buffer: SharedStreamBuffer,
     mut cmd_rx: mpsc::Receiver<ClientFrame>,
     cap: usize,
+    wake: SharedWake,
+    mut wake_outcome_rx: mpsc::Receiver<WakeOutcomeRecord>,
 ) {
     let mut backoff_ms = STREAM_BACKOFF_START_MS;
+    let mut wake_outcome_open = true;
     let mut pending: VecDeque<ClientFrame> = VecDeque::new();
     // Wait out a backoff while still absorbing commands; false =
     // the shim is gone.
@@ -454,8 +535,23 @@ async fn stream_loop(
         let (tx, rx) = mpsc::channel::<ClientFrame>(64);
         let cursor = stream_buffer_lock(&buffer).cursor.clone();
         let committed_labels = labels.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let (wake_capable, wake_adapter) = {
+            let m = *wake.mode.lock().unwrap_or_else(|p| p.into_inner());
+            let a = wake
+                .adapter_name
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            (m == WakeMode::On, a)
+        };
         if tx
-            .send(register_frame(&session_id, &committed_labels, cursor))
+            .send(register_frame(
+                &session_id,
+                &committed_labels,
+                cursor,
+                wake_capable,
+                &wake_adapter,
+            ))
             .await
             .is_err()
         {
@@ -487,7 +583,22 @@ async fn stream_loop(
             tokio::select! {
                 frame = inbound.next() => match frame {
                     Some(Ok(frame)) => {
-                        if handle_server_frame(frame, &buffer, cap) {
+                        if handle_server_frame(frame, &buffer, cap, &wake) {
+                            // Reconnect: redeliver pending protected + retry worker pending.
+                            {
+                                let tx_opt = wake.worker_tx.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                                if let Some(wtx) = tx_opt {
+                                    let mut pend = wake.pending_protected.lock().unwrap_or_else(|p| p.into_inner());
+                                    while let Some(ev) = pend.pop_front() {
+                                        if !try_submit(&wtx, ev.clone(), &wake.dropped) {
+                                            pend.push_front(ev);
+                                            break;
+                                        }
+                                    }
+                                    drop(pend);
+                                    let _ = wtx.try_send(WakeJob::RetryPending);
+                                }
+                            }
                             backoff_ms = STREAM_BACKOFF_START_MS;
                         }
                     }
@@ -496,6 +607,28 @@ async fn stream_loop(
                         break;
                     }
                     None => break,
+                },
+                outcome = wake_outcome_rx.recv(), if wake_outcome_open => match outcome {
+                    Some(rec) => {
+                        {
+                            let mut o = wake.outcomes.lock().unwrap_or_else(|p| p.into_inner());
+                            o.push_back(rec.clone());
+                            while o.len() > 128 { o.pop_front(); }
+                        }
+                        pending.push_back(wake_outcome_frame(&rec));
+                        // Worker freed a slot: flush recoverable protected pending.
+                        let tx_opt = wake.worker_tx.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                        if let Some(wtx) = tx_opt {
+                            let mut pend = wake.pending_protected.lock().unwrap_or_else(|p| p.into_inner());
+                            while let Some(ev) = pend.pop_front() {
+                                if !try_submit(&wtx, ev.clone(), &wake.dropped) {
+                                    pend.push_front(ev);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    None => wake_outcome_open = false,
                 },
                 cmd = cmd_rx.recv() => match cmd {
                     Some(frame) => pending.push_back(frame),
@@ -568,6 +701,7 @@ fn committed_labels(ack: &Value) -> Option<ShimLabels> {
         harness_session: label("harness_session"),
         cwd: label("cwd"),
         persona: label("persona"),
+        role: label("role"),
         parent_agent_id: label("parent_agent_id"),
         subscriptions: Vec::new(),
     })
@@ -607,15 +741,42 @@ pub struct ShimClient {
     stream_cmd: Option<mpsc::Sender<ClientFrame>>,
     stream_task: Option<tokio::task::JoinHandle<()>>,
     stream_cap: usize,
+    // N3 wake
+    wake_shared: SharedWake,
+    wake_outcome_tx: mpsc::Sender<WakeOutcomeRecord>,
+    wake_outcome_rx: Option<mpsc::Receiver<WakeOutcomeRecord>>,
+    wake_mode: WakeMode,
+    codex_program: String,
+    muse_program: String,
+    supervised_program: Option<String>,
+    supervised_harness: Option<SupervisedHarness>,
+    wake_timeout: std::time::Duration,
+    wake_started: bool,
 }
 
 impl Drop for ShimClient {
     fn drop(&mut self) {
-        // Closing the command channel already ends the loop;
-        // abort is belt-and-braces for a task parked in connect.
         self.stream_cmd = None;
         if let Some(task) = self.stream_task.take() {
             task.abort();
+        }
+        // N3: stop serialized worker and reap supervised harness.
+        if let Some(tx) = self
+            .wake_shared
+            .worker_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            let _ = tx.send(WakeJob::Shutdown);
+        }
+        if let Some(harness) = &self.supervised_harness {
+            let mut g = harness.child.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(child) = g.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            *g = None;
         }
     }
 }
@@ -645,6 +806,7 @@ impl ShimClient {
     /// expired-at-start registration is exercised: the daemon's
     /// ack then reports `restored: live|expired` for that id.
     pub fn with_session_id(addr: String, labels: ShimLabels, session_id: String) -> Self {
+        let (wake_outcome_tx, wake_outcome_rx) = mpsc::channel(256);
         ShimClient {
             addr,
             token: None,
@@ -663,6 +825,24 @@ impl ShimClient {
             stream_cmd: None,
             stream_task: None,
             stream_cap: crate::config::DEFAULT_SESSION_BUFFER_EVENTS,
+            wake_shared: Arc::new(WakeShared {
+                mode: std::sync::Mutex::new(WakeMode::Off),
+                adapter_name: std::sync::Mutex::new("seam".to_string()),
+                worker_tx: std::sync::Mutex::new(None),
+                pending_protected: std::sync::Mutex::new(VecDeque::new()),
+                dropped: Arc::new(Mutex::new(0)),
+                outcomes: std::sync::Mutex::new(VecDeque::new()),
+                supervised_exit: Arc::new(Mutex::new(None)),
+            }),
+            wake_outcome_tx,
+            wake_outcome_rx: Some(wake_outcome_rx),
+            wake_mode: WakeMode::Off,
+            codex_program: "codex".to_string(),
+            muse_program: "muse".to_string(),
+            supervised_program: None,
+            supervised_harness: None,
+            wake_timeout: std::time::Duration::from_secs(10),
+            wake_started: false,
         }
     }
 
@@ -693,6 +873,154 @@ impl ShimClient {
     pub fn with_stream_buffer_cap(mut self, cap: usize) -> Self {
         self.stream_cap = cap.max(1);
         self
+    }
+
+    pub fn with_wake_mode(mut self, mode: WakeMode) -> Self {
+        self.wake_mode = mode;
+        *self
+            .wake_shared
+            .mode
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = mode;
+        self
+    }
+    pub fn with_codex_program(mut self, program: String) -> Self {
+        self.codex_program = program;
+        self
+    }
+    pub fn with_muse_program(mut self, program: String) -> Self {
+        self.muse_program = program;
+        self
+    }
+    pub fn with_supervised_program(mut self, program: String) -> Self {
+        self.supervised_program = Some(program);
+        self
+    }
+    pub fn with_wake_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.wake_timeout = timeout;
+        self
+    }
+    pub fn wake_outcomes(&self) -> Vec<WakeOutcomeRecord> {
+        self.wake_shared
+            .outcomes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+    pub fn wake_dropped(&self) -> usize {
+        *self
+            .wake_shared
+            .dropped
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+    pub fn supervised_stdout(&self) -> Vec<String> {
+        self.supervised_harness
+            .as_ref()
+            .map(|h| {
+                h.stdout_lines
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+            })
+            .unwrap_or_default()
+    }
+    pub fn supervised_exited(&self) -> Option<i32> {
+        self.supervised_harness
+            .as_ref()
+            .and_then(|h| *h.exited.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Eager opt-in registration (A5): register + stream + wake worker now,
+    /// no first-tool-call dependency. One shared logical session.
+    pub async fn start_eager_wake(&mut self) -> Result<(), String> {
+        self.ensure_registered().await
+    }
+
+    fn ensure_wake_worker(&mut self) {
+        if self.wake_started || self.wake_mode != WakeMode::On {
+            return;
+        }
+        self.wake_started = true;
+        let supervised = self.supervised_program.is_some();
+        let kind = select_adapter(
+            self.wake_mode,
+            self.labels.harness.as_deref(),
+            self.labels.harness_session.as_deref(),
+            supervised,
+        );
+        *self
+            .wake_shared
+            .adapter_name
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = kind.as_str().to_string();
+        let adapter: Box<dyn WakeAdapter> = match kind {
+            AdapterKind::Codex => Box::new(CodexAdapter {
+                program: self.codex_program.clone(),
+                thread: self.labels.harness_session.clone().unwrap_or_default(),
+                timeout: self.wake_timeout,
+            }),
+            AdapterKind::Muse => Box::new(MuseAdapter {
+                program: self.muse_program.clone(),
+                target: self.labels.harness_session.clone().unwrap_or_default(),
+                timeout: self.wake_timeout,
+            }),
+            AdapterKind::StreamJson => {
+                let program = self.supervised_program.clone().unwrap_or_default();
+                match spawn_supervised(&program, self.labels.harness.as_deref().unwrap_or("")) {
+                    Ok(harness) => {
+                        let child = harness.child.clone();
+                        *self
+                            .wake_shared
+                            .supervised_exit
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = None;
+                        let exited = harness.exited.clone();
+                        *self
+                            .wake_shared
+                            .supervised_exit
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) =
+                            *exited.lock().unwrap_or_else(|p| p.into_inner());
+                        // keep shared exit arc live via harness; adapter detects dead child
+                        let _ = exited;
+                        self.supervised_harness = Some(harness);
+                        Box::new(StreamJsonAdapter::new(child, program))
+                    }
+                    Err(e) => {
+                        eprintln!("braind shim: supervise spawn failed ({e}); seam-only");
+                        Box::new(SeamAdapter)
+                    }
+                }
+            }
+            AdapterKind::Seam => {
+                if matches!(self.labels.harness.as_deref(), Some("agy") | Some("claude")) {
+                    eprintln!(
+                        "braind shim: {} wake requires --supervise stream-json; seam-only",
+                        self.labels.harness.as_deref().unwrap_or("")
+                    );
+                }
+                Box::new(SeamAdapter)
+            }
+        };
+        *self
+            .wake_shared
+            .adapter_name
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = adapter.name().to_string();
+        let tx = spawn_worker(
+            adapter,
+            self.stream_cap,
+            self.wake_outcome_tx.clone(),
+            self.wake_shared.dropped.clone(),
+        );
+        *self
+            .wake_shared
+            .worker_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(tx);
     }
 
     /// The unacked events the stream currently buffers, in arrival
@@ -732,6 +1060,14 @@ impl ShimClient {
         labels: ShimLabels,
     ) -> Result<Self, String> {
         use crate::client::{claim_session, ClaimOutcome, RelaunchKey};
+        // N3 supervised shared session: supervisor sets this for its child.
+        if let Ok(sid) = std::env::var("BRAIND_SHIM_SESSION_ID") {
+            let sid = sid.trim().to_string();
+            if !sid.is_empty() {
+                eprintln!("braind shim: joining supervised shared session {sid}");
+                return Ok(Self::with_session_id(addr, labels, sid));
+            }
+        }
         // No parent identity, no claim: a synthetic key would be
         // shared by unrelated parents and cross-restore a stranger's
         // session, so start fresh and say so (as `for_connect`).
@@ -999,6 +1335,7 @@ impl ShimClient {
         // (its Register resumes this committed registration; a down
         // daemon never gets this far, so the stream task never spins
         // against nothing).
+        self.ensure_wake_worker();
         self.ensure_stream();
         Ok(())
     }
@@ -1013,6 +1350,10 @@ impl ShimClient {
         }
         let (tx, rx) = mpsc::channel::<ClientFrame>(64);
         self.stream_cmd = Some(tx);
+        let wake_rx = self
+            .wake_outcome_rx
+            .take()
+            .unwrap_or_else(|| mpsc::channel(1).1);
         self.stream_task = Some(tokio::spawn(stream_loop(
             self.addr.clone(),
             self.token.clone(),
@@ -1021,6 +1362,8 @@ impl ShimClient {
             self.stream_buffer.clone(),
             rx,
             self.stream_cap,
+            self.wake_shared.clone(),
+            wake_rx,
         )));
     }
 
@@ -1047,6 +1390,21 @@ impl ShimClient {
     async fn forward_bus(&mut self, forwarding: BusForwarding) {
         match forwarding {
             BusForwarding::Ack(ids) => {
+                // Acked protected events never re-inject on reconnect.
+                self.wake_shared
+                    .pending_protected
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|e| !ids.contains(&e.event_id));
+                if let Some(tx) = self
+                    .wake_shared
+                    .worker_tx
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                {
+                    let _ = tx.try_send(WakeJob::Acked(ids.clone()));
+                }
                 {
                     let mut b = stream_buffer_lock(&self.stream_buffer);
                     b.events.retain(|e| !ids.contains(&e.event_id));
@@ -1238,6 +1596,11 @@ mod tests {
 
     fn test_event(id: &str, class: EventClass) -> BusEvent {
         BusEvent {
+            incarnation: None,
+            delivery_id: None,
+            settlement_target: None,
+            generation: None,
+            wake_eligible: false,
             event_id: id.to_string(),
             class,
             tag: "space/a".to_string(),

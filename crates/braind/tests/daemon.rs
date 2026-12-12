@@ -6910,6 +6910,7 @@ async fn t3d_shim_and_legacy_content1_are_byte_identical() {
         harness_session: Some("hs-t3d-parity".into()),
         cwd: Some("/repo/t3d-parity".into()),
         persona: None,
+        role: None,
         parent_agent_id: None,
         subscriptions: vec![T3D_A.to_string()],
     };

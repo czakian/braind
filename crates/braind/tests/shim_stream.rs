@@ -99,6 +99,7 @@ fn labels(subscriptions: &[&str]) -> ShimLabels {
         harness_session: Some("hs-shim-stream".into()),
         cwd: Some("/repo/shim-stream-test".into()),
         persona: None,
+        role: None,
         parent_agent_id: None,
         subscriptions: subscriptions.iter().map(|s| s.to_string()).collect(),
     }

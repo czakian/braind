@@ -33,7 +33,9 @@ use crate::error::{Result, StoreError};
 /// (the caller's explicit-resync signal).
 pub const TOMBSTONE_RETENTION: Duration = Duration::from_secs(90 * 24 * 3600);
 
-pub const REGISTRY_SCHEMA_VERSION: i32 = 2;
+pub const REGISTRY_SCHEMA_VERSION: i32 = 3;
+/// Default role lease when claimed via registration (matches session TTL default).
+pub const ROLE_DEFAULT_LEASE: Duration = Duration::from_secs(24 * 3600);
 /// `application_id` ownership magic, "BNDR" big-endian ASCII — checked
 /// before any pragma touches the file, like state/catalog (schema.rs).
 pub const REGISTRY_APP_ID: i32 = 0x424E4452;
@@ -105,6 +107,27 @@ CREATE TABLE receipts (
 CREATE INDEX idx_receipts_created ON receipts(created_at);
 "#;
 
+/// v3 (N2, plan 4.3/A4): persistent opt-in role identity. `role` is an
+/// explicit identity distinct from shareable persona labels.
+const ROLES_DDL: &str = r#"
+CREATE TABLE role_bindings (
+  role             TEXT PRIMARY KEY,
+  agent_id         TEXT NOT NULL,
+  session_id       TEXT NOT NULL,
+  harness          TEXT,
+  claim_generation INTEGER NOT NULL,
+  lease_until      TEXT NOT NULL,
+  claimed_at       TEXT NOT NULL
+);
+CREATE INDEX idx_role_bindings_agent ON role_bindings(agent_id);
+CREATE TABLE role_state (
+  role               TEXT PRIMARY KEY,
+  subscriptions_json TEXT NOT NULL DEFAULT '[]',
+  cursor_blob        BLOB,
+  updated_at         TEXT NOT NULL
+);
+"#;
+
 /// What a registering agent says about itself. Every label is
 /// self-described provenance, stored verbatim.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -116,6 +139,36 @@ pub struct RegisterAgent {
     pub cwd: Option<String>,
     pub persona: Option<String>,
     pub parent_agent_id: Option<String>,
+    /// N2 opt-in explicit role identity (distinct from shareable `persona`).
+    pub role: Option<String>,
+    /// Owner force-reassign: take a live role from its current holder.
+    pub force_role: bool,
+}
+
+/// One `role_bindings` row (N2/A4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleBinding {
+    pub role: String,
+    pub agent_id: String,
+    pub session_id: String,
+    pub harness: Option<String>,
+    pub claim_generation: u64,
+    pub lease_until: DateTime<Utc>,
+    pub claimed_at: DateTime<Utc>,
+}
+impl RoleBinding {
+    pub fn is_live(&self, now: DateTime<Utc>) -> bool {
+        self.lease_until > now
+    }
+}
+
+/// Durable role-owned subscription/checkpoint state (N2/A4): survives holder death.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleState {
+    pub role: String,
+    pub subscriptions: Vec<String>,
+    pub cursor_blob: Option<Vec<u8>>,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// One `agents` row — the roster projection's unit (R3).
@@ -185,6 +238,7 @@ pub struct RestoredSession {
 pub struct Registration {
     pub agent_id: String,
     pub last_heartbeat_at: DateTime<Utc>,
+    pub role_binding: Option<RoleBinding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +255,8 @@ pub struct PruneReport {
     pub agents_deleted: usize,
     pub session_states_deleted: usize,
     pub receipts_deleted: usize,
+    pub role_bindings_deleted: usize,
+    pub role_states_deleted: usize,
 }
 
 /// One receipt's lifecycle state (closed by the table CHECK).
@@ -361,10 +417,13 @@ fn ensure_registry(conn: &mut Connection, path: &str) -> Result<()> {
             supported: REGISTRY_SCHEMA_VERSION,
         });
     }
+    if found == 2 {
+        if app != REGISTRY_APP_ID {
+            return Err(StoreError::NotAPartition(path.to_string()));
+        }
+        return migrate_registry_v2(conn, path);
+    }
     if found == 1 {
-        // The one migration path (v1 → v2, item 28): OUR v1 file
-        // gains the receipts table in place. A FOREIGN file that
-        // merely carries user_version 1 is refused untouched.
         if app != REGISTRY_APP_ID {
             return Err(StoreError::NotAPartition(path.to_string()));
         }
@@ -394,11 +453,16 @@ fn ensure_registry(conn: &mut Connection, path: &str) -> Result<()> {
         tx.rollback()?;
         return apply_pragmas(conn);
     }
-    if found == 1 && app == REGISTRY_APP_ID {
-        // An old-build creator committed v1 in the gap: migrate it
-        // in this same transaction instead of misreading it.
+    if found == 2 && app == REGISTRY_APP_ID {
         tx.execute_batch(&format!(
-            "{RECEIPTS_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+            "{ROLES_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+        ))?;
+        tx.commit()?;
+        return apply_pragmas(conn);
+    }
+    if found == 1 && app == REGISTRY_APP_ID {
+        tx.execute_batch(&format!(
+            "{RECEIPTS_DDL}{ROLES_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
         ))?;
         tx.commit()?;
         return apply_pragmas(conn);
@@ -407,7 +471,7 @@ fn ensure_registry(conn: &mut Connection, path: &str) -> Result<()> {
         return Err(StoreError::NotAPartition(path.to_string()));
     }
     tx.execute_batch(&format!(
-        "{REGISTRY_DDL}{RECEIPTS_DDL}\nPRAGMA application_id = {REGISTRY_APP_ID};\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+        "{REGISTRY_DDL}{RECEIPTS_DDL}{ROLES_DDL}\nPRAGMA application_id = {REGISTRY_APP_ID};\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
     ))?;
     tx.commit()?;
     apply_pragmas(conn)
@@ -428,7 +492,24 @@ fn migrate_registry_v1(conn: &mut Connection, path: &str) -> Result<()> {
         return Err(StoreError::NotAPartition(path.to_string()));
     }
     tx.execute_batch(&format!(
-        "{RECEIPTS_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+        "{RECEIPTS_DDL}{ROLES_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+    ))?;
+    tx.commit()?;
+    apply_pragmas(conn)
+}
+
+fn migrate_registry_v2(conn: &mut Connection, path: &str) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (found, app, _) = registry_markers(&tx)?;
+    if found == REGISTRY_SCHEMA_VERSION && app == REGISTRY_APP_ID {
+        tx.rollback()?;
+        return apply_pragmas(conn);
+    }
+    if found != 2 || app != REGISTRY_APP_ID {
+        return Err(StoreError::NotAPartition(path.to_string()));
+    }
+    tx.execute_batch(&format!(
+        "{ROLES_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
     ))?;
     tx.commit()?;
     apply_pragmas(conn)
@@ -568,10 +649,120 @@ fn register_on(conn: &Connection, input: &RegisterAgent, at: &str) -> Result<Reg
         "INSERT INTO presence_events (agent_id, at, kind) VALUES (?1, ?2, 'register')",
         params![agent_id, at],
     )?;
+    // N2: opt-in role claim in the same transaction (rolls back with registration on conflict).
+    let role_binding = match &input.role {
+        Some(role) => Some(claim_role_on(
+            conn,
+            role,
+            &agent_id,
+            &input.session_id,
+            input.harness.as_deref(),
+            parse_ts(at)?,
+            ROLE_DEFAULT_LEASE,
+            input.force_role,
+        )?),
+        _ => None,
+    };
     Ok(Registration {
         agent_id,
         last_heartbeat_at: parse_ts(&heartbeat)?,
+        role_binding,
     })
+}
+
+const ROLE_COLS: &str =
+    "role, agent_id, session_id, harness, claim_generation, lease_until, claimed_at";
+fn row_to_role(r: &rusqlite::Row<'_>) -> rusqlite::Result<RoleBinding> {
+    let bad = |e: StoreError| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+    };
+    Ok(RoleBinding {
+        role: r.get(0)?,
+        agent_id: r.get(1)?,
+        session_id: r.get(2)?,
+        harness: r.get(3)?,
+        claim_generation: r.get::<_, i64>(4)? as u64,
+        lease_until: parse_ts(&r.get::<_, String>(5)?).map_err(bad)?,
+        claimed_at: parse_ts(&r.get::<_, String>(6)?).map_err(bad)?,
+    })
+}
+fn role_by_name(conn: &Connection, role: &str) -> Result<Option<RoleBinding>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {ROLE_COLS} FROM role_bindings WHERE role=?1"),
+            params![role],
+            row_to_role,
+        )
+        .optional()?)
+}
+fn check_role(role: &str) -> Result<()> {
+    if role.is_empty() {
+        return Err(StoreError::InvalidDocument("role is empty".into()));
+    }
+    Ok(())
+}
+/// Atomic single-row claim/reassign (A4). Same holder renews without generation bump;
+/// free/expired/forced takeover increments generation monotonically.
+#[allow(clippy::too_many_arguments)]
+fn claim_role_on(
+    conn: &Connection,
+    role: &str,
+    agent_id: &str,
+    session_id: &str,
+    harness: Option<&str>,
+    now: DateTime<Utc>,
+    lease: Duration,
+    force: bool,
+) -> Result<RoleBinding> {
+    check_role(role)?;
+    let lease_until = now + to_chrono(lease);
+    match role_by_name(conn, role)? {
+        None => {
+            conn.execute("INSERT INTO role_bindings (role,agent_id,session_id,harness,claim_generation,lease_until,claimed_at) VALUES (?1,?2,?3,?4,1,?5,?6)",
+                params![role, agent_id, session_id, harness, fmt_ts(lease_until), fmt_ts(now)])?;
+        }
+        Some(b) if b.agent_id == agent_id && b.session_id == session_id && b.is_live(now) => {
+            let until = b.lease_until.max(lease_until);
+            conn.execute(
+                "UPDATE role_bindings SET lease_until=?1, harness=?2 WHERE role=?3",
+                params![fmt_ts(until), harness, role],
+            )?;
+        }
+        Some(b) if !b.is_live(now) || force => {
+            conn.execute("UPDATE role_bindings SET agent_id=?1, session_id=?2, harness=?3, claim_generation=?4, lease_until=?5, claimed_at=?6 WHERE role=?7",
+                params![agent_id, session_id, harness, (b.claim_generation + 1) as i64, fmt_ts(lease_until), fmt_ts(now), role])?;
+        }
+        Some(b) => {
+            return Err(StoreError::RoleHeld {
+                role: role.into(),
+                holder_agent_id: b.agent_id,
+                holder_session_id: b.session_id,
+                claim_generation: b.claim_generation,
+            });
+        }
+    }
+    role_by_name(conn, role)?
+        .ok_or_else(|| StoreError::InvalidDocument("role binding vanished".into()))
+}
+fn check_role_on(
+    conn: &Connection,
+    role: &str,
+    agent_id: &str,
+    generation: u64,
+    now: DateTime<Utc>,
+) -> Result<RoleBinding> {
+    let b = role_by_name(conn, role)?;
+    match &b {
+        Some(b) if b.agent_id == agent_id && b.claim_generation == generation && b.is_live(now) => {
+            Ok(b.clone())
+        }
+        _ => Err(StoreError::RoleFenced {
+            role: role.into(),
+            expected: b.as_ref().map(|x| x.claim_generation),
+            holder: b.as_ref().map(|x| x.agent_id.clone()),
+            found: Some(generation),
+        }),
+    }
 }
 
 fn upsert_state_on(conn: &Connection, state: &SessionState) -> Result<()> {
@@ -790,6 +981,11 @@ impl Registry {
             "INSERT INTO presence_events (agent_id, at, kind) VALUES (?1, ?2, 'end')",
             params![agent_id, at],
         )?;
+        // N2: ending an agent frees its roles immediately (lease expiry at `at`).
+        tx.execute(
+            "UPDATE role_bindings SET lease_until=?1 WHERE agent_id=?2 AND lease_until>?1",
+            params![at, agent_id],
+        )?;
         tx.commit()?;
         Ok(true)
     }
@@ -847,6 +1043,12 @@ impl Registry {
                 tx.execute(
                     "INSERT INTO presence_events (agent_id, at, kind) VALUES (?1, ?2, 'heartbeat')",
                     params![agent.agent_id, at],
+                )?;
+                // N2 heartbeat renewal: extend any live role held by this agent.
+                let role_until = fmt_ts(parse_ts(&at)? + to_chrono(ROLE_DEFAULT_LEASE));
+                tx.execute(
+                    "UPDATE role_bindings SET lease_until=MAX(lease_until, ?1) WHERE agent_id=?2 AND lease_until>?3",
+                    params![role_until, agent.agent_id, at],
                 )?;
             }
         }
@@ -1027,6 +1229,146 @@ impl Registry {
         )?)
     }
 
+    // ── N2 role identity (A4) ──────────────────────────────────────
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_role(
+        &self,
+        role: &str,
+        agent_id: &str,
+        session_id: &str,
+        harness: Option<&str>,
+        now: DateTime<Utc>,
+        lease: Duration,
+        force: bool,
+    ) -> Result<RoleBinding> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let b = claim_role_on(&tx, role, agent_id, session_id, harness, now, lease, force)?;
+        tx.commit()?;
+        Ok(b)
+    }
+    /// Heartbeat renewal checked against claim generation (A4): fenced holder refuses loudly.
+    pub fn renew_role(
+        &self,
+        role: &str,
+        agent_id: &str,
+        generation: u64,
+        now: DateTime<Utc>,
+        lease: Duration,
+    ) -> Result<RoleBinding> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let b = check_role_on(&tx, role, agent_id, generation, now)?;
+        let until = b.lease_until.max(now + to_chrono(lease));
+        tx.execute(
+            "UPDATE role_bindings SET lease_until=?1 WHERE role=?2",
+            params![fmt_ts(until), role],
+        )?;
+        // Also refresh agent heartbeat so presence follows role holder.
+        tx.execute("UPDATE agents SET last_heartbeat_at=MAX(last_heartbeat_at,?1) WHERE agent_id=?2 AND ended_at IS NULL", params![fmt_ts(now), agent_id])?;
+        let out = role_by_name(&tx, role)?
+            .ok_or_else(|| StoreError::InvalidDocument("role binding vanished".into()))?;
+        tx.commit()?;
+        Ok(out)
+    }
+    /// Generation check for WakeRouter routing (N3 seam) and settlement (group ack): fenced refuses.
+    pub fn check_role_generation(
+        &self,
+        role: &str,
+        agent_id: &str,
+        generation: u64,
+        now: DateTime<Utc>,
+    ) -> Result<RoleBinding> {
+        let conn = self.conn.lock().unwrap();
+        check_role_on(&conn, role, agent_id, generation, now)
+    }
+    pub fn release_role(
+        &self,
+        role: &str,
+        agent_id: &str,
+        generation: u64,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if role_by_name(&tx, role)?.is_none() {
+            return Ok(false);
+        }
+        check_role_on(&tx, role, agent_id, generation, now)?;
+        tx.execute(
+            "UPDATE role_bindings SET lease_until=?1 WHERE role=?2",
+            params![fmt_ts(now), role],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+    pub fn role_binding(&self, role: &str) -> Result<Option<RoleBinding>> {
+        let conn = self.conn.lock().unwrap();
+        role_by_name(&conn, role)
+    }
+    pub fn role_bindings(&self) -> Result<Vec<RoleBinding>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ROLE_COLS} FROM role_bindings ORDER BY role"
+        ))?;
+        let rows = stmt.query_map([], row_to_role)?;
+        rows.map(|r| Ok(r?)).collect()
+    }
+    pub fn role_for_agent(&self, agent_id: &str) -> Result<Option<RoleBinding>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                &format!("SELECT {ROLE_COLS} FROM role_bindings WHERE agent_id=?1 ORDER BY role"),
+                params![agent_id],
+                row_to_role,
+            )
+            .optional()?)
+    }
+    pub fn upsert_role_state(
+        &self,
+        state: &RoleState,
+        agent_id: &str,
+        generation: u64,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        check_role(&state.role)?;
+        let subs = serde_json::to_string(&state.subscriptions)
+            .map_err(|e| StoreError::InvalidDocument(format!("role subscriptions: {e}")))?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_role_on(&tx, &state.role, agent_id, generation, now)?;
+        tx.execute("INSERT INTO role_state (role,subscriptions_json,cursor_blob,updated_at) VALUES (?1,?2,?3,?4) ON CONFLICT(role) DO UPDATE SET subscriptions_json=excluded.subscriptions_json, cursor_blob=excluded.cursor_blob, updated_at=MAX(updated_at,excluded.updated_at)",
+            params![state.role, subs, state.cursor_blob, fmt_ts(state.updated_at)])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn role_state(&self, role: &str) -> Result<Option<RoleState>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT subscriptions_json,cursor_blob,updated_at FROM role_state WHERE role=?1",
+                params![role],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<Vec<u8>>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            None => Ok(None),
+            Some((subs, blob, at)) => Ok(Some(RoleState {
+                role: role.into(),
+                subscriptions: serde_json::from_str(&subs)
+                    .map_err(|e| StoreError::InvalidDocument(format!("role subscriptions: {e}")))?,
+                cursor_blob: blob,
+                updated_at: parse_ts(&at)?,
+            })),
+        }
+    }
+
     /// Presence events older than `now - presence_ttl` are deleted;
     /// agents and session_state rows only once their last activity is
     /// older than `now - max(presence_ttl, TOMBSTONE_RETENTION)`, so
@@ -1076,12 +1418,21 @@ impl Registry {
             )?,
             None => 0,
         };
+        let (role_bindings_deleted, role_states_deleted) = match &tombstone_cutoff {
+            Some(cutoff) => (
+                tx.execute("DELETE FROM role_bindings WHERE lease_until < ?1", params![cutoff])?,
+                tx.execute("DELETE FROM role_state WHERE updated_at < ?1 AND role NOT IN (SELECT role FROM role_bindings)", params![cutoff])?,
+            ),
+            None => (0, 0),
+        };
         tx.commit()?;
         Ok(PruneReport {
             presence_events_deleted,
             agents_deleted,
             session_states_deleted,
             receipts_deleted,
+            role_bindings_deleted,
+            role_states_deleted,
         })
     }
 }
@@ -1164,7 +1515,14 @@ mod tests {
             cwd: Some("/home/user/code/proj".into()),
             persona: Some("personas:01EXAMPLE".into()),
             parent_agent_id: None,
+            role: None,
+            force_role: false,
         }
+    }
+    fn labels_with_role(session_id: &str, role: &str) -> RegisterAgent {
+        let mut l = labels(session_id);
+        l.role = Some(role.into());
+        l
     }
 
     fn blank_state(session_id: &str, at: DateTime<Utc>) -> SessionState {
@@ -1679,7 +2037,7 @@ CREATE INDEX idx_presence_agent ON presence_events(agent_id, id);
     }
 
     #[test]
-    fn receipt_v1_registry_file_upgrades_to_v2() {
+    fn receipt_v1_registry_file_upgrades_to_current() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("registry.sqlite");
         v1_fixture(&path, REGISTRY_APP_ID);
@@ -1699,7 +2057,7 @@ CREATE INDEX idx_presence_agent ON presence_events(agent_id, id);
         let version: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, REGISTRY_SCHEMA_VERSION);
         let receipts: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='receipts'",
@@ -2166,5 +2524,274 @@ CREATE INDEX idx_presence_agent ON presence_events(agent_id, id);
         let agent = reg.register(&labels("sess-a"), t(0)).unwrap();
         let got = reg.restore("sess-a").unwrap().expect("same registry");
         assert_eq!(got.agent.unwrap().agent_id, agent);
+    }
+
+    // ── N2 role tests ─────────────────────────────────────────────
+    #[test]
+    fn n2_role_claim_conflict_names_holder_and_persona_coexists() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        // Two sessions same ordinary persona, no role: coexist (shareable provenance).
+        let a = reg.register(&labels("s1"), t(0)).unwrap();
+        let b = reg.register(&labels("s2"), t(0)).unwrap();
+        assert_ne!(a, b);
+        // First live claim succeeds gen1.
+        let bind = reg
+            .claim_role(
+                "dev/reviewer",
+                &a,
+                "s1",
+                Some("muse"),
+                t(0),
+                Duration::from_secs(3600),
+                false,
+            )
+            .unwrap();
+        assert_eq!(bind.claim_generation, 1);
+        // Conflicting LIVE claim refuses loudly naming holder.
+        let err = reg
+            .claim_role(
+                "dev/reviewer",
+                &b,
+                "s2",
+                Some("muse"),
+                t(0),
+                Duration::from_secs(3600),
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::RoleHeld { ref holder_agent_id, .. } if holder_agent_id == &a),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains(&a));
+        // Register-path role claim also refuses atomically.
+        let err2 = reg
+            .register(&labels_with_role("s2", "dev/reviewer"), t(0))
+            .unwrap_err();
+        assert!(matches!(err2, StoreError::RoleHeld { .. }), "{err2:?}");
+    }
+    #[test]
+    fn n2_role_expired_reclaim_and_fenced_old_holder() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let a = reg.register(&labels("s1"), t(0)).unwrap();
+        let b = reg.register(&labels("s2"), t(0)).unwrap();
+        reg.claim_role(
+            "dev/reviewer",
+            &a,
+            "s1",
+            None,
+            t(0),
+            Duration::from_secs(60),
+            false,
+        )
+        .unwrap();
+        // After lease expiry (t(2) > 60s), reclaim succeeds gen2.
+        let bind2 = reg
+            .claim_role(
+                "dev/reviewer",
+                &b,
+                "s2",
+                None,
+                t(2),
+                Duration::from_secs(3600),
+                false,
+            )
+            .unwrap();
+        assert_eq!(bind2.claim_generation, 2);
+        // Late heartbeat/settlement check from fenced old holder refuses.
+        assert!(matches!(
+            reg.renew_role("dev/reviewer", &a, 1, t(2), Duration::from_secs(3600)),
+            Err(StoreError::RoleFenced { .. })
+        ));
+        assert!(matches!(
+            reg.check_role_generation("dev/reviewer", &a, 1, t(2)),
+            Err(StoreError::RoleFenced { .. })
+        ));
+        assert!(reg
+            .check_role_generation("dev/reviewer", &b, 2, t(2))
+            .is_ok());
+        // Current holder renews.
+        assert!(reg
+            .renew_role("dev/reviewer", &b, 2, t(2), Duration::from_secs(3600))
+            .is_ok());
+    }
+    #[test]
+    fn n2_role_force_reassign_and_release() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let a = reg.register(&labels("s1"), t(0)).unwrap();
+        let b = reg.register(&labels("s2"), t(0)).unwrap();
+        reg.claim_role(
+            "owner",
+            &a,
+            "s1",
+            None,
+            t(0),
+            Duration::from_secs(3600),
+            false,
+        )
+        .unwrap();
+        let forced = reg
+            .claim_role(
+                "owner",
+                &b,
+                "s2",
+                None,
+                t(0),
+                Duration::from_secs(3600),
+                true,
+            )
+            .unwrap();
+        assert_eq!(forced.claim_generation, 2);
+        // Old holder release is fenced.
+        assert!(matches!(
+            reg.release_role("owner", &a, 1, t(0)),
+            Err(StoreError::RoleFenced { .. })
+        ));
+        assert!(reg.release_role("owner", &b, 2, t(0)).unwrap());
+        // After release, next claim increments.
+        let c = reg
+            .claim_role(
+                "owner",
+                &a,
+                "s1",
+                None,
+                t(0),
+                Duration::from_secs(3600),
+                false,
+            )
+            .unwrap();
+        assert_eq!(c.claim_generation, 3);
+    }
+    #[test]
+    fn n2_role_state_survives_death_and_cross_parent_recovery() {
+        let home = tempfile::tempdir().unwrap();
+        {
+            let reg = open_at(home.path());
+            let a = reg
+                .register(&labels_with_role("s1", "dev/reviewer"), t(0))
+                .unwrap();
+            let b = reg.role_binding("dev/reviewer").unwrap().unwrap();
+            assert_eq!(b.agent_id, a);
+            reg.upsert_role_state(
+                &RoleState {
+                    role: "dev/reviewer".into(),
+                    subscriptions: vec!["plan/".into()],
+                    cursor_blob: Some(vec![9, 9]),
+                    updated_at: t(0),
+                },
+                &a,
+                b.claim_generation,
+                t(0),
+            )
+            .unwrap();
+            // Fenced stale write refuses.
+            assert!(reg
+                .upsert_role_state(
+                    &RoleState {
+                        role: "dev/reviewer".into(),
+                        subscriptions: vec![],
+                        cursor_blob: None,
+                        updated_at: t(0),
+                    },
+                    &a,
+                    99,
+                    t(0),
+                )
+                .is_err());
+        } // process death: registry dropped
+          // New-parent harness: new session/agent, role lease still live so force/expired path needed;
+          // simulate expiry by claiming after lease (default 24h) - use direct claim with past expiry check:
+        let reg = open_at(home.path());
+        let st = reg
+            .role_state("dev/reviewer")
+            .unwrap()
+            .expect("role backlog survives death");
+        assert_eq!(st.subscriptions, ["plan/"]);
+        assert_eq!(st.cursor_blob.as_deref(), Some(&[9u8, 9][..]));
+        // Cross-parent recovery via role state only: new agent claims with force (owner) and resumes backlog.
+        let new_agent = reg.register(&labels("s-newparent"), t(1)).unwrap();
+        let bind = reg
+            .claim_role(
+                "dev/reviewer",
+                &new_agent,
+                "s-newparent",
+                Some("codex"),
+                t(1),
+                Duration::from_secs(3600),
+                true,
+            )
+            .unwrap();
+        assert_eq!(bind.claim_generation, 2);
+        assert_eq!(
+            reg.role_state("dev/reviewer")
+                .unwrap()
+                .unwrap()
+                .subscriptions,
+            ["plan/"]
+        );
+        // Kill+relaunch same slot: same session_id resumes same agent and rebinds same role (no gen bump for same holder after force? here new holder re-register)
+        let resumed = reg
+            .register(&labels_with_role("s-newparent", "dev/reviewer"), t(1))
+            .unwrap();
+        assert_eq!(resumed, new_agent);
+        assert_eq!(
+            reg.role_binding("dev/reviewer")
+                .unwrap()
+                .unwrap()
+                .claim_generation,
+            2
+        );
+    }
+    #[test]
+    fn n2_v2_to_v3_migration_adds_role_tables() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("registry.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("{V1_DDL}{RECEIPTS_DDL}"))
+                .unwrap();
+            conn.pragma_update(None, "application_id", REGISTRY_APP_ID)
+                .unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            conn.execute(
+                "INSERT INTO agents (agent_id, session_id, registered_at, last_heartbeat_at) VALUES ('agent-v2','sess-v2',?1,?1)",
+                params![fmt_ts(t(0))],
+            )
+            .unwrap();
+        }
+        let reg = Registry::open(&path).unwrap();
+        assert_eq!(reg.roster_rows().unwrap()[0].agent_id, "agent-v2");
+        let a = reg.register(&labels("sess-v3"), t(1)).unwrap();
+        reg.claim_role(
+            "r1",
+            &a,
+            "sess-v3",
+            None,
+            t(1),
+            Duration::from_secs(3600),
+            false,
+        )
+        .unwrap();
+        drop(reg);
+        let conn = Connection::open(&path).unwrap();
+        let v: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 3);
+    }
+
+    #[test]
+    fn n2_role_v2_migration() {
+        // Fresh v3 file has role tables; roster surface lists bindings.
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let a = reg.register(&labels("s1"), t(0)).unwrap();
+        reg.claim_role("r1", &a, "s1", None, t(0), Duration::from_secs(3600), false)
+            .unwrap();
+        assert_eq!(reg.role_bindings().unwrap().len(), 1);
+        assert!(reg.role_for_agent(&a).unwrap().is_some());
     }
 }

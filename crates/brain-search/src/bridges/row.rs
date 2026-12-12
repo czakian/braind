@@ -71,6 +71,7 @@ impl RowFound {
             distance: 0.0,
             matrix: None,
             at: updated_at,
+            sparse: None,
             detail: Box::new(RowFound::Exact),
         }
     }
@@ -279,6 +280,7 @@ impl Bridge for RowBridge {
                     .clone()
                     .map(|b| (b, hit.colbert_tokens.max(0) as usize)),
                 at: hit.embedded_at.clone(),
+                sparse: None,
                 group: hit.row_ref.clone(),
                 detail: Box::new(RowFound::Projected(hit)),
             });

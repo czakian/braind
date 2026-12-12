@@ -5,20 +5,77 @@
 
 use std::collections::BTreeMap;
 
-use brain_core::chunk::est_tokens;
+use brain_core::chunk::{AccountingMode, ContentClass, TokenCounter};
 use brain_core::{BrainName, Pointer, ViewQuery};
 use brain_store::QueryResult;
 use serde::Serialize;
 
 /// Structural overhead charged per envelope on top of its excerpt and
-/// leads — keys, pointer, score, hints.
-pub const ENVELOPE_OVERHEAD_TOKENS: usize = 60;
+/// leads — keys, pointer, score, hints. Recalibrated in M1 from M0
+/// envelope-cost data: repeated ref/brain/follow fields alone averaged
+/// 18.5 est-tokens/envelope (1721/93) inside the old flat 60, and fixed
+/// JSON keys price at the JSON factor under corrected accounting;
+/// 140 covers the measured serialised-recount diff (127 tokens on a
+/// CJK chunk envelope in the think page test) within the allowance.
+pub const ENVELOPE_OVERHEAD_TOKENS: usize = 140;
+pub const LEGACY_ENVELOPE_OVERHEAD_TOKENS: usize = 60;
+
+/// Overhead charged for the active accounting mode: legacy rollback
+/// must reproduce the pre-M1 60-token flat charge byte-for-byte.
+pub fn envelope_overhead_tokens() -> usize {
+    match AccountingMode::from_env() {
+        AccountingMode::LegacyEst => LEGACY_ENVELOPE_OVERHEAD_TOKENS,
+        AccountingMode::Corrected => ENVELOPE_OVERHEAD_TOKENS,
+    }
+}
 
 /// Backlinks are derived by scanning every record, so a heavily-referenced
 /// record could otherwise emit unboundedly many leads and blow the envelope
 /// budget. Capped like topic neighbors — the full set is one hop away.
 pub const MAX_BACKLINKS: usize = 5;
 pub const MAX_TOPIC_NEIGHBORS: usize = 3;
+/// M3 bound on lead `note` prose: at most this many chars (the last is
+/// an ellipsis when cut). `kind` and `target` are never trimmed.
+pub const MAX_LEAD_NOTE_CHARS: usize = 80;
+
+/// Trim a lead note to [`MAX_LEAD_NOTE_CHARS`] on a char boundary.
+pub fn bounded_lead_note(note: &str) -> String {
+    if note.chars().count() <= MAX_LEAD_NOTE_CHARS {
+        return note.to_string();
+    }
+    let cut: String = note.chars().take(MAX_LEAD_NOTE_CHARS - 1).collect();
+    format!("{cut}…")
+}
+
+/// Drop duplicate leads (same kind + target) keeping the first; a
+/// target string embeds its brain, so pointers from different brains
+/// never merge.
+pub fn dedupe_leads(leads: Vec<Lead>) -> Vec<Lead> {
+    let mut seen = std::collections::HashSet::new();
+    leads
+        .into_iter()
+        .filter(|l| seen.insert((l.kind, l.target.clone())))
+        .collect()
+}
+
+/// M3 view-echo mode: hashed (default) carries only `query_ref` on a
+/// search envelope; `BRAIND_VIEW_ECHO=full` restores the full query
+/// echo for one release (rollback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewEchoMode {
+    #[default]
+    Hashed,
+    Full,
+}
+
+impl ViewEchoMode {
+    pub fn from_env() -> Self {
+        match std::env::var("BRAIND_VIEW_ECHO").as_deref() {
+            Ok("full") | Ok("echo") => Self::Full,
+            _ => Self::Hashed,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Lead {
@@ -33,7 +90,7 @@ pub struct Lead {
 /// structural overhead. One definition shared by the assembler and its
 /// tests.
 pub fn lead_cost(lead: &Lead) -> usize {
-    est_tokens(&lead.target) + est_tokens(&lead.note) + 2
+    TokenCounter::count_accounted(&lead.target) + TokenCounter::count_accounted(&lead.note) + 2
 }
 
 /// The source-native next step for a hit: the pointer to pass and the
@@ -87,8 +144,13 @@ pub enum Payload {
         record: Pointer,
         title: String,
         topics: Vec<String>,
-        /// The query as `braind:query` takes it, brain spelled locally.
-        query: ViewQuery,
+        /// Full query echo — only in `BRAIND_VIEW_ECHO=full` compat
+        /// mode (M3). Hashed mode omits it; follow returns it whole.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        query: Option<ViewQuery>,
+        /// Stable hash of the query (`brain_core::query_ref`): the
+        /// search-envelope reference an agent passes back on follow.
+        query_ref: String,
         /// The preview; `None` when the query could not run (`error`).
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<QueryResult>,
@@ -157,24 +219,37 @@ impl Envelope {
     /// budget must count them).
     pub fn compute_cost(&self) -> usize {
         let payload = match &self.payload {
-            Payload::Row { row, .. } => est_tokens(&row.to_string()),
+            Payload::Row { row, .. } => {
+                TokenCounter::count_accounted_as(&row.to_string(), ContentClass::Json)
+            }
             Payload::Chunk { .. } => 0,
             Payload::View {
                 query,
+                query_ref,
                 result,
                 error,
                 ..
             } => {
-                // The whole echoed query: its params ride every envelope.
-                est_tokens(&serde_json::to_string(query).unwrap_or_default())
-                    + result.as_ref().map_or(0, |r| {
-                        est_tokens(&serde_json::to_string(r).unwrap_or_default())
-                    })
-                    + error.as_deref().map_or(0, est_tokens)
+                // Full mode echoes (and charges) the whole query; hashed
+                // mode charges only the short reference.
+                query.as_ref().map_or_else(
+                    || TokenCounter::count_accounted_as(query_ref, ContentClass::Json),
+                    |q| {
+                        TokenCounter::count_accounted_as(
+                            &serde_json::to_string(q).unwrap_or_default(),
+                            ContentClass::Json,
+                        )
+                    },
+                ) + result.as_ref().map_or(0, |r| {
+                    TokenCounter::count_accounted_as(
+                        &serde_json::to_string(r).unwrap_or_default(),
+                        ContentClass::Json,
+                    )
+                }) + error.as_deref().map_or(0, TokenCounter::count_accounted)
             }
         };
-        est_tokens(&self.excerpt)
-            + ENVELOPE_OVERHEAD_TOKENS
+        TokenCounter::count_accounted(&self.excerpt)
+            + envelope_overhead_tokens()
             + payload
             + self.leads.iter().map(lead_cost).sum::<usize>()
     }
@@ -199,6 +274,41 @@ pub struct FocusReport {
     pub margin: Option<f32>,
 }
 
+/// M9 abstention mode: `BRAIND_ABSTENTION=on` enables the typed
+/// shadowed/tombstoned-only signal on think pages (opt-in, §3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AbstentionMode {
+    On,
+    #[default]
+    Off,
+}
+
+impl AbstentionMode {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("on") | Some("abstention") | Some("1") | Some("true") => Self::On,
+            _ => Self::Off,
+        }
+    }
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var("BRAIND_ABSTENTION").ok().as_deref())
+    }
+    pub fn enabled(self) -> bool {
+        self == Self::On
+    }
+}
+
+/// M9 typed abstention signal: the query matched only shadowed and/or
+/// tombstoned versions, so there is no current record to return. Carried
+/// on the response instead of surfacing stale text as if current.
+#[derive(Debug, Clone, Serialize)]
+pub struct AbstentionSignal {
+    /// `shadowed_only` | `tombstoned_only` | `shadowed_and_tombstoned`
+    pub reason: &'static str,
+    /// Record pointers whose only matching versions are not current.
+    pub refs: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ThinkResponse {
     pub results: Vec<Envelope>,
@@ -207,9 +317,21 @@ pub struct ThinkResponse {
     pub next_offset: Option<usize>,
     /// Per-brain coverage: best blended score per attached brain.
     pub coverage: BTreeMap<BrainName, f32>,
+    /// M5 per-channel candidate accounting (dense/sparse counts entering
+    /// the pool); empty on exact/`where`-only pages.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub channels: BTreeMap<String, usize>,
     /// Present iff the caller named a `focus_brain`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub focus: Option<FocusReport>,
+    /// M9: the as-of instant this page was answered at (RFC3339), present
+    /// only on point-in-time pages — default pages stay byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
+    /// M9: typed abstention signal (flag-gated), present only when the
+    /// query matched solely shadowed/tombstoned versions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abstention: Option<AbstentionSignal>,
 }
 
 #[cfg(test)]
@@ -254,7 +376,7 @@ mod tests {
         assert_eq!(v["brain"], "plan/foo");
         assert_eq!(e.title(), "t");
         assert_eq!(e.record().unwrap().to_string(), "plan/foo:E1");
-        assert!(e.compute_cost() >= ENVELOPE_OVERHEAD_TOKENS);
+        assert!(e.compute_cost() >= envelope_overhead_tokens());
 
         let r = Envelope {
             pointer: Pointer::item(b.clone(), 7),
@@ -282,5 +404,255 @@ mod tests {
         assert_eq!(v["ref"], "plan/foo:items:7");
         assert_eq!(v["row"]["status"], "open");
         assert!(r.is_row() && r.record().is_none());
+    }
+
+    // M9 contract: default pages omit as_of/abstention entirely
+    // (byte-identical to pre-M9); point-in-time pages carry as_of.
+    #[test]
+    fn think_response_m9_fields_only_when_set() {
+        let base = ThinkResponse {
+            results: vec![],
+            truncated: false,
+            next_offset: None,
+            coverage: BTreeMap::new(),
+            channels: BTreeMap::new(),
+            focus: None,
+            as_of: None,
+            abstention: None,
+        };
+        let v = serde_json::to_value(&base).unwrap();
+        assert!(v.get("as_of").is_none() && v.get("abstention").is_none());
+        let mut pit = base.clone();
+        pit.as_of = Some("2024-03-01T00:00:00+00:00".into());
+        pit.abstention = Some(AbstentionSignal {
+            reason: "tombstoned_only",
+            refs: vec!["b:e1".into()],
+        });
+        let v = serde_json::to_value(&pit).unwrap();
+        assert_eq!(v["as_of"], "2024-03-01T00:00:00+00:00");
+        assert_eq!(v["abstention"]["reason"], "tombstoned_only");
+        assert_eq!(AbstentionMode::parse(None), AbstentionMode::Off);
+        assert_eq!(AbstentionMode::parse(Some("on")), AbstentionMode::On);
+        assert_eq!(AbstentionMode::parse(Some("off")), AbstentionMode::Off);
+    }
+
+    fn chunk_env(excerpt: String) -> Envelope {
+        let b = BrainName::parse("plan/foo").unwrap();
+        Envelope {
+            pointer: Pointer::parse("plan/foo:E1#0").unwrap(),
+            brain: b.clone(),
+            answered_by: "semantic",
+            score: 0.5,
+            cost: 0,
+            excerpt,
+            follow: Follow {
+                pointer: Pointer::parse("plan/foo:E1").unwrap(),
+                views: vec!["record"],
+            },
+            leads: vec![],
+            payload: Payload::Chunk {
+                record: Pointer::parse("plan/foo:E1").unwrap(),
+                title: "t".into(),
+                kind: "fact".into(),
+                topics: vec![],
+                confidence: 0.7,
+                stale: false,
+                raw: false,
+                needs_evidence: false,
+                breadcrumb: String::new(),
+                chunk_index: 0,
+            },
+        }
+    }
+
+    // M1 contract: charged cost recounts the serialised envelope within
+    // the recalibrated overhead allowance, and CJK pricing is corrected.
+    #[test]
+    fn cost_recounts_serialised_envelope_within_overhead() {
+        for excerpt in [
+            "hello world, plain prose excerpt".to_string(),
+            "向量检索系统必须在查询时返回最相关的文档片段，而不是仅仅依赖关键词匹配。".repeat(4),
+            "{\"columns\":[\"id\"],\"rows\":[[1]]}".to_string(),
+        ] {
+            let mut e = chunk_env(excerpt);
+            e.cost = e.compute_cost();
+            let serialised = serde_json::to_string(&e).unwrap();
+            let recount = if AccountingMode::from_env() == AccountingMode::LegacyEst {
+                brain_core::chunk::est_tokens(&serialised)
+            } else {
+                brain_core::chunk::TokenCounter::count_as(
+                    &serialised,
+                    brain_core::chunk::ContentClass::Json,
+                )
+            };
+            let diff = (e.cost as i64 - recount as i64).unsigned_abs() as usize;
+            assert!(
+                diff <= envelope_overhead_tokens() + 32,
+                "cost {} vs recount {} diff {diff}",
+                e.cost,
+                recount
+            );
+            assert!(e.cost >= envelope_overhead_tokens());
+        }
+        if AccountingMode::from_env() == AccountingMode::LegacyEst {
+            // Legacy parity: excerpt est_tokens + flat 60.
+            let cjk = chunk_env("向量检索".repeat(50));
+            let legacy = brain_core::chunk::est_tokens(&cjk.excerpt);
+            assert_eq!(cjk.compute_cost(), legacy + LEGACY_ENVELOPE_OVERHEAD_TOKENS);
+        } else {
+            // Adversarial CJK: corrected cost must exceed legacy est cost.
+            let cjk = chunk_env("向量检索".repeat(50));
+            let legacy = brain_core::chunk::est_tokens(&cjk.excerpt);
+            assert!(cjk.compute_cost() > legacy + ENVELOPE_OVERHEAD_TOKENS);
+        }
+    }
+
+    #[test]
+    fn view_payload_json_is_priced_as_json() {
+        let b = BrainName::parse("plan/foo").unwrap();
+        let e = Envelope {
+            pointer: Pointer::parse("plan/foo:V1").unwrap(),
+            brain: b.clone(),
+            answered_by: "semantic",
+            score: 0.5,
+            cost: 0,
+            excerpt: String::new(),
+            follow: Follow {
+                pointer: Pointer::parse("plan/foo:V1").unwrap(),
+                views: vec!["result"],
+            },
+            leads: vec![],
+            payload: Payload::View {
+                record: Pointer::parse("plan/foo:V1").unwrap(),
+                title: "v".into(),
+                topics: vec![],
+                query: Some(brain_core::ViewQuery {
+                    brain: Some("plan/foo".into()),
+                    sql: "SELECT 1".into(),
+                    params: vec![],
+                }),
+                query_ref: brain_core::query_ref(&brain_core::ViewQuery {
+                    brain: Some("plan/foo".into()),
+                    sql: "SELECT 1".into(),
+                    params: vec![],
+                }),
+                result: None,
+                clipped: false,
+                error: None,
+            },
+        };
+        // JSON-classed query echo costs more than chars/4 alone.
+        assert!(e.compute_cost() > envelope_overhead_tokens());
+        if AccountingMode::from_env() != AccountingMode::LegacyEst {
+            let q = serde_json::to_string(&brain_core::ViewQuery {
+                brain: Some("plan/foo".into()),
+                sql: "SELECT 1".into(),
+                params: vec![],
+            })
+            .unwrap();
+            let expected = (brain_core::chunk::est_tokens(&q) as f64 * 1.891).ceil() as usize;
+            assert!(
+                e.compute_cost() >= envelope_overhead_tokens() + expected - 2,
+                "JSON query under-priced: {} vs expected>={expected}",
+                e.compute_cost()
+            );
+        }
+    }
+
+    fn view_env(query: Option<brain_core::ViewQuery>) -> Envelope {
+        let b = BrainName::parse("plan/foo").unwrap();
+        let full = brain_core::ViewQuery {
+            brain: Some("plan/foo".into()),
+            sql: "SELECT id, title FROM items WHERE status = ?1".into(),
+            params: vec![serde_json::json!("open")],
+        };
+        Envelope {
+            pointer: Pointer::parse("plan/foo:V1").unwrap(),
+            brain: b.clone(),
+            answered_by: "semantic",
+            score: 0.5,
+            cost: 0,
+            excerpt: String::new(),
+            follow: Follow {
+                pointer: Pointer::parse("plan/foo:V1").unwrap(),
+                views: vec!["result"],
+            },
+            leads: vec![],
+            payload: Payload::View {
+                record: Pointer::parse("plan/foo:V1").unwrap(),
+                title: "v".into(),
+                topics: vec![],
+                query_ref: brain_core::query_ref(&full),
+                query,
+                result: None,
+                clipped: false,
+                error: None,
+            },
+        }
+    }
+
+    // M3 contract: hashed mode omits the query echo but carries its
+    // stable ref; full (compat) mode echoes it. Both shapes parse as
+    // JSON with the pointer fields intact, and hashed costs less.
+    #[test]
+    fn hashed_view_omits_query_echo_full_mode_restores_it() {
+        let hashed = view_env(None);
+        let v = serde_json::to_value(&hashed).unwrap();
+        assert!(v.get("query").is_none(), "{v}");
+        assert_eq!(v["query_ref"].as_str().unwrap().len(), 20);
+        assert_eq!(v["ref"], "plan/foo:V1");
+        assert_eq!(v["follow"]["ref"], "plan/foo:V1");
+        let full = view_env(Some(brain_core::ViewQuery {
+            brain: Some("plan/foo".into()),
+            sql: "SELECT id, title FROM items WHERE status = ?1".into(),
+            params: vec![serde_json::json!("open")],
+        }));
+        let v = serde_json::to_value(&full).unwrap();
+        assert_eq!(
+            v["query"]["sql"],
+            "SELECT id, title FROM items WHERE status = ?1"
+        );
+        assert!(full.compute_cost() > hashed.compute_cost());
+        // Empty/unknown brain negatives keep pointer grammar intact.
+        assert!(Pointer::parse(v["ref"].as_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn lead_notes_are_bounded_and_leads_dedupe_without_merging_brains() {
+        let long = "x".repeat(200);
+        let trimmed = bounded_lead_note(&long);
+        assert_eq!(trimmed.chars().count(), MAX_LEAD_NOTE_CHARS);
+        assert!(trimmed.ends_with('…'));
+        assert_eq!(bounded_lead_note("short"), "short");
+        // CJK notes trim on a char boundary, not a byte boundary.
+        assert_eq!(
+            bounded_lead_note(&"向".repeat(100)).chars().count(),
+            MAX_LEAD_NOTE_CHARS
+        );
+        let leads = vec![
+            Lead {
+                kind: "link",
+                target: "a:E1".into(),
+                note: "r".into(),
+            },
+            Lead {
+                kind: "link",
+                target: "a:E1".into(),
+                note: "dup".into(),
+            },
+            Lead {
+                kind: "link",
+                target: "b:E1".into(),
+                note: "other brain".into(),
+            },
+            Lead {
+                kind: "backlink",
+                target: "a:E1".into(),
+                note: "other kind".into(),
+            },
+        ];
+        let out = dedupe_leads(leads);
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().any(|l| l.target == "b:E1"));
     }
 }

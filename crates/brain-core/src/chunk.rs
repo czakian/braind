@@ -29,6 +29,182 @@ pub fn est_tokens(s: &str) -> usize {
     s.chars().count().div_ceil(4)
 }
 
+/// M1 accounting mode: corrected (default) vs legacy `est_tokens`.
+/// Env `BRAIND_TOKEN_ACCOUNTING=legacy` restores legacy byte-for-byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccountingMode {
+    #[default]
+    Corrected,
+    LegacyEst,
+}
+
+impl AccountingMode {
+    pub fn from_env() -> Self {
+        match std::env::var("BRAIND_TOKEN_ACCOUNTING").as_deref() {
+            Ok("legacy") | Ok("est") | Ok("legacy_est") => Self::LegacyEst,
+            _ => Self::Corrected,
+        }
+    }
+}
+
+/// Content classes priced by M0 tokenizer-error study (primary bge-m3
+/// XLM-R, `evals/results/tokenizer-error.json`). Factors are the M0
+/// worst-case ratios (real/est), so corrected counts never under-count
+/// any M0 sample; residual over-count vs the M0 mean is prose +5.6%,
+/// code +8.3%, JSON +5.7%, CJK +13.7%, URL +6.6% (worst sample +33%).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentClass {
+    Prose,
+    Code,
+    Json,
+    Cjk,
+    Url,
+}
+
+impl ContentClass {
+    fn worst_factor(self) -> f64 {
+        match self {
+            Self::Prose => 1.034,
+            Self::Code => 1.596,
+            Self::Json => 1.891,
+            Self::Cjk => 2.833,
+            Self::Url => 1.778,
+        }
+    }
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{9FFF}' | '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' | '\u{AC00}'..='\u{D7AF}')
+}
+
+fn is_cjk_priced(c: char) -> bool {
+    is_cjk(c) || matches!(c, '\u{3000}'..='\u{303F}' | '\u{FF00}'..='\u{FFEF}')
+}
+
+/// Real-token accounting seam beside `est_tokens` (M1 design (b):
+/// corrected estimate, not an in-process tokenizer — loading the
+/// embedder's XLM-R tokenizer per envelope would price by the wrong
+/// tokenizer (M0 secondary GPT-2 CJK ratio 7.28 vs primary 2.83) and
+/// add per-envelope latency; the corrected factor is O(n), zero-dep).
+pub struct TokenCounter;
+
+impl TokenCounter {
+    /// Additive per-char pricing: every char adds a positive weight, so
+    /// the count is monotonic under any append. CJK-priced chars weigh
+    /// the CJK factor; other chars weigh the stable feature factor
+    /// (JSON prefix / URL / code markers — all append-stable, never
+    /// lost when text is appended).
+    pub fn count(s: &str) -> usize {
+        if s.is_empty() {
+            return 0;
+        }
+        let factor = Self::feature_class(s).worst_factor();
+        let sum: f64 = s
+            .chars()
+            .map(|c| {
+                if is_cjk_priced(c) {
+                    ContentClass::Cjk.worst_factor() / 4.0
+                } else {
+                    factor / 4.0
+                }
+            })
+            .sum();
+        (sum.ceil() as usize).max(1)
+    }
+
+    fn feature_class(s: &str) -> ContentClass {
+        let t = s.trim_start();
+        if t.starts_with('{') || t.starts_with('[') {
+            return ContentClass::Json;
+        }
+        if s.contains("://") {
+            return ContentClass::Url;
+        }
+        let markers = [
+            s.contains("::"),
+            s.contains("->"),
+            s.contains("=>"),
+            s.contains("fn "),
+            s.contains("let "),
+            s.contains("pub "),
+            s.contains("struct "),
+            s.contains("impl "),
+        ]
+        .iter()
+        .filter(|m| **m)
+        .count();
+        if s.contains("::") || s.contains("->") || markers >= 2 {
+            return ContentClass::Code;
+        }
+        ContentClass::Prose
+    }
+
+    pub fn count_as(s: &str, class: ContentClass) -> usize {
+        if s.is_empty() {
+            return 0;
+        }
+        let base = class.worst_factor();
+        let sum: f64 = s
+            .chars()
+            .map(|c| {
+                if is_cjk_priced(c) {
+                    if class == ContentClass::Cjk {
+                        1.0
+                    } else {
+                        ContentClass::Cjk.worst_factor() / 4.0
+                    }
+                } else {
+                    base / 4.0
+                }
+            })
+            .sum();
+        (sum.ceil() as usize).max(1)
+    }
+
+    pub fn count_legacy(s: &str) -> usize {
+        est_tokens(s)
+    }
+
+    pub fn count_accounted(s: &str) -> usize {
+        match AccountingMode::from_env() {
+            AccountingMode::LegacyEst => Self::count_legacy(s),
+            AccountingMode::Corrected => Self::count(s),
+        }
+    }
+
+    pub fn count_accounted_as(s: &str, class: ContentClass) -> usize {
+        match AccountingMode::from_env() {
+            AccountingMode::LegacyEst => Self::count_legacy(s),
+            AccountingMode::Corrected => Self::count_as(s, class),
+        }
+    }
+
+    pub fn classify(s: &str) -> ContentClass {
+        let t = s.trim_start();
+        if t.starts_with('{') || t.starts_with('[') {
+            return ContentClass::Json;
+        }
+        let cjk = s.chars().filter(|&c| is_cjk_priced(c)).count();
+        if cjk >= 3 {
+            return ContentClass::Cjk;
+        }
+        match Self::feature_class(s) {
+            ContentClass::Json => ContentClass::Json,
+            ContentClass::Url => ContentClass::Url,
+            ContentClass::Code => ContentClass::Code,
+            _ => ContentClass::Prose,
+        }
+    }
+}
+
+pub fn count_tokens(s: &str) -> usize {
+    TokenCounter::count(s)
+}
+
+pub fn count_tokens_accounted(s: &str) -> usize {
+    TokenCounter::count_accounted(s)
+}
+
 pub fn chunk(content: &str, ctype: ContentType, max_tokens: usize) -> Vec<Chunk> {
     let raw = match ctype {
         ContentType::Markdown => chunk_markdown(content, max_tokens),
@@ -297,6 +473,83 @@ mod tests {
         let joined: String = chunks.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(joined.matches("fn alpha").count(), 1);
         assert_eq!(joined.matches("struct Gamma").count(), 1);
+    }
+
+    // M1: corrected counter vs M0 known tokenizations (primary bge-m3
+    // XLM-R counts from evals/results/tokenizer-error.json). Bound
+    // stated here: corrected count is in [real, 1.35*real] on every
+    // M0 sample (worst-factor pricing never under-counts), and for
+    // JSON/CJK it is at least est * (p95 factor 1.891 / 2.833).
+    #[test]
+    fn token_counter_matches_m0_known_tokenizations() {
+        let cases: &[(&str, usize)] = &[
+            ("The lamp room sits at the top of the tower, above the watch room and below the ventilator ball. It houses a second-order Fresnel lens, ground in Paris in 1891 by the firm of Barbier, which concentrates the light into four flash panels. The keeper climbs the one hundred and twelve iron stairs at dusk to light the lamp and again at dawn to extinguish it.", 92),
+            ("pub fn chunk(content: &str, ctype: ContentType, max_tokens: usize) -> Vec<Chunk> {\n    let raw = match ctype {\n        ContentType::Markdown => chunk_markdown(content, max_tokens),\n        ContentType::Code => chunk_code(content, max_tokens),\n    };\n    raw.into_iter().enumerate().map(|(index, (breadcrumb, text))| Chunk { index, breadcrumb, text }).collect()\n}", 123),
+            ("{\"brain\":\"plan/route\",\"sql\":\"SELECT id, title, status FROM items WHERE status = ?1 ORDER BY updated_at DESC\",\"params\":[\"open\"]}", 54),
+            ("{\"columns\":[\"id\",\"title\",\"status\"],\"rows\":[[1,\"implement the exporter\",\"open\"],[2,\"wire the staging deploy\",\"in_progress\"],[3,\"rotate the bearer token\",\"blocked\"]],\"truncated\":false}", 87),
+            ("向量检索系统必须在查询时返回最相关的文档片段，而不是仅仅依赖关键词匹配。分块策略会影响召回率和排序质量，因此需要用冻结的评测集来衡量每一次改动。", 51),
+            ("検索システムはクエリに対して最も関連性の高いチャンクを返す必要があります。トークン数の見積もりが不正確だと、予算内に収まるはずの結果が切り捨てられてしまいます。", 43),
+            ("See https://huggingface.co/BAAI/bge-m3/resolve/main/tokenizer.json and https://github.com/czakian/braind/blob/main/crates/brain-search/src/envelope.rs#L158-L180 for the pinned tokenizer and the cost function.", 81),
+        ];
+        for (text, real) in cases {
+            let n = TokenCounter::count(text);
+            assert!(
+                n >= *real,
+                "under-counts real={real}: got {n} for {text:.40}"
+            );
+            assert!(
+                n as f64 <= *real as f64 * 1.35,
+                "over-counts real={real}: got {n}"
+            );
+            // Monotonic in input length within the same content.
+            let doubled = format!("{text} {text}");
+            assert!(TokenCounter::count(&doubled) >= n);
+            assert!(TokenCounter::count("") == 0);
+        }
+        // JSON/CJK never under-count the old estimate by the M0 p95 bound.
+        let json = "{\"a\":1}";
+        assert!(
+            TokenCounter::count_as(json, ContentClass::Json) as f64
+                >= est_tokens(json) as f64 * 1.89
+        );
+        let cjk = "向量检索系统";
+        assert!(
+            TokenCounter::count_as(cjk, ContentClass::Cjk) as f64 >= est_tokens(cjk) as f64 * 2.83
+        );
+        // Legacy mode is byte-for-byte est_tokens.
+        assert_eq!(TokenCounter::count_legacy(cjk), est_tokens(cjk));
+        assert_eq!(TokenCounter::count_legacy(json), est_tokens(json));
+        // Empty / shadowed-only style negatives: whitespace only.
+        assert!(TokenCounter::count("   ") >= 1);
+    }
+
+    #[test]
+    fn token_counter_is_monotonic_under_any_append() {
+        let base = "向".repeat(10) + &"a".repeat(20) + &".".repeat(20) + " code :: let x";
+        let mut prev = 0;
+        let mut cur = String::new();
+        for ch in base.chars().chain("a向。: /{}fn ".chars()) {
+            cur.push(ch);
+            let n = TokenCounter::count(&cur);
+            assert!(n >= prev, "count dropped {prev} -> {n} at {cur:?}");
+            prev = n;
+            for class in [
+                ContentClass::Prose,
+                ContentClass::Json,
+                ContentClass::Cjk,
+                ContentClass::Code,
+            ] {
+                let m = TokenCounter::count_as(&cur, class);
+                assert!(m >= 1);
+            }
+        }
+        // Fixed-class monotonicity on the reviewer's bucket example.
+        let mut prev = 0;
+        for cur in ["向向向向a", "向向向向aa", "向向向向aaa", "向向向向aaaa"] {
+            let n = TokenCounter::count_as(cur, ContentClass::Prose);
+            assert!(n >= prev, "count_as dropped {prev} -> {n}");
+            prev = n;
+        }
     }
 
     #[test]

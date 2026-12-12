@@ -15,7 +15,7 @@
 //!   hash. What the daemon cannot verify — that the agent read and
 //!   thought — the blueprint enforces by shape.
 
-use crate::chunk::est_tokens;
+use crate::chunk::TokenCounter;
 use crate::pointer::Pointer;
 use crate::record::{Evidence, EvidenceType, Kind};
 
@@ -93,7 +93,8 @@ pub fn check(
     policy: Policy,
 ) -> Result<Verdict, Violation> {
     if kind != Kind::Source {
-        let tokens = est_tokens(body);
+        // M1: the 600-token cap is accounted in corrected tokens.
+        let tokens = TokenCounter::count_accounted(body);
         if tokens > BODY_CAP_TOKENS {
             return Err(Violation::BodyTooLong {
                 kind,
@@ -170,6 +171,22 @@ mod tests {
         );
         assert!(check(Kind::Source, &long, &[], Policy::default()).is_ok());
         assert!(check(Kind::Fact, "short", &[], Policy::default()).is_ok());
+    }
+
+    #[test]
+    fn body_cap_uses_corrected_tokens_for_cjk() {
+        // 900 CJK chars: legacy est = 225 (under cap), corrected ~638 (over).
+        let cjk = "向".repeat(900);
+        assert!(crate::chunk::est_tokens(&cjk) < BODY_CAP_TOKENS);
+        if crate::chunk::AccountingMode::from_env() == crate::chunk::AccountingMode::LegacyEst {
+            // Legacy rollback: est_tokens pricing, under the cap.
+            assert!(check(Kind::Fact, &cjk, &[], Policy::default()).is_ok());
+        } else {
+            let err = check(Kind::Fact, &cjk, &[], Policy::default()).unwrap_err();
+            assert!(matches!(err, Violation::BodyTooLong { .. }), "{err}");
+        }
+        // Source kind exempt regardless of counting.
+        assert!(check(Kind::Source, &cjk, &[], Policy::default()).is_ok());
     }
 
     #[test]

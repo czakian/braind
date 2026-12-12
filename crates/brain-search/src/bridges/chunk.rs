@@ -8,7 +8,7 @@
 //! record itself.
 
 use async_trait::async_trait;
-use brain_core::chunk::est_tokens;
+use brain_core::chunk::TokenCounter;
 use brain_core::record::Kind;
 use brain_core::{ChunkRange, Pointer};
 use brain_store::knowledge::ChunkText;
@@ -21,8 +21,6 @@ use crate::envelope::{Envelope, Follow, Lead, Payload, MAX_BACKLINKS, MAX_TOPIC_
 use crate::error::{invalid, not_found, Result};
 use crate::think::AttachedBrain;
 
-/// Stage-1 pool size per partition.
-const TOP_K: usize = 100;
 /// Default page budget for navigation views.
 const DEFAULT_FOLLOW_BUDGET: usize = 2048;
 
@@ -107,7 +105,7 @@ fn page_chunks<'a>(
     let mut out = Vec::new();
     let mut spent = 0usize;
     for c in chunks {
-        let cost = est_tokens(&c.text) + 8;
+        let cost = TokenCounter::count_accounted(&c.text) + 8;
         if spent + cost > budget && !out.is_empty() {
             return (out, spent, true);
         }
@@ -208,7 +206,7 @@ impl Bridge for ChunkBridge {
             return Ok(vec![]);
         }
         let spec = SearchSpec {
-            k: TOP_K,
+            k: spec.k.max(1),
             window_floor: brain.window_floor.clone(),
             exclude_kind: Some(VIEW_KIND.to_string()),
             ..spec.clone()
@@ -234,6 +232,66 @@ impl Bridge for ChunkBridge {
                     .clone()
                     .map(|b| (b, hit.colbert_tokens.max(0) as usize)),
                 at: hit.created_at.clone(),
+                sparse: None,
+                group: hit.entity_id.clone(),
+                detail: Box::new(hit),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn find_lexical(
+        &self,
+        brain: &AttachedBrain<'_>,
+        query: &str,
+        spec: &SearchSpec,
+    ) -> Result<Vec<Found>> {
+        if spec.rows.is_some() || spec.kind.as_deref() == Some(VIEW_KIND) {
+            return Ok(vec![]);
+        }
+        if crate::sparse::tokenize(query).is_empty() {
+            return Ok(vec![]);
+        }
+        let spec = SearchSpec {
+            k: spec.k.max(1),
+            window_floor: brain.window_floor.clone(),
+            exclude_kind: Some(VIEW_KIND.to_string()),
+            ..spec.clone()
+        };
+        let hits = brain.knowledge.scan_chunks(&spec).await?;
+        // Sparse document = breadcrumb + chunk text (M4-consistent surface;
+        // title is not stored on chunk rows).
+        let docs: Vec<String> = hits
+            .iter()
+            .map(|h| format!("{} {}", h.breadcrumb, h.text))
+            .collect();
+        let scores = crate::sparse::bm25_scores(query, &docs);
+        let mut scored: Vec<(f32, brain_store::ChunkHit)> = hits
+            .into_iter()
+            .zip(scores)
+            .filter_map(|(h, s)| s.map(|v| (v, h)))
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        scored.truncate(spec.k.max(1));
+        let mut out = Vec::new();
+        for (score, hit) in scored {
+            match brain.partition.resolve(&hit.entity_id)? {
+                Some(s) if !s.tombstoned && s.current_version_id == hit.version_id => {}
+                _ => continue,
+            }
+            out.push(Found {
+                pointer: Pointer::chunk(
+                    brain.brain.clone(),
+                    &hit.entity_id,
+                    ChunkRange::single(hit.chunk_index.max(0) as u32),
+                ),
+                distance: hit.distance,
+                matrix: hit
+                    .colbert
+                    .clone()
+                    .map(|b| (b, hit.colbert_tokens.max(0) as usize)),
+                at: hit.created_at.clone(),
+                sparse: Some(score),
                 group: hit.entity_id.clone(),
                 detail: Box::new(hit),
             });
@@ -376,25 +434,40 @@ impl Bridge for ChunkBridge {
                 Ok(out)
             }
             "chain" => {
-                // Full version history from the append-only records table.
-                let mut versions: Vec<Value> = brain
-                    .knowledge
-                    .scan_version_meta()
-                    .await?
-                    .into_iter()
-                    .filter(|m| m.entity_id == entity)
-                    .map(|m| {
+                // Full version history from the append-only records table,
+                // with M9 derived validity intervals per version.
+                let rows = brain.knowledge.entity_versions(&shadow.entity_id).await?;
+                let events: Vec<brain_core::VersionEvent> = rows
+                    .iter()
+                    .filter_map(|r| {
+                        chrono::DateTime::parse_from_rfc3339(&r.created_at)
+                            .ok()
+                            .map(|t| brain_core::VersionEvent {
+                                version_id: r.version_id.clone(),
+                                rev: r.rev,
+                                created_at: t.with_timezone(&chrono::Utc),
+                                tombstone: r.tombstone,
+                            })
+                    })
+                    .collect();
+                let intervals = brain_core::derive_validity(events);
+                let versions: Vec<Value> = intervals
+                    .iter()
+                    .map(|i| {
                         json!({
-                            "version_id": m.version_id,
-                            "rev": m.rev,
-                            "tombstone": m.tombstone,
+                            "version_id": i.version_id,
+                            "rev": i.rev,
+                            "tombstone": i.tombstone,
+                            "valid_from": i.valid_from.to_rfc3339(),
+                            "valid_to": i.valid_to.map(|t| t.to_rfc3339()),
+                            "current": i.version_id == shadow.current_version_id && !shadow.tombstoned,
                         })
                     })
                     .collect();
-                versions.sort_by_key(|v| v["rev"].as_i64().unwrap_or(0));
                 Ok(json!({
                     "ref": record_ptr.to_string(),
                     "current_rev": shadow.current_rev,
+                    "tombstoned": shadow.tombstoned,
                     "versions": versions,
                 }))
             }
@@ -409,7 +482,7 @@ impl Bridge for ChunkBridge {
                 let mut sections: Vec<Value> = Vec::new();
                 let mut total_tokens = 0usize;
                 for c in &chunks {
-                    let tokens = est_tokens(&c.text);
+                    let tokens = TokenCounter::count_accounted(&c.text);
                     total_tokens += tokens;
                     match sections
                         .last_mut()
@@ -449,7 +522,8 @@ impl Bridge for ChunkBridge {
                 let mut cost = 0usize;
                 let mut truncated = false;
                 for s in sections.into_iter().skip(opts.offset) {
-                    let entry_cost = est_tokens(s["breadcrumb"].as_str().unwrap_or("")) + 12;
+                    let entry_cost =
+                        TokenCounter::count_accounted(s["breadcrumb"].as_str().unwrap_or("")) + 12;
                     if cost + entry_cost > budget && !shown.is_empty() {
                         truncated = true;
                         break;

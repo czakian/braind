@@ -7,14 +7,14 @@
 //! because nothing was stored.
 
 use async_trait::async_trait;
-use brain_core::chunk::est_tokens;
+use brain_core::chunk::{ContentClass, TokenCounter};
 use brain_core::{BrainName, Pointer, ViewQuery};
 use brain_store::{ChunkHit, QueryResult, SearchSpec};
 use serde_json::{json, Value};
 
 use crate::bridge::{Bridge, FollowOpts, Found, Space, ViewRunner, CHUNK_BRIDGE};
 use crate::bridges::chunk::{current_record, entity_of, leads_for, resolve};
-use crate::envelope::{Envelope, Follow, Payload};
+use crate::envelope::{Envelope, Follow, Payload, ViewEchoMode};
 use crate::error::{invalid, Result};
 use crate::think::AttachedBrain;
 
@@ -124,6 +124,7 @@ impl Bridge for ViewBridge {
                     .clone()
                     .map(|b| (b, hit.colbert_tokens.max(0) as usize)),
                 at: hit.created_at.clone(),
+                sparse: None,
                 group: hit.entity_id.clone(),
                 detail: Box::new(hit),
             });
@@ -215,7 +216,11 @@ impl Bridge for ViewBridge {
                 record: record_ptr,
                 title: record.title.clone(),
                 topics: record.topics.clone(),
-                query: shown,
+                query_ref: brain_core::query_ref(&shown),
+                query: match ViewEchoMode::from_env() {
+                    ViewEchoMode::Full => Some(shown),
+                    ViewEchoMode::Hashed => None,
+                },
                 result,
                 clipped,
                 error,
@@ -239,23 +244,50 @@ impl Bridge for ViewBridge {
                 let (canonical, shown) = stored_query(rec.query.as_deref(), &brain.canonical)
                     .and_then(|q| presented(&q, views))
                     .map_err(invalid)?;
+                // M3: a supplied query_ref must match the stored query;
+                // a tampered/unknown ref refuses, never substitutes.
+                let expected_ref = brain_core::query_ref(&shown);
+                if let Some(supplied) = &opts.query_ref {
+                    if supplied != &expected_ref {
+                        return Err(invalid(format!(
+                            "query_ref {supplied:?} does not match this view's stored query ({expected_ref}); refusing to run a substituted query"
+                        )));
+                    }
+                }
                 let budget = opts.budget_tokens.unwrap_or(DEFAULT_FOLLOW_BUDGET).max(1);
-                // ~4 bytes per token: the byte budget follows the token one.
+                // Byte cap follows the token budget at corrected JSON
+                // pricing (~1.891/4 tokens per byte), not legacy 4 B/token.
+                let byte_cap = if brain_core::chunk::AccountingMode::from_env()
+                    == brain_core::chunk::AccountingMode::LegacyEst
+                {
+                    budget.saturating_mul(4)
+                } else {
+                    budget.saturating_mul(2)
+                };
                 let mut result = views
-                    .preview(
-                        &canonical,
-                        &shown.sql,
-                        &shown.params,
-                        FOLLOW_ROWS,
-                        budget.saturating_mul(4),
-                    )
+                    .preview(&canonical, &shown.sql, &shown.params, FOLLOW_ROWS, byte_cap)
                     .await?;
-                let clipped = clip(&mut result);
-                let cost = est_tokens(&serde_json::to_string(&result).unwrap_or_default());
+                let mut clipped = clip(&mut result);
+                let mut cost = TokenCounter::count_accounted_as(
+                    &serde_json::to_string(&result).unwrap_or_default(),
+                    ContentClass::Json,
+                );
+                // Enforce the follow budget: drop trailing rows until
+                // the corrected cost fits, keeping at least one row.
+                while cost > budget && result.rows.len() > 1 {
+                    result.rows.pop();
+                    result.truncated = true;
+                    clipped = true;
+                    cost = TokenCounter::count_accounted_as(
+                        &serde_json::to_string(&result).unwrap_or_default(),
+                        ContentClass::Json,
+                    );
+                }
                 Ok(json!({
                     "ref": Pointer::record(brain.brain.clone(), entity).to_string(),
                     "title": rec.title,
                     "query": shown,
+                    "query_ref": expected_ref,
                     "result": result,
                     "clipped": clipped,
                     "cost": cost,

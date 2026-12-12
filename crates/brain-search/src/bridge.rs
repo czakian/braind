@@ -38,6 +38,9 @@ pub struct Found {
     /// Best-per-group key within the brain (an entity for chunks, the row
     /// for rows): one envelope per group on a page.
     pub group: String,
+    /// M5: BM25 sparse score when the lexical leg scored this candidate;
+    /// `None` = missing channel, scored neutrally in fusion.
+    pub sparse: Option<f32>,
     /// The bridge's own hit type, downcast in `assemble`.
     pub detail: Box<dyn Any + Send + Sync>,
 }
@@ -51,6 +54,9 @@ pub struct FollowOpts {
     pub section: Option<String>,
     pub budget_tokens: Option<usize>,
     pub offset: usize,
+    /// M3: the `query_ref` a search envelope carried; verified against
+    /// the stored view query on a view `result` follow.
+    pub query_ref: Option<String>,
 }
 
 impl Default for FollowOpts {
@@ -61,6 +67,7 @@ impl Default for FollowOpts {
             section: None,
             budget_tokens: None,
             offset: 0,
+            query_ref: None,
         }
     }
 }
@@ -146,6 +153,17 @@ pub trait Bridge: Send + Sync {
         query_dense: &[f32],
         spec: &SearchSpec,
     ) -> Result<Vec<Found>>;
+
+    /// M5 lexical stage: sparse-scored candidates in ONE partition.
+    /// Default: no lexical channel (rows/views find nothing lexically).
+    async fn find_lexical(
+        &self,
+        _brain: &AttachedBrain<'_>,
+        _query: &str,
+        _spec: &SearchSpec,
+    ) -> Result<Vec<Found>> {
+        Ok(vec![])
+    }
 
     /// Blend priors for a candidate: (confidence, utility).
     fn priors(&self, brain: &AttachedBrain<'_>, found: &Found) -> Result<(f32, f32)>;

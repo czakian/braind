@@ -31,6 +31,14 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 ulid.workspace = true
 
+[[bin]]
+name = "braind"
+path = "src/main.rs"
+
+[[bin]]
+name = "knowledge-sync"
+path = "src/bin/knowledge_sync.rs"
+
 [features]
 candle = ["brain-embed/candle"]
 cuda = ["brain-embed/cuda"]

@@ -1,0 +1,451 @@
+{
+  "milestone": "M12",
+  "assembled_from": "evals/results/latest.json (gate run) + token-audit schema output; see evals/results/M12-EVIDENCE.md for the exact commands",
+  "generated_from": "cargo run -q -p brain-evals -- --fixtures --gate 0.746 --nav-gate 1.0 --route-gate 0.916",
+  "embedder": "braind/hash-embed@v1 HashEmbedder(dim=64) deterministic floor; candle claim not gated here",
+  "aggregate": {
+    "hash": {
+      "recall_5": 0.6701388888888888,
+      "recall_10": 0.8611111111111112,
+      "mrr": 0.8292768959435626,
+      "ndcg_10": 0.7655053032950678
+    }
+  },
+  "navigation": {
+    "snippet": 1.0,
+    "context": 1.0,
+    "summary": 1.0,
+    "navigated": 1.0
+  },
+  "routing": {
+    "plane": 0.9166666666666666,
+    "answer": 1.0,
+    "routed": 0.9166666666666666
+  },
+  "temporal": {
+    "knowledge_update": 1.0,
+    "abstention": 1.0,
+    "temporal": 1.0
+  },
+  "lifecycle": {
+    "lifecycle": 1.0,
+    "per_case": [
+      {
+        "id": "lf1",
+        "passed": true
+      },
+      {
+        "id": "lf2",
+        "passed": true
+      },
+      {
+        "id": "lf3",
+        "passed": true
+      },
+      {
+        "id": "lf4",
+        "passed": true
+      },
+      {
+        "id": "consolidation",
+        "passed": true
+      }
+    ]
+  },
+  "portability": {
+    "portability": 1.0,
+    "extraction_precision": 0.8,
+    "extraction_recall": 1.0
+  },
+  "public": {
+    "accuracy": 1.0,
+    "mean_payload_tokens": 354.0,
+    "by_ability": [
+      {
+        "key": "abstention",
+        "cases": 3,
+        "accuracy": 1.0,
+        "recall_5": null,
+        "recall_10": null,
+        "mrr": null,
+        "ndcg_10": null,
+        "mean_payload_tokens": 205.33333333333334
+      },
+      {
+        "key": "extraction",
+        "cases": 3,
+        "accuracy": 1.0,
+        "recall_5": 1.0,
+        "recall_10": 1.0,
+        "mrr": 1.0,
+        "ndcg_10": 1.0,
+        "mean_payload_tokens": 341.3333333333333
+      },
+      {
+        "key": "knowledge_update",
+        "cases": 3,
+        "accuracy": 1.0,
+        "recall_5": 1.0,
+        "recall_10": 1.0,
+        "mrr": 1.0,
+        "ndcg_10": 1.0,
+        "mean_payload_tokens": 341.3333333333333
+      },
+      {
+        "key": "multi_session",
+        "cases": 2,
+        "accuracy": 1.0,
+        "recall_5": 1.0,
+        "recall_10": 1.0,
+        "mrr": 1.0,
+        "ndcg_10": 1.0,
+        "mean_payload_tokens": 358.0
+      },
+      {
+        "key": "temporal",
+        "cases": 2,
+        "accuracy": 1.0,
+        "recall_5": null,
+        "recall_10": null,
+        "mrr": null,
+        "ndcg_10": null,
+        "mean_payload_tokens": 611.0
+      }
+    ],
+    "by_conflict": [
+      {
+        "key": "current",
+        "cases": 5,
+        "accuracy": 1.0,
+        "recall_5": 1.0,
+        "recall_10": 1.0,
+        "mrr": 1.0,
+        "ndcg_10": 1.0,
+        "mean_payload_tokens": 348.0
+      },
+      {
+        "key": "shadowed",
+        "cases": 6,
+        "accuracy": 1.0,
+        "recall_5": 1.0,
+        "recall_10": 1.0,
+        "mrr": 1.0,
+        "ndcg_10": 1.0,
+        "mean_payload_tokens": 442.6666666666667
+      },
+      {
+        "key": "tombstoned",
+        "cases": 2,
+        "accuracy": 1.0,
+        "recall_5": null,
+        "recall_10": null,
+        "mrr": null,
+        "ndcg_10": null,
+        "mean_payload_tokens": 103.0
+      }
+    ],
+    "by_turn_distance": [
+      {
+        "key": "0",
+        "cases": 5,
+        "accuracy": 1.0,
+        "recall_5": 1.0,
+        "recall_10": 1.0,
+        "mrr": 1.0,
+        "ndcg_10": 1.0,
+        "mean_payload_tokens": 141.6
+      },
+      {
+        "key": "1-2",
+        "cases": 4,
+        "accuracy": 1.0,
+        "recall_5": 1.0,
+        "recall_10": 1.0,
+        "mrr": 1.0,
+        "ndcg_10": 1.0,
+        "mean_payload_tokens": 434.75
+      },
+      {
+        "key": "3+",
+        "cases": 4,
+        "accuracy": 1.0,
+        "recall_5": 1.0,
+        "recall_10": 1.0,
+        "mrr": 1.0,
+        "ndcg_10": 1.0,
+        "mean_payload_tokens": 538.75
+      }
+    ],
+    "per_case": [
+      {
+        "id": "ext1",
+        "ability": "extraction",
+        "conflict": "current",
+        "turn_distance": 0,
+        "passed": true,
+        "payload_tokens": 101,
+        "rankable": true,
+        "recall_5": 1.0,
+        "recall_10": 1.0,
+        "mrr": 1.0,
+        "ndcg_10": 1.0
+      },
+      {
+        "id": "ext2",
+        "ability": "extraction",
+        "conflict": "current",
+        "turn_distance": 2,
+        "passed": true,
+        "payload_tokens": 307,
+        "rankable": true,
+        "recall_5": 1.0,
+        "recall_10": 1.0,
+        "mrr": 1.0,
+        "ndcg_10": 1.0
+      },
+      {
+        "id": "ext3",
+        "ability": "extraction",
+        "conflict": "current",
+        "turn_distance": 5,
+        "passed": true,
+        "payload_tokens": 616,
+        "rankable": true,
+        "recall_5": 1.0,
+        "recall_10": 1.0,
+        "mrr": 1.0,
+        "ndcg_10": 1.0
+      },
+      {
+        "id": "ms1",
+        "ability": "multi_session",
+        "conflict": "current",
+        "turn_distance": 0,
+        "passed": true,
+        "payload_tokens": 202,
+        "rankable": true,
+        "recall_5": 1.0,
+        "recall_10": 1.0,
+        "mrr": 1.0,
+        "ndcg_10": 1.0
+      },
+      {
+        "id": "ms2",
+        "ability": "multi_session",
+        "conflict": "current",
+        "turn_distance": 3,
+        "passed": true,
+        "payload_tokens": 514,
+        "rankable": true,
+        "recall_5": 1.0,
+        "recall_10": 1.0,
+        "mrr": 1.0,
+        "ndcg_10": 1.0
+      },
+      {
+        "id": "ku1",
+        "ability": "knowledge_update",
+        "conflict": "shadowed",
+        "turn_distance": 0,
+        "passed": true,
+        "payload_tokens": 102,
+        "rankable": true,
+        "recall_5": 1.0,
+        "recall_10": 1.0,
+        "mrr": 1.0,
+        "ndcg_10": 1.0
+      },
+      {
+        "id": "ku2",
+        "ability": "knowledge_update",
+        "conflict": "shadowed",
+        "turn_distance": 2,
+        "passed": true,
+        "payload_tokens": 307,
+        "rankable": true,
+        "recall_5": 1.0,
+        "recall_10": 1.0,
+        "mrr": 1.0,
+        "ndcg_10": 1.0
+      },
+      {
+        "id": "ku3",
+        "ability": "knowledge_update",
+        "conflict": "shadowed",
+        "turn_distance": 5,
+        "passed": true,
+        "payload_tokens": 615,
+        "rankable": true,
+        "recall_5": 1.0,
+        "recall_10": 1.0,
+        "mrr": 1.0,
+        "ndcg_10": 1.0
+      },
+      {
+        "id": "tmp1",
+        "ability": "temporal",
+        "conflict": "shadowed",
+        "turn_distance": 0,
+        "passed": true,
+        "payload_tokens": 303,
+        "rankable": false,
+        "recall_5": 0.0,
+        "recall_10": 0.0,
+        "mrr": 0.0,
+        "ndcg_10": 0.0
+      },
+      {
+        "id": "tmp2",
+        "ability": "temporal",
+        "conflict": "shadowed",
+        "turn_distance": 2,
+        "passed": true,
+        "payload_tokens": 919,
+        "rankable": false,
+        "recall_5": 0.0,
+        "recall_10": 0.0,
+        "mrr": 0.0,
+        "ndcg_10": 0.0
+      },
+      {
+        "id": "abs1",
+        "ability": "abstention",
+        "conflict": "tombstoned",
+        "turn_distance": 0,
+        "passed": true,
+        "payload_tokens": 0,
+        "rankable": false,
+        "recall_5": 0.0,
+        "recall_10": 0.0,
+        "mrr": 0.0,
+        "ndcg_10": 0.0
+      },
+      {
+        "id": "abs2",
+        "ability": "abstention",
+        "conflict": "tombstoned",
+        "turn_distance": 2,
+        "passed": true,
+        "payload_tokens": 206,
+        "rankable": false,
+        "recall_5": 0.0,
+        "recall_10": 0.0,
+        "mrr": 0.0,
+        "ndcg_10": 0.0
+      },
+      {
+        "id": "abs3",
+        "ability": "abstention",
+        "conflict": "shadowed",
+        "turn_distance": 3,
+        "passed": true,
+        "payload_tokens": 410,
+        "rankable": false,
+        "recall_5": 0.0,
+        "recall_10": 0.0,
+        "mrr": 0.0,
+        "ndcg_10": 0.0
+      }
+    ]
+  },
+  "schema_tokens": {
+    "total": {
+      "chars": 21414,
+      "est_tokens": 5354,
+      "primary_tokens": 9441,
+      "secondary_tokens": 5151,
+      "sum_of_per_tool_primary_tokens": 9428,
+      "sum_of_per_tool_secondary_tokens": 5160,
+      "tokenizer_spread_vs_secondary": 0.8328479906814211
+    },
+    "tools": [
+      {
+        "name": "attach",
+        "primary_tokens": 915,
+        "secondary_tokens": 531
+      },
+      {
+        "name": "detach",
+        "primary_tokens": 123,
+        "secondary_tokens": 63
+      },
+      {
+        "name": "discover",
+        "primary_tokens": 314,
+        "secondary_tokens": 177
+      },
+      {
+        "name": "delete",
+        "primary_tokens": 145,
+        "secondary_tokens": 74
+      },
+      {
+        "name": "think",
+        "primary_tokens": 1378,
+        "secondary_tokens": 755
+      },
+      {
+        "name": "learn",
+        "primary_tokens": 1180,
+        "secondary_tokens": 619
+      },
+      {
+        "name": "relearn",
+        "primary_tokens": 1192,
+        "secondary_tokens": 632
+      },
+      {
+        "name": "forget",
+        "primary_tokens": 171,
+        "secondary_tokens": 87
+      },
+      {
+        "name": "plan",
+        "primary_tokens": 1347,
+        "secondary_tokens": 737
+      },
+      {
+        "name": "state",
+        "primary_tokens": 1066,
+        "secondary_tokens": 568
+      },
+      {
+        "name": "query",
+        "primary_tokens": 274,
+        "secondary_tokens": 149
+      },
+      {
+        "name": "bus",
+        "primary_tokens": 1323,
+        "secondary_tokens": 768
+      }
+    ],
+    "tokenizers": {
+      "add_special_tokens": false,
+      "primary": {
+        "file_sha256": "21106b6d7dab2952c1d496fb21d5dc9db75c28ed361a05f5020bbba27810dd08",
+        "label": "bge-m3 XLM-R (primary)",
+        "repo": "BAAI/bge-m3",
+        "revision": "5617a9f61b028005a4858fdac845db406aefb181"
+      },
+      "secondary": {
+        "file_sha256": "8414cab924d8b9b33013f0d221c5862f365ee9be39c5c2bfae8a5a9e970478a6",
+        "label": "GPT-2 BPE (cross-check)",
+        "repo": "openai-community/gpt2",
+        "revision": "main"
+      }
+    }
+  },
+  "tokens_per_answer": {
+    "definition": "schema_secondary_tokens / answers_per_session + mean_payload_tokens (M1-accounted envelope cost sum of answering think pages)",
+    "mean_payload_tokens": 354.0,
+    "schema_secondary_tokens": 5151,
+    "schema_primary_tokens": 9441,
+    "examples": {
+      "1": 5505.0,
+      "10": 869.1,
+      "20": 611.5,
+      "100": 405.5
+    }
+  }
+}

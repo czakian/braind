@@ -14,7 +14,9 @@ target
 **/mutants.out*/
 
 # brain-evals writes results here (incl. the overseer's fixture runs) — never commit
-evals/results/
+# (contents only, not the dir itself, so evals/.gitignore can except the
+# checked-in M0 baselines; a dir exclusion would make re-inclusion impossible)
+evals/results/*
 
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can

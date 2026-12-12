@@ -1,1 +1,30 @@
-results/
+results/*
+# M0 baselines are checked in (IMPROVEMENT-MILESTONES §4 M0): measured,
+# reproducible, and gated by the snapshot/audit tests — not run output.
+!results/schema-tokens.json
+!results/tokenizer-error.json
+!results/envelope-cost.json
+!results/perf-baseline.json
+!results/perf-candle.json
+!results/M0-EVIDENCE.md
+!results/M4-EVIDENCE.md
+!results/embed-ab-m4.json
+!results/M6-EVIDENCE.md
+!results/M7-EVIDENCE.md
+!results/M8-EVIDENCE.md
+!results/scale-m8.json
+!results/perf-m8.json
+!results/ablation.json
+!results/ablation-candle.json
+!results/M9-EVIDENCE.md
+!results/M10-EVIDENCE.md
+!results/M11-EVIDENCE.md
+!results/public-m12.json
+!results/M12-EVIDENCE.md
+!results/M1-EVIDENCE.md
+!results/M2-EVIDENCE.md
+!results/M3-EVIDENCE.md
+!results/M5-EVIDENCE.md
+!results/schema-tokens-m2.json
+!results/envelope-cost-m3.json
+!results/candle-ab-m4m5.json

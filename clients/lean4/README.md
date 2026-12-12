@@ -1,6 +1,6 @@
 # Lean 4 and Rust proofs for agents
 
-Run these commands from the Braind root on Linux x86-64. This is a separate client installation. Existing daemon configuration, authentication, systemd units and unrelated harness registrations stay in place.
+Run these commands from the Braind root on Linux x86-64. This client installation also publishes the shared [global instructions](../../AGENTS.md) through the standard [agents installer](../agents/install.sh). It preserves existing daemon configuration, authentication, systemd units and unrelated harness registrations. The verification command leaves global instructions unchanged.
 
 ```sh
 ./install.sh --lean4 --dry-run

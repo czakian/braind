@@ -62,6 +62,11 @@ if [ "${1:-}" = --lean4 ]; then
   export PATH="$HOME/.local/bin:$PATH" TMPDIR="$lean_build"
   CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR="$lean_build" \
     cargo run --quiet --locked --manifest-path "$REPO_ROOT/clients/lean4/Cargo.toml" -- "$@"
+  # Reuse the same digest-checked global instructions as a normal install.
+  case "${1:---install}" in
+    --install) "$REPO_ROOT/clients/agents/install.sh" ;;
+    --dry-run) "$REPO_ROOT/clients/agents/install.sh" --dry-run ;;
+  esac
   exit
 fi
 NAME=braind

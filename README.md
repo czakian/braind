@@ -10,7 +10,8 @@ by search.
 For optional [Lean 4 and Rust verification](clients/lean4/README.md), run
 `./install.sh --lean4` on a Linux x86-64 workstation with Codex, agy, Claude
 and Muse. This registers Lean Beam alongside Braind and installs a shared
-skill, Charon, Aeneas and a replayable proof. Run `./install.sh --lean4 --check`
+skill, Charon, Aeneas and a replayable proof. It publishes the same global
+[`AGENTS.md`](AGENTS.md) as a standard installation. Run `./install.sh --lean4 --check`
 to verify the installation without republishing the daemon.
 
 ## Status: v1 rebuild in progress

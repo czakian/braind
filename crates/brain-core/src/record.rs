@@ -98,7 +98,10 @@ pub enum Kind {
 /// The per-kind contract from the §3.3 type table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KindSemantics {
-    /// Passive confidence decay half-life. `None` = does not decay.
+    /// Passive confidence decay half-life. Always `None` since the
+    /// 2026-12-11 owner decision (IMPROVEMENT-MILESTONES §6 Q3):
+    /// no time-based forgetting/fading for any kind. Kept as a field
+    /// so the no-decay contract is explicit in the type table.
     pub decay_half_life: Option<Duration>,
     /// Eligible for prune candidacy when unused (tier permitting, §12.7).
     /// `false` for kinds retired only by supersession (decision, skill, persona).
@@ -119,7 +122,7 @@ impl Kind {
         let days = Duration::days;
         match self {
             Kind::Fact => KindSemantics {
-                decay_half_life: Some(days(90)),
+                decay_half_life: None,
                 auto_prunable: true,
                 evidence_contract: &[
                     EvidenceType::File,
@@ -131,14 +134,14 @@ impl Kind {
                 flagged_raw: false,
             },
             Kind::Procedure => KindSemantics {
-                decay_half_life: Some(days(120)),
+                decay_half_life: None,
                 auto_prunable: true,
                 evidence_contract: &[EvidenceType::Command],
                 compaction_ttl: None,
                 flagged_raw: false,
             },
             Kind::Insight => KindSemantics {
-                decay_half_life: Some(days(90)),
+                decay_half_life: None,
                 auto_prunable: true,
                 // A summary is grounded in the snippets it distills (§8.5).
                 evidence_contract: &[
@@ -165,7 +168,7 @@ impl Kind {
                 flagged_raw: false,
             },
             Kind::Episode => KindSemantics {
-                decay_half_life: Some(days(30)),
+                decay_half_life: None,
                 auto_prunable: true,
                 evidence_contract: &[
                     EvidenceType::File,
@@ -245,30 +248,29 @@ impl Tier {
     }
 }
 
-/// What grounds a record (§3.2). Consumed by re-ground (§12.3). Derives
-/// its JSON Schema so the wire tools advertise exactly the shape they
-/// accept; unknown keys refuse loudly (§1).
+// What grounds a record (§3.2). Consumed by re-ground (§12.3). Derives
+// its JSON Schema so the wire tools advertise exactly the shape they
+// accept; unknown keys refuse loudly (§1).
+/// Grounding for a record; unknown keys refuse.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
     #[serde(rename = "type")]
     pub etype: EvidenceType,
-    /// `path@sha` for files, the command line for commands, the URL for
-    /// urls, `notebooklm://<notebook>/<source>` for notebooks, a pointer
-    /// (`brain:entity`, `brain:entity#a-b`, `brain:collection:key`) for
-    /// records.
+    /// `path@sha`, command line, URL, `notebooklm://…`, or brain pointer.
     #[serde(rename = "ref")]
     pub reference: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// Expected outcome, for command evidence.
+    /// Expected outcome (command evidence).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<String>,
-    /// §13.2 provenance gate: true once this command evidence was written
-    /// or confirmed by an *interactive* session (actor.job = None). Only
-    /// blessed commands are eligible for unattended sandbox re-runs;
-    /// job-written commands verify passively until a human blesses them.
-    /// Server-maintained — client-supplied values are overwritten.
+    // §13.2 provenance gate: true once this command evidence was written
+    // or confirmed by an *interactive* session (actor.job = None). Only
+    // blessed commands are eligible for unattended sandbox re-runs;
+    // job-written commands verify passively until a human blesses them.
+    // Server-maintained — client-supplied values are overwritten.
+    /// Server-set: human-confirmed command evidence.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interactive_ok: bool,
 }
@@ -279,15 +281,17 @@ pub enum EvidenceType {
     File,
     Command,
     Url,
-    /// Grounded corpus source (§12.5). Re-ground verifies the underlying
-    /// URL first and falls back to the notebook ref.
+    // Grounded corpus source (§12.5). Re-ground verifies the underlying
+    // URL first and falls back to the notebook ref.
+    /// Notebook source (URL re-verified first).
     Notebook,
-    /// Session-transcript provenance (hooks §10.1, dream §12.6). Records
-    /// carrying it are host-only by default in repo exports (§11.2).
+    // Session-transcript provenance (hooks §10.1, dream §12.6). Records
+    // carrying it are host-only by default in repo exports (§11.2).
+    /// Transcript provenance (host-only in exports).
     Transcript,
-    /// A pointer into a brain (DESIGN-v1 §8.5): a record, a chunk range
-    /// (`brain:entity#40-88` — how a chapter summary is grounded in its
-    /// snippets), or a row. Must resolve at write time.
+    // A pointer into a brain (DESIGN-v1 §8.5): a record, a chunk range
+    // (`brain:entity#40-88`), or a row. Must resolve at write time.
+    /// Brain pointer; must resolve.
     Record,
 }
 
@@ -456,9 +460,10 @@ impl Record {
             .any(|e| e.etype == EvidenceType::Transcript)
     }
 
-    /// Effective confidence after passive per-kind decay (§12.3): unverified
-    /// knowledge sinks in ranking even between re-ground runs. Decay is
-    /// computed, never stored — `confidence` stays the asserted/restored value.
+    /// Effective confidence. Time-based decay is OFF (2026-12-11 owner
+    /// decision, §6 Q3): every kind's `decay_half_life` is `None`, so
+    /// this returns the asserted `confidence` at any `now`. The
+    /// half-life branch remains only as the explicit no-decay seam.
     pub fn effective_confidence(&self, now: DateTime<Utc>) -> f32 {
         let Some(half_life) = self.kind.semantics().decay_half_life else {
             return self.confidence;
@@ -618,38 +623,50 @@ mod tests {
     }
 
     #[test]
-    fn decisions_do_not_decay_facts_do() {
+    fn no_kind_decays_with_time() {
+        // 2026-12-11 owner decision: forgetting/decay OFF for all kinds.
         let now = Utc::now();
-        let later = now + Duration::days(90);
+        for later in [now + Duration::days(90), now + Duration::days(3650)] {
+            let mut fact = Record::new(
+                "perf",
+                Kind::Fact,
+                "f",
+                "b",
+                vec![file_evidence()],
+                0.8,
+                origin(),
+                now,
+            );
+            fact.last_verified_at = Some(now);
+            assert_eq!(fact.effective_confidence(later), 0.8);
 
-        let mut fact = Record::new(
-            "perf",
+            let decision = Record::new(
+                "perf",
+                Kind::Decision,
+                "d",
+                "b",
+                vec![file_evidence()],
+                0.8,
+                origin(),
+                now,
+            );
+            assert_eq!(decision.effective_confidence(later), 0.8);
+        }
+        // Every kind carries no decay half-life.
+        for k in [
             Kind::Fact,
-            "f",
-            "b",
-            vec![file_evidence()],
-            0.8,
-            origin(),
-            now,
-        );
-        fact.last_verified_at = Some(now);
-        let decayed = fact.effective_confidence(later);
-        assert!(
-            (decayed - 0.4).abs() < 0.01,
-            "one half-life ≈ half: {decayed}"
-        );
-
-        let decision = Record::new(
-            "perf",
+            Kind::Procedure,
+            Kind::Insight,
             Kind::Decision,
-            "d",
-            "b",
-            vec![file_evidence()],
-            0.8,
-            origin(),
-            now,
-        );
-        assert_eq!(decision.effective_confidence(later), 0.8);
+            Kind::Metric,
+            Kind::Episode,
+            Kind::Source,
+            Kind::Skill,
+            Kind::Persona,
+            Kind::View,
+        ] {
+            assert!(k.semantics().decay_half_life.is_none(), "{k:?}");
+        }
     }
 
     #[test]

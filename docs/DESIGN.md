@@ -802,6 +802,113 @@ Every previously-open design question now has a decision in the body of this doc
 | Cross-encoder in the `cpu` profile | off (on in `gpu`, §5.4) | M2 evals: does it earn its latency on CPU? |
 | Ranking exploration | recency term only (§5.3) | M4 flywheel evals: if new records systematically can't displace high-utility incumbents, add an explicit exploration bonus |
 
+## 15. Bus async injection (N1–N5, bus-async-injection branch)
+
+Status: implemented behind `[bus] wake = off | seam | on` (default **off**);
+fake-harness drill passes (see matrix), real-harness cells are named gaps, so
+the default is **not** flipped by N5. Frozen invariants hold throughout:
+cursor advances only on an agent's explicit ack; per-tag total order;
+blocker/delegation never silently dropped; trusted-local labels/roles are
+provenance, never authority; one subscription namespace; MCP pull-only
+sessions keep working.
+
+### 15.1 Adapter matrix (fake = script harness, `crates/braind/tests/wake_n5_drill.rs`, `wake_n3.rs`, `crates/braind/src/wake.rs` tests)
+
+| Adapter | Launch requirement | Fake drill | Real harness |
+|---|---|---|---|
+| codex | harness label `codex` + thread id | PASS: `codex queue --thread <id> --message <rendered> --resume`; warning+exit 0 = `unknown`, timeout = `unknown`, never auto-ack | GAP: not run against a real idle codex session (would disturb owner sessions) |
+| stream-json (agy/claude) | shim `--supervise` / `with_supervised_program`, symmetric `--print --input-format stream-json --output-format stream-json`, stdout/stderr drained concurrently, exit monitored separately | PASS: one NDJSON `{"type":"user",…}` line per event, outcome `accepted` | GAP: live supervised agy/claude turn not drill-verified |
+| muse | harness label `muse` + session id | PASS (unit): `muse session-message send --target <id>` | GAP: real muse idle wake not attempted in N5 |
+| seam (all, incl. interactive TUIs) | none | PASS: event buffered, outcome `deferred-to-seam`, digest rides next verb reply | n/a (fallback) |
+
+Wake is at-least-once + explicit-ack settlement + bounded duplicate
+suppression (A3): shim dedupes on `(source_incarnation, event_id)`;
+adapters include `event_id` + `settlement_target` in the rendered wake and
+never ack. Outcomes (`accepted | turn-started | queued | deferred-to-seam |
+unknown | failed`) travel as a separate stream frame, are recorded in
+daemon state (`wake_outcomes_for`), and share no storage with ack evidence
+(A6/A8). The MCP surfaces (`bus op wake_diag`, roster wake/role fields)
+exist in code but are not yet exercised by a drill cell — open gap §15.5.
+
+### 15.2 Config
+
+```toml
+[bus]
+wake = "off" # off (default) | seam | on
+```
+
+`off`/`seam`: shim selects the seam adapter. `on`: adapter selected from
+harness label + launch facts (`select_adapter`); unverified launches fall
+back to seam (stderr note for agy/claude only today — a loud attach-time
+notice for every unverified launch is an open gap, §15.5). Retention is
+designed to reuse the frozen live window (90 days / 100,000 events per
+source, A7) with no second cap; the store helpers exist but archival /
+loud cap-overrun wiring is not yet connected (§15.5).
+
+### 15.3 Role lifecycle (A4)
+
+Roles are opt-in explicit identities in host `registry.sqlite`
+(`role_bindings` + `role_state`, registry v3): first live claim wins;
+a second live claim refuses loudly naming the holder, owner may
+force-reassign (`force_role`); reassignment bumps the monotonic
+`claim_generation`, and wake routing checks it — a fenced old holder
+receives digests but **no wake** (drill: `wake_n3.rs`). What is proven:
+kill+resume with the same session id recovers unacked backlog under the
+same role with no generation bump (drill cell 4, fake codex), and
+cross-parent recovery — a new session id with empty launch subscriptions
+inherits the role's subscriptions + cursor from `role_state`, receives
+only the unacked remainder, and acks it (drill cell 4b); registry-level
+cross-parent recovery is also unit-tested in `registry.rs`. Open gaps:
+live heartbeat renewal does not yet call the generation-checked
+`Registry::renew_role` (heartbeats extend the lease by agent, not by
+generation), and no daemon test yet refuses a fenced holder's late ack
+end-to-end (§15.5).
+
+### 15.4 Delivery modes and failure semantics (A1/A2/A9–A12)
+
+Target contract (A1/A2/A9–A12): broadcast and `group:<name>` obligations
+on one event settle independently; a group has an immutable scope;
+assignment is exactly-one and generation-fenced; ack settles the group
+checkpoint, not the acker. **Implementation status today:** that contract
+is implemented and unit-tested only at the library level —
+`brain_store::GroupRegistry` (in-memory; one outstanding assignment per
+group globally, which is stricter than the per-(group, source,
+incarnation) contract) and `TargetedAck::resolve` in `braind::bus`
+(drill cell 3 exercises `GroupRegistry` directly). Open daemon gaps:
+no `group:<name>`/durability subscribe or join syntax, no SQLite group
+checkpoint persistence, no target/generation fields on the bus ack tool
+or `AckFrame`, no inbox-pull assignment, and session-stream delivery
+still names `broadcast:<key>` as settlement target — group wake over the
+stream is not end-to-end.
+
+Failure semantics (proven where named): adapter exit 0 with a warning,
+or timeout, is `unknown`, never success (`wake.rs` tests). Protected
+events (blocker/delegation/owner_question/completion) are retained in
+recoverable pending and retried on stream reconnect; a retry trigger on
+every unknown/failed outcome is not yet wired. Chat shed under
+bounded-queue pressure is counted (`wake_shared.dropped`) but that
+counter is not yet surfaced in the seam digest. Supervised harness death
+is detected by the separate exit monitor; events remain unacked.
+
+### 15.5 Open gaps (named, not smoothed over)
+
+1. Real-harness wake: real codex queue, live supervised agy/claude,
+   real muse session — unattempted (would disturb owner sessions).
+2. Group runtime wiring + SQLite checkpoint persistence (§15.4).
+3. Generation-checked heartbeat renewal (`renew_role`) and fenced
+   late-ack refusal through the daemon (§15.3).
+4. `wake_diag` / roster wake surfaces exercised by a drill; dropped-chat
+   counter surfaced in the digest; unknown-outcome retry trigger; loud
+   attach-time seam-fallback notice for every unverified launch (§15.2).
+5. `BRAIND_SHIM_SESSION_ID` is not propagated to the supervised child
+   by `spawn_supervised`, so supervised shared-session MCP settlement
+   is not drill-verified.
+6. A7 retention helpers not wired into archival / cap-overrun notice.
+
+MQTT (N4): rumqttd is rejected as core and deferred as an edge bridge —
+decision record `plan/braind-next:01M9MK0PCPSR7FT6N8JZ0NNA4B` (spike
+under `spikes/n4-rumqttd/`, marked for deletion).
+
 ## Appendix A — example flows
 
 **Learn** (session S, project brain P attached, write target P): `/learn "tokio mpsc beats crossbeam for fan-in …"` → skill distills record + evidence → `learn` tool → dup check (cosine 0.97 vs r_123? → suggest relearn) → embed dense + ColBERT → journal append (fsync) → Lance insert commit → `{id}` → skill confirms with citation.

@@ -126,3 +126,32 @@ q001 −0.2368, q031 −0.1441, q016 −0.1267.
 `BRAIND_SPARSE` remains opt-in/default-off. The §3.4.5 independent
 re-run is satisfied by this follow-through's second identical run
 (all arms delta 0.000000, see M4 note).
+
+## Sparse tie-breaker follow-through (2026-12-12, this run)
+
+Same `--candle-ab` run as the M4 variant note of the same date added
+`*+sparse-tiebreak` arms: BM25 at weight 0.03 with the remaining full
+weights rescaled to keep the simplex at 1.0 (`brain-evals` harness
+only; no production blend change). Results (`candle-ab-m4m5.json`):
+
+| arm | nDCG@10 | exact q034-36 R@10 | q001 | q006 |
+|---|---|---|---|---|
+| legacy-full | 0.7984 | 0.8333 | — | — |
+| legacy-full+sparse (0.18) | 0.8118 | 0.8333 | -0.3363 | -0.3904 |
+| legacy-full+sparse-tiebreak (0.03) | 0.8067 | 0.8333 | 0.0000 | -0.1099 |
+| breadcrumb-full+sparse-tiebreak | 0.8278 | 0.8333 | +0.0271 | +0.0045 |
+
+The tie-breaker removes most sparse damage (q001/q006 recover vs the
+0.18 weight) and breadcrumb+tiebreak has the best aggregate nDCG, but
+the exact-slice margin is still **0.0000** on every sparse arm: dense-
+only already scores R@10 1.0000 on q034-36 and legacy-full 0.8333, so
+the pre-registered +10pt exact-term floor has no headroom and is
+structurally unreachable on this fixture set — sparse can hold the
+exact slice, never lift it by 10 points. q031 (-0.1441) and q026
+(-0.1144) also persist under breadcrumb+tiebreak.
+
+**Conclusion: acceptance NOT met; no default flip.** `BRAIND_SPARSE`
+remains opt-in/default-off. The +10pt floor should be re-registered
+against a fixture whose exact slice is not already at the dense
+ceiling before any future sparse acceptance attempt; it is not
+loosened retroactively here.

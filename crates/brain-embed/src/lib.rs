@@ -293,6 +293,49 @@ pub fn embed_text_current(title: &str, breadcrumb: &str, chunk_text: &str) -> St
     embed_text_for_format(current_embed_text_format(), title, breadcrumb, chunk_text)
 }
 
+/// A/B variant (M4 follow-through): breadcrumb appended after the chunk
+/// text (`"{title} {chunk_text} {breadcrumb}"`) instead of prepended.
+/// Tests whether heading primacy/dilution at the front of the embedded
+/// text hurts chunks whose distinctive content sits later in the body.
+pub fn embed_text_append(title: &str, breadcrumb: &str, chunk_text: &str) -> String {
+    let breadcrumb = breadcrumb.trim();
+    if breadcrumb.is_empty() {
+        embed_text_legacy(title, chunk_text)
+    } else {
+        format!("{title} {chunk_text} {breadcrumb}")
+    }
+}
+
+/// A/B variant (M4 follow-through): breadcrumb only when the chunk text
+/// does not already carry the breadcrumb's terms. A chunk that already
+/// mentions most of its heading words gains nothing from repeating them
+/// up front; the repetition only dilutes its distinctive terms. Tokens
+/// are lowercase alphanumeric runs of length >= 3; a token counts as
+/// carried when it appears as a substring of the lowercased chunk text
+/// (so `attach` matches `attachment`, `tombstone` matches `tombstoning`).
+pub fn embed_text_conditional(title: &str, breadcrumb: &str, chunk_text: &str) -> String {
+    let crumb = breadcrumb.trim();
+    if crumb.is_empty() {
+        return embed_text_legacy(title, chunk_text);
+    }
+    let tokens: Vec<String> = crumb
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.chars().count() >= 3)
+        .map(|t| t.to_lowercase())
+        .collect();
+    if tokens.is_empty() {
+        return embed_text(title, breadcrumb, chunk_text);
+    }
+    let body = chunk_text.to_lowercase();
+    let carried = tokens.iter().filter(|t| body.contains(t.as_str())).count();
+    // At least half the breadcrumb terms already in situ: omit it.
+    if carried * 2 >= tokens.len() {
+        embed_text_legacy(title, chunk_text)
+    } else {
+        embed_text(title, breadcrumb, chunk_text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,6 +420,29 @@ mod tests {
             embed_text("T", "A › B", "body"),
             embed_text("T", "", "body")
         );
+    }
+
+    #[test]
+    fn embed_text_variants_append_and_conditional() {
+        // Append: breadcrumb trails the body; empty == legacy.
+        assert_eq!(embed_text_append("T", "A › B", "body"), "T body A › B");
+        assert_eq!(embed_text_append("T", "", "body"), "T body");
+        // Conditional: body already carrying the heading terms omits it
+        // (attach ~ attachment, tombstone ~ tombstoning); a body that
+        // lacks them keeps the prepended breadcrumb.
+        assert_eq!(
+            embed_text_conditional(
+                "Forget — retire a record",
+                "/forget — locate, confirm, tombstone",
+                "forgetting it will leave a dangling edge; locate the target first"
+            ),
+            "Forget — retire a record forgetting it will leave a dangling edge; locate the target first"
+        );
+        assert_eq!(
+            embed_text_conditional("T", "Alpha › Beta", "unrelated body text"),
+            "T Alpha › Beta unrelated body text"
+        );
+        assert_eq!(embed_text_conditional("T", "", "body"), "T body");
     }
 
     // M8 oracle parity: BlockedMaxSim vs NaiveMaxSim on deterministic

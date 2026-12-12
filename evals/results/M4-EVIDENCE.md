@@ -198,3 +198,45 @@ pre-existing warnings outside touched files (zero in
 `cargo run -q -p brain-evals -- --fixtures --gate 0.746 --nav-gate
 1.0 --route-gate 0.916` passes (nDCG@10 0.7563, navigated 1.0,
 routed 0.9167). Disk 76% after runs (target/ growth noted, <85%).
+
+## Variant follow-through (2026-12-12, this run)
+
+Diagnosis of the named candle regressions (fixture corpus
+`crates/brain-evals/fixtures`, 36 queries): every relevant doc for
+q026 (`brains`), q028 (`forget`), q031 (`reground`/`prune`/`dream`/
+`synthesize`) is a single-H1 skill whose breadcrumb is a near-duplicate
+of its title (`Brains — attachment and registry management` vs
+`/brains — attach, detach, status, list, widen`; `Forget — retire a
+record` vs `/forget — locate, confirm, tombstone`). Prepending that
+redundant heading to every chunk dilutes the chunk's distinctive terms:
+for q028 the answering text is `forget` step 5 (dangling `links` edge),
+for q026 the first sentence (`registry … working set`). q031 is
+different: its regression (-0.1441) is identical under prepend, append
+and conditional compositions of the relevant docs, which implicates
+breadcrumb *boosting of competitors* (deep-breadcumb docs such as
+`agentic`/`plan`) rather than dilution of the relevant docs themselves.
+
+Two principled variants were added as A/B-only compositions in
+`brain-embed` (`embed_text_append`, `embed_text_conditional`; pseudo-
+formats 3/4 in `brain-evals`, never stamped on a real brain) and run
+through the full `--candle-ab` comparison (same command/models as
+above; legacy/breadcrumb arms reproduced the prior aggregates exactly).
+Full results remain in `evals/results/candle-ab-m4m5.json`.
+
+| arm | nDCG@10 | q001 | q006 | q026 | q028 | q031 |
+|---|---|---|---|---|---|---|
+| legacy-full (base) | 0.7984 | — | — | — | — | — |
+| breadcrumb-full (v2) | 0.8211 | +0.0068 | +0.0100 | -0.1144 | -0.1637 | -0.1441 |
+| breadcrumb-append-full | 0.8094 | 0.0000 | -0.1099 | 0.0000 | -0.3040 | -0.1441 |
+| breadcrumb-conditional-full | 0.8179 | +0.0068 | -0.1099 | -0.0045 | -0.0642 | -0.1441 |
+
+(deltas vs legacy-full; prior runs were deterministic at 0.000000
+jitter, so any negative named delta is a regression.)
+
+Append fixes q026 but worsens q028; conditional nearly fixes q026
+(-0.0045) and softens q028 (-0.0642) but regresses q006 and leaves
+q031 untouched. **Neither variant satisfies the full conjunctive
+criterion** (aggregate nDCG improves AND no named regression on
+q001/q006/q026/q028/q031), so **no default flip**: `BRAIND_EMBED_BREADCRUMB`
+remains opt-in, Legacy remains default, and no separate flip change
+is made. The variant compositions stay as tested A/B code only.

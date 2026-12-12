@@ -333,9 +333,23 @@ async fn main() {
                 }
             };
             let mut ab_results: Vec<AbArm> = Vec::new();
+            // Sparse tie-breaker: sparse at a small weight, other full
+            // weights rescaled to keep the simplex sum at 1.0.
+            let tiebreak = {
+                let mut c = BlendConfig::full(true);
+                c.w_sparse = 0.03;
+                let scale = 0.97 / (c.w_maxsim + c.w_confidence + c.w_recency + c.w_utility);
+                c.w_maxsim *= scale;
+                c.w_confidence *= scale;
+                c.w_recency *= scale;
+                c.w_utility *= scale;
+                c
+            };
             for (fmt_label, fmt) in [
                 ("legacy", brain_embed::EMBED_TEXT_FORMAT_LEGACY),
                 ("breadcrumb", brain_embed::EMBED_TEXT_FORMAT),
+                ("breadcrumb-append", 3),
+                ("breadcrumb-conditional", 4),
             ] {
                 let (entries2, _m2) = corpus::load_corpus(&corpus_root);
                 let tmp2 = tempfile::tempdir().expect("tempdir");
@@ -363,15 +377,17 @@ async fn main() {
                         ("legacy-dense-only".into(), false, BlendConfig::dense_only()),
                         ("legacy-full".into(), false, BlendConfig::full(false)),
                         ("legacy-full+sparse".into(), true, BlendConfig::full(true)),
+                        ("legacy-full+sparse-tiebreak".into(), true, tiebreak),
                     ]
                 } else {
                     vec![
-                        ("breadcrumb-full".into(), false, BlendConfig::full(false)),
+                        (format!("{fmt_label}-full"), false, BlendConfig::full(false)),
                         (
-                            "breadcrumb-full+sparse".into(),
+                            format!("{fmt_label}-full+sparse"),
                             true,
                             BlendConfig::full(true),
                         ),
+                        (format!("{fmt_label}-full+sparse-tiebreak"), true, tiebreak),
                     ]
                 };
                 for (aname, sp, blend) in arm_defs {
@@ -713,6 +729,11 @@ async fn build_partition_enc_fmt(
         let texts: Vec<String> = pieces
             .iter()
             .map(|c| match embed_format {
+                // A/B-only pseudo-formats (never stamped on a real brain):
+                // 3 = breadcrumb appended after text, 4 = breadcrumb only
+                // when the chunk text lacks its terms.
+                Some(3) => brain_embed::embed_text_append(&r.title, &c.breadcrumb, &c.text),
+                Some(4) => brain_embed::embed_text_conditional(&r.title, &c.breadcrumb, &c.text),
                 Some(f) => brain_embed::embed_text_for_format(f, &r.title, &c.breadcrumb, &c.text),
                 None => brain_embed::embed_text_current(&r.title, &c.breadcrumb, &c.text),
             })

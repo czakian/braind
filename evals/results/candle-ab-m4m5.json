@@ -1,0 +1,2181 @@
+{
+  "deltas_vs_legacy_full": [
+    {
+      "arm": "legacy-dense-only",
+      "deltas": [
+        [
+          "q034",
+          -0.6666666666666667
+        ],
+        [
+          "q035",
+          -0.36907024642854247
+        ],
+        [
+          "q028",
+          -0.2805626002956054
+        ],
+        [
+          "q036",
+          -0.1538646780569609
+        ],
+        [
+          "q013",
+          -0.14028130014780282
+        ],
+        [
+          "q020",
+          -0.13539213147917573
+        ],
+        [
+          "q016",
+          -0.12669792223864473
+        ],
+        [
+          "q018",
+          -0.1199062332840658
+        ],
+        [
+          "q026",
+          -0.1144196249464039
+        ],
+        [
+          "q006",
+          -0.10987173866025324
+        ],
+        [
+          "q007",
+          -0.049765583210164444
+        ],
+        [
+          "q009",
+          0.0
+        ],
+        [
+          "q010",
+          0.0
+        ],
+        [
+          "q017",
+          0.0
+        ],
+        [
+          "q022",
+          0.0
+        ],
+        [
+          "q024",
+          0.0
+        ],
+        [
+          "q029",
+          0.0
+        ],
+        [
+          "q030",
+          0.0
+        ],
+        [
+          "q033",
+          0.0
+        ],
+        [
+          "q004",
+          0.011648209187234415
+        ],
+        [
+          "q023",
+          0.03781690061044374
+        ],
+        [
+          "q014",
+          0.047809647658567656
+        ],
+        [
+          "q019",
+          0.049765583210164444
+        ],
+        [
+          "q021",
+          0.06334896111932231
+        ],
+        [
+          "q001",
+          0.07014065007390136
+        ],
+        [
+          "q005",
+          0.07611499137376188
+        ],
+        [
+          "q008",
+          0.09277212590172135
+        ],
+        [
+          "q015",
+          0.1144196249464039
+        ],
+        [
+          "q002",
+          0.11990623328406569
+        ],
+        [
+          "q011",
+          0.14704034066641014
+        ],
+        [
+          "q027",
+          0.14704034066641014
+        ],
+        [
+          "q031",
+          0.15747096491658358
+        ],
+        [
+          "q012",
+          0.16442875914747207
+        ],
+        [
+          "q032",
+          0.22813109540048226
+        ],
+        [
+          "q025",
+          0.2398124665681315
+        ],
+        [
+          "q003",
+          0.6726050496112606
+        ]
+      ]
+    },
+    {
+      "arm": "legacy-full+sparse",
+      "deltas": [
+        [
+          "q006",
+          -0.39043433895585883
+        ],
+        [
+          "q001",
+          -0.33630252480563017
+        ],
+        [
+          "q016",
+          -0.12669792223864473
+        ],
+        [
+          "q026",
+          -0.1144196249464039
+        ],
+        [
+          "q028",
+          -0.06416630877404095
+        ],
+        [
+          "q007",
+          -0.049765583210164444
+        ],
+        [
+          "q010",
+          -0.049765583210164444
+        ],
+        [
+          "q002",
+          0.0
+        ],
+        [
+          "q004",
+          0.0
+        ],
+        [
+          "q005",
+          0.0
+        ],
+        [
+          "q008",
+          0.0
+        ],
+        [
+          "q009",
+          0.0
+        ],
+        [
+          "q011",
+          0.0
+        ],
+        [
+          "q013",
+          0.0
+        ],
+        [
+          "q015",
+          0.0
+        ],
+        [
+          "q017",
+          0.0
+        ],
+        [
+          "q018",
+          0.0
+        ],
+        [
+          "q019",
+          0.0
+        ],
+        [
+          "q021",
+          0.0
+        ],
+        [
+          "q022",
+          0.0
+        ],
+        [
+          "q024",
+          0.0
+        ],
+        [
+          "q030",
+          0.0
+        ],
+        [
+          "q031",
+          0.0
+        ],
+        [
+          "q033",
+          0.0
+        ],
+        [
+          "q034",
+          0.0
+        ],
+        [
+          "q035",
+          0.0
+        ],
+        [
+          "q036",
+          0.0
+        ],
+        [
+          "q025",
+          0.09953116642032867
+        ],
+        [
+          "q020",
+          0.10442033508895576
+        ],
+        [
+          "q027",
+          0.10987173866025324
+        ],
+        [
+          "q003",
+          0.11990623328406574
+        ],
+        [
+          "q029",
+          0.19004688335796704
+        ],
+        [
+          "q012",
+          0.22622908865897345
+        ],
+        [
+          "q032",
+          0.22813109540048226
+        ],
+        [
+          "q023",
+          0.28056260029560554
+        ],
+        [
+          "q014",
+          0.432792583043129
+        ]
+      ]
+    },
+    {
+      "arm": "breadcrumb-full",
+      "deltas": [
+        [
+          "q028",
+          -0.1636974751943696
+        ],
+        [
+          "q031",
+          -0.1440776612513717
+        ],
+        [
+          "q026",
+          -0.1144196249464039
+        ],
+        [
+          "q005",
+          -0.016657134527959472
+        ],
+        [
+          "q004",
+          -0.015485898195110037
+        ],
+        [
+          "q020",
+          -0.008694209240530992
+        ],
+        [
+          "q002",
+          0.0
+        ],
+        [
+          "q007",
+          0.0
+        ],
+        [
+          "q008",
+          0.0
+        ],
+        [
+          "q009",
+          0.0
+        ],
+        [
+          "q010",
+          0.0
+        ],
+        [
+          "q011",
+          0.0
+        ],
+        [
+          "q013",
+          0.0
+        ],
+        [
+          "q015",
+          0.0
+        ],
+        [
+          "q017",
+          0.0
+        ],
+        [
+          "q018",
+          0.0
+        ],
+        [
+          "q019",
+          0.0
+        ],
+        [
+          "q022",
+          0.0
+        ],
+        [
+          "q024",
+          0.0
+        ],
+        [
+          "q027",
+          0.0
+        ],
+        [
+          "q029",
+          0.0
+        ],
+        [
+          "q030",
+          0.0
+        ],
+        [
+          "q033",
+          0.0
+        ],
+        [
+          "q034",
+          0.0
+        ],
+        [
+          "q035",
+          0.0
+        ],
+        [
+          "q036",
+          0.0
+        ],
+        [
+          "q001",
+          0.006791688954579045
+        ],
+        [
+          "q016",
+          0.008694209240530992
+        ],
+        [
+          "q006",
+          0.010034494623812451
+        ],
+        [
+          "q021",
+          0.020342418427765407
+        ],
+        [
+          "q003",
+          0.04042051903495392
+        ],
+        [
+          "q025",
+          0.09953116642032867
+        ],
+        [
+          "q032",
+          0.18247040964605543
+        ],
+        [
+          "q012",
+          0.22622908865897345
+        ],
+        [
+          "q023",
+          0.2542131921320081
+        ],
+        [
+          "q014",
+          0.432792583043129
+        ]
+      ]
+    },
+    {
+      "arm": "breadcrumb-full+sparse",
+      "deltas": [
+        [
+          "q006",
+          -0.2760147140094549
+        ],
+        [
+          "q001",
+          -0.2367713583853015
+        ],
+        [
+          "q031",
+          -0.1440776612513717
+        ],
+        [
+          "q016",
+          -0.12669792223864473
+        ],
+        [
+          "q026",
+          -0.1144196249464039
+        ],
+        [
+          "q028",
+          -0.06416630877404095
+        ],
+        [
+          "q009",
+          -0.049765583210164444
+        ],
+        [
+          "q010",
+          -0.049765583210164444
+        ],
+        [
+          "q005",
+          -0.016657134527959472
+        ],
+        [
+          "q004",
+          -0.015485898195110037
+        ],
+        [
+          "q002",
+          0.0
+        ],
+        [
+          "q007",
+          0.0
+        ],
+        [
+          "q008",
+          0.0
+        ],
+        [
+          "q011",
+          0.0
+        ],
+        [
+          "q013",
+          0.0
+        ],
+        [
+          "q015",
+          0.0
+        ],
+        [
+          "q017",
+          0.0
+        ],
+        [
+          "q018",
+          0.0
+        ],
+        [
+          "q019",
+          0.0
+        ],
+        [
+          "q022",
+          0.0
+        ],
+        [
+          "q024",
+          0.0
+        ],
+        [
+          "q027",
+          0.0
+        ],
+        [
+          "q030",
+          0.0
+        ],
+        [
+          "q033",
+          0.0
+        ],
+        [
+          "q034",
+          0.0
+        ],
+        [
+          "q035",
+          0.0
+        ],
+        [
+          "q036",
+          0.0
+        ],
+        [
+          "q021",
+          0.03699955295572488
+        ],
+        [
+          "q020",
+          0.05465475187879132
+        ],
+        [
+          "q025",
+          0.09953116642032867
+        ],
+        [
+          "q003",
+          0.11990623328406574
+        ],
+        [
+          "q029",
+          0.19004688335796704
+        ],
+        [
+          "q012",
+          0.22622908865897345
+        ],
+        [
+          "q023",
+          0.2542131921320081
+        ],
+        [
+          "q032",
+          0.2706365692106205
+        ],
+        [
+          "q014",
+          0.432792583043129
+        ]
+      ]
+    }
+  ],
+  "embedder": "candle: BAAI/bge-m3 @ 5617a9f61b028005a4858fdac845db406aefb181 (dim 1024) + ColBERT answerdotai/answerai-colbert-small-v1 @ c72aa89bc61afdd85373643f3a1a75b2aad6e0fe",
+  "milestone": "M4M5-candle-ab",
+  "model_colbert": {
+    "dim": 96,
+    "model": "answerdotai/answerai-colbert-small-v1",
+    "revision": "c72aa89bc61afdd85373643f3a1a75b2aad6e0fe"
+  },
+  "model_dense": {
+    "dim": 1024,
+    "model": "BAAI/bge-m3",
+    "revision": "5617a9f61b028005a4858fdac845db406aefb181"
+  },
+  "queries": 36,
+  "queries_sha256": "4a4b24ea3d4f1e0ace0c469caea89f89d6f55a53bb07b07ef0b977c92744950f",
+  "results": [
+    {
+      "aggregate": {
+        "mrr": 0.8544312169312169,
+        "ndcg_10": 0.8031821779227253,
+        "recall_10": 0.8888888888888888,
+        "recall_5": 0.7326388888888888
+      },
+      "arm": "legacy-dense-only",
+      "embed_format": 1,
+      "exact_slice": {
+        "mrr": 0.38095238095238093,
+        "ndcg_10": 0.5235286474265661,
+        "recall_10": 1.0,
+        "recall_5": 0.5
+      },
+      "per_query": [
+        {
+          "id": "q001",
+          "mrr": 1.0,
+          "ndcg_10": 0.9502344167898356,
+          "query": "how do I capture something I just learned in a session",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q002",
+          "mrr": 1.0,
+          "ndcg_10": 0.8800937667159342,
+          "query": "steps to bootstrap knowledge in a new domain region",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q003",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "how to search across attached brains for an answer",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q004",
+          "mrr": 1.0,
+          "ndcg_10": 0.9072278740982787,
+          "query": "retire a stale or wrong record permanently",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q005",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "correct existing knowledge without losing history",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q006",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "manage brain attachment for a session",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q007",
+          "mrr": 1.0,
+          "ndcg_10": 0.9502344167898356,
+          "query": "nightly job that replays session transcripts and expands missed insights",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q008",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "hourly job that turns project commits into episode records",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q009",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "weekly job to verify evidence still holds",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q010",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "daily job to merge near-duplicate records",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q011",
+          "mrr": 1.0,
+          "ndcg_10": 0.9072278740982787,
+          "query": "compact a cluster of old episodes into a single insight",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q012",
+          "mrr": 0.2,
+          "ndcg_10": 0.41782460362476154,
+          "query": "eliminate records the system no longer needs",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q013",
+          "mrr": 1.0,
+          "ndcg_10": 0.8597186998521972,
+          "query": "fill in gaps where think keeps returning weak results",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q014",
+          "mrr": 0.16666666666666666,
+          "ndcg_10": 0.37520459804730716,
+          "query": "move high-quality project knowledge into the global toolbox",
+          "recall_10": 1.0,
+          "recall_5": 0.0
+        },
+        {
+          "id": "q015",
+          "mrr": 1.0,
+          "ndcg_10": 0.8746071583782724,
+          "query": "role for turning problems into design plans and tradeoffs",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q016",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "persona that writes code to satisfy a ticket",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q017",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "role for reviewing a diff or PR for correctness",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q018",
+          "mrr": 1.0,
+          "ndcg_10": 0.8800937667159342,
+          "query": "find root cause of a crash or wrong output",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q019",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "overlay for performance-sensitive Rust work with a latency budget",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q020",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "braind-specific coding conventions for write paths and kind contracts",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q021",
+          "mrr": 1.0,
+          "ndcg_10": 0.9502344167898356,
+          "query": "research role that synthesizes cited answers from multiple sources",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q022",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "agentic persona that produces cited evidence trails not code",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q023",
+          "mrr": 1.0,
+          "ndcg_10": 0.7074887171046738,
+          "query": "how do I follow dependency edges between records",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q024",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "envelopes budget_tokens cursor paging",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q025",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "evidence obligation for a fact kind record",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q026",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "session working set versus registry",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q027",
+          "mrr": 1.0,
+          "ndcg_10": 0.9072278740982787,
+          "query": "distill NotebookLM research into seed records",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q028",
+          "mrr": 0.5,
+          "ndcg_10": 0.6433224083306327,
+          "query": "what happens when you forget a record that other records link to",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q029",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "patch versus supersede decision",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q030",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "maintenance cadence for each hygiene job",
+          "recall_10": 1.0,
+          "recall_5": 0.625
+        },
+        {
+          "id": "q031",
+          "mrr": 0.25,
+          "ndcg_10": 0.5478510149086853,
+          "query": "how does the brain keep its knowledge fresh and trustworthy over time",
+          "recall_10": 1.0,
+          "recall_5": 0.25
+        },
+        {
+          "id": "q032",
+          "mrr": 0.5,
+          "ndcg_10": 0.6509209298071326,
+          "query": "what confidence should newly written records start at",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q033",
+          "mrr": 1.0,
+          "ndcg_10": 0.6131471927654584,
+          "query": "when should an agent write back to memory instead of just searching",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q034",
+          "mrr": 0.14285714285714285,
+          "ndcg_10": 0.3333333333333333,
+          "query": "budget_tokens next_offset",
+          "recall_10": 1.0,
+          "recall_5": 0.0
+        },
+        {
+          "id": "q035",
+          "mrr": 0.5,
+          "ndcg_10": 0.6309297535714575,
+          "query": "needs_evidence",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q036",
+          "mrr": 0.5,
+          "ndcg_10": 0.6063228553749076,
+          "query": "min_confidence budget_tokens",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        }
+      ],
+      "sparse": false,
+      "weak_slice": {
+        "mrr": 0.75,
+        "ndcg_10": 0.7527576550434633,
+        "recall_10": 0.8333333333333334,
+        "recall_5": 0.5833333333333334
+      }
+    },
+    {
+      "aggregate": {
+        "mrr": 0.8974867724867726,
+        "ndcg_10": 0.7983551440636126,
+        "recall_10": 0.8125,
+        "recall_5": 0.6631944444444444
+      },
+      "arm": "legacy-full",
+      "embed_format": 1,
+      "exact_slice": {
+        "mrr": 1.0,
+        "ndcg_10": 0.9200625111439562,
+        "recall_10": 0.8333333333333334,
+        "recall_5": 0.8333333333333334
+      },
+      "per_query": [
+        {
+          "id": "q001",
+          "mrr": 1.0,
+          "ndcg_10": 0.8800937667159342,
+          "query": "how do I capture something I just learned in a session",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q002",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "steps to bootstrap knowledge in a new domain region",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q003",
+          "mrr": 0.25,
+          "ndcg_10": 0.3273949503887395,
+          "query": "how to search across attached brains for an answer",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q004",
+          "mrr": 1.0,
+          "ndcg_10": 0.8955796649110442,
+          "query": "retire a stale or wrong record permanently",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q005",
+          "mrr": 1.0,
+          "ndcg_10": 0.9238850086262381,
+          "query": "correct existing knowledge without losing history",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q006",
+          "mrr": 1.0,
+          "ndcg_10": 0.8700592720921217,
+          "query": "manage brain attachment for a session",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q007",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "nightly job that replays session transcripts and expands missed insights",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q008",
+          "mrr": 1.0,
+          "ndcg_10": 0.9072278740982787,
+          "query": "hourly job that turns project commits into episode records",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q009",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "weekly job to verify evidence still holds",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q010",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "daily job to merge near-duplicate records",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q011",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "compact a cluster of old episodes into a single insight",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q012",
+          "mrr": 0.14285714285714285,
+          "ndcg_10": 0.25339584447728947,
+          "query": "eliminate records the system no longer needs",
+          "recall_10": 0.5,
+          "recall_5": 0.0
+        },
+        {
+          "id": "q013",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "fill in gaps where think keeps returning weak results",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q014",
+          "mrr": 0.25,
+          "ndcg_10": 0.3273949503887395,
+          "query": "move high-quality project knowledge into the global toolbox",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q015",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "role for turning problems into design plans and tradeoffs",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q016",
+          "mrr": 1.0,
+          "ndcg_10": 0.8868854556705132,
+          "query": "persona that writes code to satisfy a ticket",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q017",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "role for reviewing a diff or PR for correctness",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q018",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "find root cause of a crash or wrong output",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q019",
+          "mrr": 1.0,
+          "ndcg_10": 0.9502344167898356,
+          "query": "overlay for performance-sensitive Rust work with a latency budget",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q020",
+          "mrr": 1.0,
+          "ndcg_10": 0.8955796649110442,
+          "query": "braind-specific coding conventions for write paths and kind contracts",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q021",
+          "mrr": 1.0,
+          "ndcg_10": 0.8868854556705132,
+          "query": "research role that synthesizes cited answers from multiple sources",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q022",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "agentic persona that produces cited evidence trails not code",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q023",
+          "mrr": 0.5,
+          "ndcg_10": 0.66967181649423,
+          "query": "how do I follow dependency edges between records",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q024",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "envelopes budget_tokens cursor paging",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q025",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "evidence obligation for a fact kind record",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q026",
+          "mrr": 1.0,
+          "ndcg_10": 0.8746071583782724,
+          "query": "session working set versus registry",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q027",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "distill NotebookLM research into seed records",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q028",
+          "mrr": 1.0,
+          "ndcg_10": 0.9238850086262381,
+          "query": "what happens when you forget a record that other records link to",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q029",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "patch versus supersede decision",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q030",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "maintenance cadence for each hygiene job",
+          "recall_10": 1.0,
+          "recall_5": 0.625
+        },
+        {
+          "id": "q031",
+          "mrr": 1.0,
+          "ndcg_10": 0.3903800499921017,
+          "query": "how does the brain keep its knowledge fresh and trustworthy over time",
+          "recall_10": 0.25,
+          "recall_5": 0.25
+        },
+        {
+          "id": "q032",
+          "mrr": 0.16666666666666666,
+          "ndcg_10": 0.4227898344066503,
+          "query": "what confidence should newly written records start at",
+          "recall_10": 1.0,
+          "recall_5": 0.0
+        },
+        {
+          "id": "q033",
+          "mrr": 1.0,
+          "ndcg_10": 0.6131471927654584,
+          "query": "when should an agent write back to memory instead of just searching",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q034",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "budget_tokens next_offset",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q035",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "needs_evidence",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q036",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "min_confidence budget_tokens",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        }
+      ],
+      "sparse": false,
+      "weak_slice": {
+        "mrr": 1.0,
+        "ndcg_10": 0.7135110296000525,
+        "recall_10": 0.75,
+        "recall_5": 0.4166666666666667
+      }
+    },
+    {
+      "aggregate": {
+        "mrr": 0.9189814814814814,
+        "ndcg_10": 0.816686806232192,
+        "recall_10": 0.8125,
+        "recall_5": 0.7465277777777778
+      },
+      "arm": "legacy-full+sparse",
+      "embed_format": 1,
+      "exact_slice": {
+        "mrr": 1.0,
+        "ndcg_10": 0.9200625111439562,
+        "recall_10": 0.8333333333333334,
+        "recall_5": 0.8333333333333334
+      },
+      "per_query": [
+        {
+          "id": "q001",
+          "mrr": 0.3333333333333333,
+          "ndcg_10": 0.543791241910304,
+          "query": "how do I capture something I just learned in a session",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q002",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "steps to bootstrap knowledge in a new domain region",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q003",
+          "mrr": 0.25,
+          "ndcg_10": 0.44730118367280525,
+          "query": "how to search across attached brains for an answer",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q004",
+          "mrr": 1.0,
+          "ndcg_10": 0.8955796649110442,
+          "query": "retire a stale or wrong record permanently",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q005",
+          "mrr": 1.0,
+          "ndcg_10": 0.9238850086262381,
+          "query": "correct existing knowledge without losing history",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q006",
+          "mrr": 0.5,
+          "ndcg_10": 0.4796249331362629,
+          "query": "manage brain attachment for a session",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q007",
+          "mrr": 1.0,
+          "ndcg_10": 0.9502344167898356,
+          "query": "nightly job that replays session transcripts and expands missed insights",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q008",
+          "mrr": 1.0,
+          "ndcg_10": 0.9072278740982787,
+          "query": "hourly job that turns project commits into episode records",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q009",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "weekly job to verify evidence still holds",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q010",
+          "mrr": 1.0,
+          "ndcg_10": 0.9502344167898356,
+          "query": "daily job to merge near-duplicate records",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q011",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "compact a cluster of old episodes into a single insight",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q012",
+          "mrr": 0.5,
+          "ndcg_10": 0.4796249331362629,
+          "query": "eliminate records the system no longer needs",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q013",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "fill in gaps where think keeps returning weak results",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q014",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "move high-quality project knowledge into the global toolbox",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q015",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "role for turning problems into design plans and tradeoffs",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q016",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "persona that writes code to satisfy a ticket",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q017",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "role for reviewing a diff or PR for correctness",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q018",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "find root cause of a crash or wrong output",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q019",
+          "mrr": 1.0,
+          "ndcg_10": 0.9502344167898356,
+          "query": "overlay for performance-sensitive Rust work with a latency budget",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q020",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "braind-specific coding conventions for write paths and kind contracts",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q021",
+          "mrr": 1.0,
+          "ndcg_10": 0.8868854556705132,
+          "query": "research role that synthesizes cited answers from multiple sources",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q022",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "agentic persona that produces cited evidence trails not code",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q023",
+          "mrr": 1.0,
+          "ndcg_10": 0.9502344167898356,
+          "query": "how do I follow dependency edges between records",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q024",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "envelopes budget_tokens cursor paging",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q025",
+          "mrr": 1.0,
+          "ndcg_10": 0.8597186998521972,
+          "query": "evidence obligation for a fact kind record",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q026",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "session working set versus registry",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q027",
+          "mrr": 1.0,
+          "ndcg_10": 0.8700592720921217,
+          "query": "distill NotebookLM research into seed records",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q028",
+          "mrr": 1.0,
+          "ndcg_10": 0.8597186998521972,
+          "query": "what happens when you forget a record that other records link to",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q029",
+          "mrr": 1.0,
+          "ndcg_10": 0.9502344167898356,
+          "query": "patch versus supersede decision",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q030",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "maintenance cadence for each hygiene job",
+          "recall_10": 1.0,
+          "recall_5": 0.625
+        },
+        {
+          "id": "q031",
+          "mrr": 1.0,
+          "ndcg_10": 0.3903800499921017,
+          "query": "how does the brain keep its knowledge fresh and trustworthy over time",
+          "recall_10": 0.25,
+          "recall_5": 0.25
+        },
+        {
+          "id": "q032",
+          "mrr": 0.5,
+          "ndcg_10": 0.6509209298071326,
+          "query": "what confidence should newly written records start at",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q033",
+          "mrr": 1.0,
+          "ndcg_10": 0.6131471927654584,
+          "query": "when should an agent write back to memory instead of just searching",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q034",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "budget_tokens next_offset",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q035",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "needs_evidence",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q036",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "min_confidence budget_tokens",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        }
+      ],
+      "sparse": true,
+      "weak_slice": {
+        "mrr": 0.611111111111111,
+        "ndcg_10": 0.4712654083462229,
+        "recall_10": 0.5833333333333334,
+        "recall_5": 0.5833333333333334
+      }
+    },
+    {
+      "aggregate": {
+        "mrr": 0.9345238095238094,
+        "ndcg_10": 0.8210909153643458,
+        "recall_10": 0.8125,
+        "recall_5": 0.6909722222222222
+      },
+      "arm": "breadcrumb-full",
+      "embed_format": 2,
+      "exact_slice": {
+        "mrr": 1.0,
+        "ndcg_10": 0.9200625111439562,
+        "recall_10": 0.8333333333333334,
+        "recall_5": 0.8333333333333334
+      },
+      "per_query": [
+        {
+          "id": "q001",
+          "mrr": 1.0,
+          "ndcg_10": 0.8868854556705132,
+          "query": "how do I capture something I just learned in a session",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q002",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "steps to bootstrap knowledge in a new domain region",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q003",
+          "mrr": 0.14285714285714285,
+          "ndcg_10": 0.3678154694236934,
+          "query": "how to search across attached brains for an answer",
+          "recall_10": 1.0,
+          "recall_5": 0.0
+        },
+        {
+          "id": "q004",
+          "mrr": 1.0,
+          "ndcg_10": 0.8800937667159342,
+          "query": "retire a stale or wrong record permanently",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q005",
+          "mrr": 1.0,
+          "ndcg_10": 0.9072278740982787,
+          "query": "correct existing knowledge without losing history",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q006",
+          "mrr": 1.0,
+          "ndcg_10": 0.8800937667159342,
+          "query": "manage brain attachment for a session",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q007",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "nightly job that replays session transcripts and expands missed insights",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q008",
+          "mrr": 1.0,
+          "ndcg_10": 0.9072278740982787,
+          "query": "hourly job that turns project commits into episode records",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q009",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "weekly job to verify evidence still holds",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q010",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "daily job to merge near-duplicate records",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q011",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "compact a cluster of old episodes into a single insight",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q012",
+          "mrr": 0.5,
+          "ndcg_10": 0.4796249331362629,
+          "query": "eliminate records the system no longer needs",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q013",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "fill in gaps where think keeps returning weak results",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q014",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "move high-quality project knowledge into the global toolbox",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q015",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "role for turning problems into design plans and tradeoffs",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q016",
+          "mrr": 1.0,
+          "ndcg_10": 0.8955796649110442,
+          "query": "persona that writes code to satisfy a ticket",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q017",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "role for reviewing a diff or PR for correctness",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q018",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "find root cause of a crash or wrong output",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q019",
+          "mrr": 1.0,
+          "ndcg_10": 0.9502344167898356,
+          "query": "overlay for performance-sensitive Rust work with a latency budget",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q020",
+          "mrr": 1.0,
+          "ndcg_10": 0.8868854556705132,
+          "query": "braind-specific coding conventions for write paths and kind contracts",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q021",
+          "mrr": 1.0,
+          "ndcg_10": 0.9072278740982787,
+          "query": "research role that synthesizes cited answers from multiple sources",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q022",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "agentic persona that produces cited evidence trails not code",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q023",
+          "mrr": 1.0,
+          "ndcg_10": 0.9238850086262381,
+          "query": "how do I follow dependency edges between records",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q024",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "envelopes budget_tokens cursor paging",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q025",
+          "mrr": 1.0,
+          "ndcg_10": 0.8597186998521972,
+          "query": "evidence obligation for a fact kind record",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q026",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "session working set versus registry",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q027",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "distill NotebookLM research into seed records",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q028",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "what happens when you forget a record that other records link to",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q029",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "patch versus supersede decision",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q030",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "maintenance cadence for each hygiene job",
+          "recall_10": 1.0,
+          "recall_5": 0.625
+        },
+        {
+          "id": "q031",
+          "mrr": 0.5,
+          "ndcg_10": 0.24630238874073,
+          "query": "how does the brain keep its knowledge fresh and trustworthy over time",
+          "recall_10": 0.25,
+          "recall_5": 0.25
+        },
+        {
+          "id": "q032",
+          "mrr": 0.5,
+          "ndcg_10": 0.6052602440527057,
+          "query": "what confidence should newly written records start at",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q033",
+          "mrr": 1.0,
+          "ndcg_10": 0.6131471927654584,
+          "query": "when should an agent write back to memory instead of just searching",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q034",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "budget_tokens next_offset",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q035",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "needs_evidence",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q036",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "min_confidence budget_tokens",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        }
+      ],
+      "sparse": false,
+      "weak_slice": {
+        "mrr": 0.8333333333333334,
+        "ndcg_10": 0.6710938703757258,
+        "recall_10": 0.75,
+        "recall_5": 0.4166666666666667
+      }
+    },
+    {
+      "aggregate": {
+        "mrr": 0.9097222222222222,
+        "ndcg_10": 0.8147770394023071,
+        "recall_10": 0.8125,
+        "recall_5": 0.7604166666666666
+      },
+      "arm": "breadcrumb-full+sparse",
+      "embed_format": 2,
+      "exact_slice": {
+        "mrr": 1.0,
+        "ndcg_10": 0.9200625111439562,
+        "recall_10": 0.8333333333333334,
+        "recall_5": 0.8333333333333334
+      },
+      "per_query": [
+        {
+          "id": "q001",
+          "mrr": 0.5,
+          "ndcg_10": 0.6433224083306327,
+          "query": "how do I capture something I just learned in a session",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q002",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "steps to bootstrap knowledge in a new domain region",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q003",
+          "mrr": 0.25,
+          "ndcg_10": 0.44730118367280525,
+          "query": "how to search across attached brains for an answer",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q004",
+          "mrr": 1.0,
+          "ndcg_10": 0.8800937667159342,
+          "query": "retire a stale or wrong record permanently",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q005",
+          "mrr": 1.0,
+          "ndcg_10": 0.9072278740982787,
+          "query": "correct existing knowledge without losing history",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q006",
+          "mrr": 0.5,
+          "ndcg_10": 0.5940445580826669,
+          "query": "manage brain attachment for a session",
+          "recall_10": 1.0,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q007",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "nightly job that replays session transcripts and expands missed insights",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q008",
+          "mrr": 1.0,
+          "ndcg_10": 0.9072278740982787,
+          "query": "hourly job that turns project commits into episode records",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q009",
+          "mrr": 1.0,
+          "ndcg_10": 0.9502344167898356,
+          "query": "weekly job to verify evidence still holds",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q010",
+          "mrr": 1.0,
+          "ndcg_10": 0.9502344167898356,
+          "query": "daily job to merge near-duplicate records",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q011",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "compact a cluster of old episodes into a single insight",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q012",
+          "mrr": 0.5,
+          "ndcg_10": 0.4796249331362629,
+          "query": "eliminate records the system no longer needs",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q013",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "fill in gaps where think keeps returning weak results",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q014",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "move high-quality project knowledge into the global toolbox",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q015",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "role for turning problems into design plans and tradeoffs",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q016",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "persona that writes code to satisfy a ticket",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q017",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "role for reviewing a diff or PR for correctness",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q018",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "find root cause of a crash or wrong output",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q019",
+          "mrr": 1.0,
+          "ndcg_10": 0.9502344167898356,
+          "query": "overlay for performance-sensitive Rust work with a latency budget",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q020",
+          "mrr": 1.0,
+          "ndcg_10": 0.9502344167898356,
+          "query": "braind-specific coding conventions for write paths and kind contracts",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q021",
+          "mrr": 1.0,
+          "ndcg_10": 0.9238850086262381,
+          "query": "research role that synthesizes cited answers from multiple sources",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q022",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "agentic persona that produces cited evidence trails not code",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q023",
+          "mrr": 1.0,
+          "ndcg_10": 0.9238850086262381,
+          "query": "how do I follow dependency edges between records",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q024",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "envelopes budget_tokens cursor paging",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q025",
+          "mrr": 1.0,
+          "ndcg_10": 0.8597186998521972,
+          "query": "evidence obligation for a fact kind record",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q026",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "session working set versus registry",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q027",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "distill NotebookLM research into seed records",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q028",
+          "mrr": 1.0,
+          "ndcg_10": 0.8597186998521972,
+          "query": "what happens when you forget a record that other records link to",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q029",
+          "mrr": 1.0,
+          "ndcg_10": 0.9502344167898356,
+          "query": "patch versus supersede decision",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q030",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "maintenance cadence for each hygiene job",
+          "recall_10": 1.0,
+          "recall_5": 0.625
+        },
+        {
+          "id": "q031",
+          "mrr": 0.5,
+          "ndcg_10": 0.24630238874073,
+          "query": "how does the brain keep its knowledge fresh and trustworthy over time",
+          "recall_10": 0.25,
+          "recall_5": 0.25
+        },
+        {
+          "id": "q032",
+          "mrr": 0.5,
+          "ndcg_10": 0.6934264036172708,
+          "query": "what confidence should newly written records start at",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q033",
+          "mrr": 1.0,
+          "ndcg_10": 0.6131471927654584,
+          "query": "when should an agent write back to memory instead of just searching",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        },
+        {
+          "id": "q034",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "budget_tokens next_offset",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q035",
+          "mrr": 1.0,
+          "ndcg_10": 1.0,
+          "query": "needs_evidence",
+          "recall_10": 1.0,
+          "recall_5": 1.0
+        },
+        {
+          "id": "q036",
+          "mrr": 1.0,
+          "ndcg_10": 0.7601875334318685,
+          "query": "min_confidence budget_tokens",
+          "recall_10": 0.5,
+          "recall_5": 0.5
+        }
+      ],
+      "sparse": true,
+      "weak_slice": {
+        "mrr": 0.5,
+        "ndcg_10": 0.4945564517180099,
+        "recall_10": 0.75,
+        "recall_5": 0.5833333333333334
+      }
+    }
+  ]
+}

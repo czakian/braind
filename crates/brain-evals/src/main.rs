@@ -2,6 +2,7 @@
 //!
 //! Run from workspace root: `cargo run -p brain-evals [-- --gate <f64>]`
 
+mod ablation;
 mod corpus;
 mod eval;
 mod metrics;
@@ -16,7 +17,7 @@ use brain_embed::{Embedder, LateInteractionEncoder};
 use brain_search::AttachedBrain;
 use serde::Serialize;
 
-use crate::eval::{agg, run_query, AggMetrics, QueryResult, QuerySpec};
+use crate::eval::{agg, run_query_sparse, AggMetrics, QueryResult, QuerySpec};
 
 #[derive(Serialize)]
 struct Output {
@@ -25,6 +26,10 @@ struct Output {
     per_query: Vec<QueryResult>,
     navigation: suites::NavReport,
     routing: suites::RouteReport,
+    temporal: suites::TemporalReport,
+    lifecycle: suites::LifecycleReport,
+    portability: suites::PortabilityReport,
+    public: suites::PublicReport,
 }
 
 #[derive(Serialize)]
@@ -82,6 +87,10 @@ async fn main() {
     let mut nav_gate: Option<f64> = None;
     let mut route_gate: Option<f64> = None;
     let mut fixtures = false;
+    let mut sparse = false;
+    let mut ablate = false;
+    let mut candle = false;
+    let mut candle_ab = false;
     let mut args_iter = std::env::args().skip(1);
     // A malformed or missing gate value must not silently disable the
     // gate — that would pass CI on a typo.
@@ -108,6 +117,10 @@ async fn main() {
             // of the live corpus, so the retrieval-code gate is stable across
             // prompt edits (§1f).
             "--fixtures" => fixtures = true,
+            "--sparse" => sparse = true,
+            "--ablate" => ablate = true,
+            "--candle" => candle = true,
+            "--candle-ab" => candle_ab = true,
             // The v0 in-memory index and its --lance switch are gone: the
             // partition store is the only retrieval path (matched v0 to
             // four decimals before the switch; that number is the floor).
@@ -152,6 +165,314 @@ async fn main() {
         std::process::exit(1);
     }
 
+    if ablate {
+        // M7 ablation mode: identical fixtures, arms differ only in blend.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (partition, knowledge, results, embedder_desc, fname) = if candle {
+            #[cfg(feature = "candle-perf")]
+            {
+                let cache = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+                    .join(".braind/models");
+                let models = brain_embed::candle_embed::load(&cache, None)
+                    .await
+                    .expect("candle load (weights under ~/.braind/models)");
+                let desc = format!(
+                    "candle: {} @ {} (dim {}) + ColBERT {} @ {}",
+                    models.embedder.id().model,
+                    models.embedder.id().revision,
+                    models.embedder.dim(),
+                    models.encoder.id().model,
+                    models.encoder.id().revision
+                );
+                let (p, k) = build_partition_enc(
+                    tmp.path(),
+                    entries,
+                    models.embedder.as_ref(),
+                    models.encoder.as_ref(),
+                )
+                .await;
+                let stores = [AttachedBrain {
+                    brain: brain_store::BrainName::parse("eval").unwrap(),
+                    canonical: brain_store::BrainName::parse("eval").unwrap(),
+                    partition: &p,
+                    knowledge: &k,
+                    window_floor: None,
+                }];
+                let r = ablation::run_arms(
+                    &stores,
+                    models.embedder.as_ref(),
+                    models.encoder.as_ref(),
+                    &queries,
+                    &title_to_stem,
+                    &ablation::shortlist(),
+                )
+                .await;
+                (p, k, r, desc, "ablation-candle.json")
+            }
+            #[cfg(not(feature = "candle-perf"))]
+            {
+                eprintln!("brain-evals: --ablate --candle needs --features candle-perf");
+                std::process::exit(2);
+            }
+        } else {
+            let (p, k) = build_partition(tmp.path(), entries, &embedder).await;
+            let stores = [AttachedBrain {
+                brain: brain_store::BrainName::parse("eval").unwrap(),
+                canonical: brain_store::BrainName::parse("eval").unwrap(),
+                partition: &p,
+                knowledge: &k,
+                window_floor: None,
+            }];
+            let mut arm_set = ablation::arms();
+            arm_set.extend(ablation::grid());
+            let r = ablation::run_arms(
+                &stores,
+                &embedder,
+                &embedder,
+                &queries,
+                &title_to_stem,
+                &arm_set,
+            )
+            .await;
+            (p, k, r, "HashEmbedder(dim=64)".to_string(), "ablation.json")
+        };
+        println!(
+            "ablation ({embedder_desc}): {} records",
+            knowledge.record_count().await.expect("count")
+        );
+        println!(
+            "{:<24} {:>6} {:>6} {:>8} {:>8} {:>8} {:>8}",
+            "arm", "top_k", "w_max", "R@5", "R@10", "MRR", "nDCG"
+        );
+        for r in &results {
+            println!(
+                "{:<24} {:>6} {:>6.2} {:>8.3} {:>8.3} {:>8.3} {:>8.3}  worst_vs_full={}",
+                r.arm,
+                r.top_k,
+                r.w_maxsim,
+                r.aggregate.recall_5,
+                r.aggregate.recall_10,
+                r.aggregate.mrr,
+                r.aggregate.ndcg_10,
+                r.worst_vs_full.join(",")
+            );
+        }
+        let out_dir = root.join("evals/results");
+        std::fs::create_dir_all(&out_dir).expect("create evals/results");
+        let doc = serde_json::json!({"milestone":"M7","embedder":embedder_desc,"queries":queries.len(),"results":results});
+        std::fs::write(
+            out_dir.join(fname),
+            serde_json::to_string_pretty(&doc).unwrap(),
+        )
+        .expect("write ablation");
+        println!("ablation written to evals/results/{fname}");
+        let _ = partition;
+        return;
+    }
+
+    if candle_ab {
+        #[cfg(not(feature = "candle-perf"))]
+        {
+            eprintln!("brain-evals: --candle-ab needs --features candle-perf");
+            std::process::exit(2);
+        }
+        #[cfg(feature = "candle-perf")]
+        {
+            use brain_search::BlendConfig;
+            use sha2::Digest;
+            let cache = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+                .join(".braind/models");
+            let models = brain_embed::candle_embed::load(&cache, None)
+                .await
+                .expect("candle load (weights under ~/.braind/models)");
+            let desc = format!(
+                "candle: {} @ {} (dim {}) + ColBERT {} @ {}",
+                models.embedder.id().model,
+                models.embedder.id().revision,
+                models.embedder.dim(),
+                models.encoder.id().model,
+                models.encoder.id().revision
+            );
+            println!("candle-ab embedder: {desc}");
+            let qbytes = std::fs::read(&queries_path).expect("read queries");
+            let qsha = format!("{:x}", sha2::Sha256::digest(&qbytes));
+            println!("queries: {} sha256:{qsha}", queries.len());
+            // Arms: (arm_name, embed_format, sparse, blend)
+            #[derive(Serialize)]
+            struct AbArm {
+                arm: String,
+                embed_format: i32,
+                sparse: bool,
+                aggregate: AggMetrics,
+                exact_slice: AggMetrics,
+                weak_slice: AggMetrics,
+                per_query: Vec<QueryResult>,
+            }
+            let slice = |per: &[QueryResult], ids: &[&str]| -> AggMetrics {
+                let sub: Vec<QueryResult> = per
+                    .iter()
+                    .filter(|r| ids.contains(&r.id.as_str()))
+                    .map(|r| QueryResult {
+                        id: r.id.clone(),
+                        query: r.query.clone(),
+                        recall_5: r.recall_5,
+                        recall_10: r.recall_10,
+                        mrr: r.mrr,
+                        ndcg_10: r.ndcg_10,
+                    })
+                    .collect();
+                if sub.is_empty() {
+                    AggMetrics {
+                        recall_5: 0.0,
+                        recall_10: 0.0,
+                        mrr: 0.0,
+                        ndcg_10: 0.0,
+                    }
+                } else {
+                    agg(&sub)
+                }
+            };
+            let mut ab_results: Vec<AbArm> = Vec::new();
+            for (fmt_label, fmt) in [
+                ("legacy", brain_embed::EMBED_TEXT_FORMAT_LEGACY),
+                ("breadcrumb", brain_embed::EMBED_TEXT_FORMAT),
+            ] {
+                let (entries2, _m2) = corpus::load_corpus(&corpus_root);
+                let tmp2 = tempfile::tempdir().expect("tempdir");
+                let (p, k) = build_partition_enc_fmt(
+                    tmp2.path(),
+                    entries2,
+                    models.embedder.as_ref(),
+                    models.encoder.as_ref(),
+                    Some(fmt),
+                )
+                .await;
+                println!(
+                    "candle-ab {fmt_label} partition: {} records",
+                    k.record_count().await.expect("count")
+                );
+                let stores = [AttachedBrain {
+                    brain: brain_store::BrainName::parse("eval").unwrap(),
+                    canonical: brain_store::BrainName::parse("eval").unwrap(),
+                    partition: &p,
+                    knowledge: &k,
+                    window_floor: None,
+                }];
+                let arm_defs: Vec<(String, bool, BlendConfig)> = if fmt_label == "legacy" {
+                    vec![
+                        ("legacy-dense-only".into(), false, BlendConfig::dense_only()),
+                        ("legacy-full".into(), false, BlendConfig::full(false)),
+                        ("legacy-full+sparse".into(), true, BlendConfig::full(true)),
+                    ]
+                } else {
+                    vec![
+                        ("breadcrumb-full".into(), false, BlendConfig::full(false)),
+                        (
+                            "breadcrumb-full+sparse".into(),
+                            true,
+                            BlendConfig::full(true),
+                        ),
+                    ]
+                };
+                for (aname, sp, blend) in arm_defs {
+                    let mut per = Vec::new();
+                    for spec in &queries {
+                        per.push(
+                            crate::eval::run_query_cfg(
+                                &stores,
+                                models.embedder.as_ref(),
+                                models.encoder.as_ref(),
+                                spec,
+                                &title_to_stem,
+                                sp,
+                                blend,
+                            )
+                            .await,
+                        );
+                    }
+                    let aggregate = agg(&per);
+                    let exact_slice = slice(&per, &["q034", "q035", "q036"]);
+                    let weak_slice = slice(&per, &["q001", "q006", "q031"]);
+                    println!("{aname:<28} fmt={fmt} sparse={sp} R@5={:.4} R@10={:.4} MRR={:.4} nDCG={:.4} exactR@10={:.4} weakNDCG={:.4}", aggregate.recall_5, aggregate.recall_10, aggregate.mrr, aggregate.ndcg_10, exact_slice.recall_10, weak_slice.ndcg_10);
+                    ab_results.push(AbArm {
+                        arm: aname,
+                        embed_format: fmt,
+                        sparse: sp,
+                        aggregate,
+                        exact_slice,
+                        weak_slice,
+                        per_query: per,
+                    });
+                }
+            }
+            // Per-query deltas vs legacy-full
+            let base: HashMap<String, f64> = ab_results
+                .iter()
+                .find(|r| r.arm == "legacy-full")
+                .map(|r| {
+                    r.per_query
+                        .iter()
+                        .map(|q| (q.id.clone(), q.ndcg_10))
+                        .collect()
+                })
+                .unwrap_or_default();
+            #[derive(Serialize)]
+            struct Delta {
+                arm: String,
+                deltas: Vec<(String, f64)>,
+            }
+            let mut deltas_out = Vec::new();
+            for r in &ab_results {
+                if r.arm == "legacy-full" {
+                    continue;
+                }
+                let mut d: Vec<(String, f64)> = r
+                    .per_query
+                    .iter()
+                    .filter_map(|q| base.get(&q.id).map(|b| (q.id.clone(), q.ndcg_10 - b)))
+                    .collect();
+                d.sort_by(|a, b| a.1.total_cmp(&b.1));
+                deltas_out.push(Delta {
+                    arm: r.arm.clone(),
+                    deltas: d,
+                });
+                let worst: Vec<String> = deltas_out
+                    .last()
+                    .unwrap()
+                    .deltas
+                    .iter()
+                    .take(5)
+                    .map(|(id, v)| format!("{id}:{v:+.3}"))
+                    .collect();
+                let best: Vec<String> = deltas_out
+                    .last()
+                    .unwrap()
+                    .deltas
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .map(|(id, v)| format!("{id}:{v:+.3}"))
+                    .collect();
+                println!(
+                    "delta vs legacy-full {} worst=[{}] best=[{}]",
+                    r.arm,
+                    worst.join(","),
+                    best.join(",")
+                );
+            }
+            let out_dir = root.join("evals/results");
+            std::fs::create_dir_all(&out_dir).expect("create evals/results");
+            let doc = serde_json::json!({"milestone":"M4M5-candle-ab","embedder":desc,"model_dense":models.embedder.id(),"model_colbert":models.encoder.id(),"queries":queries.len(),"queries_sha256":qsha,"results":ab_results,"deltas_vs_legacy_full":deltas_out});
+            std::fs::write(
+                out_dir.join("candle-ab-m4m5.json"),
+                serde_json::to_string_pretty(&doc).unwrap(),
+            )
+            .expect("write candle-ab");
+            println!("candle-ab written to evals/results/candle-ab-m4m5.json");
+            return;
+        }
+    }
+
     let mut results = Vec::with_capacity(queries.len());
     // Publish the corpus into a temp partition — the daemon's write path —
     // then run the query set through the daemon's think.
@@ -170,7 +491,7 @@ async fn main() {
     }];
     println!("running {} queries…\n", queries.len());
     for spec in &queries {
-        let r = run_query(&stores, &embedder, &embedder, spec, &title_to_stem).await;
+        let r = run_query_sparse(&stores, &embedder, &embedder, spec, &title_to_stem, sparse).await;
         results.push(r);
     }
 
@@ -208,6 +529,65 @@ async fn main() {
         routing.plane, routing.answer, routing.routed
     );
 
+    // M9 memory-behaviour suite (frozen temporal fixture).
+    let temporal = suites::temporal(&suite_fixtures).await;
+    println!("temporal (knowledge-update / abstention / temporal):");
+    for r in &temporal.per_case {
+        println!("  {:<5} {:<18} {}", r.id, r.category, r.passed);
+    }
+    println!(
+        "  knowledge_update {:.3}  abstention {:.3}  temporal {:.3}\n",
+        temporal.knowledge_update, temporal.abstention, temporal.temporal
+    );
+
+    // M10 lifecycle policy-core suite (frozen fixture; owner decision
+    // 2026-12-11 §6 Q3/Q6: time-based forgetting OFF, no daemon wiring).
+    let lifecycle = suites::lifecycle(&suite_fixtures).await;
+    println!("lifecycle (forgetting selection / consolidation draft):");
+    for r in &lifecycle.per_case {
+        println!("  {:<14} {}", r.id, r.passed);
+    }
+    println!("  lifecycle {:.3}\n", lifecycle.lifecycle);
+
+    // M11 portability suite (frozen fixture; extraction floors
+    // pre-registered in fixtures/portability/expected.json).
+    let portability = suites::portability(&suite_fixtures).await;
+    println!("portability (markdown round-trip / extraction):");
+    for r in &portability.per_case {
+        println!("  {:<20} {}", r.id, r.passed);
+    }
+    println!(
+        "  portability {:.3}  extraction P {:.3} R {:.3}\n",
+        portability.portability, portability.extraction_precision, portability.extraction_recall
+    );
+
+    // M12 public publication suite (LongMemEval-ability-mapped, frozen).
+    let public = suites::public(&suite_fixtures).await;
+    println!("public (extraction / multi-session / temporal / knowledge-update / abstention):");
+    for r in &public.per_case {
+        println!(
+            "  {:<6} {:<16} {:<11} d={} {} payload={}",
+            r.id, r.ability, r.conflict, r.turn_distance, r.passed, r.payload_tokens
+        );
+    }
+    println!(
+        "  public {:.3}  mean_payload_tokens {:.1}\n",
+        public.accuracy, public.mean_payload_tokens
+    );
+    for g in public
+        .by_conflict
+        .iter()
+        .chain(&public.by_turn_distance)
+        .chain(&public.by_ability)
+    {
+        println!(
+            "  separation {:<16} cases={} acc={:.3} R@5={:.3} R@10={:.3} MRR={:.3} nDCG={:.3} payload={:.1}",
+            g.key, g.cases, g.accuracy, g.recall_5, g.recall_10, g.mrr, g.ndcg_10,
+            g.mean_payload_tokens
+        );
+    }
+    println!();
+
     // Write evals/results/latest.json.
     let out_dir = root.join("evals/results");
     std::fs::create_dir_all(&out_dir).expect("create evals/results");
@@ -217,6 +597,10 @@ async fn main() {
         per_query: results,
         navigation,
         routing,
+        temporal,
+        lifecycle,
+        portability,
+        public,
     };
     let json = serde_json::to_string_pretty(&out).expect("serialize");
     std::fs::write(out_dir.join("latest.json"), &json).expect("write latest.json");
@@ -245,6 +629,23 @@ async fn main() {
             failed = true;
         }
     }
+    // M9 pre-registered acceptance: knowledge-update and abstention are
+    // deterministic behaviours — 1.0 on the frozen fixture, no jitter.
+    for (name, value) in [
+        ("knowledge_update", out.temporal.knowledge_update),
+        ("abstention", out.temporal.abstention),
+        ("temporal", out.temporal.temporal),
+        ("lifecycle", out.lifecycle.lifecycle),
+        ("portability", out.portability.portability),
+        ("public", out.public.accuracy),
+    ] {
+        if value >= 1.0 {
+            println!("gate passed: {name} {value:.4} >= 1.0000");
+        } else {
+            eprintln!("GATE FAILED: {name} {value:.4} < 1.0000");
+            failed = true;
+        }
+    }
     if failed {
         std::process::exit(1);
     }
@@ -257,6 +658,25 @@ async fn build_partition(
     entries: Vec<corpus::CorpusEntry>,
     embedder: &HashEmbedder,
 ) -> (brain_store::Partition, brain_store::Knowledge) {
+    build_partition_enc(dir, entries, embedder, embedder).await
+}
+
+async fn build_partition_enc(
+    dir: &std::path::Path,
+    entries: Vec<corpus::CorpusEntry>,
+    embedder: &(dyn Embedder + Send + Sync),
+    encoder: &(dyn LateInteractionEncoder + Send + Sync),
+) -> (brain_store::Partition, brain_store::Knowledge) {
+    build_partition_enc_fmt(dir, entries, embedder, encoder, None).await
+}
+
+async fn build_partition_enc_fmt(
+    dir: &std::path::Path,
+    entries: Vec<corpus::CorpusEntry>,
+    embedder: &(dyn Embedder + Send + Sync),
+    encoder: &(dyn LateInteractionEncoder + Send + Sync),
+    embed_format: Option<i32>,
+) -> (brain_store::Partition, brain_store::Knowledge) {
     use brain_core::chunk::{chunk, est_tokens, Chunk, ContentType, DEFAULT_MAX_TOKENS};
     use brain_core::record::Kind;
     use brain_store::knowledge::now_ts;
@@ -266,8 +686,8 @@ async fn build_partition(
         brain: BrainName::parse("eval").unwrap(),
         description: "eval corpus".into(),
         origin: HostOrigin::new("evals", "local").unwrap(),
-        model: "hash-64".into(),
-        model_revision: "r0".into(),
+        model: embedder.id().model.clone(),
+        model_revision: embedder.id().revision.clone(),
         model_dim: embedder.dim(),
         pinned: false,
         default_window_days: None,
@@ -292,10 +712,13 @@ async fn build_partition(
             };
         let texts: Vec<String> = pieces
             .iter()
-            .map(|c| brain_embed::embed_text(&r.title, &c.text))
+            .map(|c| match embed_format {
+                Some(f) => brain_embed::embed_text_for_format(f, &r.title, &c.breadcrumb, &c.text),
+                None => brain_embed::embed_text_current(&r.title, &c.breadcrumb, &c.text),
+            })
             .collect();
         let dense = embedder.embed_docs(&texts).await.expect("embed");
-        let mats = embedder.encode_docs(&texts).await.expect("encode");
+        let mats = encoder.encode_docs(&texts).await.expect("encode");
 
         let entity_id = r.id.to_string();
         let version_id = ulid::Ulid::new().to_string();

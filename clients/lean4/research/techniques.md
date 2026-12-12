@@ -13,10 +13,11 @@ Pin the Lean toolchain and Mathlib revision. Write the intended domains, quantif
 
 Choose automation that matches the mathematical fragment. Use `rw` for selected equalities, `simp` for normalization, `ring` for commutative polynomial identities, and `linarith` for linear arithmetic. Mathlib's tutorial contains working examples combining an explicitly established nonnegative square with `ring` and `linarith`. This demonstrates how a useful intermediate fact enables automation. [Mathematics in Lean worked calculations](https://leanprover-community.github.io/mathematics_in_lean/C02_Basics.html)
 
-The following constructed illustration widens a rational interval. It was not executed during this research.
+The following example widens a rational interval. Lean 4.36.0 checked it with the Mathlib modules in the installed Aeneas environment. Its axiom report listed `propext`, `Classical.choice` and `Quot.sound`.
 
 ```lean
-import Mathlib
+import Mathlib.Algebra.Order.Field.Rat
+import Mathlib.Tactic.Linarith
 
 theorem widen_interval (lo x hi e : ℚ)
     (hx : lo ≤ x ∧ x ≤ hi) (he : 0 ≤ e) :

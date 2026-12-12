@@ -987,7 +987,10 @@ impl ShimClient {
                         // keep shared exit arc live via harness; adapter detects dead child
                         let _ = exited;
                         self.supervised_harness = Some(harness);
-                        Box::new(StreamJsonAdapter::new(child, program))
+                        Box::new(StreamJsonAdapter::new(
+                            child,
+                            self.labels.harness.clone().unwrap_or(program),
+                        ))
                     }
                     Err(e) => {
                         eprintln!("braind shim: supervise spawn failed ({e}); seam-only");
@@ -1419,7 +1422,11 @@ impl ShimClient {
                     b.cursor.clear();
                 }
                 self.send_stream_frame(ClientFrame {
-                    frame: Some(client_frame::Frame::Ack(AckFrame { event_ids: ids })),
+                    frame: Some(client_frame::Frame::Ack(AckFrame {
+                        event_ids: ids,
+                        settlement_target: String::new(),
+                        assignment_generation: 0,
+                    })),
                 })
                 .await;
             }

@@ -371,7 +371,15 @@ impl WakeAdapter for StreamJsonAdapter {
             Ok(None) => {}
             Err(e) => return InjectOutcome::Failed(e.to_string()),
         }
-        let line = serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":rendered}]}}).to_string();
+        // Real agy stream-json input requires an `event` field (probed
+        // 2026-12-12: claude-shaped {"type":"user"} is rejected with
+        // `stream input message is missing the "event" field`, while
+        // {"event":"user",...} runs a turn). Claude keeps its shape.
+        let line = if self.label == "agy" {
+            serde_json::json!({"event":"user","message":{"role":"user","content":[{"type":"text","text":rendered}]}}).to_string()
+        } else {
+            serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":rendered}]}}).to_string()
+        };
         match child.stdin.as_mut() {
             Some(stdin) => match writeln!(stdin, "{line}").and_then(|_| stdin.flush()) {
                 Ok(()) => InjectOutcome::Accepted,
@@ -393,17 +401,43 @@ pub struct SupervisedHarness {
 
 pub fn spawn_supervised(program: &str, harness_label: &str) -> std::io::Result<SupervisedHarness> {
     let mut cmd = Command::new(program);
-    cmd.args([
-        "--print",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    let _ = harness_label;
+    // Real-harness arg shapes probed 2026-12-12: claude requires
+    // `--verbose` with stream-json output; agy `--print` consumes the
+    // next arg as its prompt, so it must use the `--print=` form last.
+    // Other labels (fake drill harnesses) keep the original shape.
+    match harness_label {
+        "claude" => {
+            cmd.args([
+                "--print",
+                "--verbose",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+            ]);
+        }
+        "agy" => {
+            cmd.args([
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--print=",
+            ]);
+        }
+        _ => {
+            cmd.args([
+                "--print",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+            ]);
+        }
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
     let stdout_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -501,7 +535,10 @@ pub fn select_adapter(
     }
     match harness.unwrap_or("") {
         "codex" if harness_session.is_some_and(|s| !s.is_empty()) => AdapterKind::Codex,
-        "muse" if harness_session.is_some_and(|s| !s.is_empty()) => AdapterKind::Muse,
+        // Muse stays seam: the real cell failed — a completed
+        // `muse exec` session is not a live session-message target
+        // (`target_gone`/`target_not_found`, DESIGN 15.1). The
+        // MuseAdapter remains for a future live-target cell.
         "agy" | "claude" if supervised => AdapterKind::StreamJson,
         _ => AdapterKind::Seam,
     }
@@ -899,6 +936,76 @@ mod tests {
     }
 
     #[test]
+    fn spawn_supervised_args_per_harness() {
+        for (label, want, not_want) in [
+            ("claude", "--verbose", "--print="),
+            ("agy", "--print=", "--verbose"),
+            ("other", "--print", "--verbose"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("args.log");
+            let prog = fake_script(
+                dir.path(),
+                "fake-args",
+                &format!(
+                    "echo \"$@\" >> {}; while IFS= read -r line; do echo ok; done",
+                    log.display()
+                ),
+            );
+            let harness = spawn_supervised(&prog, label).unwrap();
+            let mut logged = String::new();
+            for _ in 0..100 {
+                logged = std::fs::read_to_string(&log).unwrap_or_default();
+                if !logged.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(logged.contains(want), "{label}: {logged}");
+            assert!(!logged.contains(not_want), "{label}: {logged}");
+            let mut g = harness.child.lock().unwrap();
+            if let Some(c) = g.as_mut() {
+                let _ = c.kill();
+            }
+        }
+    }
+
+    #[test]
+    fn stream_json_agy_framing_uses_event_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.log");
+        let prog = fake_script(
+            dir.path(),
+            "fake-agy2",
+            &format!(
+                "while IFS= read -r line; do echo \"$line\" >> {}; echo ok; done",
+                log.display()
+            ),
+        );
+        let harness = spawn_supervised(&prog, "agy").unwrap();
+        let mut d = WakeDispatcher::new(Box::new(StreamJsonAdapter::new(
+            harness.child.clone(),
+            "agy".to_string(),
+        )));
+        let rec = d.dispatch(&ev("s2", EventClass::Blocker, "inc1")).unwrap();
+        assert_eq!(rec.outcome, WakeOutcomeKind::Accepted, "{rec:?}");
+        let mut logged = String::new();
+        for _ in 0..100 {
+            logged = std::fs::read_to_string(&log).unwrap_or_default();
+            if logged.contains("s2") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(logged.contains("\"event\":\"user\""), "{logged}");
+        assert!(!logged.contains("\"type\":\"user\""), "{logged}");
+        let mut g = harness.child.lock().unwrap();
+        if let Some(c) = g.as_mut() {
+            let _ = c.kill();
+        }
+    }
+
+    #[test]
     fn seam_is_deferred_and_render_never_acks() {
         let mut d = WakeDispatcher::new(Box::new(SeamAdapter));
         let rec = d.dispatch(&ev("e1", EventClass::Chat, "inc1")).unwrap();
@@ -915,9 +1022,10 @@ mod tests {
             select_adapter(WakeMode::On, Some("codex"), Some("t1"), false),
             AdapterKind::Codex
         );
+        // Muse real cell failed (target_gone): seam until a live target passes.
         assert_eq!(
             select_adapter(WakeMode::On, Some("muse"), Some("s1"), false),
-            AdapterKind::Muse
+            AdapterKind::Seam
         );
         assert_eq!(
             select_adapter(WakeMode::On, Some("agy"), None, true),

@@ -610,6 +610,12 @@ async fn shim(home: PathBuf, mut args: Args) {
             labels.harness = Some(sup.clone());
         }
     }
+    let eager_kind = braind::wake::select_adapter(
+        wake_mode,
+        labels.harness.as_deref(),
+        labels.harness_session.as_deref(),
+        supervise.is_some(),
+    );
     let mut client = braind::shim::ShimClient::for_shim(&home, target, labels)
         .unwrap_or_else(|e| die(e))
         .with_token(token)
@@ -620,9 +626,13 @@ async fn shim(home: PathBuf, mut args: Args) {
         let program = supervised_program.clone().unwrap_or_else(|| sup.clone());
         client = client.with_supervised_program(program);
     }
-    // Eager opt-in (A5): wake-capable launches register before any tool call.
-    if wake_mode == braind::config::WakeMode::On {
-        client.start_eager_wake().await.unwrap_or_else(|e| die(e));
+    // Eager opt-in (A5): only wake-capable (non-seam) launches register
+    // before any tool call, and a down daemon must not kill the MCP
+    // server — local methods still answer, registration retries lazily.
+    if eager_kind != braind::wake::AdapterKind::Seam {
+        if let Err(e) = client.start_eager_wake().await {
+            eprintln!("braind shim: eager wake registration failed ({e}); continuing seam-only");
+        }
     }
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     braind::shim::shim(&mut client, stdin, tokio::io::stdout())

@@ -142,8 +142,11 @@ async fn n5_stream_json_supervised_woken_no_auto_ack() {
     )
     .await;
     let logged = std::fs::read_to_string(&log).unwrap();
+    // This fake is labelled agy, so it must get agy framing exactly.
     assert!(
-        logged.contains("\"type\":\"user\"") && logged.contains("settlement_target="),
+        logged.contains("\"event\":\"user\"")
+            && !logged.contains("\"type\":\"user\"")
+            && logged.contains("settlement_target="),
         "{logged}"
     );
     let st = state.clone();

@@ -254,7 +254,9 @@ pub struct BusConfig {
     /// Docket slot cap (D2): in-progress claims one agent may hold
     /// per partition before another claim refuses.
     pub max_claims_per_agent: i64,
-    /// N3 wake mode: off (default) | seam | on. Until N5, default off.
+    /// Wake mode: off | seam | on (default on for real-verified
+    /// adapters only — codex + supervised stream-json; muse stays
+    /// seam until a live target passes, see DESIGN 15.1).
     #[serde(default)]
     pub wake: WakeMode,
 }
@@ -263,9 +265,9 @@ pub struct BusConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WakeMode {
-    #[default]
     Off,
     Seam,
+    #[default]
     On,
 }
 
@@ -302,7 +304,7 @@ impl Default for BusConfig {
             // Frozen beside brain_store::ledger::DocketGuards::default.
             max_hops: 5,
             max_claims_per_agent: 4,
-            wake: WakeMode::Off,
+            wake: WakeMode::On,
         }
     }
 }
@@ -517,10 +519,11 @@ mod tests {
             .contains("[bus] docket_lease_secs"));
         let zero: Config = toml::from_str("[bus]\nmax_hops = 0\n").unwrap();
         assert!(zero.bus.validate().unwrap_err().contains("[bus] max_hops"));
-        // N3: wake defaults off, parses on/seam, refuses garbage.
-        assert_eq!(d.wake, WakeMode::Off);
-        let on: Config = toml::from_str("[bus]\nwake = \"on\"\n").unwrap();
-        assert_eq!(on.bus.wake, WakeMode::On);
+        // Wake defaults on (real-verified adapters only; muse seam),
+        // parses off/seam, refuses garbage.
+        assert_eq!(d.wake, WakeMode::On);
+        let off: Config = toml::from_str("[bus]\nwake = \"off\"\n").unwrap();
+        assert_eq!(off.bus.wake, WakeMode::Off);
         assert!(toml::from_str::<Config>("[bus]\nwake = \"loud\"\n").is_err());
         // Unknown keys and unusable values refuse loudly.
         assert!(toml::from_str::<Config>("[bus]\nburstt = 9\n").is_err());

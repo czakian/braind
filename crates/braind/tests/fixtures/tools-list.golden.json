@@ -16,6 +16,14 @@
                 "null"
               ]
             },
+            "force_role": {
+              "default": null,
+              "description": "Owner force-reassign of a live role to this session.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "harness": {
               "default": null,
               "description": "Harness (muse, claude, codex).",
@@ -51,6 +59,14 @@
             "persona": {
               "default": null,
               "description": "Persona label or record pointer.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "role": {
+              "default": null,
+              "description": "N2 opt-in explicit role identity (distinct from shareable persona).",
               "type": [
                 "string",
                 "null"
@@ -1475,6 +1491,11 @@
             {
               "const": "pin",
               "description": "Promote one event to one decision record.",
+              "type": "string"
+            },
+            {
+              "const": "wake_diag",
+              "description": "N3 wake diagnostics: adapter outcomes for this session (never ack evidence).",
               "type": "string"
             }
           ]

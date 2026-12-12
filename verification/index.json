@@ -1,0 +1,52 @@
+{"lean": "4.36.0",
+ "claims":
+ [{"theorem": "Delivery.firstGap",
+   "statement":
+   "∀ {S : Type} (api : kernels.ack.Skips S) (s : S) (skip : ℤ → Bool),\n  (∀ (k : Aeneas.Std.I64), api.contains_slot s k = Aeneas.Std.Result.ok (skip ↑k)) →\n    ∀ (last seq : Aeneas.Std.I64),\n      Aeneas.Std.WP.spec (kernels.ack.advance api s last seq) (Delivery.decision skip ↑last ↑seq)",
+   "directSelectedDependencies": [],
+   "axioms": ["propext", "Classical.choice", "Quot.sound"]},
+  {"theorem": "Search.pageLimit",
+   "statement":
+   "∀ (off size : Aeneas.Std.Usize),\n  Aeneas.Std.WP.spec (kernels.page.reach off size) fun r => ↑r = min Aeneas.Std.Usize.max (↑off + max (↑size) 1 + 1)",
+   "directSelectedDependencies": [],
+   "axioms": ["propext", "Classical.choice", "Quot.sound"]},
+  {"theorem": "Search.mergePrefix",
+   "statement":
+   "∀ {R : Type} [inst : DecidableEq R] (brain : R → ℕ) (rows : List R) (limit : ℕ),\n  List.take limit (List.filter (Search.retained brain limit rows) rows) = List.take limit rows",
+   "directSelectedDependencies": [],
+   "axioms": ["propext", "Classical.choice", "Quot.sound"]},
+  {"theorem": "Search.exactPage",
+   "statement":
+   "∀ {R : Type} [inst : DecidableEq R] (brain : R → ℕ) (rows : List R) (off size : Aeneas.Std.Usize),\n  rows.length ≤ Aeneas.Std.Usize.max →\n    Aeneas.Std.WP.spec (kernels.page.reach off size) fun limit =>\n      List.drop (↑off) (List.take (↑limit) (List.filter (Search.retained brain (↑limit) rows) rows)) =\n        List.drop (↑off) (List.take (↑off + max (↑size) 1 + 1) rows)",
+   "directSelectedDependencies": ["Search.pageLimit", "Search.mergePrefix"],
+   "axioms": ["propext", "Classical.choice", "Quot.sound"]},
+  {"theorem": "Search.densePruningCanLoseWinner",
+   "statement":
+   "have denseOrder := [(0, 1), (1, 9)];\nhave rerank := fun xs => List.foldl max 0 (List.map Prod.snd xs);\nrerank (List.take 1 denseOrder) < rerank denseOrder",
+   "directSelectedDependencies": [],
+   "axioms": []},
+  {"theorem": "ColBERT.score",
+   "statement":
+   "∀ {S V : Type} (op : ColBERT.Ops V) (dot : ℕ → ℕ → V) {api : kernels.maxsim.Scores S V} {s : S}\n  {q d : Aeneas.Std.Usize},\n  ColBERT.Backend op dot api s q d →\n    Aeneas.Std.WP.spec (kernels.maxsim.score api s q d) fun z => z = ColBERT.total op dot ↑d ↑q",
+   "directSelectedDependencies": [],
+   "axioms": ["propext", "Classical.choice", "Quot.sound"]},
+  {"theorem": "ColBERT.best_le",
+   "statement":
+   "∀ (f : ℕ → ℕ → ℤ) (i d : ℕ) (limit : ℤ), ColBERT.row ColBERT.exactOps f i d ≤ limit ↔ 0 ≤ limit ∧ ∀ j < d, f i j ≤ limit",
+   "directSelectedDependencies": [],
+   "axioms": ["propext", "Quot.sound"]},
+  {"theorem": "ColBERT.dominates",
+   "statement":
+   "∀ (f g : ℕ → ℕ → ℤ) (d e qn : ℕ),\n  (∀ i < qn, ∀ j < d, ∃ k < e, f i j ≤ g i k) →\n    ColBERT.total ColBERT.exactOps f d qn ≤ ColBERT.total ColBERT.exactOps g e qn",
+   "directSelectedDependencies": ["ColBERT.best_le"],
+   "axioms": ["propext", "Quot.sound"]},
+  {"theorem": "ColBERT.jointRerank",
+   "statement":
+   "∀ {S : Type} {q d : Aeneas.Std.Usize} {api : kernels.maxsim.Scores S ℤ} {a b : S} {e : Aeneas.Std.Usize}\n  (f g : ℕ → ℕ → ℤ),\n  ColBERT.Backend ColBERT.exactOps f api a q d →\n    ColBERT.Backend ColBERT.exactOps g api b q e →\n      (∀ i < ↑q, ∀ j < ↑d, ∃ k < ↑e, f i j ≤ g i k) →\n        ∀ (weight mean sd prior : ℚ),\n          0 ≤ weight →\n            Aeneas.Std.WP.spec (kernels.maxsim.score api a q d) fun x =>\n              Aeneas.Std.WP.spec (kernels.maxsim.score api b q e) fun y =>\n                ColBERT.blend weight mean sd prior x ≤ ColBERT.blend weight mean sd prior y",
+   "directSelectedDependencies": ["ColBERT.score", "ColBERT.dominates"],
+   "axioms": ["propext", "Classical.choice", "Quot.sound"]},
+  {"theorem": "ColBERT.singletonPools",
+   "statement":
+   "ColBERT.blend 1 1 0 0 1 = ColBERT.blend 1 9 0 0 9 ∧ ColBERT.blend 1 5 4 0 1 < ColBERT.blend 1 5 4 0 9",
+   "directSelectedDependencies": [],
+   "axioms": ["propext", "Classical.choice", "Quot.sound"]}]}

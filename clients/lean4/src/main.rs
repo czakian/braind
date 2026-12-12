@@ -9,6 +9,7 @@ use std::{
 };
 mod setup;
 mod smoke;
+mod verify;
 
 const BEAM: &str = ".elan/toolchains/leanprover--lean4---v4.36.0/bin/lean-beam-mcp";
 const CLIENTS: [(&str, &str, &str); 4] = [
@@ -71,13 +72,20 @@ fn registered(config: &Path, expected: &Path) -> Result<bool> {
 fn main() -> Result<()> {
     let mode = env::args().nth(1).unwrap_or_else(|| "--install".into());
     ensure!(
-        env::args().len() <= 2 && matches!(mode.as_str(), "--check" | "--install" | "--dry-run"),
-        "use --check, --install or --dry-run"
+        env::args().len() <= 2
+            && matches!(
+                mode.as_str(),
+                "--check" | "--install" | "--dry-run" | "--verify-braind"
+            ),
+        "use --check, --install, --dry-run or --verify-braind"
     );
     let home = PathBuf::from(env::var_os("HOME").context("HOME required")?);
     ensure!(home.is_absolute(), "HOME must be absolute");
     let beam = home.join(BEAM);
     let data = home.join(".local/share/braind/lean4");
+    if mode == "--verify-braind" {
+        return verify::verify(&data);
+    }
     let skill = home.join(".agents/skills/lean4");
     let mut links = vec![(skill.clone(), data.join("skill"))];
     for (client, config, dir) in CLIENTS {

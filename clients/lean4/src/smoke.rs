@@ -27,7 +27,7 @@ pub const EXAMPLE: [(&str, &str); 8] = [
 
 // Charon can exit successfully after a short write. Diagnose that here,
 // before Aeneas tries to decode an incomplete crate.
-fn check_llbc(path: &Path) -> Result<()> {
+pub(super) fn check_llbc(path: &Path) -> Result<()> {
     let bytes =
         fs::read(path).with_context(|| format!("reading Charon output {}", path.display()))?;
     let crate_json: Value = serde_json::from_slice(&bytes).with_context(|| {
@@ -37,15 +37,19 @@ fn check_llbc(path: &Path) -> Result<()> {
             bytes.len()
         )
     })?;
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .context("missing LLBC crate name")?;
     ensure!(
-        crate_json["has_errors"] == false && crate_json["translated"]["crate_name"] == "bound",
-        "Charon did not export an error-free bound crate to {}",
+        crate_json["has_errors"] == false && crate_json["translated"]["crate_name"] == name,
+        "Charon did not export an error-free {name} crate to {}",
         path.display()
     );
     Ok(())
 }
 
-pub fn rust_proof(data: &Path, tmp: &Path) -> Result<()> {
+pub(super) fn lean_path(data: &Path, tmp: &Path) -> Result<String> {
     let a = data.join("b89ab1e");
     let backend = a.join("backends/lean");
     let paths = Command::new("lake")
@@ -53,11 +57,15 @@ pub fn rust_proof(data: &Path, tmp: &Path) -> Result<()> {
         .args(["env", "printenv", "LEAN_PATH"])
         .output()?;
     ensure!(paths.status.success(), "cannot resolve Aeneas Lean imports");
-    let lean_path = format!(
+    Ok(format!(
         "{}:{}",
         tmp.display(),
         String::from_utf8(paths.stdout)?.trim()
-    );
+    ))
+}
+
+pub fn rust_proof(data: &Path, tmp: &Path) -> Result<()> {
+    let lean_path = lean_path(data, tmp)?;
     run(Command::new("lake").current_dir(tmp).args(["build"]))?;
     run(Command::new("timeout").current_dir(tmp).args([
         "120",
@@ -233,6 +241,9 @@ mod tests {
         bytes.extend_from_slice(br#""},"has_errors":false}"#);
         fs::write(&path, bytes)?;
         check_llbc(&path)?;
+        let wrong = dir.path().join("kernels.llbc");
+        fs::copy(&path, &wrong)?;
+        assert!(check_llbc(&wrong).is_err());
         fs::write(
             &path,
             br#"{"translated":{"crate_name":"bound"},"has_errors":true}"#,

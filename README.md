@@ -14,6 +14,10 @@ skill, Charon, Aeneas and a replayable proof. It publishes the same global
 [`AGENTS.md`](AGENTS.md) as a standard installation. Run `./install.sh --lean4 --check`
 to verify the installation without republishing the daemon.
 
+Run `./install.sh --lean4 --verify-braind` to re-extract and check the
+[bus cursor, cross-partition search and ColBERT proofs](verification/README.md)
+against the Rust in this checkout.
+
 ## Status: v1 rebuild in progress
 
 This tree is the stripped **v1 base**. The v0 architecture — a daemon

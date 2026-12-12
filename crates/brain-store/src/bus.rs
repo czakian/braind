@@ -38,6 +38,14 @@ use serde::Serialize;
 use crate::error::{Result, StoreError};
 use crate::partition::Partition;
 
+mod advance;
+
+impl advance::Skips for Option<&BTreeSet<i64>> {
+    fn contains_slot(&self, seq: i64) -> bool {
+        self.is_some_and(|slots| slots.contains(&seq))
+    }
+}
+
 /// Hard cap on an event body, enforced on append. Exactly this many
 /// bytes is accepted; one more refuses.
 pub const EVENT_BODY_MAX: usize = 64 * 1024;
@@ -879,35 +887,17 @@ impl Cursor {
         for (source, mut run) in per_source {
             run.sort_unstable();
             let pos = self.position(source);
-            // Track the last accepted seq directly; a successor is
-            // computed (checked) only for an event above the old
-            // position, so re-acks at and advances to i64::MAX
-            // neither panic nor wrap.
+            let skippable = skip.get(source);
             let mut last = pos;
             for (seq, id) in run {
-                if seq <= pos {
-                    continue; // re-ack; duplicate seqs refused above
-                }
-                let mut expected = last.checked_add(1).ok_or_else(|| {
-                    StoreError::AckRefused(format!(
-                        "event {id} is beyond the last representable seq for {source}"
-                    ))
-                })?;
-                if let Some(skippable) = skip.get(source) {
-                    while expected < seq && skippable.contains(&expected) {
-                        expected += 1; // < seq <= i64::MAX: cannot overflow
-                    }
-                }
-                if seq > expected {
-                    return Err(StoreError::AckGap {
+                last = advance::advance(&skippable, last, seq).map_err(|expected| {
+                    StoreError::AckGap {
                         source_brain: source.as_str().to_string(),
                         event_id: id.to_string(),
                         expected,
                         found: seq,
-                    });
-                }
-                debug_assert_eq!(seq, expected);
-                last = seq;
+                    }
+                })?;
             }
             if last > pos {
                 next.pos.insert(source.clone(), last);
@@ -11629,6 +11619,38 @@ mod tests {
     // The ack rule crosses only the slots the caller listed, only
     // between the position and an acked slot; an unlisted hole still
     // refuses and names the first missing slot.
+    #[test]
+    fn cursor_first_gap_including_max_sequence() {
+        let (_d, p) = partition();
+        let id = item63_append(&p, 1, &[]);
+        let mut event = p.bus().sourced(&id).unwrap().unwrap();
+        let source = event.source.clone();
+        for base in [1, i64::MAX - 5] {
+            let mut cursor = Cursor::new();
+            cursor.pos.insert(source.clone(), base);
+            for mask in 0..32 {
+                let slots: BTreeSet<_> = (1..=5)
+                    .filter(|i| mask & (1 << (i - 1)) != 0)
+                    .map(|i| base + i)
+                    .collect();
+                let skip = BTreeMap::from([(source.clone(), slots)]);
+                for delta in 0..=5 {
+                    event.event.seq = base + delta;
+                    let actual = cursor.advance_skipping(std::slice::from_ref(&event), &skip);
+                    let gap = (1..delta).find(|i| mask & (1 << (i - 1)) == 0);
+                    match (gap, actual) {
+                        (None, Ok(next)) => assert_eq!(next.position(&source), base + delta),
+                        (Some(i), Err(StoreError::AckGap { expected, .. })) => {
+                            assert_eq!(expected, base + i)
+                        }
+                        other => panic!("unexpected gap result {other:?}"),
+                    }
+                    assert_eq!(cursor.position(&source), base);
+                }
+            }
+        }
+    }
+
     #[test]
     fn item63_advance_skipping_crosses_only_listed_slots() {
         let (_d, p) = partition();

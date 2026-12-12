@@ -15,20 +15,35 @@ pub const VIEW_MAX_PARAMS: usize = 32;
 /// envelope echoes them.
 pub const VIEW_MAX_PARAM_BYTES: usize = 4096;
 
-/// A view's query — the same shape `braind:query` takes, so the echoed
-/// query reruns verbatim (wider, with a higher `limit`).
+// A view's query — the same shape `braind:query` takes, so the echoed
+// query reruns verbatim (wider, with a higher `limit`).
+/// One read-only SELECT run live at think.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ViewQuery {
-    /// The partition the query reads (default: the brain the view is
-    /// learned into). Persisted under its canonical name (§2).
+    // The partition the query reads (default: the brain the view is
+    // learned into). Persisted under its canonical name (§2).
+    /// Brain read (default: the view's brain).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brain: Option<String>,
-    /// One SELECT; ?1, ?2, … bind `params` in order.
+    /// One SELECT; ?1, ?2 bind params in order.
     pub sql: String,
-    /// Positional scalar parameters (string, number, boolean, null).
+    /// Positional scalars (string, number, boolean, null).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<serde_json::Value>,
+}
+
+/// Stable reference for a view query (M3): `vq1:` + first 16 hex of
+/// SHA-256 over the query's canonical JSON serialisation. Search
+/// envelopes carry this instead of echoing the full query; `follow`
+/// recomputes it from the stored query and refuses a mismatch, so a
+/// tampered reference never runs a substituted query.
+pub fn query_ref(query: &ViewQuery) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = serde_json::to_string(query).unwrap_or_default();
+    let digest = Sha256::digest(canonical.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("vq1:{}", &hex[..16])
 }
 
 impl ViewQuery {
@@ -84,6 +99,19 @@ mod tests {
         );
         // Unknown keys refuse; bad shapes fail the check.
         assert!(serde_json::from_value::<ViewQuery>(json!({ "sql": "x", "limit": 3 })).is_err());
+        // M3: the query reference is stable across serialisation
+        // round-trips and sensitive to any query field.
+        let roundtripped: ViewQuery =
+            serde_json::from_str(&serde_json::to_string(&q).unwrap()).unwrap();
+        assert_eq!(query_ref(&q), query_ref(&roundtripped));
+        assert!(query_ref(&q).starts_with("vq1:"));
+        assert_eq!(query_ref(&q).len(), 20);
+        let mut other = q.clone();
+        other.sql = "SELECT 2".into();
+        assert_ne!(query_ref(&q), query_ref(&other));
+        let mut other_params = q.clone();
+        other_params.params = vec![json!("closed")];
+        assert_ne!(query_ref(&q), query_ref(&other_params));
         for bad in [
             json!({ "sql": "  " }),
             json!({ "sql": "x".repeat(VIEW_MAX_SQL_BYTES + 1) }),

@@ -19,10 +19,14 @@ pub mod schema;
 use std::path::{Path, PathBuf};
 
 pub use bus::{
-    closeout_event_id, encode_outbox_body, matches, matches_on_host, merge_pages,
-    merge_pages_for_delivery, parse_outbox_data, AckState, ArchiveGap, Bus, BusCloseout, BusPin,
-    Cursor, Event, EventClass, NewEvent, OutboxEmit, OutboxRow, SentIds, SkipSlots, SourcedEvent,
-    ValidatedAck, EVENT_BODY_MAX, EVENT_CLASSES, OUTBOX_DATA_MARKER,
+    closeout_event_id, durable_checkpoint_holds, encode_outbox_body, live_window_floor_seq,
+    matches, matches_on_host, merge_pages, merge_pages_for_delivery, parse_outbox_data,
+    recover_group_settlement, resolve_ack_target, retention_overrun, AckState, ArchiveGap, Bus,
+    BusCaps, BusCloseout, BusPin, Cursor, DeliveryIdentity, DeliveryMode, Durability, Event,
+    EventClass, GroupAssignment, GroupJoin, GroupRecovery, GroupRegistry, GroupScope,
+    GroupSettlement, NewEvent, OutboxEmit, OutboxRow, PendingGroupSettlement, RetentionOverrun,
+    SentIds, SettlementTarget, SkipSlots, SourcedEvent, SubscriptionSpec, ValidatedAck,
+    EVENT_BODY_MAX, EVENT_CLASSES, OUTBOX_DATA_MARKER,
 };
 pub use catalog::{BrainEntry, Catalog, ScanReport};
 pub use collections::{
@@ -41,7 +45,8 @@ pub use partition::{
 };
 pub use registry::{
     AgentRow, AttachmentState, PresenceEvent, PruneReport, Receipt, ReceiptClaim, ReceiptStatus,
-    RegisterAgent, Registration, Registry, RestoredSession, SessionState, TOMBSTONE_RETENTION,
+    RegisterAgent, Registration, Registry, RestoredSession, RoleBinding, RoleState, SessionState,
+    ROLE_DEFAULT_LEASE, TOMBSTONE_RETENTION,
 };
 
 pub use brain_core::{BrainName, HostOrigin, NameSpec, Pointer};

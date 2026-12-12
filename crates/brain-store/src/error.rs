@@ -134,6 +134,47 @@ pub enum StoreError {
     #[error("ack refused: {0}")]
     AckRefused(String),
 
+    /// N1 (A2/A11): a join named an existing group with a different
+    /// immutable scope (filters or durability). Nothing was joined.
+    #[error("group scope conflict for group {group:?}: {detail}")]
+    GroupScopeConflict { group: String, detail: String },
+
+    /// N1 (A10/A12): an ack named a generation that is not the
+    /// current assignment generation. Refused loudly; nothing settled.
+    #[error(
+        "stale assignment generation for group {group:?}: ack names {found:?}, current is {expected:?}"
+    )]
+    StaleGeneration {
+        group: String,
+        expected: Option<u64>,
+        found: Option<u64>,
+    },
+
+    /// N1 (A9): a legacy event_ids-only ack could match more than
+    /// one live settlement target. Refused as ambiguous.
+    #[error("ambiguous ack: {0}")]
+    AmbiguousAck(String),
+
+    /// N2 (A4): a live role is held by another agent/session.
+    #[error("role {role:?} is held by agent {holder_agent_id} session {holder_session_id} (generation {claim_generation})")]
+    RoleHeld {
+        role: String,
+        holder_agent_id: String,
+        holder_session_id: String,
+        claim_generation: u64,
+    },
+
+    /// N2 (A4): caller is a fenced (stale-generation / non-holder) role claimant.
+    #[error(
+        "role {role:?} fenced: expected generation {expected:?} holder {holder:?}, found {found:?}"
+    )]
+    RoleFenced {
+        role: String,
+        expected: Option<u64>,
+        holder: Option<String>,
+        found: Option<u64>,
+    },
+
     /// An ack named an event the session was never sent (T3a
     /// `mark_sent` evidence): stored in the partition is not received.
     #[error("event_id not yet sent to this session: {0}")]

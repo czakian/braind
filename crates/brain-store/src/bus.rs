@@ -1421,6 +1421,720 @@ impl SentIds {
     }
 }
 
+/// ── N1 delivery contract (plan §4.2, §9 A1-A3/A7, §10 A9-A12) ──────
+///
+/// Subscription delivery modes, immutable group scope, competing
+/// group assignment (exactly one live assignee, lease + generation),
+/// durable group checkpoint as settlement target, logical delivery
+/// identity, target-aware ack resolution, and ephemeral lifecycle.
+/// This layer is pure state + the existing [`Cursor`] ack rule: it
+/// owns no second cursor semantics. Adapter injection is N3; this
+/// stage implements assignment state and settlement rules only.
+/// Delivery mode of a subscription (plan §4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryMode {
+    Broadcast,
+    Group(String),
+}
+
+impl DeliveryMode {
+    pub fn parse(s: &str) -> Result<Self> {
+        if s == "broadcast" {
+            return Ok(DeliveryMode::Broadcast);
+        }
+        if let Some(name) = s.strip_prefix("group:") {
+            if !name.is_empty() && !name.contains(':') {
+                return Ok(DeliveryMode::Group(name.to_string()));
+            }
+        }
+        Err(StoreError::UnknownVocab {
+            what: "delivery mode",
+            value: s.to_string(),
+            expected: "broadcast | group:<name>",
+        })
+    }
+    pub fn as_str(&self) -> String {
+        match self {
+            DeliveryMode::Broadcast => "broadcast".to_string(),
+            DeliveryMode::Group(n) => format!("group:{n}"),
+        }
+    }
+}
+
+/// Durability of a subscription/group (A11: part of the immutable
+/// group definition).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Durability {
+    Durable,
+    Ephemeral,
+}
+
+impl Durability {
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "durable" => Durability::Durable,
+            "ephemeral" => Durability::Ephemeral,
+            other => {
+                return Err(StoreError::UnknownVocab {
+                    what: "durability",
+                    value: other.to_string(),
+                    expected: "durable | ephemeral",
+                })
+            }
+        })
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Durability::Durable => "durable",
+            Durability::Ephemeral => "ephemeral",
+        }
+    }
+}
+
+/// A subscription spec: the one-namespace filter set (brain names /
+/// topic paths, exact or trailing-slash prefix, as stored strings),
+/// its delivery mode, and its durability. Filters are normalised
+/// (sorted, deduped) so scope identity is order-independent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionSpec {
+    pub filters: Vec<String>,
+    pub mode: DeliveryMode,
+    pub durability: Durability,
+}
+
+impl SubscriptionSpec {
+    pub fn new(filters: Vec<String>, mode: DeliveryMode, durability: Durability) -> Result<Self> {
+        let mut f: Vec<String> = filters.into_iter().filter(|s| !s.is_empty()).collect();
+        f.sort();
+        f.dedup();
+        if f.is_empty() {
+            return Err(StoreError::AckRefused(
+                "subscription needs at least one filter".into(),
+            ));
+        }
+        if let DeliveryMode::Group(name) = &mode {
+            if name.is_empty() {
+                return Err(StoreError::AckRefused("group name is empty".into()));
+            }
+        }
+        Ok(SubscriptionSpec {
+            filters: f,
+            mode,
+            durability,
+        })
+    }
+    pub fn broadcast(filters: Vec<String>) -> Result<Self> {
+        SubscriptionSpec::new(filters, DeliveryMode::Broadcast, Durability::Durable)
+    }
+    /// The immutable group scope this spec joins, if it is a group spec.
+    pub fn group_scope(&self) -> Option<GroupScope> {
+        match &self.mode {
+            DeliveryMode::Group(name) => Some(GroupScope {
+                name: name.clone(),
+                filters: self.filters.clone(),
+                durability: self.durability,
+            }),
+            DeliveryMode::Broadcast => None,
+        }
+    }
+}
+
+/// Immutable group scope (A2/A11): name + identical filter set +
+/// durability. A join whose scope differs refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupScope {
+    pub name: String,
+    pub filters: Vec<String>,
+    pub durability: Durability,
+}
+
+/// Settlement target (A2/A9): the durable GROUP checkpoint for a
+/// group delivery, or the owning session/agent for a broadcast one.
+/// The acking member is evidence, never the target.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SettlementTarget {
+    Broadcast { owner: String },
+    Group { name: String },
+}
+
+impl SettlementTarget {
+    pub fn key(&self) -> String {
+        match self {
+            SettlementTarget::Broadcast { owner } => format!("broadcast:{owner}"),
+            SettlementTarget::Group { name } => format!("group:{name}"),
+        }
+    }
+    pub fn parse(key: &str) -> Result<Self> {
+        if let Some(o) = key.strip_prefix("broadcast:") {
+            if !o.is_empty() {
+                return Ok(SettlementTarget::Broadcast {
+                    owner: o.to_string(),
+                });
+            }
+        }
+        if let Some(n) = key.strip_prefix("group:") {
+            if !n.is_empty() {
+                return Ok(SettlementTarget::Group {
+                    name: n.to_string(),
+                });
+            }
+        }
+        Err(StoreError::AckRefused(format!(
+            "invalid settlement target {key:?} (expected broadcast:<owner> | group:<name>)"
+        )))
+    }
+}
+
+/// Logical delivery identity (A9): (settlement_target, source
+/// incarnation, event_id, assignment_generation?). Broadcast and
+/// group obligations on the same event are independent identities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryIdentity {
+    pub target: SettlementTarget,
+    pub source: BrainName,
+    pub incarnation: String,
+    pub event_id: String,
+    pub seq: i64,
+    pub generation: Option<u64>,
+}
+
+impl DeliveryIdentity {
+    pub fn for_event(
+        target: SettlementTarget,
+        ev: &SourcedEvent,
+        generation: Option<u64>,
+    ) -> Result<Self> {
+        let incarnation = ev.incarnation.clone().ok_or_else(|| {
+            StoreError::AckRefused(format!(
+                "event {} carries no source incarnation; delivery identity requires one (A3/A9)",
+                ev.event.event_id
+            ))
+        })?;
+        Ok(DeliveryIdentity {
+            target,
+            source: ev.source.clone(),
+            incarnation,
+            event_id: ev.event.event_id.clone(),
+            seq: ev.event.seq,
+            generation,
+        })
+    }
+}
+
+/// One live group assignment (A1/A10): exactly one assignee, a lease
+/// (`lease_until`, caller-supplied seconds), and a generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupAssignment {
+    pub identity: DeliveryIdentity,
+    pub assignee: String,
+    pub lease_until: i64,
+}
+
+/// Outcome of a group join. `starts_at_live_tail` is stated at
+/// subscribe for a (re)created ephemeral group (A11) so the lack of
+/// backlog replay is never a surprise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupJoin {
+    pub created: bool,
+    pub starts_at_live_tail: bool,
+    pub checkpoint: Cursor,
+}
+
+/// A settled group delivery: the new durable group checkpoint and
+/// the acking member recorded as evidence (not the target).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSettlement {
+    pub checkpoint: Cursor,
+    pub acked_by: String,
+    pub identity: DeliveryIdentity,
+    pub idempotent_replay: bool,
+}
+
+#[derive(Debug, Clone)]
+struct GroupMember {
+    lease_until: i64,
+}
+
+#[derive(Debug, Clone)]
+struct GroupState {
+    scope: GroupScope,
+    checkpoint: Cursor,
+    members: BTreeMap<String, GroupMember>,
+    outstanding: Option<GroupAssignment>,
+    next_generation: u64,
+    last_settled: Option<DeliveryIdentity>,
+}
+
+/// Store-level group registry (N1): assignment state + settlement
+/// rules. Behind `&mut self`, so simultaneous assignment attempts
+/// serialise and exactly one wins. Durable group checkpoint state
+/// round-trips via [`GroupRegistry::checkpoint`] / the caller's
+/// existing CAS checkpoint publish and `bus_pending_presented`
+/// receipt journal; recovery re-seeds members by re-join.
+#[derive(Debug, Default)]
+pub struct GroupRegistry {
+    groups: BTreeMap<String, GroupState>,
+}
+
+impl GroupRegistry {
+    pub fn new() -> Self {
+        GroupRegistry::default()
+    }
+
+    fn live_members(g: &GroupState, now: i64) -> Vec<String> {
+        g.members
+            .iter()
+            .filter(|(_, m)| m.lease_until > now)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Join `member` to the group named by `spec` (A2/A11).
+    /// `member_lease_until` is the member's live-lease horizon;
+    /// `live_tail` seeds a (re)created ephemeral group's checkpoint.
+    pub fn join(
+        &mut self,
+        member: &str,
+        spec: &SubscriptionSpec,
+        member_lease_until: i64,
+        live_tail: &Cursor,
+    ) -> Result<GroupJoin> {
+        let scope = spec.group_scope().ok_or_else(|| {
+            StoreError::AckRefused("join requires a group:<name> subscription spec".into())
+        })?;
+        if let Some(g) = self.groups.get_mut(&scope.name) {
+            if g.scope.filters != scope.filters || g.scope.durability != scope.durability {
+                return Err(StoreError::GroupScopeConflict {
+                    group: scope.name.clone(),
+                    detail: format!(
+                        "existing group has filters {:?} durability {}, join named {:?} {}",
+                        g.scope.filters,
+                        g.scope.durability.as_str(),
+                        scope.filters,
+                        scope.durability.as_str()
+                    ),
+                });
+            }
+            g.members.insert(
+                member.to_string(),
+                GroupMember {
+                    lease_until: member_lease_until,
+                },
+            );
+            return Ok(GroupJoin {
+                created: false,
+                starts_at_live_tail: false,
+                checkpoint: g.checkpoint.clone(),
+            });
+        }
+        let ephemeral = scope.durability == Durability::Ephemeral;
+        let checkpoint = if ephemeral {
+            live_tail.clone()
+        } else {
+            Cursor::new()
+        };
+        let mut members = BTreeMap::new();
+        members.insert(
+            member.to_string(),
+            GroupMember {
+                lease_until: member_lease_until,
+            },
+        );
+        self.groups.insert(
+            scope.name.clone(),
+            GroupState {
+                scope,
+                checkpoint: checkpoint.clone(),
+                members,
+                outstanding: None,
+                next_generation: 0,
+                last_settled: None,
+            },
+        );
+        Ok(GroupJoin {
+            created: true,
+            starts_at_live_tail: ephemeral,
+            checkpoint,
+        })
+    }
+
+    pub fn heartbeat(&mut self, group: &str, member: &str, lease_until: i64) -> Result<()> {
+        let g = self
+            .groups
+            .get_mut(group)
+            .ok_or_else(|| StoreError::AckRefused(format!("unknown group {group:?}")))?;
+        let m = g.members.get_mut(member).ok_or_else(|| {
+            StoreError::AckRefused(format!("{member} is not a member of {group:?}"))
+        })?;
+        m.lease_until = lease_until;
+        Ok(())
+    }
+
+    /// Disconnect a member. Returns `true` when an ephemeral group
+    /// dissolved (final member gone, A11); a later re-join recreates
+    /// it at the live tail. While >=1 member stays, an outstanding
+    /// assignment survives for recovery per A10 (its lease governs).
+    pub fn disconnect(&mut self, group: &str, member: &str) -> bool {
+        let dissolved = match self.groups.get_mut(group) {
+            Some(g) => {
+                g.members.remove(member);
+                g.scope.durability == Durability::Ephemeral && g.members.is_empty()
+            }
+            None => return false,
+        };
+        if dissolved {
+            self.groups.remove(group);
+        }
+        dissolved
+    }
+
+    /// Disconnect a member from every group; returns dissolved groups.
+    pub fn disconnect_everywhere(&mut self, member: &str) -> Vec<String> {
+        let names: Vec<String> = self.groups.keys().cloned().collect();
+        let mut out = Vec::new();
+        for n in names {
+            if self.disconnect(&n, member) {
+                out.push(n);
+            }
+        }
+        out
+    }
+
+    pub fn checkpoint(&self, group: &str) -> Option<Cursor> {
+        self.groups.get(group).map(|g| g.checkpoint.clone())
+    }
+
+    pub fn outstanding(&self, group: &str) -> Option<GroupAssignment> {
+        self.groups.get(group).and_then(|g| g.outstanding.clone())
+    }
+
+    pub fn live_member_ids(&self, group: &str, now: i64) -> Vec<String> {
+        self.groups
+            .get(group)
+            .map(|g| Self::live_members(g, now))
+            .unwrap_or_default()
+    }
+
+    /// Expire assignment leases at `now` (A10: expiry frees the
+    /// assignment, never the settlement/checkpoint). Returns the
+    /// freed assignments.
+    pub fn expire(&mut self, now: i64) -> Vec<GroupAssignment> {
+        let mut freed = Vec::new();
+        for g in self.groups.values_mut() {
+            if let Some(a) = &g.outstanding {
+                if a.lease_until <= now {
+                    freed.push(g.outstanding.take().expect("checked above"));
+                }
+            }
+        }
+        freed
+    }
+
+    /// Release the current assignment (assignee only, current
+    /// generation only); settlement is untouched.
+    pub fn release(&mut self, group: &str, member: &str, generation: u64) -> Result<()> {
+        let g = self
+            .groups
+            .get_mut(group)
+            .ok_or_else(|| StoreError::AckRefused(format!("unknown group {group:?}")))?;
+        match &g.outstanding {
+            Some(a) if a.assignee == member && a.identity.generation == Some(generation) => {
+                g.outstanding = None;
+                Ok(())
+            }
+            Some(a) => Err(StoreError::StaleGeneration {
+                group: group.to_string(),
+                expected: a.identity.generation,
+                found: Some(generation),
+            }),
+            None => Err(StoreError::AckRefused(format!(
+                "group {group:?} has no outstanding assignment to release"
+            ))),
+        }
+    }
+
+    /// Competing claim (A1/A10): `candidate` becomes the assignee
+    /// iff no live outstanding assignment exists for this
+    /// (group, canonical source, incarnation), the event is not
+    /// already settled, and `candidate` is the deterministic single
+    /// pick (lexicographically first live member). Exactly one of
+    /// any set of racing candidates wins; the rest get `Ok(None)`.
+    /// A live outstanding assignment for a DIFFERENT source or
+    /// incarnation does not block (the A10 key is per source).
+    pub fn claim_assignment(
+        &mut self,
+        group: &str,
+        ev: &SourcedEvent,
+        candidate: &str,
+        now: i64,
+        lease_until: i64,
+    ) -> Result<Option<GroupAssignment>> {
+        let g = self
+            .groups
+            .get_mut(group)
+            .ok_or_else(|| StoreError::AckRefused(format!("unknown group {group:?}")))?;
+        // An expired lease frees the assignment slot (not settlement).
+        if matches!(&g.outstanding, Some(a) if a.lease_until <= now) {
+            g.outstanding = None;
+        }
+        if g.checkpoint.position(&ev.source) >= ev.event.seq && ev.event.seq >= 1 {
+            return Ok(None); // already settled for the group
+        }
+        if let Some(a) = &g.outstanding {
+            if a.identity.source == ev.source
+                && a.identity.incarnation == ev.incarnation.clone().unwrap_or_default()
+            {
+                return Ok(None); // A10: one outstanding per (group, source, incarnation)
+            }
+            // Outstanding for another source/incarnation: A10 keys
+            // per source, but the frozen contiguous group checkpoint
+            // is one cursor; keep one global outstanding to avoid an
+            // out-of-order completion journal (plan A10 rationale).
+            return Ok(None);
+        }
+        let live = Self::live_members(g, now);
+        if live.first().map(String::as_str) != Some(candidate) {
+            return Ok(None); // not the single pick, or no live members
+        }
+        g.next_generation += 1;
+        let generation = g.next_generation;
+        let identity = DeliveryIdentity::for_event(
+            SettlementTarget::Group {
+                name: group.to_string(),
+            },
+            ev,
+            Some(generation),
+        )?;
+        let assignment = GroupAssignment {
+            identity,
+            assignee: candidate.to_string(),
+            lease_until,
+        };
+        g.outstanding = Some(assignment.clone());
+        Ok(Some(assignment))
+    }
+
+    /// Settle a group delivery by explicit ack (A2/A9/A10/A12).
+    /// The settlement target is the durable group checkpoint; the
+    /// acking member is recorded as evidence only. Generation must
+    /// be the CURRENT assignment generation; a stale generation
+    /// refuses loudly and settles nothing. Preview/delivery never
+    /// reach here, so they never ack.
+    pub fn settle_ack(
+        &mut self,
+        group: &str,
+        ev: &SourcedEvent,
+        identity: &DeliveryIdentity,
+        acked_by: &str,
+        now: i64,
+    ) -> Result<GroupSettlement> {
+        let g = self
+            .groups
+            .get_mut(group)
+            .ok_or_else(|| StoreError::AckRefused(format!("unknown group {group:?}")))?;
+        if !g.members.contains_key(acked_by) {
+            return Err(StoreError::AckRefused(format!(
+                "{acked_by} is not a member of group {group:?}"
+            )));
+        }
+        let _ = now;
+        // Idempotent replay of the just-settled delivery (the
+        // crash-retry / second-member ack): same identity already
+        // settled, checkpoint already past it.
+        if g.last_settled.as_ref() == Some(identity)
+            && g.checkpoint.position(&ev.source) >= ev.event.seq
+        {
+            return Ok(GroupSettlement {
+                checkpoint: g.checkpoint.clone(),
+                acked_by: acked_by.to_string(),
+                identity: identity.clone(),
+                idempotent_replay: true,
+            });
+        }
+        let current = g
+            .outstanding
+            .clone()
+            .ok_or_else(|| StoreError::StaleGeneration {
+                group: group.to_string(),
+                expected: None,
+                found: identity.generation,
+            })?;
+        if identity.generation.is_none()
+            || current.identity.generation != identity.generation
+            || current.identity.event_id != identity.event_id
+            || current.identity.source != identity.source
+            || current.identity.incarnation != identity.incarnation
+        {
+            return Err(StoreError::StaleGeneration {
+                group: group.to_string(),
+                expected: current.identity.generation,
+                found: identity.generation,
+            });
+        }
+        // The existing contiguous cursor rule decides advancement;
+        // a gap refuses whole and the assignment stays outstanding.
+        let next = g.checkpoint.advance(std::slice::from_ref(ev))?;
+        g.checkpoint = next.clone();
+        g.outstanding = None;
+        g.last_settled = Some(identity.clone());
+        Ok(GroupSettlement {
+            checkpoint: next,
+            acked_by: acked_by.to_string(),
+            identity: identity.clone(),
+            idempotent_replay: false,
+        })
+    }
+}
+
+/// A journaled group settlement whose receipt was recorded but
+/// whose group-checkpoint publish may not have landed (crash
+/// between receipt and checkpoint). Recovery republishes the
+/// journaled checkpoint once; it never retracts the receipt and
+/// never double-advances (the checkpoint CAS is position-checked
+/// by the caller's existing publish path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingGroupSettlement {
+    pub identity: DeliveryIdentity,
+    pub acked_by: String,
+    pub next_checkpoint: Cursor,
+    pub receipt_recorded: bool,
+    pub checkpoint_published: bool,
+}
+
+/// Recovery decision for a [`PendingGroupSettlement`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupRecovery {
+    /// Receipt stands; publish this checkpoint to complete settlement.
+    RepublishCheckpoint(Cursor),
+    /// Already published (or superseded past it); drop the journal.
+    AlreadySettled,
+}
+
+pub fn recover_group_settlement(
+    pending: &PendingGroupSettlement,
+    current: &Cursor,
+) -> GroupRecovery {
+    if pending.checkpoint_published {
+        return GroupRecovery::AlreadySettled;
+    }
+    // Published iff every journaled position is already spent.
+    let spent = pending
+        .next_checkpoint
+        .positions()
+        .iter()
+        .all(|(s, seq)| current.position(s) >= *seq);
+    if spent {
+        GroupRecovery::AlreadySettled
+    } else {
+        GroupRecovery::RepublishCheckpoint(pending.next_checkpoint.clone())
+    }
+}
+
+/// Target-aware ack resolution (A9/A12). With an explicit target,
+/// the ack must name that target (and, for generation-carrying
+/// deliveries, the generation rides on the candidate identity and
+/// is validated at settlement). Without one (legacy event_ids-only),
+/// the ack is valid ONLY when exactly one live target can own it
+/// and that delivery is not generation-sensitive.
+pub fn resolve_ack_target(
+    candidates: &[DeliveryIdentity],
+    requested: Option<&SettlementTarget>,
+) -> Result<DeliveryIdentity> {
+    match requested {
+        Some(target) => {
+            let hits: Vec<&DeliveryIdentity> =
+                candidates.iter().filter(|c| &c.target == target).collect();
+            match hits.as_slice() {
+                [one] => Ok((*one).clone()),
+                [] => Err(StoreError::AckRefused(format!(
+                    "no live delivery for target {}",
+                    target.key()
+                ))),
+                _ => Err(StoreError::AmbiguousAck(format!(
+                    "{} live deliveries match target {}",
+                    hits.len(),
+                    target.key()
+                ))),
+            }
+        }
+        None => {
+            // Legacy inference (A9/A12): valid ONLY for a single
+            // live target that is not generation-sensitive. More
+            // than one live target — even when one of them is a
+            // generation delivery legacy could never settle — is
+            // ambiguous, because the caller's intent cannot be
+            // inferred; name the target instead.
+            match candidates {
+                [] => Err(StoreError::EventNotFound(
+                    "no live delivery for legacy ack".into(),
+                )),
+                [one] if one.generation.is_none() => Ok(one.clone()),
+                [_] => Err(StoreError::AckRefused(
+                    "generation-sensitive deliveries are excluded from legacy ack \
+                     inference (A12); use a target-aware ack naming the current generation"
+                        .into(),
+                )),
+                _ => Err(StoreError::AmbiguousAck(format!(
+                    "legacy ack could match {} live targets; name the settlement target",
+                    candidates.len()
+                ))),
+            }
+        }
+    }
+}
+
+/// Retention eligibility (A7): reuse the frozen live window
+/// ([`BusCaps::live_max_events`] / [`BusCaps::live_days`], 90d/100k)
+/// only — no second caps. An event is held while any matching
+/// durable subscription/group checkpoint has not passed it.
+pub fn durable_checkpoint_holds(cursor: &Cursor, source: &BrainName, seq: i64) -> bool {
+    seq >= 1 && cursor.position(source) < seq
+}
+
+/// Oldest seq still inside the count half of the frozen live
+/// window for a source at `head_seq`.
+pub fn live_window_floor_seq(head_seq: i64, caps: &BusCaps) -> i64 {
+    if head_seq <= 0 {
+        return 0;
+    }
+    let keep = caps.live_max_events.max(1) as i64;
+    (head_seq - keep + 1).max(1)
+}
+
+/// Loud overrun notice (A7): a durable checkpoint still needs an
+/// event the frozen live window can no longer hold. The caller
+/// emits this as a notification event to the affected owner; it is
+/// never silent and never substitutes archive-follow for live
+/// delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionOverrun {
+    pub target: SettlementTarget,
+    pub source: BrainName,
+    pub needed_seq: i64,
+    pub window_floor_seq: i64,
+}
+
+pub fn retention_overrun(
+    target: &SettlementTarget,
+    cursor: &Cursor,
+    source: &BrainName,
+    head_seq: i64,
+    caps: &BusCaps,
+) -> Option<RetentionOverrun> {
+    let needed = cursor.position(source) + 1;
+    let floor = live_window_floor_seq(head_seq, caps);
+    if needed >= 1 && needed < floor {
+        Some(RetentionOverrun {
+            target: target.clone(),
+            source: source.clone(),
+            needed_seq: needed,
+            window_floor_seq: floor,
+        })
+    } else {
+        None
+    }
+}
+
 /// A whole ack batch that passed [`Cursor::validate_ack`]: the
 /// advanced cursor, the base cursor it was computed from, the bound
 /// session/agent whose evidence validated it, and the exact
@@ -4381,6 +5095,276 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.0);
         }
+    }
+
+    // ── N1 tests (plan §5/§9/§10 TDD list) ─────────────────────────
+    fn n1_source() -> BrainName {
+        BrainName::parse("alice/host1/space").unwrap()
+    }
+    fn n1_ev(seq: i64, id: &str) -> SourcedEvent {
+        SourcedEvent {
+            source: n1_source(),
+            event: Event {
+                seq,
+                event_id: id.to_string(),
+                source_event_id: None,
+                class: EventClass::Chat,
+                agent_id: None,
+                recipient_agent_id: None,
+                item_id: None,
+                reply_to: None,
+                body: "x".into(),
+                tags: vec![],
+                created_at: "2026-12-12T00:00:00Z".into(),
+                archived_at: None,
+            },
+            incarnation: Some("inc1".into()),
+        }
+    }
+    fn n1_spec(name: &str, filters: &[&str], durability: Durability) -> SubscriptionSpec {
+        SubscriptionSpec::new(
+            filters.iter().map(|s| s.to_string()).collect(),
+            DeliveryMode::Group(name.into()),
+            durability,
+        )
+        .unwrap()
+    }
+    fn n1_registry() -> GroupRegistry {
+        let mut r = GroupRegistry::new();
+        let spec = n1_spec("g", &["space"], Durability::Durable);
+        r.join("alice", &spec, 1000, &Cursor::new()).unwrap();
+        r.join("bob", &spec, 1000, &Cursor::new()).unwrap();
+        r
+    }
+
+    #[test]
+    fn n1_two_member_assignment_race_exactly_one_assignee() {
+        let mut r = n1_registry();
+        let ev = n1_ev(1, E1);
+        let a = r.claim_assignment("g", &ev, "alice", 0, 100).unwrap();
+        let b = r.claim_assignment("g", &ev, "bob", 0, 100).unwrap();
+        assert!(
+            a.is_some() && b.is_none(),
+            "exactly one assignee: {a:?} {b:?}"
+        );
+        assert_eq!(a.unwrap().assignee, "alice");
+        // Delivery/assignment alone never acks (frozen invariant 1).
+        assert_eq!(r.checkpoint("g").unwrap().position(&n1_source()), 0);
+    }
+
+    #[test]
+    fn n1_stale_generation_ack_refuses_loudly() {
+        let mut r = n1_registry();
+        let ev = n1_ev(1, E1);
+        let a = r
+            .claim_assignment("g", &ev, "alice", 0, 100)
+            .unwrap()
+            .unwrap();
+        let mut stale = a.identity.clone();
+        stale.generation = Some(999);
+        let err = r.settle_ack("g", &ev, &stale, "alice", 0).unwrap_err();
+        assert!(matches!(err, StoreError::StaleGeneration { .. }), "{err}");
+        assert_eq!(r.checkpoint("g").unwrap().position(&n1_source()), 0);
+        // Current generation settles; second ack is idempotent replay.
+        let s = r.settle_ack("g", &ev, &a.identity, "bob", 0).unwrap();
+        assert!(!s.idempotent_replay);
+        assert_eq!(s.acked_by, "bob"); // acker is evidence, target is the group
+        assert_eq!(s.checkpoint.position(&n1_source()), 1);
+        let s2 = r.settle_ack("g", &ev, &a.identity, "alice", 0).unwrap();
+        assert!(s2.idempotent_replay);
+    }
+
+    #[test]
+    fn n1_mixed_filter_and_durability_group_join_refuses() {
+        let mut r = n1_registry();
+        let mixed = n1_spec("g", &["other"], Durability::Durable);
+        assert!(matches!(
+            r.join("carol", &mixed, 1000, &Cursor::new()).unwrap_err(),
+            StoreError::GroupScopeConflict { .. }
+        ));
+        let eph = n1_spec("g", &["space"], Durability::Ephemeral);
+        assert!(matches!(
+            r.join("carol", &eph, 1000, &Cursor::new()).unwrap_err(),
+            StoreError::GroupScopeConflict { .. }
+        ));
+    }
+
+    #[test]
+    fn n1_broadcast_group_overlap_settles_independently_both_orders() {
+        for group_first in [true, false] {
+            let mut r = n1_registry();
+            let ev = n1_ev(1, E1);
+            let mut broadcast_cursor = Cursor::new();
+            let b_id = DeliveryIdentity::for_event(
+                SettlementTarget::Broadcast {
+                    owner: "alice".into(),
+                },
+                &ev,
+                None,
+            )
+            .unwrap();
+            let a = r
+                .claim_assignment("g", &ev, "alice", 0, 100)
+                .unwrap()
+                .unwrap();
+            assert_ne!(b_id, a.identity);
+            // Legacy ack over both live targets is ambiguous (A9).
+            assert!(matches!(
+                resolve_ack_target(&[b_id.clone(), a.identity.clone()], None).unwrap_err(),
+                StoreError::AmbiguousAck(_)
+            ));
+            if group_first {
+                r.settle_ack("g", &ev, &a.identity, "alice", 0).unwrap();
+                assert_eq!(broadcast_cursor.position(&n1_source()), 0);
+                broadcast_cursor = broadcast_cursor.advance(std::slice::from_ref(&ev)).unwrap();
+            } else {
+                broadcast_cursor = broadcast_cursor.advance(std::slice::from_ref(&ev)).unwrap();
+                assert_eq!(r.checkpoint("g").unwrap().position(&n1_source()), 0);
+                r.settle_ack("g", &ev, &a.identity, "alice", 0).unwrap();
+            }
+            assert_eq!(broadcast_cursor.position(&n1_source()), 1);
+            assert_eq!(r.checkpoint("g").unwrap().position(&n1_source()), 1);
+        }
+    }
+
+    #[test]
+    fn n1_reassignment_and_stalled_first_member_blocks_next() {
+        let mut r = n1_registry();
+        let (e1, e2) = (n1_ev(1, E1), n1_ev(2, E2));
+        let a1 = r
+            .claim_assignment("g", &e1, "alice", 0, 10)
+            .unwrap()
+            .unwrap();
+        // Consecutive event cannot assign while the first stalls (A10).
+        assert!(r
+            .claim_assignment("g", &e2, "alice", 0, 10)
+            .unwrap()
+            .is_none());
+        assert!(r
+            .claim_assignment("g", &e2, "bob", 0, 10)
+            .unwrap()
+            .is_none());
+        // Lease expiry frees assignment, not settlement.
+        assert_eq!(r.expire(10).len(), 1);
+        assert_eq!(r.checkpoint("g").unwrap().position(&n1_source()), 0);
+        // Reassignment can go to the previous holder, new generation.
+        let a2 = r
+            .claim_assignment("g", &e1, "alice", 10, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a2.assignee, "alice");
+        assert!(a2.identity.generation > a1.identity.generation);
+        r.settle_ack("g", &e1, &a2.identity, "alice", 10).unwrap();
+        assert!(r
+            .claim_assignment("g", &e2, "alice", 10, 100)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn n1_crash_between_receipt_and_checkpoint_recovers() {
+        let mut r = n1_registry();
+        let ev = n1_ev(1, E1);
+        let a = r
+            .claim_assignment("g", &ev, "alice", 0, 100)
+            .unwrap()
+            .unwrap();
+        let settled = r.settle_ack("g", &ev, &a.identity, "alice", 0).unwrap();
+        // Receipt recorded, checkpoint publish crashed before landing:
+        // durable checkpoint still at 0, journal carries the next one.
+        let pending = PendingGroupSettlement {
+            identity: a.identity.clone(),
+            acked_by: "alice".into(),
+            next_checkpoint: settled.checkpoint.clone(),
+            receipt_recorded: true,
+            checkpoint_published: false,
+        };
+        match recover_group_settlement(&pending, &Cursor::new()) {
+            GroupRecovery::RepublishCheckpoint(c) => {
+                assert_eq!(c.position(&n1_source()), 1)
+            }
+            other => panic!("expected republish, got {other:?}"),
+        }
+        // Once published, recovery is a no-op (never double-advances).
+        assert_eq!(
+            recover_group_settlement(&pending, &settled.checkpoint),
+            GroupRecovery::AlreadySettled
+        );
+    }
+
+    #[test]
+    fn n1_ephemeral_dissolves_and_recreates_at_live_tail() {
+        let mut pos = BTreeMap::new();
+        pos.insert(n1_source(), 5);
+        let tail = Cursor::from_positions(pos).unwrap();
+        let spec = n1_spec("e", &["space"], Durability::Ephemeral);
+        let mut r = GroupRegistry::new();
+        let j = r.join("alice", &spec, 1000, &tail).unwrap();
+        assert!(j.created && j.starts_at_live_tail);
+        assert_eq!(j.checkpoint.position(&n1_source()), 5);
+        assert!(r.disconnect("e", "alice"), "final disconnect dissolves");
+        assert!(r.checkpoint("e").is_none());
+        let mut pos9 = BTreeMap::new();
+        pos9.insert(n1_source(), 9);
+        let tail9 = Cursor::from_positions(pos9).unwrap();
+        let j2 = r.join("bob", &spec, 1000, &tail9).unwrap();
+        assert!(j2.created && j2.starts_at_live_tail);
+        assert_eq!(j2.checkpoint.position(&n1_source()), 9);
+    }
+
+    #[test]
+    fn n1_legacy_ack_compat_and_generation_exclusion() {
+        let ev = n1_ev(1, E1);
+        let b = DeliveryIdentity::for_event(
+            SettlementTarget::Broadcast {
+                owner: "sess1".into(),
+            },
+            &ev,
+            None,
+        )
+        .unwrap();
+        // Ordinary single-target session: legacy ack still valid.
+        assert_eq!(resolve_ack_target(&[b], None).unwrap().event_id, E1);
+        // Generation-sensitive delivery: legacy inference refused (A12).
+        let mut r = n1_registry();
+        let a = r
+            .claim_assignment("g", &ev, "alice", 0, 100)
+            .unwrap()
+            .unwrap();
+        let err = resolve_ack_target(std::slice::from_ref(&a.identity), None).unwrap_err();
+        assert!(err.to_string().contains("target-aware"), "{err}");
+        // Target-aware resolution finds it by its group target.
+        let got = resolve_ack_target(
+            std::slice::from_ref(&a.identity),
+            Some(&SettlementTarget::Group { name: "g".into() }),
+        )
+        .unwrap();
+        assert_eq!(got.generation, a.identity.generation);
+    }
+
+    #[test]
+    fn n1_retention_reuses_frozen_window_and_overrun_is_loud() {
+        let caps = BusCaps::default();
+        assert_eq!((caps.live_days, caps.live_max_events), (90, 100_000));
+        let r = n1_registry();
+        let cp = r.checkpoint("g").unwrap();
+        assert!(durable_checkpoint_holds(&cp, &n1_source(), 1));
+        let over = retention_overrun(
+            &SettlementTarget::Group { name: "g".into() },
+            &cp,
+            &n1_source(),
+            200_000,
+            &caps,
+        );
+        assert_eq!(over.unwrap().needed_seq, 1);
+        assert!(retention_overrun(
+            &SettlementTarget::Group { name: "g".into() },
+            &cp,
+            &n1_source(),
+            10,
+            &caps,
+        )
+        .is_none());
     }
 
     // A genuine braind home: its catalog carries the catalog

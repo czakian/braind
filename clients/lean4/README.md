@@ -39,7 +39,7 @@ The index is a discovery aid. Pretty-printed types can hide definitions. Selecte
 
 On an existing installation attach `lean4` and run `think` with that brain. Try “shared datum error despite an exact inverse” or “mutable borrow backward function”. Follow evidence from the answer into a source chunk. The [guides](research/) pair checked primary-source links with concise summaries.
 
-For a new Braind host, seed the eight source and summary pairs once with the existing corpus importer.
+For a new Braind host, seed the 19 source and summary pairs once with the existing corpus importer.
 
 ```sh
 braind corpus import clients/lean4/research --brain lean4 --create \
@@ -58,5 +58,22 @@ Normal import skips matching titles. Review changes before using the importer's 
 | [Manufacturing](research/manufacturing.md) | Dimensional contracts, process traces and metrology |
 | [Mechanics](research/mechanics.md) | Solver certificates, loads and thermal modeling |
 | [Electrical](research/electrical.md) | Connectivity, budgets, transitions and circuit models |
+| [Mathematics](research/mathematics.md) | Entropy reductions, analytic hypotheses and countable approximations |
+| [AI proof search](research/proof-search.md) | Premise retrieval, proof sketches, benchmark and specification audits |
+| [Algorithm verification](research/algorithms.md) | Loop invariants, total correctness, refinement and cost |
+| [Pathfinding](research/pathfinding.md) | Dijkstra, A*, optimality certificates and unreachable targets |
+| [Robot planning](research/robot-planning.md) | Feedback funnels, temporal tasks and resource-dependent decisions |
+| [Optimization](research/optimization.md) | Convex reductions, duality, infeasibility and solver certificates |
+| [Concurrency](research/concurrency.md) | Replicated data, merge semantics, linearizability and invariants |
+| [Digital logic](research/digital-logic.md) | Bit-vector arithmetic, circuit certificates and trace equivalence |
+| [Probability](research/probability.md) | Concentration, adaptive sampling, sequential tests and stopping |
+| [Physical units](research/units.md) | Dimensional analysis, conversion factors and scale invariance |
+| [Rust and graph proofs](research/transfer.md) | Combine an extracted resource check with a certified route |
+
+## Borrow a method from another discipline
+
+Search once for the application and again for the mathematical obligation. For example, a service sequence that minimizes effort can borrow a shortest-path certificate. A completion deadline needs the opposite local inequality on precedence constraints. Two repair histories that reach the same step may leave different resources available. The [replayable Rust and Lean study](transfer/README.md) works through these distinctions and includes a negative test.
+
+The December 2026 expansion draws on published papers, dated preprints and public formalizations. Each guide identifies which results were reported, which artifacts were inspected and what remains to prove before applying the method elsewhere. The notes are a curated reading guide. Follow the linked paper and exact declaration when a result matters to a design decision.
 
 To disconnect Beam use `codex mcp remove lean4`, `agy mcp remove lean4`, `claude mcp remove lean4 -s user` and `muse mcp remove lean4 --user`. The shared toolchains, guides, skills and knowledge partition are independently reusable. Check other project dependencies before retiring them.

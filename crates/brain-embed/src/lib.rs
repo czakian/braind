@@ -125,6 +125,72 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+/// M8 optimised MaxSim: same interface and scoring as [`NaiveMaxSim`]
+/// (which stays the test oracle and the `BRAIND_MAXSIM=naive` rollback),
+/// with a 4-lane blocked dot product so the compiler can vectorise the
+/// inner loop. Scores may differ from the naive kernel only by float
+/// summation order (parity-tested within tolerance, incl. empty and
+/// single-token docs and non-finite entries).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BlockedMaxSim;
+
+fn dot_blocked(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut lanes = [0.0f32; 4];
+    let (chunks_a, rem_a) = a.as_chunks::<4>();
+    let (chunks_b, rem_b) = b.as_chunks::<4>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b) {
+        for lane in 0..4 {
+            lanes[lane] += ca[lane] * cb[lane];
+        }
+    }
+    let mut sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    for (x, y) in rem_a.iter().zip(rem_b) {
+        sum += x * y;
+    }
+    sum
+}
+
+impl Reranker for BlockedMaxSim {
+    fn maxsim(&self, query: &TokenMatrix, candidates: &[&TokenMatrix]) -> Vec<f32> {
+        candidates
+            .iter()
+            .map(|doc| {
+                (0..query.tokens())
+                    .map(|qi| {
+                        let q = query.row(qi);
+                        (0..doc.tokens())
+                            .map(|di| dot_blocked(q, doc.row(di)))
+                            .fold(0.0f32, f32::max)
+                    })
+                    .sum()
+            })
+            .collect()
+    }
+}
+
+/// Which MaxSim kernel the search path uses (M8, §3.5 rollback):
+/// `BRAIND_MAXSIM=naive` selects the reference kernel for one release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MaxSimMode {
+    #[default]
+    Blocked,
+    Naive,
+}
+
+impl MaxSimMode {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("naive") | Some("reference") | Some("0") | Some("off") => Self::Naive,
+            _ => Self::Blocked,
+        }
+    }
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var("BRAIND_MAXSIM").ok().as_deref())
+    }
+}
+
 /// In-place L2 normalization, zero-guarded — one definition so the guard
 /// policy (leave a ~zero vector untouched rather than divide by ~0) is
 /// decided once for every embedder.
@@ -137,11 +203,94 @@ pub(crate) fn normalize(v: &mut [f32]) {
     }
 }
 
-/// The embedded text for a chunk: title + chunk body. Every write path
-/// (learn, corpus import, evals) composes doc text through this one
-/// definition — a divergence would silently mismatch stored vectors.
-pub fn embed_text(title: &str, chunk_text: &str) -> String {
+/// Embedded-text format versions (M4): v1 is `"{title} {chunk_text}"`;
+/// v2 adds the chunk's heading breadcrumb. Stamped in the partition
+/// manifest beside the model pin (`Partition::embed_text_format`); a
+/// brain whose stamp differs from the running format is refused at
+/// open, never silently searched, until `braind reembed` rebuilds it.
+pub const EMBED_TEXT_FORMAT_LEGACY: i32 = 1;
+pub const EMBED_TEXT_FORMAT: i32 = 2;
+
+/// Which embed-text composition the write paths use (M4 A/B + rollback
+/// flag). Per plan §3.5/§4 the unaccepted v2 format is opt-in only:
+/// `BRAIND_EMBED_BREADCRUMB=on|breadcrumb|1|true` selects it; the
+/// default (and `off|legacy|0|false`) is the v1 text until the candle
+/// A/B meets the pre-registered acceptance, when the default flips in
+/// a separate commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EmbedTextMode {
+    Breadcrumb,
+    #[default]
+    Legacy,
+}
+
+impl EmbedTextMode {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("on") | Some("breadcrumb") | Some("1") | Some("true") => Self::Breadcrumb,
+            _ => Self::Legacy,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var("BRAIND_EMBED_BREADCRUMB").ok().as_deref())
+    }
+
+    pub fn format(self) -> i32 {
+        match self {
+            Self::Breadcrumb => EMBED_TEXT_FORMAT,
+            Self::Legacy => EMBED_TEXT_FORMAT_LEGACY,
+        }
+    }
+}
+
+/// The embed-text mode this process writes under.
+pub fn embed_text_mode() -> EmbedTextMode {
+    EmbedTextMode::from_env()
+}
+
+/// The embed-text format this process writes (and requires at open).
+pub fn current_embed_text_format() -> i32 {
+    embed_text_mode().format()
+}
+
+/// The embedded text for a chunk (M4 format v2): title + heading
+/// breadcrumb + chunk body. Every write path (learn, corpus import,
+/// learn/corpus import via `embed_chunks`, and evals) composes doc text through
+/// this one definition — a divergence would silently mismatch stored
+/// vectors. An empty breadcrumb composes exactly the v1 text, so a
+/// record with no headings embeds exactly as before.
+pub fn embed_text(title: &str, breadcrumb: &str, chunk_text: &str) -> String {
+    let breadcrumb = breadcrumb.trim();
+    if breadcrumb.is_empty() {
+        embed_text_legacy(title, chunk_text)
+    } else {
+        format!("{title} {breadcrumb} {chunk_text}")
+    }
+}
+
+/// Format v1 composition, kept for the A/B arm and rollback re-embeds.
+pub fn embed_text_legacy(title: &str, chunk_text: &str) -> String {
     format!("{title} {chunk_text}")
+}
+
+/// Compose under an explicit stored format (re-embed / A/B arms).
+pub fn embed_text_for_format(
+    format: i32,
+    title: &str,
+    breadcrumb: &str,
+    chunk_text: &str,
+) -> String {
+    if format <= EMBED_TEXT_FORMAT_LEGACY {
+        embed_text_legacy(title, chunk_text)
+    } else {
+        embed_text(title, breadcrumb, chunk_text)
+    }
+}
+
+/// Compose under this process's mode (the daemon/eval write paths).
+pub fn embed_text_current(title: &str, breadcrumb: &str, chunk_text: &str) -> String {
+    embed_text_for_format(current_embed_text_format(), title, breadcrumb, chunk_text)
 }
 
 #[cfg(test)]
@@ -183,6 +332,128 @@ mod tests {
         };
         let scores = NaiveMaxSim.maxsim(&query, &[&empty]);
         assert_eq!(scores, vec![0.0]);
+    }
+
+    // M4: breadcrumb composition — empty breadcrumb is byte-identical
+    // to v1 (headingless records embed exactly as before); a deep
+    // breadcrumb with `›` separators is carried verbatim between the
+    // title and the chunk text; legacy/format dispatch never mixes.
+    #[test]
+    fn embed_text_includes_breadcrumb_unless_empty() {
+        assert_eq!(embed_text("T", "", "body"), "T body");
+        assert_eq!(
+            embed_text("T", "   ", "body"),
+            embed_text_legacy("T", "body")
+        );
+        assert_eq!(
+            embed_text(
+                "Paper",
+                "Paper › 4 Evaluation › 4.2 Long-context",
+                "finding"
+            ),
+            "Paper Paper › 4 Evaluation › 4.2 Long-context finding"
+        );
+        assert_eq!(embed_text("", "", "body"), " body");
+        assert_eq!(
+            embed_text_for_format(EMBED_TEXT_FORMAT_LEGACY, "T", "A › B", "body"),
+            "T body"
+        );
+        assert_eq!(
+            embed_text_for_format(EMBED_TEXT_FORMAT, "T", "A › B", "body"),
+            "T A › B body"
+        );
+        assert_eq!(EmbedTextMode::Breadcrumb.format(), EMBED_TEXT_FORMAT);
+        assert_eq!(EmbedTextMode::Legacy.format(), EMBED_TEXT_FORMAT_LEGACY);
+        // §3.5: v2 is opt-in until candle acceptance; default is legacy.
+        assert_eq!(EmbedTextMode::default(), EmbedTextMode::Legacy);
+        assert_eq!(EmbedTextMode::parse(None), EmbedTextMode::Legacy);
+        assert_eq!(EmbedTextMode::parse(Some("off")), EmbedTextMode::Legacy);
+        assert_eq!(EmbedTextMode::parse(Some("on")), EmbedTextMode::Breadcrumb);
+        assert_eq!(
+            EmbedTextMode::parse(Some("breadcrumb")),
+            EmbedTextMode::Breadcrumb
+        );
+        assert_ne!(
+            embed_text("T", "A › B", "body"),
+            embed_text("T", "", "body")
+        );
+    }
+
+    // M8 oracle parity: BlockedMaxSim vs NaiveMaxSim on deterministic
+    // pseudo-random matrices, incl. empty, single-token, and non-finite
+    // docs (naive folds NaN dots to 0 via f32::max; +inf propagates).
+    #[test]
+    fn blocked_maxsim_matches_naive_oracle() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> f32 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((self.0 >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+            }
+        }
+        let mut rng = Rng(0xA8);
+        let mat = |rng: &mut Rng, tokens: usize, dim: usize| TokenMatrix {
+            dim,
+            data: (0..tokens * dim).map(|_| rng.next()).collect(),
+        };
+        // Parity also at dims that are not multiples of 4 (the
+        // blocked kernel's remainder path), incl. real ColBERT dim 96.
+        for dim in [1usize, 3, 5, 7, 13, 96] {
+            let mut r2 = Rng(0xB0 + dim as u64);
+            let qd = mat(&mut r2, 4, dim);
+            let dd: Vec<TokenMatrix> = (0..5).map(|i| mat(&mut r2, i + 1, dim)).collect();
+            let refs: Vec<&TokenMatrix> = dd.iter().collect();
+            let a = NaiveMaxSim.maxsim(&qd, &refs);
+            let b = BlockedMaxSim.maxsim(&qd, &refs);
+            for (x, y) in a.iter().zip(&b) {
+                assert!(
+                    (x - y).abs() <= 1e-4 * (1.0 + x.abs()),
+                    "dim {dim}: {x} vs {y}"
+                );
+            }
+        }
+        let query = mat(&mut rng, 7, 16);
+        let docs: Vec<TokenMatrix> = (0..9).map(|i| mat(&mut rng, i * 3, 16)).collect();
+        let refs: Vec<&TokenMatrix> = docs.iter().collect();
+        let naive = NaiveMaxSim.maxsim(&query, &refs);
+        let blocked = BlockedMaxSim.maxsim(&query, &refs);
+        assert_eq!(naive.len(), blocked.len());
+        for (a, b) in naive.iter().zip(&blocked) {
+            assert!(
+                (a - b).abs() <= 1e-4 * (1.0 + a.abs()),
+                "naive {a} blocked {b}"
+            );
+        }
+        // Empty and single-token docs score identically (exactly).
+        let empty = TokenMatrix {
+            dim: 16,
+            data: vec![],
+        };
+        let single = mat(&mut Rng(7), 1, 16);
+        assert_eq!(
+            NaiveMaxSim.maxsim(&query, &[&empty, &single]),
+            BlockedMaxSim.maxsim(&query, &[&empty, &single])
+        );
+        // Non-finite entries: NaN dot folds to 0 in both kernels; a doc
+        // of pure NaN scores 0, a +inf-aligned doc scores +inf in both.
+        let nan_doc = TokenMatrix {
+            dim: 2,
+            data: vec![f32::NAN, f32::NAN],
+        };
+        let inf_doc = TokenMatrix {
+            dim: 2,
+            data: vec![f32::INFINITY, 0.0],
+        };
+        let q2 = tm(&[&[1.0, 0.0]]);
+        assert_eq!(BlockedMaxSim.maxsim(&q2, &[&nan_doc]), vec![0.0]);
+        assert_eq!(NaiveMaxSim.maxsim(&q2, &[&nan_doc]), vec![0.0]);
+        assert!(BlockedMaxSim.maxsim(&q2, &[&inf_doc])[0].is_infinite());
+        assert!(NaiveMaxSim.maxsim(&q2, &[&inf_doc])[0].is_infinite());
+        assert_eq!(MaxSimMode::parse(Some("naive")), MaxSimMode::Naive);
+        assert_eq!(MaxSimMode::parse(None), MaxSimMode::Blocked);
     }
 
     #[test]

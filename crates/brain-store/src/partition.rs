@@ -2115,6 +2115,26 @@ impl Partition {
         self.manifest_set("knowledge_format", &v.to_string())
     }
 
+    /// The embed-text format the stored vectors were composed under
+    /// (M4: `brain_embed::EMBED_TEXT_FORMAT`); `None` on a pre-M4
+    /// partition, whose vectors are by definition the legacy format.
+    pub fn embed_text_format(&self) -> Result<Option<i32>> {
+        self.manifest_get("embed_text_format")?
+            .filter(|v| !v.is_empty())
+            .map(|v| v.parse())
+            .transpose()
+            .map_err(|e| self.invalid(format!("embed_text_format: {e}")))
+    }
+
+    pub fn set_embed_text_format(&self, v: i32) -> Result<()> {
+        self.manifest_set("embed_text_format", &v.to_string())
+    }
+
+    /// Erase the stamp, recreating the pre-M4 on-disk shape (tests).
+    pub fn clear_embed_text_format(&self) -> Result<()> {
+        self.manifest_set("embed_text_format", "")
+    }
+
     /// The derivation the shadow / link / topic indexes were last rebuilt
     /// under ([`crate::knowledge::INDEX_FORMAT`]); stamped by
     /// [`Partition::rebuild_indexes`] and at create.

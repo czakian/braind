@@ -32,7 +32,7 @@ pub enum FieldKind {
     String,
     Number,
     Boolean,
-    /// Free text: never indexed for equality, projectable, `contains`.
+    /// Free text: `contains` only, never equality-indexed.
     Text,
 }
 
@@ -45,7 +45,8 @@ pub struct FieldSpec {
     pub required: bool,
     #[serde(default)]
     pub indexed: bool,
-    /// Concatenated into the document's row projection (§6).
+    // Concatenated into the document's row projection (§6).
+    /// Include in the think-search projection.
     #[serde(default)]
     pub project: bool,
 }
@@ -181,8 +182,9 @@ pub struct CollectionInfo {
     pub count: usize,
 }
 
-/// Closed filter vocabulary for `list` — every op maps to one SQL shape
-/// over `json_extract`.
+// Closed filter vocabulary for `list` — every op maps to one SQL
+// shape over `json_extract`.
+/// Filter op: eq|ne|lt|lte|gt|gte|contains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FilterOp {
@@ -266,21 +268,21 @@ fn default_collection() -> String {
     ITEMS.to_string()
 }
 
-/// An exact row selection (DESIGN-v1 §8.3, `think {where}`): the ledger or
-/// one declared collection, filtered with the closed op vocabulary. With a
-/// text query it narrows the rows the text ranks; alone it is an exact
-/// query in envelope clothing, newest first.
+// An exact row selection (DESIGN-v1 §8.3, `think {where}`): the ledger
+// or one declared collection, filtered with the closed op vocabulary.
+// With a text query it narrows the rows the text ranks; alone it is an
+// exact query in envelope clothing, newest first.
+/// Row selection over the ledger or a collection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RowQuery {
-    /// `items` (the ledger; the default) or a declared collection.
+    /// `items` (ledger, default) or a declared collection.
     #[serde(default = "default_collection")]
     pub collection: String,
-    /// All must match — ledger fields (id, item_type, title, status,
-    /// priority, created_at, updated_at) or the collection's declared fields.
+    /// All must match (ledger or declared fields).
     #[serde(default)]
     pub filters: Vec<Filter>,
-    /// Ledger only: the derived frontier (open, every dependency done).
+    /// Ledger only: open, deps done.
     #[serde(default)]
     pub ready: bool,
 }

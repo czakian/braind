@@ -1,0 +1,50 @@
+{
+  "corpus": "seeded synthetic (xorshift64*, 48-word chunks from a 48-word vocab), generated on demand in a tempdir, never committed",
+  "embedder": "HashEmbedder(dim=64) — deterministic floor; candle run recorded separately (perf --candle)",
+  "kind": "perf-baseline",
+  "machine": {
+    "arch": "x86_64",
+    "os": "linux",
+    "parallelism": 32
+  },
+  "milestone": "M8",
+  "runs": [
+    {
+      "build_ms": 2379.35518,
+      "bytes_per_chunk": {
+        "colbert_f16_blob_avg": 6400.0,
+        "dense_f32_stored": 256,
+        "lance_dir_bytes_per_chunk": 7020.18382,
+        "lance_dir_bytes_total": 351009191
+      },
+      "chunks": 50000,
+      "maxsim_blocked_latency_over_100_candidates": {
+        "max_ms": 0.22505299999999998,
+        "mean_ms": 0.20253664999999996,
+        "n": 20,
+        "p50_ms": 0.20275600000000002,
+        "p95_ms": 0.220706,
+        "p99_ms": 0.22505299999999998
+      },
+      "maxsim_latency_over_100_candidates": {
+        "max_ms": 0.603014,
+        "mean_ms": 0.5682142499999998,
+        "n": 20,
+        "p50_ms": 0.568789,
+        "p95_ms": 0.587409,
+        "p99_ms": 0.603014
+      },
+      "maxsim_share_of_think": 0.019606294162354713,
+      "peak_rss_kb": 306940,
+      "seed": 42,
+      "think_latency": {
+        "max_ms": 32.188719999999996,
+        "mean_ms": 28.981216199999995,
+        "n": 20,
+        "p50_ms": 28.856884,
+        "p95_ms": 31.81986,
+        "p99_ms": 32.188719999999996
+      }
+    }
+  ]
+}

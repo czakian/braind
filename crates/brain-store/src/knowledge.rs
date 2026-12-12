@@ -18,7 +18,8 @@ use lancedb::arrow::arrow_array::builder::{
     Int64Builder, ListBuilder, StringBuilder,
 };
 use lancedb::arrow::arrow_array::{
-    Array, BooleanArray, Int64Array, ListArray, RecordBatch, StringArray,
+    Array, BooleanArray, FixedSizeListArray, Float32Array, Int64Array, ListArray, RecordBatch,
+    StringArray,
 };
 use lancedb::arrow::arrow_schema::{DataType, Field, Schema};
 use lancedb::query::{ExecutableQuery, QueryBase, Select};
@@ -671,6 +672,32 @@ impl Knowledge {
         Ok(max)
     }
 
+    /// M9: every version of one entity from the authoritative records
+    /// table, rev-ascending — the history the validity derivation and the
+    /// `chain` follow view read. Empty for an unknown entity.
+    pub async fn entity_versions(&self, entity_id: &str) -> Result<Vec<RecordRow>> {
+        let pred = format!("entity_id = '{}'", safe_id(entity_id)?);
+        let mut stream = self.records.query().only_if(pred).execute().await?;
+        let mut out = Vec::new();
+        while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+            decode_records(&batch, &mut out)?;
+        }
+        out.sort_by_key(|r| r.rev);
+        Ok(out)
+    }
+
+    /// M9: every record version in the partition (append-only history,
+    /// shadowed and tombstoned included), rev-ascending per entity.
+    pub async fn scan_records(&self) -> Result<Vec<RecordRow>> {
+        let mut stream = self.records.query().execute().await?;
+        let mut out = Vec::new();
+        while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+            decode_records(&batch, &mut out)?;
+        }
+        out.sort_by(|a, b| a.entity_id.cmp(&b.entity_id).then(a.rev.cmp(&b.rev)));
+        Ok(out)
+    }
+
     pub async fn append_record(&self, row: &RecordRow) -> Result<()> {
         self.append_records(std::slice::from_ref(row)).await
     }
@@ -888,11 +915,132 @@ fn build_predicate(spec: &SearchSpec) -> Result<Option<String>> {
     })
 }
 
+/// M8 ANN mode (§3.5: opt-in until the scale acceptance is met).
+/// `BRAIND_ANN=on|ann|1|true` uses the IVF index when one has been
+/// built; the default is the exact flat scan, which remains selectable
+/// after an index exists (served by the brute-force oracle path, so an
+/// index can never silently approximate an exact-mode query).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnnMode {
+    #[default]
+    Exact,
+    Ann,
+}
+
+impl AnnMode {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("on") | Some("ann") | Some("ivf") | Some("1") | Some("true") => Self::Ann,
+            _ => Self::Exact,
+        }
+    }
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var("BRAIND_ANN").ok().as_deref())
+    }
+    pub fn enabled(self) -> bool {
+        self == Self::Ann
+    }
+}
+
+/// ANN probes used when an IVF index exists (M8 step 2 harness
+/// measures agreement against the exact oracle at these settings).
+/// No refine factor: IVF-Flat stores raw vectors, so probed partitions
+/// already score exactly — a refine pass would only re-scan them.
+/// Chosen from the measured sweep in `evals/results/scale-m8.json`:
+/// at 50k chunks nprobes 20/50 recall 0.821/0.966 mean (below the
+/// 0.98 floor), 100 recalls 0.997 mean, 200 recalls 1.000 at higher
+/// latency. 100 is the smallest swept value clearing the floor on
+/// mean recall.
+pub const ANN_NPROBES: usize = 100;
+/// IVF target partition size at index build: partitions ≈ rows/256
+/// (39 at 10k, 195 at 50k), so ANN_NPROBES genuinely prunes.
+pub const IVF_TARGET_PARTITION_SIZE: u32 = 256;
+
 impl Knowledge {
-    /// Stage 1: dense cosine top-K over current-version chunks with the
-    /// spec's predicates pushed down. Null-dense rows (embed failures)
-    /// never match.
-    pub async fn search_chunks(&self, query: &[f32], spec: &SearchSpec) -> Result<Vec<ChunkHit>> {
+    /// Whether an IVF index exists on the chunks `dense` column.
+    pub async fn has_vector_index(&self) -> Result<bool> {
+        Ok(self
+            .chunks
+            .list_indices()
+            .await?
+            .iter()
+            .any(|i| i.columns.iter().any(|c| c == "dense")))
+    }
+
+    /// Build the IVF-Flat cosine index on chunks.dense (M8 step 1/2:
+    /// verified absent before this milestone — no code created one).
+    /// Idempotent; returns false when an index already exists. IVF-Flat
+    /// stores raw vectors in partitions, so probed partitions score
+    /// exactly; approximation is only partition pruning, measured by
+    /// the agreement harness. Index files live inside the existing
+    /// Lance dataset — no new stored format, old daemons ignore them.
+    pub async fn build_vector_index(&self) -> Result<bool> {
+        if self.has_vector_index().await? {
+            return Ok(false);
+        }
+        let builder = lancedb::index::vector::IvfFlatIndexBuilder::default()
+            .distance_type(lancedb::DistanceType::Cosine)
+            .target_partition_size(IVF_TARGET_PARTITION_SIZE);
+        self.chunks
+            .create_index(&["dense"], lancedb::index::Index::IvfFlat(builder))
+            .execute()
+            .await?;
+        Ok(true)
+    }
+
+    /// Drop and rebuild the dense IVF index (maintenance refresh when
+    /// the row count has outgrown the partition count). Returns false
+    /// when no index existed (a fresh build is then the caller's job).
+    pub async fn rebuild_vector_index(&self) -> Result<bool> {
+        let names: Vec<String> = self
+            .chunks
+            .list_indices()
+            .await?
+            .iter()
+            .filter(|i| i.columns.iter().any(|c| c == "dense"))
+            .map(|i| i.name.clone())
+            .collect();
+        if names.is_empty() {
+            return Ok(false);
+        }
+        for name in &names {
+            self.chunks.drop_index(name).await?;
+        }
+        self.build_vector_index().await?;
+        Ok(true)
+    }
+
+    /// (indexed rows, unindexed rows, index segments) of the dense IVF
+    /// index, when one exists — the scale harness records these so the
+    /// ANN agreement numbers name the index they were measured on.
+    pub async fn vector_index_stats(&self) -> Result<Option<(usize, usize, u32)>> {
+        let Some(cfg) = self
+            .chunks
+            .list_indices()
+            .await?
+            .into_iter()
+            .find(|i| i.columns.iter().any(|c| c == "dense"))
+        else {
+            return Ok(None);
+        };
+        let Some(stats) = self.chunks.index_stats(&cfg.name).await? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            stats.num_indexed_rows,
+            stats.num_unindexed_rows,
+            stats.num_indices.unwrap_or(0),
+        )))
+    }
+
+    /// Exact brute-force oracle (M8 step 2): cosine top-K computed in
+    /// Rust over every predicate-matching row, independent of any IVF
+    /// index. Also serves exact mode when an index exists.
+    pub async fn search_chunks_bruteforce(
+        &self,
+        query: &[f32],
+        spec: &SearchSpec,
+    ) -> Result<Vec<ChunkHit>> {
         if query.len() != self.dim {
             return Err(StoreError::Arrow(format!(
                 "query vector has {} dims, partition model is {}",
@@ -900,12 +1048,123 @@ impl Knowledge {
                 self.dim
             )));
         }
+        let mut q = self.chunks.query();
+        if let Some(pred) = build_predicate(spec)? {
+            q = q.only_if(pred);
+        }
+        let mut stream = q.execute().await?;
+        let qnorm = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let mut scored: Vec<ChunkHit> = Vec::new();
+        while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+            let entity = column::<StringArray>(&batch, "entity_id")?;
+            let version = column::<StringArray>(&batch, "version_id")?;
+            let idx = column::<lancedb::arrow::arrow_array::Int32Array>(&batch, "chunk_index")?;
+            let breadcrumb = column::<StringArray>(&batch, "breadcrumb")?;
+            let text = column::<StringArray>(&batch, "text")?;
+            let colbert = column::<lancedb::arrow::arrow_array::BinaryArray>(&batch, "colbert")?;
+            let tokens =
+                column::<lancedb::arrow::arrow_array::Int32Array>(&batch, "colbert_tokens")?;
+            let created = column::<StringArray>(&batch, "created_at")?;
+            let tier = column::<StringArray>(&batch, "tier")?;
+            let kind = column::<StringArray>(&batch, "kind")?;
+            let confidence =
+                column::<lancedb::arrow::arrow_array::Float32Array>(&batch, "confidence")?;
+            let dense = column::<FixedSizeListArray>(&batch, "dense")?;
+            for i in 0..batch.num_rows() {
+                if dense.is_null(i) {
+                    continue;
+                }
+                let row = dense.value(i);
+                let vals = row
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .ok_or_else(|| StoreError::Arrow("dense row is not f32".into()))?;
+                let mut dot = 0.0f32;
+                let mut dnorm_sq = 0.0f32;
+                for (j, &qv) in query.iter().enumerate() {
+                    let dv = vals.value(j);
+                    dot += qv * dv;
+                    dnorm_sq += dv * dv;
+                }
+                let denom = qnorm * dnorm_sq.sqrt();
+                let sim = if denom > 0.0 && dot.is_finite() {
+                    dot / denom
+                } else {
+                    -1.0
+                };
+                scored.push(ChunkHit {
+                    entity_id: entity.value(i).to_string(),
+                    version_id: version.value(i).to_string(),
+                    chunk_index: idx.value(i),
+                    breadcrumb: breadcrumb.value(i).to_string(),
+                    text: text.value(i).to_string(),
+                    colbert: (!colbert.is_null(i)).then(|| colbert.value(i).to_vec()),
+                    colbert_tokens: tokens.value(i),
+                    created_at: created.value(i).to_string(),
+                    tier: tier.value(i).to_string(),
+                    kind: kind.value(i).to_string(),
+                    confidence: confidence.value(i),
+                    distance: 1.0 - sim,
+                });
+            }
+        }
+        scored.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        scored.truncate(spec.k.max(1));
+        Ok(scored)
+    }
+
+    /// Stage 1 under the process `BRAIND_ANN` mode.
+    pub async fn search_chunks(&self, query: &[f32], spec: &SearchSpec) -> Result<Vec<ChunkHit>> {
+        self.search_chunks_with_mode(query, spec, AnnMode::from_env())
+            .await
+    }
+
+    /// Stage 1: dense cosine top-K over current-version chunks with the
+    /// spec's predicates pushed down. Null-dense rows (embed failures)
+    /// never match. Exact mode bypasses any IVF index through Lance's
+    /// own flat scan (`bypass_vector_index`), so the exact rollback
+    /// costs the same as the pre-index path; ANN mode probes
+    /// `ANN_NPROBES` partitions of the existing index and falls back
+    /// to the exact scan when no index has been built.
+    pub async fn search_chunks_with_mode(
+        &self,
+        query: &[f32],
+        spec: &SearchSpec,
+        mode: AnnMode,
+    ) -> Result<Vec<ChunkHit>> {
+        self.search_chunks_probed(query, spec, mode, ANN_NPROBES)
+            .await
+    }
+
+    /// Stage 1 with an explicit ANN probe count (the scale harness
+    /// sweeps this to place `ANN_NPROBES` on the measured
+    /// recall/latency frontier; production uses the constant).
+    pub async fn search_chunks_probed(
+        &self,
+        query: &[f32],
+        spec: &SearchSpec,
+        mode: AnnMode,
+        nprobes: usize,
+    ) -> Result<Vec<ChunkHit>> {
+        if query.len() != self.dim {
+            return Err(StoreError::Arrow(format!(
+                "query vector has {} dims, partition model is {}",
+                query.len(),
+                self.dim
+            )));
+        }
+        let has_index = self.has_vector_index().await?;
         let mut q = self
             .chunks
             .query()
             .nearest_to(query)?
             .distance_type(lancedb::DistanceType::Cosine)
             .limit(spec.k.max(1));
+        if has_index && mode.enabled() {
+            q = q.nprobes(nprobes.max(1));
+        } else if has_index {
+            q = q.bypass_vector_index();
+        }
         if let Some(pred) = build_predicate(spec)? {
             q = q.only_if(pred);
         }
@@ -941,6 +1200,51 @@ impl Knowledge {
                     kind: kind.value(i).to_string(),
                     confidence: confidence.value(i),
                     distance: distance.value(i),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// M5 lexical leg: every chunk row matching `spec`'s predicates, with
+    /// no dense ordering — BM25 is scored by the caller over the returned
+    /// text. `distance` is set to 2.0 (worse than any cosine hit) so a
+    /// lexical-only candidate never masquerades as a dense hit.
+    pub async fn scan_chunks(&self, spec: &SearchSpec) -> Result<Vec<ChunkHit>> {
+        let mut q = self.chunks.query();
+        if let Some(pred) = build_predicate(spec)? {
+            q = q.only_if(pred);
+        }
+        let mut stream = q.execute().await?;
+        let mut out = Vec::new();
+        while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+            let entity = column::<StringArray>(&batch, "entity_id")?;
+            let version = column::<StringArray>(&batch, "version_id")?;
+            let idx = column::<lancedb::arrow::arrow_array::Int32Array>(&batch, "chunk_index")?;
+            let breadcrumb = column::<StringArray>(&batch, "breadcrumb")?;
+            let text = column::<StringArray>(&batch, "text")?;
+            let colbert = column::<lancedb::arrow::arrow_array::BinaryArray>(&batch, "colbert")?;
+            let tokens =
+                column::<lancedb::arrow::arrow_array::Int32Array>(&batch, "colbert_tokens")?;
+            let created = column::<StringArray>(&batch, "created_at")?;
+            let tier = column::<StringArray>(&batch, "tier")?;
+            let kind = column::<StringArray>(&batch, "kind")?;
+            let confidence =
+                column::<lancedb::arrow::arrow_array::Float32Array>(&batch, "confidence")?;
+            for i in 0..batch.num_rows() {
+                out.push(ChunkHit {
+                    entity_id: entity.value(i).to_string(),
+                    version_id: version.value(i).to_string(),
+                    chunk_index: idx.value(i),
+                    breadcrumb: breadcrumb.value(i).to_string(),
+                    text: text.value(i).to_string(),
+                    colbert: (!colbert.is_null(i)).then(|| colbert.value(i).to_vec()),
+                    colbert_tokens: tokens.value(i),
+                    created_at: created.value(i).to_string(),
+                    tier: tier.value(i).to_string(),
+                    kind: kind.value(i).to_string(),
+                    confidence: confidence.value(i),
+                    distance: 2.0,
                 });
             }
         }
@@ -1613,6 +1917,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(again.record_count().await.unwrap(), 0);
+    }
+
+    // M9: entity_versions/scan_records read the full append-only history.
+    #[tokio::test]
+    async fn entity_versions_and_scan_records_return_full_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        publish(
+            &p,
+            &k,
+            record("e1", "v1", "first"),
+            vec![chunk("e1", "v1", 0)],
+        )
+        .await
+        .unwrap();
+        publish(
+            &p,
+            &k,
+            record("e1", "v2", "second"),
+            vec![chunk("e1", "v2", 0)],
+        )
+        .await
+        .unwrap();
+        publish(
+            &p,
+            &k,
+            record("e2", "w1", "other"),
+            vec![chunk("e2", "w1", 0)],
+        )
+        .await
+        .unwrap();
+        let vs = k.entity_versions("e1").await.unwrap();
+        assert_eq!(
+            vs.iter().map(|r| r.version_id.as_str()).collect::<Vec<_>>(),
+            ["v1", "v2"]
+        );
+        assert!(vs.windows(2).all(|w| w[0].rev < w[1].rev));
+        assert!(k.entity_versions("nope").await.unwrap().is_empty());
+        let all = k.scan_records().await.unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all.iter().filter(|r| r.entity_id == "e1").count(), 2);
     }
 
     #[tokio::test]
@@ -2700,6 +3045,107 @@ mod tests {
         tomb.links = vec![];
         publish(&p, &k, tomb, vec![]).await.unwrap();
         assert!(p.topic_members("test/topic").unwrap().is_empty());
+    }
+
+    // M8: IVF index builds, is idempotent, ANN/exact agree on this
+    // corpus, and exact mode stays exact after the index exists
+    // (brute-force oracle). Also the migration shape: reopening the
+    // same Lance dir (old-daemon view) still answers exactly.
+    #[tokio::test]
+    async fn vector_index_ann_agrees_with_exact_oracle() {
+        assert_eq!(AnnMode::parse(Some("on")), AnnMode::Ann);
+        assert_eq!(AnnMode::parse(None), AnnMode::Exact);
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        // 320 chunks in 8 direction clusters (IVF training needs rows).
+        let mut records = Vec::new();
+        let mut chunks = Vec::new();
+        for i in 0..320 {
+            let e = format!("e{i}");
+            let v = format!("v{i}");
+            let mut r = record(&e, &v, "t");
+            r.rev = 1;
+            records.push(r);
+            let mut c = chunk(&e, &v, 0);
+            let mut dense = unit(i % DIM);
+            dense[(i / DIM) % DIM] += 0.01 * ((i % 7) as f32);
+            c.dense = Some(dense);
+            chunks.push(c);
+        }
+        k.append_records(&records).await.unwrap();
+        k.append_chunks(&chunks).await.unwrap();
+        assert!(!k.has_vector_index().await.unwrap());
+        let spec = SearchSpec {
+            k: 100,
+            ..Default::default()
+        };
+        let exact_before = k.search_chunks_bruteforce(&unit(0), &spec).await.unwrap();
+        assert_eq!(exact_before.len(), 100);
+        assert!(k.build_vector_index().await.unwrap());
+        assert!(k.has_vector_index().await.unwrap());
+        assert!(!k.build_vector_index().await.unwrap(), "idempotent");
+        // Exact/ANN set equality is asserted at k=40: the axis-0
+        // cluster is exactly 40 chunks at distance ~0 and everything
+        // else sits at distance 1.0, so the pool boundary is not a
+        // tie (at k=100 the boundary cuts a 280-way tie and any scan
+        // order is a valid exact answer).
+        let spec40 = SearchSpec {
+            k: 40,
+            ..Default::default()
+        };
+        let oracle40 = k.search_chunks_bruteforce(&unit(0), &spec40).await.unwrap();
+        assert_eq!(oracle40.len(), 40);
+        // Exact mode must equal the oracle even though an index
+        // exists (bypass_vector_index path, not brute force).
+        let exact_after = k
+            .search_chunks_with_mode(&unit(0), &spec40, AnnMode::Exact)
+            .await
+            .unwrap();
+        let ids = |hits: &[ChunkHit]| -> std::collections::HashSet<String> {
+            hits.iter().map(|h| h.entity_id.clone()).collect()
+        };
+        assert_eq!(ids(&exact_after), ids(&oracle40));
+        // ANN mode explicitly, same non-tie pool; the pruned-partition
+        // recall frontier at larger partition counts is measured by
+        // the token-audit `scale` harness (10k/50k).
+        let ann = k
+            .search_chunks_with_mode(&unit(0), &spec40, AnnMode::Ann)
+            .await
+            .unwrap();
+        assert_eq!(ids(&ann), ids(&oracle40));
+        let (indexed, unindexed, _parts) = k.vector_index_stats().await.unwrap().unwrap();
+        assert_eq!((indexed, unindexed), (320, 0));
+        // Rows appended after the build: exact mode finds them
+        // immediately (unindexed fragments are scanned flat).
+        let mut r_new = record("enew", "vnew", "t");
+        r_new.rev = 1;
+        let mut c_new = chunk("enew", "vnew", 0);
+        c_new.dense = Some(unit(0));
+        k.append_records(std::slice::from_ref(&r_new))
+            .await
+            .unwrap();
+        k.append_chunks(std::slice::from_ref(&c_new)).await.unwrap();
+        let after_append = k
+            .search_chunks_with_mode(&unit(0), &spec, AnnMode::Exact)
+            .await
+            .unwrap();
+        assert!(after_append.iter().any(|h| h.entity_id == "enew"));
+        // Rebuild refreshes the index over the grown table.
+        assert!(k.rebuild_vector_index().await.unwrap());
+        let (indexed, unindexed, _p) = k.vector_index_stats().await.unwrap().unwrap();
+        assert_eq!((indexed, unindexed), (321, 0));
+        // Reopen (migration/compat): index persists, answers identical.
+        drop(k);
+        let k2 = Knowledge::open_or_create(&p.lance_dir(), DIM)
+            .await
+            .unwrap();
+        assert!(k2.has_vector_index().await.unwrap());
+        let reopened = k2
+            .search_chunks_with_mode(&unit(0), &spec40, AnnMode::Exact)
+            .await
+            .unwrap();
+        assert_eq!(reopened.len(), 40);
+        assert!(reopened.iter().all(|h| h.distance < 0.1));
     }
 
     fn unit(axis: usize) -> Vec<f32> {

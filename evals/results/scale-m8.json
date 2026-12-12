@@ -1,0 +1,305 @@
+{
+  "corpus": "seeded synthetic (xorshift64*, 48-word chunks), generated on demand in a tempdir, never committed",
+  "embedder": "HashEmbedder(dim=64) — deterministic floor",
+  "kind": "scale-m8",
+  "machine": {
+    "arch": "x86_64",
+    "os": "linux",
+    "parallelism": 32
+  },
+  "milestone": "M8",
+  "runs": [
+    {
+      "ann_latency": {
+        "max_ms": 9.096501,
+        "mean_ms": 4.7160724499999995,
+        "n": 20,
+        "p50_ms": 4.452381,
+        "p95_ms": 5.027531,
+        "p99_ms": 9.096501
+      },
+      "ann_nprobes": 100,
+      "ann_nprobes_sweep": [
+        {
+          "latency": {
+            "max_ms": 5.298041,
+            "mean_ms": 4.3112688,
+            "n": 20,
+            "p50_ms": 4.165872,
+            "p95_ms": 4.733184,
+            "p99_ms": 5.298041
+          },
+          "nprobes": 20,
+          "recall_mean": 0.966,
+          "recall_min": 0.92
+        },
+        {
+          "latency": {
+            "max_ms": 5.568608,
+            "mean_ms": 4.606607650000001,
+            "n": 20,
+            "p50_ms": 4.445721,
+            "p95_ms": 5.568078,
+            "p99_ms": 5.568608
+          },
+          "nprobes": 50,
+          "recall_mean": 1.0,
+          "recall_min": 1.0
+        },
+        {
+          "latency": {
+            "max_ms": 5.555103,
+            "mean_ms": 4.5069258,
+            "n": 20,
+            "p50_ms": 4.422898,
+            "p95_ms": 5.541821,
+            "p99_ms": 5.555103
+          },
+          "nprobes": 100,
+          "recall_mean": 1.0,
+          "recall_min": 1.0
+        },
+        {
+          "latency": {
+            "max_ms": 4.9624,
+            "mean_ms": 4.448819600000001,
+            "n": 20,
+            "p50_ms": 4.477069,
+            "p95_ms": 4.907036,
+            "p99_ms": 4.9624
+          },
+          "nprobes": 200,
+          "recall_mean": 1.0,
+          "recall_min": 1.0
+        }
+      ],
+      "ann_recall_at_100_vs_exact_oracle": {
+        "mean": 1.0,
+        "min": 1.0,
+        "per_query": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "build_ms": 615.3136049999999,
+      "bytes_per_chunk": {
+        "dense_f32_stored": 256,
+        "lance_dir_bytes_per_chunk": 7286.6013,
+        "lance_dir_bytes_total": 72866013
+      },
+      "chunks": 10000,
+      "colbert_compression_spike": {
+        "drift_candidates_per_query": 100,
+        "drift_queries": 20,
+        "f16_bytes_per_chunk_avg": 6400.0,
+        "i8_bytes_per_chunk_avg": 3204.0,
+        "maxsim_relative_drift_max": 0.001676142099313438,
+        "maxsim_relative_drift_mean": 0.0002787329430520309,
+        "maxsim_relative_drift_p50": 0.00021740006923209876,
+        "maxsim_relative_drift_p95": 0.000730170460883528
+      },
+      "flat_vs_oracle_recall": 1.0,
+      "index_build_ms": 70.761452,
+      "index_built": true,
+      "ivf_index_segments": 1,
+      "ivf_indexed_rows": 10000,
+      "ivf_target_partition_size": 256,
+      "ivf_unindexed_rows": 0,
+      "maxsim_over_100": {
+        "blocked_ms": 0.190063,
+        "max_abs_score_diff": 9.5367431640625e-7,
+        "naive_ms": 0.5737490000000001
+      },
+      "peak_rss_kb": 497196,
+      "search_exact_flat_latency": {
+        "max_ms": 9.553306,
+        "mean_ms": 5.744605099999999,
+        "n": 20,
+        "p50_ms": 5.491085,
+        "p95_ms": 6.001741,
+        "p99_ms": 9.553306
+      },
+      "seed": 42,
+      "think_ann_latency": {
+        "max_ms": 12.496405000000001,
+        "mean_ms": 9.147671300000003,
+        "n": 20,
+        "p50_ms": 8.879629,
+        "p95_ms": 9.927007,
+        "p99_ms": 12.496405000000001
+      },
+      "think_exact_latency": {
+        "max_ms": 13.719927,
+        "mean_ms": 12.144177149999999,
+        "n": 20,
+        "p50_ms": 12.128842,
+        "p95_ms": 13.487087,
+        "p99_ms": 13.719927
+      }
+    },
+    {
+      "ann_latency": {
+        "max_ms": 12.288105,
+        "mean_ms": 9.2633233,
+        "n": 20,
+        "p50_ms": 9.099562,
+        "p95_ms": 10.213253,
+        "p99_ms": 12.288105
+      },
+      "ann_nprobes": 100,
+      "ann_nprobes_sweep": [
+        {
+          "latency": {
+            "max_ms": 10.185692,
+            "mean_ms": 8.091174849999998,
+            "n": 20,
+            "p50_ms": 7.812146,
+            "p95_ms": 9.083835,
+            "p99_ms": 10.185692
+          },
+          "nprobes": 20,
+          "recall_mean": 0.8205,
+          "recall_min": 0.64
+        },
+        {
+          "latency": {
+            "max_ms": 9.26066,
+            "mean_ms": 8.25978345,
+            "n": 20,
+            "p50_ms": 8.110610000000001,
+            "p95_ms": 9.056476,
+            "p99_ms": 9.26066
+          },
+          "nprobes": 50,
+          "recall_mean": 0.9664999999999999,
+          "recall_min": 0.89
+        },
+        {
+          "latency": {
+            "max_ms": 10.206458,
+            "mean_ms": 9.073741550000003,
+            "n": 20,
+            "p50_ms": 8.901621,
+            "p95_ms": 10.054718000000001,
+            "p99_ms": 10.206458
+          },
+          "nprobes": 100,
+          "recall_mean": 0.9974999999999999,
+          "recall_min": 0.97
+        },
+        {
+          "latency": {
+            "max_ms": 10.803112,
+            "mean_ms": 9.860927349999999,
+            "n": 20,
+            "p50_ms": 9.906217999999999,
+            "p95_ms": 10.739984,
+            "p99_ms": 10.803112
+          },
+          "nprobes": 200,
+          "recall_mean": 1.0,
+          "recall_min": 1.0
+        }
+      ],
+      "ann_recall_at_100_vs_exact_oracle": {
+        "mean": 0.9974999999999999,
+        "min": 0.97,
+        "per_query": [
+          1.0,
+          0.97,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          0.99,
+          1.0,
+          0.99,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "build_ms": 3026.305704,
+      "bytes_per_chunk": {
+        "dense_f32_stored": 256,
+        "lance_dir_bytes_per_chunk": 7282.76444,
+        "lance_dir_bytes_total": 364138222
+      },
+      "chunks": 50000,
+      "colbert_compression_spike": {
+        "drift_candidates_per_query": 100,
+        "drift_queries": 20,
+        "f16_bytes_per_chunk_avg": 6400.0,
+        "i8_bytes_per_chunk_avg": 3204.0,
+        "maxsim_relative_drift_max": 0.001676142099313438,
+        "maxsim_relative_drift_mean": 0.0002787329430520309,
+        "maxsim_relative_drift_p50": 0.00021740006923209876,
+        "maxsim_relative_drift_p95": 0.000730170460883528
+      },
+      "flat_vs_oracle_recall": 1.0,
+      "index_build_ms": 424.99797700000005,
+      "index_built": true,
+      "ivf_index_segments": 1,
+      "ivf_indexed_rows": 50000,
+      "ivf_target_partition_size": 256,
+      "ivf_unindexed_rows": 0,
+      "maxsim_over_100": {
+        "blocked_ms": 0.202016,
+        "max_abs_score_diff": 9.5367431640625e-7,
+        "naive_ms": 0.598247
+      },
+      "peak_rss_kb": 1302644,
+      "search_exact_flat_latency": {
+        "max_ms": 16.037537,
+        "mean_ms": 13.32834195,
+        "n": 20,
+        "p50_ms": 12.937175,
+        "p95_ms": 15.957295,
+        "p99_ms": 16.037537
+      },
+      "seed": 42,
+      "think_ann_latency": {
+        "max_ms": 23.635146,
+        "mean_ms": 21.572514149999996,
+        "n": 20,
+        "p50_ms": 21.30903,
+        "p95_ms": 23.294833,
+        "p99_ms": 23.635146
+      },
+      "think_exact_latency": {
+        "max_ms": 32.146164,
+        "mean_ms": 27.09037380000001,
+        "n": 20,
+        "p50_ms": 27.512239,
+        "p95_ms": 29.552184,
+        "p99_ms": 32.146164
+      }
+    }
+  ]
+}

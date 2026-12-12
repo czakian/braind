@@ -487,6 +487,13 @@ pub async fn migrate(state: &AppState, opts: &MigrateOptions) -> Result<Vec<Brai
             };
             let partition = Partition::create(&stage_dir, &manifest)
                 .map_err(|e| format!("stage {}: {e}", b.v1))?;
+            // M4: the chunks below are embedded fresh by `embed_chunks`
+            // under this process's embed-text mode — stamp that format,
+            // or the populated partition reads as legacy v1 (absent
+            // stamp) and refuses at first open.
+            partition
+                .set_embed_text_format(brain_embed::current_embed_text_format())
+                .map_err(|e| format!("stage {}: {e}", b.v1))?;
             let knowledge = Knowledge::open_or_create(&partition.lance_dir(), id.dim)
                 .await
                 .map_err(|e| format!("stage {}: {e}", b.v1))?;

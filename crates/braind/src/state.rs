@@ -616,6 +616,35 @@ impl AppState {
         let canonical = name.canonical(&manifest.origin)?;
         let knowledge =
             Knowledge::open_or_create(&partition.lance_dir(), manifest.model_dim).await?;
+        // M4 embed-text format: stored vectors were composed under the
+        // stamped format; a mismatch (incl. a pre-M4 brain, whose stamp
+        // is absent and whose vectors are legacy v1) is refused loudly
+        // here — never silently searched — until `braind reembed`
+        // rebuilds it. A fresh, empty brain is stamped current.
+        let want_format = brain_embed::current_embed_text_format();
+        // An absent stamp means legacy v1 vectors (pre-M4); under a
+        // legacy-mode process that IS the wanted format — stamp it.
+        let stored_format = partition.embed_text_format()?;
+        match stored_format {
+            Some(v) if v == want_format => {}
+            None if knowledge.record_count().await? == 0
+                || want_format == brain_embed::EMBED_TEXT_FORMAT_LEGACY =>
+            {
+                partition.set_embed_text_format(want_format)?;
+            }
+            stored => {
+                return Err(StoreError::InvalidManifest {
+                    path: dir.display().to_string(),
+                    detail: format!(
+                        "embed-text format {} (this build writes {want_format}) — rebuild it with `braind reembed {name}` (daemon stopped); a mixed-format brain is never silently searched",
+                        stored.map_or_else(
+                            || format!("unset (legacy v{})", brain_embed::EMBED_TEXT_FORMAT_LEGACY),
+                            |v| v.to_string()
+                        )
+                    ),
+                });
+            }
+        }
         heal(&partition, &knowledge).await?;
         // The ledger's projections are a derived index (§6): reconcile them
         // against the rows by description hash so a crash or embed failure

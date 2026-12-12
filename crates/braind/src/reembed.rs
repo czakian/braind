@@ -22,7 +22,7 @@ use brain_store::{heal, Knowledge, Partition};
 use serde::Serialize;
 
 use crate::state::AppState;
-use crate::tools::{build_chunk_rows, embed_chunks};
+use crate::tools::{build_chunk_rows, chunk_body, embed_chunks};
 
 /// The live tables during a swap.
 pub const REEMBED_OLD: &str = "knowledge.lance.reembed-old";
@@ -44,6 +44,91 @@ pub struct ReembedReport {
     pub projections: usize,
     /// An interrupted earlier run this one finished or rolled back first.
     pub resumed: Option<&'static str>,
+}
+
+/// M8: one brain's IVF index report (`braind index`).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct IndexReport {
+    pub brain: String,
+    /// "built" | "rebuilt" | "already-indexed" | "skipped-no-chunks"
+    pub action: String,
+    pub indexed_rows: usize,
+    pub unindexed_rows: usize,
+    pub index_segments: u32,
+}
+
+/// Standalone IVF build/refresh for one brain (no AppState, no
+/// models: the index is over stored dense vectors). The caller holds
+/// the home lock (daemon stopped), like `reembed`.
+pub async fn index_at(
+    home: &brain_store::BraindHome,
+    name: &BrainName,
+    rebuild: bool,
+) -> Result<IndexReport, String> {
+    let dir = home.brain_dir(name);
+    // Mirror the daemon's interrupted-reembed guard (state.rs):
+    // a mid-swap brain (REEMBED_OLD present) is REFUSED, never
+    // resumed here — finishing a swap also requires the model-pin /
+    // format stamps and heal that only `braind reembed` performs
+    // after its mv, and open_or_create at the live path would create
+    // fresh empty tables in place of the moved-aside ones.
+    if dir.join(REEMBED_OLD).exists() {
+        return Err(format!(
+            "{name}: an interrupted `braind reembed` left {REEMBED_OLD} — run `braind reembed {name}` (daemon stopped) to finish it"
+        ));
+    }
+    // A staging build that never reached the swap is safe to discard.
+    resume(&dir)?;
+    let partition = Partition::open(&dir).map_err(|e| format!("{name}: {e}"))?;
+    let manifest = partition.manifest().map_err(|e| e.to_string())?;
+    let knowledge = Knowledge::open_or_create(&partition.lance_dir(), manifest.model_dim)
+        .await
+        .map_err(|e| e.to_string())?;
+    // Skip brains with no embeddable vectors (empty, or every
+    // chunk's embed failed — dense IS NULL): IVF training has
+    // nothing to train on and would fail inside Lance.
+    if knowledge
+        .chunk_count(Some("dense IS NOT NULL".into()))
+        .await
+        .map_err(|e| e.to_string())?
+        == 0
+    {
+        return Ok(IndexReport {
+            brain: name.to_string(),
+            action: "skipped-no-chunks".into(),
+            indexed_rows: 0,
+            unindexed_rows: 0,
+            index_segments: 0,
+        });
+    }
+    let action = if rebuild
+        && knowledge
+            .rebuild_vector_index()
+            .await
+            .map_err(|e| e.to_string())?
+    {
+        "rebuilt"
+    } else if knowledge
+        .build_vector_index()
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        "built"
+    } else {
+        "already-indexed"
+    };
+    let (indexed_rows, unindexed_rows, index_segments) = knowledge
+        .vector_index_stats()
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or((0, 0, 0));
+    Ok(IndexReport {
+        brain: name.to_string(),
+        action: action.into(),
+        indexed_rows,
+        unindexed_rows,
+        index_segments,
+    })
 }
 
 fn rm_dir(p: &Path) -> Result<(), String> {
@@ -90,6 +175,95 @@ fn resume(dir: &Path) -> Result<Option<&'static str>, String> {
             Some("discarded an unfinished rebuild")
         }
         _ => None,
+    })
+}
+
+/// Standalone dry-run (no AppState, no model): the CLI's `--dry-run`
+/// path, which must not load models or take the daemon lock to count.
+pub async fn reembed_dry_run_at(
+    home: &brain_store::BraindHome,
+    name: &BrainName,
+) -> Result<ReembedReport, String> {
+    let dir = home.brain_dir(name);
+    dry_run_count(&dir, name, None).await
+}
+
+/// Dry-run count for `reembed` (§3.5): versions, live records that
+/// would be re-embedded, and their chunk count — without creating
+/// staging tables or writing anything.
+pub async fn reembed_dry_run(state: &AppState, name: &BrainName) -> Result<ReembedReport, String> {
+    let dir = state.home.brain_dir(name);
+    let host = state.embedder.id().clone();
+    dry_run_count(
+        &dir,
+        name,
+        Some(format!("{}@{} dim {}", host.model, host.revision, host.dim)),
+    )
+    .await
+}
+
+async fn dry_run_count(
+    dir: &Path,
+    name: &BrainName,
+    to_model: Option<String>,
+) -> Result<ReembedReport, String> {
+    let dir = dir.to_path_buf();
+    let partition = Partition::open(&dir).map_err(|e| format!("{name}: {e}"))?;
+    let manifest = partition.manifest().map_err(|e| e.to_string())?;
+    let records = scan_all_records(&partition.lance_dir())
+        .await
+        .map_err(|e| format!("{name}: reading records: {e}"))?;
+    let mut current: HashMap<&str, &brain_store::RecordRow> = HashMap::new();
+    for r in &records {
+        match current.get(r.entity_id.as_str()) {
+            Some(c) if c.rev >= r.rev => {}
+            _ => {
+                current.insert(&r.entity_id, r);
+            }
+        }
+    }
+    let mut live: Vec<&&brain_store::RecordRow> =
+        current.values().filter(|r| !r.tombstone).collect();
+    live.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
+    let mut chunks = 0usize;
+    for r in live.iter() {
+        let kind =
+            serde_json::from_value(serde_json::Value::String(r.kind.clone())).map_err(|_| {
+                format!(
+                    "{name}: version {} has unknown kind {:?}",
+                    r.version_id, r.kind
+                )
+            })?;
+        // Pure counting via the shared chunking branch; no embedder.
+        chunks += chunk_body(&r.body, kind).len();
+    }
+    let projections = partition
+        .ledger()
+        .projection_texts()
+        .map_err(|e| e.to_string())?
+        .len()
+        + partition
+            .collections()
+            .projection_texts()
+            .map_err(|e| e.to_string())?
+            .len();
+    Ok(ReembedReport {
+        brain: name.to_string(),
+        from_model: format!(
+            "{}@{} dim {}",
+            manifest.model, manifest.model_revision, manifest.model_dim
+        ),
+        to_model: to_model.unwrap_or_else(|| {
+            format!(
+                "{}@{} dim {}",
+                manifest.model, manifest.model_revision, manifest.model_dim
+            )
+        }),
+        versions: records.len(),
+        embedded: live.len(),
+        chunks,
+        projections,
+        resumed: None,
     })
 }
 
@@ -196,6 +370,12 @@ pub async fn reembed(state: &AppState, name: &BrainName) -> Result<ReembedReport
         .map_err(|e| e.to_string())?;
     partition
         .set_knowledge_format(KNOWLEDGE_FORMAT)
+        .map_err(|e| e.to_string())?;
+    // M4: the rebuilt vectors were composed by `embed_chunks` under
+    // this process's embed-text mode — stamp that format beside the
+    // model pin so the next open can verify it.
+    partition
+        .set_embed_text_format(brain_embed::current_embed_text_format())
         .map_err(|e| e.to_string())?;
     rm_dir(&old)?;
     // The derived indexes follow the new records table.

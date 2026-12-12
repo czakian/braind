@@ -1,0 +1,109 @@
+{
+  "milestone": "M4",
+  "fixture": "crates/brain-evals/fixtures (seed corpus, 33 queries)",
+  "embedder": "HashEmbedder(dim=64) deterministic; candle bge-m3 arm not run: weights absent (only tokenizer.json cached), see M4-EVIDENCE.md",
+  "flag": "BRAIND_EMBED_BREADCRUMB=on selects breadcrumb v2 arm; legacy is the default",
+  "legacy": {
+    "recall_5": 0.6401515151515151,
+    "recall_10": 0.8484848484848485,
+    "mrr": 0.8137566137566138,
+    "ndcg_10": 0.7464941184847335
+  },
+  "breadcrumb": {
+    "recall_5": 0.625,
+    "recall_10": 0.8484848484848485,
+    "mrr": 0.8132515632515632,
+    "ndcg_10": 0.7519902580562107
+  },
+  "per_query_ndcg_delta": {
+    "q001": 0.2298,
+    "q002": 0.0,
+    "q003": 0.0,
+    "q004": 0.0,
+    "q005": 0.0,
+    "q006": -0.0136,
+    "q007": 0.0,
+    "q008": -0.0167,
+    "q009": 0.2639,
+    "q010": 0.0,
+    "q011": -0.0116,
+    "q012": -0.2851,
+    "q013": 0.0,
+    "q014": 0.2806,
+    "q015": 0.0,
+    "q016": 0.0,
+    "q017": 0.0,
+    "q018": 0.0,
+    "q019": 0.0,
+    "q020": -0.1099,
+    "q021": 0.0,
+    "q022": 0.0,
+    "q023": 0.0,
+    "q024": 0.0,
+    "q025": 0.0,
+    "q026": 0.0,
+    "q027": -0.0068,
+    "q028": -0.1403,
+    "q029": 0.0,
+    "q030": 0.0,
+    "q031": -0.0089,
+    "q032": 0.0,
+    "q033": 0.0
+  },
+  "weak_spots": {
+    "q001": {
+      "legacy": {
+        "id": "q001",
+        "query": "how do I capture something I just learned in a session",
+        "recall_5": 0.0,
+        "recall_10": 0.5,
+        "mrr": 0.1,
+        "ndcg_10": 0.10987173866025332
+      },
+      "breadcrumb": {
+        "id": "q001",
+        "query": "how do I capture something I just learned in a session",
+        "recall_5": 0.0,
+        "recall_10": 1.0,
+        "mrr": 0.125,
+        "ndcg_10": 0.3396497106045724
+      }
+    },
+    "q006": {
+      "legacy": {
+        "id": "q006",
+        "query": "manage brain attachment for a session",
+        "recall_5": 0.0,
+        "recall_10": 0.5,
+        "mrr": 0.14285714285714285,
+        "ndcg_10": 0.25339584447728947
+      },
+      "breadcrumb": {
+        "id": "q006",
+        "query": "manage brain attachment for a session",
+        "recall_5": 0.0,
+        "recall_10": 0.5,
+        "mrr": 0.125,
+        "ndcg_10": 0.23981246656813146
+      }
+    },
+    "q031": {
+      "legacy": {
+        "id": "q031",
+        "query": "how does the brain keep its knowledge fresh and trustworthy over time",
+        "recall_5": 0.0,
+        "recall_10": 0.5,
+        "mrr": 0.16666666666666666,
+        "ndcg_10": 0.25190132085971084
+      },
+      "breadcrumb": {
+        "id": "q031",
+        "query": "how does the brain keep its knowledge fresh and trustworthy over time",
+        "recall_5": 0.0,
+        "recall_10": 0.5,
+        "mrr": 0.14285714285714285,
+        "ndcg_10": 0.2429718246796358
+      }
+    }
+  }
+}

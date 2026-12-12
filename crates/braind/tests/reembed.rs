@@ -10,7 +10,7 @@ use brain_core::BrainName;
 use brain_embed::hash_embed::HashEmbedder;
 use brain_store::BraindHome;
 use braind::config::Config;
-use braind::reembed::{reembed, REEMBED_NEW, REEMBED_OLD};
+use braind::reembed::{index_at, reembed, REEMBED_NEW, REEMBED_OLD};
 use braind::state::AppState;
 use serde_json::{json, Value};
 
@@ -22,6 +22,27 @@ fn state(home: &Path, dim: usize) -> Arc<AppState> {
     AppState::open(BraindHome::new(home), config, e.clone(), e).unwrap()
 }
 
+/// M4 mode is env-selected process-wide; serialize this file's tests
+/// so a breadcrumb opt-in in one test cannot flip another's stamp.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().await
+}
+
+struct BreadcrumbGuard;
+impl BreadcrumbGuard {
+    fn on() -> Self {
+        std::env::set_var("BRAIND_EMBED_BREADCRUMB", "on");
+        Self
+    }
+}
+impl Drop for BreadcrumbGuard {
+    fn drop(&mut self) {
+        std::env::remove_var("BRAIND_EMBED_BREADCRUMB");
+    }
+}
+
 async fn call(s: &AppState, tool: &str, args: Value) -> Value {
     braind::tools::dispatch(s, "re", tool, args.clone())
         .await
@@ -30,6 +51,7 @@ async fn call(s: &AppState, tool: &str, args: Value) -> Value {
 
 #[tokio::test]
 async fn a_partition_rebuilds_under_the_host_model_and_keeps_its_history() {
+    let _serial = serial().await;
     let home = tempfile::tempdir().unwrap();
     let name = BrainName::parse("plan/r").unwrap();
     let (fact, gone, item) = {
@@ -128,6 +150,7 @@ async fn a_partition_rebuilds_under_the_host_model_and_keeps_its_history() {
 
 #[tokio::test]
 async fn an_interrupted_swap_is_refused_at_open_and_finished_by_a_rerun() {
+    let _serial = serial().await;
     let home = tempfile::tempdir().unwrap();
     let name = BrainName::parse("x").unwrap();
     {
@@ -175,6 +198,226 @@ async fn an_interrupted_swap_is_refused_at_open_and_finished_by_a_rerun() {
     assert_eq!(page["results"][0]["title"], "kept");
 }
 
+// M4 caller audit: a learned record's stored vector equals an
+// independently composed breadcrumb embedding, and a headingless
+// record's vector equals the legacy (v1) composition exactly.
+#[tokio::test]
+async fn m4_stored_vectors_match_the_breadcrumb_composition() {
+    use brain_embed::Embedder as _;
+    let _serial = serial().await;
+    let _mode = BreadcrumbGuard::on();
+    let home = tempfile::tempdir().unwrap();
+    let s = state(home.path(), 64);
+    call(
+        &s,
+        "attach",
+        json!({ "brains": ["m4"], "create": true, "write": "m4" }),
+    )
+    .await;
+    call(
+        &s,
+        "learn",
+        json!({ "title": "guide", "kind": "source",
+                "body": "# Guide\n\n## Install\n\nInstall the widget with cargo.\n\n## Usage\n\nRun the widget daily." }),
+    )
+    .await;
+    call(
+        &s,
+        "learn",
+        json!({ "title": "plain", "kind": "fact", "body": "a headingless fact body" }),
+    )
+    .await;
+    let name = BrainName::parse("m4").unwrap();
+    let b = s.brain(&name).await.unwrap();
+    assert_eq!(
+        b.partition.embed_text_format().unwrap(),
+        Some(brain_embed::EMBED_TEXT_FORMAT),
+        "new brains are stamped with the current embed-text format"
+    );
+    let embedder = HashEmbedder::new(64);
+    let distance_of = |text: String| {
+        let b = &b;
+        let embedder = &embedder;
+        async move {
+            let v = embedder.embed_docs(&[text]).await.unwrap().remove(0);
+            let hits = b
+                .knowledge
+                .search_chunks(
+                    &v,
+                    &brain_store::SearchSpec {
+                        k: 5,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            hits.first().map(|h| h.distance)
+        }
+    };
+    let (_, version) = b.knowledge.find_by_title("guide").await.unwrap()[0].clone();
+    let chunks = b.knowledge.version_chunks(&version).await.unwrap();
+    let headed = chunks
+        .iter()
+        .find(|c| c.breadcrumb.contains("Install"))
+        .expect("install chunk carries its breadcrumb");
+    let composed = brain_embed::embed_text_current("guide", &headed.breadcrumb, &headed.text);
+    assert!(
+        distance_of(composed).await.unwrap() < 1e-4,
+        "stored vector is the breadcrumb composition"
+    );
+    let legacy = brain_embed::embed_text_legacy("guide", &headed.text);
+    assert!(
+        distance_of(legacy).await.unwrap() > 1e-3,
+        "stored vector is NOT the legacy composition for a headed chunk"
+    );
+    // Negative: no headings → exactly the legacy embedding.
+    let (_, pv) = b.knowledge.find_by_title("plain").await.unwrap()[0].clone();
+    let pchunks = b.knowledge.version_chunks(&pv).await.unwrap();
+    assert!(pchunks.iter().all(|c| c.breadcrumb.is_empty()));
+    let plain_legacy = brain_embed::embed_text_legacy("plain", "a headingless fact body");
+    assert!(distance_of(plain_legacy).await.unwrap() < 1e-4);
+}
+
+// M4 migration: a genuine pre-M4 brain (v1 vectors, NO embed-text
+// stamp) refuses under breadcrumb mode until re-embed rewrites its
+// vectors; then a legacy-mode downgrade refuses the v2 brain until a
+// rollback re-embed restores v1.
+#[tokio::test]
+async fn m4_legacy_brain_refuses_until_reembed_then_answers() {
+    use brain_embed::Embedder as _;
+    let _serial = serial().await;
+    let home = tempfile::tempdir().unwrap();
+    let name = BrainName::parse("plan/m4mig").unwrap();
+    // Phase 1 (default legacy mode): learn genuine v1 vectors, then
+    // erase the stamp to recreate the exact pre-M4 on-disk shape.
+    let before = {
+        let s = state(home.path(), 64);
+        call(
+            &s,
+            "attach",
+            json!({ "brains": ["plan/m4mig"], "create": true, "write": "plan/m4mig" }),
+        )
+        .await;
+        call(
+            &s,
+            "learn",
+            json!({ "title": "guide", "kind": "source",
+                    "body": "# Guide\n\n## Install\n\nInstall the widget with cargo." }),
+        )
+        .await;
+        call(
+            &s,
+            "think",
+            json!({ "query": "install the widget with cargo", "brains": ["plan/m4mig"] }),
+        )
+        .await
+    };
+    let dir = home.path().join("brains/plan/m4mig");
+    brain_store::Partition::open(&dir)
+        .unwrap()
+        .clear_embed_text_format()
+        .unwrap();
+    // Phase 2 (breadcrumb opt-in): absent stamp refuses, re-embed
+    // rewrites vectors to the breadcrumb composition.
+    let (after_rec, dist_crumb, dist_legacy) = {
+        let _mode = BreadcrumbGuard::on();
+        let s = state(home.path(), 64);
+        let err = match s.brain(&name).await {
+            Ok(_) => panic!("a legacy embed-text format must refuse, never be silently searched"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("unset (legacy v1)"), "{err}");
+        assert!(err.contains("braind reembed plan/m4mig"), "{err}");
+        // Dry-run counts without creating staging tables.
+        let dry = braind::reembed::reembed_dry_run(&s, &name).await.unwrap();
+        assert_eq!(dry.embedded, 1);
+        assert!(dry.versions >= 1 && dry.chunks >= 1, "{dry:?}");
+        assert!(!dir.join(REEMBED_NEW).exists(), "dry run created staging");
+        let report = reembed(&s, &name).await.unwrap();
+        assert_eq!(report.embedded, 1);
+        let p = brain_store::Partition::open(&dir).unwrap();
+        assert_eq!(
+            p.embed_text_format().unwrap(),
+            Some(brain_embed::EMBED_TEXT_FORMAT)
+        );
+        let after = call(
+            &s,
+            "think",
+            json!({ "query": "install the widget with cargo", "brains": ["plan/m4mig"] }),
+        )
+        .await;
+        let b = s.brain(&name).await.unwrap();
+        let (_, version) = b.knowledge.find_by_title("guide").await.unwrap()[0].clone();
+        let chunks = b.knowledge.version_chunks(&version).await.unwrap();
+        let headed = chunks
+            .iter()
+            .find(|c| c.breadcrumb.contains("Install"))
+            .expect("install chunk");
+        let embedder = HashEmbedder::new(64);
+        let dist = |text: String| {
+            let b = &b;
+            let embedder = &embedder;
+            async move {
+                let v = embedder.embed_docs(&[text]).await.unwrap().remove(0);
+                b.knowledge
+                    .search_chunks(
+                        &v,
+                        &brain_store::SearchSpec {
+                            k: 5,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .first()
+                    .map(|h| h.distance)
+                    .unwrap()
+            }
+        };
+        let dc = dist(brain_embed::embed_text(
+            "guide",
+            &headed.breadcrumb,
+            &headed.text,
+        ))
+        .await;
+        let dl = dist(brain_embed::embed_text_legacy("guide", &headed.text)).await;
+        (after["results"][0]["record"].clone(), dc, dl)
+    };
+    assert_eq!(after_rec, before["results"][0]["record"]);
+    assert!(
+        dist_crumb < 1e-4,
+        "re-embedded vector is breadcrumb: {dist_crumb}"
+    );
+    assert!(dist_legacy > 1e-3, "no longer legacy: {dist_legacy}");
+    // Phase 3 (downgrade): legacy mode refuses the v2 brain; rollback
+    // re-embed restores v1 and the brain answers again.
+    let s = state(home.path(), 64);
+    let err = match s.brain(&name).await {
+        Ok(_) => panic!("legacy mode must refuse a v2 brain"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("embed-text format 2"), "{err}");
+    let report = reembed(&s, &name).await.unwrap();
+    assert_eq!(report.embedded, 1);
+    assert_eq!(
+        brain_store::Partition::open(&dir)
+            .unwrap()
+            .embed_text_format()
+            .unwrap(),
+        Some(brain_embed::EMBED_TEXT_FORMAT_LEGACY)
+    );
+    let after = call(
+        &s,
+        "think",
+        json!({ "query": "install the widget with cargo", "brains": ["plan/m4mig"] }),
+    )
+    .await;
+    assert_eq!(
+        after["results"][0]["record"],
+        before["results"][0]["record"]
+    );
+}
+
 /// A dense embedder that fails every document: the write path tolerates
 /// it (chunks land without vectors), a rebuild must refuse it.
 struct NoDocs(HashEmbedder);
@@ -195,8 +438,67 @@ impl brain_embed::Embedder for NoDocs {
     }
 }
 
+// M8: `braind index` wiring — empty brains are skipped (not a
+// create_index crash), populated brains build, a mid-swap brain
+// is refused with the reembed recovery named (never fresh tables
+// at the live path), and think answers identically afterwards in
+// exact mode.
+#[tokio::test]
+async fn index_at_skips_empty_builds_and_refuses_interrupted_swaps() {
+    let _serial = serial().await;
+    let home = tempfile::tempdir().unwrap();
+    let bh = BraindHome::new(home.path());
+    let name = BrainName::parse("idx").unwrap();
+    {
+        let s = state(home.path(), 64);
+        call(
+            &s,
+            "attach",
+            json!({ "brains": ["idx"], "create": true, "write": "idx" }),
+        )
+        .await;
+        // Empty brain: skipped, not an error.
+        let r = index_at(&bh, &name, false).await.unwrap();
+        assert_eq!(r.action, "skipped-no-chunks");
+        call(
+            &s,
+            "learn",
+            json!({ "title": "indexed fact", "kind": "fact", "body": "ivf indexes are built explicitly" }),
+        )
+        .await;
+    }
+    let r = index_at(&bh, &name, false).await.unwrap();
+    assert_eq!(r.action, "built");
+    assert!(r.indexed_rows >= 1, "{r:?}");
+    let r = index_at(&bh, &name, false).await.unwrap();
+    assert_eq!(r.action, "already-indexed");
+    // Simulate an interrupted swap: live tables moved aside.
+    // index_at must REFUSE like the daemon (state.rs), naming the
+    // reembed recovery — never resume the swap (only reembed
+    // applies the post-swap model/format stamps and heal) and
+    // never create fresh live tables.
+    let dir = home.path().join("brains/idx");
+    let live = dir.join(brain_store::partition::LANCE_DIR);
+    std::fs::rename(&live, dir.join(REEMBED_OLD)).unwrap();
+    let err = index_at(&bh, &name, false).await.unwrap_err();
+    assert!(err.contains("braind reembed idx"), "{err}");
+    assert!(!live.exists(), "no fresh tables at the live path");
+    // Recovery the error names: move the tables back (what a
+    // completed reembed would have produced) and index works.
+    std::fs::rename(dir.join(REEMBED_OLD), &live).unwrap();
+    let s = state(home.path(), 64);
+    let page = call(
+        &s,
+        "think",
+        json!({ "query": "ivf indexes", "brains": ["idx"] }),
+    )
+    .await;
+    assert_eq!(page["results"][0]["title"], "indexed fact");
+}
+
 #[tokio::test]
 async fn a_rebuild_whose_embeddings_fail_leaves_the_live_tables_alone() {
+    let _serial = serial().await;
     let home = tempfile::tempdir().unwrap();
     let name = BrainName::parse("y").unwrap();
     {

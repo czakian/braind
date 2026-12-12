@@ -1,0 +1,148 @@
+{
+  "counting_rule": "per-tool entry = the exact {name, description, inputSchema} object of tools/list, compact-serialised; total = the whole tools/list array compact-serialised; content tokens only (add_special_tokens=false)",
+  "kind": "schema-tokens",
+  "milestone": "M2",
+  "research_band": {
+    "high": 16800,
+    "low": 6600,
+    "primary_within_band": true
+  },
+  "schema_style": "inline",
+  "tokenizers": {
+    "add_special_tokens": false,
+    "primary": {
+      "file": "/home/czakian/.cache/huggingface/hub/models--BAAI--bge-m3/snapshots/5617a9f61b028005a4858fdac845db406aefb181/tokenizer.json",
+      "file_sha256": "21106b6d7dab2952c1d496fb21d5dc9db75c28ed361a05f5020bbba27810dd08",
+      "label": "bge-m3 XLM-R (primary)",
+      "repo": "BAAI/bge-m3",
+      "revision": "5617a9f61b028005a4858fdac845db406aefb181"
+    },
+    "secondary": {
+      "file": "/home/czakian/.cache/huggingface/hub/models--openai-community--gpt2/snapshots/607a30d783dfa663caf39e06633721c8d4cfcd7e/tokenizer.json",
+      "file_sha256": "8414cab924d8b9b33013f0d221c5862f365ee9be39c5c2bfae8a5a9e970478a6",
+      "label": "GPT-2 BPE (cross-check)",
+      "repo": "openai-community/gpt2",
+      "revision": "main"
+    }
+  },
+  "tool_count": 12,
+  "tools": [
+    {
+      "chars": 2195,
+      "description_primary_tokens": 53,
+      "est_tokens": 549,
+      "name": "attach",
+      "primary_tokens": 915,
+      "schema_primary_tokens": 837,
+      "secondary_tokens": 531
+    },
+    {
+      "chars": 272,
+      "description_primary_tokens": 10,
+      "est_tokens": 68,
+      "name": "detach",
+      "primary_tokens": 123,
+      "schema_primary_tokens": 88,
+      "secondary_tokens": 63
+    },
+    {
+      "chars": 743,
+      "description_primary_tokens": 43,
+      "est_tokens": 186,
+      "name": "discover",
+      "primary_tokens": 314,
+      "schema_primary_tokens": 246,
+      "secondary_tokens": 177
+    },
+    {
+      "chars": 350,
+      "description_primary_tokens": 17,
+      "est_tokens": 88,
+      "name": "delete",
+      "primary_tokens": 145,
+      "schema_primary_tokens": 103,
+      "secondary_tokens": 74
+    },
+    {
+      "chars": 2849,
+      "description_primary_tokens": 29,
+      "est_tokens": 713,
+      "name": "think",
+      "primary_tokens": 1279,
+      "schema_primary_tokens": 1226,
+      "secondary_tokens": 695
+    },
+    {
+      "chars": 2663,
+      "description_primary_tokens": 22,
+      "est_tokens": 666,
+      "name": "learn",
+      "primary_tokens": 1180,
+      "schema_primary_tokens": 1132,
+      "secondary_tokens": 619
+    },
+    {
+      "chars": 2634,
+      "description_primary_tokens": 26,
+      "est_tokens": 659,
+      "name": "relearn",
+      "primary_tokens": 1192,
+      "schema_primary_tokens": 1139,
+      "secondary_tokens": 632
+    },
+    {
+      "chars": 397,
+      "description_primary_tokens": 13,
+      "est_tokens": 100,
+      "name": "forget",
+      "primary_tokens": 171,
+      "schema_primary_tokens": 133,
+      "secondary_tokens": 87
+    },
+    {
+      "chars": 3013,
+      "description_primary_tokens": 40,
+      "est_tokens": 754,
+      "name": "plan",
+      "primary_tokens": 1347,
+      "schema_primary_tokens": 1283,
+      "secondary_tokens": 737
+    },
+    {
+      "chars": 2361,
+      "description_primary_tokens": 23,
+      "est_tokens": 591,
+      "name": "state",
+      "primary_tokens": 1066,
+      "schema_primary_tokens": 1018,
+      "secondary_tokens": 568
+    },
+    {
+      "chars": 616,
+      "description_primary_tokens": 23,
+      "est_tokens": 154,
+      "name": "query",
+      "primary_tokens": 274,
+      "schema_primary_tokens": 226,
+      "secondary_tokens": 149
+    },
+    {
+      "chars": 3080,
+      "description_primary_tokens": 48,
+      "est_tokens": 770,
+      "name": "bus",
+      "primary_tokens": 1323,
+      "schema_primary_tokens": 1251,
+      "secondary_tokens": 768
+    }
+  ],
+  "total": {
+    "chars": 21186,
+    "est_tokens": 5297,
+    "primary_tokens": 9342,
+    "secondary_tokens": 5091,
+    "sum_of_per_tool_primary_tokens": 9329,
+    "sum_of_per_tool_secondary_tokens": 5100,
+    "tokenizer_spread_vs_secondary": 0.8350029463759576
+  }
+}

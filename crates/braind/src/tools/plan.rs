@@ -6,7 +6,7 @@ pub(super) fn tools() -> Vec<Tool> {
     vec![
         tool!(
             "plan",
-            "The plan ledger, one verb: exact operational state (items, deps, events, refs). An assignment is brain + id, fetched exact via get — the dispatch contract; get also returns related: one semantic hop from the item's text. The first add generates the ledger's view descriptor. Docket ops claim|release|propose|accept|reject drive leased work (a claim stamps this session's registered agent_id; propose binds the claim epoch + evidence + checklist; only accept/reject leave awaiting_review — update can never set it).",
+            "Plan ledger, one verb (items, deps, docket): op add|update|get|list|link|claim|release|propose|accept|reject.",
             PlanArgs,
             plan
         ),
@@ -23,13 +23,13 @@ struct PlanArgs {
     /// add | update | get | list | link | claim | release | propose | accept | reject
     op: String,
     #[serde(default)]
-    /// Short slug (phase, bug, task, ...).
+    /// Short slug (phase, bug, task).
     item_type: Option<String>,
     #[serde(default)]
     /// Item title.
     title: Option<String>,
     #[serde(default)]
-    /// The embedded, searchable part.
+    /// Searchable detail.
     description: Option<String>,
     #[serde(default)]
     /// Priority (higher first).
@@ -47,55 +47,67 @@ struct PlanArgs {
     /// open | in_progress | blocked | done | dropped
     status: Option<String>,
     #[serde(default)]
-    /// [type, ref] pairs wiring commits/records/files to the task.
+    /// [type, ref] pairs for the task.
     add_refs: Vec<(String, String)>,
     #[serde(default)]
-    /// Event note on a status change.
+    /// Note on a status change.
     note: Option<String>,
     #[serde(default)]
-    /// CAS guard: refuse unless the current status matches.
+    /// CAS guard: current status must match.
     expect_status: Option<String>,
     #[serde(default)]
-    /// List only the derived frontier (open, deps done).
+    /// List: open items whose deps are done.
     ready: Option<bool>,
+    // get also returns related: one semantic hop from the item's text
+    // (an assignment is brain + id, fetched exact via get).
     #[serde(default)]
-    /// get: include related — one semantic hop using the item's title and description as the query (default true).
+    /// get: include related (default true).
     related: Option<bool>,
     #[serde(default)]
-    /// get: where the related hop searches — names or prefixes (default: the session's attach set, else this brain).
+    /// get: related search set (default: attach set).
     brains: Vec<String>,
     // ── Docket ops (M3, item 42): claim | release | propose | accept | reject ──
+    // A claim stamps this session's registered agent_id; propose binds
+    // the claim epoch + evidence + checklist; only accept/reject leave
+    // awaiting_review — update can never set it.
     #[serde(default)]
-    /// claim: intended mode — read | ask | edit (edit requires worktree). Falls back to a delegation item's data.mode.
+    /// claim: read | ask | edit (edit needs worktree).
     mode: Option<String>,
+    // Falls back to a delegation item's data.gate_agent_id (its
+    // delegator by default).
     #[serde(default)]
-    /// claim: the gate agent who accepts/rejects the proposal. Falls back to a delegation item's data.gate_agent_id (its delegator by default).
+    /// claim: gate agent for accept/reject.
     gate_agent_id: Option<String>,
     #[serde(default)]
-    /// claim: the worktree this claim owns (required for mode edit).
+    /// claim: worktree (required for mode edit).
     worktree: Option<String>,
+    // Lease length in seconds (default: the daemon's [bus]
+    // docket_lease_secs; 0 = already elapsing).
     #[serde(default)]
-    /// claim: lease length in seconds (default: the daemon's [bus] docket_lease_secs; 0 = already elapsing).
+    /// claim: lease seconds.
     lease_secs: Option<u64>,
     #[serde(default)]
-    /// propose: evidence pointers; each must resolve to a live record, row, or bus event.
+    /// propose: evidence pointers (must resolve live).
     evidence: Vec<String>,
+    // The whole checklist, replace-all; propose binds its digest,
+    // entries in order.
     #[serde(default)]
-    /// claim/propose: the whole checklist, replace-all (propose binds its digest; entries in order).
+    /// claim/propose: full checklist (replace-all).
     checklist: Option<Vec<ChecklistArg>>,
+    // A stale claimant/proposer loses loudly, never silently rebinds.
     #[serde(default)]
-    /// claim/propose: refuse unless the item's claim epoch still matches (a stale claimant/proposer loses loudly, never silently rebinds).
+    /// claim/propose: claim epoch must match.
     expected_epoch: Option<i64>,
 }
 
-/// One checklist entry on the wire (`idx` is assigned in order).
+/// Checklist entry (`idx` assigned in order).
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ChecklistArg {
-    /// The entry's text.
+    /// Entry text.
     text: String,
     #[serde(default)]
-    /// Whether this entry is done.
+    /// Entry done.
     done: bool,
 }
 

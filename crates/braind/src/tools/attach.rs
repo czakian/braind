@@ -4,22 +4,24 @@ use super::*;
 
 pub(super) fn tools() -> Vec<Tool> {
     vec![
+        // M2 diet: tool text only disambiguates the call; the long-form
+        // semantics live in DESIGN-v1 §8 and the handler comments below.
         tool!(
             "attach",
-            "Bind brain partitions (names or prefixes like plan/) to this session, composing its merged search space. create:true creates-then-attaches (description: what discover ranks it by); with create and one exact name, kind:'space'|'bundle' (+ space:<brain> for a bundle) stamps the new brain's space/bundle kind, which gates its delete closeout; write names the session's learn target. agent:{...} registers this session's self-described labels (harness/model/cwd/persona — provenance only, no authority) and returns its daemon-assigned agent_id; an agent-only attach registers without binding brains. The ack's agent.restored reports the session's pre-registration state — fresh (never seen), live (scope intact), or expired (scope cleared past the TTL: re-attach, see agent.notice).",
+            "Bind brains or prefixes (plan/) to this session; create:true creates them, write sets the learn target, agent registers labels (returns agent_id, restored: fresh|live|expired).",
             AttachArgs,
             attach
         ),
         tool!("detach", "Unbind names or prefixes from this session.", DetachArgs, detach),
         tool!(
             "discover",
-            "The catalog: every partition with manifest detail. With query (or cwd context) partitions are ranked semantically by name + description; attach:<threshold> attaches those scoring at or above it, plus skills/ always (confirm with the user first). rescan rebuilds the catalog from disk. agents:true adds the agent roster with derived presence (present = not ended and heartbeat younger than the session TTL) and this session's restore status (session.restored: fresh | live | expired).",
+            "List partitions; query/cwd ranks them, attach:<0..1> auto-attaches matches (+skills/), agents:true adds the roster.",
             DiscoverArgs,
             discover
         ),
         tool!(
             "delete",
-            "Retire a partition: closes handles, removes its own stores (children survive), updates the catalog. confirm must echo the brain name.",
+            "Delete a brain partition (children survive); confirm must echo its name.",
             DeleteArgs,
             delete
         ),
@@ -32,35 +34,43 @@ pub(super) fn tools() -> Vec<Tool> {
 #[serde(deny_unknown_fields)]
 struct AttachArgs {
     #[serde(default)]
-    /// Brain names (hierarchical: plan/foo) or prefix subscriptions with a trailing slash (plan/).
+    /// Brain names (plan/foo) or prefixes (plan/).
     brains: Vec<String>,
     #[serde(default)]
-    /// Repo path for auto-discovery of the project brain (.braind/brain.toml).
+    /// Repo path for project-brain auto-discovery.
     cwd: Option<String>,
     #[serde(default)]
-    /// Discover and attach the cwd-mapped project brain.
+    /// Attach the cwd-mapped project brain.
     auto: bool,
-    /// Per-attach window override in days; 0 = unbounded.
+    // Window override in days for these attachments; 0 = unbounded.
     #[serde(default)]
-    /// Retrieval window override in days for these attachments; 0 = unbounded.
+    /// Window days; 0 = unbounded.
     window: Option<u32>,
     #[serde(default)]
-    /// Create-then-attach named brains that do not exist yet (never a prefix).
+    /// Create missing named brains (never a prefix).
     create: bool,
     #[serde(default)]
-    /// The session's default learn target (must be covered by the attachments).
+    /// Default learn target (must be attached).
     write: Option<String>,
     #[serde(default)]
-    /// With create: the new brain's description — what discover ranks it by.
+    /// With create: ranking description for the new brain.
     description: Option<String>,
+    // With create + one exact name only: stamps the new brain's kind
+    // ('space' | 'bundle'), immutable after creation; a bundle's delete
+    // closeout is gated and recorded on its space.
     #[serde(default)]
-    /// With create and exactly one exact brain name: stamp the new brain's space/bundle kind ('space' | 'bundle'). Immutable after creation; a bundle's delete is closeout-gated and recorded on its space.
+    /// With create: 'space'|'bundle' (one exact name only).
     kind: Option<String>,
+    // The space a kind:'bundle' brain belongs to; that space cannot be
+    // deleted while the bundle names it.
     #[serde(default)]
-    /// With kind:'bundle': the space brain this bundle belongs to (its closeout is recorded there, and the space cannot be deleted while the bundle names it).
+    /// With kind:'bundle': its space brain.
     space: Option<String>,
+    // Registers this session's self-described labels (provenance only,
+    // no authority); the daemon assigns (or resumes) the agent_id. An
+    // agent-only attach registers without binding brains.
     #[serde(default)]
-    /// Register (or re-register) this session as an agent: self-described provenance labels, stored verbatim, conferring no authority. The daemon assigns (or resumes) the agent_id.
+    /// Register session labels; returns agent_id.
     agent: Option<AgentLabels>,
 }
 
@@ -71,25 +81,25 @@ struct AttachArgs {
 #[serde(deny_unknown_fields)]
 struct AgentLabels {
     #[serde(default)]
-    /// The harness driving this session (e.g. muse, claude, codex).
+    /// Harness (muse, claude, codex).
     harness: Option<String>,
     #[serde(default)]
-    /// The model serving this session.
+    /// Model serving this session.
     model: Option<String>,
     #[serde(default)]
-    /// The harness's own session label/id for this conversation.
+    /// Harness session id.
     harness_session: Option<String>,
     #[serde(default)]
-    /// Working directory the agent runs in (defaults to attach's cwd).
+    /// Working directory (default: attach cwd).
     cwd: Option<String>,
     #[serde(default)]
-    /// Composed persona label or record pointer.
+    /// Persona label or record pointer.
     persona: Option<String>,
     #[serde(default)]
-    /// The spawning agent's agent_id, when this is a child session.
+    /// Spawning agent's agent_id (child sessions).
     parent_agent_id: Option<String>,
     #[serde(default)]
-    /// Topic/tag-prefix subscriptions; replaces the session's set when present.
+    /// Tag-prefix subscriptions (replaces the set).
     subscriptions: Option<Vec<String>>,
 }
 
@@ -508,19 +518,21 @@ pub async fn detach(state: &AppState, session_id: &str, args: Value) -> Result<V
 #[serde(deny_unknown_fields)]
 struct DiscoverArgs {
     #[serde(default)]
-    /// Rank partitions semantically against this text (name + description).
+    /// Rank partitions against this text.
     query: Option<String>,
     #[serde(default)]
-    /// Rank against this working directory's context instead (its .braind/brain.toml project brain, its name, its README's opening).
+    /// Rank against this directory's context instead.
     cwd: Option<String>,
+    // Attaches every partition scoring at/above the threshold (cosine),
+    // plus skills/ always; requires query or cwd. Confirm first.
     #[serde(default)]
-    /// Attach every partition scoring at or above this threshold (cosine, 0–1), plus skills/ always. Requires query or cwd.
+    /// Auto-attach threshold 0..1 (+skills/).
     attach: Option<f32>,
     #[serde(default)]
-    /// Rebuild the catalog from disk (how a copied-in partition appears).
+    /// Rebuild the catalog from disk.
     rescan: bool,
     #[serde(default)]
-    /// Also return the agent roster: every registered agent's labels, derived presence, and session scope.
+    /// Also return the agent roster.
     agents: bool,
 }
 

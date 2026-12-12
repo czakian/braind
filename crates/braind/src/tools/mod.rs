@@ -12,7 +12,7 @@ mod learn;
 mod plan;
 mod think;
 
-pub(crate) use learn::{build_chunk_rows, embed_chunks};
+pub(crate) use learn::{build_chunk_rows, chunk_body, embed_chunks};
 
 use std::future::Future;
 use std::pin::Pin;
@@ -447,14 +447,57 @@ pub struct Tool {
     pub name: &'static str,
     pub description: &'static str,
     pub schema: fn() -> Value,
+    pub schema_ref: fn() -> Value,
     pub run: Handler,
 }
 
-/// A JSON Schema (draft 2020-12, subschemas inlined) for an args struct,
+impl Tool {
+    /// This verb's input schema in the requested style (M2). Both styles
+    /// derive from the same args struct, so neither can drift from the
+    /// shape the handler accepts.
+    pub fn schema_with_style(&self, style: SchemaStyle) -> Value {
+        match style {
+            SchemaStyle::Inline => (self.schema)(),
+            SchemaStyle::Ref => (self.schema_ref)(),
+        }
+    }
+}
+
+/// How `tools/list` renders subschemas (M2, IMPROVEMENT-MILESTONES §4).
+/// `Inline` expands every subschema in place (the historical shape,
+/// understood by every client). `Ref` hoists named subschemas into
+/// `$defs` and references them with `$ref`, for clients that resolve
+/// references. Measured on this registry (M2 evidence note), `Ref` is
+/// not smaller — each named type is used once per tool, so hoisting
+/// adds wrappers without dedupe — so `Inline` stays the default and
+/// `Ref` is an explicit per-harness opt-in, never a silent switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaStyle {
+    Inline,
+    Ref,
+}
+
+impl SchemaStyle {
+    /// The style this process serves: `BRAIND_SCHEMA_STYLE=ref` opts
+    /// into `$ref` rendering (set it only for harnesses known to
+    /// resolve `$ref`); anything else, including unset, is `Inline`.
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var("BRAIND_SCHEMA_STYLE").ok().as_deref())
+    }
+
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("ref" | "refs" | "$ref") => SchemaStyle::Ref,
+            _ => SchemaStyle::Inline,
+        }
+    }
+}
+
+/// A JSON Schema (draft 2020-12) for an args struct in `style`,
 /// stripped of the metadata keys MCP clients do not expect.
-fn schema_for<T: JsonSchema>() -> Value {
+fn schema_for_with_style<T: JsonSchema>(style: SchemaStyle) -> Value {
     let settings = schemars::generate::SchemaSettings::draft2020_12().with(|s| {
-        s.inline_subschemas = true;
+        s.inline_subschemas = matches!(style, SchemaStyle::Inline);
     });
     let schema = settings.into_generator().into_root_schema_for::<T>();
     let mut v = serde_json::to_value(schema).unwrap_or_else(|_| json!({ "type": "object" }));
@@ -463,6 +506,14 @@ fn schema_for<T: JsonSchema>() -> Value {
         o.remove("title");
     }
     v
+}
+
+fn schema_for<T: JsonSchema>() -> Value {
+    schema_for_with_style::<T>(SchemaStyle::Inline)
+}
+
+fn schema_for_ref<T: JsonSchema>() -> Value {
+    schema_for_with_style::<T>(SchemaStyle::Ref)
 }
 
 /// The closed verb set, in listing order. Adding a verb is adding a
@@ -478,8 +529,13 @@ pub fn registry() -> Vec<Tool> {
     tools
 }
 
-/// `tools/list`: every verb's schema, from the structs.
+/// `tools/list` in the style this process serves ([`SchemaStyle::from_env`]).
 pub fn schemas() -> Value {
+    schemas_with_style(SchemaStyle::from_env())
+}
+
+/// `tools/list`: every verb's schema in `style`, from the structs.
+pub fn schemas_with_style(style: SchemaStyle) -> Value {
     Value::Array(
         registry()
             .iter()
@@ -487,7 +543,7 @@ pub fn schemas() -> Value {
                 json!({
                     "name": t.name,
                     "description": t.description,
-                    "inputSchema": (t.schema)(),
+                    "inputSchema": t.schema_with_style(style),
                 })
             })
             .collect(),
@@ -568,6 +624,7 @@ macro_rules! tool {
             name: $name,
             description: $desc,
             schema: || $crate::tools::schema_for::<$args>(),
+            schema_ref: || $crate::tools::schema_for_ref::<$args>(),
             run: |state, session_id, args| Box::pin($handler(state, session_id, args)),
         }
     };
@@ -849,5 +906,255 @@ mod tests {
         assert_eq!(keys, ["agent_id", "harness", "persona"], "{stamped}");
         assert_eq!(agent["agent_id"], "01AGENT");
         assert!(agent.values().all(|v| !v.is_null()), "{stamped}");
+    }
+
+    // ── M2: schema styles (IMPROVEMENT-MILESTONES §4, M2) ─────────────
+
+    #[test]
+    fn schema_style_parses_only_explicit_ref_as_ref() {
+        assert_eq!(SchemaStyle::parse(None), SchemaStyle::Inline);
+        assert_eq!(SchemaStyle::parse(Some("")), SchemaStyle::Inline);
+        assert_eq!(SchemaStyle::parse(Some("inline")), SchemaStyle::Inline);
+        assert_eq!(SchemaStyle::parse(Some("bogus")), SchemaStyle::Inline);
+        assert_eq!(SchemaStyle::parse(Some("ref")), SchemaStyle::Ref);
+        assert_eq!(SchemaStyle::parse(Some(" REF ")), SchemaStyle::Ref);
+        assert_eq!(SchemaStyle::parse(Some("$ref")), SchemaStyle::Ref);
+    }
+
+    /// Expand `#/$defs/<name>` references against a schema's own `$defs`,
+    /// so a `Ref` schema can be compared with its `Inline` twin.
+    fn resolve_refs(v: &Value, defs: &serde_json::Map<String, Value>) -> Value {
+        match v {
+            Value::Object(m) => {
+                let mut out = serde_json::Map::new();
+                if let Some(Value::String(r)) = m.get("$ref") {
+                    if let Some(name) = r.strip_prefix("#/$defs/") {
+                        let target = defs
+                            .get(name)
+                            .unwrap_or_else(|| panic!("dangling $ref {r}"));
+                        if let Value::Object(t) = resolve_refs(target, defs) {
+                            out.extend(t);
+                        }
+                    }
+                }
+                for (k, x) in m {
+                    if k != "$ref" && k != "$defs" {
+                        out.insert(k.clone(), resolve_refs(x, defs));
+                    }
+                }
+                Value::Object(out)
+            }
+            Value::Array(a) => Value::Array(a.iter().map(|x| resolve_refs(x, defs)).collect()),
+            other => other.clone(),
+        }
+    }
+
+    /// The validation-relevant shape of a schema: prose (`description`,
+    /// `default`, `format`) dropped, `$ref`s resolved, and the two
+    /// spellings of nullability (`type: [T, "null"]` vs
+    /// `anyOf: [T, {"type": "null"}]`) folded to one. Two schemas with
+    /// the same shape accept exactly the same argument corpora.
+    fn validation_shape(v: &Value, defs: &serde_json::Map<String, Value>) -> Value {
+        let v = resolve_refs(v, defs);
+        match v {
+            Value::Object(m) => {
+                let mut out = serde_json::Map::new();
+                for (k, x) in &m {
+                    if matches!(k.as_str(), "description" | "default" | "format" | "title") {
+                        continue;
+                    }
+                    out.insert(k.clone(), validation_shape(x, defs));
+                }
+                // Fold anyOf: [branch, {"type": "null"}] into the branch
+                // with "null" added to its type set.
+                if let Some(Value::Array(branches)) = out.remove("anyOf") {
+                    let is_null = |b: &Value| {
+                        b["type"] == json!("null") && b.as_object().is_some_and(|o| o.len() == 1)
+                    };
+                    let (nulls, rest): (Vec<_>, Vec<_>) = branches.iter().partition(|b| is_null(b));
+                    if !nulls.is_empty() && rest.len() == 1 {
+                        if let Value::Object(mut branch) = rest[0].clone() {
+                            let mut types: Vec<Value> = match branch.remove("type") {
+                                Some(Value::Array(ts)) => ts,
+                                Some(t) => vec![t],
+                                None => vec![json!("object")],
+                            };
+                            if !types.contains(&json!("null")) {
+                                types.push(json!("null"));
+                            }
+                            types.sort_by_key(|t| t.to_string());
+                            branch.insert("type".into(), Value::Array(types));
+                            for (k, x) in branch {
+                                out.entry(k).or_insert(x);
+                            }
+                            return Value::Object(out);
+                        }
+                    }
+                    out.insert("anyOf".into(), Value::Array(branches));
+                }
+                if let Some(Value::Array(mut types)) = out.get("type").cloned() {
+                    types.sort_by_key(|t| t.to_string());
+                    types.dedup();
+                    out.insert("type".into(), Value::Array(types));
+                }
+                Value::Object(out)
+            }
+            Value::Array(a) => Value::Array(a.iter().map(|x| validation_shape(x, defs)).collect()),
+            other => other.clone(),
+        }
+    }
+
+    // M2 contract: both renderings describe the identical argument
+    // shape — a client on either shape validates the same calls.
+    #[test]
+    fn ref_schemas_resolve_to_the_inline_schemas() {
+        for t in registry() {
+            let inline = t.schema_with_style(SchemaStyle::Inline);
+            let referenced = t.schema_with_style(SchemaStyle::Ref);
+            let no_defs = serde_json::Map::new();
+            let defs = referenced
+                .get("$defs")
+                .and_then(Value::as_object)
+                .unwrap_or(&no_defs);
+            assert_eq!(
+                validation_shape(&referenced, defs),
+                validation_shape(&inline, &no_defs),
+                "{}: $ref schema validates differently from inline",
+                t.name
+            );
+            // Closed-object discipline holds in both shapes.
+            assert_eq!(inline["additionalProperties"], false, "{}", t.name);
+            assert_eq!(
+                validation_shape(&referenced, defs)["additionalProperties"],
+                false,
+                "{}",
+                t.name
+            );
+        }
+        // The served default (no opt-in) is the inline shape.
+        assert_eq!(schemas(), schemas_with_style(SchemaStyle::Inline));
+        let ref_list = schemas_with_style(SchemaStyle::Ref);
+        let names: Vec<&str> = ref_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), 12, "ref style lists every verb: {names:?}");
+    }
+
+    // M2 integration: every verb stays reachable while either list
+    // shape is served, and unknown verbs/fields still refuse loudly.
+    #[tokio::test]
+    async fn all_verbs_dispatch_under_both_schema_styles() {
+        use brain_embed::hash_embed::HashEmbedder;
+        use brain_store::BraindHome;
+
+        for style in [SchemaStyle::Inline, SchemaStyle::Ref] {
+            let listed = schemas_with_style(style);
+            assert_eq!(listed.as_array().unwrap().len(), 12, "{style:?}");
+
+            let home = tempfile::tempdir().unwrap();
+            let embedder = Arc::new(HashEmbedder::new(64));
+            let mut config = crate::config::Config::default();
+            config.origin.user = Some("tester".into());
+            config.origin.host = Some("testhost".into());
+            let state = AppState::open(
+                BraindHome::new(home.path()),
+                config,
+                embedder.clone(),
+                embedder,
+            )
+            .unwrap();
+            let s = "sess-m2";
+            dispatch(
+                &state,
+                s,
+                "attach",
+                json!({ "brains": ["alpha"], "create": true, "write": "alpha" }),
+            )
+            .await
+            .unwrap();
+            let learned = dispatch(
+                &state,
+                s,
+                "learn",
+                json!({ "title": "M2 note", "body": "schema diet keeps verbs reachable", "kind": "fact",
+                        "evidence": [{ "type": "file", "ref": "x.rs@abc123" }] }),
+            )
+            .await
+            .unwrap();
+            let refr = learned["ref"].as_str().unwrap().to_string();
+            dispatch(&state, s, "think", json!({ "query": "schema diet" }))
+                .await
+                .unwrap();
+            dispatch(
+                &state,
+                s,
+                "plan",
+                json!({ "brain": "alpha", "op": "add", "item_type": "task", "title": "t1" }),
+            )
+            .await
+            .unwrap();
+            dispatch(
+                &state,
+                s,
+                "state",
+                json!({ "brain": "alpha", "op": "declare", "collection": "facts", "description": "d",
+                        "schema": { "fields": [{ "name": "v", "kind": "string" }] } }),
+            )
+            .await
+            .unwrap();
+            dispatch(
+                &state,
+                s,
+                "query",
+                json!({ "brain": "alpha", "sql": "SELECT 1 AS n" }),
+            )
+            .await
+            .unwrap();
+            dispatch(
+                &state,
+                s,
+                "bus",
+                json!({ "op": "publish", "brain": "alpha", "class": "chat", "body": "hi" }),
+            )
+            .await
+            .unwrap();
+            dispatch(&state, s, "discover", json!({})).await.unwrap();
+            dispatch(
+                &state,
+                s,
+                "forget",
+                json!({ "ref": refr, "reason": "m2 cleanup" }),
+            )
+            .await
+            .unwrap();
+            dispatch(&state, s, "detach", json!({ "brains": ["alpha"] }))
+                .await
+                .unwrap();
+        }
+        // Negative: unknown verb and unknown field refuse in either mode.
+        let home = tempfile::tempdir().unwrap();
+        let embedder = Arc::new(HashEmbedder::new(64));
+        let mut config = crate::config::Config::default();
+        config.origin.user = Some("tester".into());
+        config.origin.host = Some("testhost".into());
+        let state = AppState::open(
+            BraindHome::new(home.path()),
+            config,
+            embedder.clone(),
+            embedder,
+        )
+        .unwrap();
+        assert!(dispatch(&state, "s", "nope", json!({})).await.is_err());
+        assert!(dispatch(
+            &state,
+            "s",
+            "learn",
+            json!({ "title": "x", "body": "y", "kind": "fact", "bogus": 1 })
+        )
+        .await
+        .is_err());
     }
 }

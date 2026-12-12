@@ -14,13 +14,13 @@ pub(super) fn tools() -> Vec<Tool> {
     vec![
         tool!(
             "state",
-            "Collections: exact state that is not a task (decision registers, environment facts, test matrices). declare a schema once (its view descriptor is generated, so think finds the collection); put/get/delete documents by key; list with closed filters; collections lists what exists. Fields marked project are searchable through think.",
+            "Exact collections (not tasks): op declare|put|get|delete|list|collections.",
             StateArgs,
             state
         ),
         tool!(
             "query",
-            "Read-only SQL over one brain's exact plane (items, item_deps, item_events, item_refs, collections, documents — JSON bodies via json_extract). SELECT only, refused otherwise; time-limited and capped: rows, 64 columns, 1 MiB per value, 4 MiB per result, LIKE/GLOB patterns of 128 bytes. instr, replace, trim, unhex and json_patch are refused (their cost multiplies argument sizes).",
+            "Read-only SQL SELECT over one brain's exact plane; capped and time-limited.",
             QueryArgs,
             query
         ),
@@ -37,44 +37,46 @@ const LIST_MAX: usize = 500;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum StateOp {
-    /// Create a collection with its schema (once; schemas are not edited in place).
+    /// Declare a collection (once).
     Declare,
-    /// Upsert one document, validated against the schema.
+    /// Upsert one document.
     Put,
     /// Read one document by key.
     Get,
     /// Remove one document by key.
     Delete,
-    /// Documents of a collection, filtered on declared fields, by key order.
+    /// List documents by key.
     List,
-    /// Every collection in the brain with its schema and document count.
+    /// List collections + counts.
     Collections,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct StateArgs {
-    /// The brain holding the collection.
+    /// Brain holding the collection.
     brain: String,
     /// The operation.
     op: StateOp,
     #[serde(default)]
-    /// The collection (every op but `collections`).
+    /// Collection (every op but `collections`).
     collection: Option<String>,
+    // declare generates the collection's view descriptor, so think
+    // finds it; fields marked project are searchable through think.
     #[serde(default)]
-    /// declare: the field schema.
+    /// declare: field schema.
     schema: Option<CollectionSchema>,
     #[serde(default)]
-    /// declare: what the collection holds (prose; it is what a reader sees in `collections`).
+    /// declare: what the collection holds.
     description: Option<String>,
     #[serde(default)]
-    /// put / get / delete: the document key (no whitespace, control characters, or : # /).
+    /// put/get/delete: key (no whitespace or : # /).
     key: Option<String>,
     #[serde(default)]
-    /// put: the document, a JSON object matching the schema.
+    /// put: JSON object matching the schema.
     body: Option<Value>,
     #[serde(default)]
-    /// list: filters over declared fields, all of which must match.
+    /// list: filters (all must match).
     r#where: Vec<Filter>,
     #[serde(default)]
     /// list: page size (default 50, max 500).
@@ -196,15 +198,18 @@ const QUERY_MAX_ROWS: usize = 1000;
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct QueryArgs {
-    /// The brain whose state.sqlite to read.
+    /// Brain whose state.sqlite to read.
     brain: String,
-    /// One SELECT statement; ?1, ?2, … bind `params` in order.
+    // SELECT only, refused otherwise; caps: rows, 64 columns, 1 MiB
+    // per value, 4 MiB per result. instr/replace/trim/unhex/json_patch
+    // refuse (their cost multiplies argument sizes).
+    /// One SELECT; ?1, ?2 bind params in order.
     sql: String,
     #[serde(default)]
-    /// Positional scalar parameters (string, number, boolean, null).
+    /// Positional scalars (string, number, boolean, null).
     params: Vec<Value>,
     #[serde(default)]
-    /// Row cap (default 100, max 1000); `truncated` reports more rows existed.
+    /// Row cap (default 100, max 1000).
     limit: Option<usize>,
 }
 

@@ -36,7 +36,7 @@ use crate::bus::{BusError, EventSource, InboxDigest, InboxItem};
 pub(super) fn tools() -> Vec<Tool> {
     vec![tool!(
         "bus",
-        "The event bus: publish into a brain's log (chat; blocker — requires item_id and links the item's gate row in the same action; owner_question — requires recipient_agent_id, an agent_id or the literal 'owner' label pulled by owner-labeled sessions), delegate work (creates a docket item + an addressed delegation event; claim/propose/accept it via plan, and exactly one completion is queued durably for the delegator to pull), pull your session's unacked inbox (a page never advances the replay cursor), ack event_ids to advance it, read_ack to mark read without advancing, digest for the bounded unacked summary, resolve a blocker event (flips its gate row, threads a reply), and pin an event into exactly one decision record in the same space brain citing the event (a retry returns the original decision). An answer is publish with reply_to=<question event_id>; its class echoes the parent's. publish takes an optional request_id: a retry with the same id and payload replays the original ref — one event. Events are space-owned rows: a bundle brain refuses, publish/pin/delegate in its space (a plain brain is its own space). The sender is stamped from session registration (null when unregistered); recipient_agent_id is routing, not confidentiality.",
+        "Event bus: publish/inbox/ack/read_ack/digest/delegate/resolve/pin; publishing is queued durably, pulled by owner-labeled sessions, never pushed.",
         BusArgs,
         bus
     )]
@@ -52,20 +52,21 @@ const INBOX_MAX: usize = 500;
 enum BusOp {
     /// Append one event to a brain's log.
     Publish,
-    /// One page of this session's unacked inbox; never advances the cursor.
+    /// Inbox page (never advances the cursor).
     Inbox,
-    /// Advance the replay cursor over event_ids already handed to this session.
+    /// Advance the cursor over event_ids.
     Ack,
-    /// Mark event_ids read for this session's agent; never advances the cursor.
+    /// Mark read (never advances the cursor).
     ReadAck,
-    /// The bounded unacked summary: complete counts + top previews.
+    /// Bounded unacked summary.
     Digest,
-    /// Create a delegation: a docket item in the target brain plus
-    /// its delegation-class event, appended last (M3, item 42).
+    // Creates a docket item + its delegation-class event (M3, item 42);
+    // claim/propose/accept it via plan.
+    /// Create a delegation.
     Delegate,
-    /// Resolve a blocker event: flip its item_blockers row + thread a reply.
+    /// Resolve a blocker + thread a reply.
     Resolve,
-    /// Promote one event to exactly one decision record citing it.
+    /// Promote one event to one decision record.
     Pin,
 }
 
@@ -74,64 +75,85 @@ enum BusOp {
 struct BusArgs {
     /// The operation.
     op: BusOp,
+    // publish/resolve/pin: the brain whose log holds the event. Events
+    // are space-owned rows: in a bundle brain, use its space (a plain
+    // brain is its own space). The sender is stamped from session
+    // registration (null when unregistered).
     #[serde(default)]
-    /// publish / resolve / pin: the brain whose log holds the event (its space).
+    /// publish/resolve/pin: log-owning brain (its space).
     brain: Option<String>,
+    // Publish classes: chat | blocker | owner_question. blocker
+    // requires item_id (links its gate row); owner_question requires
+    // recipient_agent_id (an agent_id or 'owner'). delegation is minted
+    // by delegate; completion/presence_delta are daemon-emitted. An
+    // answer is a publish with reply_to set; its class echoes the
+    // parent's.
     #[serde(default)]
-    /// publish: the event class — chat | blocker | owner_question | delegation | completion | presence_delta. Chat, blocker and owner_question publish; delegation is minted by the delegate op, completion/presence_delta are daemon-emitted. Publishing queues durably; it never pushes to, wakes, or alerts any session — recipients pull at their next seam.
+    /// publish: chat|blocker|owner_question.
     class: Option<String>,
     #[serde(default)]
-    /// publish: the event body (bounded by the bus body cap). pin: the decision body (default: the event body). resolve: the reply body (default: 'resolved').
+    /// publish: body. pin: decision body. resolve: reply body.
     body: Option<String>,
     #[serde(default)]
-    /// resolve / pin: the one event id the op acts on.
+    /// resolve/pin: the event id acted on.
     event_id: Option<String>,
+    // pin: the decision title (default: the event body's first line; a
+    // pin retry returns the original decision). delegate: the new
+    // docket item's title.
     #[serde(default)]
-    /// pin: the decision title (default: the event body's first line).
-    /// delegate: the new docket item's title.
+    /// pin/delegate: title.
     title: Option<String>,
     #[serde(default)]
-    /// publish: brain/topic tags in the one subscription namespace.
+    /// publish: subscription tags.
     tags: Vec<String>,
+    // Routing only, never confidentiality.
     #[serde(default)]
-    /// publish: route to one registered agent's inbox (routing only, never confidentiality).
+    /// publish: recipient agent_id or 'owner'.
     recipient_agent_id: Option<String>,
     #[serde(default)]
-    /// publish: the ledger item id (in the target brain) this event joins.
+    /// publish: ledger item id joined.
     item_id: Option<i64>,
     #[serde(default)]
-    /// publish: the event_id this event replies to.
+    /// publish: event_id answered.
     reply_to: Option<String>,
+    // Caller-chosen durable receipt key: a retry with the same id and
+    // payload replays the original ref (one event).
     #[serde(default)]
-    /// publish: caller-chosen durable receipt key; a retry with the same id and payload replays the original ref.
+    /// publish: dedupe receipt key.
     request_id: Option<String>,
     #[serde(default)]
-    /// ack / read_ack: the event ids, as handed out by inbox.
+    /// ack/read_ack: event ids from inbox.
     event_ids: Vec<String>,
     #[serde(default)]
     /// inbox: page size (default 50, max 500).
     limit: Option<usize>,
     // ── delegate (M3, item 42) ──
     #[serde(default)]
-    /// delegate: address the delegation to one registered agent (exclusive with to_persona).
+    /// delegate: agent (exclusive with to_persona).
     to_agent_id: Option<String>,
+    // Addressed by persona: carried as a persona/<slug> tag, claimable
+    // by any subscriber of it.
     #[serde(default)]
-    /// delegate: address by persona instead — carried as a persona/<slug> tag, claimable by any subscriber of it.
+    /// delegate: persona addressed.
     to_persona: Option<String>,
+    // The item this delegation hops from; the new item's hop_count is
+    // its + 1.
     #[serde(default)]
-    /// delegate: the item (in this brain) this delegation hops from; the new item's hop_count is its + 1.
+    /// delegate: source item id.
     from_item: Option<i64>,
     #[serde(default)]
-    /// delegate: the new docket item's description (the assignment text).
+    /// delegate: assignment text.
     description: Option<String>,
+    // Intended claim mode (stored on the item; an explicit plan claim
+    // mode wins).
     #[serde(default)]
-    /// delegate: intended claim mode — read | ask | edit (stored on the item; an explicit plan claim mode wins).
+    /// delegate: read | ask | edit.
     mode: Option<String>,
     #[serde(default)]
-    /// delegate: the gate agent for accept/reject (default: the delegating session's agent_id).
+    /// delegate: gate agent (default: delegator).
     gate_agent_id: Option<String>,
     #[serde(default)]
-    /// delegate: the new item's item_type (default delegation).
+    /// delegate: item_type (default delegation).
     item_type: Option<String>,
 }
 

@@ -1,0 +1,1546 @@
+[
+  {
+    "description": "Bind brains or prefixes (plan/) to this session; create:true creates them, write sets the learn target, agent registers labels (returns agent_id, restored: fresh|live|expired).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "additionalProperties": false,
+          "description": "Register session labels; returns agent_id.",
+          "properties": {
+            "cwd": {
+              "default": null,
+              "description": "Working directory (default: attach cwd).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "harness": {
+              "default": null,
+              "description": "Harness (muse, claude, codex).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "harness_session": {
+              "default": null,
+              "description": "Harness session id.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model": {
+              "default": null,
+              "description": "Model serving this session.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "parent_agent_id": {
+              "default": null,
+              "description": "Spawning agent's agent_id (child sessions).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "persona": {
+              "default": null,
+              "description": "Persona label or record pointer.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "subscriptions": {
+              "default": null,
+              "description": "Tag-prefix subscriptions (replaces the set).",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "auto": {
+          "default": false,
+          "description": "Attach the cwd-mapped project brain.",
+          "type": "boolean"
+        },
+        "brains": {
+          "default": [],
+          "description": "Brain names (plan/foo) or prefixes (plan/).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "create": {
+          "default": false,
+          "description": "Create missing named brains (never a prefix).",
+          "type": "boolean"
+        },
+        "cwd": {
+          "default": null,
+          "description": "Repo path for project-brain auto-discovery.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "default": null,
+          "description": "With create: ranking description for the new brain.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "default": null,
+          "description": "With create: 'space'|'bundle' (one exact name only).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "space": {
+          "default": null,
+          "description": "With kind:'bundle': its space brain.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "window": {
+          "default": null,
+          "description": "Window days; 0 = unbounded.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "write": {
+          "default": null,
+          "description": "Default learn target (must be attached).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "attach"
+  },
+  {
+    "description": "Unbind names or prefixes from this session.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "brains": {
+          "description": "Names or prefixes to detach.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "brains"
+      ],
+      "type": "object"
+    },
+    "name": "detach"
+  },
+  {
+    "description": "List partitions; query/cwd ranks them, attach:<0..1> auto-attaches matches (+skills/), agents:true adds the roster.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "agents": {
+          "default": false,
+          "description": "Also return the agent roster.",
+          "type": "boolean"
+        },
+        "attach": {
+          "default": null,
+          "description": "Auto-attach threshold 0..1 (+skills/).",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cwd": {
+          "default": null,
+          "description": "Rank against this directory's context instead.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "query": {
+          "default": null,
+          "description": "Rank partitions against this text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rescan": {
+          "default": false,
+          "description": "Rebuild the catalog from disk.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "name": "discover"
+  },
+  {
+    "description": "Delete a brain partition (children survive); confirm must echo its name.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "brain": {
+          "description": "Brain to delete.",
+          "type": "string"
+        },
+        "confirm": {
+          "description": "Must echo the brain name exactly.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "brain",
+        "confirm"
+      ],
+      "type": "object"
+    },
+    "name": "delete"
+  },
+  {
+    "description": "Search attached brains (query/where) or follow one ref pointer; returns token-budgeted pointer envelopes.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "default": null,
+          "description": "Chunks after the focus (default 2).",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "as_of": {
+          "default": null,
+          "description": "Point-in-time search (RFC3339).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "before": {
+          "default": null,
+          "description": "Chunks before the focus (default 2).",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "brains": {
+          "default": [],
+          "description": "Search set (default: session attachments).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "budget_tokens": {
+          "default": null,
+          "description": "Token budget for the page.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "filter": {
+          "additionalProperties": false,
+          "description": "Record filters (search mode).",
+          "properties": {
+            "kind": {
+              "default": null,
+              "description": "Record kind.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "min_confidence": {
+              "default": null,
+              "description": "Minimum record confidence.",
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "tags": {
+              "default": [],
+              "description": "Free-form tags.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "topics": {
+              "default": [],
+              "description": "Taxonomy paths (parents match subtrees).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "window": {
+              "default": null,
+              "description": "Window days; 0 = unbounded.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "focus": {
+          "default": null,
+          "description": "Brain for focus telemetry.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "n": {
+          "default": null,
+          "description": "Page size.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "default": 0,
+          "description": "Paging offset.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "query": {
+          "default": null,
+          "description": "Search query (search mode).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "query_ref": {
+          "default": null,
+          "description": "Follow: query_ref from a view envelope; verified on follow.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ref": {
+          "default": null,
+          "description": "Follow pointer: brain:entity, #n/#a-b, items:<id>, <coll>:<key>.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "section": {
+          "default": null,
+          "description": "Section: breadcrumb substring.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "view": {
+          "default": null,
+          "description": "Follow view (by ref kind; see handler).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "where": {
+          "additionalProperties": false,
+          "default": null,
+          "description": "Row selection (ledger or collection + filters).",
+          "properties": {
+            "collection": {
+              "default": "items",
+              "description": "`items` (ledger, default) or a declared collection.",
+              "type": "string"
+            },
+            "filters": {
+              "default": [],
+              "description": "All must match (ledger or declared fields).",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "field": {
+                    "type": "string"
+                  },
+                  "op": {
+                    "description": "Filter op: eq|ne|lt|lte|gt|gte|contains.",
+                    "enum": [
+                      "eq",
+                      "ne",
+                      "lt",
+                      "lte",
+                      "gt",
+                      "gte",
+                      "contains"
+                    ],
+                    "type": "string"
+                  },
+                  "value": true
+                },
+                "required": [
+                  "field",
+                  "op",
+                  "value"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "ready": {
+              "default": false,
+              "description": "Ledger only: open, deps done.",
+              "type": "boolean"
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "think"
+  },
+  {
+    "description": "Write a new record; brain defaults to the session write target; kind view also needs query.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "description": "Markdown body.",
+          "type": "string"
+        },
+        "brain": {
+          "default": null,
+          "description": "Brain (default: session write target).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "confidence": {
+          "default": null,
+          "description": "Confidence in [0, 1].",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "evidence": {
+          "default": null,
+          "description": "Typed evidence entries.",
+          "items": {
+            "additionalProperties": false,
+            "description": "Grounding for a record; unknown keys refuse.",
+            "properties": {
+              "expect": {
+                "description": "Expected outcome (command evidence).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "interactive_ok": {
+                "description": "Server-set: human-confirmed command evidence.",
+                "type": "boolean"
+              },
+              "note": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "ref": {
+                "description": "`path@sha`, command line, URL, `notebooklm://…`, or brain pointer.",
+                "type": "string"
+              },
+              "type": {
+                "oneOf": [
+                  {
+                    "enum": [
+                      "file",
+                      "command",
+                      "url"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "const": "notebook",
+                    "description": "Notebook source (URL re-verified first).",
+                    "type": "string"
+                  },
+                  {
+                    "const": "transcript",
+                    "description": "Transcript provenance (host-only in exports).",
+                    "type": "string"
+                  },
+                  {
+                    "const": "record",
+                    "description": "Brain pointer; must resolve.",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "type",
+              "ref"
+            ],
+            "type": "object"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "fact | procedure | insight | decision | metric | episode | source | skill | persona | view",
+          "type": "string"
+        },
+        "links": {
+          "default": [],
+          "description": "[rel, pointer] pairs (stored canonically).",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "query": {
+          "additionalProperties": false,
+          "default": null,
+          "description": "kind view only: live SELECT descriptor.",
+          "properties": {
+            "brain": {
+              "description": "Brain read (default: the view's brain).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "params": {
+              "description": "Positional scalars (string, number, boolean, null).",
+              "items": true,
+              "type": "array"
+            },
+            "sql": {
+              "description": "One SELECT; ?1, ?2 bind params in order.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sql"
+          ],
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "strict": {
+          "default": null,
+          "description": "Refuse (not flag) unmet evidence contracts.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "tags": {
+          "default": [],
+          "description": "Free-form tags.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tier": {
+          "default": null,
+          "description": "seed | learned",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "Unique among current records.",
+          "type": "string"
+        },
+        "topics": {
+          "default": [],
+          "description": "Taxonomy paths.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "title",
+        "body",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "name": "learn"
+  },
+  {
+    "description": "Revise a record (changes+reason) or report outcome used|misleading|stale; not both.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "changes": {
+          "additionalProperties": false,
+          "description": "A revision (with reason).",
+          "properties": {
+            "body": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "confidence": {
+              "default": null,
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "evidence": {
+              "default": null,
+              "description": "Evidence (replaces inherited).",
+              "items": {
+                "additionalProperties": false,
+                "description": "Grounding for a record; unknown keys refuse.",
+                "properties": {
+                  "expect": {
+                    "description": "Expected outcome (command evidence).",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "interactive_ok": {
+                    "description": "Server-set: human-confirmed command evidence.",
+                    "type": "boolean"
+                  },
+                  "note": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ref": {
+                    "description": "`path@sha`, command line, URL, `notebooklm://…`, or brain pointer.",
+                    "type": "string"
+                  },
+                  "type": {
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "file",
+                          "command",
+                          "url"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "const": "notebook",
+                        "description": "Notebook source (URL re-verified first).",
+                        "type": "string"
+                      },
+                      {
+                        "const": "transcript",
+                        "description": "Transcript provenance (host-only in exports).",
+                        "type": "string"
+                      },
+                      {
+                        "const": "record",
+                        "description": "Brain pointer; must resolve.",
+                        "type": "string"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "ref"
+                ],
+                "type": "object"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "links": {
+              "default": null,
+              "description": "[rel, pointer] pairs (stored canonically).",
+              "items": {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "type": "array"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "query": {
+              "additionalProperties": false,
+              "default": null,
+              "description": "View records only: replacement query.",
+              "properties": {
+                "brain": {
+                  "description": "Brain read (default: the view's brain).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "params": {
+                  "description": "Positional scalars (string, number, boolean, null).",
+                  "items": true,
+                  "type": "array"
+                },
+                "sql": {
+                  "description": "One SELECT; ?1, ?2 bind params in order.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sql"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "tags": {
+              "default": null,
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "title": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "topics": {
+              "default": null,
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "outcome": {
+          "default": null,
+          "description": "used | misleading | stale (feedback, not a revision).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "default": null,
+          "description": "Why (required with changes).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ref": {
+          "description": "brain:entity pointer.",
+          "type": "string"
+        },
+        "strict": {
+          "default": null,
+          "description": "Refuse (not flag) unmet evidence contracts.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "type": "object"
+    },
+    "name": "relearn"
+  },
+  {
+    "description": "Tombstone a record; hard also records durable drop intent.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "hard": {
+          "default": false,
+          "description": "Also record durable drop intent.",
+          "type": "boolean"
+        },
+        "reason": {
+          "description": "Why.",
+          "type": "string"
+        },
+        "ref": {
+          "description": "brain:entity pointer.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "forget"
+  },
+  {
+    "description": "Plan ledger, one verb (items, deps, docket): op add|update|get|list|link|claim|release|propose|accept|reject.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "add_refs": {
+          "default": [],
+          "description": "[type, ref] pairs for the task.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "brain": {
+          "description": "The plan's brain.",
+          "type": "string"
+        },
+        "brains": {
+          "default": [],
+          "description": "get: related search set (default: attach set).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "checklist": {
+          "description": "claim/propose: full checklist (replace-all).",
+          "items": {
+            "additionalProperties": false,
+            "description": "Checklist entry (`idx` assigned in order).",
+            "properties": {
+              "done": {
+                "default": false,
+                "description": "Entry done.",
+                "type": "boolean"
+              },
+              "text": {
+                "description": "Entry text.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "text"
+            ],
+            "type": "object"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "data": {
+          "default": null,
+          "description": "JSON escape hatch."
+        },
+        "description": {
+          "default": null,
+          "description": "Searchable detail.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence": {
+          "default": [],
+          "description": "propose: evidence pointers (must resolve live).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "expect_status": {
+          "default": null,
+          "description": "CAS guard: current status must match.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_epoch": {
+          "default": null,
+          "description": "claim/propose: claim epoch must match.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "gate_agent_id": {
+          "default": null,
+          "description": "claim: gate agent for accept/reject.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "default": null,
+          "description": "Item id.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "item_type": {
+          "default": null,
+          "description": "Short slug (phase, bug, task).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lease_secs": {
+          "default": null,
+          "description": "claim: lease seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mode": {
+          "default": null,
+          "description": "claim: read | ask | edit (edit needs worktree).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "default": null,
+          "description": "Note on a status change.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "op": {
+          "description": "add | update | get | list | link | claim | release | propose | accept | reject",
+          "type": "string"
+        },
+        "priority": {
+          "default": null,
+          "description": "Priority (higher first).",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ready": {
+          "default": null,
+          "description": "List: open items whose deps are done.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "related": {
+          "default": null,
+          "description": "get: include related (default true).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "requires": {
+          "default": [],
+          "description": "Dependency item ids.",
+          "items": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "status": {
+          "default": null,
+          "description": "open | in_progress | blocked | done | dropped",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "default": null,
+          "description": "Item title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree": {
+          "default": null,
+          "description": "claim: worktree (required for mode edit).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "brain",
+        "op"
+      ],
+      "type": "object"
+    },
+    "name": "plan"
+  },
+  {
+    "description": "Exact collections (not tasks): op declare|put|get|delete|list|collections.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "default": null,
+          "description": "put: JSON object matching the schema."
+        },
+        "brain": {
+          "description": "Brain holding the collection.",
+          "type": "string"
+        },
+        "collection": {
+          "default": null,
+          "description": "Collection (every op but `collections`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "default": null,
+          "description": "declare: what the collection holds.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "default": null,
+          "description": "put/get/delete: key (no whitespace or : # /).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "default": null,
+          "description": "list: page size (default 50, max 500).",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "op": {
+          "description": "The operation.",
+          "oneOf": [
+            {
+              "const": "declare",
+              "description": "Declare a collection (once).",
+              "type": "string"
+            },
+            {
+              "const": "put",
+              "description": "Upsert one document.",
+              "type": "string"
+            },
+            {
+              "const": "get",
+              "description": "Read one document by key.",
+              "type": "string"
+            },
+            {
+              "const": "delete",
+              "description": "Remove one document by key.",
+              "type": "string"
+            },
+            {
+              "const": "list",
+              "description": "List documents by key.",
+              "type": "string"
+            },
+            {
+              "const": "collections",
+              "description": "List collections + counts.",
+              "type": "string"
+            }
+          ]
+        },
+        "schema": {
+          "additionalProperties": false,
+          "default": null,
+          "description": "declare: field schema.",
+          "properties": {
+            "fields": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "indexed": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "string",
+                          "number",
+                          "boolean"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "const": "text",
+                        "description": "Free text: `contains` only, never equality-indexed.",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "project": {
+                    "default": false,
+                    "description": "Include in the think-search projection.",
+                    "type": "boolean"
+                  },
+                  "required": {
+                    "default": false,
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "name",
+                  "kind"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "fields"
+          ],
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "where": {
+          "default": [],
+          "description": "list: filters (all must match).",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "op": {
+                "description": "Filter op: eq|ne|lt|lte|gt|gte|contains.",
+                "enum": [
+                  "eq",
+                  "ne",
+                  "lt",
+                  "lte",
+                  "gt",
+                  "gte",
+                  "contains"
+                ],
+                "type": "string"
+              },
+              "value": true
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "brain",
+        "op"
+      ],
+      "type": "object"
+    },
+    "name": "state"
+  },
+  {
+    "description": "Read-only SQL SELECT over one brain's exact plane; capped and time-limited.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "brain": {
+          "description": "Brain whose state.sqlite to read.",
+          "type": "string"
+        },
+        "limit": {
+          "default": null,
+          "description": "Row cap (default 100, max 1000).",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "params": {
+          "default": [],
+          "description": "Positional scalars (string, number, boolean, null).",
+          "items": true,
+          "type": "array"
+        },
+        "sql": {
+          "description": "One SELECT; ?1, ?2 bind params in order.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "brain",
+        "sql"
+      ],
+      "type": "object"
+    },
+    "name": "query"
+  },
+  {
+    "description": "Event bus: publish/inbox/ack/read_ack/digest/delegate/resolve/pin; publishing is queued durably, pulled by owner-labeled sessions, never pushed.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "default": null,
+          "description": "publish: body. pin: decision body. resolve: reply body.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "brain": {
+          "default": null,
+          "description": "publish/resolve/pin: log-owning brain (its space).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "class": {
+          "default": null,
+          "description": "publish: chat|blocker|owner_question.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "default": null,
+          "description": "delegate: assignment text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event_id": {
+          "default": null,
+          "description": "resolve/pin: the event id acted on.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event_ids": {
+          "default": [],
+          "description": "ack/read_ack: event ids from inbox.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "from_item": {
+          "default": null,
+          "description": "delegate: source item id.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "gate_agent_id": {
+          "default": null,
+          "description": "delegate: gate agent (default: delegator).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "item_id": {
+          "default": null,
+          "description": "publish: ledger item id joined.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "item_type": {
+          "default": null,
+          "description": "delegate: item_type (default delegation).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "default": null,
+          "description": "inbox: page size (default 50, max 500).",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mode": {
+          "default": null,
+          "description": "delegate: read | ask | edit.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "op": {
+          "description": "The operation.",
+          "oneOf": [
+            {
+              "const": "publish",
+              "description": "Append one event to a brain's log.",
+              "type": "string"
+            },
+            {
+              "const": "inbox",
+              "description": "Inbox page (never advances the cursor).",
+              "type": "string"
+            },
+            {
+              "const": "ack",
+              "description": "Advance the cursor over event_ids.",
+              "type": "string"
+            },
+            {
+              "const": "read_ack",
+              "description": "Mark read (never advances the cursor).",
+              "type": "string"
+            },
+            {
+              "const": "digest",
+              "description": "Bounded unacked summary.",
+              "type": "string"
+            },
+            {
+              "const": "delegate",
+              "description": "Create a delegation.",
+              "type": "string"
+            },
+            {
+              "const": "resolve",
+              "description": "Resolve a blocker + thread a reply.",
+              "type": "string"
+            },
+            {
+              "const": "pin",
+              "description": "Promote one event to one decision record.",
+              "type": "string"
+            }
+          ]
+        },
+        "recipient_agent_id": {
+          "default": null,
+          "description": "publish: recipient agent_id or 'owner'.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reply_to": {
+          "default": null,
+          "description": "publish: event_id answered.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "default": null,
+          "description": "publish: dedupe receipt key.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tags": {
+          "default": [],
+          "description": "publish: subscription tags.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "default": null,
+          "description": "pin/delegate: title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to_agent_id": {
+          "default": null,
+          "description": "delegate: agent (exclusive with to_persona).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to_persona": {
+          "default": null,
+          "description": "delegate: persona addressed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "type": "object"
+    },
+    "name": "bus"
+  }
+]

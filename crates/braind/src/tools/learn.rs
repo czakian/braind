@@ -6,19 +6,19 @@ pub(super) fn tools() -> Vec<Tool> {
     vec![
         tool!(
             "learn",
-            "Write a new record (version 1 of a new entity). brain defaults to the session's write target and refuses when neither is set. kind view is a descriptor: its prose body is what search finds, and its query (one SELECT, run live at think) is what answers.",
+            "Write a new record; brain defaults to the session write target; kind view also needs query.",
             LearnArgs,
             learn
         ),
         tool!(
             "relearn",
-            "Revise a record (changes + reason appends a new current version) OR report an outcome (used | misleading | stale) as feedback. Not both.",
+            "Revise a record (changes+reason) or report outcome used|misleading|stale; not both.",
             RelearnArgs,
             relearn
         ),
         tool!(
             "forget",
-            "Retire a record with a tombstone version. hard records a durable drop intent for the next compaction.",
+            "Tombstone a record; hard also records durable drop intent.",
             ForgetArgs,
             forget
         ),
@@ -30,8 +30,10 @@ pub(super) fn tools() -> Vec<Tool> {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct LearnArgs {
+    // Target brain; defaults to the session write target and refuses
+    // when neither is set.
     #[serde(default)]
-    /// Target brain (defaults to the session write target; refuses when neither is set).
+    /// Brain (default: session write target).
     brain: Option<String>,
     /// Unique among current records.
     title: String,
@@ -49,7 +51,7 @@ struct LearnArgs {
     /// Typed evidence entries.
     evidence: Option<Vec<brain_core::record::Evidence>>,
     #[serde(default)]
-    /// [rel, pointer] pairs; each pointer names a brain on this host (stored canonically).
+    /// [rel, pointer] pairs (stored canonically).
     links: Vec<(String, String)>,
     #[serde(default)]
     /// Confidence in [0, 1].
@@ -57,11 +59,15 @@ struct LearnArgs {
     #[serde(default)]
     /// seed | learned
     tier: Option<String>,
+    // Data standards (§8.4): strict refuses an unmet evidence contract
+    // instead of flagging needs_evidence.
     #[serde(default)]
-    /// Data standards (§8.4): an unmet evidence contract REFUSES instead of flagging needs_evidence (create-brain and corpus import run strict).
+    /// Refuse (not flag) unmet evidence contracts.
     strict: Option<bool>,
+    // kind view only (required there): one SELECT run live at think;
+    // it must run when learned.
     #[serde(default)]
-    /// kind view only (required there): the SELECT the descriptor runs at think — brain (default: the target brain), sql, params; the shape braind:query takes. It must run when learned.
+    /// kind view only: live SELECT descriptor.
     query: Option<brain_core::ViewQuery>,
 }
 
@@ -82,6 +88,21 @@ fn check_view_query(kind: Kind, query: Option<&brain_core::ViewQuery>) -> Result
 /// optional f16 colbert bytes, token count).
 pub(crate) type EmbeddedChunk = (Chunk, Option<Vec<f32>>, Option<Vec<u8>>, i32);
 
+/// The pure chunking branch shared by `embed_chunks` and dry-run
+/// counting: source/oversize bodies go through the markdown chunker,
+/// everything else is one headingless chunk.
+pub(crate) fn chunk_body(body: &str, kind: Kind) -> Vec<Chunk> {
+    if kind == Kind::Source || est_tokens(body) > DEFAULT_MAX_TOKENS {
+        chunk(body, ContentType::Markdown, DEFAULT_MAX_TOKENS)
+    } else {
+        vec![Chunk {
+            index: 0,
+            breadcrumb: String::new(),
+            text: body.to_string(),
+        }]
+    }
+}
+
 /// Chunk + embed one record body with the §5 isolation semantics: batch
 /// first, per-text retry, empty vector + warn — one unembeddable record
 /// must never brick the brain.
@@ -91,18 +112,10 @@ pub(crate) async fn embed_chunks(
     body: &str,
     kind: Kind,
 ) -> Result<Vec<EmbeddedChunk>> {
-    let pieces: Vec<Chunk> = if kind == Kind::Source || est_tokens(body) > DEFAULT_MAX_TOKENS {
-        chunk(body, ContentType::Markdown, DEFAULT_MAX_TOKENS)
-    } else {
-        vec![Chunk {
-            index: 0,
-            breadcrumb: String::new(),
-            text: body.to_string(),
-        }]
-    };
+    let pieces = chunk_body(body, kind);
     let texts: Vec<String> = pieces
         .iter()
-        .map(|c| brain_embed::embed_text(title, &c.text))
+        .map(|c| brain_embed::embed_text_current(title, &c.breadcrumb, &c.text))
         .collect();
 
     // The ONE write-time embedding path (batch → per-text → None): a
@@ -312,13 +325,13 @@ struct RelearnChanges {
     #[serde(default)]
     confidence: Option<f32>,
     #[serde(default)]
-    /// Typed evidence entries (replaces the inherited evidence).
+    /// Evidence (replaces inherited).
     evidence: Option<Vec<brain_core::record::Evidence>>,
     #[serde(default)]
-    /// [rel, pointer] pairs; each pointer names a brain on this host (stored canonically).
+    /// [rel, pointer] pairs (stored canonically).
     links: Option<Vec<(String, String)>>,
     #[serde(default)]
-    /// View records only: a replacement query (it must run).
+    /// View records only: replacement query.
     query: Option<brain_core::ViewQuery>,
 }
 
@@ -331,13 +344,15 @@ struct RelearnArgs {
     /// A revision (with reason).
     changes: Option<RelearnChanges>,
     #[serde(default)]
-    /// Why this revision exists (required with changes).
+    /// Why (required with changes).
     reason: Option<String>,
     #[serde(default)]
-    /// used | misleading | stale — a feedback event instead of a revision.
+    /// used | misleading | stale (feedback, not a revision).
     outcome: Option<String>,
+    // Data standards (§8.4): strict refuses an unmet evidence contract
+    // on the revision instead of flagging it.
     #[serde(default)]
-    /// Data standards (§8.4): an unmet evidence contract on the revision REFUSES instead of flagging.
+    /// Refuse (not flag) unmet evidence contracts.
     strict: Option<bool>,
 }
 
@@ -497,8 +512,9 @@ struct ForgetArgs {
     r#ref: String,
     /// Why.
     reason: String,
+    // Records a durable drop intent; compaction performs the drop.
     #[serde(default)]
-    /// Record a durable drop intent (compaction performs the physical drop).
+    /// Also record durable drop intent.
     hard: bool,
 }
 

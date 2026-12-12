@@ -7,7 +7,7 @@ pub(super) fn tools() -> Vec<Tool> {
     vec![
         tool!(
             "think",
-            "Search the session's merged space or follow one pointer. Search: query ranks records, view descriptors (their query runs live; the result is inlined) and projected rows; where alone is an exact query over the ledger or a collection, newest first, no embedding; both rank the selected rows by the text. Follow (ref): source-native views. Results are typed pointers (ref, source, follow hint, leads) with a source-specific payload.",
+            "Search attached brains (query/where) or follow one ref pointer; returns token-budgeted pointer envelopes.",
             ThinkArgs,
             think
         ),
@@ -23,7 +23,7 @@ struct ThinkFilter {
     /// Record kind.
     kind: Option<String>,
     #[serde(default)]
-    /// Taxonomy paths; parents match subtrees.
+    /// Taxonomy paths (parents match subtrees).
     topics: Vec<String>,
     #[serde(default)]
     /// Free-form tags.
@@ -31,9 +31,9 @@ struct ThinkFilter {
     #[serde(default)]
     /// Minimum record confidence.
     min_confidence: Option<f32>,
-    /// Window override in days for THIS query; 0 = unbounded.
+    // Window override in days for this query; 0 = unbounded.
     #[serde(default)]
-    /// Window override in days for THIS query; 0 = unbounded.
+    /// Window days; 0 = unbounded.
     window: Option<u32>,
 }
 
@@ -43,20 +43,26 @@ struct ThinkArgs {
     #[serde(default)]
     /// Search query (search mode).
     query: Option<String>,
+    // Exact row selection: alone it is an exact newest-first query (no
+    // embedding); with query the text ranks the selected rows. Records
+    // are never returned under a where.
     #[serde(default)]
-    /// Exact row selection (search mode): the ledger (collection items, the default) or a declared collection, with filters over its fields. Alone: exact, newest first. With query: the text ranks the selected rows. Records are never returned under a where.
+    /// Row selection (ledger or collection + filters).
     r#where: Option<brain_store::RowQuery>,
     #[serde(default)]
-    /// Pointer to follow (follow mode): brain:entity (record), brain:entity#n or #a-b (chunk / exact range), brain:items:<id> or brain:<collection>:<key> (row).
+    /// Follow pointer: brain:entity, #n/#a-b, items:<id>, <coll>:<key>.
     r#ref: Option<String>,
+    // Follow views by ref kind — chunk: context (default) | section |
+    // outline; record: record (default) | evidence | chain; view:
+    // result (default) | record | evidence | chain; row: row.
     #[serde(default)]
-    /// Follow view — records/chunks: context (default for a chunk) | section | outline | record (default for a record) | evidence | chain; view records: result (default) | record | evidence | chain; rows: row.
+    /// Follow view (by ref kind; see handler).
     view: Option<String>,
     #[serde(default)]
-    /// Page size (results per page).
+    /// Page size.
     n: Option<usize>,
     #[serde(default)]
-    /// Explicit search set — names or prefixes (overrides the session attach set).
+    /// Search set (default: session attachments).
     brains: Vec<String>,
     #[serde(default)]
     /// Record filters (search mode).
@@ -65,26 +71,37 @@ struct ThinkArgs {
     /// Token budget for the page.
     budget_tokens: Option<usize>,
     #[serde(default)]
-    /// Rank / cursor offset for paging.
+    /// Paging offset.
     offset: usize,
     #[serde(default)]
-    /// Brain to report focus telemetry for.
+    /// Brain for focus telemetry.
     focus: Option<String>,
-    /// Follow-mode navigation (§8.5): neighbors around a chunk pointer.
+    // Follow-mode navigation (§8.5): neighbours around a chunk pointer.
     #[serde(default)]
-    /// Context view: chunks before the focus (default 2).
+    /// Chunks before the focus (default 2).
     before: Option<usize>,
     #[serde(default)]
-    /// Context view: chunks after the focus (default 2).
+    /// Chunks after the focus (default 2).
     after: Option<usize>,
-    /// Follow-mode `section` view: a breadcrumb substring.
+    // Follow-mode `section` view: a breadcrumb substring.
     #[serde(default)]
-    /// Section view: a breadcrumb substring.
+    /// Section: breadcrumb substring.
     section: Option<String>,
+    #[serde(default)]
+    /// Follow: query_ref from a view envelope; verified on follow.
+    query_ref: Option<String>,
+    #[serde(default)]
+    /// Point-in-time search (RFC3339).
+    as_of: Option<String>,
 }
 
 pub async fn think(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
     let a: ThinkArgs = parse_args(args)?;
+    if a.r#ref.is_some() && a.as_of.is_some() {
+        return Err(refuse(
+            "as_of applies to search mode, not follow (pass ref)",
+        ));
+    }
     let searching = a.query.is_some() || a.r#where.is_some();
     match (searching, &a.r#ref) {
         (true, Some(_)) => Err(refuse(
@@ -105,11 +122,24 @@ async fn think_search(state: &AppState, session_id: &str, a: ThinkArgs) -> Resul
     if let Some(k) = &a.filter.kind {
         parse_kind(k)?;
     }
-    if a.before.is_some() || a.after.is_some() || a.section.is_some() {
+    if a.before.is_some() || a.after.is_some() || a.section.is_some() || a.query_ref.is_some() {
         return Err(refuse(
-            "before / after / section apply to follow mode (pass ref), not search",
+            "before / after / section / query_ref apply to follow mode (pass ref), not search",
         ));
     }
+    if a.as_of.is_some() && a.filter.window.is_some() {
+        return Err(refuse(
+            "as_of does not compose with filter.window; drop one or the other",
+        ));
+    }
+    let as_of = match &a.as_of {
+        Some(s) => Some(
+            chrono::DateTime::parse_from_rfc3339(s)
+                .map(|t| t.with_timezone(&chrono::Utc))
+                .map_err(|e| refuse(format!("malformed as_of timestamp {s:?}: {e}")))?,
+        ),
+        None => None,
+    };
     if a.r#where.is_some() && a.filter.window.is_some() {
         return Err(refuse(
             "where selects rows; filter.window scopes records — pass one or the other",
@@ -163,6 +193,10 @@ async fn think_search(state: &AppState, session_id: &str, a: ThinkArgs) -> Resul
             offset: a.offset,
             focus_brain,
             rows: a.r#where.clone(),
+            sparse: brain_search::SparseMode::from_env().enabled(),
+            blend: None,
+            as_of,
+            abstention: brain_search::AbstentionMode::from_env().enabled(),
         },
     )
     .await?;
@@ -189,6 +223,7 @@ async fn think_expand(state: &AppState, _session_id: &str, a: ThinkArgs) -> Resu
         section: a.section.clone(),
         budget_tokens: a.budget_tokens,
         offset: a.offset,
+        query_ref: a.query_ref.clone(),
     };
     Ok(follow(
         &attached,

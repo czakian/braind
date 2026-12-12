@@ -21,4 +21,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 half.workspace = true
+rusqlite.workspace = true
 tempfile = "3"

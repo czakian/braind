@@ -25,6 +25,8 @@ use crate::envelope::{
 };
 use crate::error::{invalid, Result};
 
+mod page;
+
 // §5.3: global pool size and blend weights.
 const TOP_K: usize = 100;
 const DEFAULT_N: usize = 8;
@@ -789,10 +791,7 @@ fn exact_candidates(
 ) -> Result<(Vec<Candidate>, Vec<usize>)> {
     // Each partition contributes what the page could reach: its newest
     // `offset + n + 1` rows cover any merged page at that offset.
-    let reach = args
-        .offset
-        .saturating_add(args.n.unwrap_or(DEFAULT_N).max(1))
-        .saturating_add(1);
+    let reach = page::reach(args.offset, args.n.unwrap_or(DEFAULT_N));
     let mut selected = Vec::new();
     for (brain_idx, store) in stores.iter().enumerate() {
         let Some(matches) = store.partition.select_rows(rows, Some(reach))? else {
@@ -2052,6 +2051,109 @@ mod tests {
             "an attached-but-irrelevant brain must truncate out of the global pool"
         );
         assert!(!resp.coverage.contains_key(&n("bb")));
+    }
+
+    #[tokio::test]
+    async fn partition_prefix_and_joint_maxsim() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pa, ka) = setup(&dir.path().join("a")).await;
+        let pb = Partition::create(&dir.path().join("bb"), &manifest("bb")).unwrap();
+        let kb = Knowledge::open_or_create(&pb.lance_dir(), DIM)
+            .await
+            .unwrap();
+        let stores = [
+            store(&pa, &ka),
+            AttachedBrain {
+                brain: n("bb"),
+                canonical: n("bb"),
+                partition: &pb,
+                knowledge: &kb,
+                window_floor: None,
+            },
+        ];
+        let rows = RowQuery {
+            collection: "items".into(),
+            filters: vec![],
+            ready: false,
+        };
+        let mut full = vec![];
+        for (idx, store) in stores.iter().enumerate() {
+            for i in 0..7 {
+                store
+                    .partition
+                    .ledger()
+                    .add(
+                        &brain_store::NewItem {
+                            item_type: "task".into(),
+                            title: format!("task {i}"),
+                            ..Default::default()
+                        },
+                        "test",
+                    )
+                    .unwrap();
+            }
+            // Force ties within and across both partitions on this private fixture.
+            rusqlite::Connection::open(store.partition.dir().join("state.sqlite"))
+                .unwrap()
+                .execute("UPDATE items SET updated_at = '2026-01-01T00:00:00Z'", [])
+                .unwrap();
+            for row in store.partition.select_rows(&rows, None).unwrap().unwrap() {
+                full.push((idx, row.row_ref));
+            }
+        }
+        full.sort_by_key(|(idx, key)| (*idx, std::cmp::Reverse(key.clone())));
+        for offset in 0..=15 {
+            for size in [0, 1, 3, 8, usize::MAX] {
+                let args = ThinkArgs {
+                    offset,
+                    n: Some(size),
+                    ..Default::default()
+                };
+                let (hits, ranked) = exact_candidates(&stores, &rows, &args).unwrap();
+                let actual: Vec<_> = ranked
+                    .iter()
+                    .skip(offset)
+                    .take(size.max(1).saturating_add(1))
+                    .map(|&i| hits[i].found.pointer.to_string())
+                    .collect();
+                let expected: Vec<_> = full
+                    .iter()
+                    .skip(offset)
+                    .take(size.max(1).saturating_add(1))
+                    .map(|(idx, key)| format!("{}:{key}", stores[*idx].brain))
+                    .collect();
+                assert_eq!(actual, expected, "offset {offset}, size {size}");
+            }
+        }
+
+        // Same group ID in two brains survives grouping. A separate z-score
+        // per singleton pool would be zero for BOTH of these candidates.
+        let e = HashEmbedder::new(DIM);
+        for (store, text) in stores.iter().zip(["botanical trivia", "path cost"]) {
+            learn(
+                store.partition,
+                store.knowledge,
+                &e,
+                "same",
+                "v1",
+                text,
+                text,
+                &[],
+                &[],
+            )
+            .await;
+        }
+        let args = ThinkArgs {
+            query: "path cost".into(),
+            blend: Some(BlendConfig::maxsim_only()),
+            ..Default::default()
+        };
+        let (candidates, ranked, _) = semantic_candidates(&stores, &e, &e, &args).await.unwrap();
+        assert_eq!(ranked.len(), 2);
+        let (winner, other) = (&candidates[ranked[0]], &candidates[ranked[1]]);
+        assert_eq!((winner.brain_idx, other.brain_idx), (1, 0));
+        assert!(winner.maxsim.unwrap() > other.maxsim.unwrap());
+        assert!(winner.blended > 0. && other.blended < 0.);
     }
 
     /// `where` alone pages through EVERY match: no per-partition cap ends

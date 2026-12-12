@@ -152,19 +152,48 @@ fn dot_blocked(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+mod maxsim;
+
+struct BlockedDots<'a> {
+    query: &'a TokenMatrix,
+    document: &'a TokenMatrix,
+}
+
+impl maxsim::Scores for BlockedDots<'_> {
+    type Value = f32;
+
+    fn initial_sum() -> f32 {
+        // Preserve Iterator::sum's signed zero, including an empty query.
+        std::iter::empty::<f32>().sum()
+    }
+
+    fn zero() -> f32 {
+        0.0
+    }
+
+    fn dot(&self, query: usize, doc: usize) -> f32 {
+        dot_blocked(self.query.row(query), self.document.row(doc))
+    }
+
+    fn maximum(a: f32, b: f32) -> f32 {
+        a.max(b)
+    }
+
+    fn add(a: f32, b: f32) -> f32 {
+        a + b
+    }
+}
+
 impl Reranker for BlockedMaxSim {
     fn maxsim(&self, query: &TokenMatrix, candidates: &[&TokenMatrix]) -> Vec<f32> {
         candidates
             .iter()
             .map(|doc| {
-                (0..query.tokens())
-                    .map(|qi| {
-                        let q = query.row(qi);
-                        (0..doc.tokens())
-                            .map(|di| dot_blocked(q, doc.row(di)))
-                            .fold(0.0f32, f32::max)
-                    })
-                    .sum()
+                let dots = BlockedDots {
+                    query,
+                    document: doc,
+                };
+                maxsim::score(&dots, query.tokens(), doc.tokens())
             })
             .collect()
     }
@@ -443,6 +472,43 @@ mod tests {
             "T Alpha › Beta unrelated body text"
         );
         assert_eq!(embed_text_conditional("T", "", "body"), "T body");
+    }
+
+    #[test]
+    fn maxsim_exhaustive_two_token_scores() {
+        // One-hot queries expose every entry of the 2x2 score matrix.
+        // Integer dots and sums here are exactly representable as f32.
+        let query = tm(&[&[1., 0.], &[0., 1.]]);
+        let empty = TokenMatrix {
+            dim: 2,
+            data: vec![],
+        };
+        let doc = tm(&[&[1., 2.]]);
+        assert_eq!(
+            BlockedMaxSim.maxsim(&empty, &[&doc])[0].to_bits(),
+            NaiveMaxSim.maxsim(&empty, &[&doc])[0].to_bits()
+        );
+        for mut code in 0..625 {
+            let [a, b, c, d] = std::array::from_fn(|_| {
+                let entry = code % 5 - 2;
+                code /= 5;
+                entry
+            });
+            let x = [a as f32, b as f32];
+            let y = [c as f32, d as f32];
+            let one = tm(&[&x]);
+            let both = tm(&[&x, &y]);
+            let permuted = tm(&[&y, &x, &x]);
+            let expected = (0.max(a).max(c) + 0.max(b).max(d)) as f32;
+            let docs = [&empty, &one, &both, &permuted];
+            let actual = BlockedMaxSim.maxsim(&query, &docs);
+            assert_eq!(actual, NaiveMaxSim.maxsim(&query, &docs));
+            assert_eq!(
+                actual,
+                [0., (0.max(a) + 0.max(b)) as f32, expected, expected]
+            );
+            assert!(actual[1] <= actual[2]);
+        }
     }
 
     // M8 oracle parity: BlockedMaxSim vs NaiveMaxSim on deterministic

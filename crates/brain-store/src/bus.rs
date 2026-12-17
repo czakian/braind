@@ -32,8 +32,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use brain_core::{BrainName, HostOrigin, NameSpec};
 use chrono::{DateTime, Datelike, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
-use serde::Serialize;
+use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, StoreError};
 use crate::partition::Partition;
@@ -1541,7 +1541,7 @@ pub struct GroupScope {
 /// Settlement target (A2/A9): the durable GROUP checkpoint for a
 /// group delivery, or the owning session/agent for a broadcast one.
 /// The acking member is evidence, never the target.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SettlementTarget {
     Broadcast { owner: String },
     Group { name: String },
@@ -1578,7 +1578,7 @@ impl SettlementTarget {
 /// Logical delivery identity (A9): (settlement_target, source
 /// incarnation, event_id, assignment_generation?). Broadcast and
 /// group obligations on the same event are independent identities.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryIdentity {
     pub target: SettlementTarget,
     pub source: BrainName,
@@ -1987,14 +1987,19 @@ impl GroupRegistry {
 }
 
 /// Durable snapshot of one group (scope + checkpoint + generation
-/// counter) for SQLite persistence by the caller. Members and the
-/// outstanding assignment are volatile (lease-governed) and are
-/// rebuilt by re-join after a restart.
+/// counter + last settled identity) for SQLite persistence by the
+/// caller. Members and the outstanding assignment are volatile
+/// (lease-governed) and are rebuilt by re-join after a restart.
+/// `last_settled` persists so a post-restart idempotent ack replay
+/// resolves via the replay shortcut instead of full checkpoint
+/// revalidation; `None` (rows written before it existed) keeps the
+/// previous behaviour.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupSnapshot {
     pub scope: GroupScope,
     pub checkpoint: Cursor,
     pub next_generation: u64,
+    pub last_settled: Option<DeliveryIdentity>,
 }
 
 impl GroupRegistry {
@@ -2003,6 +2008,7 @@ impl GroupRegistry {
             scope: g.scope.clone(),
             checkpoint: g.checkpoint.clone(),
             next_generation: g.next_generation,
+            last_settled: g.last_settled.clone(),
         })
     }
     pub fn snapshots(&self) -> Vec<GroupSnapshot> {
@@ -2012,6 +2018,7 @@ impl GroupRegistry {
                 scope: g.scope.clone(),
                 checkpoint: g.checkpoint.clone(),
                 next_generation: g.next_generation,
+                last_settled: g.last_settled.clone(),
             })
             .collect()
     }
@@ -2028,9 +2035,43 @@ impl GroupRegistry {
                 members: BTreeMap::new(),
                 outstanding: None,
                 next_generation: snap.next_generation,
-                last_settled: None,
+                last_settled: snap.last_settled,
             },
         );
+    }
+
+    /// The last settled delivery identity for `group`, if any.
+    pub fn last_settled(&self, group: &str) -> Option<DeliveryIdentity> {
+        self.groups.get(group).and_then(|g| g.last_settled.clone())
+    }
+
+    /// Read-only deliverability peek for presentation (digest):
+    /// would `member` be the assignee for `ev` right now? Mirrors
+    /// [`GroupRegistry::claim_assignment`] without mutating —
+    /// no assignment is created, no generation is consumed, and
+    /// nothing is settled. Settled events, a live outstanding
+    /// assignment for another member/event, and non-first live
+    /// members all peek `false`.
+    pub fn peek_deliverable(&self, group: &str, ev: &SourcedEvent, member: &str, now: i64) -> bool {
+        let Some(g) = self.groups.get(group) else {
+            return false;
+        };
+        if ev.incarnation.is_none() {
+            return false; // claim would refuse: no delivery identity
+        }
+        if g.checkpoint.position(&ev.source) >= ev.event.seq && ev.event.seq >= 1 {
+            return false; // already settled for the group
+        }
+        if let Some(a) = &g.outstanding {
+            if a.lease_until > now {
+                return a.assignee == member
+                    && a.identity.event_id == ev.event.event_id
+                    && a.identity.source == ev.source
+                    && a.identity.incarnation == ev.incarnation.clone().unwrap_or_default();
+            }
+            // Expired lease frees the slot (as in claim): fall through.
+        }
+        Self::live_members(g, now).first().map(String::as_str) == Some(member)
     }
 }
 
@@ -5220,6 +5261,94 @@ mod tests {
         assert_eq!(s.checkpoint.position(&n1_source()), 1);
         let s2 = r.settle_ack("g", &ev, &a.identity, "alice", 0).unwrap();
         assert!(s2.idempotent_replay);
+    }
+
+    #[test]
+    fn n1_peek_deliverable_is_assignment_gated_and_read_only() {
+        let mut r = n1_registry();
+        let ev = n1_ev(1, E1);
+        // Unassigned: deterministic first live member only.
+        assert!(r.peek_deliverable("g", &ev, "alice", 0));
+        assert!(!r.peek_deliverable("g", &ev, "bob", 0));
+        // Peek created no assignment and consumed no generation.
+        assert!(r.outstanding("g").is_none());
+        let a = r
+            .claim_assignment("g", &ev, "alice", 0, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.identity.generation, Some(1));
+        assert!(r.peek_deliverable("g", &ev, "alice", 0));
+        assert!(!r.peek_deliverable("g", &ev, "bob", 0));
+        // Settled: nobody sees it any more.
+        r.settle_ack("g", &ev, &a.identity, "alice", 0).unwrap();
+        assert!(!r.peek_deliverable("g", &ev, "alice", 0));
+        assert!(!r.peek_deliverable("g", &ev, "bob", 0));
+        // Lease expiry frees the peek slot exactly like claim: the
+        // first live member peeks deliverable again after expiry.
+        let ev2 = n1_ev(2, E2);
+        let a2 = r
+            .claim_assignment("g", &ev2, "alice", 0, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a2.assignee, "alice");
+        // Holder disconnects, leaving bob first live: while her
+        // lease lives bob peeks false; at expiry he peeks true.
+        // (Without the lease check, bob would peek true at 9.)
+        assert!(!r.disconnect("g", "alice"), "durable group survives");
+        assert!(!r.peek_deliverable("g", &ev2, "bob", 9));
+        assert!(
+            r.peek_deliverable("g", &ev2, "bob", 10),
+            "expired lease frees slot"
+        );
+    }
+
+    #[test]
+    fn n1_delivery_identity_serde_round_trips() {
+        let ev = n1_ev(3, E3);
+        let id =
+            DeliveryIdentity::for_event(SettlementTarget::Group { name: "g".into() }, &ev, Some(7))
+                .unwrap();
+        let json = serde_json::to_string(&id).unwrap();
+        assert!(json.contains("\"Group\""), "pinned shape: {json}");
+        let back: DeliveryIdentity = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, id);
+    }
+
+    #[test]
+    fn n1_last_settled_survives_snapshot_restore_and_replays() {
+        let mut r = n1_registry();
+        let ev = n1_ev(1, E1);
+        let a = r
+            .claim_assignment("g", &ev, "alice", 0, 100)
+            .unwrap()
+            .unwrap();
+        r.settle_ack("g", &ev, &a.identity, "alice", 0).unwrap();
+        let snap = r.snapshot("g").unwrap();
+        assert_eq!(snap.last_settled.as_ref(), Some(&a.identity));
+        // Restart: snapshot/restore, members re-join, replay resolves
+        // via the persisted shortcut (idempotent, no regression).
+        let mut r2 = GroupRegistry::new();
+        r2.restore(snap);
+        assert_eq!(r2.last_settled("g").as_ref(), Some(&a.identity));
+        let spec = n1_spec("g", &["space"], Durability::Durable);
+        r2.join("alice", &spec, 1000, &Cursor::new()).unwrap();
+        r2.join("bob", &spec, 1000, &Cursor::new()).unwrap();
+        let replay = r2.settle_ack("g", &ev, &a.identity, "bob", 0).unwrap();
+        assert!(replay.idempotent_replay);
+        assert_eq!(replay.checkpoint.position(&n1_source()), 1);
+        // Stale generation still refuses after restore: a fresh
+        // event acked under a wrong generation settles nothing.
+        let ev2 = n1_ev(2, E2);
+        let a2 = r2
+            .claim_assignment("g", &ev2, "alice", 0, 100)
+            .unwrap()
+            .unwrap();
+        let mut wrong = a2.identity.clone();
+        wrong.generation = Some(999);
+        assert!(matches!(
+            r2.settle_ack("g", &ev2, &wrong, "alice", 0).unwrap_err(),
+            StoreError::StaleGeneration { .. }
+        ));
     }
 
     #[test]

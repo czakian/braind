@@ -129,12 +129,17 @@ CREATE TABLE role_state (
 "#;
 
 /// v4 (N1 group wiring): durable group checkpoint state.
+/// `last_settled_json` was added compatibly within v4 (nullable
+/// column, added on open when missing): rows written before it
+/// existed carry NULL, which means "no persisted settled identity"
+/// and keeps the pre-existing replay behaviour.
 const GROUPS_DDL: &str = r#"
 CREATE TABLE group_state (
   name             TEXT PRIMARY KEY,
   scope_json       TEXT NOT NULL,
   checkpoint_blob  BLOB,
   next_generation  INTEGER NOT NULL DEFAULT 0,
+  last_settled_json TEXT,
   updated_at       TEXT NOT NULL
 );
 "#;
@@ -146,6 +151,7 @@ pub struct GroupCheckpointRow {
     pub scope_json: String,
     pub checkpoint_blob: Option<Vec<u8>>,
     pub next_generation: u64,
+    pub last_settled_json: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -416,6 +422,51 @@ fn registry_markers_snapshot(conn: &mut Connection) -> Result<(i32, i32, bool)> 
     Ok(markers)
 }
 
+/// Within-v4 compat: add `group_state.last_settled_json` when a
+/// v4 file predates it. No version bump — NULL means "no persisted
+/// settled identity" and preserves the old replay behaviour.
+fn group_settled_column_missing(conn: &Connection) -> Result<bool> {
+    // Plain autocommit read: never takes a write lock, so a racing
+    // opener's RESERVED lock cannot stall this check.
+    let has_table: bool = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='group_state'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? > 0;
+    if !has_table {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare("PRAGMA table_info(group_state)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(!cols.iter().any(|c| c == "last_settled_json"))
+}
+
+fn ensure_group_settled_column(conn: &mut Connection) -> Result<()> {
+    if !group_settled_column_missing(conn)? {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Re-check inside the write lock: a concurrent opener may have
+    // added the column first.
+    let missing = {
+        let mut stmt = tx.prepare("PRAGMA table_info(group_state)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        !cols.iter().any(|c| c == "last_settled_json")
+    };
+    if missing {
+        tx.execute(
+            "ALTER TABLE group_state ADD COLUMN last_settled_json TEXT",
+            [],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Create-or-open gate mirroring schema.rs: version and ownership are
 /// read BEFORE any pragma that touches the file, so a foreign file at
 /// the registry path is refused untouched (header, schema, journal
@@ -429,6 +480,7 @@ fn ensure_registry(conn: &mut Connection, path: &str) -> Result<()> {
     conn.pragma_update(None, "busy_timeout", 5_000)?;
     let (found, app, schema_empty) = registry_markers_snapshot(conn)?;
     if found == REGISTRY_SCHEMA_VERSION && app == REGISTRY_APP_ID {
+        ensure_group_settled_column(conn)?;
         return apply_pragmas(conn);
     }
     if found > REGISTRY_SCHEMA_VERSION {
@@ -478,6 +530,7 @@ fn ensure_registry(conn: &mut Connection, path: &str) -> Result<()> {
     let (found, app, schema_empty) = registry_markers(&tx)?;
     if found == REGISTRY_SCHEMA_VERSION && app == REGISTRY_APP_ID {
         tx.rollback()?;
+        ensure_group_settled_column(conn)?;
         return apply_pragmas(conn);
     }
     if found == 2 && app == REGISTRY_APP_ID {
@@ -513,6 +566,7 @@ fn migrate_registry_v1(conn: &mut Connection, path: &str) -> Result<()> {
     let (found, app, _) = registry_markers(&tx)?;
     if found == REGISTRY_SCHEMA_VERSION && app == REGISTRY_APP_ID {
         tx.rollback()?;
+        ensure_group_settled_column(conn)?;
         return apply_pragmas(conn);
     }
     if found != 1 || app != REGISTRY_APP_ID {
@@ -530,6 +584,7 @@ fn migrate_registry_v3(conn: &mut Connection, path: &str) -> Result<()> {
     let (found, app, _) = registry_markers(&tx)?;
     if found == REGISTRY_SCHEMA_VERSION && app == REGISTRY_APP_ID {
         tx.rollback()?;
+        ensure_group_settled_column(conn)?;
         return apply_pragmas(conn);
     }
     if found != 3 || app != REGISTRY_APP_ID {
@@ -547,6 +602,7 @@ fn migrate_registry_v2(conn: &mut Connection, path: &str) -> Result<()> {
     let (found, app, _) = registry_markers(&tx)?;
     if found == REGISTRY_SCHEMA_VERSION && app == REGISTRY_APP_ID {
         tx.rollback()?;
+        ensure_group_settled_column(conn)?;
         return apply_pragmas(conn);
     }
     if found != 2 || app != REGISTRY_APP_ID {
@@ -1415,21 +1471,22 @@ impl Registry {
 
     pub fn group_state(&self, name: &str) -> Result<Option<GroupCheckpointRow>> {
         let conn = self.conn.lock().unwrap();
-        let row = conn.query_row("SELECT scope_json,checkpoint_blob,next_generation,updated_at FROM group_state WHERE name=?1", params![name], |r| Ok((r.get::<_,String>(0)?, r.get::<_,Option<Vec<u8>>>(1)?, r.get::<_,i64>(2)?, r.get::<_,String>(3)?))).optional()?;
+        let row = conn.query_row("SELECT scope_json,checkpoint_blob,next_generation,last_settled_json,updated_at FROM group_state WHERE name=?1", params![name], |r| Ok((r.get::<_,String>(0)?, r.get::<_,Option<Vec<u8>>>(1)?, r.get::<_,i64>(2)?, r.get::<_,Option<String>>(3)?, r.get::<_,String>(4)?))).optional()?;
         match row {
             None => Ok(None),
-            Some((s, b, g, at)) => Ok(Some(GroupCheckpointRow {
+            Some((s, b, g, ls, at)) => Ok(Some(GroupCheckpointRow {
                 name: name.into(),
                 scope_json: s,
                 checkpoint_blob: b,
                 next_generation: g.max(0) as u64,
+                last_settled_json: ls,
                 updated_at: parse_ts(&at)?,
             })),
         }
     }
     pub fn list_group_states(&self) -> Result<Vec<GroupCheckpointRow>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT name,scope_json,checkpoint_blob,next_generation,updated_at FROM group_state ORDER BY name")?;
+        let mut stmt = conn.prepare("SELECT name,scope_json,checkpoint_blob,next_generation,last_settled_json,updated_at FROM group_state ORDER BY name")?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -1437,23 +1494,26 @@ impl Registry {
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<Vec<u8>>>(2)?,
                     r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut out = Vec::new();
-        for (n, s, b, g, at) in rows {
+        for (n, s, b, g, ls, at) in rows {
             out.push(GroupCheckpointRow {
                 name: n,
                 scope_json: s,
                 checkpoint_blob: b,
                 next_generation: g.max(0) as u64,
+                last_settled_json: ls,
                 updated_at: parse_ts(&at)?,
             });
         }
         Ok(out)
     }
     /// CAS publish: succeeds only when stored blob equals `expected` (None = row absent or blob NULL).
+    #[allow(clippy::too_many_arguments)]
     pub fn publish_group_checkpoint(
         &self,
         name: &str,
@@ -1461,6 +1521,7 @@ impl Registry {
         expected: Option<&[u8]>,
         new_blob: &[u8],
         next_generation: u64,
+        last_settled_json: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<bool> {
         let mut conn = self.conn.lock().unwrap();
@@ -1480,7 +1541,7 @@ impl Registry {
         if !matches {
             return Ok(false);
         }
-        tx.execute("INSERT INTO group_state (name,scope_json,checkpoint_blob,next_generation,updated_at) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(name) DO UPDATE SET scope_json=excluded.scope_json, checkpoint_blob=excluded.checkpoint_blob, next_generation=excluded.next_generation, updated_at=excluded.updated_at", params![name,scope_json,new_blob,next_generation as i64,fmt_ts(now)])?;
+        tx.execute("INSERT INTO group_state (name,scope_json,checkpoint_blob,next_generation,last_settled_json,updated_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(name) DO UPDATE SET scope_json=excluded.scope_json, checkpoint_blob=excluded.checkpoint_blob, next_generation=excluded.next_generation, last_settled_json=excluded.last_settled_json, updated_at=excluded.updated_at", params![name,scope_json,new_blob,next_generation as i64,last_settled_json,fmt_ts(now)])?;
         tx.commit()?;
         Ok(true)
     }
@@ -2150,6 +2211,85 @@ CREATE INDEX idx_presence_agent ON presence_events(agent_id, id);
             params![fmt_ts(t(0))],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn group_last_settled_persists_and_old_v4_rows_stay_compatible() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("registry.sqlite");
+        let reg = Registry::open(&path).unwrap();
+        // Publish without a settled identity (pre-existing behaviour).
+        assert!(reg
+            .publish_group_checkpoint("workers", "{}", None, &[1, 2, 3], 1, None, t(1))
+            .unwrap());
+        let row = reg.group_state("workers").unwrap().unwrap();
+        assert_eq!(row.last_settled_json, None);
+        // Publish with one: persisted verbatim, CAS still enforced.
+        assert!(reg
+            .publish_group_checkpoint(
+                "workers",
+                "{}",
+                Some(&[1, 2, 3]),
+                &[4, 5],
+                2,
+                Some("{\"event_id\":\"e1\"}"),
+                t(2),
+            )
+            .unwrap());
+        // CAS mismatch refuses and leaves last_settled untouched.
+        assert!(!reg
+            .publish_group_checkpoint(
+                "workers",
+                "{}",
+                Some(&[9, 9, 9]),
+                &[7],
+                3,
+                Some("{\"event_id\":\"other\"}"),
+                t(3),
+            )
+            .unwrap());
+        assert_eq!(
+            reg.group_state("workers")
+                .unwrap()
+                .unwrap()
+                .last_settled_json
+                .as_deref(),
+            Some("{\"event_id\":\"e1\"}")
+        );
+        drop(reg);
+        let reg2 = Registry::open(&path).unwrap();
+        let row = reg2.group_state("workers").unwrap().unwrap();
+        assert_eq!(
+            row.last_settled_json.as_deref(),
+            Some("{\"event_id\":\"e1\"}")
+        );
+        assert_eq!(row.next_generation, 2);
+        drop(reg2);
+
+        // A v4 file whose group_state predates the column opens
+        // compatibly: column added, settled reads as None.
+        let home2 = tempfile::tempdir().unwrap();
+        let path2 = home2.path().join("registry.sqlite");
+        {
+            let conn = Connection::open(&path2).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE group_state (name TEXT PRIMARY KEY, scope_json TEXT NOT NULL, checkpoint_blob BLOB, next_generation INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL);",
+            )
+            .unwrap();
+            conn.pragma_update(None, "application_id", REGISTRY_APP_ID)
+                .unwrap();
+            conn.pragma_update(None, "user_version", REGISTRY_SCHEMA_VERSION)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO group_state VALUES ('legacy','{}',X'0102',7,'2026-11-27T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+        let reg3 = Registry::open(&path2).unwrap();
+        let row = reg3.group_state("legacy").unwrap().unwrap();
+        assert_eq!(row.last_settled_json, None);
+        assert_eq!(row.next_generation, 7);
     }
 
     #[test]

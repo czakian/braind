@@ -2283,6 +2283,34 @@ impl AppState {
                 scope,
                 checkpoint,
                 next_generation: row.next_generation,
+                // Compat: rows written before last_settled was
+                // persisted carry NULL — no shortcut, old behaviour.
+                // A present-but-undecodable value is loud, like the
+                // checkpoint blob above.
+                last_settled: match row.last_settled_json.as_deref() {
+                    None => None,
+                    Some(s) => {
+                        let id: brain_store::DeliveryIdentity = serde_json::from_str(s)
+                            .map_err(|e| BusError::Internal(e.to_string()))?;
+                        if id.target
+                            != (brain_store::SettlementTarget::Group {
+                                name: row.name.clone(),
+                            })
+                        {
+                            return Err(BusError::Internal(format!(
+                                "group {} last_settled targets {:?}",
+                                row.name, id.target
+                            )));
+                        }
+                        if id.seq < 1 || id.incarnation.is_empty() || id.generation.is_none() {
+                            return Err(BusError::Internal(format!(
+                                "group {} last_settled is malformed: {id:?}",
+                                row.name
+                            )));
+                        }
+                        Some(id)
+                    }
+                },
             });
         }
         *guard = Some(reg);
@@ -2290,10 +2318,11 @@ impl AppState {
     }
 
     fn persist_group(&self, name: &str) -> Result<(), BusError> {
-        let snap = {
-            let guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
-            guard.as_ref().and_then(|g| g.snapshot(name))
-        };
+        // Hold the groups lock across snapshot + CAS publish so a
+        // concurrent persist cannot interleave a stale snapshot
+        // over a newer checkpoint/last_settled.
+        let guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let snap = guard.as_ref().and_then(|g| g.snapshot(name));
         let Some(snap) = snap else { return Ok(()) };
         let spec = brain_store::SubscriptionSpec::new(
             snap.scope.filters.clone(),
@@ -2301,11 +2330,27 @@ impl AppState {
             snap.scope.durability,
         )
         .map_err(|e| BusError::Internal(e.to_string()))?;
-        let expected = self
+        let current = self
             .registry
             .group_state(name)
-            .map_err(|e| BusError::Internal(e.to_string()))?
-            .and_then(|r| r.checkpoint_blob);
+            .map_err(|e| BusError::Internal(e.to_string()))?;
+        let expected = current.as_ref().and_then(|r| r.checkpoint_blob.clone());
+        let last_settled_json = match &snap.last_settled {
+            Some(id) => {
+                Some(serde_json::to_string(id).map_err(|e| BusError::Internal(e.to_string()))?)
+            }
+            None => None,
+        };
+        // Already durable (e.g. an idempotent replay re-publish):
+        // skip the write entirely.
+        if let Some(row) = &current {
+            if row.checkpoint_blob.as_deref() == Some(&snap.checkpoint.encode()[..])
+                && row.last_settled_json == last_settled_json
+                && row.next_generation == snap.next_generation
+            {
+                return Ok(());
+            }
+        }
         let ok = self
             .registry
             .publish_group_checkpoint(
@@ -2314,6 +2359,7 @@ impl AppState {
                 expected.as_deref(),
                 &snap.checkpoint.encode(),
                 snap.next_generation,
+                last_settled_json.as_deref(),
                 chrono::Utc::now(),
             )
             .map_err(|e| BusError::Internal(e.to_string()))?;
@@ -2414,7 +2460,15 @@ impl AppState {
             return Ok((false, None, None));
         }
         if let Some(out) = reg.outstanding(&name) {
-            if out.assignee == member && out.identity.event_id == ev.event.event_id {
+            // Mirror peek_deliverable: a live lease and the full
+            // (source, incarnation, event_id) identity must match;
+            // an expired lease falls through to a fresh claim.
+            if out.lease_until > now
+                && out.assignee == member
+                && out.identity.event_id == ev.event.event_id
+                && out.identity.source == ev.source
+                && out.identity.incarnation == ev.incarnation.clone().unwrap_or_default()
+            {
                 return Ok((true, Some(format!("group:{name}")), out.identity.generation));
             }
         }
@@ -2422,9 +2476,52 @@ impl AppState {
             .claim_assignment(&name, ev, &member, now, now + 300)
             .map_err(|e| BusError::Internal(e.to_string()))?
         {
-            Some(a) => Ok((true, Some(format!("group:{name}")), a.identity.generation)),
+            Some(a) => {
+                // Persist the bumped generation before delivery so a
+                // restart cannot reissue the same generation to a new
+                // holder (delayed pre-restart ack would pass fencing).
+                let gen = a.identity.generation;
+                drop(guard);
+                self.persist_group(&name)?;
+                Ok((true, Some(format!("group:{name}")), gen))
+            }
             None => Ok((false, None, None)),
         }
+    }
+
+    /// Digest visibility gate (DESIGN 15.5a): a group-only event is
+    /// visible in a digest only to its current assignee (or the
+    /// deterministic would-be assignee when unassigned). Read-only
+    /// peek — digest is presentation, never a handoff: it claims
+    /// nothing and settles nothing. Broadcast-matched and
+    /// non-group events are unaffected.
+    fn digest_group_visible(
+        &self,
+        session_id: &str,
+        session: &Session,
+        ev: &SourcedEvent,
+    ) -> Result<bool, BusError> {
+        if ev.event.class == brain_store::EventClass::PresenceDelta {
+            return Ok(true);
+        }
+        let Some(spec) = self.group_match(session, ev) else {
+            return Ok(true);
+        };
+        if self.broadcast_match(session, ev) {
+            return Ok(true);
+        }
+        let name = group_spec_name(&spec).expect("group");
+        let member = agent_key(session_id, session);
+        let now = chrono::Utc::now().timestamp();
+        // Load persisted group state on first use (restart / attach-only
+        // subscribe): without this, every group event is hidden until
+        // some other path happens to load the registry.
+        self.load_groups()?;
+        let guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(reg) = guard.as_ref() else {
+            return Ok(false);
+        };
+        Ok(reg.peek_deliverable(&name, ev, &member, now))
     }
 
     /// Target-aware ack (A9/A12): group target settles the durable group
@@ -2450,14 +2547,70 @@ impl AppState {
         if ack.event_ids.is_empty() {
             return Err(BusError::Internal("group ack requires event_ids".into()));
         }
+        // Group acks must name their assignment generation (A10):
+        // omitting it must never fall back to the server's current
+        // generation. Generations are 1-based; 0 is equally stale.
+        if ack.generation.is_none_or(|g| g == 0) {
+            return Err(BusError::StaleGeneration(
+                "group ack requires the assignment generation".into(),
+            ));
+        }
         let session = self.session(session_id);
         self.ensure_group_membership(session_id)?;
+        self.load_groups()?;
         let member = agent_key(session_id, &session);
         let resolved = self
             .resolve_for_session(session_id, &session, &ack.event_ids, false, true)
             .await?;
         let now = chrono::Utc::now().timestamp();
         for (ev, _brain, _local) in &resolved {
+            // Persisted replay shortcut (15.5b): the just-settled
+            // identity survived restart in group_state, so a replay
+            // of the same ack resolves through settle_ack's own
+            // idempotent path (membership + full A9 identity +
+            // checkpoint checks) instead of requiring a live
+            // outstanding assignment. The ack must name the settled
+            // generation exactly — a missing or mismatched one is
+            // stale. A successful replay re-publishes the checkpoint
+            // so a retry after a failed persist cannot report
+            // success for unpersisted state.
+            {
+                let mut guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+                let reg = guard.as_mut().expect("loaded");
+                if let Some(settled) = reg.last_settled(&name) {
+                    if settled.event_id == ev.event.event_id {
+                        // Build the identity from the resolved event
+                        // itself, never from the stored record: the
+                        // equality below (and settle_ack's own) then
+                        // genuinely verifies A9 (target, source,
+                        // incarnation, event_id, seq, generation).
+                        let constructed = brain_store::DeliveryIdentity::for_event(
+                            brain_store::SettlementTarget::Group { name: name.clone() },
+                            ev,
+                            ack.generation,
+                        )
+                        .map_err(|e| BusError::Internal(e.to_string()))?;
+                        if constructed != settled {
+                            return Err(BusError::StaleGeneration(format!(
+                                "group {name} settled identity {settled:?}, ack names {constructed:?}"
+                            )));
+                        }
+                        let s = reg
+                            .settle_ack(&name, ev, &constructed, &member, now)
+                            .map_err(|e| match e {
+                                StoreError::StaleGeneration { .. } => {
+                                    BusError::StaleGeneration(e.to_string())
+                                }
+                                other => BusError::Internal(other.to_string()),
+                            })?;
+                        if s.idempotent_replay {
+                            drop(guard);
+                            self.persist_group(&name)?;
+                            continue;
+                        }
+                    }
+                }
+            }
             // Build identity from the live outstanding assignment.
             let identity = {
                 let mut guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
@@ -2478,11 +2631,17 @@ impl AppState {
                         out.identity.event_id, ev.event.event_id
                     )));
                 }
-                let mut id = out.identity.clone();
-                if let Some(g) = ack.generation {
-                    id.generation = Some(g);
-                }
-                id
+                // Construct from the resolved event (never clone the
+                // stored identity, which would hide source/incarnation/
+                // seq mismatches from settle_ack); generation already
+                // proven present above.
+                let _ = out;
+                brain_store::DeliveryIdentity::for_event(
+                    brain_store::SettlementTarget::Group { name: name.clone() },
+                    ev,
+                    ack.generation,
+                )
+                .map_err(|e| BusError::Internal(e.to_string()))?
             };
             {
                 let mut guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
@@ -2661,7 +2820,24 @@ impl AppState {
         // must not write through a heartbeat touch (the dispatch
         // already recorded this call's activity; item 37).
         let session = self.session_snapshot(session_id);
+        // Assignment-gated digest (15.5a): load persisted group
+        // state (a read; membership itself is joined by subscribe /
+        // inbox paths, never by this pure-read digest), then drop
+        // group-only events this member is not the assignee for —
+        // from counts AND previews.
+        if !parse_group_specs(&session.subscriptions)?.is_empty() {
+            self.load_groups()?;
+        }
         let collected = self.collect_inbox(session_id, &session).await?;
+        let collected: Vec<(SourcedEvent, InboxItem)> = {
+            let mut kept = Vec::with_capacity(collected.len());
+            for (ev, item) in collected {
+                if self.digest_group_visible(session_id, &session, &ev)? {
+                    kept.push((ev, item));
+                }
+            }
+            kept
+        };
         let mut counts: Vec<(EventClass, u64)> = Vec::new();
         for class in EventClass::ALL {
             let n = collected.iter().filter(|(_, i)| i.class == class).count() as u64;

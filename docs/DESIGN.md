@@ -805,8 +805,8 @@ Every previously-open design question now has a decision in the body of this doc
 ## 15. Bus async injection (N1–N5, bus-async-injection branch)
 
 Status: implemented behind `[bus] wake = off | seam | on` (default **on**
-for real-verified adapters only — codex and supervised stream-json;
-muse stays seam until a live target passes its real cell, §15.1).
+for real-verified adapters only — codex, supervised stream-json, and
+muse with a live session target, §15.1).
 Real-harness drill: `crates/braind/tests/wake_real_drill.rs` (ignored,
 spawned drill sessions only). Frozen invariants hold throughout:
 cursor advances only on an agent's explicit ack; per-tag total order;
@@ -820,7 +820,7 @@ sessions keep working.
 |---|---|---|---|
 | codex | harness label `codex` + thread id | PASS: `codex queue --thread <id> --message <rendered> --resume`; warning+exit 0 = `unknown`, timeout = `unknown`, never auto-ack | PASS (2026-12-12, spawned drill thread only): `codex exec` thread, wake `accepted`, rollout contains the event id (turn observed), explicit ack via the shim session advanced the cursor — the woken agent's own ack is not proven (`wake_real_drill::real_codex_queue_wake`) |
 | stream-json (agy/claude) | shim `--supervise` / `with_supervised_program`; harness-specific framing probed real: claude needs `--verbose`, agy needs `--print=` last and `{"event":"user",…}` input (claude shape is rejected by agy) | PASS: one NDJSON user line per event, outcome `accepted` | PASS (2026-12-12, spawned supervised sessions in scratch dirs): claude assistant turn + agy `agent_response` steps observed, wake `accepted`, explicit ack advanced the cursor (`real_claude_supervised_wake`, `real_agy_supervised_wake`). Caveat: the woken agents tried `think` against their inherited (owner) MCP config, not the drill daemon — their own ack is not proven; ack was verified through the shim session, as in the fake drill |
-| muse | harness label `muse` + session id | PASS (unit): `muse session-message send --target <id>` | FAIL (2026-12-12): a completed `muse exec` session is not a live target — `session-message` returns `target_gone`/`target_not_found`, adapter outcome `failed`. `select_adapter` therefore routes muse to seam until a live attachable session passes |
+| muse | harness label `muse` + LIVE session target in `harness_session` (UUID or unique name from `muse sessions --json` of a running interactive session) | PASS (unit): `muse session-message send --target <id> --json`; exit-0 non-`accepted` status = `unknown`, `target_gone` = `failed` | PASS (2026-12-17, spawned drill session only): live interactive muse (tmux, echo provider, scratch dir) registered in `muse sessions --json`, shim wake `accepted`, pane `Received message from external agent` + session transcript contains the event id (turn observed), explicit ack via the shim session advanced the cursor; after the session exits the same target returns `target_gone`/`target_not_found` -> `failed` (`wake_real_drill::real_muse_session_message_wake`). A completed `muse exec` id is NOT a live target. Caveat as elsewhere: woken agent's own ack not proven |
 | seam (all, incl. interactive TUIs) | none | PASS: event buffered, outcome `deferred-to-seam`, digest rides next verb reply | n/a (fallback) |
 
 Wake is at-least-once + explicit-ack settlement + bounded duplicate
@@ -838,9 +838,17 @@ exist in code but are not yet exercised by a drill cell — open gap §15.5.
 [bus]
 wake = "on" # on (default) | off | seam
 # Per-mode defaults under `on`: codex = wake, supervised agy/claude
-# (stream-json) = wake, muse = seam (real cell failed), anything
-# unverified = seam. Set wake = "off" or "seam" to disable globally.
+# (stream-json) = wake, muse = wake with a live session target (seam
+# without one), anything unverified = seam. Set wake = "off" or "seam"
+# to disable globally.
 ```
+
+Launch wiring for muse: the shim's `harness_session` label
+(`--harness-session` / `BRAIND_SHIM_HARNESS_SESSION`) must carry the
+live session's UUID (or unique name) as listed by `muse sessions
+--json` for the running interactive session; that value is the
+`MuseAdapter` `--target`. A stale/completed-exec id fails closed
+(`failed`, protected pending retained), it does not fall back to seam.
 
 `off`/`seam`: shim selects the seam adapter. `on`: adapter selected from
 harness label + launch facts (`select_adapter`); unverified launches fall
@@ -907,12 +915,11 @@ is detected by the separate exit monitor; events remain unacked.
 
 ### 15.5 Open gaps (named, not smoothed over)
 
-1. Real-harness wake: codex + supervised agy/claude PASS with spawned
-   drill sessions (`wake_real_drill.rs`, §15.1); muse FAIL — a live
-   attachable muse session cell is still open (headless `exec` targets
-   are gone), so muse stays seam. Woken agents' own ack through their
+1. Real-harness wake: codex + supervised agy/claude + muse (live
+   interactive target) PASS with spawned drill sessions
+   (`wake_real_drill.rs`, §15.1). Woken agents' own ack through their
    inherited MCP config is not proven (ack verified via the shim).
-2. ~~Group runtime wiring + SQLite checkpoint persistence (§15.4).~~ Done: daemon group wiring + registry-v4 `group_state` persistence (`crates/braind/tests/group_wiring.rs`). Remaining sub-gap: group digest counts are not assignment-gated (digest is not a handoff), and `GroupRegistry` restore does not persist `last_settled`, so an idempotent group-ack replay after restart re-validates against the checkpoint instead of the replay shortcut.
+2. ~~Group runtime wiring + SQLite checkpoint persistence (§15.4).~~ Done: daemon group wiring + registry-v4 `group_state` persistence (`crates/braind/tests/group_wiring.rs`). ~~Remaining sub-gaps~~ Done: (a) group digest counts/previews are assignment-gated — `pull_digest`/`envelope_digest` filter group-only events through the read-only `GroupRegistry::peek_deliverable` (no claim, no settle; broadcast unaffected), so a non-assignee's digest never implies a handoff (`digest_is_assignment_gated_while_broadcast_counts`); (b) `last_settled` persists in registry-v4 `group_state.last_settled_json` (nullable within-v4 column, added on open when missing; NULL on pre-existing rows keeps the old behaviour), `GroupSnapshot`/`restore` round-trips it, and a post-restart replay of the settled ack is an idempotent no-op via the persisted shortcut while a stale generation still refuses (`settled_ack_replay_after_restart_is_idempotent_via_persisted_last_settled`, store `n1_last_settled_survives_snapshot_restore_and_replays`, registry `group_last_settled_persists_and_old_v4_rows_stay_compatible`).
 3. Generation-checked heartbeat renewal (`renew_role`) and fenced
    late-ack refusal through the daemon (§15.3).
 4. `wake_diag` / roster wake surfaces exercised by a drill; dropped-chat

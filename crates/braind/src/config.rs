@@ -255,8 +255,8 @@ pub struct BusConfig {
     /// per partition before another claim refuses.
     pub max_claims_per_agent: i64,
     /// Wake mode: off | seam | on (default on for real-verified
-    /// adapters only — codex + supervised stream-json; muse stays
-    /// seam until a live target passes, see DESIGN 15.1).
+    /// adapters only — codex + supervised stream-json + muse with a
+    /// live session target, see DESIGN 15.1).
     #[serde(default)]
     pub wake: WakeMode,
 }
@@ -519,7 +519,7 @@ mod tests {
             .contains("[bus] docket_lease_secs"));
         let zero: Config = toml::from_str("[bus]\nmax_hops = 0\n").unwrap();
         assert!(zero.bus.validate().unwrap_err().contains("[bus] max_hops"));
-        // Wake defaults on (real-verified adapters only; muse seam),
+        // Wake defaults on (real-verified adapters only),
         // parses off/seam, refuses garbage.
         assert_eq!(d.wake, WakeMode::On);
         let off: Config = toml::from_str("[bus]\nwake = \"off\"\n").unwrap();

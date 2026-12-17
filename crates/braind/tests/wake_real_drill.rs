@@ -316,60 +316,194 @@ fn walkdir(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     v
 }
 
+fn tmux(args: &[&str]) -> String {
+    let out = std::process::Command::new("tmux")
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+/// Kills the drill tmux session on drop (panic-safe cleanup).
+struct TmuxGuard(&'static str);
+impl Drop for TmuxGuard {
+    fn drop(&mut self) {
+        tmux(&["kill-session", "-t", self.0]);
+    }
+}
+
+fn muse_sessions() -> Vec<Value> {
+    let out = std::process::Command::new("muse")
+        .args(["sessions", "--json"])
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({"sessions":[]}));
+    v["sessions"].as_array().cloned().unwrap_or_default()
+}
+
+/// Live-target cell: spawn a drill-owned interactive muse session in a
+/// tmux pane (echo provider, scratch dir), address it by the UUID from
+/// `muse sessions --json`, and wake it through the shim. After the
+/// session is killed the same target is gone (sub-check at the end); a
+/// completed `muse exec` id is likewise not a target (host-probed:
+/// dead UUID -> target_gone/target_not_found, exit 1).
 #[tokio::test]
-#[ignore = "real harness: spawns a fresh muse exec session, then probes its (gone) target"]
+#[ignore = "real harness: spawns a fresh live muse session in tmux"]
 async fn real_muse_session_message_wake() {
     let scratch = tempfile::tempdir().unwrap();
-    let out = tokio::process::Command::new("muse")
-        .args(["exec", "--json", "--workspace"])
-        .arg(scratch.path())
-        .arg("Reply with exactly DRILL-MUSE-READY and nothing else.")
-        .output()
-        .await
-        .unwrap();
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let target = text
-        .lines()
-        .find_map(|l| {
-            let v: Value = serde_json::from_str(l).ok()?;
-            (v["stream"]["kind"] == "session")
-                .then(|| v["stream"]["id"].as_str().map(|s| s.to_string()))?
-        })
-        .expect("muse session id");
-    eprintln!("muse drill exec session {target}");
-    // Production routing keeps muse on seam (asserted in wake.rs unit
-    // tests); this cell probes MuseAdapter directly so it really
-    // exercises `muse session-message send` against the gone target.
+    let pane = "braind-muse-drill";
+    tmux(&["kill-session", "-t", pane]);
+    let before: Vec<String> = muse_sessions()
+        .iter()
+        .filter_map(|s| s["sessionId"].as_str().map(|x| x.to_string()))
+        .collect();
+    tmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        pane,
+        "-c",
+        &scratch.path().to_string_lossy(),
+        "muse --provider echo --disable-sandbox --disable-approval --trust-workspace 'drill ready'",
+    ]);
+    let _guard = TmuxGuard(pane);
+    let mut target = String::new();
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let label = scratch
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        if let Some(s) = muse_sessions().into_iter().find(|s| {
+            s["sessionId"]
+                .as_str()
+                .is_some_and(|id| !before.contains(&id.to_string()))
+                && s["openedBy"].as_str() == Some("tui")
+                && s["workspaceLabel"].as_str() == Some(label.as_str())
+        }) {
+            target = s["sessionId"].as_str().unwrap().to_string();
+            break;
+        }
+    }
+    assert!(
+        !target.is_empty(),
+        "live muse session never registered; sessions={:?}",
+        muse_sessions()
+    );
+    eprintln!("muse live drill session {target}");
     assert_eq!(
         braind::wake::select_adapter(WakeMode::On, Some("muse"), Some(&target), false),
-        braind::wake::AdapterKind::Seam
+        braind::wake::AdapterKind::Muse
     );
+    let home = tempfile::tempdir().unwrap();
+    let (state, addr) = daemon(home.path()).await;
+    let sid = "real-muse";
+    let mut client = ShimClient::with_session_id(
+        format!("http://{addr}"),
+        labels("muse", &target),
+        sid.into(),
+    )
+    .with_wake_mode(WakeMode::On)
+    .with_wake_timeout(Duration::from_secs(30));
+    client.start_eager_wake().await.unwrap();
+    let eid = publish(&state, 9204, "real muse live wake drill").await;
+    eprintln!("muse published event {eid}");
+    let st = state.clone();
+    let eid2 = eid.clone();
+    let accepted = wait_secs(
+        move || {
+            st.wake_outcomes_for(sid)
+                .iter()
+                .any(|o| o.event_id == eid2 && o.outcome == braind::wake::WakeOutcomeKind::Accepted)
+        },
+        120,
+        "muse accepted outcome",
+    )
+    .await;
+    eprintln!("muse outcomes: {:?}", state.wake_outcomes_for(sid));
+    // Turn observed: pane shows the external-agent turn and the session
+    // transcript (sessions/YYYY/MM/DD/<uuid>/session.jsonl) holds the full
+    // wake text (pane rendering ellipsizes the long event_id).
+    let eid3 = eid.clone();
+    let pane_owned = pane.to_string();
+    let target2 = target.clone();
+    let observed = wait_secs(
+        move || {
+            if !tmux(&["capture-pane", "-t", &pane_owned, "-p", "-S", "-200"])
+                .contains("Received message from external agent")
+            {
+                return false;
+            }
+            let root = std::path::Path::new(&std::env::var("HOME").unwrap())
+                .join(".local/share/muse/sessions");
+            walkdir(&root).iter().any(|p| {
+                p.to_string_lossy().contains(&target2)
+                    && std::fs::read_to_string(p)
+                        .unwrap_or_default()
+                        .contains(&eid3)
+            })
+        },
+        60,
+        "muse transcript contains wake event",
+    )
+    .await;
+    eprintln!(
+        "muse pane:\n{}",
+        tmux(&["capture-pane", "-t", pane, "-p", "-S", "-200"])
+    );
+    eprintln!("muse accepted={accepted} pane_observed={observed}");
+    assert!(
+        accepted && observed,
+        "muse live cell failed accepted={accepted} observed={observed}"
+    );
+    assert!(
+        ack_all(&mut client, &state, sid, &eid).await,
+        "explicit ack did not advance cursor"
+    );
+    tmux(&["kill-session", "-t", pane]);
+    // Wait until the registry drops the target before probing it as gone.
+    let target3 = target.clone();
+    wait_secs(
+        move || {
+            !muse_sessions()
+                .iter()
+                .any(|s| s["sessionId"].as_str() == Some(target3.as_str()))
+        },
+        30,
+        "muse registry drops killed session",
+    )
+    .await;
+    // Named sub-check: after the session exits its target is gone.
     let ev = braind::bus::BusEvent {
-        event_id: "real-muse-1".into(),
+        event_id: "real-muse-gone".into(),
         class: braind::bus::EventClass::Blocker,
         tag: A.into(),
-        preview: braind::bus::EventPreview::new("real muse wake drill"),
-        follow_ref: format!("{A}:events:real-muse-1"),
+        preview: braind::bus::EventPreview::new("gone check"),
+        follow_ref: format!("{A}:events:real-muse-gone"),
         at: "2026-12-12T00:00:00Z".into(),
         incarnation: Some("inc-real-muse".into()),
-        delivery_id: Some("inc-real-muse:real-muse-1".into()),
+        delivery_id: Some("inc-real-muse:real-muse-gone".into()),
         settlement_target: Some("broadcast:agent-1".into()),
         generation: None,
         wake_eligible: true,
     };
     let mut d = braind::wake::WakeDispatcher::new(Box::new(braind::wake::MuseAdapter {
         program: "muse".into(),
-        target,
+        target: target.clone(),
         timeout: Duration::from_secs(30),
     }));
-    let rec = d.dispatch(&ev).expect("muse outcome");
-    eprintln!("muse adapter outcome: {rec:?}");
-    // Named-failure cell: a completed `muse exec` session is not a live
-    // session-message target (target_gone/target_not_found).
+    let rec = d.dispatch(&ev).expect("muse gone outcome");
+    eprintln!("muse gone outcome: {rec:?}");
     assert_eq!(
         rec.outcome,
         braind::wake::WakeOutcomeKind::Failed,
         "{rec:?}"
     );
-    assert!(rec.adapter == "muse", "{rec:?}");
+    assert!(rec.reason.contains("target_gone"), "{rec:?}");
+    assert_eq!(
+        d.pending_protected_ids(),
+        vec!["real-muse-gone".to_string()]
+    );
 }

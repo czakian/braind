@@ -274,10 +274,18 @@ impl WakeAdapter for MuseAdapter {
         "muse"
     }
     fn inject(&mut self, _ev: &BusEvent, rendered: &str) -> InjectOutcome {
-        // `muse session-message send --target <id> < body`, pipes drained.
+        // `muse session-message send --target <id> --json < body`, pipes
+        // drained. Target must be a LIVE session (UUID or unique name from
+        // `muse sessions --json`); a completed `muse exec` id is gone.
         let mut cmd = Command::new(&self.program);
-        cmd.args(["session-message", "send", "--target", &self.target])
-            .stdin(Stdio::piped());
+        cmd.args([
+            "session-message",
+            "send",
+            "--target",
+            &self.target,
+            "--json",
+        ])
+        .stdin(Stdio::piped());
         // run_with_timeout sets piped stdout/stderr and drains them.
         // Write body via a wrapper: use sh-free direct spawn here reusing
         // the same drain pattern by piping stdin before spawn.
@@ -316,18 +324,33 @@ impl WakeAdapter for MuseAdapter {
         loop {
             match child.try_wait() {
                 Ok(Some(st)) => {
+                    let out = out_rx
+                        .and_then(|r| r.recv_timeout(Duration::from_secs(1)).ok())
+                        .unwrap_or_default();
                     let err = err_rx
                         .and_then(|r| r.recv_timeout(Duration::from_secs(1)).ok())
                         .unwrap_or_default();
-                    let _ = out_rx;
-                    return if st.success() {
-                        InjectOutcome::Accepted
-                    } else {
-                        InjectOutcome::Failed(format!(
-                            "muse session-message exit {:?}; stderr={}",
-                            st.code(),
+                    // Real muse --json: {"status":"accepted",...} on a live
+                    // target; {"status":"target_gone","error_code":
+                    // "target_not_found"} + exit 1 once it has exited.
+                    let status = serde_json::from_str::<serde_json::Value>(out.trim())
+                        .ok()
+                        .and_then(|v| v["status"].as_str().map(|s| s.to_string()));
+                    return match (st.success(), status.as_deref()) {
+                        (true, Some("accepted")) => InjectOutcome::Accepted,
+                        // Fail closed (A6): exit 0 without a parsed
+                        // `accepted` status is unknown, never success.
+                        (true, other) => InjectOutcome::Unknown(format!(
+                            "muse session-message exit 0 status={other:?}; stdout={} stderr={}",
+                            out.trim(),
                             err.trim()
-                        ))
+                        )),
+                        (false, _) => InjectOutcome::Failed(format!(
+                            "muse session-message exit {:?}; stdout={} stderr={}",
+                            st.code(),
+                            out.trim(),
+                            err.trim()
+                        )),
                     };
                 }
                 Ok(None) => {
@@ -535,10 +558,12 @@ pub fn select_adapter(
     }
     match harness.unwrap_or("") {
         "codex" if harness_session.is_some_and(|s| !s.is_empty()) => AdapterKind::Codex,
-        // Muse stays seam: the real cell failed — a completed
-        // `muse exec` session is not a live session-message target
-        // (`target_gone`/`target_not_found`, DESIGN 15.1). The
-        // MuseAdapter remains for a future live-target cell.
+        // Muse: harness_session must carry a LIVE session target — the
+        // UUID (or unique name) from `muse sessions --json` of a running
+        // interactive session. A completed `muse exec` id is gone
+        // (`target_gone`/`target_not_found` -> failed, protected pending
+        // retained for retry), never silently seam.
+        "muse" if harness_session.is_some_and(|s| !s.trim().is_empty()) => AdapterKind::Muse,
         "agy" | "claude" if supervised => AdapterKind::StreamJson,
         _ => AdapterKind::Seam,
     }
@@ -866,7 +891,11 @@ mod tests {
         let prog = fake_script(
             dir.path(),
             "fake-muse",
-            &format!("cat >> {}", log.display()),
+            &format!(
+                "echo \"$@\" >> {}.argv; cat >> {}; echo '{{\"status\":\"accepted\"}}'",
+                log.display(),
+                log.display()
+            ),
         );
         let mut d = WakeDispatcher::new(Box::new(MuseAdapter {
             program: prog,
@@ -877,6 +906,58 @@ mod tests {
         assert_eq!(rec.outcome, WakeOutcomeKind::Accepted);
         let logged = std::fs::read_to_string(&log).unwrap();
         assert!(logged.contains("e9"), "{logged}");
+        let argv = std::fs::read_to_string(format!("{}.argv", log.display())).unwrap();
+        assert!(
+            argv.contains("--target sess-9") && argv.contains("--json"),
+            "{argv}"
+        );
+        // Fail closed: empty / non-JSON exit-0 stdout is unknown + retained.
+        for (name, body) in [
+            ("fake-muse-empty", "cat >/dev/null; exit 0"),
+            ("fake-muse-junk", "cat >/dev/null; echo hi; exit 0"),
+        ] {
+            let p = fake_script(dir.path(), name, body);
+            let mut dd = WakeDispatcher::new(Box::new(MuseAdapter {
+                program: p,
+                target: "x".into(),
+                timeout: Duration::from_secs(5),
+            }));
+            let r = dd.dispatch(&ev("u1", EventClass::Blocker, "inc1")).unwrap();
+            assert_eq!(r.outcome, WakeOutcomeKind::Unknown, "{name}: {r:?}");
+            assert_eq!(dd.pending_protected_ids(), vec!["u1".to_string()]);
+        }
+    }
+
+    #[test]
+    fn muse_gone_target_is_failed_and_odd_status_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = fake_script(
+            dir.path(),
+            "fake-muse-gone",
+            "cat >/dev/null; echo '{\"status\":\"target_gone\",\"error_code\":\"target_not_found\"}'; echo 'session-message target is unavailable' >&2; exit 1",
+        );
+        let mut d = WakeDispatcher::new(Box::new(MuseAdapter {
+            program: gone,
+            target: "gone-1".into(),
+            timeout: Duration::from_secs(5),
+        }));
+        let rec = d.dispatch(&ev("g1", EventClass::Blocker, "inc1")).unwrap();
+        assert_eq!(rec.outcome, WakeOutcomeKind::Failed, "{rec:?}");
+        assert!(rec.reason.contains("target_gone"), "{rec:?}");
+        assert_eq!(d.pending_protected_ids(), vec!["g1".to_string()]);
+        let odd = fake_script(
+            dir.path(),
+            "fake-muse-odd",
+            "cat >/dev/null; echo '{\"status\":\"unavailable\"}'; exit 0",
+        );
+        let mut d2 = WakeDispatcher::new(Box::new(MuseAdapter {
+            program: odd,
+            target: "x".into(),
+            timeout: Duration::from_secs(5),
+        }));
+        let rec2 = d2.dispatch(&ev("g2", EventClass::Blocker, "inc1")).unwrap();
+        assert_eq!(rec2.outcome, WakeOutcomeKind::Unknown, "{rec2:?}");
+        assert_eq!(d2.pending_protected_ids(), vec!["g2".to_string()]);
     }
 
     #[test]
@@ -1022,9 +1103,21 @@ mod tests {
             select_adapter(WakeMode::On, Some("codex"), Some("t1"), false),
             AdapterKind::Codex
         );
-        // Muse real cell failed (target_gone): seam until a live target passes.
+        // Muse with a live session target wakes; without one it is seam.
         assert_eq!(
             select_adapter(WakeMode::On, Some("muse"), Some("s1"), false),
+            AdapterKind::Muse
+        );
+        assert_eq!(
+            select_adapter(WakeMode::On, Some("muse"), None, false),
+            AdapterKind::Seam
+        );
+        assert_eq!(
+            select_adapter(WakeMode::On, Some("muse"), Some(""), false),
+            AdapterKind::Seam
+        );
+        assert_eq!(
+            select_adapter(WakeMode::On, Some("muse"), Some("  "), false),
             AdapterKind::Seam
         );
         assert_eq!(

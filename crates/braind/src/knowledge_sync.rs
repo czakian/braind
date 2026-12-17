@@ -39,11 +39,13 @@ pub struct ExportReport {
 }
 
 pub fn is_transcript_derived(row: &RecordRow) -> bool {
-    serde_json::from_str::<Value>(&row.evidence)
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
+    // Fail closed: malformed or non-array evidence cannot prove the
+    // record is repo-safe, so it is excluded from the repo audience.
+    let Ok(v) = serde_json::from_str::<Value>(&row.evidence) else {
+        return true;
+    };
+    let Some(arr) = v.as_array() else { return true };
+    arr.iter()
         .any(|e| e.get("type").and_then(Value::as_str) == Some("transcript"))
 }
 
@@ -135,9 +137,10 @@ fn write_if_changed(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Remove `*.json` in `dir` whose stem is not in `keep` (stale exports
-/// superseded by tombstones/edits). Never touches other files.
-fn prune(dir: &Path, keep: &std::collections::BTreeSet<String>) -> Result<(), String> {
+/// Remove `*.json` in `dir` whose stem is not in `keep`, but only
+/// files this writer owns: content parses as JSON naming `brain`.
+/// Hand-written or foreign files are never deleted.
+fn prune(dir: &Path, keep: &std::collections::BTreeSet<String>, brain: &str) -> Result<(), String> {
     if !dir.exists() {
         return Ok(());
     }
@@ -147,7 +150,13 @@ fn prune(dir: &Path, keep: &std::collections::BTreeSet<String>) -> Result<(), St
         if p.extension().and_then(|x| x.to_str()) == Some("json") {
             if let Some(stem) = p.file_stem().and_then(|x| x.to_str()) {
                 if !keep.contains(stem) {
-                    std::fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                    let owned = std::fs::read_to_string(&p)
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                        .is_some_and(|v| v.get("brain").and_then(Value::as_str) == Some(brain));
+                    if owned {
+                        std::fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                    }
                 }
             }
         }
@@ -274,8 +283,8 @@ pub async fn export_brain_at(
             &mut files,
         )?;
     }
-    prune(&records_dir, &live_ids)?;
-    prune(&tombs_dir, &dead_ids)?;
+    prune(&records_dir, &live_ids, &brain)?;
+    prune(&tombs_dir, &dead_ids, &brain)?;
 
     // Markdown audit view: INDEX + one file per primary topic.
     let mut by_topic: BTreeMap<String, Vec<&RecordRow>> = BTreeMap::new();
@@ -344,9 +353,16 @@ pub async fn export_all_at(
     home: &BraindHome,
     knowledge_root: &Path,
 ) -> Result<Vec<ExportReport>, String> {
+    // Bare export refreshes only brains already tracked in the
+    // knowledge checkout; `add <name>` is how a new brain is tracked.
     let mut out = Vec::new();
     for name in discover_brains(home)? {
-        out.push(export_brain_at(home, &name, knowledge_root).await?);
+        if brain_out(knowledge_root, &name)
+            .join("manifest.json")
+            .exists()
+        {
+            out.push(export_brain_at(home, &name, knowledge_root).await?);
+        }
     }
     Ok(out)
 }

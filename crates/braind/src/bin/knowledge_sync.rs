@@ -9,9 +9,9 @@ knowledge-sync — write daemon brains to a braind-knowledge checkout
 
 USAGE:
   knowledge-sync export [--brain <name>] [--out <knowledge-root>] [--home <braind-home>]
-                        export one brain (or all brains) with audience=repo
+                        export one tracked brain (or all tracked brains), audience=repo
   knowledge-sync add <name> [--out <knowledge-root>] [--home <braind-home>]
-                        create brains/<name>/ from the daemon brain of that name
+                        start tracking brains/<name>/ from the daemon brain of that name
 
 ENV: BRAIND_HOME (default ~/.braind); --out defaults to ./braind-knowledge
 ";
@@ -23,10 +23,31 @@ fn die(m: impl std::fmt::Display) -> ! {
 fn val(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
+fn validate(args: &[String]) {
+    const FLAGS: [&str; 3] = ["--brain", "--out", "--home"];
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--help" || a == "-h" {
+            println!("{USAGE}");
+            std::process::exit(0);
+        } else if FLAGS.contains(&a.as_str()) {
+            match args.get(i + 1) {
+                Some(v) if !v.starts_with("--") => i += 2,
+                _ => die(format!("{a} needs a value\n{USAGE}")),
+            }
+        } else if a.starts_with("--") {
+            die(format!("unknown flag {a}\n{USAGE}"));
+        } else {
+            i += 1;
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    validate(&args);
     let home = val(&args, "--home")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("BRAIND_HOME").map(PathBuf::from))

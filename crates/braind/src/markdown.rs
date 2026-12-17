@@ -73,8 +73,13 @@ fn localize_query_brain(query: &str, local_brain: &str) -> String {
     let Ok(mut v) = serde_json::from_str::<Value>(query) else {
         return query.to_string();
     };
-    if v.get("brain").and_then(Value::as_str).is_some() {
-        v["brain"] = json!(local_brain);
+    if let Some(stored) = v.get("brain").and_then(Value::as_str) {
+        // Only localize this brain's own canonical spelling
+        // (`user/host/<local>`); a view targeting another brain
+        // (cross-brain or foreign-origin) must keep its target.
+        if stored == local_brain || stored.ends_with(&format!("/{local_brain}")) {
+            v["brain"] = json!(local_brain);
+        }
     }
     v.to_string()
 }
@@ -492,6 +497,12 @@ mod tests {
             "plan/foo",
         );
         assert!(q.contains("\"plan/foo\"") && !q.contains("testhost"), "{q}");
+        // Cross-brain view target is preserved, not overwritten.
+        let x = localize_query_brain(
+            "{\"brain\":\"tester/testhost/plan/bar\",\"sql\":\"SELECT 1\"}",
+            "plan/foo",
+        );
+        assert!(x.contains("plan/bar"), "{x}");
     }
 
     #[test]

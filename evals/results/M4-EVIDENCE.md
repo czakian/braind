@@ -240,3 +240,61 @@ criterion** (aggregate nDCG improves AND no named regression on
 q001/q006/q026/q028/q031), so **no default flip**: `BRAIND_EMBED_BREADCRUMB`
 remains opt-in, Legacy remains default, and no separate flip change
 is made. The variant compositions stay as tested A/B code only.
+
+## Breadcrumb-scoping follow-through (2026-12-17, this run)
+
+Variant (ONE principled rule, A/B-only pseudo-format 5, never stamped
+on a real brain): `brain_embed::embed_text_scoped` /
+`scope_breadcrumb` embeds only breadcrumb segments that are
+*distinctive* — not shared by sibling records. The harness
+(`shared_breadcrumb_segments` in `brain-evals`) computes segments
+appearing in the breadcrumbs of >= 2 distinct records (by record
+index, two-pass over pre-chunked records) and drops exactly those;
+surviving segments keep order, and an all-dropped breadcrumb composes
+byte-identically to legacy v1. Justification from the diagnosis
+above: q031's identical -0.1441 under prepend/append/conditional
+implicates competitor boosting from deep breadcrumbs; sibling-shared
+segments (the 9 personas' `Mandate`/`Constraints`/`Focus &
+priorities`/`Quality bar`/`Links` — the only 5 shared segments in
+the frozen corpus, logged by the harness) are repeated on every
+chunk of every sibling and carry no record-distinctive signal, so
+they are the segments a scoping rule should remove first. Corpus
+dependence caveat: promotion of this rule to a real format would
+need the shared set at write time (a corpus-wide state the current
+write path does not have); it remains an A/B experiment.
+
+Full candle comparison (13 prior arms + 3 scoped arms; same command
+as above plus `--candle-exact` for the M5 fixture, same models,
+36 queries SHA-256 `4a4b24ea…44950f` unchanged; raw
+`evals/results/candle-ab-m4m5.json`; legacy/breadcrumb arms
+reproduced the prior aggregates exactly):
+
+| arm | nDCG@10 | q001 | q006 | q026 | q028 | q031 |
+|---|---|---|---|---|---|---|
+| legacy-full (base) | 0.7984 | — | — | — | — | — |
+| breadcrumb-full (v2) | 0.8211 | +0.0068 | +0.0100 | -0.1144 | -0.1637 | -0.1441 |
+| breadcrumb-scoped-full | 0.8216 | +0.0068 | +0.0100 | -0.1144 | -0.1637 | -0.1441 |
+| breadcrumb-scoped-full+sparse-tiebreak | 0.8277 | +0.0155 | +0.0045 | -0.1144 | -0.0642 | -0.1441 |
+
+(deltas vs legacy-full; deterministic jitter 0.000000.)
+
+Scoped improves aggregate nDCG (+0.0232, marginally above v2's
++0.0227) but leaves every named regression byte-identical to
+breadcrumb-full: the dropped persona segments were not the
+competitors driving q026/q028/q031, and the relevant docs' unique
+H1 segments (kept by this rule) remain the dilution/boost source.
+**Judgement against the ORIGINAL conjunctive criterion (candle
+nDCG improves AND q001/q006/q031/q026/q028 no named regression
+beyond jitter): NOT met** — q026 -0.1144, q028 -0.1637, q031
+-0.1441 all persist. **No default flip**: `BRAIND_EMBED_BREADCRUMB`
+remains opt-in, Legacy remains default, no separate flip change is
+made. The scoped composition stays as tested A/B code only.
+
+Gemini gate (shared with the M5 stage this run): review
+`gemini-20261217-194710-b909`, final verdict `ready_with_nits`
+(needs_changes round fixed: misleading test renamed to
+`embed_text_scoped_drops_only_shared_segments` with
+all-dropped/whitespace/order assertions, shared-set computation
+extracted to a tested helper keyed on record index, dropped
+segments logged; remaining lows are the evidence-amendment and
+flag-scope nits dispositioned in M5-EVIDENCE).

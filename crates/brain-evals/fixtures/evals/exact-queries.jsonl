@@ -1,0 +1,16 @@
+{"id": "q037", "query": "target_similarity", "relevant": [{"doc": "promote", "grade": 2}]}
+{"id": "q038", "query": "last_verified_at restore_confidence", "relevant": [{"doc": "reground", "grade": 2}]}
+{"id": "q039", "query": "chunks_total", "relevant": [{"doc": "agentic", "grade": 2}]}
+{"id": "q040", "query": "brain:ulid", "relevant": [{"doc": "agentic", "grade": 2}, {"doc": "plan", "grade": 1}, {"doc": "orchestrator", "grade": 1}, {"doc": "relearn", "grade": 1}]}
+{"id": "q041", "query": "duplicate_of", "relevant": [{"doc": "learn", "grade": 2}, {"doc": "dedupe", "grade": 1}, {"doc": "synthesize", "grade": 1}]}
+{"id": "q042", "query": "supersede_with", "relevant": [{"doc": "relearn", "grade": 2}, {"doc": "reground", "grade": 1}]}
+{"id": "q043", "query": "subagent_type braind-agent", "relevant": [{"doc": "agentic", "grade": 2}, {"doc": "orchestrator", "grade": 1}]}
+{"id": "q044", "query": "activate_project", "relevant": [{"doc": "agentic", "grade": 2}, {"doc": "architect", "grade": 1}, {"doc": "orchestrator", "grade": 1}]}
+{"id": "q045", "query": "brain_status", "relevant": [{"doc": "brains", "grade": 2}]}
+{"id": "q046", "query": "attach_brains detach_brains", "relevant": [{"doc": "brains", "grade": 2}]}
+{"id": "q047", "query": "see_also", "relevant": [{"doc": "architect", "grade": 1}, {"doc": "debugger", "grade": 1}, {"doc": "implementer", "grade": 1}, {"doc": "junior_dev", "grade": 1}, {"doc": "orchestrator", "grade": 1}, {"doc": "reviewer", "grade": 1}, {"doc": "rust-perf", "grade": 1}, {"doc": "braind-conventions", "grade": 1}, {"doc": "dedupe", "grade": 1}, {"doc": "promote", "grade": 1}]}
+{"id": "q048", "query": "part_of", "relevant": [{"doc": "braind-conventions", "grade": 2}, {"doc": "rust-perf", "grade": 1}, {"doc": "analyst", "grade": 1}, {"doc": "synthesize", "grade": 1}]}
+{"id": "q049", "query": "list_brains", "relevant": [{"doc": "brains", "grade": 2}, {"doc": "architect", "grade": 1}, {"doc": "agentic", "grade": 1}, {"doc": "plan", "grade": 1}]}
+{"id": "q050", "query": "suggest_brains", "relevant": [{"doc": "agentic", "grade": 2}, {"doc": "architect", "grade": 1}, {"doc": "orchestrator", "grade": 1}, {"doc": "brains", "grade": 1}, {"doc": "synthesize", "grade": 1}, {"doc": "learn", "grade": 1}, {"doc": "plan", "grade": 1}, {"doc": "seed", "grade": 1}, {"doc": "think", "grade": 1}]}
+{"id": "q051", "query": "find_symbol", "relevant": [{"doc": "agentic", "grade": 2}, {"doc": "architect", "grade": 1}, {"doc": "junior_dev", "grade": 1}, {"doc": "analyst", "grade": 1}, {"doc": "plan", "grade": 1}]}
+{"id": "q052", "query": "dev/junior_dev", "relevant": [{"doc": "junior_dev", "grade": 2}, {"doc": "architect", "grade": 1}, {"doc": "orchestrator", "grade": 1}, {"doc": "agentic", "grade": 1}]}

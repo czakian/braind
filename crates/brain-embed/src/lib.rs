@@ -365,6 +365,44 @@ pub fn embed_text_conditional(title: &str, breadcrumb: &str, chunk_text: &str) -
     }
 }
 
+/// A/B variant (M4 breadcrumb-scoping follow-through): embed only the
+/// breadcrumb segments that are *distinctive* for this record.
+///
+/// Diagnosis (M4-EVIDENCE "Variant follow-through"): q031's -0.1441 is
+/// identical under prepend/append/conditional, implicating competitor
+/// boosting from deep breadcrumbs in competitor docs. A segment is
+/// therefore scoped out when it is not distinctive for this record:
+/// the caller supplies the set of segments appearing in the
+/// breadcrumbs of >= 2 distinct records (sibling-shared boilerplate
+/// such as the personas' shared `Mandate` / `Quality bar` headings,
+/// repeated on every chunk of every sibling and so able to boost a
+/// whole family of competitors on a broad query). Segments unique to
+/// one record keep their original order. When no segment survives,
+/// the composition is byte-identical to legacy v1.
+pub fn scope_breadcrumb(
+    breadcrumb: &str,
+    shared_segments: &std::collections::HashSet<String>,
+) -> String {
+    breadcrumb
+        .split('›')
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .filter(|seg| !shared_segments.contains(*seg))
+        .collect::<Vec<_>>()
+        .join(" › ")
+}
+
+/// Compose with [`scope_breadcrumb`] applied (M4 scoping variant).
+pub fn embed_text_scoped(
+    title: &str,
+    breadcrumb: &str,
+    chunk_text: &str,
+    shared_segments: &std::collections::HashSet<String>,
+) -> String {
+    let scoped = scope_breadcrumb(breadcrumb, shared_segments);
+    embed_text(title, &scoped, chunk_text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,6 +510,49 @@ mod tests {
             "T Alpha › Beta unrelated body text"
         );
         assert_eq!(embed_text_conditional("T", "", "body"), "T body");
+    }
+
+    #[test]
+    fn embed_text_scoped_drops_only_shared_segments() {
+        use std::collections::HashSet;
+        let shared: HashSet<String> = ["Mandate".to_string()].into_iter().collect();
+        // Shared boilerplate segment dropped; distinctive leaf kept.
+        assert_eq!(
+            scope_breadcrumb("Mandate › Dispatch contract", &shared),
+            "Dispatch contract"
+        );
+        // A record-unique segment survives even when it restates the
+        // title (sibling-distinctiveness is the only scoping rule).
+        assert_eq!(
+            embed_text_scoped(
+                "Brains — attachment and registry management",
+                "/brains — attach, detach, status, list, widen",
+                "registry body",
+                &shared
+            ),
+            "Brains — attachment and registry management /brains — attach, detach, status, list, widen registry body"
+        );
+        // Distinctive, non-title segment survives verbatim.
+        assert_eq!(
+            embed_text_scoped("Reground", "verify evidence still holds", "body", &shared),
+            "Reground verify evidence still holds body"
+        );
+        assert_eq!(embed_text_scoped("T", "", "body", &shared), "T body");
+        // All segments dropped == legacy; whitespace/separator-only too.
+        let all_shared: std::collections::HashSet<String> =
+            ["Mandate".to_string(), "Quality bar".to_string()]
+                .into_iter()
+                .collect();
+        assert_eq!(
+            embed_text_scoped("T", "Mandate › Quality bar", "body", &all_shared),
+            embed_text_legacy("T", "body")
+        );
+        assert_eq!(embed_text_scoped("T", "  ›  ", "body", &shared), "T body");
+        // Surviving segments keep their order.
+        assert_eq!(
+            scope_breadcrumb("Alpha › Mandate › Beta", &shared),
+            "Alpha › Beta"
+        );
     }
 
     #[test]

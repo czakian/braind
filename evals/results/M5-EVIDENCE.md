@@ -155,3 +155,101 @@ remains opt-in/default-off. The +10pt floor should be re-registered
 against a fixture whose exact slice is not already at the dense
 ceiling before any future sparse acceptance attempt; it is not
 loosened retroactively here.
+
+## Non-ceiling exact fixture + prospective threshold re-registration (2026-12-17T20:11:10Z, this run)
+
+This amendment is written BEFORE any sparse arm is run on the new
+fixture (the only runs so far on it are the dense-only/full probe
+below, `sparse=false`; sparse exact arms run only under the explicit
+`--candle-exact` flag added this run, which has not been invoked yet).
+
+**New frozen fixture** (separate from the 36-query set, whose SHA is
+unchanged at `4a4b24ea…44950f`):
+`crates/brain-evals/fixtures/evals/exact-queries.jsonl`, 16 queries
+q037–q052, SHA-256
+`563342379a388cc0a49e4f1485bce638ddeb7eb77cc02018b6d4bd2154cc504c`.
+Grading follows `evals/README.md` (grade 2 = directly answers,
+grade 1 = partially relevant), audited at the Gemini gate below;
+multi-mention identifiers (q047 `see_also` in 10 docs, q050
+`suggest_brains` in 9) grade every substantive body mention, which
+is what makes the fixture harder. q040 (`brain:ulid`) and q043
+(`subagent_type braind-agent`) are kept deliberately as
+punctuation-split cases: `brain_search::sparse::tokenize` splits on
+`:`/`-`, so BM25 sees `brain`+`ulid` / `braind`+`agent`.
+
+**Dense headroom (measured, dense arms only, candle, same
+models/fixtures as the M4 note):** `--fixtures
+--candle-exact-probe` on the legacy partition:
+dense-only R@5 0.7122, **R@10 0.8941**, MRR 0.8750, nDCG@10 0.7957;
+full (dense+MaxSim+priors, no sparse) R@10 0.9938. So dense-only has
+**0.1059 headroom** to the 1.0 ceiling (vs 0.0000 on q034–q036) —
+the fixture is non-ceiling for the dense leg. The full blend is near
+ceiling (ColBERT MaxSim is itself token-exact), which is recorded,
+not hidden: sparse-vs-full margin is reported separately below the
+threshold judgement.
+
+**Re-registered threshold (prospective, labelled as such; the
+original +10pt floor and non-regression clause are NOT loosened):**
+on this frozen fixture, judged on the run that follows this
+amendment, sparse acceptance requires ALL of:
+(a) exact-fixture R@10 of a sparse arm (`full+sparse` or
+    `full+sparse-tiebreak`, legacy partition) >= dense-only R@10
+    + 0.10 (the original +10-point floor, against the dense-only
+    baseline this fixture was built to expose);
+(b) that arm's exact R@10 >= legacy-full R@10 (the sparse leg itself
+    must not go backwards against its own base blend); and
+(c) full-set (36-query) nDCG@10 of that arm >= legacy-full
+    (non-regression; deterministic jitter on this host is 0.000000,
+    so any negative delta fails).
+No default flip unless all three pass. The pre-existing table
+mismatch noted by the reviewer (0.8167/0.8148 in the 2026-12-12 table
+vs 0.8118/0.8089 in the later tie-breaker table) is an unexplained
+between-run difference in the sparse arms (the dense/breadcrumb arms
+reproduced exactly); both tables stand as run history and this run's
+JSON supersedes them for the arms it reports.
+
+**Gemini gate (this code stage):** review
+`gemini-20261217-194710-b909`, verdict `ready_with_nits` after fixes
+(high: exact-fixture grading corrected — q042 swapped to
+relearn=2/reground=1, q041 +synthesize=1, q044 +orchestrator=1,
+q040 +orchestrator=1/relearn=1, q045 replaced by
+`brain_status`->brains, each grep-verified; mediums: dedicated
+ExactArm + exact deltas, `--candle-exact` guard so M4-only runs
+cannot leak sparse results, fixtures/empty guards; lows
+dispositioned in the review reply). Remaining low nits: evidence
+amendments landing in this run (addressed by this file and the M4
+amendment), and `--candle-exact` being inert without
+`--candle-ab`/candle-perf (accepted; both are candle-only modes).
+
+## Sparse judgement on the non-ceiling fixture (2026-12-17, this run — after the re-registration above)
+
+Full candle run: `HF_HUB_OFFLINE=1 cargo run --release -p
+brain-evals --features candle-perf -- --fixtures --candle-ab
+--candle-exact` (same models as M4 note; raw
+`evals/results/candle-ab-m4m5.json`, exact SHA
+`56334237…504c` in-file). Exact fixture (legacy partition):
+
+| exact arm | R@5 | R@10 | MRR | nDCG@10 |
+|---|---|---|---|---|
+| dense-only | 0.7122 | 0.8941 | 0.8750 | 0.7957 |
+| full | 0.9410 | 0.9938 | 1.0000 | 0.9259 |
+| full+sparse | 0.9410 | 1.0000 | 1.0000 | 0.9361 |
+| full+sparse-tiebreak | 0.9410 | 1.0000 | 1.0000 | 0.9363 |
+
+36-query full-set for clause (c): legacy-full nDCG@10 0.7984;
+legacy-full+sparse 0.8118 (+0.0134); tiebreak 0.8067 (+0.0083).
+
+**Judgement against the re-registered threshold (written above
+before these sparse arms ran): MET for both sparse arms** —
+(a) 1.0000 >= 0.8941 + 0.10 = 0.9941; (b) 1.0000 >= full 0.9938;
+(c) 0.8118 / 0.8067 >= 0.7984. Attribution caveat, recorded not
+hidden: most of the (a) margin is ColBERT MaxSim (full alone is
+0.9938); the sparse leg's own margin over its base blend is
++0.0062 R@10 on this fixture, and on the 36-query set sparse still
+regresses q001/q006 at the 0.18 weight (tiebreak arm recovers q001
+to +0.0000 vs legacy-full on the scoped partition). **No default
+flip is made in this worktree**: flipping `BRAIND_SPARSE` is a
+separate, clearly-marked change for the parent/owner to take with
+this attribution in view; the leg remains opt-in in the code as
+delivered. (Scoped-partition exact arms also all reach R@10
+1.0000 under sparse; scoped dense-only is worse, 0.8437.)

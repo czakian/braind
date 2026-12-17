@@ -91,6 +91,8 @@ async fn main() {
     let mut ablate = false;
     let mut candle = false;
     let mut candle_ab = false;
+    let mut candle_exact_probe = false;
+    let mut candle_exact = false;
     let mut args_iter = std::env::args().skip(1);
     // A malformed or missing gate value must not silently disable the
     // gate — that would pass CI on a typo.
@@ -121,6 +123,8 @@ async fn main() {
             "--ablate" => ablate = true,
             "--candle" => candle = true,
             "--candle-ab" => candle_ab = true,
+            "--candle-exact-probe" => candle_exact_probe = true,
+            "--candle-exact" => candle_exact = true,
             // The v0 in-memory index and its --lance switch are gone: the
             // partition store is the only retrieval path (matched v0 to
             // four decimals before the switch; that number is the floor).
@@ -129,6 +133,10 @@ async fn main() {
         }
     }
 
+    if candle_exact && !candle_ab {
+        eprintln!("brain-evals: --candle-exact requires --candle-ab");
+        std::process::exit(2);
+    }
     let root = find_root();
     println!("workspace root: {}", root.display());
 
@@ -270,6 +278,106 @@ async fn main() {
         return;
     }
 
+    if candle_exact_probe {
+        // M5 fixture-construction probe: DENSE arms only (no sparse leg
+        // is run), used to measure dense headroom before the fixture is
+        // frozen and any sparse threshold is re-registered.
+        #[cfg(not(feature = "candle-perf"))]
+        {
+            eprintln!("brain-evals: --candle-exact-probe needs --features candle-perf");
+            std::process::exit(2);
+        }
+        #[cfg(feature = "candle-perf")]
+        {
+            if !fixtures {
+                eprintln!("brain-evals: --candle-exact-probe requires --fixtures");
+                std::process::exit(2);
+            }
+            if sparse {
+                eprintln!("brain-evals: --candle-exact-probe is dense-only; --sparse is refused");
+                std::process::exit(2);
+            }
+            use sha2::Digest;
+            let cache = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+                .join(".braind/models");
+            let models = brain_embed::candle_embed::load(&cache, None)
+                .await
+                .expect("candle load (weights under ~/.braind/models)");
+            println!(
+                "exact-probe embedder: candle: {} @ {} (dim {}) + ColBERT {} @ {}",
+                models.embedder.id().model,
+                models.embedder.id().revision,
+                models.embedder.dim(),
+                models.encoder.id().model,
+                models.encoder.id().revision
+            );
+            let exact_path = corpus_root.join("evals/exact-queries.jsonl");
+            let exact_queries = load_queries(&exact_path);
+            if exact_queries.is_empty() {
+                eprintln!("brain-evals: no exact queries in {}", exact_path.display());
+                std::process::exit(1);
+            }
+            let qbytes = std::fs::read(&exact_path).expect("read exact queries");
+            println!(
+                "exact-probe queries: {} sha256:{:x}",
+                exact_queries.len(),
+                sha2::Sha256::digest(&qbytes)
+            );
+            let tmp_p = tempfile::tempdir().expect("tempdir");
+            let (p, k) = build_partition_enc_fmt(
+                tmp_p.path(),
+                entries,
+                models.embedder.as_ref(),
+                models.encoder.as_ref(),
+                Some(brain_embed::EMBED_TEXT_FORMAT_LEGACY),
+            )
+            .await;
+            println!(
+                "exact-probe partition: {} records",
+                k.record_count().await.expect("count")
+            );
+            let stores = [AttachedBrain {
+                brain: brain_store::BrainName::parse("eval").unwrap(),
+                canonical: brain_store::BrainName::parse("eval").unwrap(),
+                partition: &p,
+                knowledge: &k,
+                window_floor: None,
+            }];
+            for (aname, blend) in [
+                ("dense-only", brain_search::BlendConfig::dense_only()),
+                ("full", brain_search::BlendConfig::full(false)),
+            ] {
+                let mut per = Vec::new();
+                for spec in &exact_queries {
+                    per.push(
+                        crate::eval::run_query_cfg(
+                            &stores,
+                            models.embedder.as_ref(),
+                            models.encoder.as_ref(),
+                            spec,
+                            &title_to_stem,
+                            false,
+                            blend,
+                        )
+                        .await,
+                    );
+                }
+                let aggregate = agg(&per);
+                println!(
+                    "exact-probe {aname} R@5={:.4} R@10={:.4} MRR={:.4} nDCG={:.4}",
+                    aggregate.recall_5, aggregate.recall_10, aggregate.mrr, aggregate.ndcg_10
+                );
+                for r in &per {
+                    println!(
+                        "  {} R@5={:.3} R@10={:.3} MRR={:.3} nDCG={:.3} q={}",
+                        r.id, r.recall_5, r.recall_10, r.mrr, r.ndcg_10, r.query
+                    );
+                }
+            }
+            return;
+        }
+    }
+
     if candle_ab {
         #[cfg(not(feature = "candle-perf"))]
         {
@@ -280,6 +388,10 @@ async fn main() {
         {
             use brain_search::BlendConfig;
             use sha2::Digest;
+            if candle_exact && !fixtures {
+                eprintln!("brain-evals: --candle-exact requires --fixtures");
+                std::process::exit(2);
+            }
             let cache = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
                 .join(".braind/models");
             let models = brain_embed::candle_embed::load(&cache, None)
@@ -333,6 +445,39 @@ async fn main() {
                 }
             };
             let mut ab_results: Vec<AbArm> = Vec::new();
+            #[derive(Serialize)]
+            struct ExactArm {
+                arm: String,
+                embed_format: i32,
+                sparse: bool,
+                aggregate: AggMetrics,
+                per_query: Vec<QueryResult>,
+            }
+            // M5 non-ceiling exact fixture (frozen separately from the
+            // 36-query set; sparse threshold re-registered in
+            // M5-EVIDENCE before this run's sparse arms are judged).
+            // Exact arms run only under the explicit --candle-exact flag
+            // so an M4-only --candle-ab run cannot leak sparse results
+            // before the freeze/registration protocol completes.
+            let (exact_queries, exact_sha) = if candle_exact {
+                if !fixtures {
+                    eprintln!("brain-evals: --candle-exact requires --fixtures");
+                    std::process::exit(2);
+                }
+                let exact_path = corpus_root.join("evals/exact-queries.jsonl");
+                let qs = load_queries(&exact_path);
+                if qs.is_empty() {
+                    eprintln!("brain-evals: no exact queries in {}", exact_path.display());
+                    std::process::exit(1);
+                }
+                let exact_qbytes = std::fs::read(&exact_path).expect("read exact queries");
+                let sha = format!("{:x}", sha2::Sha256::digest(&exact_qbytes));
+                println!("exact queries: {} sha256:{sha}", qs.len());
+                (qs, sha)
+            } else {
+                (Vec::new(), String::new())
+            };
+            let mut exact_results: Vec<ExactArm> = Vec::new();
             // Sparse tie-breaker: sparse at a small weight, other full
             // weights rescaled to keep the simplex sum at 1.0.
             let tiebreak = {
@@ -350,6 +495,7 @@ async fn main() {
                 ("breadcrumb", brain_embed::EMBED_TEXT_FORMAT),
                 ("breadcrumb-append", 3),
                 ("breadcrumb-conditional", 4),
+                ("breadcrumb-scoped", 5),
             ] {
                 let (entries2, _m2) = corpus::load_corpus(&corpus_root);
                 let tmp2 = tempfile::tempdir().expect("tempdir");
@@ -420,6 +566,64 @@ async fn main() {
                         per_query: per,
                     });
                 }
+                // M5 exact fixture arms on the legacy and scoped
+                // partitions (the two embed formats under judgement).
+                if candle_exact && (fmt_label == "legacy" || fmt_label == "breadcrumb-scoped") {
+                    let exact_defs: Vec<(String, bool, BlendConfig)> = vec![
+                        (
+                            format!("exact:{fmt_label}:dense-only"),
+                            false,
+                            BlendConfig::dense_only(),
+                        ),
+                        (
+                            format!("exact:{fmt_label}:full"),
+                            false,
+                            BlendConfig::full(false),
+                        ),
+                        (
+                            format!("exact:{fmt_label}:full+sparse"),
+                            true,
+                            BlendConfig::full(true),
+                        ),
+                        (
+                            format!("exact:{fmt_label}:full+sparse-tiebreak"),
+                            true,
+                            tiebreak,
+                        ),
+                    ];
+                    for (aname, sp, blend) in exact_defs {
+                        let mut per = Vec::new();
+                        for spec in &exact_queries {
+                            per.push(
+                                crate::eval::run_query_cfg(
+                                    &stores,
+                                    models.embedder.as_ref(),
+                                    models.encoder.as_ref(),
+                                    spec,
+                                    &title_to_stem,
+                                    sp,
+                                    blend,
+                                )
+                                .await,
+                            );
+                        }
+                        let aggregate = agg(&per);
+                        println!(
+                            "{aname:<42} R@5={:.4} R@10={:.4} MRR={:.4} nDCG={:.4}",
+                            aggregate.recall_5,
+                            aggregate.recall_10,
+                            aggregate.mrr,
+                            aggregate.ndcg_10
+                        );
+                        exact_results.push(ExactArm {
+                            arm: aname,
+                            embed_format: fmt,
+                            sparse: sp,
+                            aggregate,
+                            per_query: per,
+                        });
+                    }
+                }
             }
             // Per-query deltas vs legacy-full
             let base: HashMap<String, f64> = ab_results
@@ -476,9 +680,36 @@ async fn main() {
                     best.join(",")
                 );
             }
+            // Exact-fixture per-query deltas vs exact:legacy:full.
+            let exact_base: HashMap<String, f64> = exact_results
+                .iter()
+                .find(|r| r.arm == "exact:legacy:full")
+                .map(|r| {
+                    r.per_query
+                        .iter()
+                        .map(|q| (q.id.clone(), q.ndcg_10))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut exact_deltas_out = Vec::new();
+            for r in &exact_results {
+                if r.arm == "exact:legacy:full" {
+                    continue;
+                }
+                let mut d: Vec<(String, f64)> = r
+                    .per_query
+                    .iter()
+                    .filter_map(|q| exact_base.get(&q.id).map(|b| (q.id.clone(), q.ndcg_10 - b)))
+                    .collect();
+                d.sort_by(|a, b| a.1.total_cmp(&b.1));
+                exact_deltas_out.push(Delta {
+                    arm: r.arm.clone(),
+                    deltas: d,
+                });
+            }
             let out_dir = root.join("evals/results");
             std::fs::create_dir_all(&out_dir).expect("create evals/results");
-            let doc = serde_json::json!({"milestone":"M4M5-candle-ab","embedder":desc,"model_dense":models.embedder.id(),"model_colbert":models.encoder.id(),"queries":queries.len(),"queries_sha256":qsha,"results":ab_results,"deltas_vs_legacy_full":deltas_out});
+            let doc = serde_json::json!({"milestone":"M4M5-candle-ab","embedder":desc,"model_dense":models.embedder.id(),"model_colbert":models.encoder.id(),"queries":queries.len(),"queries_sha256":qsha,"exact_queries":exact_queries.len(),"exact_queries_sha256":exact_sha,"results":ab_results,"exact_results":exact_results,"deltas_vs_legacy_full":deltas_out,"exact_deltas_vs_exact_legacy_full":exact_deltas_out});
             std::fs::write(
                 out_dir.join("candle-ab-m4m5.json"),
                 serde_json::to_string_pretty(&doc).unwrap(),
@@ -667,6 +898,30 @@ async fn main() {
     }
 }
 
+/// Breadcrumb segments shared by >= 2 distinct records (by record
+/// index), for pseudo-format 5 scoping. A segment repeated within one
+/// record only is not shared.
+fn shared_breadcrumb_segments(
+    chunked: &[Vec<brain_core::chunk::Chunk>],
+) -> std::collections::HashSet<String> {
+    let mut owners: std::collections::HashMap<String, std::collections::HashSet<usize>> =
+        std::collections::HashMap::new();
+    for (idx, pieces) in chunked.iter().enumerate() {
+        for piece in pieces {
+            for seg in piece.breadcrumb.split('›').map(str::trim) {
+                if !seg.is_empty() {
+                    owners.entry(seg.to_string()).or_default().insert(idx);
+                }
+            }
+        }
+    }
+    owners
+        .into_iter()
+        .filter(|(_, idxs)| idxs.len() >= 2)
+        .map(|(seg, _)| seg)
+        .collect()
+}
+
 /// Publish the eval corpus into a fresh v1 partition, replicating the write
 /// path a daemon `learn` performs: chunk, embed (hash), f16-encode, publish.
 async fn build_partition(
@@ -714,9 +969,12 @@ async fn build_partition_enc_fmt(
         .await
         .expect("open knowledge");
 
-    for entry in entries {
-        let r = entry.record;
-        let pieces: Vec<Chunk> =
+    // Pre-chunk every record so pseudo-format 5 can compute, corpus-wide,
+    // which breadcrumb segments are shared by >= 2 distinct records.
+    let chunked: Vec<Vec<Chunk>> = entries
+        .iter()
+        .map(|entry| {
+            let r = &entry.record;
             if r.kind == Kind::Source || est_tokens(&r.body) > DEFAULT_MAX_TOKENS {
                 chunk(&r.body, ContentType::Markdown, DEFAULT_MAX_TOKENS)
             } else {
@@ -725,15 +983,44 @@ async fn build_partition_enc_fmt(
                     breadcrumb: String::new(),
                     text: r.body.clone(),
                 }]
-            };
+            }
+        })
+        .collect();
+    let shared_segments: std::collections::HashSet<String> = if embed_format == Some(5) {
+        let shared = shared_breadcrumb_segments(&chunked);
+        let mut sorted: Vec<&String> = shared.iter().collect();
+        sorted.sort();
+        println!(
+            "breadcrumb-scoped: dropping {} sibling-shared segments: {}",
+            shared.len(),
+            sorted
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
+        shared
+    } else {
+        std::collections::HashSet::new()
+    };
+
+    for (entry, pieces) in entries.into_iter().zip(chunked) {
+        let r = entry.record;
         let texts: Vec<String> = pieces
             .iter()
             .map(|c| match embed_format {
                 // A/B-only pseudo-formats (never stamped on a real brain):
                 // 3 = breadcrumb appended after text, 4 = breadcrumb only
-                // when the chunk text lacks its terms.
+                // when the chunk text lacks its terms, 5 = breadcrumb
+                // scoped to record-distinctive segments.
                 Some(3) => brain_embed::embed_text_append(&r.title, &c.breadcrumb, &c.text),
                 Some(4) => brain_embed::embed_text_conditional(&r.title, &c.breadcrumb, &c.text),
+                Some(5) => brain_embed::embed_text_scoped(
+                    &r.title,
+                    &c.breadcrumb,
+                    &c.text,
+                    &shared_segments,
+                ),
                 Some(f) => brain_embed::embed_text_for_format(f, &r.title, &c.breadcrumb, &c.text),
                 None => brain_embed::embed_text_current(&r.title, &c.breadcrumb, &c.text),
             })
@@ -812,4 +1099,31 @@ async fn build_partition_enc_fmt(
             .expect("publish");
     }
     (partition, knowledge)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shared_breadcrumb_segments;
+    use brain_core::chunk::Chunk;
+
+    fn chunk(breadcrumb: &str) -> Chunk {
+        Chunk {
+            index: 0,
+            breadcrumb: breadcrumb.to_string(),
+            text: String::new(),
+        }
+    }
+
+    #[test]
+    fn shared_segments_require_two_distinct_records() {
+        // Repeated within one record is not shared; across two it is.
+        let chunked = vec![
+            vec![chunk("Mandate › Mandate"), chunk("Solo")],
+            vec![chunk("Mandate")],
+        ];
+        let shared = shared_breadcrumb_segments(&chunked);
+        assert!(shared.contains("Mandate"));
+        assert!(!shared.contains("Solo"));
+        assert!(shared_breadcrumb_segments(&[vec![chunk("A › A")]]).is_empty());
+    }
 }

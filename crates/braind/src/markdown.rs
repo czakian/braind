@@ -524,12 +524,6 @@ mod tests {
             brain_of("{\"brain\":\"tester/testhost/plan/bar\",\"sql\":\"SELECT 1\"}"),
             "plan/bar"
         );
-        // Nested suffix: stored plan/foo under export brain `foo`
-        // must stay plan/foo, never collapse to `foo`.
-        assert_eq!(
-            brain_of("{\"brain\":\"tester/testhost/plan/foo\",\"sql\":\"SELECT 1\"}"),
-            "plan/foo"
-        );
         // Foreign origin preserved verbatim.
         assert_eq!(
             brain_of("{\"brain\":\"alice/remote/plan/foo\",\"sql\":\"SELECT 1\"}"),

@@ -374,6 +374,23 @@ pub async fn serve_session(
     app.precheck_subscriptions(&register.subscriptions)
         .map_err(|e| Status::invalid_argument(format!("invalid subscriptions: {e}")))?;
     let session_id = register.session_id.clone();
+    // Validate the POST-MERGE set (stored ∪ frame), not only the
+    // frame's list: the commit below merges, so a frame group that
+    // conflicts with a stored subscription must refuse here, before
+    // any registration state lands.
+    {
+        let stored = app.session_snapshot(&session_id);
+        let mut merged = stored.subscriptions.clone();
+        for sub in &register.subscriptions {
+            if !merged.contains(sub) {
+                merged.push(sub.clone());
+            }
+        }
+        if merged != stored.subscriptions {
+            app.precheck_subscriptions(&merged)
+                .map_err(|e| Status::invalid_argument(format!("invalid subscriptions: {e}")))?;
+        }
+    }
 
     // Sampled BEFORE the registration commit: after it the id is
     // freshly live and an expired rebuild would masquerade as
@@ -404,6 +421,14 @@ pub async fn serve_session(
     // removals ride Unsubscribe, never an empty Register list).
     // Joined supervised child shim: preserve supervisor's labels
     // and wake fields when the session is already live.
+    // A joined child owns nothing until the supervisor's session is
+    // live: registering over a non-live session would overwrite the
+    // supervisor's durable row while its pump exit skips cleanup.
+    if register.joined_supervised && restore != crate::state::RestoreStatus::Live {
+        return Err(Status::failed_precondition(
+            "joined supervised stream requires the supervisor session to be live",
+        ));
+    }
     let preserve_supervisor =
         register.joined_supervised && restore == crate::state::RestoreStatus::Live;
     // Joined: no registration input at all — the registry
@@ -414,9 +439,14 @@ pub async fn serve_session(
     } else {
         Some(&input)
     };
+    let app_for_generation = app.clone();
     let committed = app
         .update_session_validated_with_registration(&session_id, &[], register_input, move |s| {
             if !preserve_supervisor {
+                // Atomically with the wake_capable activation (same
+                // sessions-lock commit, before any .await can let a
+                // dying pump observe the old generation).
+                s.stream_generation = app_for_generation.claim_stream_generation();
                 s.harness = labels.harness.clone();
                 s.model = labels.model.clone();
                 s.harness_session = labels.harness_session.clone();
@@ -432,6 +462,20 @@ pub async fn serve_session(
                     s.subscriptions.push(sub.clone());
                 }
             }
+            // Validate the POST-MERGE set at commit time (the
+            // pre-commit snapshot check can miss an expired/ended
+            // session's stored subscriptions): a merged set that
+            // does not parse aborts the whole registration. Pure
+            // parse only — no group-registry lock is taken here,
+            // so the sessions->registry lock order is preserved.
+            crate::bus::parse_specs(&s.subscriptions).map_err(|e| {
+                brain_store::StoreError::AckRefused(format!("merged subscriptions invalid: {e}"))
+            })?;
+            crate::bus::parse_group_specs(&s.subscriptions).map_err(|e| {
+                brain_store::StoreError::AckRefused(format!(
+                    "merged group subscriptions invalid: {e}"
+                ))
+            })?;
             Ok(())
         })
         .await
@@ -442,7 +486,7 @@ pub async fn serve_session(
         .ok_or_else(|| Status::internal("registration committed without an agent_id"))?;
     let registered = ServerFrame {
         frame: Some(server_frame::Frame::Registered(RegisteredFrame {
-            agent_id,
+            agent_id: agent_id.clone(),
             restore_status: restore_status_to_wire(restore) as i32,
             cursor: committed.cursor_blob.clone().unwrap_or_default(),
         })),
@@ -457,6 +501,11 @@ pub async fn serve_session(
         Some(OpaqueCursor(register.cursor))
     };
     let capacity = app.config.grpc.session_buffer_events;
+    let stream_generation = if register.joined_supervised {
+        0
+    } else {
+        committed.stream_generation
+    };
     let (tx, rx) = mpsc::channel::<Result<ServerFrame, Status>>(1);
     tokio::spawn(pump(
         app,
@@ -468,6 +517,8 @@ pub async fn serve_session(
         subscribe_cursor,
         capacity,
         register.joined_supervised,
+        stream_generation,
+        agent_id,
     ));
     Ok(ReceiverStream::new(rx))
 }
@@ -492,6 +543,8 @@ async fn pump(
     mut subscribe_cursor: Option<OpaqueCursor>,
     capacity: usize,
     joined_supervised: bool,
+    stream_generation: u64,
+    agent_id: String,
 ) {
     let mut queue = OutboundQueue::new(capacity);
     queue.push_frame(registered);
@@ -572,8 +625,9 @@ async fn pump(
             // and this member leaves every group until reconnect.
             // A joined child's stream owns neither: its exit must
             // not strip the supervisor's wake or membership.
-            if !joined_supervised {
-                let _ = app.update_session(&session_id, |s| s.wake_capable = false);
+            if !joined_supervised
+                && app.clear_wake_capable_if_current(&session_id, stream_generation)
+            {
                 app.disconnect_group_member(&session_id);
             }
             break;
@@ -588,8 +642,15 @@ async fn pump(
                 // N3 routing (A8): daemon decides wake eligibility at delivery;
                 // fenced role holders and wake=off/seam get digest only.
                 let mut ev = event.clone();
+                // Self-wake: a session never wakes for its own
+                // publish (the event still streams as a digest).
+                let self_sent = ev
+                    .sender_agent_id
+                    .as_deref()
+                    .is_some_and(|sender| sender == agent_id);
                 ev.wake_eligible = app.wake_eligible_for(&session_id)
-                    && ev.class != crate::bus::EventClass::PresenceDelta;
+                    && ev.class != crate::bus::EventClass::PresenceDelta
+                    && !self_sent;
                 if ev.incarnation.is_none() {
                     ev.incarnation = queue.front_token().map(|s| s.to_string());
                     ev.delivery_id = ev
@@ -646,8 +707,9 @@ async fn pump(
                     // The client is gone; durable state persists
                     // and unacked events replay on next Register.
                     Err(_) => {
-                        if !joined_supervised {
-                            let _ = app.update_session(&session_id, |s| s.wake_capable = false);
+                        if !joined_supervised
+                            && app.clear_wake_capable_if_current(&session_id, stream_generation)
+                        {
                             app.disconnect_group_member(&session_id);
                         }
                         break;
@@ -969,6 +1031,7 @@ mod tests {
                 delivery_id: incarnation.map(|inc| format!("{inc}:{id}")),
                 settlement_target: None,
                 generation: None,
+                sender_agent_id: None,
                 wake_eligible: false,
             },
             incarnation: incarnation.map(str::to_string),

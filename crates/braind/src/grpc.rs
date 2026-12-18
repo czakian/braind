@@ -151,6 +151,7 @@ pub fn bus_event_from_frame(frame: &EventFrame) -> Result<BusEvent, BusError> {
         settlement_target: (!frame.settlement_target.is_empty())
             .then(|| frame.settlement_target.clone()),
         generation: (frame.assignment_generation != 0).then_some(frame.assignment_generation),
+        sender_agent_id: None,
         wake_eligible: frame.wake_eligible,
     })
 }
@@ -1183,6 +1184,7 @@ mod tests {
     #[test]
     fn bus_event_wire_mapping_refuses_unknown_class() {
         let event = BusEvent {
+            sender_agent_id: None,
             incarnation: None,
             delivery_id: None,
             settlement_target: None,
@@ -1318,6 +1320,7 @@ mod tests {
     #[test]
     fn outbound_event_frame_refuses_mismatched_follow_ref() {
         let base = BusEvent {
+            sender_agent_id: None,
             incarnation: None,
             delivery_id: None,
             settlement_target: None,

@@ -49,6 +49,76 @@ async fn call(s: &AppState, tool: &str, args: Value) -> Value {
         .unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
 }
 
+/// Dry-run on a behind-version partition refuses read-only and
+/// never migrates it (reembed.rs dry_run_count open class).
+#[tokio::test]
+async fn dry_run_refuses_behind_version_without_migrating() {
+    let _serial = serial().await;
+    let home = tempfile::tempdir().unwrap();
+    let name = BrainName::parse("drybehind").unwrap();
+    {
+        let s = state(home.path(), 64);
+        call(
+            &s,
+            "attach",
+            json!({ "brains": ["drybehind"], "create": true,
+                    "description": "dry-run behind probe" }),
+        )
+        .await;
+    }
+    let db = home.path().join("brains/drybehind/state.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+    }
+    let bh = BraindHome::new(home.path());
+    let err = braind::reembed::reembed_dry_run_at(&bh, &name)
+        .await
+        .unwrap_err();
+    assert!(err.contains("behind"), "{err}");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let v: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 2, "dry run must not migrate a behind partition");
+}
+
+/// Dry-run on a brain with no Lance store counts zero and creates
+/// nothing; a mid-swap brain refuses (gemini high, dry-run class).
+#[tokio::test]
+async fn dry_run_without_lance_creates_nothing_and_mid_swap_refuses() {
+    let _serial = serial().await;
+    let home = tempfile::tempdir().unwrap();
+    let name = BrainName::parse("dryempty").unwrap();
+    {
+        let s = state(home.path(), 64);
+        call(
+            &s,
+            "attach",
+            json!({ "brains": ["dryempty"], "create": true,
+                    "description": "dry-run empty probe" }),
+        )
+        .await;
+    }
+    let dir = home.path().join("brains/dryempty");
+    let lance = dir.join("knowledge.lance");
+    if lance.exists() {
+        std::fs::remove_dir_all(&lance).unwrap();
+    }
+    let bh = BraindHome::new(home.path());
+    let dry = braind::reembed::reembed_dry_run_at(&bh, &name)
+        .await
+        .unwrap();
+    assert_eq!(dry.versions, 0);
+    assert!(!lance.exists(), "dry run must not create the Lance store");
+    std::fs::create_dir_all(dir.join(braind::reembed::REEMBED_OLD)).unwrap();
+    let err = braind::reembed::reembed_dry_run_at(&bh, &name)
+        .await
+        .unwrap_err();
+    assert!(err.contains(braind::reembed::REEMBED_OLD), "{err}");
+    assert!(!lance.exists(), "mid-swap dry run must not create tables");
+}
+
 #[tokio::test]
 async fn a_partition_rebuilds_under_the_host_model_and_keeps_its_history() {
     let _serial = serial().await;

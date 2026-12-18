@@ -437,6 +437,7 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
     // Join groups the committed subscriptions name (ephemeral at the
     // live tail) and leave groups they no longer name — including
     // when the new set names no groups at all.
+    let mut attach_tail_groups: Vec<(String, brain_store::GroupJoin)> = Vec::new();
     {
         let keep: Vec<String> = crate::bus::parse_group_specs(&session.subscriptions)
             .map(|specs| {
@@ -450,7 +451,17 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
             })
             .unwrap_or_default();
         if !keep.is_empty() {
-            let _ = state.ensure_group_membership_at_tail(session_id).await;
+            match state
+                .ensure_group_membership_at_tail_joins(session_id)
+                .await
+            {
+                Ok((_specs, joins)) => {
+                    attach_tail_groups = joins;
+                }
+                Err(e) => {
+                    tracing::warn!("attach group join failed for {session_id}: {e}");
+                }
+            }
         }
         state.leave_unsubscribed_groups(session_id, &keep);
     }
@@ -460,6 +471,14 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
     let mut out = attachment_json(&session);
     if let Some(restored) = restored {
         out["agent"] = agent_json(&session, session_id, restored);
+        if !attach_tail_groups.is_empty() {
+            // A11 on the wire, mirroring bus subscribe.
+            out["starts_at_live_tail"] = attach_tail_groups
+                .iter()
+                .map(|(n, j)| (n.clone(), serde_json::json!(j.starts_at_live_tail)))
+                .collect::<serde_json::Map<String, serde_json::Value>>()
+                .into();
+        }
     }
     Ok(out)
 }

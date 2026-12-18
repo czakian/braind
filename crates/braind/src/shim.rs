@@ -315,11 +315,113 @@ pub struct WakeShared {
     pub adapter_name: std::sync::Mutex<String>,
     pub worker_tx: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<WakeJob>>>,
     pub pending_protected: std::sync::Mutex<VecDeque<BusEvent>>,
+    /// Acked identities whose WakeJob could not enter the bounded
+    /// worker channel yet: retained here and flushed when a worker
+    /// slot frees, never silently dropped (ack-loss nit).
+    pub pending_acks: std::sync::Mutex<VecDeque<PendingAck>>,
+    pub retry_pending: std::sync::Mutex<bool>,
     pub dropped: Arc<Mutex<usize>>,
     pub outcomes: std::sync::Mutex<VecDeque<WakeOutcomeRecord>>,
     pub supervised_exit: Arc<Mutex<Option<i32>>>,
+    /// Set on ShimClient::drop: the worker stops before dispatching
+    /// any further queued job.
+    pub shutdown: Arc<std::sync::atomic::AtomicBool>,
 }
 type SharedWake = Arc<WakeShared>;
+
+/// One retained acked identity: (event ids, settlement target, generation).
+pub type PendingAck = (Vec<String>, Option<String>, Option<u64>);
+
+/// Bounded, deduped retention for protected events that could not
+/// enter the worker channel. The daemon log is the truth (unacked
+/// events redeliver on reconnect), so evicting the oldest beyond
+/// `cap` and counting it in `dropped` loses no wake permanently.
+fn push_pending_protected(wake: &WakeShared, event: BusEvent, cap: usize) {
+    let mut q = wake
+        .pending_protected
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if q.iter().any(|e| e.dedupe_key() == event.dedupe_key()) {
+        return;
+    }
+    let cap = cap.max(1);
+    while q.len() >= cap {
+        q.pop_front();
+        *wake.dropped.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+    }
+    q.push_back(event);
+}
+
+/// Flush retained acked identities into the worker channel; stops
+/// at the first full channel and keeps the rest for the next slot.
+fn flush_pending_acks(wake: &WakeShared, tx: &std::sync::mpsc::SyncSender<WakeJob>) {
+    let mut q = wake.pending_acks.lock().unwrap_or_else(|p| p.into_inner());
+    while let Some((ids, target, generation)) = q.front().cloned() {
+        match tx.try_send(WakeJob::AckedIdentity {
+            ids,
+            target,
+            generation,
+        }) {
+            Ok(()) => {
+                q.pop_front();
+            }
+            Err(std::sync::mpsc::TrySendError::Full(_)) => break,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                q.clear();
+                break;
+            }
+        }
+    }
+}
+
+/// Drain retained protected events into the worker channel until
+/// it fills; the remainder stays queued (order preserved).
+fn flush_pending_protected(wake: &WakeShared, tx: &std::sync::mpsc::SyncSender<WakeJob>) {
+    let mut pend = wake
+        .pending_protected
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    while let Some(ev) = pend.pop_front() {
+        if !try_submit(tx, ev.clone(), &wake.dropped) {
+            pend.push_front(ev);
+            break;
+        }
+    }
+}
+
+/// Queue an acked identity for the worker, retaining it in shared
+/// state when the bounded channel is full instead of dropping it.
+fn submit_pending_ack(
+    wake: &WakeShared,
+    tx: &std::sync::mpsc::SyncSender<WakeJob>,
+    ids: Vec<String>,
+    target: Option<String>,
+    generation: Option<u64>,
+) {
+    match tx.try_send(WakeJob::AckedIdentity {
+        ids: ids.clone(),
+        target: target.clone(),
+        generation,
+    }) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            let mut q = wake.pending_acks.lock().unwrap_or_else(|p| p.into_inner());
+            // Dedupe identical retained acks; at the bound the
+            // oldest eviction is counted in `dropped`, never silent.
+            if q.iter()
+                .any(|a| a.0 == ids && a.1 == target && a.2 == generation)
+            {
+                return;
+            }
+            while q.len() >= 512 {
+                q.pop_front();
+                *wake.dropped.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+            }
+            q.push_back((ids, target, generation));
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+    }
+}
 
 /// The labels the stream re-Registers with: the session's last
 /// ACKNOWLEDGED registration, shared with the stream task.
@@ -390,6 +492,7 @@ fn handle_server_frame(
     buffer: &SharedStreamBuffer,
     cap: usize,
     wake: &SharedWake,
+    joined_supervised: bool,
 ) -> bool {
     match frame.frame {
         Some(server_frame::Frame::Registered(r)) => {
@@ -414,7 +517,11 @@ fn handle_server_frame(
                     let eligible = event.wake_eligible;
                     stream_buffer_lock(buffer).push_event(event.clone(), cap);
                     // N3: daemon already decided routing; shim executes via ONE worker.
-                    if eligible
+                    // A joined supervised child owns no wake worker:
+                    // the supervisor wakes, the child only acks, so
+                    // nothing is queued (or accumulated) here.
+                    if !joined_supervised
+                        && eligible
                         && *wake.mode.lock().unwrap_or_else(|p| p.into_inner()) == WakeMode::On
                     {
                         let tx_opt = wake
@@ -423,17 +530,22 @@ fn handle_server_frame(
                             .unwrap_or_else(|p| p.into_inner())
                             .clone();
                         if let Some(tx) = tx_opt {
-                            if !try_submit(&tx, event.clone(), &wake.dropped) {
-                                wake.pending_protected
+                            let queued = crate::wake::protected(event.class)
+                                && !wake
+                                    .pending_protected
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner())
-                                    .push_back(event);
+                                    .is_empty();
+                            if queued {
+                                // Older overflowed protected events
+                                // keep priority: enqueue, then drain.
+                                push_pending_protected(wake, event, cap);
+                                flush_pending_protected(wake, &tx);
+                            } else if !try_submit(&tx, event.clone(), &wake.dropped) {
+                                push_pending_protected(wake, event, cap);
                             }
                         } else if crate::wake::protected(event.class) {
-                            wake.pending_protected
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .push_back(event);
+                            push_pending_protected(wake, event, cap);
                         }
                     }
                 }
@@ -596,20 +708,16 @@ async fn stream_loop(
             tokio::select! {
                 frame = inbound.next() => match frame {
                     Some(Ok(frame)) => {
-                        if handle_server_frame(frame, &buffer, cap, &wake) {
+                        if handle_server_frame(frame, &buffer, cap, &wake, joined_supervised) {
                             // Reconnect: redeliver pending protected + retry worker pending.
                             {
                                 let tx_opt = wake.worker_tx.lock().unwrap_or_else(|p| p.into_inner()).clone();
                                 if let Some(wtx) = tx_opt {
-                                    let mut pend = wake.pending_protected.lock().unwrap_or_else(|p| p.into_inner());
-                                    while let Some(ev) = pend.pop_front() {
-                                        if !try_submit(&wtx, ev.clone(), &wake.dropped) {
-                                            pend.push_front(ev);
-                                            break;
-                                        }
+                                    flush_pending_acks(&wake, &wtx);
+                                    flush_pending_protected(&wake, &wtx);
+                                    if wtx.try_send(WakeJob::RetryPending).is_err() {
+                                        *wake.retry_pending.lock().unwrap_or_else(|p| p.into_inner()) = true;
                                     }
-                                    drop(pend);
-                                    let _ = wtx.try_send(WakeJob::RetryPending);
                                 }
                             }
                             backoff_ms = STREAM_BACKOFF_START_MS;
@@ -632,13 +740,12 @@ async fn stream_loop(
                         // Worker freed a slot: flush recoverable protected pending.
                         let tx_opt = wake.worker_tx.lock().unwrap_or_else(|p| p.into_inner()).clone();
                         if let Some(wtx) = tx_opt {
-                            let mut pend = wake.pending_protected.lock().unwrap_or_else(|p| p.into_inner());
-                            while let Some(ev) = pend.pop_front() {
-                                if !try_submit(&wtx, ev.clone(), &wake.dropped) {
-                                    pend.push_front(ev);
-                                    break;
-                                }
+                            flush_pending_acks(&wake, &wtx);
+                            let retry = *wake.retry_pending.lock().unwrap_or_else(|p| p.into_inner());
+                            if retry && wtx.try_send(WakeJob::RetryPending).is_ok() {
+                                *wake.retry_pending.lock().unwrap_or_else(|p| p.into_inner()) = false;
                             }
+                            flush_pending_protected(&wake, &wtx);
                         }
                     }
                     None => wake_outcome_open = false,
@@ -648,6 +755,14 @@ async fn stream_loop(
                     None => return,
                 },
                 _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
+                    if let Some(wtx) = wake.worker_tx.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                        flush_pending_acks(&wake, &wtx);
+                        flush_pending_protected(&wake, &wtx);
+                        let retry = *wake.retry_pending.lock().unwrap_or_else(|p| p.into_inner());
+                        if retry && wtx.try_send(WakeJob::RetryPending).is_ok() {
+                            *wake.retry_pending.lock().unwrap_or_else(|p| p.into_inner()) = false;
+                        }
+                    }
                     // A6: supervised exit is monitored separately
                     // from stream heartbeat — closing the stream
                     // stops daemon touches and roster wake_capable.
@@ -791,20 +906,19 @@ pub struct ShimClient {
 
 impl Drop for ShimClient {
     fn drop(&mut self) {
+        self.wake_shared
+            .shutdown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.stream_cmd = None;
         if let Some(task) = self.stream_task.take() {
             task.abort();
         }
-        // N3: stop serialized worker and reap supervised harness.
-        if let Some(tx) = self
-            .wake_shared
-            .worker_tx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            let _ = tx.send(WakeJob::Shutdown);
-        }
+        // N3: reap the supervised harness FIRST (its stdin lock is
+        // separate from the child lock, so a worker mid-write cannot
+        // stall this), then stop the serialized worker WITHOUT a
+        // blocking send: a full bounded channel with a slow adapter
+        // must never block Drop — dropping the sender closes the
+        // channel once stream-side clones are gone.
         if let Some(harness) = &self.supervised_harness {
             let mut g = harness.child.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(child) = g.as_mut() {
@@ -812,6 +926,15 @@ impl Drop for ShimClient {
                 let _ = child.wait();
             }
             *g = None;
+        }
+        if let Some(tx) = self
+            .wake_shared
+            .worker_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            let _ = tx.try_send(WakeJob::Shutdown);
         }
     }
 }
@@ -865,9 +988,12 @@ impl ShimClient {
                 adapter_name: std::sync::Mutex::new("seam".to_string()),
                 worker_tx: std::sync::Mutex::new(None),
                 pending_protected: std::sync::Mutex::new(VecDeque::new()),
+                pending_acks: std::sync::Mutex::new(VecDeque::new()),
+                retry_pending: std::sync::Mutex::new(false),
                 dropped: Arc::new(Mutex::new(0)),
                 outcomes: std::sync::Mutex::new(VecDeque::new()),
                 supervised_exit: Arc::new(Mutex::new(None)),
+                shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }),
             wake_outcome_tx,
             wake_outcome_rx: Some(wake_outcome_rx),
@@ -1020,6 +1146,7 @@ impl ShimClient {
                 ) {
                     Ok(harness) => {
                         let child = harness.child.clone();
+                        let harness_stdin = harness.stdin.clone();
                         // Share the harness exit Arc into WakeShared
                         // (polled copy: WakeShared may already be
                         // cloned by the stream task).
@@ -1043,6 +1170,7 @@ impl ShimClient {
                         self.supervised_harness = Some(harness);
                         Box::new(StreamJsonAdapter::new(
                             child,
+                            harness_stdin,
                             self.labels.harness.clone().unwrap_or(program),
                         ))
                     }
@@ -1072,6 +1200,7 @@ impl ShimClient {
             self.stream_cap,
             self.wake_outcome_tx.clone(),
             self.wake_shared.dropped.clone(),
+            self.wake_shared.shutdown.clone(),
         );
         *self
             .wake_shared
@@ -1506,11 +1635,13 @@ impl ShimClient {
                     .unwrap_or_else(|p| p.into_inner())
                     .clone()
                 {
-                    let _ = tx.try_send(WakeJob::AckedIdentity {
-                        ids: ids.clone(),
-                        target: target.clone(),
+                    submit_pending_ack(
+                        &self.wake_shared,
+                        &tx,
+                        ids.clone(),
+                        target.clone(),
                         generation,
-                    });
+                    );
                 }
                 {
                     let mut b = stream_buffer_lock(&self.stream_buffer);
@@ -1736,6 +1867,7 @@ mod tests {
             delivery_id: None,
             settlement_target: None,
             generation: None,
+            sender_agent_id: None,
             wake_eligible: false,
             event_id: id.to_string(),
             class,
@@ -1781,6 +1913,137 @@ mod tests {
                 "no forwarding for {name} {args}"
             );
         }
+    }
+
+    #[test]
+    fn drop_never_blocks_on_full_wake_channel() {
+        // F3 Drop-deadlock regression: a full bounded channel with a
+        // slow adapter must not block Drop (non-blocking shutdown +
+        // shutdown flag checked before each queued job).
+        let dir = tempfile::tempdir().unwrap();
+        let prog = dir.path().join("slow-codex");
+        std::fs::write(&prog, "#!/bin/sh\nsleep 5\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let client = ShimClient::with_session_id(
+            "http://127.0.0.1:1".into(),
+            ShimLabels::default(),
+            "drop-sess".into(),
+        )
+        .with_wake_mode(WakeMode::On);
+        let tx = spawn_worker(
+            Box::new(CodexAdapter {
+                program: prog.to_string_lossy().into_owned(),
+                thread: "t".into(),
+                timeout: std::time::Duration::from_secs(10),
+            }),
+            1,
+            client.wake_outcome_tx.clone(),
+            client.wake_shared.dropped.clone(),
+            client.wake_shared.shutdown.clone(),
+        );
+        // Fill the single slot (worker is busy on job 1 for ~5s).
+        let ev = test_event("b1", EventClass::Blocker);
+        let _ = tx.try_send(WakeJob::Event(Box::new(ev.clone())));
+        let _ = tx.try_send(WakeJob::Event(Box::new(ev)));
+        *client
+            .wake_shared
+            .worker_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(tx);
+        let started = std::time::Instant::now();
+        drop(client);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "Drop blocked for {:?} on a full wake channel",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn pending_protected_is_bounded_and_deduped() {
+        let wake = WakeShared::default();
+        push_pending_protected(&wake, test_event("b1", EventClass::Blocker), 2);
+        push_pending_protected(&wake, test_event("b1", EventClass::Blocker), 2);
+        push_pending_protected(&wake, test_event("b2", EventClass::Blocker), 2);
+        push_pending_protected(&wake, test_event("b3", EventClass::Blocker), 2);
+        let q = wake.pending_protected.lock().unwrap();
+        let ids: Vec<&str> = q.iter().map(|e| e.event_id.as_str()).collect();
+        assert_eq!(ids, ["b2", "b3"], "dedupe + oldest evicted at cap: {ids:?}");
+        drop(q);
+        assert_eq!(*wake.dropped.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn pending_ack_survives_full_worker_channel() {
+        // Bounded-channel ack-loss: a full channel retains the ack
+        // in shared state and flush delivers it exactly once.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WakeJob>(1);
+        tx.try_send(WakeJob::RetryPending).unwrap(); // fill the only slot
+        let wake = WakeShared::default();
+        submit_pending_ack(
+            &wake,
+            &tx,
+            vec!["e1".into()],
+            Some("broadcast:a".into()),
+            None,
+        );
+        assert_eq!(
+            wake.pending_acks.lock().unwrap().len(),
+            1,
+            "ack retained, not dropped"
+        );
+        let _ = rx.recv().unwrap(); // free the slot
+        flush_pending_acks(&wake, &tx);
+        assert!(wake.pending_acks.lock().unwrap().is_empty());
+        match rx.recv().unwrap() {
+            WakeJob::AckedIdentity { ids, target, .. } => {
+                assert_eq!(ids, ["e1"]);
+                assert_eq!(target.as_deref(), Some("broadcast:a"));
+            }
+            _ => panic!("expected AckedIdentity"),
+        }
+    }
+
+    #[test]
+    fn joined_stream_frames_never_queue_pending_protected() {
+        use crate::grpc::pb::server_frame;
+        use crate::grpc::{EventFrame, ServerFrame};
+        let wake = Arc::new(WakeShared {
+            mode: std::sync::Mutex::new(WakeMode::On),
+            ..WakeShared::default()
+        });
+        let buffer: SharedStreamBuffer = Arc::new(Mutex::new(StreamBuffer::default()));
+        let frame = ServerFrame {
+            frame: Some(server_frame::Frame::Event(EventFrame {
+                event_id: "b1".into(),
+                class: crate::grpc::pb::EventClass::Blocker as i32,
+                tag: "space/a".into(),
+                preview: "x".into(),
+                preview_truncated: false,
+                follow_ref: "space/a:events:b1".into(),
+                at: "2026-12-12T00:00:00Z".into(),
+                source_incarnation: "inc1".into(),
+                delivery_id: "inc1:b1".into(),
+                settlement_target: "broadcast:a".into(),
+                assignment_generation: 0,
+                wake_eligible: true,
+            })),
+        };
+        handle_server_frame(frame.clone(), &buffer, 4, &wake, true);
+        assert!(
+            wake.pending_protected.lock().unwrap().is_empty(),
+            "joined child must not accumulate pending_protected"
+        );
+        handle_server_frame(frame, &buffer, 4, &wake, false);
+        assert_eq!(
+            wake.pending_protected.lock().unwrap().len(),
+            1,
+            "non-joined protected overflow is retained (bounded)"
+        );
     }
 
     /// Bounded buffer: per-id dedupe on redelivery, droppable-first

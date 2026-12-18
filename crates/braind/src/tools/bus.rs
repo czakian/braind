@@ -288,8 +288,8 @@ pub async fn bus(state: &AppState, session_id: &str, args: Value) -> Result<Valu
             state
                 .set_subscriptions(session_id, a.subscriptions.clone())
                 .map_err(|e| refuse(e.to_string()))?;
-            let groups = state
-                .ensure_group_membership_at_tail(session_id)
+            let (groups, joins) = state
+                .ensure_group_membership_at_tail_joins(session_id)
                 .await
                 .map_err(bus_err)?;
             let names: Vec<String> = groups
@@ -300,7 +300,14 @@ pub async fn bus(state: &AppState, session_id: &str, args: Value) -> Result<Valu
                 })
                 .collect();
             state.leave_unsubscribed_groups(session_id, &names);
-            Ok(json!({ "subscriptions": a.subscriptions, "groups": names }))
+            // A11 on the wire: a (re)created ephemeral group starts
+            // at the live tail — no backlog replay — stated per group.
+            let starts_at_live_tail: serde_json::Map<String, Value> = joins
+                .iter()
+                .map(|(n, j)| (n.clone(), json!(j.starts_at_live_tail)))
+                .collect();
+            Ok(json!({ "subscriptions": a.subscriptions, "groups": names,
+                        "starts_at_live_tail": starts_at_live_tail }))
         }
         BusOp::ReadAck => {
             if a.event_ids.is_empty() {

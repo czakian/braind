@@ -208,11 +208,28 @@ async fn dry_run_count(
     to_model: Option<String>,
 ) -> Result<ReembedReport, String> {
     let dir = dir.to_path_buf();
-    let partition = Partition::open(&dir).map_err(|e| format!("{name}: {e}"))?;
+    // Mid-swap brains refuse (index_at/export_at class): reading
+    // half-swapped tables — or creating fresh ones at the live
+    // path — would lose the moved-aside live tables.
+    if dir.join(REEMBED_OLD).exists() {
+        return Err(format!(
+            "{name}: an interrupted `braind reembed` left {REEMBED_OLD} — run `braind reembed {name}` (daemon stopped) to finish it"
+        ));
+    }
+    // Read-only open (export-path class): `Partition::open` would
+    // migrate a behind-version partition in place — a dry run must
+    // refuse it instead, never write.
+    let partition = Partition::open_readonly(&dir).map_err(|e| format!("{name}: {e}"))?;
     let manifest = partition.manifest().map_err(|e| e.to_string())?;
-    let records = scan_all_records(&partition.lance_dir())
-        .await
-        .map_err(|e| format!("{name}: reading records: {e}"))?;
+    // No Lance store yet: count zero, never let lancedb::connect
+    // create knowledge.lance/ as a dry-run side effect.
+    let records = if partition.lance_dir().exists() {
+        scan_all_records(&partition.lance_dir())
+            .await
+            .map_err(|e| format!("{name}: reading records: {e}"))?
+    } else {
+        Vec::new()
+    };
     let mut current: HashMap<&str, &brain_store::RecordRow> = HashMap::new();
     for r in &records {
         match current.get(r.entity_id.as_str()) {

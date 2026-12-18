@@ -344,6 +344,80 @@ async fn markdown_export_at_without_lance_store_creates_nothing() {
     assert!(!lance.exists(), "export_at must not create the Lance store");
 }
 
+/// export_at refuses (never creates/migrates) directories that are
+/// not partitions, are foreign SQLite, or are behind version.
+#[tokio::test]
+async fn markdown_export_at_refuses_non_partition_foreign_and_behind() {
+    let home = tempfile::tempdir().unwrap();
+    let bh = BraindHome::new(home.path());
+    // Non-partition: directory exists but has no state.sqlite.
+    std::fs::create_dir_all(home.path().join("brains/notpart")).unwrap();
+    let err = export_at(
+        &bh,
+        &brain_core::BrainName::parse("notpart").unwrap(),
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("not a brain partition"), "{err}");
+    assert!(!home.path().join("brains/notpart/state.sqlite").exists());
+    // Foreign: a state.sqlite at current version but wrong app id.
+    let foreign = home.path().join("brains/foreign");
+    std::fs::create_dir_all(&foreign).unwrap();
+    {
+        let conn = rusqlite::Connection::open(foreign.join("state.sqlite")).unwrap();
+        conn.pragma_update(
+            None,
+            "user_version",
+            brain_store::schema::STATE_SCHEMA_VERSION,
+        )
+        .unwrap();
+        conn.pragma_update(None, "application_id", 0x1234_5678)
+            .unwrap();
+    }
+    let err = export_at(
+        &bh,
+        &brain_core::BrainName::parse("foreign").unwrap(),
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("not a brain partition"), "{err}");
+    // Behind-version: a real partition downgraded must refuse and
+    // stay downgraded (read-only path never migrates).
+    {
+        let s = state(home.path());
+        call(
+            &s,
+            "attach",
+            json!({ "brains": ["behindb"], "create": true,
+                    "description": "behind version probe" }),
+        )
+        .await;
+    }
+    let db = home.path().join("brains/behindb/state.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+    }
+    let err = export_at(
+        &bh,
+        &brain_core::BrainName::parse("behindb").unwrap(),
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("behind"), "{err}");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let v: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 2, "export_at must not migrate a behind partition");
+}
+
 #[tokio::test]
 async fn markdown_extract_cli_is_off_by_default_and_proposes_only() {
     let doc = "# Release notes\n- alpha widget ships on tuesdays\n- beta widget uses copper meadow cache\n";

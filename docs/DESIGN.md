@@ -820,7 +820,7 @@ sessions keep working.
 |---|---|---|---|
 | codex | harness label `codex` + thread id | PASS: `codex queue --thread <id> --message <rendered> --resume`; warning+exit 0 = `unknown`, timeout = `unknown`, never auto-ack | PASS (2026-12-12, spawned drill thread only): `codex exec` thread, wake `accepted`, rollout contains the event id (turn observed), explicit ack via the shim session advanced the cursor — the woken agent's own ack is not proven (`wake_real_drill::real_codex_queue_wake`) |
 | stream-json (agy/claude) | shim `--supervise` / `with_supervised_program`; harness-specific framing probed real: claude needs `--verbose`, agy needs `--print=` last and `{"event":"user",…}` input (claude shape is rejected by agy) | PASS: one NDJSON user line per event, outcome `accepted` | PASS (2026-12-12, spawned supervised sessions in scratch dirs): claude assistant turn + agy `agent_response` steps observed, wake `accepted`, explicit ack advanced the cursor (`real_claude_supervised_wake`, `real_agy_supervised_wake`). Caveat: the woken agents tried `think` against their inherited (owner) MCP config, not the drill daemon — their own ack is not proven; ack was verified through the shim session, as in the fake drill |
-| muse | harness label `muse` + LIVE session target in `harness_session` (UUID or unique name from `muse sessions --json` of a running interactive session) | PASS (unit): `muse session-message send --target <id> --json`; exit-0 non-`accepted` status = `unknown`, `target_gone` = `failed` | PASS (2026-12-17, spawned drill session only): live interactive muse (tmux, echo provider, scratch dir) registered in `muse sessions --json`, shim wake `accepted`, pane `Received message from external agent` + session transcript contains the event id (turn observed), explicit ack via the shim session advanced the cursor; after the session exits the same target returns `target_gone`/`target_not_found` -> `failed` (`wake_real_drill::real_muse_session_message_wake`). A completed `muse exec` id is NOT a live target. Caveat as elsewhere: woken agent's own ack not proven |
+| muse | harness label `muse` + LIVE session target in `harness_session` (session UUID from `muse sessions --json` of a running interactive session; UUID-only — name targeting is not drill-verified) | PASS (unit): `muse session-message send --target <id> --json`; exit-0 non-`accepted` status = `unknown`, `target_gone` = `failed` | PASS (2026-12-17, spawned drill session only): live interactive muse (tmux, echo provider, scratch dir) registered in `muse sessions --json`, shim wake `accepted`, pane `Received message from external agent` + session transcript contains the event id (turn observed), explicit ack via the shim session advanced the cursor; after the session exits the same target returns `target_gone`/`target_not_found` -> `failed` (`wake_real_drill::real_muse_session_message_wake`). A completed `muse exec` id is NOT a live target. Caveat as elsewhere: woken agent's own ack not proven |
 | seam (all, incl. interactive TUIs) | none | PASS: event buffered, outcome `deferred-to-seam`, digest rides next verb reply | n/a (fallback) |
 
 Wake is at-least-once + explicit-ack settlement + bounded duplicate
@@ -845,8 +845,9 @@ wake = "on" # on (default) | off | seam
 
 Launch wiring for muse: the shim's `harness_session` label
 (`--harness-session` / `BRAIND_SHIM_HARNESS_SESSION`) must carry the
-live session's UUID (or unique name) as listed by `muse sessions
---json` for the running interactive session; that value is the
+live session's UUID as listed by `muse sessions --json`
+(UUID-only; name targeting is not drill-verified) for the running
+interactive session; that value is the
 `MuseAdapter` `--target`. A stale/completed-exec id fails closed
 (`failed`, protected pending retained), it does not fall back to seam.
 

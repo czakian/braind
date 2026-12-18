@@ -2042,6 +2042,12 @@ impl GroupRegistry {
             )));
         }
         let _ = now;
+        if ev.event.seq < 1 {
+            return Err(StoreError::AckRefused(format!(
+                "event {} has invalid seq {}; delivery identities are 1-based",
+                ev.event.event_id, ev.event.seq
+            )));
+        }
         // The acked event must live in the incarnation the
         // checkpoint position was earned against (when bound): a
         // replacement log's same-seq event is a different delivery.
@@ -2117,9 +2123,11 @@ impl GroupRegistry {
 /// caller. Members and the outstanding assignment are volatile
 /// (lease-governed) and are rebuilt by re-join after a restart.
 /// `last_settled` persists so a post-restart idempotent ack replay
-/// resolves via the replay shortcut instead of full checkpoint
-/// revalidation; `None` (rows written before it existed) keeps the
-/// previous behaviour.
+/// of that exact delivery resolves via the replay shortcut; any
+/// other ack still goes through full settlement validation, and
+/// with `last_settled == None` (rows written before it existed)
+/// there is no replay shortcut at all — a group with no outstanding
+/// assignment refuses as stale.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupSnapshot {
     pub scope: GroupScope,
@@ -5661,10 +5669,24 @@ mod tests {
         let id =
             DeliveryIdentity::for_event(SettlementTarget::Group { name: "g".into() }, &ev, Some(7))
                 .unwrap();
+        // Pin the FULL persisted key layout (this JSON is the
+        // durable `last_settled_json` row format): field names,
+        // nesting and the Group variant tag must not drift.
+        let pinned = r#"{"target":{"Group":{"name":"g"}},"source":"alice/host1/space","incarnation":"inc1","event_id":"E3","seq":3,"generation":7}"#;
+        // E3 is the test's event-id constant; substitute its value.
+        let pinned = pinned.replace("\"E3\"", &format!("\"{E3}\""));
         let json = serde_json::to_string(&id).unwrap();
-        assert!(json.contains("\"Group\""), "pinned shape: {json}");
-        let back: DeliveryIdentity = serde_json::from_str(&json).unwrap();
+        assert_eq!(json, pinned, "pinned key layout");
+        let back: DeliveryIdentity = serde_json::from_str(&pinned).unwrap();
         assert_eq!(back, id);
+        // Partial/old rows decode deterministically: a row written
+        // without `generation` (pre-generation checkpoints) decodes
+        // with generation None, never a fabricated generation.
+        let partial = pinned.replace(r#","generation":7"#, "");
+        let old: DeliveryIdentity = serde_json::from_str(&partial).unwrap();
+        assert_eq!(old.generation, None);
+        assert_eq!(old.event_id, id.event_id);
+        assert_eq!(old.seq, 3);
     }
 
     #[test]

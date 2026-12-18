@@ -202,3 +202,75 @@ async fn fenced_role_holder_gets_no_wake_but_gets_digest() {
         "fenced holder must get no wake: {logged}"
     );
 }
+
+#[tokio::test]
+async fn self_published_event_is_delivered_but_never_wakes_self() {
+    // F3 self-wake nit: the publisher's own event streams as a
+    // digest, but the daemon must not mark it wake-eligible for the
+    // publishing session (no fake-codex invocation, no outcome).
+    let home = tempfile::tempdir().unwrap();
+    let fake_dir = tempfile::tempdir().unwrap();
+    let (prog, log) = fake_codex(fake_dir.path());
+    let (state, addr) = daemon(home.path()).await;
+    state
+        .create_brain(&BrainName::parse(A).unwrap(), "self wake")
+        .await
+        .unwrap();
+    let mut client =
+        ShimClient::with_session_id(format!("http://{addr}"), labels(None), SID.into())
+            .with_wake_mode(WakeMode::On)
+            .with_codex_program(prog);
+    client.start_eager_wake().await.unwrap();
+    let reply = call(&mut client, 1, "attach", json!({"brains":[A]})).await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let out = call(
+        &mut client,
+        2,
+        "bus",
+        json!({"op":"publish","brain":A,"class":"chat","body":"my own note"}),
+    )
+    .await;
+    assert_eq!(out["result"]["isError"], false, "{out}");
+    let text = out["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let eid = text
+        .split("events:")
+        .nth(1)
+        .and_then(|s| s.split(|c: char| !c.is_alphanumeric() && c != '-').next())
+        .unwrap_or("")
+        .to_string();
+    assert!(!eid.is_empty(), "publish reply carries event id: {out}");
+    // Delivered to self (buffered for digest)...
+    let mut seen = false;
+    for _ in 0..200 {
+        if client.buffered_events().iter().any(|e| e.event_id == eid) {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        seen,
+        "self event still delivered: {:?}",
+        client.buffered_events()
+    );
+    assert!(
+        !client
+            .buffered_events()
+            .iter()
+            .find(|e| e.event_id == eid)
+            .unwrap()
+            .wake_eligible,
+        "self event must not be wake-eligible"
+    );
+    // ...but never wakes self.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let logged = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!logged.contains(&eid), "self must not wake self: {logged}");
+    assert!(
+        !state
+            .wake_outcomes_for(SID)
+            .iter()
+            .any(|o| o.event_id == eid),
+        "no wake outcome for self event"
+    );
+}

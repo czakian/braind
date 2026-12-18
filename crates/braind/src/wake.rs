@@ -285,8 +285,9 @@ impl WakeAdapter for MuseAdapter {
     }
     fn inject(&mut self, _ev: &BusEvent, rendered: &str) -> InjectOutcome {
         // `muse session-message send --target <id> --json < body`, pipes
-        // drained. Target must be a LIVE session (UUID or unique name from
-        // `muse sessions --json`); a completed `muse exec` id is gone.
+        // drained. Target must be a LIVE session UUID from
+        // `muse sessions --json` (UUID-only: name targeting is not
+        // drill-verified); a completed `muse exec` id is gone.
         let mut cmd = Command::new(&self.program);
         cmd.args([
             "session-message",
@@ -378,13 +379,25 @@ impl WakeAdapter for MuseAdapter {
 }
 
 /// Stream-json stdin writer (agy/claude supervised). One NDJSON user line/event.
+/// The child's stdin lives behind its OWN lock, separate from the
+/// child-process lock the exit monitor and the kill path use: a
+/// blocking stdin write can never stall exit detection or shutdown.
 pub struct StreamJsonAdapter {
     child: Arc<Mutex<Option<Child>>>,
+    stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
     pub label: String,
 }
 impl StreamJsonAdapter {
-    pub fn new(child: Arc<Mutex<Option<Child>>>, label: String) -> Self {
-        Self { child, label }
+    pub fn new(
+        child: Arc<Mutex<Option<Child>>>,
+        stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
+        label: String,
+    ) -> Self {
+        Self {
+            child,
+            stdin,
+            label,
+        }
     }
 }
 impl WakeAdapter for StreamJsonAdapter {
@@ -392,17 +405,20 @@ impl WakeAdapter for StreamJsonAdapter {
         "stream-json"
     }
     fn inject(&mut self, _ev: &BusEvent, rendered: &str) -> InjectOutcome {
-        let mut guard = self.child.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(child) = guard.as_mut() else {
-            return InjectOutcome::Failed("supervised harness not running".into());
-        };
-        // Process exit monitored separately; here just detect dead child.
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                return InjectOutcome::Failed(format!("supervised harness exited {st:?}"))
+        // Liveness check under the child lock, released BEFORE the
+        // (potentially blocking) stdin write below.
+        {
+            let mut guard = self.child.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(child) = guard.as_mut() else {
+                return InjectOutcome::Failed("supervised harness not running".into());
+            };
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    return InjectOutcome::Failed(format!("supervised harness exited {st:?}"))
+                }
+                Ok(None) => {}
+                Err(e) => return InjectOutcome::Failed(e.to_string()),
             }
-            Ok(None) => {}
-            Err(e) => return InjectOutcome::Failed(e.to_string()),
         }
         // Real agy stream-json input requires an `event` field (probed
         // 2026-12-12: claude-shaped {"type":"user"} is rejected with
@@ -413,7 +429,8 @@ impl WakeAdapter for StreamJsonAdapter {
         } else {
             serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":rendered}]}}).to_string()
         };
-        match child.stdin.as_mut() {
+        let mut stdin_guard = self.stdin.lock().unwrap_or_else(|p| p.into_inner());
+        match stdin_guard.as_mut() {
             Some(stdin) => match writeln!(stdin, "{line}").and_then(|_| stdin.flush()) {
                 Ok(()) => InjectOutcome::Accepted,
                 Err(e) => InjectOutcome::Failed(format!("stdin write: {e}")),
@@ -427,6 +444,8 @@ impl WakeAdapter for StreamJsonAdapter {
 /// stdout/stderr drained concurrently, exit monitored separately from heartbeat.
 pub struct SupervisedHarness {
     pub child: Arc<Mutex<Option<Child>>>,
+    /// Child stdin behind its own lock (see [`StreamJsonAdapter`]).
+    pub stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
     pub stdout_lines: Arc<Mutex<Vec<String>>>,
     pub stderr_lines: Arc<Mutex<Vec<String>>>,
     pub exited: Arc<Mutex<Option<i32>>>,
@@ -516,6 +535,7 @@ pub fn spawn_supervised(
             }
         });
     }
+    let stdin_arc = Arc::new(Mutex::new(child.stdin.take()));
     let child_arc = Arc::new(Mutex::new(Some(child)));
     {
         let child_arc2 = child_arc.clone();
@@ -540,6 +560,7 @@ pub fn spawn_supervised(
     }
     Ok(SupervisedHarness {
         child: child_arc,
+        stdin: stdin_arc,
         stdout_lines,
         stderr_lines,
         exited,
@@ -578,8 +599,8 @@ pub fn select_adapter(
     match harness.unwrap_or("") {
         "codex" if harness_session.is_some_and(|s| !s.is_empty()) => AdapterKind::Codex,
         // Muse: harness_session must carry a LIVE session target — the
-        // UUID (or unique name) from `muse sessions --json` of a running
-        // interactive session. A completed `muse exec` id is gone
+        // session UUID from `muse sessions --json` of a running
+        // interactive session (UUID-only). A completed `muse exec` id is gone
         // (`target_gone`/`target_not_found` -> failed, protected pending
         // retained for retry), never silently seam.
         "muse" if harness_session.is_some_and(|s| !s.trim().is_empty()) => AdapterKind::Muse,
@@ -596,6 +617,9 @@ pub struct WakeDispatcher {
     seen: HashSet<crate::bus::DeliveryKey>,
     seen_order: VecDeque<crate::bus::DeliveryKey>,
     pending_protected: VecDeque<BusEvent>,
+    /// Bound for pending_protected (set by spawn_worker from the
+    /// channel cap); oldest eviction is counted, never silent.
+    pending_cap: usize,
     outcomes: VecDeque<WakeOutcomeRecord>,
     dropped_chat: usize,
 }
@@ -607,6 +631,7 @@ impl WakeDispatcher {
             seen: HashSet::new(),
             seen_order: VecDeque::new(),
             pending_protected: VecDeque::new(),
+            pending_cap: 512,
             outcomes: VecDeque::new(),
             dropped_chat: 0,
         }
@@ -698,6 +723,10 @@ impl WakeDispatcher {
                 .iter()
                 .any(|e| e.dedupe_key() == ev.dedupe_key())
             {
+                while self.pending_protected.len() >= self.pending_cap.max(1) {
+                    self.pending_protected.pop_front();
+                    self.dropped_chat += 1;
+                }
                 self.pending_protected.push_back(ev.clone());
             }
         }
@@ -710,7 +739,11 @@ impl WakeDispatcher {
         let pending: Vec<BusEvent> = self.pending_protected.drain(..).collect();
         let mut out = Vec::new();
         for ev in pending {
+            // Prune the order queue too: dispatch re-appends the
+            // key, and a stale duplicate would evict the live key
+            // early (and grow the queue on every retry).
             self.seen.remove(&ev.dedupe_key());
+            self.seen_order.retain(|k| k != &ev.dedupe_key());
             if let Some(r) = self.dispatch(&ev) {
                 out.push(r);
             }
@@ -744,13 +777,20 @@ pub fn spawn_worker(
     cap: usize,
     outcome_tx: tokio::sync::mpsc::Sender<WakeOutcomeRecord>,
     _dropped: Arc<Mutex<usize>>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) -> std::sync::mpsc::SyncSender<WakeJob> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<WakeJob>(cap.max(1));
     std::thread::spawn(move || {
         let mut dispatcher = WakeDispatcher::new(adapter);
+        dispatcher.pending_cap = cap.max(1);
         // Bounded queue is the sync_channel itself; protected overflow is
         // retained inside dispatcher, chat overflow counted by sender side.
         while let Ok(job) = rx.recv() {
+            // Drop sets this: queued jobs must not execute (spawning
+            // adapter subprocesses) after the shim is gone.
+            if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
             match job {
                 WakeJob::Event(ev) => {
                     if let Some(rec) = dispatcher.dispatch(&ev) {
@@ -815,6 +855,7 @@ mod tests {
             delivery_id: Some(format!("{inc}:{id}")),
             settlement_target: Some("broadcast:agent-1".into()),
             generation: None,
+            sender_agent_id: None,
             wake_eligible: true,
         }
     }
@@ -875,6 +916,25 @@ mod tests {
             2
         );
         assert!(d.pending_protected_ids().is_empty());
+    }
+
+    #[test]
+    fn retry_pending_prunes_seen_order_duplicates() {
+        // F3 bounded-channel nit: retry must not leave a stale
+        // seen_order entry that re-appends on every retry.
+        // A failing adapter keeps the protected event pending.
+        let mut d = WakeDispatcher::new(Box::new(CodexAdapter {
+            program: "/nonexistent-codex".into(),
+            thread: "t".into(),
+            timeout: Duration::from_secs(1),
+        }));
+        d.dispatch(&ev("b1", EventClass::Blocker, "inc1")).unwrap();
+        assert_eq!(d.pending_protected_ids(), vec!["b1".to_string()]);
+        for _ in 0..3 {
+            assert_eq!(d.retry_pending().len(), 1);
+        }
+        assert_eq!(d.seen_order.len(), 1, "seen_order must not grow per retry");
+        assert_eq!(d.seen.len(), 1);
     }
 
     #[test]
@@ -1020,6 +1080,7 @@ mod tests {
         let harness = spawn_supervised(&prog, "agy", Some("sess-test")).unwrap();
         let mut d = WakeDispatcher::new(Box::new(StreamJsonAdapter::new(
             harness.child.clone(),
+            harness.stdin.clone(),
             prog.clone(),
         )));
         let rec = d.dispatch(&ev("s1", EventClass::Blocker, "inc1")).unwrap();
@@ -1142,6 +1203,7 @@ mod tests {
         let harness = spawn_supervised(&prog, "agy", Some("sess-test")).unwrap();
         let mut d = WakeDispatcher::new(Box::new(StreamJsonAdapter::new(
             harness.child.clone(),
+            harness.stdin.clone(),
             "agy".to_string(),
         )));
         let rec = d.dispatch(&ev("s2", EventClass::Blocker, "inc1")).unwrap();

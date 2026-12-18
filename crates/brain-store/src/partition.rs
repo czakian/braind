@@ -1086,6 +1086,20 @@ impl Partition {
     /// without applying WAL or any DDL. Standalone readers that only
     /// need the manifest (exporters) must use this, never [`Self::open`].
     pub fn manifest_readonly(dir: &Path) -> Result<Manifest> {
+        Self::open_readonly(dir)?.manifest()
+    }
+
+    /// Open a partition READ-ONLY: validates `application_id`/
+    /// `user_version` (foreign, empty, behind-version, and too-new
+    /// databases refuse, never migrate) and the manifest on the SAME
+    /// handle it returns, for standalone readers that need more than
+    /// the manifest (ledger/collection projections, Lance scans).
+    /// Never [`Self::open`], which migrates in place. `conn` is a
+    /// plain read-only connection (no untrusted-SQL authorizer or
+    /// 1 MiB value cap — the exact plane reads large values); `ro`
+    /// keeps the restricted query surface. Source identity stays
+    /// `Unknown`: standalone readers never stamp bus provenance.
+    pub fn open_readonly(dir: &Path) -> Result<Self> {
         let state_path = dir.join(STATE_DB);
         if !state_path.is_file() {
             return Err(StoreError::NotAPartition(dir.display().to_string()));
@@ -1116,17 +1130,15 @@ impl Partition {
                 supported: schema::STATE_SCHEMA_VERSION,
             });
         }
-        drop(conn);
-        // Reuse the full manifest validation through a throwaway
-        // handle whose connections are both read-only.
         let probe = Partition {
             source_name: Mutex::new(SourceIdentity::Unknown),
             dir: dir.to_path_buf(),
-            conn: Mutex::new(open_readonly(&state_path)?),
+            conn: Mutex::new(conn),
             ro: Mutex::new(open_readonly(&state_path)?),
             poisoned: std::sync::atomic::AtomicBool::new(false),
         };
-        probe.manifest()
+        probe.manifest()?;
+        Ok(probe)
     }
 
     /// Open an existing partition. An uninitialized or foreign SQLite

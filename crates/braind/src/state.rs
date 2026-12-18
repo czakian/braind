@@ -218,6 +218,10 @@ pub struct Session {
     pub role_generation: Option<u64>,
     /// N3 eager wake registration (in-memory routing, not persisted scope).
     pub wake_capable: bool,
+    /// Owning stream generation (in-memory only, never persisted):
+    /// claimed atomically with wake_capable at Register, so a dying
+    /// pump cannot clear a newer stream's capability.
+    pub stream_generation: u64,
     pub wake_adapter: Option<String>,
     pub parent_agent_id: Option<String>,
     pub subscriptions: Vec<String>,
@@ -412,6 +416,8 @@ pub struct AppState {
     /// N1 group registry (volatile members/assignments; durable
     /// checkpoint/scope/generation in registry `group_state`).
     pub groups: std::sync::Mutex<Option<brain_store::GroupRegistry>>,
+    /// Monotonic stream-generation source (in-memory only).
+    next_stream_generation: std::sync::atomic::AtomicU64,
     /// N3 wake outcomes, kept separate from ack evidence (A6/A8).
     wake_outcomes: std::sync::Mutex<
         std::collections::HashMap<
@@ -455,6 +461,32 @@ impl AppState {
         }
         let s = self.session_snapshot(session_id);
         s.wake_capable && !self.role_fenced(session_id)
+    }
+
+    /// Claim the next stream generation for a session: the caller
+    /// (a non-joined pump) owns the session's wake_capable until a
+    /// newer Register claims a higher generation.
+    pub fn claim_stream_generation(&self) -> u64 {
+        self.next_stream_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    /// In-memory-only wake_capable clear on pump exit, gated on
+    /// stream ownership: no persist (so no RoleFenced failure and no
+    /// heartbeat bump), and a stale pump cannot clear a newer
+    /// stream's capability.
+    /// Returns true when this pump still owned the stream (and so
+    /// may also disconnect group membership).
+    pub fn clear_wake_capable_if_current(&self, session_id: &str, generation: u64) -> bool {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = sessions.get_mut(session_id) {
+            if s.stream_generation == generation && generation != 0 {
+                s.wake_capable = false;
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -576,6 +608,7 @@ impl AppState {
             sessions: std::sync::Mutex::new(sessions),
             bus_sessions: crate::bus::BusSessionRegistry::default(),
             groups: std::sync::Mutex::new(None),
+            next_stream_generation: std::sync::atomic::AtomicU64::new(0),
             wake_outcomes: std::sync::Mutex::new(std::collections::HashMap::new()),
         }))
     }

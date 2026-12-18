@@ -3580,6 +3580,121 @@ CREATE INDEX idx_presence_agent ON presence_events(agent_id, id);
     }
 
     #[test]
+    fn n2_cross_parent_fresh_session_shim_defaults_inherit_role_state() {
+        // F2 backlog: a FRESH cross-parent session (no durable prior
+        // state) carrying non-empty launch defaults must inherit the
+        // role's subscriptions/cursor, never overwrite them.
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let (reg_a, (), _) = reg
+            .register_and_commit_session_with_role_state(
+                &labels_with_role("parent-a", "r"),
+                Duration::from_secs(3600),
+                |_| {
+                    let mut st = blank_state("parent-a", t(0));
+                    st.subscriptions = vec!["plan/".into()];
+                    Ok((st, ()))
+                },
+            )
+            .unwrap();
+        reg.upsert_role_state(
+            &RoleState {
+                role: "r".into(),
+                subscriptions: vec!["plan/".into()],
+                cursor_blob: Some(vec![7]),
+                updated_at: t(0),
+            },
+            &reg_a.agent_id,
+            1,
+            t(0),
+        )
+        .unwrap();
+        reg.release_role("r", &reg_a.agent_id, 1, t(0)).unwrap();
+        // New parent, new session id, non-empty shim defaults.
+        let (_, (), fin) = reg
+            .register_and_commit_session_with_role_state(
+                &labels_with_role("parent-b", "r"),
+                Duration::from_secs(3600),
+                |_| {
+                    let mut st = blank_state("parent-b", t(0));
+                    st.subscriptions = vec!["default/".into()];
+                    st.cursor_blob = Some(vec![1]);
+                    Ok((st, ()))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            fin.subscriptions,
+            ["plan/"],
+            "defaults must not overwrite role subs"
+        );
+        assert_eq!(
+            fin.cursor_blob.as_deref(),
+            Some(&[7u8][..]),
+            "role cursor wins"
+        );
+        assert_eq!(
+            reg.role_state("r").unwrap().unwrap().subscriptions,
+            ["plan/"]
+        );
+    }
+
+    #[test]
+    fn n2_empty_prior_explicit_replace_wins_over_role_state() {
+        // F2 backlog: a known session whose durable prior set is
+        // EMPTY explicitly replacing its subscriptions wins over the
+        // stored role_state set (explicit replace, not inherit).
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let (registration, (), _) = reg
+            .register_and_commit_session_with_role_state(
+                &labels_with_role("s1", "r"),
+                Duration::from_secs(3600),
+                |_| Ok((blank_state("s1", t(0)), ())),
+            )
+            .unwrap();
+        reg.upsert_role_state(
+            &RoleState {
+                role: "r".into(),
+                subscriptions: vec!["plan/".into()],
+                cursor_blob: Some(vec![7]),
+                updated_at: t(0),
+            },
+            &registration.agent_id,
+            1,
+            t(0),
+        )
+        .unwrap();
+        // Prior session_state subscriptions are empty (blank_state);
+        // an explicit new set differs from that empty prior.
+        let (_, (), fin) = reg
+            .register_and_commit_session_with_role_state(
+                &labels_with_role("s1", "r"),
+                Duration::from_secs(3600),
+                |_| {
+                    let mut st = blank_state("s1", t(10));
+                    st.subscriptions = vec!["skills/".into()];
+                    Ok((st, ()))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            fin.subscriptions,
+            ["skills/"],
+            "explicit replace from empty prior"
+        );
+        assert_eq!(
+            reg.role_state("r").unwrap().unwrap().subscriptions,
+            ["skills/"]
+        );
+        assert_eq!(
+            fin.cursor_blob.as_deref(),
+            Some(&[7u8][..]),
+            "cursor still role-owned"
+        );
+    }
+
+    #[test]
     fn n2_role_v2_migration() {
         // Fresh v3 file has role tables; roster surface lists bindings.
         let home = tempfile::tempdir().unwrap();

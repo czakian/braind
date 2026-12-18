@@ -369,6 +369,7 @@ fn bus_ev(id: &str, class: BusClass) -> BusEvent {
         delivery_id: None,
         settlement_target: None,
         generation: None,
+        sender_agent_id: None,
         wake_eligible: false,
         event_id: id.to_string(),
         class,

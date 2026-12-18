@@ -406,3 +406,46 @@ async fn supervised_exit_clears_wake_capable() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn joined_stream_refused_when_supervisor_session_not_live() {
+    // F3 joined ownership edge: a joined Register for a session the
+    // supervisor has not made live must refuse, not re-register over
+    // (or strip) a supervisor row that does not exist yet.
+    use braind::grpc::pb::client_frame;
+    use braind::grpc::{ClientFrame, RegisterFrame};
+    let home = tempfile::tempdir().unwrap();
+    let (state, addr) = daemon(home.path()).await;
+    let _ = &state;
+    let mut client = braind::grpc::connect(&format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel::<ClientFrame>(8);
+    tx.send(ClientFrame {
+        frame: Some(client_frame::Frame::Register(RegisterFrame {
+            session_id: "joined-orphan".into(),
+            harness: "agy".into(),
+            model: "test".into(),
+            harness_session: "hs-1".into(),
+            cwd: "/repo".into(),
+            persona: String::new(),
+            parent_agent_id: String::new(),
+            subscriptions: vec![],
+            cursor: vec![],
+            role: String::new(),
+            force_role: false,
+            wake_capable: true,
+            wake_adapter: "stream-json".into(),
+            joined_supervised: true,
+        })),
+    })
+    .await
+    .unwrap();
+    let err = client
+        .session(braind::grpc::Request::new(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ))
+        .await
+        .expect_err("joined stream without a live supervisor session must refuse");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+}

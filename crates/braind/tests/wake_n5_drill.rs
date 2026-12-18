@@ -558,3 +558,75 @@ async fn n5_cross_parent_role_state_recovers_remainder() {
         "cross-parent ack e2: {ack}"
     );
 }
+
+#[tokio::test]
+async fn n5_cross_parent_nonempty_shim_defaults_do_not_overwrite_role_subs() {
+    // F2 backlog (shim level): a fresh cross-parent ShimClient whose
+    // launch defaults are NON-EMPTY and DIFFERENT from the inherited
+    // role set must keep the role's subscriptions (the defaults
+    // attach is suppressed when Call 1 already inherited a set).
+    let home = tempfile::tempdir().unwrap();
+    let fake_dir = tempfile::tempdir().unwrap();
+    let codex_prog = fake_script(
+        fake_dir.path(),
+        "fake-codex",
+        &format!(
+            "echo \"$@\" >> {}",
+            fake_dir.path().join("codex.log").display()
+        ),
+    );
+    let (state, addr) = daemon(home.path()).await;
+    state
+        .create_brain(&BrainName::parse(A).unwrap(), "n5 defaults")
+        .await
+        .unwrap();
+    let role = Some("dev/reviewer");
+    let (agent1, gen1) = {
+        let mut client = ShimClient::with_session_id(
+            format!("http://{addr}"),
+            labels("codex", role),
+            "n5-def-a".into(),
+        )
+        .with_wake_mode(WakeMode::On)
+        .with_codex_program(codex_prog.clone());
+        client.start_eager_wake().await.unwrap();
+        let reply = call(&mut client, 1, "attach", json!({"brains":[A]})).await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let agent = state.session("n5-def-a").agent_id.clone().unwrap();
+        let gen = state
+            .registry
+            .role_binding("dev/reviewer")
+            .unwrap()
+            .unwrap()
+            .claim_generation;
+        (agent, gen)
+    };
+    state
+        .registry
+        .release_role("dev/reviewer", &agent1, gen1, chrono::Utc::now())
+        .unwrap();
+    let e2 = publish(&state, 9205, "defaults remainder").await;
+    let mut defaults = labels("codex", role);
+    defaults.subscriptions = vec!["nonexistent/".to_string()];
+    let mut client =
+        ShimClient::with_session_id(format!("http://{addr}"), defaults, "n5-def-b".into())
+            .with_wake_mode(WakeMode::On)
+            .with_codex_program(codex_prog.clone());
+    client.start_eager_wake().await.unwrap();
+    assert_eq!(
+        state.session("n5-def-b").subscriptions,
+        vec![A.to_string()],
+        "non-empty shim defaults must not overwrite inherited role subscriptions"
+    );
+    let needle = e2.clone();
+    wait_for(
+        || {
+            client
+                .buffered_events()
+                .iter()
+                .any(|e| e.event_id == needle)
+        },
+        "inherited remainder under suppressed defaults",
+    )
+    .await;
+}

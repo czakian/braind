@@ -1149,3 +1149,222 @@ async fn stream_group_delivery_assignee_only_and_wake_dispatcher() {
     assert_eq!(rec.event_id, e1);
     assert!(dispatcher.dispatch(&ev2).is_none(), "dedupe on redelivery");
 }
+
+#[tokio::test]
+async fn archived_gap_group_ack_surfaces_resync_required() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a").await;
+    register(&st, "sess-b").await;
+    let e1 = publish(&st, "archived gap first").await;
+    let e2 = publish(&st, "archived gap second").await;
+    // Settle e1, then claim e2 (generation persisted), so the group
+    // checkpoint legitimately sits at e1 with e2 outstanding.
+    for body_e in [&e1, &e2] {
+        let mut holder = "";
+        let mut gen = 0u64;
+        for s in ["sess-a", "sess-b"] {
+            let items = chat_items(&st, s).await;
+            if let Some(i) = items.iter().find(|i| &i["event_id"] == body_e) {
+                holder = s;
+                gen = i["generation"].as_u64().unwrap();
+            }
+        }
+        assert!(!holder.is_empty(), "{body_e} claimed");
+        if body_e == &e1 {
+            dispatch(
+                &st,
+                holder,
+                "bus",
+                json!({"op":"ack","event_ids":[e1],"target":"group:workers","generation":gen}),
+            )
+            .await;
+        }
+    }
+    // Archive everything except the newest live event (e2): e1's
+    // seq is now past retention.
+    let room = brain_store::BrainName::parse("room").unwrap();
+    let brain = st.brain(&room).await.unwrap();
+    let mut caps = st.config.bus.caps();
+    caps.live_max_events = 1;
+    brain
+        .partition
+        .bus()
+        .archive_sweep(chrono::Utc::now(), &caps)
+        .unwrap();
+    // Rewind the durable checkpoint to zero (a checkpoint earned
+    // before retention moved): the owed e1 slot is archived, so a
+    // later ack across it must resync, not AckGap forever.
+    {
+        let conn = rusqlite::Connection::open(home.path().join("registry.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE group_state SET checkpoint_blob = ?1, last_settled_json = NULL WHERE name = 'workers'",
+            rusqlite::params![brain_store::Cursor::new().encode()],
+        )
+        .unwrap();
+    }
+    drop(st);
+    let st2 = test_state(home.path());
+    // Re-claim e2 on the restarted state, then ack it: the trial
+    // settlement hits the archived e1 gap.
+    let mut holder = "";
+    let mut gen2 = 0u64;
+    for s in ["sess-a", "sess-b"] {
+        // The first post-restart inbox surfaces the archive resync
+        // once; the retry replays from the recovery point and claims.
+        let mut items = Vec::new();
+        for _ in 0..3 {
+            match tools::dispatch(&st2, s, "bus", json!({"op":"inbox"})).await {
+                Ok(page) => {
+                    items = page["items"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|i| i["class"] == "chat")
+                        .collect();
+                    break;
+                }
+                Err(e) if e.to_string().to_lowercase().contains("resync") => continue,
+                Err(e) => panic!("inbox refused: {e}"),
+            }
+        }
+        if let Some(i) = items.iter().find(|i| i["event_id"] == e2) {
+            holder = s;
+            gen2 = i["generation"].as_u64().unwrap();
+        }
+    }
+    assert!(!holder.is_empty(), "e2 re-claimed after restart");
+    let err = dispatch_err(
+        &st2,
+        holder,
+        "bus",
+        json!({"op":"ack","event_ids":[e2],"target":"group:workers","generation":gen2}),
+    )
+    .await;
+    assert!(
+        err.to_lowercase().contains("resync") && err.to_lowercase().contains("archived"),
+        "archived-gap ack must surface ResyncRequired naming the archived slot, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn tag_like_group_subscribe_withholds_settled_broadcast_replay() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    // Tag-filtered group (filter names no brain): tag_like lowering.
+    for s in ["sess-a", "sess-b"] {
+        dispatch(
+            &st,
+            s,
+            "attach",
+            json!({"brains":["room"],"create":true,"agent":{"harness":"muse","subscriptions":[]}}),
+        )
+        .await;
+        let sub_out = dispatch(
+            &st,
+            s,
+            "bus",
+            json!({"op":"subscribe","subscriptions":["group:taggers=urgent","room"]}),
+        )
+        .await;
+        // A11 surfaced on the wire (additive field, per group).
+        assert_eq!(
+            sub_out["starts_at_live_tail"]["taggers"],
+            json!(false),
+            "durable group does not start at live tail: {sub_out}"
+        );
+    }
+    let e_plain = {
+        let out = dispatch(
+            &st,
+            "sess-pub",
+            "bus",
+            json!({"op":"publish","brain":"room","class":"chat","body":"plain untagged","tags":[]}),
+        )
+        .await;
+        out["ref"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("room:events:")
+            .unwrap()
+            .to_string()
+    };
+    // Deliver e_plain to sess-a first (delivery evidence), then
+    // settle only its broadcast copy.
+    let a_items = chat_items(&st, "sess-a").await;
+    assert!(a_items.iter().any(|i| i["event_id"] == e_plain));
+    let owner_a = st.session_snapshot("sess-a").agent_id.clone().unwrap();
+    dispatch(
+        &st,
+        "sess-a",
+        "bus",
+        json!({"op":"ack","event_ids":[e_plain.clone()],"target":format!("broadcast:{owner_a}")}),
+    )
+    .await;
+    let e_tagged = {
+        let out = dispatch(
+            &st,
+            "sess-pub",
+            "bus",
+            json!({"op":"publish","brain":"room","class":"chat","body":"tagged one","tags":["urgent"]}),
+        )
+        .await;
+        out["ref"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("room:events:")
+            .unwrap()
+            .to_string()
+    };
+    // (Tagged event above: group-owed, claimed but deliberately unsettled.)
+    let mut claimed = false;
+    for s in ["sess-a", "sess-b"] {
+        let items = chat_items(&st, s).await;
+        claimed |= items
+            .iter()
+            .any(|i| i["event_id"] == e_tagged && i["settlement_target"] == "group:taggers");
+    }
+    assert!(claimed, "tagged event claimed by exactly one member");
+    let subs = vec!["group:taggers=urgent".to_string(), "room".to_string()];
+    let drain = |rx: braind::bus::BusEventReceiver| async move {
+        let mut rx = rx;
+        let mut seen = Vec::new();
+        while let Ok(Some(f)) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await
+        {
+            let fr = f.unwrap();
+            seen.push(format!("{}:{:?}", fr.event.event_id, fr.settlement_target));
+        }
+        seen
+    };
+    // At the stored cursor, tag_like lowering drops the base to the
+    // lagging group checkpoint: the unsettled tagged event delivers
+    // as a group copy, while the already broadcast-settled plain
+    // event must NOT replay again.
+    let stored_cursor =
+        braind::bus::OpaqueCursor(st.session_snapshot("sess-a").cursor_blob.clone().unwrap());
+    let rx = EventSource::subscribe(&*st, "sess-a", &subs, Some(&stored_cursor))
+        .await
+        .unwrap();
+    let seen = drain(rx).await;
+    assert!(
+        seen.iter()
+            .any(|s| s.starts_with(&e_tagged) && s.contains("group:taggers")),
+        "lowered base must deliver the unsettled group copy: {seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|s| s.starts_with(&e_plain)),
+        "settled broadcast copy must not replay under tag_like lowering: {seen:?}"
+    );
+    // An intentionally older cursor still replays the plain event.
+    let older = braind::bus::OpaqueCursor(brain_store::Cursor::new().encode());
+    let rx = EventSource::subscribe(&*st, "sess-a", &subs, Some(&older))
+        .await
+        .unwrap();
+    let seen = drain(rx).await;
+    assert!(
+        seen.iter().any(|s| s.starts_with(&e_plain)),
+        "intentionally older cursor must replay the plain event: {seen:?}"
+    );
+}

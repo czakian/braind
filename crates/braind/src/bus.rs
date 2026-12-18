@@ -73,6 +73,34 @@ pub const DIGEST_OLDEST_MAX: usize = 20;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpaqueCursor(pub Vec<u8>);
 
+/// Per-group join outcomes from a membership ensure: (group name,
+/// join) pairs, for surfaces that report A11 `starts_at_live_tail`.
+pub type GroupJoins = Vec<(String, brain_store::GroupJoin)>;
+
+/// One-shot test seam for `persist_snapshot_expected`: runs between
+/// its initial `group_state` read and the CAS publish. Keyed BY
+/// GROUP NAME so parallel tests persisting other groups cannot
+/// consume it.
+#[cfg(test)]
+type PersistSnapshotHook = Box<dyn FnOnce(&AppState, &str) + Send>;
+
+#[cfg(test)]
+static PERSIST_SNAPSHOT_HOOK: std::sync::Mutex<
+    std::collections::BTreeMap<String, PersistSnapshotHook>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+fn install_persist_snapshot_hook(group: &str, hook: impl FnOnce(&AppState, &str) + Send + 'static) {
+    let prior = PERSIST_SNAPSHOT_HOOK
+        .lock()
+        .unwrap()
+        .insert(group.to_string(), Box::new(hook));
+    assert!(
+        prior.is_none(),
+        "a persist hook is already installed for {group}"
+    );
+}
+
 impl OpaqueCursor {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
@@ -217,6 +245,10 @@ pub struct BusEvent {
     pub delivery_id: Option<String>,
     pub settlement_target: Option<String>,
     pub generation: Option<u64>,
+    /// Sender agent_id when the stored event carries one: the pump
+    /// suppresses wake for a session's OWN publishes (self-wake nit)
+    /// while still delivering the event to the stream/digest.
+    pub sender_agent_id: Option<String>,
     /// Daemon wake routing decision (A8); false = seam only.
     pub wake_eligible: bool,
 }
@@ -1699,7 +1731,7 @@ fn map_store_err(e: StoreError, stored: &Cursor) -> BusError {
     }
 }
 
-fn parse_specs(raw: &[String]) -> Result<Vec<NameSpec>, BusError> {
+pub(crate) fn parse_specs(raw: &[String]) -> Result<Vec<NameSpec>, BusError> {
     raw.iter()
         .filter(|s| !s.starts_with("group:"))
         .map(|s| {
@@ -1793,6 +1825,18 @@ fn group_spec_name(spec: &brain_store::SubscriptionSpec) -> Option<String> {
         brain_store::DeliveryMode::Group(n) => Some(n.clone()),
         _ => None,
     }
+}
+
+/// Full non-generation identity match between a settled delivery
+/// identity and a resolved event (source, incarnation, event_id,
+/// seq): the one predicate both the delivery-evidence replay check
+/// and the trial replay gate use, so an event_id duplicated on
+/// another source or incarnation never counts as this delivery.
+fn settled_identity_matches(settled: &brain_store::DeliveryIdentity, ev: &SourcedEvent) -> bool {
+    settled.source == ev.source
+        && Some(settled.incarnation.as_str()) == ev.incarnation.as_deref()
+        && settled.event_id == ev.event.event_id
+        && settled.seq == ev.event.seq
 }
 
 /// The session's stored checkpoint, decoded by brain-store only.
@@ -1920,6 +1964,7 @@ fn bus_event(local: &BrainName, ev: &SourcedEvent) -> BusEvent {
         delivery_id,
         settlement_target: None,
         generation: None,
+        sender_agent_id: ev.event.agent_id.clone(),
         wake_eligible: false,
     }
 }
@@ -2457,6 +2502,16 @@ impl AppState {
             .registry
             .group_state(name)
             .map_err(|e| BusError::Internal(e.to_string()))?;
+        // Test seam (cfg(test) only): land a concurrent persist
+        // between the read above and the CAS below, so the CAS-loser
+        // landed branch is exercised deterministically.
+        #[cfg(test)]
+        {
+            let hook = PERSIST_SNAPSHOT_HOOK.lock().unwrap().remove(name);
+            if let Some(hook) = hook {
+                hook(self, name);
+            }
+        }
         let expected = match &expected {
             Some(exp) => exp.clone(),
             None => current.as_ref().and_then(|r| r.checkpoint_blob.clone()),
@@ -2467,10 +2522,14 @@ impl AppState {
             }
             None => None,
         };
+        // Encode the checkpoint ONCE: the already-durable check,
+        // the CAS publish and the CAS-loser check all compare
+        // against this one blob.
+        let encoded = snap.checkpoint.encode();
         // Already durable (e.g. an idempotent replay re-publish):
         // skip the write entirely.
         if let Some(row) = &current {
-            if row.checkpoint_blob.as_deref() == Some(&snap.checkpoint.encode()[..])
+            if row.checkpoint_blob.as_deref() == Some(&encoded[..])
                 && row.last_settled_json == last_settled_json
                 && row.next_generation == snap.next_generation
             {
@@ -2483,7 +2542,7 @@ impl AppState {
                 name,
                 &group_scope_json(&spec),
                 expected.as_deref(),
-                &snap.checkpoint.encode(),
+                &encoded,
                 snap.next_generation,
                 last_settled_json.as_deref(),
                 chrono::Utc::now(),
@@ -2498,7 +2557,7 @@ impl AppState {
                 .group_state(name)
                 .map_err(|e| BusError::Internal(e.to_string()))?;
             let landed = now_row.as_ref().is_some_and(|row| {
-                row.checkpoint_blob.as_deref() == Some(&snap.checkpoint.encode()[..])
+                row.checkpoint_blob.as_deref() == Some(&encoded[..])
                     && row.last_settled_json == last_settled_json
                     && row.next_generation == snap.next_generation
             });
@@ -2566,15 +2625,30 @@ impl AppState {
         session_id: &str,
         live_tail: &Cursor,
     ) -> Result<Vec<brain_store::SubscriptionSpec>, BusError> {
+        Ok(self
+            .ensure_group_membership_with_tail_joins(session_id, live_tail)?
+            .0)
+    }
+
+    /// Like [`AppState::ensure_group_membership_with_tail`] but also
+    /// reports each group's join outcome (name, created,
+    /// starts_at_live_tail) so subscribe surfaces can state A11 on
+    /// the wire instead of discarding it.
+    pub fn ensure_group_membership_with_tail_joins(
+        &self,
+        session_id: &str,
+        live_tail: &Cursor,
+    ) -> Result<(Vec<brain_store::SubscriptionSpec>, GroupJoins), BusError> {
         let session = self.session_snapshot(session_id);
         let specs = parse_group_specs(&session.subscriptions)?;
         if specs.is_empty() {
-            return Ok(specs);
+            return Ok((specs, Vec::new()));
         }
         self.load_groups()?;
         let member = agent_key(session_id, &session);
         let now = chrono::Utc::now().timestamp();
         let mut created: Vec<String> = Vec::new();
+        let mut joins: GroupJoins = Vec::new();
         {
             let mut guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
             let reg = guard.as_mut().expect("loaded");
@@ -2590,12 +2664,23 @@ impl AppState {
                 if join.created {
                     created.push(group_spec_name(spec).expect("group"));
                 }
+                joins.push((group_spec_name(spec).expect("group"), join));
             }
         }
         for name in created {
             self.persist_group(&name)?;
         }
-        Ok(specs)
+        Ok((specs, joins))
+    }
+
+    /// Async live-tail variant of
+    /// [`AppState::ensure_group_membership_with_tail_joins`].
+    pub async fn ensure_group_membership_at_tail_joins(
+        &self,
+        session_id: &str,
+    ) -> Result<(Vec<brain_store::SubscriptionSpec>, GroupJoins), BusError> {
+        let tail = self.group_live_tail(session_id).await;
+        self.ensure_group_membership_with_tail_joins(session_id, &tail)
     }
 
     /// Validate subscription strings (syntax + group scope conflict
@@ -3004,7 +3089,7 @@ impl AppState {
                 }
                 let replay = reg
                     .last_settled(&name)
-                    .is_some_and(|s| s.event_id == ev.event.event_id)
+                    .is_some_and(|s| settled_identity_matches(&s, ev))
                     || reg.is_settled(&name, ev);
                 if !replay {
                     return Err(BusError::ForeignEvent(ev.event.event_id.clone()));
@@ -3041,7 +3126,12 @@ impl AppState {
             // resolved event, equality against the stored settled
             // identity verifies target/source/incarnation/seq/gen.
             if let Some(settled) = trial.last_settled(&name) {
-                if settled.event_id == ev.event.event_id {
+                // The replay gate keys on the full non-generation
+                // identity (source, incarnation, event_id, seq): an
+                // event_id duplicated on another source/incarnation
+                // is NOT this settled delivery and must fall through
+                // to the live-outstanding path below, not refuse here.
+                if settled_identity_matches(&settled, ev) {
                     let constructed = brain_store::DeliveryIdentity::for_event(
                         brain_store::SettlementTarget::Group { name: name.clone() },
                         ev,
@@ -3448,11 +3538,13 @@ impl AppState {
         // must not write through a heartbeat touch (the dispatch
         // already recorded this call's activity; item 37).
         let session = self.session_snapshot(session_id);
-        // Assignment-gated digest (15.5a): load persisted group
-        // state (a read; membership itself is joined by subscribe /
-        // inbox paths, never by this pure-read digest), then drop
-        // group-only events this member is not the assignee for —
-        // from counts AND previews.
+        // Assignment-gated digest (15.5a): refresh THIS caller's
+        // volatile membership via ensure_group_membership_at_tail
+        // (an accepted membership refresh — it joins/rejoins the
+        // caller and may persist a newly created group, so this is
+        // NOT a pure read for group subscribers; it never claims,
+        // generates or settles), then drop group-only events this
+        // member is not the assignee for — from counts AND previews.
         if !parse_group_specs(&session.subscriptions)?.is_empty() {
             // Join/refresh THIS caller's volatile membership (no
             // claim, no generation, no settlement) so a post-restart
@@ -5297,6 +5389,7 @@ mod tests {
             delivery_id: None,
             settlement_target: None,
             generation: None,
+            sender_agent_id: None,
             wake_eligible: false,
             event_id: id.into(),
             class,
@@ -5313,6 +5406,7 @@ mod tests {
             delivery_id: None,
             settlement_target: None,
             generation: None,
+            sender_agent_id: None,
             wake_eligible: false,
             event_id: id.into(),
             class: EventClass::Chat,
@@ -6016,6 +6110,7 @@ mod tests {
                 delivery_id: None,
                 settlement_target: None,
                 generation: None,
+                sender_agent_id: None,
                 wake_eligible: false,
                 event_id: "e9".into(),
                 class: EventClass::Blocker,
@@ -6079,6 +6174,7 @@ mod tests {
             delivery_id: None,
             settlement_target: None,
             generation: None,
+            sender_agent_id: None,
             wake_eligible: false,
             event_id: item.event_id.clone(),
             class: item.class,
@@ -8990,5 +9086,89 @@ mod tests {
         // Control: a note under the CURRENT scope still lands.
         reg.note_recovery("s", "agent", "scope-b", &surfaced);
         assert!(reg.recovery("s", "agent").is_some());
+    }
+
+    /// CAS-loser landed path: a persist whose CAS expected blob is
+    /// stale, but whose snapshot already landed verbatim (a
+    /// concurrent persist of the same state), is a no-op success —
+    /// while a genuinely conflicting snapshot still refuses.
+    #[tokio::test]
+    async fn persist_snapshot_cas_loser_that_landed_is_ok() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let spec = brain_store::SubscriptionSpec::new(
+            vec!["room".to_string()],
+            brain_store::DeliveryMode::Group("workers".into()),
+            brain_store::Durability::Durable,
+        )
+        .unwrap();
+        let src = BrainName::parse("tester/testhost/room").unwrap();
+        let mut pos = std::collections::BTreeMap::new();
+        pos.insert(src.clone(), 1);
+        let snap = brain_store::GroupSnapshot {
+            scope: spec.group_scope().unwrap(),
+            checkpoint: Cursor::from_positions(pos).unwrap(),
+            next_generation: 1,
+            last_settled: None,
+        };
+        // First persist lands the row.
+        st.persist_snapshot_expected("workers", &snap, Some(None))
+            .unwrap();
+        let blob0 = snap.checkpoint.encode();
+        // CAS-loser landed: a concurrent persist lands snap2 between
+        // our read and our CAS; our CAS then fails, but the row
+        // already equals our snapshot, so the publish is a success.
+        let mut pos2 = std::collections::BTreeMap::new();
+        pos2.insert(src.clone(), 2);
+        let snap2 = brain_store::GroupSnapshot {
+            checkpoint: Cursor::from_positions(pos2).unwrap(),
+            ..snap.clone()
+        };
+        let blob2 = snap2.checkpoint.encode();
+        let spec2 = spec.clone();
+        let blob0_hook = blob0.clone();
+        let blob2_hook = blob2.clone();
+        install_persist_snapshot_hook("workers", move |st, name| {
+            st.registry
+                .publish_group_checkpoint(
+                    name,
+                    &group_scope_json(&spec2),
+                    Some(&blob0_hook),
+                    &blob2_hook,
+                    1,
+                    None,
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+        });
+        st.persist_snapshot_expected("workers", &snap2, Some(Some(blob0.clone())))
+            .unwrap();
+        // Control: the hook lands a DIFFERENT snapshot, so our CAS
+        // loser did not land and must refuse.
+        let mut pos3 = std::collections::BTreeMap::new();
+        pos3.insert(src, 3);
+        let snap3 = brain_store::GroupSnapshot {
+            checkpoint: Cursor::from_positions(pos3).unwrap(),
+            ..snap.clone()
+        };
+        let blob2_expected = blob2.clone();
+        install_persist_snapshot_hook("workers", move |st, name| {
+            st.registry
+                .publish_group_checkpoint(
+                    name,
+                    &group_scope_json(&spec),
+                    Some(&blob2_expected),
+                    &snap.checkpoint.encode(),
+                    1,
+                    None,
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+        });
+        assert!(
+            st.persist_snapshot_expected("workers", &snap3, Some(Some(blob2)))
+                .is_err(),
+            "a CAS loser whose snapshot did NOT land must refuse"
+        );
     }
 }

@@ -295,6 +295,30 @@ async fn markdown_export_at_reads_a_stopped_brain() {
     assert!(missing.contains("nope"), "{missing}");
 }
 
+/// A brain with no Lance store yet exports empty and export_at must
+/// not create knowledge.lance/ as a side effect (review bfa9 high).
+#[tokio::test]
+async fn markdown_export_at_without_lance_store_creates_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    {
+        let s = state(home.path());
+        call(
+            &s,
+            "attach",
+            json!({ "brains": ["emptyb"], "create": true,
+                    "description": "no records yet" }),
+        )
+        .await;
+    }
+    let bh = BraindHome::new(home.path());
+    let name = brain_core::BrainName::parse("emptyb").unwrap();
+    let lance = home.path().join("brains/emptyb/knowledge.lance");
+    let had_lance = lance.exists();
+    let out = export_at(&bh, &name, None, None).await.unwrap();
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(lance.exists(), had_lance, "export_at must not create the Lance store");
+}
+
 #[tokio::test]
 async fn markdown_extract_cli_is_off_by_default_and_proposes_only() {
     let doc = "# Release notes\n- alpha widget ships on tuesdays\n- beta widget uses copper meadow cache\n";

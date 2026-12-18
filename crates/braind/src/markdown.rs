@@ -121,10 +121,17 @@ pub async fn export_at(
     // the daemon does (config.toml in the home, env fallback).
     let config = crate::config::Config::load(home.root())?;
     let origin = crate::state::resolve_origin(&config).map_err(|e| format!("{name}: {e}"))?;
-    let rows =
-        brain_store::knowledge::scan_all_records(&dir.join(brain_store::partition::LANCE_DIR))
-            .await
-            .map_err(|e| format!("{name}: reading records: {e}"))?;
+    // Validate the partition read-only first (no WAL/DDL side effects),
+    // exactly as knowledge-sync does; a brain without a Lance store yet
+    // exports empty instead of letting lancedb::connect create one.
+    brain_store::Partition::manifest_readonly(&dir).map_err(|e| format!("{name}: {e}"))?;
+    let lance_dir = dir.join(brain_store::partition::LANCE_DIR);
+    if !lance_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let rows = brain_store::knowledge::scan_all_records(&lance_dir)
+        .await
+        .map_err(|e| format!("{name}: reading records: {e}"))?;
     let all = current_records(&name.to_string(), rows, &origin);
     Ok(filter_subset_window(&all, topic, since.as_deref())
         .into_iter()

@@ -274,11 +274,31 @@ async fn markdown_export_at_reads_a_stopped_brain() {
             )
             .await;
         }
+        // A Kind::View record whose stored query names the brain
+        // canonically: export must localize it through BrainName.
+        call(
+            &s,
+            "learn",
+            json!({ "title": "porta view", "kind": "view", "body": "all porta items",
+                    "query": { "brain": "tester/testhost/porta",
+                               "sql": "SELECT title FROM items", "params": [] } }),
+        )
+        .await;
     } // state dropped: the brain is stopped, as for reembed/index.
+      // export_at resolves origin from the on-disk config, so write the
+      // test origin there (the in-memory AppState config is not visible).
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[origin]\nuser = \"tester\"\nhost = \"testhost\"\n",
+    )
+    .unwrap();
     let bh = BraindHome::new(home.path());
     let name = brain_core::BrainName::parse("porta").unwrap();
     let all = export_at(&bh, &name, None, None).await.unwrap();
-    assert_eq!(all.len(), cases.len());
+    assert_eq!(all.len(), cases.len() + 1);
+    let view = all.iter().find(|r| r.title == "porta view").unwrap();
+    let q: Value = serde_json::from_str(view.query.as_deref().unwrap()).unwrap();
+    assert_eq!(q["brain"], "porta", "view query brain must localize: {q}");
     let subset = export_at(&bh, &name, Some("ops/cache"), None)
         .await
         .unwrap();
@@ -313,10 +333,15 @@ async fn markdown_export_at_without_lance_store_creates_nothing() {
     let bh = BraindHome::new(home.path());
     let name = brain_core::BrainName::parse("emptyb").unwrap();
     let lance = home.path().join("brains/emptyb/knowledge.lance");
-    let had_lance = lance.exists();
+    // Guarantee the precondition (attach may or may not have created
+    // the store); the assertion below is only meaningful from absent.
+    if lance.exists() {
+        std::fs::remove_dir_all(&lance).unwrap();
+    }
+    assert!(!lance.exists());
     let out = export_at(&bh, &name, None, None).await.unwrap();
     assert!(out.is_empty(), "{out:?}");
-    assert_eq!(lance.exists(), had_lance, "export_at must not create the Lance store");
+    assert!(!lance.exists(), "export_at must not create the Lance store");
 }
 
 #[tokio::test]

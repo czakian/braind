@@ -279,10 +279,19 @@ pub async fn bus(state: &AppState, session_id: &str, args: Value) -> Result<Valu
             Ok(json!({ "acked": a.event_ids }))
         }
         BusOp::Subscribe => {
+            // Refusal-at-subscribe: validate syntax and group scope
+            // BEFORE any durable subscription state is written, so a
+            // refused subscribe leaves the stored set untouched.
+            state
+                .precheck_subscriptions(&a.subscriptions)
+                .map_err(bus_err)?;
             state
                 .set_subscriptions(session_id, a.subscriptions.clone())
                 .map_err(|e| refuse(e.to_string()))?;
-            let groups = state.ensure_group_membership(session_id).map_err(bus_err)?;
+            let groups = state
+                .ensure_group_membership_at_tail(session_id)
+                .await
+                .map_err(bus_err)?;
             let names: Vec<String> = groups
                 .iter()
                 .filter_map(|s| match &s.mode {
@@ -290,6 +299,7 @@ pub async fn bus(state: &AppState, session_id: &str, args: Value) -> Result<Valu
                     _ => None,
                 })
                 .collect();
+            state.leave_unsubscribed_groups(session_id, &names);
             Ok(json!({ "subscriptions": a.subscriptions, "groups": names }))
         }
         BusOp::ReadAck => {

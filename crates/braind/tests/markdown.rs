@@ -91,7 +91,7 @@ async fn markdown_surface_round_trip_conflict_tombstone_and_standards() {
     let name = brain_core::BrainName::parse("porta").unwrap();
     let brain = s.brain(&name).await.unwrap();
     let rows = brain.knowledge.scan_records().await.unwrap();
-    let records = braind::markdown::current_records("porta", rows);
+    let records = braind::markdown::current_records("porta", rows, &s.origin);
     assert_eq!(records.len(), cases.len());
     assert!(records.iter().all(|r| r
         .source_ref

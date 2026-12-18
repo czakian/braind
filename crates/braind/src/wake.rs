@@ -101,17 +101,27 @@ pub fn render_wake(ev: &BusEvent) -> String {
         .clone()
         .unwrap_or_else(|| "broadcast:unknown".into());
     let delivery = ev.computed_delivery_id().unwrap_or_default();
+    let generation = ev
+        .generation
+        .map(|g| format!(" generation={g}"))
+        .unwrap_or_default();
+    let ack_target = match ev.generation {
+        Some(g) => format!(" target={target:?} generation={g}"),
+        None => String::new(),
+    };
     format!(
-        "[braind wake] class={} tag={} event_id={} delivery_id={} settlement_target={} ref={} preview={:?}\n\
-         Read the full event via braind think follow_ref, then ack explicitly with bus op ack event_ids=[{}] (settlement target above; adapters never auto-ack).",
+        "[braind wake] class={} tag={} event_id={} delivery_id={} settlement_target={}{} ref={} preview={:?}\n\
+         Read the full event via braind think follow_ref, then ack explicitly with bus op ack event_ids=[{}]{} (adapters never auto-ack).",
         ev.class.as_str(),
         ev.tag,
         ev.event_id,
         delivery,
         target,
+        generation,
         ev.follow_ref,
         ev.preview.text(),
-        ev.event_id
+        ev.event_id,
+        ack_target
     )
 }
 
@@ -422,8 +432,17 @@ pub struct SupervisedHarness {
     pub exited: Arc<Mutex<Option<i32>>>,
 }
 
-pub fn spawn_supervised(program: &str, harness_label: &str) -> std::io::Result<SupervisedHarness> {
+pub fn spawn_supervised(
+    program: &str,
+    harness_label: &str,
+    session_id: Option<&str>,
+) -> std::io::Result<SupervisedHarness> {
     let mut cmd = Command::new(program);
+    // A5: the supervised child's MCP shim joins this supervisor's
+    // logical session, so its acks settle supervisor-delivered events.
+    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+        cmd.env("BRAIND_SHIM_SESSION_ID", sid);
+    }
     // Real-harness arg shapes probed 2026-12-12: claude requires
     // `--verbose` with stream-json output; agy `--print` consumes the
     // next arg as its prompt, so it must use the `--print=` form last.
@@ -570,11 +589,12 @@ pub fn select_adapter(
 }
 
 /// Serialized dispatcher core (synchronously testable): dedupe on
-/// (incarnation,event_id), protected pending retention, outcome records.
+/// the full logical delivery identity (target, incarnation,
+/// event_id, generation), protected pending retention, outcomes.
 pub struct WakeDispatcher {
     adapter: Box<dyn WakeAdapter>,
-    seen: HashSet<(String, String)>,
-    seen_order: VecDeque<(String, String)>,
+    seen: HashSet<crate::bus::DeliveryKey>,
+    seen_order: VecDeque<crate::bus::DeliveryKey>,
     pending_protected: VecDeque<BusEvent>,
     outcomes: VecDeque<WakeOutcomeRecord>,
     dropped_chat: usize,
@@ -600,6 +620,28 @@ impl WakeDispatcher {
     pub fn remove_pending(&mut self, ids: &[String]) {
         self.pending_protected
             .retain(|e| !ids.contains(&e.event_id));
+    }
+    pub fn remove_pending_identity(
+        &mut self,
+        ids: &[String],
+        target: Option<&str>,
+        generation: Option<u64>,
+    ) {
+        self.pending_protected.retain(|e| {
+            if !ids.contains(&e.event_id) {
+                return true;
+            }
+            match target {
+                Some(t) => {
+                    !(e.settlement_target.as_deref() == Some(t)
+                        && (generation.is_none() || e.generation == generation))
+                }
+                None => e
+                    .settlement_target
+                    .as_deref()
+                    .is_some_and(|t| !t.starts_with("broadcast:")),
+            }
+        });
     }
     pub fn pending_protected_ids(&self) -> Vec<String> {
         self.pending_protected
@@ -634,10 +676,7 @@ impl WakeDispatcher {
 
     /// Dispatch one event. Returns None when deduped (already seen identity).
     pub fn dispatch(&mut self, ev: &BusEvent) -> Option<WakeOutcomeRecord> {
-        let key = (
-            ev.incarnation.clone().unwrap_or_default(),
-            ev.event_id.clone(),
-        );
+        let key = ev.dedupe_key();
         if !self.seen.insert(key.clone()) {
             return None;
         }
@@ -657,7 +696,7 @@ impl WakeDispatcher {
             if !self
                 .pending_protected
                 .iter()
-                .any(|e| e.event_id == ev.event_id && e.incarnation == ev.incarnation)
+                .any(|e| e.dedupe_key() == ev.dedupe_key())
             {
                 self.pending_protected.push_back(ev.clone());
             }
@@ -671,10 +710,7 @@ impl WakeDispatcher {
         let pending: Vec<BusEvent> = self.pending_protected.drain(..).collect();
         let mut out = Vec::new();
         for ev in pending {
-            self.seen.remove(&(
-                ev.incarnation.clone().unwrap_or_default(),
-                ev.event_id.clone(),
-            ));
+            self.seen.remove(&ev.dedupe_key());
             if let Some(r) = self.dispatch(&ev) {
                 out.push(r);
             }
@@ -692,6 +728,13 @@ pub enum WakeJob {
     Event(Box<BusEvent>),
     RetryPending,
     Acked(Vec<String>),
+    /// Target-aware ack: removes only pendings whose logical
+    /// delivery identity matches (target + generation, A9).
+    AckedIdentity {
+        ids: Vec<String>,
+        target: Option<String>,
+        generation: Option<u64>,
+    },
     Shutdown,
 }
 
@@ -720,6 +763,11 @@ pub fn spawn_worker(
                     }
                 }
                 WakeJob::Acked(ids) => dispatcher.remove_pending(&ids),
+                WakeJob::AckedIdentity {
+                    ids,
+                    target,
+                    generation,
+                } => dispatcher.remove_pending_identity(&ids, target.as_deref(), generation),
                 WakeJob::Shutdown => break,
             }
         }
@@ -969,7 +1017,7 @@ mod tests {
             "fake-stream",
             &format!("while IFS= read -r line; do echo \"$line\" >> {}; echo '{{\"type\":\"result\"}}'; done", log.display()),
         );
-        let harness = spawn_supervised(&prog, "agy").unwrap();
+        let harness = spawn_supervised(&prog, "agy", Some("sess-test")).unwrap();
         let mut d = WakeDispatcher::new(Box::new(StreamJsonAdapter::new(
             harness.child.clone(),
             prog.clone(),
@@ -1017,6 +1065,34 @@ mod tests {
     }
 
     #[test]
+    fn spawn_supervised_propagates_shim_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("env.log");
+        let prog = fake_script(
+            dir.path(),
+            "fake-env",
+            &format!(
+                "echo \"$BRAIND_SHIM_SESSION_ID\" >> {}; while IFS= read -r line; do echo ok; done",
+                log.display()
+            ),
+        );
+        let harness = spawn_supervised(&prog, "agy", Some("sess-xyz")).unwrap();
+        let mut logged = String::new();
+        for _ in 0..100 {
+            logged = std::fs::read_to_string(&log).unwrap_or_default();
+            if !logged.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(logged.trim(), "sess-xyz");
+        let mut g = harness.child.lock().unwrap();
+        if let Some(c) = g.as_mut() {
+            let _ = c.kill();
+        }
+    }
+
+    #[test]
     fn spawn_supervised_args_per_harness() {
         for (label, want, not_want) in [
             ("claude", "--verbose", "--print="),
@@ -1033,7 +1109,7 @@ mod tests {
                     log.display()
                 ),
             );
-            let harness = spawn_supervised(&prog, label).unwrap();
+            let harness = spawn_supervised(&prog, label, None).unwrap();
             let mut logged = String::new();
             for _ in 0..100 {
                 logged = std::fs::read_to_string(&log).unwrap_or_default();
@@ -1063,7 +1139,7 @@ mod tests {
                 log.display()
             ),
         );
-        let harness = spawn_supervised(&prog, "agy").unwrap();
+        let harness = spawn_supervised(&prog, "agy", Some("sess-test")).unwrap();
         let mut d = WakeDispatcher::new(Box::new(StreamJsonAdapter::new(
             harness.child.clone(),
             "agy".to_string(),

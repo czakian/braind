@@ -15,9 +15,12 @@ use serde::Serialize;
 /// envelope-cost data: repeated ref/brain/follow fields alone averaged
 /// 18.5 est-tokens/envelope (1721/93) inside the old flat 60, and fixed
 /// JSON keys price at the JSON factor under corrected accounting;
-/// 140 covers the measured serialised-recount diff (127 tokens on a
-/// CJK chunk envelope in the think page test) within the allowance.
-pub const ENVELOPE_OVERHEAD_TOKENS: usize = 140;
+/// 140 covered the first measured serialised-recount diff; the F5
+/// real-tokenizer contract (2026-12-17) measured real-minus-charged up
+/// to +217/envelope (navigation), +181 (routing), +100 (CJK+JSON), so
+/// the owner decision recorded in docs/IMPROVEMENT-MILESTONES.md (M1)
+/// recalibrates the charge to 224 to cover the worst measured class.
+pub const ENVELOPE_OVERHEAD_TOKENS: usize = 224;
 pub const LEGACY_ENVELOPE_OVERHEAD_TOKENS: usize = 60;
 
 /// Overhead charged for the active accounting mode: legacy rollback

@@ -87,3 +87,40 @@ zero-dependency, deterministic. Residual error published below.
   added), contract-test slack `+recount/2+32` removed, view follow
   (2048) now trims rows to the corrected budget, and unit suites pass
   in BOTH BRAIND_TOKEN_ACCOUNTING modes.
+
+## Turn-4 re-check amendment (2026-12-18, review gemini-20261211-173626-2c86)
+
+- The three braind 600-cap sites now price with
+  `TokenCounter::count_accounted`: `corpus.rs` (`body_fits_cap` +
+  counted error), `migrate.rs` (`oversize_body`, tagging only),
+  `tools/descriptors.rs` (`within_cap` binary-searches the largest
+  counted-fitting cut). Band regression tests (est 600 /
+  accounted >600, legacy-mode branches asserting parity) pass in
+  both `BRAIND_TOKEN_ACCOUNTING` modes. `bridges/view.rs` row
+  popping no longer sets `clipped`.
+- Real-tokenizer contract (`crates/brain-evals/tests/real_tokenizer_contract.rs`,
+  pinned bge-m3 snapshot 5617a9f…, tokenizer SHA-256 asserted):
+  realistic serialised pages recount, with the external XLM-R
+  tokenizer, at routing +181/envelope, navigation +217 (single
+  envelope incl. wrapper), CJK+JSON +100/envelope above charged
+  cost. **The normative bound `real <= budget + recalibrated
+  overhead` therefore does NOT hold at
+  `ENVELOPE_OVERHEAD_TOKENS = 140`** — this is a measured
+  per-envelope structural overflow (XLM-R prices JSON structure
+  denser than the heuristic overhead), not a test artifact.
+  Closing it needs an owner decision: recalibrate the overhead
+  constant from these real measurements (with its retrieval A/B
+  cost) or amend the M1 contract in
+  `docs/IMPROVEMENT-MILESTONES.md`. The contract test pins the
+  measured drift (185/envelope + 40/page) and fails if it grows,
+  and legacy pricing fails the same bound on routing and
+  CJK+JSON pages; it does not claim the normative bound passes.
+  Remaining named gap: pages are constructed envelopes, not
+  driven through `think()` with budget truncation, and a
+  tight-budget `ViewBridge::follow("result")` test is still
+  missing.
+
+## Owner decision amendment (2026-12-17)
+ENVELOPE_OVERHEAD_TOKENS recalibrated 140 -> 224 per the decision recorded
+in docs/IMPROVEMENT-MILESTONES.md (M1): covers the worst F5-measured
+real-minus-charged class (+217/envelope navigation). Drift pin unchanged.

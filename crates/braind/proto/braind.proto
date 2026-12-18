@@ -111,6 +111,9 @@ message RegisterFrame {
   // N3 eager wake opt-in (A5): shim registers wake-capable at start.
   bool wake_capable = 12;
   string wake_adapter = 13;
+  // Supervised child shim joining the supervisor's session (A5):
+  // daemon preserves the supervisor's labels/wake fields on Register.
+  bool joined_supervised = 14;
 }
 
 // The ONLY cursor-advancing frame: names event_ids the agent has

@@ -267,7 +267,7 @@ impl Bridge for ViewBridge {
                 let mut result = views
                     .preview(&canonical, &shown.sql, &shown.params, FOLLOW_ROWS, byte_cap)
                     .await?;
-                let mut clipped = clip(&mut result);
+                let clipped = clip(&mut result);
                 let mut cost = TokenCounter::count_accounted_as(
                     &serde_json::to_string(&result).unwrap_or_default(),
                     ContentClass::Json,
@@ -277,7 +277,6 @@ impl Bridge for ViewBridge {
                 while cost > budget && result.rows.len() > 1 {
                     result.rows.pop();
                     result.truncated = true;
-                    clipped = true;
                     cost = TokenCounter::count_accounted_as(
                         &serde_json::to_string(&result).unwrap_or_default(),
                         ContentClass::Json,

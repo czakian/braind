@@ -291,10 +291,13 @@ remains opt-in, Legacy remains default, no separate flip change is
 made. The scoped composition stays as tested A/B code only.
 
 Gemini gate (shared with the M5 stage this run): review
-`gemini-20261217-194710-b909`, final verdict `ready_with_nits`
-(needs_changes round fixed: misleading test renamed to
-`embed_text_scoped_drops_only_shared_segments` with
-all-dropped/whitespace/order assertions, shared-set computation
-extracted to a tested helper keyed on record index, dropped
-segments logged; remaining lows are the evidence-amendment and
-flag-scope nits dispositioned in M5-EVIDENCE).
+`gemini-20261217-194710-b909`. The M4 stage's verdict was
+`ready_with_nits` at turn 2 (needs_changes round fixed: misleading
+test renamed to `embed_text_scoped_drops_only_shared_segments`
+with all-dropped/whitespace/order assertions, shared-set
+computation extracted to a tested helper keyed on record index,
+dropped segments logged). Turn 3 audited the expanded M5 fixture
+and returned `needs_changes` on M5-EVIDENCE only (no M4 critical/
+high); `--candle-exact` is not inert — turn 3's `main.rs` guard
+makes standalone `--candle-exact` exit 2. See M5-EVIDENCE for the
+turn-3 disposition.

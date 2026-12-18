@@ -1014,3 +1014,11 @@ that off)"*. Ratified policy, recorded 2026-12-11:
 plan must not break), [evals/README.md](/home/czakian/code/braind/evals/README.md) (current baselines
 and gate semantics), [docs/research/fragmentation.md](/home/czakian/code/braind/docs/research/fragmentation.md)
 (chunking evidence — read its UNVERIFIED header before citing it).*
+
+**Owner decision (2026-12-17, M1 normative bound):** the F5 real-tokenizer
+contract measured real-minus-charged overhead up to +217/envelope
+(navigation), +181 (routing), +100 (CJK+JSON), refuting the 140 charge as
+the normative bound. Decision: recalibrate `ENVELOPE_OVERHEAD_TOKENS`
+140 -> 224 (worst measured class + margin) rather than amend the contract
+bound downward; the contract test's 185/envelope + 40/page drift pin stays
+as the regression guard. Recorded here per review gemini-20261211-173626-2c86.

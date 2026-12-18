@@ -590,6 +590,15 @@ async fn main() {
                             true,
                             tiebreak,
                         ),
+                        // Attribution-clean sparse arm (M5 re-check):
+                        // dense+sparse with MaxSim and priors held at
+                        // zero, so its margin over dense-only is the
+                        // sparse leg alone, not ColBERT MaxSim.
+                        (
+                            format!("exact:{fmt_label}:dense+sparse"),
+                            true,
+                            BlendConfig::dense_sparse(),
+                        ),
                     ];
                     for (aname, sp, blend) in exact_defs {
                         let mut per = Vec::new();

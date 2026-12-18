@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
-use brain_core::chunk::est_tokens;
+use brain_core::chunk::TokenCounter;
 use brain_core::record::Evidence;
 use brain_core::standards::BODY_CAP_TOKENS;
 use serde::Serialize;
@@ -532,6 +532,15 @@ fn outcome_word(outcomes: &[Outcome], created: &'static str) -> &'static str {
     }
 }
 
+/// Whether a seed body fits the data-standards cap under the same
+/// corrected accounting `standards::check` enforces at learn time
+/// (M1 re-check: `est_tokens` let the 588-est / 608-accounted
+/// `synthesize.md` body through here, then `check` refused it).
+/// `source` files are exempt, matching `check`.
+fn body_fits_cap(kind: &str, body: &str) -> bool {
+    kind == "source" || TokenCounter::count_accounted(body) <= BODY_CAP_TOKENS
+}
+
 /// Import parsed seed files into `opts.brain` through the wire verbs.
 /// Stops at the first refusal, naming the file (earlier files stay: a
 /// rerun skips them as `exists`).
@@ -568,7 +577,7 @@ pub async fn import(
             .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
             .collect();
         let fail = |e: String| format!("{}: {e}", s.rel);
-        let fits = s.kind == "source" || est_tokens(&s.body) <= BODY_CAP_TOKENS;
+        let fits = body_fits_cap(&s.kind, &s.body);
         if fits {
             let mut evidence = vec![file_evidence.clone()];
             evidence.extend(declared);
@@ -592,7 +601,7 @@ pub async fn import(
         let summary = s.summary.as_deref().ok_or_else(|| {
             fail(format!(
                 "the body is {} tokens (cap {BODY_CAP_TOKENS} for {}): add a frontmatter summary — it becomes the record, the file its source",
-                est_tokens(&s.body),
+                TokenCounter::count_accounted(&s.body),
                 s.kind
             ))
         })?;
@@ -654,6 +663,26 @@ mod tests {
         let e = r#"a current record titled "x (ref: other/brain#e1) y" already exists in "b" (ref: b#e2) — relearn it instead"#;
         assert_eq!(holder_of(e).as_deref(), Some("b#e2"));
         assert_eq!(holder_of("no pointer here"), None);
+    }
+
+    #[test]
+    fn body_cap_uses_corrected_accounting_not_est_tokens() {
+        // Band regression (M1 re-check, checked-in synthesize.md was
+        // est 588 / accounted 608): prose at the est ceiling prices
+        // over the cap under corrected accounting.
+        let body = "word ".repeat(480); // 2400 chars: est 600
+        assert_eq!(brain_core::chunk::est_tokens(&body), 600);
+        if brain_core::chunk::AccountingMode::from_env()
+            != brain_core::chunk::AccountingMode::LegacyEst
+        {
+            assert!(TokenCounter::count_accounted(&body) > BODY_CAP_TOKENS);
+            assert!(!body_fits_cap("skill", &body));
+        } else {
+            // Legacy parity: est pricing fits the same body.
+            assert!(body_fits_cap("skill", &body));
+        }
+        assert!(body_fits_cap("source", &body));
+        assert!(body_fits_cap("skill", "short body"));
     }
 
     #[test]

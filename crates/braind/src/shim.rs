@@ -345,6 +345,7 @@ fn register_frame(
     cursor: Vec<u8>,
     wake_capable: bool,
     wake_adapter: &str,
+    joined_supervised: bool,
 ) -> ClientFrame {
     let nz = |v: &Option<String>| v.clone().unwrap_or_default();
     ClientFrame {
@@ -362,6 +363,7 @@ fn register_frame(
             force_role: false,
             wake_capable,
             wake_adapter: wake_adapter.to_string(),
+            joined_supervised,
         })),
     }
 }
@@ -497,6 +499,7 @@ async fn stream_loop(
     cap: usize,
     wake: SharedWake,
     mut wake_outcome_rx: mpsc::Receiver<WakeOutcomeRecord>,
+    joined_supervised: bool,
 ) {
     let mut backoff_ms = STREAM_BACKOFF_START_MS;
     let mut wake_outcome_open = true;
@@ -542,7 +545,16 @@ async fn stream_loop(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
-            (m == WakeMode::On, a)
+            let exited = wake
+                .supervised_exit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some();
+            // A6: an exited-supervised session is not wake-capable.
+            // Seam stays wake_capable in the session record (the
+            // daemon uses it for DeferredToSeam eligibility); the
+            // discover roster reports seam as not wake-capable.
+            (m == WakeMode::On && !exited, a)
         };
         if tx
             .send(register_frame(
@@ -551,6 +563,7 @@ async fn stream_loop(
                 cursor,
                 wake_capable,
                 &wake_adapter,
+                joined_supervised,
             ))
             .await
             .is_err()
@@ -634,6 +647,15 @@ async fn stream_loop(
                     Some(frame) => pending.push_back(frame),
                     None => return,
                 },
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
+                    // A6: supervised exit is monitored separately
+                    // from stream heartbeat — closing the stream
+                    // stops daemon touches and roster wake_capable.
+                    if wake.supervised_exit.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                        eprintln!("braind shim: supervised harness exited; closing session stream");
+                        return;
+                    }
+                },
                 permit = tx.reserve(), if has_pending => match permit {
                     Ok(permit) => permit.send(
                         pending.pop_front().expect("guarded by has_pending"),
@@ -651,7 +673,11 @@ async fn stream_loop(
 
 /// An ack-shaped bus-verb call the shim forwards on the stream.
 enum BusForwarding {
-    Ack(Vec<String>),
+    Ack {
+        ids: Vec<String>,
+        target: Option<String>,
+        generation: Option<u64>,
+    },
     Read(Vec<String>),
 }
 
@@ -676,7 +702,15 @@ fn parse_bus_forwarding(name: &str, args: &Value) -> Option<BusForwarding> {
         return None;
     }
     match args.get("op")?.as_str()? {
-        "ack" => Some(BusForwarding::Ack(ids)),
+        "ack" => Some(BusForwarding::Ack {
+            ids,
+            target: args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            generation: args.get("generation").and_then(|v| v.as_u64()),
+        }),
         "read_ack" => Some(BusForwarding::Read(ids)),
         _ => None,
     }
@@ -752,6 +786,7 @@ pub struct ShimClient {
     supervised_harness: Option<SupervisedHarness>,
     wake_timeout: std::time::Duration,
     wake_started: bool,
+    joined_supervised: bool,
 }
 
 impl Drop for ShimClient {
@@ -843,7 +878,16 @@ impl ShimClient {
             supervised_harness: None,
             wake_timeout: std::time::Duration::from_secs(10),
             wake_started: false,
+            joined_supervised: false,
         }
+    }
+
+    pub fn with_joined_supervised(mut self, joined: bool) -> Self {
+        self.joined_supervised = joined;
+        self
+    }
+    pub fn joined_supervised(&self) -> bool {
+        self.joined_supervised
     }
 
     /// Seed the stream replay cursor (the opaque bytes a prior
@@ -969,23 +1013,33 @@ impl ShimClient {
             }),
             AdapterKind::StreamJson => {
                 let program = self.supervised_program.clone().unwrap_or_default();
-                match spawn_supervised(&program, self.labels.harness.as_deref().unwrap_or("")) {
+                match spawn_supervised(
+                    &program,
+                    self.labels.harness.as_deref().unwrap_or(""),
+                    Some(self.session_id.as_str()),
+                ) {
                     Ok(harness) => {
                         let child = harness.child.clone();
-                        *self
-                            .wake_shared
-                            .supervised_exit
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner()) = None;
-                        let exited = harness.exited.clone();
-                        *self
-                            .wake_shared
-                            .supervised_exit
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner()) =
-                            *exited.lock().unwrap_or_else(|p| p.into_inner());
-                        // keep shared exit arc live via harness; adapter detects dead child
-                        let _ = exited;
+                        // Share the harness exit Arc into WakeShared
+                        // (polled copy: WakeShared may already be
+                        // cloned by the stream task).
+                        {
+                            let shared_exit = self.wake_shared.supervised_exit.clone();
+                            let exited = harness.exited.clone();
+                            *shared_exit.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                            let weak = Arc::downgrade(&shared_exit);
+                            std::thread::spawn(move || {
+                                while let Some(shared) = weak.upgrade() {
+                                    let v = *exited.lock().unwrap_or_else(|p| p.into_inner());
+                                    if v.is_some() {
+                                        *shared.lock().unwrap_or_else(|p| p.into_inner()) = v;
+                                        break;
+                                    }
+                                    drop(shared);
+                                    std::thread::sleep(std::time::Duration::from_millis(25));
+                                }
+                            });
+                        }
                         self.supervised_harness = Some(harness);
                         Box::new(StreamJsonAdapter::new(
                             child,
@@ -1068,7 +1122,7 @@ impl ShimClient {
             let sid = sid.trim().to_string();
             if !sid.is_empty() {
                 eprintln!("braind shim: joining supervised shared session {sid}");
-                return Ok(Self::with_session_id(addr, labels, sid));
+                return Ok(Self::with_session_id(addr, labels, sid).with_joined_supervised(true));
             }
         }
         // No parent identity, no claim: a synthetic key would be
@@ -1318,6 +1372,19 @@ impl ShimClient {
     /// resumed session keeps the set it already committed, so a
     /// relaunch never overwrites a durable subscription change.
     async fn ensure_registered(&mut self) -> Result<(), String> {
+        if self.joined_supervised {
+            // Joined child shim: supervisor already registered this
+            // session. An attach here would overwrite supervisor
+            // labels/role/wake fields, so only open the stream
+            // (daemon preserves supervisor fields for joined), and
+            // never spawn a wake worker of its own.
+            if !self.registered {
+                self.registered = true;
+                self.defaults_pending = false;
+                self.ensure_stream();
+            }
+            return Ok(());
+        }
         if !self.registered {
             let ack = self.register(false).await?;
             if let Some(notice) = crate::client::expired_rebuild_notice(&self.session_id, &ack) {
@@ -1325,7 +1392,16 @@ impl ShimClient {
                 self.expired_notices.push(notice);
             }
             self.absorb_committed_labels(&ack);
+            // Launch defaults apply only when the committed session
+            // has no subscriptions yet: a fresh cross-parent claim
+            // inherits the role backlog in Call 1, and sending the
+            // defaults in Call 2 would overwrite it.
+            let committed_subs_empty = ack
+                .pointer("/agent/subscriptions")
+                .and_then(|v| v.as_array())
+                .is_none_or(|a| a.is_empty());
             self.defaults_pending = !self.labels.subscriptions.is_empty()
+                && committed_subs_empty
                 && ack.pointer("/agent/restored").and_then(|v| v.as_str()) == Some("fresh");
             self.registered = true;
         }
@@ -1367,6 +1443,7 @@ impl ShimClient {
             self.stream_cap,
             self.wake_shared.clone(),
             wake_rx,
+            self.joined_supervised,
         )));
     }
 
@@ -1392,13 +1469,36 @@ impl ShimClient {
     /// not ack and they stay replayable.
     async fn forward_bus(&mut self, forwarding: BusForwarding) {
         match forwarding {
-            BusForwarding::Ack(ids) => {
+            BusForwarding::Ack {
+                ids,
+                target,
+                generation,
+            } => {
+                // Filter local buffers by the full logical identity:
+                // a targeted group ack removes only that group copy;
+                // a legacy ack removes only broadcast copies — the
+                // other obligation stays buffered (A9).
+                let matches_ack = |e: &BusEvent| {
+                    if !ids.contains(&e.event_id) {
+                        return false;
+                    }
+                    match &target {
+                        Some(t) => {
+                            e.settlement_target.as_deref() == Some(t.as_str())
+                                && (generation.is_none() || e.generation == generation)
+                        }
+                        None => e
+                            .settlement_target
+                            .as_deref()
+                            .is_none_or(|t| t.starts_with("broadcast:")),
+                    }
+                };
                 // Acked protected events never re-inject on reconnect.
                 self.wake_shared
                     .pending_protected
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .retain(|e| !ids.contains(&e.event_id));
+                    .retain(|e| !matches_ack(e));
                 if let Some(tx) = self
                     .wake_shared
                     .worker_tx
@@ -1406,11 +1506,15 @@ impl ShimClient {
                     .unwrap_or_else(|p| p.into_inner())
                     .clone()
                 {
-                    let _ = tx.try_send(WakeJob::Acked(ids.clone()));
+                    let _ = tx.try_send(WakeJob::AckedIdentity {
+                        ids: ids.clone(),
+                        target: target.clone(),
+                        generation,
+                    });
                 }
                 {
                     let mut b = stream_buffer_lock(&self.stream_buffer);
-                    b.events.retain(|e| !ids.contains(&e.event_id));
+                    b.events.retain(|e| !matches_ack(e));
                     // The daemon checkpoint is about to move past
                     // our stored cursor copy (an at-or-behind cursor
                     // is lawful but replays as redelivery): drop the
@@ -1421,11 +1525,15 @@ impl ShimClient {
                     // either way.
                     b.cursor.clear();
                 }
+                // Mirror onto the stream with the full targeted
+                // identity wired through: settlement_target and
+                // assignment_generation settle the group checkpoint
+                // on the daemon (idempotent with the verb RPC).
                 self.send_stream_frame(ClientFrame {
                     frame: Some(client_frame::Frame::Ack(AckFrame {
                         event_ids: ids,
-                        settlement_target: String::new(),
-                        assignment_generation: 0,
+                        settlement_target: target.clone().unwrap_or_default(),
+                        assignment_generation: generation.unwrap_or(0),
                     })),
                 })
                 .await;
@@ -1571,7 +1679,28 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut lines = input.lines();
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        // Poll stdin so a supervised exit ends the loop even when
+        // stdin is held open and idle.
+        let line =
+            match tokio::time::timeout(std::time::Duration::from_millis(100), lines.next_line())
+                .await
+            {
+                Err(_) => {
+                    if client.supervised_exited().is_some() {
+                        eprintln!("braind shim: supervised harness exited; ending shim loop");
+                        break;
+                    }
+                    continue;
+                }
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => return Err(e),
+            };
+        if client.supervised_exited().is_some() {
+            eprintln!("braind shim: supervised harness exited; ending shim loop");
+            break;
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -1624,7 +1753,14 @@ mod tests {
         let ack = json!({ "op": "ack", "event_ids": ["e1", "e2"] });
         assert!(matches!(
             parse_bus_forwarding("bus", &ack),
-            Some(BusForwarding::Ack(ids)) if ids == ["e1", "e2"]
+            Some(BusForwarding::Ack { ids, target: None, generation: None }) if ids == ["e1", "e2"]
+        ));
+        let targeted =
+            json!({ "op": "ack", "event_ids": ["e1"], "target": "group:workers", "generation": 3 });
+        assert!(matches!(
+            parse_bus_forwarding("bus", &targeted),
+            Some(BusForwarding::Ack { ids, target: Some(t), generation: Some(3) })
+                if ids == ["e1"] && t == "group:workers"
         ));
         let read = json!({ "op": "read_ack", "event_ids": ["e2"] });
         assert!(matches!(

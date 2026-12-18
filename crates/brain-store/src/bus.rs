@@ -810,6 +810,21 @@ impl Cursor {
         next
     }
 
+    /// This cursor with each source ALSO named by `floor` lowered
+    /// to at most `floor`'s position for it. Sources absent from
+    /// this cursor stay absent (position 0: lowering to a positive
+    /// floor must never RAISE a replay base and skip events);
+    /// bindings, legacy marks and proofs ride verbatim from `self`.
+    pub fn lowered_to(&self, floor: &Cursor) -> Cursor {
+        let mut next = self.clone();
+        for (source, seq) in &floor.pos {
+            if let Some(mine) = next.pos.get_mut(source) {
+                *mine = (*mine).min(*seq);
+            }
+        }
+        next
+    }
+
     /// This cursor with `source`'s position AND incarnation
     /// binding dropped. Every other source rides verbatim, so a
     /// dropped position redelivers, never skips. (Retirement is
@@ -1661,7 +1676,7 @@ struct GroupState {
 /// round-trips via [`GroupRegistry::checkpoint`] / the caller's
 /// existing CAS checkpoint publish and `bus_pending_presented`
 /// receipt journal; recovery re-seeds members by re-join.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct GroupRegistry {
     groups: BTreeMap<String, GroupState>,
 }
@@ -1867,8 +1882,14 @@ impl GroupRegistry {
         if matches!(&g.outstanding, Some(a) if a.lease_until <= now) {
             g.outstanding = None;
         }
-        if g.checkpoint.position(&ev.source) >= ev.event.seq && ev.event.seq >= 1 {
-            return Ok(None); // already settled for the group
+        if ev.event.seq >= 1
+            && g.checkpoint.position(&ev.source) >= ev.event.seq
+            && match g.checkpoint.incarnation(&ev.source) {
+                Some(inc) => ev.incarnation.as_deref() == Some(inc),
+                None => false, // legacy-unproven position settles nothing
+            }
+        {
+            return Ok(None); // already settled for the group (same incarnation)
         }
         if let Some(a) = &g.outstanding {
             if a.identity.source == ev.source
@@ -1904,12 +1925,88 @@ impl GroupRegistry {
         Ok(Some(assignment))
     }
 
+    /// Whether `ev` is already settled for `group`: checkpoint at
+    /// or past its seq AND (when the checkpoint position is bound)
+    /// earned against the same source incarnation. A position earned
+    /// against a retired incarnation never covers a replacement log.
+    pub fn is_settled(&self, group: &str, ev: &SourcedEvent) -> bool {
+        let Some(g) = self.groups.get(group) else {
+            return false;
+        };
+        if ev.event.seq < 1 || g.checkpoint.position(&ev.source) < ev.event.seq {
+            return false;
+        }
+        // An UNBOUND positive position is legacy-unproven: it spends
+        // as zero against every incarnation until an ack re-earns it,
+        // so it settles nothing here.
+        match g.checkpoint.incarnation(&ev.source) {
+            Some(inc) => ev.incarnation.as_deref() == Some(inc),
+            None => false,
+        }
+    }
+
+    pub fn is_member(&self, group: &str, member: &str) -> bool {
+        self.groups
+            .get(group)
+            .is_some_and(|g| g.members.contains_key(member))
+    }
+
+    /// Scope pre-check without mutating (refusal-at-subscribe):
+    /// joining `spec` would conflict with the existing group scope.
+    pub fn check_scope(&self, spec: &SubscriptionSpec) -> Result<()> {
+        let Some(scope) = spec.group_scope() else {
+            return Ok(());
+        };
+        if let Some(g) = self.groups.get(&scope.name) {
+            if g.scope.filters != scope.filters || g.scope.durability != scope.durability {
+                return Err(StoreError::GroupScopeConflict {
+                    group: scope.name.clone(),
+                    detail: format!(
+                        "existing group has filters {:?} durability {}, join named {:?} {}",
+                        g.scope.filters,
+                        g.scope.durability.as_str(),
+                        scope.filters,
+                        scope.durability.as_str()
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop members whose lease expired at `now`; dissolves
+    /// ephemeral groups left with no members (A11).
+    pub fn prune_expired_members(&mut self, now: i64) -> Vec<String> {
+        let mut dissolved = Vec::new();
+        let names: Vec<String> = self.groups.keys().cloned().collect();
+        for name in names {
+            let empty_ephemeral = match self.groups.get_mut(&name) {
+                Some(g) => {
+                    g.members.retain(|_, m| m.lease_until > now);
+                    g.scope.durability == Durability::Ephemeral && g.members.is_empty()
+                }
+                None => false,
+            };
+            if empty_ephemeral {
+                self.groups.remove(&name);
+                dissolved.push(name);
+            }
+        }
+        dissolved
+    }
+
     /// Settle a group delivery by explicit ack (A2/A9/A10/A12).
     /// The settlement target is the durable group checkpoint; the
     /// acking member is recorded as evidence only. Generation must
     /// be the CURRENT assignment generation; a stale generation
     /// refuses loudly and settles nothing. Preview/delivery never
     /// reach here, so they never ack.
+    ///
+    /// This form crosses NO intervening slot: the acked seq must be
+    /// contiguous from the group checkpoint. Crossing slots the
+    /// group was never owed requires [`GroupRegistry::settle_ack_skipping`]
+    /// with a skip set the caller proved against the group's own
+    /// scope (e.g. via [`Bus::skippable_between`]).
     pub fn settle_ack(
         &mut self,
         group: &str,
@@ -1917,6 +2014,23 @@ impl GroupRegistry {
         identity: &DeliveryIdentity,
         acked_by: &str,
         now: i64,
+    ) -> Result<GroupSettlement> {
+        self.settle_ack_skipping(group, ev, identity, acked_by, now, &SkipSlots::new())
+    }
+
+    /// [`GroupRegistry::settle_ack`] whose contiguity may cross
+    /// `skip` — ONLY slots the caller proved this group was never
+    /// owed (its scope predicate rejects them). A group-owed slot in
+    /// `(checkpoint, ev.seq)` is never in a proven skip set, so it
+    /// still refuses [`StoreError::AckGap`] and settles nothing.
+    pub fn settle_ack_skipping(
+        &mut self,
+        group: &str,
+        ev: &SourcedEvent,
+        identity: &DeliveryIdentity,
+        acked_by: &str,
+        now: i64,
+        skip: &SkipSlots,
     ) -> Result<GroupSettlement> {
         let g = self
             .groups
@@ -1928,6 +2042,18 @@ impl GroupRegistry {
             )));
         }
         let _ = now;
+        // The acked event must live in the incarnation the
+        // checkpoint position was earned against (when bound): a
+        // replacement log's same-seq event is a different delivery.
+        if let Some(bound) = g.checkpoint.incarnation(&ev.source) {
+            if ev.incarnation.as_deref() != Some(bound) {
+                return Err(StoreError::AckRefused(format!(
+                    "event {} is from incarnation {:?} of {} but the group \
+                     checkpoint position was earned against {bound}",
+                    ev.event.event_id, ev.incarnation, ev.source
+                )));
+            }
+        }
         // Idempotent replay of the just-settled delivery (the
         // crash-retry / second-member ack): same identity already
         // settled, checkpoint already past it.
@@ -1961,19 +2087,19 @@ impl GroupRegistry {
                 found: identity.generation,
             });
         }
-        // The contiguous cursor rule decides advancement, with the
-        // seqs between the group checkpoint and this delivery that
-        // were never group-delivered to THIS group (presence,
-        // broadcast-only, other groups' work) crossed as skip slots:
-        // this group's checkpoint tracks its own deliveries only.
-        let mut skip = SkipSlots::new();
-        let from = g.checkpoint.position(&ev.source);
-        if ev.event.seq > from + 1 {
-            skip.insert(ev.source.clone(), (from + 1..ev.event.seq).collect());
-        }
-        let next = g
+        // The contiguous cursor rule decides advancement: only the
+        // caller-proven `skip` slots may be crossed. A group-owed
+        // slot between the checkpoint and this delivery is never in
+        // a proven skip set, so it refuses AckGap and settles nothing.
+        let mut next = g
             .checkpoint
-            .advance_skipping(std::slice::from_ref(ev), &skip)?;
+            .advance_skipping(std::slice::from_ref(ev), skip)?;
+        // Bind the earned position to this delivery's incarnation.
+        if let Some(inc) = &ev.incarnation {
+            next.inc.insert(ev.source.clone(), inc.clone());
+            next.legacy.remove(&ev.source);
+            next.legacy_proof.remove(&ev.source);
+        }
         g.checkpoint = next.clone();
         g.outstanding = None;
         g.last_settled = Some(identity.clone());
@@ -2045,13 +2171,63 @@ impl GroupRegistry {
         self.groups.get(group).and_then(|g| g.last_settled.clone())
     }
 
+    /// Retire one source's checkpoint position when it was earned
+    /// against a different incarnation than `incarnation` (the log
+    /// was deleted and recreated under the same name): the position
+    /// drops to zero and redelivers, never skips the new log.
+    /// Returns true when a position was retired.
+    pub fn retire_mismatched_source(
+        &mut self,
+        group: &str,
+        source: &BrainName,
+        incarnation: &str,
+    ) -> bool {
+        let Some(g) = self.groups.get_mut(group) else {
+            return false;
+        };
+        // Bound to a different incarnation, or UNBOUND with a
+        // positive position (legacy-unproven: spends as zero and
+        // must be re-earned from the start, never bound at its old
+        // high seq by the first lower-seq ack).
+        let retire = match g.checkpoint.incarnation(source) {
+            Some(bound) => bound != incarnation,
+            None => g.checkpoint.position(source) > 0,
+        };
+        if !retire {
+            return false;
+        }
+        g.checkpoint = g.checkpoint.without_source(source);
+        // The settled identity of a retired source is stale proof
+        // for a log that no longer exists: drop it with the position.
+        if g.last_settled.as_ref().is_some_and(|s| &s.source == source) {
+            g.last_settled = None;
+        }
+        true
+    }
+
+    /// Replace one group's full in-memory state with `other`'s copy
+    /// (atomic settlement rollback: restore the pre-settlement group
+    /// when the durable publish fails, members included).
+    pub fn restore_from(&mut self, other: &GroupRegistry, group: &str) {
+        match other.groups.get(group) {
+            Some(g) => {
+                self.groups.insert(group.to_string(), g.clone());
+            }
+            None => {
+                self.groups.remove(group);
+            }
+        }
+    }
+
     /// Read-only deliverability peek for presentation (digest):
     /// would `member` be the assignee for `ev` right now? Mirrors
     /// [`GroupRegistry::claim_assignment`] without mutating —
     /// no assignment is created, no generation is consumed, and
-    /// nothing is settled. Settled events, a live outstanding
-    /// assignment for another member/event, and non-first live
-    /// members all peek `false`.
+    /// nothing is settled. A live outstanding assignment for a
+    /// DIFFERENT event does not hide this queued event from the
+    /// deterministic first live member: digest counts stay
+    /// consistent (N pending before a claim, N after it) instead of
+    /// dropping to 1 until the head settles.
     pub fn peek_deliverable(&self, group: &str, ev: &SourcedEvent, member: &str, now: i64) -> bool {
         let Some(g) = self.groups.get(group) else {
             return false;
@@ -2059,17 +2235,19 @@ impl GroupRegistry {
         if ev.incarnation.is_none() {
             return false; // claim would refuse: no delivery identity
         }
-        if g.checkpoint.position(&ev.source) >= ev.event.seq && ev.event.seq >= 1 {
+        if self.is_settled(group, ev) {
             return false; // already settled for the group
         }
         if let Some(a) = &g.outstanding {
-            if a.lease_until > now {
-                return a.assignee == member
-                    && a.identity.event_id == ev.event.event_id
-                    && a.identity.source == ev.source
-                    && a.identity.incarnation == ev.incarnation.clone().unwrap_or_default();
+            if a.lease_until > now
+                && a.identity.event_id == ev.event.event_id
+                && a.identity.source == ev.source
+                && a.identity.incarnation == ev.incarnation.clone().unwrap_or_default()
+            {
+                return a.assignee == member;
             }
-            // Expired lease frees the slot (as in claim): fall through.
+            // Live assignment for another event: this event is
+            // queued behind it; fall through to first-member peek.
         }
         Self::live_members(g, now).first().map(String::as_str) == Some(member)
     }
@@ -3968,6 +4146,18 @@ impl Bus<'_> {
         floor_in(&conn)
     }
 
+    /// Whether `seq` in this source lives in the archive (it can
+    /// never be delivered again; the live copy is gone).
+    pub fn is_archived_seq(&self, seq: i64) -> Result<bool> {
+        let conn = self.p.conn();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM bus_events_archive WHERE seq = ?1",
+            params![seq],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     /// Move every event beyond the live window into
     /// `bus_events_archive` (E4), in ONE transaction: rows older than
     /// `caps.live_days` at `now`, plus the count overflow beyond the
@@ -5261,6 +5451,169 @@ mod tests {
         assert_eq!(s.checkpoint.position(&n1_source()), 1);
         let s2 = r.settle_ack("g", &ev, &a.identity, "alice", 0).unwrap();
         assert!(s2.idempotent_replay);
+    }
+
+    #[test]
+    fn n1_settle_never_skips_group_owed_seq_without_proven_skip() {
+        let mut r = n1_registry();
+        let (e1, e2) = (n1_ev(1, E1), n1_ev(2, E2));
+        // Claim e2 directly (e1 was never assigned to this group in
+        // this scenario's claim order — expiry-free direct claim is
+        // blocked by the one-outstanding rule, so claim e1 first,
+        // let it expire, then claim e2 while e1 stays unsettled).
+        let a1 = r
+            .claim_assignment("g", &e1, "alice", 0, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a1.identity.generation, Some(1));
+        assert_eq!(r.expire(10).len(), 1);
+        let a2 = r
+            .claim_assignment("g", &e2, "alice", 10, 100)
+            .unwrap()
+            .unwrap();
+        // No proven skip: e1 is group-owed and unsettled — refuse.
+        let err = r
+            .settle_ack("g", &e2, &a2.identity, "alice", 10)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::AckGap { .. }), "{err}");
+        assert_eq!(r.checkpoint("g").unwrap().position(&n1_source()), 0);
+        assert!(r.outstanding("g").is_some(), "refusal settles nothing");
+        // A skip set naming the owed slot under a WRONG source does
+        // not cross it either.
+        let mut wrong = SkipSlots::new();
+        wrong.insert(
+            BrainName::parse("other").unwrap(),
+            [1].into_iter().collect(),
+        );
+        let err = r
+            .settle_ack_skipping("g", &e2, &a2.identity, "alice", 10, &wrong)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::AckGap { .. }), "{err}");
+        // Caller-proven skip (slot proven not group-owed) crosses.
+        let mut skip = SkipSlots::new();
+        skip.insert(n1_source(), [1].into_iter().collect());
+        let s = r
+            .settle_ack_skipping("g", &e2, &a2.identity, "alice", 10, &skip)
+            .unwrap();
+        assert!(!s.idempotent_replay);
+        assert_eq!(s.checkpoint.position(&n1_source()), 2);
+        // The earned position is bound to the delivery incarnation.
+        assert_eq!(s.checkpoint.incarnation(&n1_source()), Some("inc1"));
+    }
+
+    #[test]
+    fn n1_settle_refuses_replacement_incarnation_at_same_seq() {
+        let mut r = n1_registry();
+        let e1 = n1_ev(1, E1);
+        let a = r
+            .claim_assignment("g", &e1, "alice", 0, 100)
+            .unwrap()
+            .unwrap();
+        r.settle_ack("g", &e1, &a.identity, "alice", 0).unwrap();
+        // Same seq in a replacement log is a new delivery, not settled.
+        let mut e1b = n1_ev(1, E1);
+        e1b.incarnation = Some("inc2".into());
+        assert!(!r.is_settled("g", &e1b));
+        let a2 = r
+            .claim_assignment("g", &e1b, "alice", 0, 100)
+            .unwrap()
+            .expect("replacement event is claimable");
+        let err = r
+            .settle_ack("g", &e1b, &a2.identity, "alice", 0)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::AckRefused(_)), "{err}");
+        assert_eq!(r.checkpoint("g").unwrap().position(&n1_source()), 1);
+    }
+
+    #[test]
+    fn cursor_lowered_to_never_raises_absent_sources() {
+        let src = n1_source();
+        let mut floor_pos = BTreeMap::new();
+        floor_pos.insert(src.clone(), 50);
+        let floor = Cursor::from_positions(floor_pos).unwrap();
+        // Absent from base (position 0): stays absent, never raised.
+        let lowered = Cursor::new().lowered_to(&floor);
+        assert_eq!(lowered.position(&src), 0);
+        assert!(lowered.positions().is_empty());
+        // Present in base: lowers to the floor, bindings ride along.
+        let mut base_pos = BTreeMap::new();
+        base_pos.insert(src.clone(), 100);
+        let base = Cursor::from_positions(base_pos)
+            .unwrap()
+            .with_recovery_position(&src, 100, "inc1");
+        let lowered = base.lowered_to(&floor);
+        assert_eq!(lowered.position(&src), 50);
+        assert_eq!(lowered.incarnation(&src), Some("inc1"));
+    }
+
+    #[test]
+    fn n1_unbound_legacy_checkpoint_settles_nothing() {
+        let mut r = n1_registry();
+        // A restored legacy checkpoint: position without incarnation
+        // binding spends as zero.
+        let mut pos = BTreeMap::new();
+        pos.insert(n1_source(), 5);
+        let legacy = Cursor::from_positions(pos).unwrap();
+        let mut snap = r.snapshot("g").unwrap();
+        snap.checkpoint = legacy;
+        let mut r2 = GroupRegistry::new();
+        r2.restore(snap);
+        let ev = n1_ev(3, E3);
+        assert!(!r2.is_settled("g", &ev));
+        // Claim still works (the position is re-earned by ack).
+        r2.join(
+            "alice",
+            &n1_spec("g", &["space"], Durability::Durable),
+            1000,
+            &Cursor::new(),
+        )
+        .unwrap();
+        assert!(r2
+            .claim_assignment("g", &ev, "alice", 0, 100)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn n1_retire_unbound_legacy_checkpoint_reearns_from_zero() {
+        let mut r = n1_registry();
+        let mut pos = BTreeMap::new();
+        pos.insert(n1_source(), 5);
+        let mut snap = r.snapshot("g").unwrap();
+        snap.checkpoint = Cursor::from_positions(pos).unwrap();
+        let mut r2 = GroupRegistry::new();
+        r2.restore(snap);
+        let spec = n1_spec("g", &["space"], Durability::Durable);
+        r2.join("alice", &spec, 1000, &Cursor::new()).unwrap();
+        // Settling the just-claimed e1 must re-earn from zero, not
+        // bind the old unbound position 5 to the new incarnation.
+        let e1 = n1_ev(1, E1);
+        assert!(r2.retire_mismatched_source("g", &n1_source(), "inc1"));
+        assert_eq!(r2.checkpoint("g").unwrap().position(&n1_source()), 0);
+        let a = r2
+            .claim_assignment("g", &e1, "alice", 0, 100)
+            .unwrap()
+            .unwrap();
+        let s = r2.settle_ack("g", &e1, &a.identity, "alice", 0).unwrap();
+        assert_eq!(s.checkpoint.position(&n1_source()), 1);
+        assert_eq!(s.checkpoint.incarnation(&n1_source()), Some("inc1"));
+    }
+
+    #[test]
+    fn n1_peek_deliverable_queued_behind_outstanding_stays_visible() {
+        let mut r = n1_registry();
+        let (e1, e2) = (n1_ev(1, E1), n1_ev(2, E2));
+        assert!(r.peek_deliverable("g", &e1, "alice", 0));
+        assert!(r.peek_deliverable("g", &e2, "alice", 0));
+        let _a = r
+            .claim_assignment("g", &e1, "alice", 0, 100)
+            .unwrap()
+            .unwrap();
+        // After the claim, queued e2 remains visible to the first
+        // live member (digest counts do not drop N -> 1).
+        assert!(r.peek_deliverable("g", &e1, "alice", 0));
+        assert!(r.peek_deliverable("g", &e2, "alice", 0));
+        assert!(!r.peek_deliverable("g", &e2, "bob", 0));
     }
 
     #[test]

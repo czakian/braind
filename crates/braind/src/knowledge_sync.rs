@@ -15,7 +15,9 @@
 //! excluded at this boundary (§11.2). Output is deterministic
 //! (sorted entities/topics/tags, sorted JSON keys, pretty-printed)
 //! and idempotent: a second export writes byte-identical files and
-//! removes only stale files superseded by a tombstone/change.
+//! removes only record files superseded by a local tombstone or a
+//! transcript-exclusion. Tombstones are monotonic (never pruned)
+//! and peer-owned files are never deleted.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -137,10 +139,16 @@ fn write_if_changed(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Remove `*.json` in `dir` whose stem is not in `keep`, but only
-/// files this writer owns: content parses as JSON naming `brain`.
-/// Hand-written or foreign files are never deleted.
-fn prune(dir: &Path, keep: &std::collections::BTreeSet<String>, brain: &str) -> Result<(), String> {
+/// Remove `*.json` in `dir` only when its stem is in `removable`
+/// (a local tombstone or a transcript-exclusion superseding it) AND
+/// its content parses as JSON naming `brain`. A file merely absent
+/// from this host's live set may be peer-owned (exported by another
+/// host, not yet imported here) — never deleted on absence alone.
+fn prune(
+    dir: &Path,
+    removable: &std::collections::BTreeSet<String>,
+    brain: &str,
+) -> Result<(), String> {
     if !dir.exists() {
         return Ok(());
     }
@@ -149,7 +157,7 @@ fn prune(dir: &Path, keep: &std::collections::BTreeSet<String>, brain: &str) -> 
         let p = e.path();
         if p.extension().and_then(|x| x.to_str()) == Some("json") {
             if let Some(stem) = p.file_stem().and_then(|x| x.to_str()) {
-                if !keep.contains(stem) {
+                if removable.contains(stem) {
                     let owned = std::fs::read_to_string(&p)
                         .ok()
                         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -162,6 +170,29 @@ fn prune(dir: &Path, keep: &std::collections::BTreeSet<String>, brain: &str) -> 
         }
     }
     Ok(())
+}
+
+/// Refuse to write into a non-empty brain output that this writer
+/// does not own: no `manifest.json` means it was not produced by a
+/// prior export (matching the v0 export ownership guard).
+fn check_out_owned(out: &Path, brain: &str) -> Result<(), String> {
+    if !out.exists() {
+        return Ok(());
+    }
+    let mut entries = match std::fs::read_dir(out) {
+        Ok(rd) => rd,
+        Err(e) => return Err(format!("{}: {e}", out.display())),
+    };
+    if entries.next().is_none() {
+        return Ok(());
+    }
+    if out.join("manifest.json").exists() {
+        return Ok(());
+    }
+    Err(format!(
+        "{brain}: refusing to export into non-empty {} without manifest.json — not a knowledge-sync output",
+        out.display()
+    ))
 }
 
 pub fn brain_out(knowledge_root: &Path, name: &BrainName) -> PathBuf {
@@ -214,18 +245,21 @@ pub async fn export_brain_at(
     if !dir.exists() {
         return Err(format!("no brain {name:?} under {}", home.root().display()));
     }
-    let partition = Partition::open(&dir).map_err(|e| format!("{name}: {e}"))?;
-    let manifest = partition.manifest().map_err(|e| format!("{name}: {e}"))?;
-    let rows = brain_store::knowledge::scan_all_records(&partition.lance_dir())
-        .await
-        .map_err(|e| format!("{name}: reading records: {e}"))?;
+    // Read-only manifest read: never WAL/migrate the daemon's DB.
+    let manifest = Partition::manifest_readonly(&dir).map_err(|e| format!("{name}: {e}"))?;
+    let rows =
+        brain_store::knowledge::scan_all_records(&dir.join(brain_store::partition::LANCE_DIR))
+            .await
+            .map_err(|e| format!("{name}: reading records: {e}"))?;
     let brain = name.to_string();
     let mut live = Vec::new();
     let mut dead = Vec::new();
     let mut excluded = 0usize;
+    let mut excluded_ids: std::collections::BTreeSet<String> = Default::default();
     for row in latest(rows) {
         if is_transcript_derived(&row) {
             excluded += 1;
+            excluded_ids.insert(row.entity_id.clone());
         } else if row.tombstone {
             dead.push(row);
         } else {
@@ -236,9 +270,21 @@ pub async fn export_brain_at(
     dead.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
 
     let out = brain_out(knowledge_root, name);
+    check_out_owned(&out, &brain)?;
     let records_dir = out.join("records");
     let tombs_dir = out.join("tombstones");
     let md_dir = out.join("markdown");
+    // A peer tombstone in `out` must never be resurrected by writing
+    // a live record over it (tombstones are monotonic, no import yet).
+    for r in &live {
+        if tombs_dir.join(format!("{}.json", r.entity_id)).exists() {
+            return Err(format!(
+                "{brain}: refusing to export live record {} — a tombstone for it already exists in {}; deletions are monotonic",
+                r.entity_id,
+                tombs_dir.display()
+            ));
+        }
+    }
     for d in [&out, &records_dir, &tombs_dir, &md_dir] {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
@@ -265,8 +311,6 @@ pub async fn export_brain_at(
     };
     write(&out.join("manifest.json"), &pretty(&manifest_v), &mut files)?;
 
-    let live_ids: std::collections::BTreeSet<String> =
-        live.iter().map(|r| r.entity_id.clone()).collect();
     let dead_ids: std::collections::BTreeSet<String> =
         dead.iter().map(|r| r.entity_id.clone()).collect();
     for r in &live {
@@ -283,8 +327,10 @@ pub async fn export_brain_at(
             &mut files,
         )?;
     }
-    prune(&records_dir, &live_ids, &brain)?;
-    prune(&tombs_dir, &dead_ids, &brain)?;
+    // Only superseded records are removable; tombstones never pruned.
+    let removable: std::collections::BTreeSet<String> =
+        dead_ids.union(&excluded_ids).cloned().collect();
+    prune(&records_dir, &removable, &brain)?;
 
     // Markdown audit view: INDEX + one file per primary topic.
     let mut by_topic: BTreeMap<String, Vec<&RecordRow>> = BTreeMap::new();
@@ -327,13 +373,30 @@ pub async fn export_brain_at(
             index.push_str(&format!("- {} — {}\n", r.entity_id, r.title));
         }
     }
+    // Files this writer owns in markdown/ are exactly those the
+    // PRIOR INDEX linked to; capture them before overwriting it.
+    // Peer/hand-written .md files are never pruned.
+    let prior_owned: std::collections::BTreeSet<String> =
+        std::fs::read_to_string(md_dir.join("INDEX.md"))
+            .ok()
+            .map(|t| {
+                t.split("](")
+                    .filter_map(|s| s.split(')').next())
+                    .filter(|s| s.ends_with(".md"))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
     write(&md_dir.join("INDEX.md"), &index, &mut files)?;
-    // Prune stale topic files.
     if md_dir.exists() {
         for e in std::fs::read_dir(&md_dir).map_err(|e| e.to_string())? {
             let e = e.map_err(|e| e.to_string())?;
             let fname = e.file_name().to_string_lossy().to_string();
-            if fname.ends_with(".md") && fname != "INDEX.md" && !md_keep.contains(&fname) {
+            if fname.ends_with(".md")
+                && fname != "INDEX.md"
+                && prior_owned.contains(&fname)
+                && !md_keep.contains(&fname)
+            {
                 std::fs::remove_file(e.path()).map_err(|e| e.to_string())?;
             }
         }

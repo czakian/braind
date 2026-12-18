@@ -139,6 +139,7 @@ fn register(session: &str, subs: &[&str], cursor: Vec<u8>) -> ClientFrame {
             cursor,
             role: String::new(),
             force_role: false,
+            joined_supervised: false,
         })),
     }
 }

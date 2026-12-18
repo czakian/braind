@@ -395,6 +395,711 @@ async fn settled_ack_replay_after_restart_is_idempotent_via_persisted_last_settl
     );
 }
 
+async fn register_ephemeral(state: &AppState, session: &str) {
+    dispatch(
+        state,
+        session,
+        "attach",
+        json!({"brains":["room"],"create":true,"agent":{"harness":"muse","subscriptions":[]}}),
+    )
+    .await;
+    dispatch(
+        state,
+        session,
+        "bus",
+        json!({"op":"subscribe","subscriptions":["group:eph=room;ephemeral"]}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn group_ack_omitted_or_zero_generation_refuses() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a").await;
+    register(&st, "sess-b").await;
+    let e1 = publish(&st, "needs generation").await;
+    let a1 = chat_items(&st, "sess-a").await;
+    let b1 = chat_items(&st, "sess-b").await;
+    let (assignee, assigned) = if a1.iter().any(|i| i["event_id"] == e1) {
+        ("sess-a", a1)
+    } else {
+        ("sess-b", b1)
+    };
+    let gen = assigned.iter().find(|i| i["event_id"] == e1).unwrap()["generation"]
+        .as_u64()
+        .unwrap();
+    for args in [
+        json!({"op":"ack","event_ids":[e1],"target":"group:workers"}),
+        json!({"op":"ack","event_ids":[e1],"target":"group:workers","generation":0}),
+    ] {
+        let err = dispatch_err(&st, assignee, "bus", args).await;
+        assert!(
+            err.to_lowercase().contains("stale") || err.to_lowercase().contains("generation"),
+            "omitted/zero generation must refuse: {err}"
+        );
+    }
+    // Nothing settled: the correct generation still works.
+    dispatch(
+        &st,
+        assignee,
+        "bus",
+        json!({"op":"ack","event_ids":[e1],"target":"group:workers","generation":gen}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn claim_restart_without_ack_reclaims_with_next_generation() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a").await;
+    register(&st, "sess-b").await;
+    let e1 = publish(&st, "claimed then restart").await;
+    let a1 = chat_items(&st, "sess-a").await;
+    let b1 = chat_items(&st, "sess-b").await;
+    let assigned = if a1.iter().any(|i| i["event_id"] == e1) {
+        a1
+    } else {
+        b1
+    };
+    assert_eq!(
+        assigned.iter().find(|i| i["event_id"] == e1).unwrap()["generation"]
+            .as_u64()
+            .unwrap(),
+        1
+    );
+    drop(st);
+    // Restart without ack: the persisted generation must not reissue.
+    let st2 = test_state(home.path());
+    register(&st2, "sess-a").await;
+    register(&st2, "sess-b").await;
+    let a2 = chat_items(&st2, "sess-a").await;
+    let b2 = chat_items(&st2, "sess-b").await;
+    let (holder, items2) = if a2.iter().any(|i| i["event_id"] == e1) {
+        ("sess-a", a2)
+    } else {
+        ("sess-b", b2)
+    };
+    let gen2 = items2.iter().find(|i| i["event_id"] == e1).unwrap()["generation"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(gen2, 2, "reclaim after restart increments generation");
+    let err = dispatch_err(
+        &st2,
+        holder,
+        "bus",
+        json!({"op":"ack","event_ids":[e1],"target":"group:workers","generation":1}),
+    )
+    .await;
+    assert!(err.to_lowercase().contains("stale"), "gen 1 fences: {err}");
+    dispatch(
+        &st2,
+        holder,
+        "bus",
+        json!({"op":"ack","event_ids":[e1],"target":"group:workers","generation":gen2}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn group_settlement_persist_failure_rolls_back_and_retry_succeeds() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a").await;
+    register(&st, "sess-b").await;
+    let e1 = publish(&st, "atomic me").await;
+    let a1 = chat_items(&st, "sess-a").await;
+    let b1 = chat_items(&st, "sess-b").await;
+    let (assignee, assigned) = if a1.iter().any(|i| i["event_id"] == e1) {
+        ("sess-a", a1)
+    } else {
+        ("sess-b", b1)
+    };
+    let gen = assigned.iter().find(|i| i["event_id"] == e1).unwrap()["generation"]
+        .as_u64()
+        .unwrap();
+    let blob_before = st
+        .registry
+        .group_state("workers")
+        .unwrap()
+        .unwrap()
+        .checkpoint_blob
+        .clone();
+    // Inject a registry write failure for the settlement publish.
+    let fail = |on: bool| {
+        let conn = rusqlite::Connection::open(home.path().join("registry.sqlite")).unwrap();
+        if on {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_group_ins BEFORE INSERT ON group_state \
+                 BEGIN SELECT RAISE(ABORT, 'injected persist failure'); END; \
+                 CREATE TRIGGER fail_group_upd BEFORE UPDATE ON group_state \
+                 BEGIN SELECT RAISE(ABORT, 'injected persist failure'); END;",
+            )
+            .unwrap();
+        } else {
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS fail_group_ins; DROP TRIGGER IF EXISTS fail_group_upd;",
+            )
+            .unwrap();
+        }
+    };
+    fail(true);
+    let err = dispatch_err(
+        &st,
+        assignee,
+        "bus",
+        json!({"op":"ack","event_ids":[e1],"target":"group:workers","generation":gen}),
+    )
+    .await;
+    assert!(!err.is_empty());
+    fail(false);
+    // Durable checkpoint unchanged and the assignment survived the
+    // rollback: the same generation settles on retry.
+    let row = st.registry.group_state("workers").unwrap().unwrap();
+    assert_eq!(
+        row.checkpoint_blob, blob_before,
+        "failed publish settles nothing durable"
+    );
+    assert!(row.last_settled_json.is_none());
+    let still = chat_items(&st, assignee).await;
+    let item = still
+        .iter()
+        .find(|i| i["event_id"] == e1)
+        .expect("e1 still delivered after failed settlement");
+    assert_eq!(item["generation"].as_u64().unwrap(), gen);
+    dispatch(
+        &st,
+        assignee,
+        "bus",
+        json!({"op":"ack","event_ids":[e1],"target":"group:workers","generation":gen}),
+    )
+    .await;
+    let row = st.registry.group_state("workers").unwrap().unwrap();
+    assert!(row.last_settled_json.is_some(), "retry settles durably");
+}
+
+#[tokio::test]
+async fn batch_group_ack_refuses_atomically() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a").await;
+    register(&st, "sess-b").await;
+    let e1 = publish(&st, "batch one").await;
+    let e2 = publish(&st, "batch two").await;
+    let a1 = chat_items(&st, "sess-a").await;
+    let b1 = chat_items(&st, "sess-b").await;
+    let (assignee, assigned) = if a1.iter().any(|i| i["event_id"] == e1) {
+        ("sess-a", a1)
+    } else {
+        ("sess-b", b1)
+    };
+    let gen = assigned.iter().find(|i| i["event_id"] == e1).unwrap()["generation"]
+        .as_u64()
+        .unwrap();
+    let blob_before = st
+        .registry
+        .group_state("workers")
+        .unwrap()
+        .unwrap()
+        .checkpoint_blob
+        .clone();
+    // e2 has no assignment yet: the whole batch refuses, e1 included.
+    let err = dispatch_err(
+        &st,
+        assignee,
+        "bus",
+        json!({"op":"ack","event_ids":[e1, e2],"target":"group:workers","generation":gen}),
+    )
+    .await;
+    assert!(!err.is_empty());
+    let row = st.registry.group_state("workers").unwrap().unwrap();
+    assert_eq!(
+        row.checkpoint_blob, blob_before,
+        "partial batch settles nothing"
+    );
+    assert!(row.last_settled_json.is_none());
+    dispatch(
+        &st,
+        assignee,
+        "bus",
+        json!({"op":"ack","event_ids":[e1],"target":"group:workers","generation":gen}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn broadcast_and_group_overlap_settle_independently() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a").await;
+    register(&st, "sess-b").await;
+    for s in ["sess-a", "sess-b"] {
+        dispatch(
+            &st,
+            s,
+            "bus",
+            json!({"op":"subscribe","subscriptions":["group:workers=room","room"]}),
+        )
+        .await;
+    }
+    let e1 = publish(&st, "overlap").await;
+    let a1 = chat_items(&st, "sess-a").await;
+    let b1 = chat_items(&st, "sess-b").await;
+    let copies = |items: &[Value]| items.iter().filter(|i| i["event_id"] == e1).count();
+    let (assignee, other, a_items, o_items) = if a1
+        .iter()
+        .any(|i| i["event_id"] == e1 && i["settlement_target"] == "group:workers")
+    {
+        ("sess-a", "sess-b", a1, b1)
+    } else {
+        ("sess-b", "sess-a", b1, a1)
+    };
+    assert_eq!(
+        copies(&a_items),
+        2,
+        "assignee holds broadcast + group copies: {a_items:?}"
+    );
+    assert_eq!(
+        copies(&o_items),
+        1,
+        "other member holds broadcast copy only: {o_items:?}"
+    );
+    let gen = a_items
+        .iter()
+        .find(|i| i["event_id"] == e1 && i["settlement_target"] == "group:workers")
+        .unwrap()["generation"]
+        .as_u64()
+        .unwrap();
+    // The assignee's legacy ack is ambiguous (two live targets).
+    let err = dispatch_err(&st, assignee, "bus", json!({"op":"ack","event_ids":[e1]})).await;
+    assert!(
+        err.contains("legacy ack")
+            || err.contains("settlement target")
+            || err.contains("live targets"),
+        "ambiguous legacy ack: {err}"
+    );
+    // The other member settles only its broadcast copy.
+    dispatch(&st, other, "bus", json!({"op":"ack","event_ids":[e1]})).await;
+    // The assignee settles the group copy with its generation, then
+    // its own broadcast copy legacy-style (group target is gone).
+    dispatch(
+        &st,
+        assignee,
+        "bus",
+        json!({"op":"ack","event_ids":[e1],"target":"group:workers","generation":gen}),
+    )
+    .await;
+    dispatch(&st, assignee, "bus", json!({"op":"ack","event_ids":[e1]})).await;
+    assert!(!chat_items(&st, "sess-a")
+        .await
+        .iter()
+        .any(|i| i["event_id"] == e1));
+    assert!(!chat_items(&st, "sess-b")
+        .await
+        .iter()
+        .any(|i| i["event_id"] == e1));
+}
+
+#[tokio::test]
+async fn ephemeral_group_starts_at_live_tail_and_is_not_persisted() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    dispatch(
+        &st,
+        "sess-a",
+        "attach",
+        json!({"brains":["room"],"create":true,"agent":{"harness":"muse","subscriptions":[]}}),
+    )
+    .await;
+    let e0 = publish(&st, "before ephemeral existed").await;
+    register_ephemeral(&st, "sess-a").await;
+    register_ephemeral(&st, "sess-b").await;
+    let a0 = chat_items(&st, "sess-a").await;
+    let b0 = chat_items(&st, "sess-b").await;
+    assert!(
+        !a0.iter().any(|i| i["event_id"] == e0) && !b0.iter().any(|i| i["event_id"] == e0),
+        "ephemeral join must not replay backlog: {a0:?} {b0:?}"
+    );
+    assert!(
+        st.registry.group_state("eph").unwrap().is_none(),
+        "ephemeral groups are never persisted"
+    );
+    let e1 = publish(&st, "after ephemeral").await;
+    let all = [
+        chat_items(&st, "sess-a").await,
+        chat_items(&st, "sess-b").await,
+    ]
+    .concat();
+    assert_eq!(
+        all.iter().filter(|i| i["event_id"] == e1).count(),
+        1,
+        "exactly one ephemeral assignee"
+    );
+}
+
+#[tokio::test]
+async fn digest_after_restart_without_resubscribe_counts_group_event() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a").await;
+    register(&st, "sess-b").await;
+    let e1 = publish(&st, "digest me after restart").await;
+    drop(st);
+    let st2 = test_state(home.path());
+    // No subscribe/inbox after restart: digests alone must surface it
+    // to exactly one member.
+    let da = digest_counts(&st2, "sess-a").await;
+    let db = digest_counts(&st2, "sess-b").await;
+    let sees = |d: &Value| {
+        d["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["event_id"] == e1)
+    };
+    assert_ne!(
+        sees(&da),
+        sees(&db),
+        "exactly one post-restart digest sees e1: {da} {db}"
+    );
+}
+
+#[tokio::test]
+async fn refused_group_subscribe_leaves_subscriptions_untouched() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a").await;
+    // Conflicting scope for the existing group name refuses...
+    let err = dispatch_err(
+        &st,
+        "sess-a",
+        "bus",
+        json!({"op":"subscribe","subscriptions":["group:workers=hall"]}),
+    )
+    .await;
+    assert!(!err.is_empty());
+    // ...and so does an invalid inner filter.
+    let err = dispatch_err(
+        &st,
+        "sess-a",
+        "bus",
+        json!({"op":"subscribe","subscriptions":["group:workers="]}),
+    )
+    .await;
+    assert!(!err.is_empty());
+    // The stored subscription still joins the original group.
+    let e1 = publish(&st, "still subscribed").await;
+    let items = chat_items(&st, "sess-a").await;
+    assert!(
+        items
+            .iter()
+            .any(|i| i["event_id"] == e1 && i["settlement_target"] == "group:workers"),
+        "original group subscription intact: {items:?}"
+    );
+}
+
+#[tokio::test]
+async fn unrelated_group_checkpoint_never_skips_fresh_broadcast() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a").await;
+    register(&st, "sess-b").await;
+    let e1 = publish(&st, "group settled").await;
+    let a1 = chat_items(&st, "sess-a").await;
+    let b1 = chat_items(&st, "sess-b").await;
+    let (assignee, assigned) = if a1.iter().any(|i| i["event_id"] == e1) {
+        ("sess-a", a1)
+    } else {
+        ("sess-b", b1)
+    };
+    let gen = assigned.iter().find(|i| i["event_id"] == e1).unwrap()["generation"]
+        .as_u64()
+        .unwrap();
+    dispatch(
+        &st,
+        assignee,
+        "bus",
+        json!({"op":"ack","event_ids":[e1],"target":"group:workers","generation":gen}),
+    )
+    .await;
+    // A fresh session with personal cursor 0 and an unrelated group
+    // subscription must still see e1 on its broadcast subscription:
+    // the workers checkpoint (room=1) must never raise its base.
+    dispatch(
+        &st,
+        "sess-c",
+        "attach",
+        json!({"brains":["room","hall"],"create":true,"agent":{"harness":"muse","subscriptions":[]}}),
+    )
+    .await;
+    dispatch(
+        &st,
+        "sess-c",
+        "bus",
+        json!({"op":"subscribe","subscriptions":["group:other=hall","room"]}),
+    )
+    .await;
+    let c = chat_items(&st, "sess-c").await;
+    assert!(
+        c.iter().any(|i| i["event_id"] == e1),
+        "fresh broadcast subscriber must not skip e1: {c:?}"
+    );
+}
+
+#[tokio::test]
+async fn addressed_event_never_deadlocks_group_ack() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let ack_b = dispatch(
+        &st,
+        "sess-b",
+        "attach",
+        json!({"brains":["room"],"create":true,"agent":{"harness":"muse","subscriptions":[]}}),
+    )
+    .await;
+    let agent_b = ack_b["agent"]["agent_id"].as_str().unwrap().to_string();
+    register(&st, "sess-a").await;
+    // register() for sess-b after capturing its agent id:
+    dispatch(
+        &st,
+        "sess-b",
+        "bus",
+        json!({"op":"subscribe","subscriptions":["group:workers=room"]}),
+    )
+    .await;
+    let addr = dispatch(
+        &st,
+        "sess-pub",
+        "bus",
+        json!({"op":"publish","brain":"room","class":"chat","body":"for b only","recipient_agent_id":agent_b}),
+    )
+    .await;
+    let e_addr = addr["ref"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("room:events:")
+        .unwrap()
+        .to_string();
+    let e2 = publish(&st, "group work").await;
+    let a = chat_items(&st, "sess-a").await;
+    let b = chat_items(&st, "sess-b").await;
+    // Addressed copy reaches only its addressee; group work is
+    // assigned exactly once regardless of the addressed seq before it.
+    assert!(
+        b.iter().any(|i| i["event_id"] == e_addr),
+        "addressee sees addressed: {b:?}"
+    );
+    assert!(
+        !a.iter().any(|i| i["event_id"] == e_addr),
+        "non-addressee does not: {a:?}"
+    );
+    // Digest visibility matches: addressee only.
+    let da = digest_counts(&st, "sess-a").await;
+    let db = digest_counts(&st, "sess-b").await;
+    let dsees = |d: &Value| {
+        d["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["event_id"] == e_addr)
+    };
+    assert!(dsees(&db), "addressee digest sees addressed: {db}");
+    assert!(!dsees(&da), "non-addressee digest hides addressed: {da}");
+    let (holder, items) = if a.iter().any(|i| i["event_id"] == e2) {
+        ("sess-a", a)
+    } else {
+        ("sess-b", b)
+    };
+    let gen = items.iter().find(|i| i["event_id"] == e2).unwrap()["generation"]
+        .as_u64()
+        .unwrap();
+    // The group ack crosses the addressed slot: no AckGap deadlock.
+    dispatch(
+        &st,
+        holder,
+        "bus",
+        json!({"op":"ack","event_ids":[e2],"target":"group:workers","generation":gen}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn addressed_digest_visible_to_broadcast_subscribers() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let ack_b = dispatch(
+        &st,
+        "sess-b",
+        "attach",
+        json!({"brains":["room"],"create":true,"agent":{"harness":"muse","subscriptions":[]}}),
+    )
+    .await;
+    let agent_b = ack_b["agent"]["agent_id"].as_str().unwrap().to_string();
+    for s in ["sess-a", "sess-b"] {
+        dispatch(
+            &st,
+            s,
+            "bus",
+            json!({"op":"subscribe","subscriptions":["room"]}),
+        )
+        .await;
+    }
+    let addr = dispatch(
+        &st,
+        "sess-pub",
+        "bus",
+        json!({"op":"publish","brain":"room","class":"chat","body":"addressed but broadcast-visible","recipient_agent_id":agent_b}),
+    )
+    .await;
+    let e_addr = addr["ref"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("room:events:")
+        .unwrap()
+        .to_string();
+    // Broadcast subscribers see addressed events in inbox and digest
+    // alike (the digest never hides what the inbox delivers).
+    for s in ["sess-a", "sess-b"] {
+        let d = digest_counts(&st, s).await;
+        assert!(
+            d["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["event_id"] == e_addr),
+            "digest for {s} sees addressed broadcast event: {d}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_broadcast_ack_settles_while_group_assignment_live() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a").await;
+    register(&st, "sess-b").await;
+    for s in ["sess-a", "sess-b"] {
+        dispatch(
+            &st,
+            s,
+            "bus",
+            json!({"op":"subscribe","subscriptions":["group:workers=room","room"]}),
+        )
+        .await;
+    }
+    let e1 = publish(&st, "explicit overlap").await;
+    let a1 = chat_items(&st, "sess-a").await;
+    let b1 = chat_items(&st, "sess-b").await;
+    let (assignee, a_items) = if a1
+        .iter()
+        .any(|i| i["event_id"] == e1 && i["settlement_target"] == "group:workers")
+    {
+        ("sess-a", a1)
+    } else {
+        ("sess-b", b1)
+    };
+    let gen = a_items
+        .iter()
+        .find(|i| i["event_id"] == e1 && i["settlement_target"] == "group:workers")
+        .unwrap()["generation"]
+        .as_u64()
+        .unwrap();
+    let owner = st.session_snapshot(assignee).agent_id.unwrap();
+    // Explicit broadcast target settles the personal copy even while
+    // the group assignment is live (no legacy ambiguity inference).
+    dispatch(
+        &st,
+        assignee,
+        "bus",
+        json!({"op":"ack","event_ids":[e1],"target":format!("broadcast:{owner}")}),
+    )
+    .await;
+    // Group obligation is untouched and still settles by generation.
+    dispatch(
+        &st,
+        assignee,
+        "bus",
+        json!({"op":"ack","event_ids":[e1],"target":"group:workers","generation":gen}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn older_settled_ack_with_bogus_generation_refuses() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a").await;
+    register(&st, "sess-b").await;
+    let mut holder = String::new();
+    let mut ids = Vec::new();
+    for body in ["older one", "older two"] {
+        let e = publish(&st, body).await;
+        let a = chat_items(&st, "sess-a").await;
+        let b = chat_items(&st, "sess-b").await;
+        let (h, items) = if a.iter().any(|i| i["event_id"] == e) {
+            ("sess-a", a)
+        } else {
+            ("sess-b", b)
+        };
+        holder = h.to_string();
+        let gen = items.iter().find(|i| i["event_id"] == e).unwrap()["generation"]
+            .as_u64()
+            .unwrap();
+        dispatch(
+            &st,
+            h,
+            "bus",
+            json!({"op":"ack","event_ids":[e],"target":"group:workers","generation":gen}),
+        )
+        .await;
+        ids.push(e);
+    }
+    // ids[0] is older than last_settled: even a replay must refuse a
+    // generation that cannot be verified (999), settling nothing.
+    let err = dispatch_err(
+        &st,
+        &holder,
+        "bus",
+        json!({"op":"ack","event_ids":[ids[0]],"target":"group:workers","generation":999}),
+    )
+    .await;
+    assert!(
+        err.to_lowercase().contains("stale"),
+        "bogus older gen: {err}"
+    );
+}
+
+#[tokio::test]
+async fn ephemeral_recreated_at_live_tail_after_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register_ephemeral(&st, "sess-a").await;
+    register_ephemeral(&st, "sess-b").await;
+    let e1 = publish(&st, "ephemeral backlog").await;
+    drop(st);
+    let st2 = test_state(home.path());
+    // Direct inbox on the restarted state — NO attach/subscribe
+    // first, so the persisted ephemeral subscription itself drives
+    // recreation (at the live tail, not seq 0).
+    let all = [
+        chat_items(&st2, "sess-a").await,
+        chat_items(&st2, "sess-b").await,
+    ]
+    .concat();
+    assert!(
+        !all.iter().any(|i| i["event_id"] == e1),
+        "recreated ephemeral must not replay e1: {all:?}"
+    );
+    let e2 = publish(&st2, "ephemeral fresh").await;
+    let all = [
+        chat_items(&st2, "sess-a").await,
+        chat_items(&st2, "sess-b").await,
+    ]
+    .concat();
+    assert_eq!(all.iter().filter(|i| i["event_id"] == e2).count(), 1);
+}
+
 #[tokio::test]
 async fn stream_group_delivery_assignee_only_and_wake_dispatcher() {
     let home = tempfile::tempdir().unwrap();

@@ -1080,10 +1080,61 @@ impl Partition {
         Ok(p)
     }
 
-    /// Open an existing partition. Never mutates: an uninitialized or
-    /// foreign SQLite file is refused untouched (`check_state` reads the
-    /// version before applying any pragma), and there is no crash repair
-    /// because nothing tears (DESIGN-v1 §2).
+    /// Read the manifest through a READ-ONLY connection: validates
+    /// `application_id`/`user_version` and refuses foreign, empty,
+    /// behind-version (never migrated here), or too-new databases
+    /// without applying WAL or any DDL. Standalone readers that only
+    /// need the manifest (exporters) must use this, never [`Self::open`].
+    pub fn manifest_readonly(dir: &Path) -> Result<Manifest> {
+        let state_path = dir.join(STATE_DB);
+        if !state_path.is_file() {
+            return Err(StoreError::NotAPartition(dir.display().to_string()));
+        }
+        let path = state_path.display().to_string();
+        let conn =
+            Connection::open_with_flags(&state_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let found: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if found == 0 {
+            return Err(StoreError::NotAPartition(path));
+        }
+        if found > schema::STATE_SCHEMA_VERSION {
+            return Err(StoreError::SchemaTooNew {
+                path,
+                found,
+                supported: schema::STATE_SCHEMA_VERSION,
+            });
+        }
+        let app_id: i32 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+        if app_id != schema::STATE_APP_ID {
+            return Err(StoreError::NotAPartition(path));
+        }
+        if found < schema::STATE_SCHEMA_VERSION {
+            return Err(StoreError::SchemaBehind {
+                path,
+                found,
+                supported: schema::STATE_SCHEMA_VERSION,
+            });
+        }
+        drop(conn);
+        // Reuse the full manifest validation through a throwaway
+        // handle whose connections are both read-only.
+        let probe = Partition {
+            source_name: Mutex::new(SourceIdentity::Unknown),
+            dir: dir.to_path_buf(),
+            conn: Mutex::new(open_readonly(&state_path)?),
+            ro: Mutex::new(open_readonly(&state_path)?),
+            poisoned: std::sync::atomic::AtomicBool::new(false),
+        };
+        probe.manifest()
+    }
+
+    /// Open an existing partition. An uninitialized or foreign SQLite
+    /// file is refused untouched (`check_state` reads the version
+    /// before applying any pragma), but an OWNED partition behind the
+    /// current version IS migrated forward in place (WAL + DDL in
+    /// `schema::check_state`) — so this mutates and must only be used
+    /// by the daemon/owner, never by standalone readers.
     pub fn open(dir: &Path) -> Result<Self> {
         // The cwd is captured ONCE, before any filesystem access —
         // a relative spelling under an unreadable cwd refuses with
@@ -2589,6 +2640,34 @@ mod tests {
         assert_eq!(got.default_window_days, Some(90));
         assert_eq!(got.model_dim, 1024);
         assert!(!got.pinned);
+    }
+
+    #[test]
+    fn manifest_readonly_reads_without_migrating_and_refuses_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alpha");
+        Partition::create(&path, &manifest("alpha")).unwrap();
+        let got = Partition::manifest_readonly(&path).unwrap();
+        assert_eq!(got.brain.as_str(), "alpha");
+        assert_eq!(got.description, "test brain alpha");
+        // Downgrade: read-only reader refuses behind-version and
+        // leaves user_version untouched (no migration, no WAL stamp).
+        let conn = Connection::open(path.join(STATE_DB)).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        drop(conn);
+        let err = Partition::manifest_readonly(&path).unwrap_err();
+        assert!(matches!(err, StoreError::SchemaBehind { .. }), "{err}");
+        let conn = Connection::open(path.join(STATE_DB)).unwrap();
+        let v: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 2, "read-only reader must not migrate");
+        drop(conn);
+        // Missing partition refuses.
+        assert!(matches!(
+            Partition::manifest_readonly(&dir.path().join("nope")).unwrap_err(),
+            StoreError::NotAPartition(_)
+        ));
     }
 
     #[test]

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 use brain_core::record::{EvidenceType, Kind, Record};
 use brain_core::standards::{BODY_CAP_TOKENS, MIN_HASH_HEX};
-use brain_core::{chunk::est_tokens, BrainName, Pointer};
+use brain_core::{chunk::TokenCounter, BrainName, Pointer};
 use brain_store::partition::{LANCE_DIR, STATE_DB};
 use brain_store::{Knowledge, Manifest, Partition, RecordRow};
 use serde::Serialize;
@@ -301,7 +301,14 @@ fn unhashed(r: &Record) -> bool {
 }
 
 fn oversize(r: &Record) -> bool {
-    r.kind != Kind::Source && est_tokens(&r.body) > BODY_CAP_TOKENS
+    oversize_body(r.kind, &r.body)
+}
+
+fn oversize_body(kind: Kind, body: &str) -> bool {
+    // Tagging only (v0 history is carried, not refused), but priced
+    // with the same corrected accounting `standards::check` uses, so
+    // bodies in the est<=600<accounted band are not missed (M1).
+    kind != Kind::Source && TokenCounter::count_accounted(body) > BODY_CAP_TOKENS
 }
 
 /// The v1 name of a v0 brain, through `--rename` or the default mapping.
@@ -670,4 +677,24 @@ pub async fn migrate(state: &AppState, opts: &MigrateOptions) -> Result<Vec<Brai
         rm_dir(&state.home.root().join(STAGING))?;
     }
     Ok(reports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversize_uses_corrected_accounting_not_est_tokens() {
+        let body = "word ".repeat(480); // est 600, accounted >600
+        assert_eq!(brain_core::chunk::est_tokens(&body), 600);
+        if brain_core::chunk::AccountingMode::from_env()
+            != brain_core::chunk::AccountingMode::LegacyEst
+        {
+            assert!(oversize_body(Kind::Skill, &body));
+        } else {
+            assert!(!oversize_body(Kind::Skill, &body));
+        }
+        assert!(!oversize_body(Kind::Source, &body));
+        assert!(!oversize_body(Kind::Skill, "short"));
+    }
 }

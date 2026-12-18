@@ -17,11 +17,12 @@
 
 use std::path::{Path, PathBuf};
 
+use brain_core::HostOrigin;
 use brain_core::{
     export_markdown, filter_subset_window, parse_markdown, plan_import, plan_import_for,
     validate_import, ExtractionConfig, ImportPlan, MarkdownRecord,
 };
-use brain_store::{BraindHome, Partition};
+use brain_store::BraindHome;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -32,7 +33,11 @@ use crate::corpus::Caller;
 /// Current (max-rev, non-tombstoned) rows as Markdown records,
 /// sorted by title — the shared export shape for the standalone
 /// reader and the daemon-state reader.
-pub fn current_records(brain: &str, rows: Vec<brain_store::RecordRow>) -> Vec<MarkdownRecord> {
+pub fn current_records(
+    brain: &str,
+    rows: Vec<brain_store::RecordRow>,
+    origin: &HostOrigin,
+) -> Vec<MarkdownRecord> {
     let mut latest: std::collections::HashMap<String, brain_store::RecordRow> =
         std::collections::HashMap::new();
     for r in rows {
@@ -58,7 +63,7 @@ pub fn current_records(brain: &str, rows: Vec<brain_store::RecordRow>) -> Vec<Ma
             tier: Some(r.tier),
             links: r.links,
             created_at: Some(r.created_at),
-            query: r.query.map(|q| localize_query_brain(&q, brain)),
+            query: r.query.map(|q| localize_query_brain(&q, origin)),
         })
         .collect();
     out.sort_by(|a, b| a.title.cmp(&b.title));
@@ -67,18 +72,17 @@ pub fn current_records(brain: &str, rows: Vec<brain_store::RecordRow>) -> Vec<Ma
 
 /// Stored view queries name their brain canonically
 /// (`user/host/<local>`); the follow view spells it locally. Rewrite
-/// to the local name at export so both sides hash identically
-/// without stripping hierarchical prefixes.
-fn localize_query_brain(query: &str, local_brain: &str) -> String {
+/// through the daemon's exact [`BrainName::localize`] contract
+/// against this host's origin: only THIS host's prefix strips, so
+/// cross-brain same-host targets localize and foreign-origin or
+/// nested-suffix targets are never corrupted.
+fn localize_query_brain(query: &str, origin: &HostOrigin) -> String {
     let Ok(mut v) = serde_json::from_str::<Value>(query) else {
         return query.to_string();
     };
     if let Some(stored) = v.get("brain").and_then(Value::as_str) {
-        // Only localize this brain's own canonical spelling
-        // (`user/host/<local>`); a view targeting another brain
-        // (cross-brain or foreign-origin) must keep its target.
-        if stored == local_brain || stored.ends_with(&format!("/{local_brain}")) {
-            v["brain"] = json!(local_brain);
+        if let Ok(parsed) = BrainName::parse(stored) {
+            v["brain"] = json!(parsed.localize(origin).to_string());
         }
     }
     v.to_string()
@@ -113,11 +117,15 @@ pub async fn export_at(
                 .to_rfc3339(),
         ),
     };
-    let partition = Partition::open(&dir).map_err(|e| format!("{name}: {e}"))?;
-    let rows = brain_store::knowledge::scan_all_records(&partition.lance_dir())
-        .await
-        .map_err(|e| format!("{name}: reading records: {e}"))?;
-    let all = current_records(&name.to_string(), rows);
+    // Origin-aware localize: resolve this host's origin exactly as
+    // the daemon does (config.toml in the home, env fallback).
+    let config = crate::config::Config::load(home.root())?;
+    let origin = crate::state::resolve_origin(&config).map_err(|e| format!("{name}: {e}"))?;
+    let rows =
+        brain_store::knowledge::scan_all_records(&dir.join(brain_store::partition::LANCE_DIR))
+            .await
+            .map_err(|e| format!("{name}: reading records: {e}"))?;
+    let all = current_records(&name.to_string(), rows, &origin);
     Ok(filter_subset_window(&all, topic, since.as_deref())
         .into_iter()
         .cloned()
@@ -491,18 +499,40 @@ mod tests {
         assert!(check_immutable(&rec, Some(&cur))
             .unwrap_err()
             .contains("tier is immutable"));
-        // Canonical stored brain rewrites to the local export brain.
-        let q = localize_query_brain(
-            "{\"brain\":\"tester/testhost/plan/foo\",\"sql\":\"SELECT 1\"}",
-            "plan/foo",
+        // Exact BrainName::localize(origin) outcomes (parsed equality).
+        let origin = HostOrigin::new("tester", "testhost").unwrap();
+        let brain_of = |q: &str| -> String {
+            serde_json::from_str::<Value>(&localize_query_brain(q, &origin)).unwrap()["brain"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        // Self-brain canonical -> local.
+        assert_eq!(
+            brain_of("{\"brain\":\"tester/testhost/plan/foo\",\"sql\":\"SELECT 1\"}"),
+            "plan/foo"
         );
-        assert!(q.contains("\"plan/foo\"") && !q.contains("testhost"), "{q}");
-        // Cross-brain view target is preserved, not overwritten.
-        let x = localize_query_brain(
-            "{\"brain\":\"tester/testhost/plan/bar\",\"sql\":\"SELECT 1\"}",
-            "plan/foo",
+        // Same-host cross-brain -> localized (no leftover prefix).
+        assert_eq!(
+            brain_of("{\"brain\":\"tester/testhost/plan/bar\",\"sql\":\"SELECT 1\"}"),
+            "plan/bar"
         );
-        assert!(x.contains("plan/bar"), "{x}");
+        // Nested suffix: stored plan/foo under export brain `foo`
+        // must stay plan/foo, never collapse to `foo`.
+        assert_eq!(
+            brain_of("{\"brain\":\"tester/testhost/plan/foo\",\"sql\":\"SELECT 1\"}"),
+            "plan/foo"
+        );
+        // Foreign origin preserved verbatim.
+        assert_eq!(
+            brain_of("{\"brain\":\"alice/remote/plan/foo\",\"sql\":\"SELECT 1\"}"),
+            "alice/remote/plan/foo"
+        );
+        // Already-local name passes through.
+        assert_eq!(
+            brain_of("{\"brain\":\"plan/foo\",\"sql\":\"SELECT 1\"}"),
+            "plan/foo"
+        );
     }
 
     #[test]

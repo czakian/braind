@@ -338,6 +338,9 @@ fn session_from_restored(r: &RestoredSession) -> Session {
         s.subscriptions = st.subscriptions.clone();
         s.cursor_blob = st.cursor_blob.clone();
     }
+    // Persisted fencing witness (survives binding expiry/takeover).
+    s.role = r.role.clone();
+    s.role_generation = r.role_generation;
     s
 }
 
@@ -494,7 +497,7 @@ fn segmentize(raw: &str) -> String {
     }
 }
 
-fn resolve_origin(config: &Config) -> Result<HostOrigin, StoreError> {
+pub(crate) fn resolve_origin(config: &Config) -> Result<HostOrigin, StoreError> {
     let user = match &config.origin.user {
         Some(u) => u.clone(),
         None => segmentize(&std::env::var("USER").unwrap_or_default()),
@@ -534,18 +537,14 @@ impl AppState {
             if restored_is_live(&restored, now, ttl) {
                 let mut sess = session_from_restored(&restored);
                 if let Some(agent) = &restored.agent {
-                    if let Ok(Some(b)) = registry.role_for_agent(&agent.agent_id) {
-                        if b.is_live(now) {
-                            sess.role = Some(b.role.clone());
-                            sess.role_generation = Some(b.claim_generation);
-                            if let Ok(Some(rs)) = registry.role_state(&b.role) {
-                                if sess.subscriptions.is_empty() {
-                                    sess.subscriptions = rs.subscriptions.clone();
-                                }
-                                if sess.cursor_blob.is_none() {
-                                    sess.cursor_blob = rs.cursor_blob.clone();
-                                }
-                            }
+                    // Live-only: an expired binding never shadows a live one.
+                    if let Some(b) = registry.role_for_agent_live(&agent.agent_id, now)? {
+                        sess.role = Some(b.role.clone());
+                        sess.role_generation = Some(b.claim_generation);
+                        // Role_state is authoritative on rehydration.
+                        if let Some(rs) = registry.role_state(&b.role)? {
+                            sess.subscriptions = rs.subscriptions.clone();
+                            sess.cursor_blob = rs.cursor_blob.clone();
                         }
                     }
                 }
@@ -1691,6 +1690,12 @@ impl AppState {
                 sessions.remove(id);
                 Session::default()
             }
+            // Fenced holder: keep the role witness intact (every
+            // later commit keeps refusing) and surface it loudly.
+            Err(e @ StoreError::RoleFenced { .. }) => {
+                tracing::error!(session = %id, error = %e, "role fenced on heartbeat renewal; late heartbeat refused");
+                prior
+            }
             Err(e) => {
                 tracing::error!(session = %id, error = %e, "session touch write-through failed");
                 prior
@@ -1721,7 +1726,23 @@ impl AppState {
         {
             return Err(StoreError::SessionEnded(id.to_string()));
         }
-        Ok(rebuild_seed(&restored))
+        let mut seed = rebuild_seed(&restored);
+        // Post-eviction fencing must not bypass: rebind the live
+        // role (if any) so ack/subscribe checks see it again.
+        if let Some(agent) = &restored.agent {
+            if let Some(b) = self
+                .registry
+                .role_for_agent_live(&agent.agent_id, Utc::now())?
+            {
+                seed.role = Some(b.role.clone());
+                seed.role_generation = Some(b.claim_generation);
+                if let Some(rs) = self.registry.role_state(&b.role)? {
+                    seed.subscriptions = rs.subscriptions.clone();
+                    seed.cursor_blob = rs.cursor_blob.clone();
+                }
+            }
+        }
+        Ok(seed)
     }
 
     /// Mutate one session's scope durably: the proposed scope commits
@@ -1779,28 +1800,9 @@ impl AppState {
             s.cursor_blob = Some(blob);
             Ok(())
         })?;
-        self.persist_role_state(&sess)?;
+        // role_state already landed in the same transaction as
+        // session_state inside persist (commit_session_fenced).
         Ok(sess)
-    }
-
-    /// N2: write the session's role-owned subs/checkpoint fenced (no-op without a role).
-    fn persist_role_state(&self, sess: &Session) -> Result<(), StoreError> {
-        if let (Some(role), Some(gen), Some(agent)) =
-            (&sess.role, sess.role_generation, &sess.agent_id)
-        {
-            self.registry.upsert_role_state(
-                &brain_store::RoleState {
-                    role: role.clone(),
-                    subscriptions: sess.subscriptions.clone(),
-                    cursor_blob: sess.cursor_blob.clone(),
-                    updated_at: Utc::now(),
-                },
-                agent,
-                gen,
-                Utc::now(),
-            )?;
-        }
-        Ok(())
     }
 
     /// Persist a brain-store [`brain_store::ValidatedAck`]'s cursor:
@@ -1846,10 +1848,6 @@ impl AppState {
             }
             s.cursor_blob = Some(blob.clone());
             Ok(())
-        })
-        .and_then(|sess| {
-            self.persist_role_state(&sess)?;
-            Ok(sess)
         })
     }
 
@@ -1923,6 +1921,16 @@ impl AppState {
         self.open.write().await
     }
 
+    /// Best-effort sync snapshot of the open brains (uncontended
+    /// read only; empty when the open map is busy). Sync callers use
+    /// it for read-only derivations like a group's live tail.
+    pub(crate) fn open_brains_snapshot(&self) -> Vec<Arc<OpenBrain>> {
+        match self.open.try_read() {
+            Ok(open) => open.values().cloned().collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Every `(local name, handle)` pair still resolves to that
     /// SAME handle in the guarded open map — a source deleted
     /// (evicted) or deleted-and-recreated (a different handle)
@@ -1981,8 +1989,8 @@ impl AppState {
             self.registry
                 .check_role_generation(role, agent, gen, Utc::now())?;
         }
+        // Single-transaction session_state + role_state via persist.
         let sess = self.update_session(id, |s| s.subscriptions = subscriptions)?;
-        self.persist_role_state(&sess)?;
         Ok(sess)
     }
 
@@ -2022,55 +2030,34 @@ impl AppState {
         self.expire_locked(&mut sessions, now);
         if let Some(input) = register {
             let cached = sessions.get(id).cloned();
-            let (registration, mut proposed) =
-                self.registry
-                    .register_and_commit_session_with(input, move |prior| {
-                        let ended = prior
-                            .and_then(|r| r.agent.as_ref())
-                            .is_some_and(|a| a.ended_at.is_some());
-                        let mut proposed = match (cached, prior) {
-                            (Some(existing), _) if !ended => existing,
-                            (_, Some(restored)) => rebuild_seed(restored),
-                            (_, None) => Session::default(),
-                        };
-                        f(&mut proposed)?;
-                        let activity = next_activity(proposed.last_heartbeat_at, now);
-                        proposed.last_seen = Some(Instant::now());
-                        proposed.last_heartbeat_at = Some(activity);
-                        let stored = stored_state(id, &proposed, activity);
-                        Ok((stored, proposed))
-                    })?;
+            let lease = Duration::from_secs(self.config.daemon.session_ttl_secs);
+            let (registration, mut proposed, final_state) = self
+                .registry
+                .register_and_commit_session_with_role_state(input, lease, move |prior| {
+                    let ended = prior
+                        .and_then(|r| r.agent.as_ref())
+                        .is_some_and(|a| a.ended_at.is_some());
+                    let mut proposed = match (cached, prior) {
+                        (Some(existing), _) if !ended => existing,
+                        (_, Some(restored)) => rebuild_seed(restored),
+                        (_, None) => Session::default(),
+                    };
+                    f(&mut proposed)?;
+                    let activity = next_activity(proposed.last_heartbeat_at, now);
+                    proposed.last_seen = Some(Instant::now());
+                    proposed.last_heartbeat_at = Some(activity);
+                    let stored = stored_state(id, &proposed, activity);
+                    Ok((stored, proposed))
+                })?;
             proposed.agent_id = Some(registration.agent_id.clone());
+            // Role claim/release already landed in the registration
+            // transaction; mirror its outcome exactly.
+            proposed.subscriptions = final_state.subscriptions.clone();
+            proposed.cursor_blob = final_state.cursor_blob.clone();
             if let Some(b) = &registration.role_binding {
                 proposed.role = Some(b.role.clone());
                 proposed.role_generation = Some(b.claim_generation);
-                // Role owns durable subs/checkpoint: inherit backlog, then write back fenced.
-                if let Some(rs) = self.registry.role_state(&b.role)? {
-                    if proposed.subscriptions.is_empty() {
-                        proposed.subscriptions = rs.subscriptions.clone();
-                    }
-                    if proposed.cursor_blob.is_none() {
-                        proposed.cursor_blob = rs.cursor_blob.clone();
-                    }
-                }
-                self.registry.upsert_role_state(
-                    &brain_store::RoleState {
-                        role: b.role.clone(),
-                        subscriptions: proposed.subscriptions.clone(),
-                        cursor_blob: proposed.cursor_blob.clone(),
-                        updated_at: Utc::now(),
-                    },
-                    &registration.agent_id,
-                    b.claim_generation,
-                    Utc::now(),
-                )?;
-            } else if register.is_some() {
-                // Re-attach without a role: release the DB binding too, then clear memory.
-                if let (Some(role), Some(gen)) = (proposed.role.clone(), proposed.role_generation) {
-                    let _ =
-                        self.registry
-                            .release_role(&role, &registration.agent_id, gen, Utc::now());
-                }
+            } else {
                 proposed.role = None;
                 proposed.role_generation = None;
             }
@@ -2205,6 +2192,9 @@ impl AppState {
             if let Some((session_id, _)) = &snapshot {
                 self.sessions.lock().unwrap().remove(session_id);
             }
+            // An ended agent leaves every group (volatile membership
+            // only; durable group checkpoints are untouched).
+            self.disconnect_member_everywhere(agent_id);
             // 2f7b turn-2 F4: agent end is a recovery boundary
             // too — an incomplete settlement this agent left
             // behind (failed retraction, daemon exit) finishes
@@ -2252,7 +2242,21 @@ impl AppState {
     ) -> Result<(), StoreError> {
         let stored = stored_state(id, s, updated_at);
         if heartbeat {
-            self.registry.commit_session(&stored, s.agent_id.as_deref())
+            // Single-transaction heartbeat + session_state + role_state,
+            // generation-fenced when the session carries a role (A4).
+            let lease = Duration::from_secs(self.config.daemon.session_ttl_secs);
+            match (&s.role, s.role_generation) {
+                (Some(role), Some(gen)) => self.registry.commit_session_fenced(
+                    &stored,
+                    s.agent_id.as_deref(),
+                    Some((role.as_str(), gen)),
+                    lease,
+                ),
+                _ => {
+                    self.registry
+                        .commit_session_fenced(&stored, s.agent_id.as_deref(), None, lease)
+                }
+            }
         } else {
             self.registry.upsert_state(&stored)
         }
@@ -2344,7 +2348,15 @@ impl AppState {
                         .wake_outcomes_for(&agent.session_id)
                         .last()
                         .map(|r| r.outcome.as_str().to_string());
-                    (snap.wake_capable, snap.wake_adapter.clone(), last)
+                    // Roster truth (A6): seam-only sessions cannot
+                    // be woken, even though their session record
+                    // stays wake-eligible for DeferredToSeam.
+                    let capable = snap.wake_capable
+                        && snap
+                            .wake_adapter
+                            .as_deref()
+                            .is_some_and(|a| !a.is_empty() && a != "seam");
+                    (capable, snap.wake_adapter.clone(), last)
                 };
                 Ok(RosterEntry {
                     agent,
@@ -2573,6 +2585,117 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn n2_fenced_holder_stays_fenced_and_reattach_without_role_releases() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let input = RegisterAgent {
+            session_id: "sess-r".into(),
+            role: Some("dev/reviewer".into()),
+            ..Default::default()
+        };
+        let s = st
+            .update_session_inner("sess-r", Some(&input), |_| Ok(()))
+            .unwrap();
+        assert_eq!(s.role_generation, Some(1));
+        let agent = s.agent_id.clone().unwrap();
+        // Takeover by another agent bumps the generation.
+        let other = st
+            .registry
+            .register(
+                &RegisterAgent {
+                    session_id: "sess-other".into(),
+                    ..Default::default()
+                },
+                Utc::now(),
+            )
+            .unwrap();
+        st.registry
+            .claim_role(
+                "dev/reviewer",
+                &other,
+                "sess-other",
+                None,
+                Utc::now(),
+                std::time::Duration::from_secs(3600),
+                true,
+            )
+            .unwrap();
+        // Late ack + subscription change refuse, and the witness is
+        // NOT disarmed by the heartbeat touch inside session().
+        let blob = brain_store::Cursor::new().encode();
+        assert!(matches!(
+            st.ack_cursor("sess-r", None, blob),
+            Err(StoreError::RoleFenced { .. })
+        ));
+        let _ = st.session("sess-r");
+        assert_eq!(
+            st.session_snapshot("sess-r").role.as_deref(),
+            Some("dev/reviewer"),
+            "fenced witness must stay armed"
+        );
+        assert!(st
+            .set_subscriptions("sess-r", vec!["plan/".into()])
+            .is_err());
+        let _ = agent;
+        // Re-attach without a role clears the witness and succeeds.
+        let input2 = RegisterAgent {
+            session_id: "sess-r".into(),
+            ..Default::default()
+        };
+        let s2 = st
+            .update_session_inner("sess-r", Some(&input2), |_| Ok(()))
+            .unwrap();
+        assert!(s2.role.is_none());
+    }
+
+    #[test]
+    fn n2_restart_rehydrated_fenced_holder_still_refuses_ack() {
+        let home = tempfile::tempdir().unwrap();
+        {
+            let st = open_state(home.path());
+            let input = RegisterAgent {
+                session_id: "sess-r".into(),
+                role: Some("dev/reviewer".into()),
+                ..Default::default()
+            };
+            st.update_session_inner("sess-r", Some(&input), |_| Ok(()))
+                .unwrap();
+            let other = st
+                .registry
+                .register(
+                    &RegisterAgent {
+                        session_id: "sess-other".into(),
+                        ..Default::default()
+                    },
+                    Utc::now(),
+                )
+                .unwrap();
+            st.registry
+                .claim_role(
+                    "dev/reviewer",
+                    &other,
+                    "sess-other",
+                    None,
+                    Utc::now(),
+                    std::time::Duration::from_secs(3600),
+                    true,
+                )
+                .unwrap();
+        }
+        // Restart: the persisted witness rehydrates and still fences.
+        let st = open_state(home.path());
+        assert_eq!(
+            st.session_snapshot("sess-r").role.as_deref(),
+            Some("dev/reviewer")
+        );
+        let blob = brain_store::Cursor::new().encode();
+        assert!(matches!(
+            st.ack_cursor("sess-r", None, blob),
+            Err(StoreError::RoleFenced { .. })
+        ));
     }
 
     // H1: reattaching an expired session preserves its retained cursor

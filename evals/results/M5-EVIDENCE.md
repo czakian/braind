@@ -166,16 +166,25 @@ below, `sparse=false`; sparse exact arms run only under the explicit
 **New frozen fixture** (separate from the 36-query set, whose SHA is
 unchanged at `4a4b24ea…44950f`):
 `crates/brain-evals/fixtures/evals/exact-queries.jsonl`, 16 queries
-q037–q052, SHA-256
-`563342379a388cc0a49e4f1485bce638ddeb7eb77cc02018b6d4bd2154cc504c`.
+q037–q052. As expanded after the turn-2 probe its SHA-256 was
+`563342379a388cc0a49e4f1485bce638ddeb7eb77cc02018b6d4bd2154cc504c`;
+the turn-3 re-check correction of q052 (below) supersedes it — the
+current SHA is recorded with the re-run judgement.
 Grading follows `evals/README.md` (grade 2 = directly answers,
-grade 1 = partially relevant), audited at the Gemini gate below;
-multi-mention identifiers (q047 `see_also` in 10 docs, q050
-`suggest_brains` in 9) grade every substantive body mention, which
-is what makes the fixture harder. q040 (`brain:ulid`) and q043
-(`subagent_type braind-agent`) are kept deliberately as
-punctuation-split cases: `brain_search::sparse::tokenize` splits on
-`:`/`-`, so BM25 sees `brain`+`ulid` / `braind`+`agent`.
+grade 1 = partially relevant); multi-mention identifiers (q047
+`see_also` in 10 docs, q050 `suggest_brains` in 9) grade every
+substantive body mention, which is what makes the fixture harder.
+q040 (`brain:ulid`), q043 (`subagent_type braind-agent`) and q052
+(`dev/junior_dev`) are kept deliberately as punctuation-split
+cases: `brain_search::sparse::tokenize` splits on `:`/`-`/`/`, so
+BM25 sees `brain`+`ulid` / `braind`+`agent` / `dev`+`junior_dev`.
+Gate attribution, corrected at the turn-3 re-check: turn 2 of
+`gemini-20261217-194710-b909` (19:54Z) audited only the 10-query
+file q037–q046, SHA-256
+`18e25dc97e03babd92e3eb23823ed569af3d6d553552534853598e77e752cc90`;
+q047–q052 were added after that audit and were first audited at
+turn 3, which found the q052 defect below. No earlier gate is
+claimed for the expanded fixture.
 
 **Dense headroom (measured, dense arms only, candle, same
 models/fixtures as the M4 note):** `--fixtures
@@ -201,6 +210,26 @@ amendment, sparse acceptance requires ALL of:
 (c) full-set (36-query) nDCG@10 of that arm >= legacy-full
     (non-regression; deterministic jitter on this host is 0.000000,
     so any negative delta fails).
+
+**Turn-3 re-check correction (2026-12-18): clauses (a)–(c) as
+judged below were confounded and are withdrawn.** Clause (a)
+compared `full+sparse` (dense + ColBERT MaxSim + priors + BM25)
+against `dense-only` (dense alone): the +0.1059 margin credits
+MaxSim's +0.0997 (full alone is 0.9938 over dense-only 0.8941) to
+sparse. The attribution-clean judgments are the two arms that
+hold everything else constant, both now in `exact_defs`
+(`crates/brain-evals/src/main.rs`): `full+sparse` vs `full`
+(MaxSim held constant isolates the sparse leg over its own base
+blend) and the newly added `dense+sparse`
+(`BlendConfig::dense_sparse()`, dense+sparse with MaxSim/priors
+at zero) vs `dense-only` (the §4 M5 three-arm specification,
+which the earlier `exact_defs` omitted). What the already-run
+numbers actually prove is therefore only the first of these:
+sparse adds +0.00625 R@10 over `full` on the legacy partition
+(0.99375 → 1.0000, a single document on q047) and +0.0000 on
+`breadcrumb-scoped` (full already 1.0000) — 16× below the +10pt
+floor. That is the sparse-attributable margin; no `MET` claim
+survives it.
 No default flip unless all three pass. The pre-existing table
 mismatch noted by the reviewer (0.8167/0.8148 in the 2026-12-12 table
 vs 0.8118/0.8089 in the later tie-breaker table) is an unexplained
@@ -209,17 +238,21 @@ reproduced exactly); both tables stand as run history and this run's
 JSON supersedes them for the arms it reports.
 
 **Gemini gate (this code stage):** review
-`gemini-20261217-194710-b909`, verdict `ready_with_nits` after fixes
-(high: exact-fixture grading corrected — q042 swapped to
+`gemini-20261217-194710-b909`. Turn 2 (`ready_with_nits` after
+fixes) audited the 10-query fixture q037–q046 only (high then:
+exact-fixture grading corrected — q042 swapped to
 relearn=2/reground=1, q041 +synthesize=1, q044 +orchestrator=1,
 q040 +orchestrator=1/relearn=1, q045 replaced by
 `brain_status`->brains, each grep-verified; mediums: dedicated
 ExactArm + exact deltas, `--candle-exact` guard so M4-only runs
-cannot leak sparse results, fixtures/empty guards; lows
-dispositioned in the review reply). Remaining low nits: evidence
-amendments landing in this run (addressed by this file and the M4
-amendment), and `--candle-exact` being inert without
-`--candle-ab`/candle-perf (accepted; both are candle-only modes).
+cannot leak sparse results, fixtures/empty guards). Turn 3 then
+audited the expanded 16-query fixture and returned
+`needs_changes` with the three highs corrected in this file:
+confounded `MET`, gate attribution (above), and q052 grading.
+`--candle-exact` is no longer inert: turn 3 fixed the flag guard
+in `main.rs` (standalone `--candle-exact` without `--candle-ab`
+exits 2), so the earlier "inert" note in this file and in
+M4-EVIDENCE.md is superseded.
 
 ## Sparse judgement on the non-ceiling fixture (2026-12-17, this run — after the re-registration above)
 
@@ -239,17 +272,48 @@ brain-evals --features candle-perf -- --fixtures --candle-ab
 36-query full-set for clause (c): legacy-full nDCG@10 0.7984;
 legacy-full+sparse 0.8118 (+0.0134); tiebreak 0.8067 (+0.0083).
 
-**Judgement against the re-registered threshold (written above
-before these sparse arms ran): MET for both sparse arms** —
-(a) 1.0000 >= 0.8941 + 0.10 = 0.9941; (b) 1.0000 >= full 0.9938;
-(c) 0.8118 / 0.8067 >= 0.7984. Attribution caveat, recorded not
-hidden: most of the (a) margin is ColBERT MaxSim (full alone is
-0.9938); the sparse leg's own margin over its base blend is
-+0.0062 R@10 on this fixture, and on the 36-query set sparse still
-regresses q001/q006 at the 0.18 weight (tiebreak arm recovers q001
-to +0.0000 vs legacy-full on the scoped partition). **No default
-flip is made in this worktree**: flipping `BRAIND_SPARSE` is a
-separate, clearly-marked change for the parent/owner to take with
-this attribution in view; the leg remains opt-in in the code as
-delivered. (Scoped-partition exact arms also all reach R@10
-1.0000 under sparse; scoped dense-only is worse, 0.8437.)
+**Judgement, corrected at the turn-3 re-check (2026-12-18):
+NOT met; the `MET` / "NOT loosened" claim above is withdrawn.**
+The attribution-clean sparse margin — `full+sparse` vs `full`
+with MaxSim held constant — is +0.00625 R@10 on the legacy
+partition (one document, q047) and +0.0000 on
+`breadcrumb-scoped`, i.e. the sparse leg does not clear, or come
+near, the +10pt floor against the baseline that isolates it;
+clause (a)'s 0.1059 was MaxSim's margin, not sparse's. The
+remaining §4 M5 acceptance clauses are also unmet on this
+evidence: the hash-embedder full set regressed −0.0013 nDCG
+(above, hash table) against the non-regression clause, and no
+§3.4.5 independent re-run of the (corrected) 16-query run exists
+yet — the Gemini gate is the review of this correction, not a
+re-run of the corrected fixture. What the numbers prove, stated
+plainly: on this fixture ColBERT MaxSim, not BM25 sparse, is what
+lifts exact-term recall over dense-only; sparse's isolated
+contribution is a single-document rescue on q047. **No default
+flip**: `BRAIND_SPARSE` remains opt-in/default-off. On the
+36-query set sparse still regresses q001/q006 at the 0.18 weight;
+the tiebreak arm recovers q001 to +0.0000 vs legacy-full on the
+legacy partition and +0.0155 on the breadcrumb-scoped partition
+(the earlier "+0.0000 on the scoped partition" label was wrong:
++0.0000 is the legacy arm).
+
+**q052 correction (turn-3 high, grep-verified like q040–q045):**
+q052 (`dev/junior_dev`) graded `junior_dev=2` on a frontmatter-only
+hit (`personas/dev/junior_dev.md:3`, discarded by
+`corpus::parse_frontmatter`) and omitted `dev`, which contains
+`dev/junior_dev` literally in its body (`skills/dev.md:23`).
+Corrected grading grades every substantive body mention and no
+frontmatter-only doc — `dev=1` added, `junior_dev` removed
+(architect/orchestrator/agentic already grade 1 and are literal
+body hits) — matching the body-only rule q047 applied to
+frontmatter-only hits. All q040–q052 grades were re-verified by
+grep against the frozen corpus bodies: q047–q051 match every
+literal body hit; q052 is the only correction. Corrected fixture
+SHA-256: `a0d8636a4e7e6fc662327dd49e01123b988391dec8ca6394849d511fe52613da`.
+A re-run on the corrected fixture with the new `dense+sparse`
+arm was attempted 2026-12-18 (debug candle build, 30 min, no
+completion; terminated) — its numbers are therefore **pending**,
+not recorded, and no acceptance claim rests on them. The NOT-met
+judgement above rests on the already-run attribution-clean
+margin (`full+sparse` vs `full`, MaxSim held constant), which
+the corrected q052 (one query of 16, all grade-1 after the fix)
+cannot raise to the +10pt floor.

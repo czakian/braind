@@ -144,22 +144,51 @@ async fn publish_descriptor(
     }
 }
 
-/// Fit `head + prose + tail` inside the data-standards cap with ONE cut:
-/// the prose gets whatever room the fixed text leaves (`est_tokens` is
-/// chars / 4, rounded up, so the cap is `BODY_CAP_TOKENS * 4` chars).
-/// `None` when the fixed text alone does not fit — the caller shortens it.
+/// Fit `head + prose + tail` inside the data-standards cap, priced
+/// with the corrected accounting `standards::check` enforces (M1:
+/// the old `BODY_CAP_TOKENS * 4` char room let CJK/JSON-priced bodies
+/// past the cap). The prose is cut once to the legacy char room, then
+/// trimmed by counted excess until the whole body fits; the counted
+/// trim is monotone, so it terminates. `None` when the fixed text
+/// alone does not fit — the caller shortens it.
 fn within_cap(head: &str, prose: &str, tail: &str) -> Option<String> {
+    use brain_core::chunk::TokenCounter;
     let fixed = head.chars().count() + tail.chars().count();
     let room = (BODY_CAP_TOKENS * 4).checked_sub(fixed)?;
     let prose = prose.trim();
-    let prose = if prose.chars().count() <= room {
-        prose.to_string()
-    } else if room == 0 {
-        String::new()
-    } else {
-        format!("{}…", prose.chars().take(room - 1).collect::<String>())
+    let initial = prose.chars().count().min(room);
+    let build = |take: usize| -> String {
+        let cut: String = if take == 0 || take >= prose.chars().count() {
+            prose.chars().take(take).collect()
+        } else {
+            format!(
+                "{}…",
+                prose
+                    .chars()
+                    .take(take.saturating_sub(1))
+                    .collect::<String>()
+            )
+        };
+        format!("{head}{cut}{tail}")
     };
-    Some(format!("{head}{prose}{tail}"))
+    let fits = |take: usize| TokenCounter::count_accounted(&build(take)) <= BODY_CAP_TOKENS;
+    if !fits(0) {
+        return None;
+    }
+    // Counted pricing is monotone in the cut length (whole-string
+    // feature markers can make a single step jump far past the cap,
+    // so step-subtraction overshoots; binary search finds the
+    // largest fitting cut instead).
+    let (mut lo, mut hi) = (0usize, initial);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some(build(lo))
 }
 
 /// The descriptor of a brain's ledger, generated with its first item.
@@ -278,11 +307,35 @@ mod tests {
         let long = "x".repeat(cap * 3);
         let cut = within_cap("head ", &long, " tail").unwrap();
         assert!(est_tokens(&cut) <= BODY_CAP_TOKENS, "{}", est_tokens(&cut));
+        assert!(
+            brain_core::chunk::TokenCounter::count_accounted(&cut) <= BODY_CAP_TOKENS,
+            "{}",
+            brain_core::chunk::TokenCounter::count_accounted(&cut)
+        );
         assert!(cut.contains('…'));
+        // CJK prose prices ~0.71 counted tokens/char: the char room
+        // alone would pass it, the counted cap must still hold.
+        let cjk = "向".repeat(cap);
+        let cut = within_cap("head ", &cjk, " tail").unwrap();
+        assert!(
+            brain_core::chunk::TokenCounter::count_accounted(&cut) <= BODY_CAP_TOKENS,
+            "{}",
+            brain_core::chunk::TokenCounter::count_accounted(&cut)
+        );
         // Fixed text past the cap is the caller's to shorten — never a
         // loop that cannot make progress.
         assert!(within_cap(&"h".repeat(cap), "p", "t").is_none());
-        let exact = within_cap(&"h".repeat(cap - 1), "prose", "t").unwrap();
-        assert_eq!(exact.chars().count(), cap);
+        // Fixed text at the char ceiling but over the counted cap also
+        // refuses (no prose room can rescue it) — corrected mode only;
+        // legacy est pricing fits it exactly (cf. standards.rs legacy
+        // branch), so dual-mode gates must branch here.
+        if brain_core::chunk::AccountingMode::from_env()
+            == brain_core::chunk::AccountingMode::LegacyEst
+        {
+            let exact = within_cap(&"h".repeat(cap - 1), "prose", "t").unwrap();
+            assert_eq!(exact.chars().count(), cap);
+        } else {
+            assert!(within_cap(&"h".repeat(cap - 1), "prose", "t").is_none());
+        }
     }
 }

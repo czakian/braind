@@ -267,7 +267,7 @@ impl OutboundQueue {
 /// after its Resync instead of suppressing it by bare id.
 #[derive(Debug, Default)]
 pub struct SeenDeliveries {
-    seen: HashSet<(String, Option<String>)>,
+    seen: HashSet<crate::bus::DeliveryKey>,
 }
 
 impl SeenDeliveries {
@@ -275,14 +275,13 @@ impl SeenDeliveries {
         SeenDeliveries::default()
     }
 
-    /// `true` the first time this exact delivery (id +
-    /// incarnation) is offered; `false` for a repeat offer of
-    /// the same delivery.
+    /// `true` the first time this exact logical delivery
+    /// (settlement target, incarnation, id, generation) is offered;
+    /// `false` for a repeat offer of the same delivery. A broadcast
+    /// copy, a group copy, and a new generation of the group copy
+    /// are each first-seen (A9).
     pub fn first_seen(&mut self, delivered: &DeliveredBusEvent) -> bool {
-        self.seen.insert((
-            delivered.event.event_id.clone(),
-            delivered.incarnation.clone(),
-        ))
+        self.seen.insert(delivered.event.dedupe_key())
     }
 }
 
@@ -310,6 +309,10 @@ fn validate_prefixes(prefixes: &[String]) -> Result<(), Status> {
         NameSpec::parse(p)
             .map_err(|e| Status::invalid_argument(format!("invalid subscription {p:?}: {e}")))?;
     }
+    // Whole-list group validation: conflicting duplicate group
+    // names across separate entries are caught here, not per entry.
+    crate::bus::parse_group_specs(prefixes)
+        .map_err(|e| Status::invalid_argument(format!("invalid subscriptions: {e}")))?;
     Ok(())
 }
 
@@ -366,6 +369,10 @@ pub async fn serve_session(
         ));
     }
     validate_prefixes(&register.subscriptions)?;
+    // Group scope conflicts refuse BEFORE the registration commit,
+    // like every other subscribe surface (refusal-at-subscribe).
+    app.precheck_subscriptions(&register.subscriptions)
+        .map_err(|e| Status::invalid_argument(format!("invalid subscriptions: {e}")))?;
     let session_id = register.session_id.clone();
 
     // Sampled BEFORE the registration commit: after it the id is
@@ -395,17 +402,31 @@ pub async fn serve_session(
     // subscriptions MERGE into the durable set (an expired/ended
     // rebuild starts from the R2 seed, so stored subs survive;
     // removals ride Unsubscribe, never an empty Register list).
+    // Joined supervised child shim: preserve supervisor's labels
+    // and wake fields when the session is already live.
+    let preserve_supervisor =
+        register.joined_supervised && restore == crate::state::RestoreStatus::Live;
+    // Joined: no registration input at all — the registry
+    // transaction would overwrite the agents row and release the
+    // supervisor's role binding.
+    let register_input = if preserve_supervisor {
+        None
+    } else {
+        Some(&input)
+    };
     let committed = app
-        .update_session_validated_with_registration(&session_id, &[], Some(&input), move |s| {
-            s.harness = labels.harness.clone();
-            s.model = labels.model.clone();
-            s.harness_session = labels.harness_session.clone();
-            s.cwd = labels.cwd.clone();
-            s.persona = labels.persona.clone();
-            s.role = labels.role.clone();
-            s.wake_capable = wake_capable;
-            s.wake_adapter = wake_adapter.clone();
-            s.parent_agent_id = labels.parent_agent_id.clone();
+        .update_session_validated_with_registration(&session_id, &[], register_input, move |s| {
+            if !preserve_supervisor {
+                s.harness = labels.harness.clone();
+                s.model = labels.model.clone();
+                s.harness_session = labels.harness_session.clone();
+                s.cwd = labels.cwd.clone();
+                s.persona = labels.persona.clone();
+                // Role decided by the registry claim in this transaction.
+                s.wake_capable = wake_capable;
+                s.wake_adapter = wake_adapter.clone();
+                s.parent_agent_id = labels.parent_agent_id.clone();
+            }
             for sub in &frame_subs {
                 if !s.subscriptions.contains(sub) {
                     s.subscriptions.push(sub.clone());
@@ -446,6 +467,7 @@ pub async fn serve_session(
         committed.subscriptions,
         subscribe_cursor,
         capacity,
+        register.joined_supervised,
     ));
     Ok(ReceiverStream::new(rx))
 }
@@ -469,6 +491,7 @@ async fn pump(
     mut subs: Vec<String>,
     mut subscribe_cursor: Option<OpaqueCursor>,
     capacity: usize,
+    joined_supervised: bool,
 ) {
     let mut queue = OutboundQueue::new(capacity);
     queue.push_frame(registered);
@@ -545,6 +568,14 @@ async fn pump(
             if let Some(Finish::Failed(status)) = finish.take() {
                 let _ = tx.send(Err(status)).await;
             }
+            // Stream exit: not wake-capable until a re-Register,
+            // and this member leaves every group until reconnect.
+            // A joined child's stream owns neither: its exit must
+            // not strip the supervisor's wake or membership.
+            if !joined_supervised {
+                let _ = app.update_session(&session_id, |s| s.wake_capable = false);
+                app.disconnect_group_member(&session_id);
+            }
             break;
         }
 
@@ -614,7 +645,13 @@ async fn pump(
                     }
                     // The client is gone; durable state persists
                     // and unacked events replay on next Register.
-                    Err(_) => break,
+                    Err(_) => {
+                        if !joined_supervised {
+                            let _ = app.update_session(&session_id, |s| s.wake_capable = false);
+                            app.disconnect_group_member(&session_id);
+                        }
+                        break;
+                    }
                 }
             }
             msg = inbound.next(), if inbound_open => {
@@ -801,6 +838,12 @@ async fn handle_client_frame(
         // full-row clone preserves scope and cursor verbatim).
         client_frame::Frame::Heartbeat(_) => {
             app.touch_session_at(session_id, chrono::Utc::now());
+            // A4: a fenced holder's heartbeat refuses loudly in-stream.
+            if app.role_fenced(session_id) {
+                *finish = Some(Finish::Failed(Status::failed_precondition(format!(
+                    "role fenced for session {session_id}: heartbeat refused"
+                ))));
+            }
         }
         // N3: adapter outcome — observability only, NEVER ack evidence.
         client_frame::Frame::WakeOutcome(w) => {
@@ -877,8 +920,27 @@ async fn set_subs(
     if next == *subs {
         return;
     }
+    // Refusal-at-subscribe: group scope conflicts refuse BEFORE the
+    // durable subscription set is committed.
+    if let Err(e) = app.precheck_subscriptions(&next) {
+        *finish = Some(Finish::Failed(Status::invalid_argument(e.to_string())));
+        return;
+    }
     match app.set_subscriptions(session_id, next) {
         Ok(committed) => {
+            let keep: Vec<String> = crate::bus::parse_group_specs(&committed.subscriptions)
+                .map(|specs| {
+                    specs
+                        .iter()
+                        .filter_map(|s| match &s.mode {
+                            brain_store::DeliveryMode::Group(n) => Some(n.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            app.leave_unsubscribed_groups(session_id, &keep);
+            let _ = app.ensure_group_membership_at_tail(session_id).await;
             *subs = committed.subscriptions;
             *source_rx = None;
             *need_subscribe = true;
@@ -929,6 +991,26 @@ mod tests {
             "replacement incarnation is a new delivery"
         );
         assert!(!seen.first_seen(&delivered("x", Some("new"))));
+    }
+
+    // A9: broadcast vs group copies of one event, and generation 2
+    // of the group copy after reassignment, are distinct deliveries
+    // on one open stream — none may suppress another.
+    #[test]
+    fn seen_keys_on_target_and_generation() {
+        let mut seen = SeenDeliveries::new();
+        let mut broadcast = delivered("x", Some("inc"));
+        broadcast.event.settlement_target = Some("broadcast:alice".into());
+        let mut group1 = delivered("x", Some("inc"));
+        group1.event.settlement_target = Some("group:workers".into());
+        group1.event.generation = Some(1);
+        let mut group2 = group1.clone();
+        group2.event.generation = Some(2);
+        assert!(seen.first_seen(&broadcast));
+        assert!(seen.first_seen(&group1), "group copy is its own delivery");
+        assert!(seen.first_seen(&group2), "new generation redelivers");
+        assert!(!seen.first_seen(&group2));
+        assert!(!seen.first_seen(&broadcast));
     }
 
     // 2f7b turn-2 F2: the token queued with a frame pops with

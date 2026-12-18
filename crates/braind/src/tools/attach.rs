@@ -196,6 +196,13 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
             "nothing to attach: name brains (or prefixes like plan/), or pass auto with a cwd that has a .braind/brain.toml marker",
         ));
     }
+    // Refusal-at-subscribe for attach-carried subscriptions:
+    // validate before any brain is opened/created or scope commits.
+    if let Some(subs) = a.agent.as_ref().and_then(|l| l.subscriptions.as_ref()) {
+        state
+            .precheck_subscriptions(subs)
+            .map_err(|e| refuse(e.to_string()))?;
+    }
     let override_days = a.window.map(|w| if w == 0 { None } else { Some(w) });
     let write_target_refusal =
         |w: &BrainName| refuse(format!("write target {w} is not attached to this session"));
@@ -374,7 +381,10 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
                     s.harness_session = labels.harness_session.clone();
                     s.cwd = labels.cwd.clone();
                     s.persona = labels.persona.clone();
-                    s.role = labels.role.clone();
+                    // Role is NOT stamped here: the registry claim in
+                    // the same transaction decides it (omitting role
+                    // releases the binding); update_session_inner
+                    // mirrors the committed binding onto the session.
                     s.parent_agent_id = labels.parent_agent_id.clone();
                     if let Some(subs) = &labels.subscriptions {
                         s.subscriptions = subs.clone();
@@ -424,6 +434,26 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
         }
         Err(e) => return Err(e.into()),
     };
+    // Join groups the committed subscriptions name (ephemeral at the
+    // live tail) and leave groups they no longer name — including
+    // when the new set names no groups at all.
+    {
+        let keep: Vec<String> = crate::bus::parse_group_specs(&session.subscriptions)
+            .map(|specs| {
+                specs
+                    .iter()
+                    .filter_map(|s| match &s.mode {
+                        brain_store::DeliveryMode::Group(n) => Some(n.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !keep.is_empty() {
+            let _ = state.ensure_group_membership_at_tail(session_id).await;
+        }
+        state.leave_unsubscribed_groups(session_id, &keep);
+    }
 
     // The agent echo appears ONLY when this call carried the intake:
     // a legacy no-agent attach returns exactly {attached, write}.
@@ -480,6 +510,14 @@ fn restored_label(restored: crate::state::RestoreStatus) -> &'static str {
 /// presence, and the session's durable scope.
 fn roster_json(entry: &crate::state::RosterEntry) -> Value {
     let a = &entry.agent;
+    let now = chrono::Utc::now();
+    // Prefer a live binding for the singular fields; expired rows
+    // never shadow a live role.
+    let primary = entry
+        .roles
+        .iter()
+        .find(|r| r.is_live(now))
+        .or_else(|| entry.roles.first());
     json!({
         "agent_id": a.agent_id,
         "session_id": a.session_id,
@@ -493,11 +531,11 @@ fn roster_json(entry: &crate::state::RosterEntry) -> Value {
         "last_heartbeat_at": a.last_heartbeat_at.to_rfc3339(),
         "ended_at": a.ended_at.map(|t| t.to_rfc3339()),
         "present": entry.present,
-        "role": entry.roles.first().map(|r| r.role.clone()),
-        "roles": entry.roles.iter().map(|r| json!({"role": r.role, "claim_generation": r.claim_generation, "lease_until": r.lease_until.to_rfc3339(), "live": r.is_live(chrono::Utc::now())})).collect::<Vec<_>>(),
-        "role_present": entry.roles.first().map(|r| entry.present && r.is_live(chrono::Utc::now())),
-        "role_generation": entry.roles.first().map(|r| r.claim_generation),
-        "role_lease_until": entry.roles.first().map(|r| r.lease_until.to_rfc3339()),
+        "role": primary.map(|r| r.role.clone()),
+        "roles": entry.roles.iter().map(|r| json!({"role": r.role, "claim_generation": r.claim_generation, "lease_until": r.lease_until.to_rfc3339(), "live": entry.present && r.is_live(now)})).collect::<Vec<_>>(),
+        "role_present": primary.map(|r| entry.present && r.is_live(now)),
+        "role_generation": primary.map(|r| r.claim_generation),
+        "role_lease_until": primary.map(|r| r.lease_until.to_rfc3339()),
         "wake_capable": entry.wake_capable,
         "wake_adapter": entry.wake_adapter,
         "wake_last_outcome": entry.wake_last_outcome,

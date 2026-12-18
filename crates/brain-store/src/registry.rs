@@ -69,6 +69,8 @@ CREATE TABLE session_state (
   write_target      TEXT,
   subscriptions_json TEXT NOT NULL DEFAULT '[]',
   cursor_blob       BLOB,
+  role              TEXT,
+  role_generation   INTEGER,
   updated_at        TEXT NOT NULL
 );
 
@@ -252,6 +254,11 @@ pub struct RestoredSession {
     pub session_id: String,
     pub agent: Option<AgentRow>,
     pub state: Option<SessionState>,
+    /// Persisted fencing witness: the (role, claim_generation) this
+    /// session last committed under, kept even after the binding
+    /// expires or is taken over, so a rebuilt session still fences.
+    pub role: Option<String>,
+    pub role_generation: Option<u64>,
 }
 
 /// What one register (or register-and-commit) transaction actually
@@ -441,6 +448,51 @@ fn group_settled_column_missing(conn: &Connection) -> Result<bool> {
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(!cols.iter().any(|c| c == "last_settled_json"))
+}
+
+/// Within-v4 compat: add session_state role witness columns when a
+/// v4 file predates them. No version bump; NULL = no witness.
+fn session_role_columns_missing(conn: &Connection) -> Result<bool> {
+    // Plain autocommit read: never takes a write lock (mirrors the
+    // group_state settled-column compat check).
+    let has_table: bool = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='session_state'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? > 0;
+    if !has_table {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare("PRAGMA table_info(session_state)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(!cols.iter().any(|c| c == "role") || !cols.iter().any(|c| c == "role_generation"))
+}
+
+fn ensure_session_role_columns(conn: &mut Connection) -> Result<()> {
+    if !session_role_columns_missing(conn)? {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Re-check inside the write lock: a concurrent opener may have
+    // added the columns first (duplicate-column errors otherwise).
+    let mut stmt = tx.prepare("PRAGMA table_info(session_state)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if !cols.iter().any(|c| c == "role") {
+        tx.execute("ALTER TABLE session_state ADD COLUMN role TEXT", [])?;
+    }
+    if !cols.iter().any(|c| c == "role_generation") {
+        tx.execute(
+            "ALTER TABLE session_state ADD COLUMN role_generation INTEGER",
+            [],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn ensure_group_settled_column(conn: &mut Connection) -> Result<()> {
@@ -718,6 +770,15 @@ fn state_by_session(conn: &Connection, session_id: &str) -> Result<Option<Sessio
 /// labels and heartbeat, and clears `ended_at`. Appends the `register`
 /// presence event in the caller's transaction.
 fn register_on(conn: &Connection, input: &RegisterAgent, at: &str) -> Result<Registration> {
+    register_on_with_lease(conn, input, at, ROLE_DEFAULT_LEASE)
+}
+
+fn register_on_with_lease(
+    conn: &Connection,
+    input: &RegisterAgent,
+    at: &str,
+    lease: Duration,
+) -> Result<Registration> {
     let candidate = ulid::Ulid::new().to_string();
     let (agent_id, heartbeat) = conn.query_row(
         "INSERT INTO agents (agent_id, session_id, harness, model, harness_session, cwd, \
@@ -758,7 +819,7 @@ fn register_on(conn: &Connection, input: &RegisterAgent, at: &str) -> Result<Reg
             &input.session_id,
             input.harness.as_deref(),
             parse_ts(at)?,
-            ROLE_DEFAULT_LEASE,
+            lease,
             input.force_role,
         )?),
         _ => None,
@@ -815,6 +876,12 @@ fn claim_role_on(
     force: bool,
 ) -> Result<RoleBinding> {
     check_role(role)?;
+    // One live role per agent: claiming a new role releases any
+    // other live binding this agent holds (no orphaned locks).
+    conn.execute(
+        "UPDATE role_bindings SET lease_until=?1 WHERE agent_id=?2 AND role!=?3 AND lease_until>?1",
+        params![fmt_ts(now), agent_id, role],
+    )?;
     let lease_until = now + to_chrono(lease);
     match role_by_name(conn, role)? {
         None => {
@@ -852,6 +919,22 @@ fn check_role_on(
     now: DateTime<Utc>,
 ) -> Result<RoleBinding> {
     let b = role_by_name(conn, role)?;
+    // An ended agent holds no live role, however fresh the lease looks.
+    let ended: Option<Option<String>> = conn
+        .query_row(
+            "SELECT ended_at FROM agents WHERE agent_id=?1",
+            params![agent_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if matches!(ended, Some(Some(_))) {
+        return Err(StoreError::RoleFenced {
+            role: role.into(),
+            expected: b.as_ref().map(|x| x.claim_generation),
+            holder: b.as_ref().map(|x| x.agent_id.clone()),
+            found: Some(generation),
+        });
+    }
     match &b {
         Some(b) if b.agent_id == agent_id && b.claim_generation == generation && b.is_live(now) => {
             Ok(b.clone())
@@ -863,6 +946,40 @@ fn check_role_on(
             found: Some(generation),
         }),
     }
+}
+
+fn role_state_on(conn: &Connection, role: &str) -> Result<Option<RoleState>> {
+    let row = conn
+        .query_row(
+            "SELECT subscriptions_json,cursor_blob,updated_at FROM role_state WHERE role=?1",
+            params![role],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<Vec<u8>>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    match row {
+        None => Ok(None),
+        Some((subs, blob, at)) => Ok(Some(RoleState {
+            role: role.into(),
+            subscriptions: serde_json::from_str(&subs)
+                .map_err(|e| StoreError::InvalidDocument(format!("role subscriptions: {e}")))?,
+            cursor_blob: blob,
+            updated_at: parse_ts(&at)?,
+        })),
+    }
+}
+
+fn upsert_role_state_on(conn: &Connection, state: &RoleState) -> Result<()> {
+    let subs = serde_json::to_string(&state.subscriptions)
+        .map_err(|e| StoreError::InvalidDocument(format!("role subscriptions: {e}")))?;
+    conn.execute("INSERT INTO role_state (role,subscriptions_json,cursor_blob,updated_at) VALUES (?1,?2,?3,?4) ON CONFLICT(role) DO UPDATE SET subscriptions_json=excluded.subscriptions_json, cursor_blob=excluded.cursor_blob, updated_at=MAX(updated_at,excluded.updated_at)",
+        params![state.role, subs, state.cursor_blob, fmt_ts(state.updated_at)])?;
+    Ok(())
 }
 
 fn upsert_state_on(conn: &Connection, state: &SessionState) -> Result<()> {
@@ -944,10 +1061,23 @@ fn restored(conn: &Connection, session_id: &str) -> Result<Option<RestoredSessio
     if agent.is_none() && state.is_none() {
         return Ok(None);
     }
+    let witness: Option<(Option<String>, Option<i64>)> = conn
+        .query_row(
+            "SELECT role, role_generation FROM session_state WHERE session_id=?1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (role, role_generation) = match witness {
+        Some((r, g)) => (r, g.map(|v| v as u64)),
+        None => (None, None),
+    };
     Ok(Some(RestoredSession {
         session_id: session_id.to_string(),
         agent,
         state,
+        role,
+        role_generation,
     }))
 }
 
@@ -958,6 +1088,7 @@ impl Registry {
         }
         let mut conn = Connection::open(path)?;
         ensure_registry(&mut conn, &path.display().to_string())?;
+        ensure_session_role_columns(&mut conn)?;
         Ok(Registry {
             conn: Mutex::new(conn),
         })
@@ -1034,6 +1165,107 @@ impl Registry {
         upsert_state_on(&tx, &state)?;
         tx.commit()?;
         Ok((registration, built))
+    }
+
+    /// Single-transaction registration + role claim + role_state
+    /// merge + session_state mirror (A4): existing role_state is
+    /// authoritative — its cursor always wins, its subscriptions
+    /// are unioned with the proposed set (never rolled back by a
+    /// re-claiming ex-holder or shim defaults). Omitting `role`
+    /// releases the agent's live bindings in the same transaction.
+    /// Returns the final committed session_state for the caller to
+    /// mirror into memory.
+    pub fn register_and_commit_session_with_role_state<T>(
+        &self,
+        input: &RegisterAgent,
+        lease: Duration,
+        build: impl FnOnce(Option<&RestoredSession>) -> Result<(SessionState, T)>,
+    ) -> Result<(Registration, T, SessionState)> {
+        check_session_id(&input.session_id)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prior = restored(&tx, &input.session_id)?;
+        let (mut state, built) = build(prior.as_ref())?;
+        check_session_id(&state.session_id)?;
+        if input.session_id != state.session_id {
+            return Err(StoreError::InvalidDocument(format!(
+                "registry register+commit session mismatch: agent {:?} vs state {:?}",
+                input.session_id, state.session_id
+            )));
+        }
+        let at = fmt_ts(state.updated_at);
+        let registration = register_on_with_lease(&tx, input, &at, lease)?;
+        if let Some(b) = &registration.role_binding {
+            let prior_subs: &[String] = prior
+                .as_ref()
+                .and_then(|p| p.state.as_ref())
+                .map(|s| s.subscriptions.as_slice())
+                .unwrap_or(&[]);
+            let prior_state_exists = prior.as_ref().is_some_and(|p| p.state.is_some());
+            let switched = prior
+                .as_ref()
+                .and_then(|p| p.role.as_deref())
+                .is_some_and(|r| r != b.role);
+            match role_state_on(&tx, &b.role)? {
+                Some(rs) => {
+                    state.cursor_blob = rs.cursor_blob.clone();
+                    // Replace only on a genuine explicit change by
+                    // an already-known session (changed versus the
+                    // durable prior set, already prechecked). A fresh
+                    // cross-parent session and a carried cached set
+                    // inherit role_state, so shim defaults and stale
+                    // holders cannot roll subscriptions back.
+                    let explicit =
+                        prior_state_exists && state.subscriptions.as_slice() != prior_subs;
+                    if !explicit {
+                        state.subscriptions = rs.subscriptions.clone();
+                    }
+                }
+                None => {
+                    // Brand-new role: carried state from a prior
+                    // role (or a switched session) must not leak in.
+                    if switched || state.subscriptions.as_slice() == prior_subs {
+                        state.subscriptions.clear();
+                    }
+                    if switched {
+                        state.cursor_blob = None;
+                    }
+                }
+            }
+            upsert_role_state_on(
+                &tx,
+                &RoleState {
+                    role: b.role.clone(),
+                    subscriptions: state.subscriptions.clone(),
+                    cursor_blob: state.cursor_blob.clone(),
+                    updated_at: state.updated_at,
+                },
+            )?;
+        } else if input.role.is_none() {
+            tx.execute(
+                "UPDATE role_bindings SET lease_until=?1 WHERE agent_id=?2 AND lease_until>?1",
+                params![at, registration.agent_id],
+            )?;
+        }
+        upsert_state_on(&tx, &state)?;
+        // Persist the fencing witness in the same transaction.
+        match &registration.role_binding {
+            Some(b) => {
+                tx.execute(
+                    "UPDATE session_state SET role=?1, role_generation=?2 WHERE session_id=?3",
+                    params![b.role, b.claim_generation as i64, state.session_id],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "UPDATE session_state SET role=NULL, role_generation=NULL WHERE session_id=?1",
+                    params![state.session_id],
+                )?;
+            }
+        }
+        let final_state = state.clone();
+        tx.commit()?;
+        Ok((registration, built, final_state))
     }
 
     /// Refresh `last_heartbeat_at` and append a `heartbeat` event.
@@ -1126,6 +1358,29 @@ impl Registry {
     /// the scope alone, exactly as the old heartbeat-then-upsert did
     /// when `heartbeat` returned `Ok(false)`.
     pub fn commit_session(&self, state: &SessionState, agent_id: Option<&str>) -> Result<()> {
+        self.commit_session_inner(state, agent_id, None, ROLE_DEFAULT_LEASE)
+    }
+
+    /// Fenced single-transaction commit (A4): heartbeat renewal,
+    /// session_state, and role_state land together; a superseded
+    /// generation refuses with RoleFenced and writes nothing.
+    pub fn commit_session_fenced(
+        &self,
+        state: &SessionState,
+        agent_id: Option<&str>,
+        role: Option<(&str, u64)>,
+        lease: Duration,
+    ) -> Result<()> {
+        self.commit_session_inner(state, agent_id, role, lease)
+    }
+
+    fn commit_session_inner(
+        &self,
+        state: &SessionState,
+        agent_id: Option<&str>,
+        role: Option<(&str, u64)>,
+        lease: Duration,
+    ) -> Result<()> {
         check_session_id(&state.session_id)?;
         let at = fmt_ts(state.updated_at);
         let mut conn = self.conn.lock().unwrap();
@@ -1135,6 +1390,9 @@ impl Registry {
                 return Err(StoreError::SessionEnded(state.session_id.clone()));
             }
             if agent_id == Some(agent.agent_id.as_str()) {
+                if let Some((r, gen)) = role {
+                    check_role_on(&tx, r, &agent.agent_id, gen, state.updated_at)?;
+                }
                 tx.execute(
                     "UPDATE agents SET last_heartbeat_at = MAX(last_heartbeat_at, ?1) \
                      WHERE agent_id = ?2 AND ended_at IS NULL",
@@ -1144,15 +1402,44 @@ impl Registry {
                     "INSERT INTO presence_events (agent_id, at, kind) VALUES (?1, ?2, 'heartbeat')",
                     params![agent.agent_id, at],
                 )?;
-                // N2 heartbeat renewal: extend any live role held by this agent.
-                let role_until = fmt_ts(parse_ts(&at)? + to_chrono(ROLE_DEFAULT_LEASE));
-                tx.execute(
-                    "UPDATE role_bindings SET lease_until=MAX(lease_until, ?1) WHERE agent_id=?2 AND lease_until>?3",
-                    params![role_until, agent.agent_id, at],
-                )?;
+                let role_until = fmt_ts(parse_ts(&at)? + to_chrono(lease));
+                match role {
+                    Some((r, _)) => {
+                        tx.execute(
+                            "UPDATE role_bindings SET lease_until=MAX(lease_until, ?1) WHERE role=?2",
+                            params![role_until, r],
+                        )?;
+                    }
+                    None => {
+                        tx.execute(
+                            "UPDATE role_bindings SET lease_until=MAX(lease_until, ?1) WHERE agent_id=?2 AND lease_until>?3",
+                            params![role_until, agent.agent_id, at],
+                        )?;
+                    }
+                }
+            }
+        } else if let Some((r, gen)) = role {
+            // No agents row (legacy/test sessions): still fence on the binding itself.
+            if let Some(aid) = agent_id {
+                check_role_on(&tx, r, aid, gen, state.updated_at)?;
             }
         }
         upsert_state_on(&tx, state)?;
+        if let (Some((r, gen)), Some(_)) = (role, agent_id) {
+            tx.execute(
+                "UPDATE session_state SET role=?1, role_generation=?2 WHERE session_id=?3",
+                params![r, gen as i64, state.session_id],
+            )?;
+            upsert_role_state_on(
+                &tx,
+                &RoleState {
+                    role: r.to_string(),
+                    subscriptions: state.subscriptions.clone(),
+                    cursor_blob: state.cursor_blob.clone(),
+                    updated_at: state.updated_at,
+                },
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1365,7 +1652,28 @@ impl Registry {
             params![fmt_ts(until), role],
         )?;
         // Also refresh agent heartbeat so presence follows role holder.
-        tx.execute("UPDATE agents SET last_heartbeat_at=MAX(last_heartbeat_at,?1) WHERE agent_id=?2 AND ended_at IS NULL", params![fmt_ts(now), agent_id])?;
+        let changed = tx.execute("UPDATE agents SET last_heartbeat_at=MAX(last_heartbeat_at,?1) WHERE agent_id=?2 AND ended_at IS NULL", params![fmt_ts(now), agent_id])?;
+        let agent_exists: bool = tx
+            .query_row(
+                "SELECT COUNT(*) FROM agents WHERE agent_id=?1",
+                params![agent_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)?;
+        if agent_exists && changed == 0 {
+            return Err(StoreError::RoleFenced {
+                role: role.into(),
+                expected: Some(generation),
+                holder: Some(agent_id.into()),
+                found: Some(generation),
+            });
+        }
+        if changed > 0 {
+            tx.execute(
+                "INSERT INTO presence_events (agent_id, at, kind) VALUES (?1, ?2, 'heartbeat')",
+                params![agent_id, fmt_ts(now)],
+            )?;
+        }
         let out = role_by_name(&tx, role)?
             .ok_or_else(|| StoreError::InvalidDocument("role binding vanished".into()))?;
         tx.commit()?;
@@ -1420,6 +1728,24 @@ impl Registry {
             .query_row(
                 &format!("SELECT {ROLE_COLS} FROM role_bindings WHERE agent_id=?1 ORDER BY role"),
                 params![agent_id],
+                row_to_role,
+            )
+            .optional()?)
+    }
+    /// Live-only role for an agent at `now`: an expired row never
+    /// shadows a live one (restart rehydration, rebuild seeds).
+    pub fn role_for_agent_live(
+        &self,
+        agent_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<RoleBinding>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                &format!(
+                    "SELECT {ROLE_COLS} FROM role_bindings WHERE agent_id=?1 AND lease_until>?2 ORDER BY role"
+                ),
+                params![agent_id, fmt_ts(now)],
                 row_to_role,
             )
             .optional()?)
@@ -1541,7 +1867,10 @@ impl Registry {
         if !matches {
             return Ok(false);
         }
-        tx.execute("INSERT INTO group_state (name,scope_json,checkpoint_blob,next_generation,last_settled_json,updated_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(name) DO UPDATE SET scope_json=excluded.scope_json, checkpoint_blob=excluded.checkpoint_blob, next_generation=excluded.next_generation, last_settled_json=excluded.last_settled_json, updated_at=excluded.updated_at", params![name,scope_json,new_blob,next_generation as i64,last_settled_json,fmt_ts(now)])?;
+        // Scope is immutable once created (A2): the DO UPDATE keeps
+        // the stored scope_json, advancing only checkpoint/generation/
+        // last_settled in this same transaction.
+        tx.execute("INSERT INTO group_state (name,scope_json,checkpoint_blob,next_generation,last_settled_json,updated_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(name) DO UPDATE SET checkpoint_blob=excluded.checkpoint_blob, next_generation=excluded.next_generation, last_settled_json=excluded.last_settled_json, updated_at=excluded.updated_at", params![name,scope_json,new_blob,next_generation as i64,last_settled_json,fmt_ts(now)])?;
         tx.commit()?;
         Ok(true)
     }
@@ -3037,6 +3366,217 @@ CREATE INDEX idx_presence_agent ON presence_events(agent_id, id);
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, REGISTRY_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn n2_same_holder_expired_reclaim_bumps_generation() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let a = reg.register(&labels("s1"), t(0)).unwrap();
+        reg.claim_role("r", &a, "s1", None, t(0), Duration::from_secs(60), false)
+            .unwrap();
+        let b = reg
+            .claim_role("r", &a, "s1", None, t(2), Duration::from_secs(3600), false)
+            .unwrap();
+        assert_eq!(b.claim_generation, 2);
+    }
+
+    #[test]
+    fn n2_commit_session_fenced_refuses_superseded_and_writes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let a = reg.register(&labels("s1"), t(0)).unwrap();
+        let b = reg.register(&labels("s2"), t(0)).unwrap();
+        reg.claim_role("r", &a, "s1", None, t(0), Duration::from_secs(3600), false)
+            .unwrap();
+        reg.claim_role("r", &b, "s2", None, t(0), Duration::from_secs(7200), true)
+            .unwrap();
+        let st = blank_state("s1", t(0));
+        assert!(matches!(
+            reg.commit_session_fenced(&st, Some(&a), Some(("r", 1)), Duration::from_secs(3600)),
+            Err(StoreError::RoleFenced { .. })
+        ));
+        assert!(reg.restore("s1").unwrap().and_then(|r| r.state).is_none());
+        // Released binding is not resurrected by a later commit.
+        assert!(reg.release_role("r", &b, 2, t(1)).unwrap());
+        reg.commit_session(&blank_state("s2", t(2)), Some(&b))
+            .unwrap();
+        assert!(!reg.role_binding("r").unwrap().unwrap().is_live(t(2)));
+    }
+
+    #[test]
+    fn n2_end_frees_role_and_switch_releases_prior() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let a = reg.register(&labels("s1"), t(0)).unwrap();
+        reg.claim_role("r1", &a, "s1", None, t(0), Duration::from_secs(3600), false)
+            .unwrap();
+        reg.claim_role("r2", &a, "s1", None, t(0), Duration::from_secs(3600), false)
+            .unwrap();
+        assert!(!reg.role_binding("r1").unwrap().unwrap().is_live(t(0)));
+        assert!(reg.end(&a, t(0)).unwrap());
+        assert!(!reg.role_binding("r2").unwrap().unwrap().is_live(t(0)));
+        assert!(reg.role_for_agent_live(&a, t(0)).unwrap().is_none());
+    }
+
+    #[test]
+    fn n2_role_for_agent_live_skips_expired_shadow() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let a = reg.register(&labels("s1"), t(0)).unwrap();
+        reg.claim_role(
+            "alpha",
+            &a,
+            "s1",
+            None,
+            t(0),
+            Duration::from_secs(60),
+            false,
+        )
+        .unwrap();
+        // Claim a second role after switching (alpha released in-tx).
+        reg.claim_role(
+            "dev/reviewer",
+            &a,
+            "s1",
+            None,
+            t(0),
+            Duration::from_secs(3600),
+            false,
+        )
+        .unwrap();
+        let live = reg.role_for_agent_live(&a, t(0)).unwrap().unwrap();
+        assert_eq!(live.role, "dev/reviewer");
+    }
+
+    #[test]
+    fn n2_foreign_v2_file_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("registry.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("{REGISTRY_DDL}{RECEIPTS_DDL}"))
+                .unwrap();
+            conn.pragma_update(None, "application_id", 0x1234).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+        }
+        assert!(Registry::open(&path).is_err());
+    }
+
+    #[test]
+    fn n2_register_tx_role_state_cursor_wins_and_subs_replace() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let input = labels_with_role("s1", "r");
+        let mut seed = blank_state("s1", t(0));
+        seed.subscriptions = vec!["plan/".into()];
+        let (registration, (), fin) = reg
+            .register_and_commit_session_with_role_state(&input, Duration::from_secs(3600), |_| {
+                Ok((seed, ()))
+            })
+            .unwrap();
+        reg.upsert_role_state(
+            &RoleState {
+                role: "r".into(),
+                subscriptions: vec!["plan/".into()],
+                cursor_blob: Some(vec![7]),
+                updated_at: t(0),
+            },
+            &registration.agent_id,
+            1,
+            t(0),
+        )
+        .unwrap();
+        // Re-register with a stale cursor + explicit subs: cursor
+        // must not roll back, explicit subs replace (no union).
+        let mut stale = blank_state("s1", t(0));
+        stale.cursor_blob = Some(vec![1]);
+        stale.subscriptions = vec!["skills/".into()];
+        let (_, (), fin2) = reg
+            .register_and_commit_session_with_role_state(&input, Duration::from_secs(3600), |_| {
+                Ok((stale, ()))
+            })
+            .unwrap();
+        assert_eq!(fin2.cursor_blob.as_deref(), Some(&[7u8][..]));
+        assert_eq!(fin2.subscriptions, ["skills/"]);
+        // Witness persisted for post-eviction fencing.
+        let restored = reg.restore("s1").unwrap().unwrap();
+        assert_eq!(restored.role.as_deref(), Some("r"));
+        assert_eq!(restored.role_generation, Some(1));
+        let _ = fin;
+    }
+
+    #[test]
+    fn n2_witness_columns_migrate_on_open_and_carried_subs_inherit() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("registry.sqlite");
+        {
+            let reg = Registry::open(&path).unwrap();
+            let input = labels_with_role("s1", "r");
+            let (registration, (), _) = reg
+                .register_and_commit_session_with_role_state(
+                    &input,
+                    Duration::from_secs(3600),
+                    |_| Ok((blank_state("s1", t(0)), ())),
+                )
+                .unwrap();
+            reg.upsert_role_state(
+                &RoleState {
+                    role: "r".into(),
+                    subscriptions: vec!["plan/".into()],
+                    cursor_blob: Some(vec![7]),
+                    updated_at: t(0),
+                },
+                &registration.agent_id,
+                1,
+                t(0),
+            )
+            .unwrap();
+            drop(reg);
+            // Simulate a pre-witness v4 file.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE session_state DROP COLUMN role; ALTER TABLE session_state DROP COLUMN role_generation;",
+            )
+            .unwrap();
+        }
+        let reg = Registry::open(&path).unwrap();
+        // Carried set (== durable prior) inherits role_state subs.
+        let input = labels_with_role("s1", "r");
+        let (_, (), fin) = reg
+            .register_and_commit_session_with_role_state(&input, Duration::from_secs(3600), |_| {
+                Ok((blank_state("s1", t(0)), ()))
+            })
+            .unwrap();
+        assert_eq!(fin.subscriptions, ["plan/"]);
+        assert_eq!(fin.cursor_blob.as_deref(), Some(&[7u8][..]));
+    }
+
+    #[test]
+    fn n2_switch_to_new_role_leaks_no_prior_subs_or_cursor() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let mut st = blank_state("s1", t(0));
+        st.subscriptions = vec!["plan/".into()];
+        st.cursor_blob = Some(vec![3]);
+        let (_, (), _) = reg
+            .register_and_commit_session_with_role_state(
+                &labels_with_role("s1", "r1"),
+                Duration::from_secs(3600),
+                |_| Ok((st.clone(), ())),
+            )
+            .unwrap();
+        // Same session switches to a brand-new role carrying its old set.
+        let (_, (), fin) = reg
+            .register_and_commit_session_with_role_state(
+                &labels_with_role("s1", "r2"),
+                Duration::from_secs(3600),
+                |_| Ok((st, ())),
+            )
+            .unwrap();
+        assert!(fin.subscriptions.is_empty());
+        assert!(fin.cursor_blob.is_none());
+        assert!(!reg.role_binding("r1").unwrap().unwrap().is_live(t(0)));
     }
 
     #[test]

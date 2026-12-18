@@ -13,4 +13,4 @@
 {"id": "q049", "query": "list_brains", "relevant": [{"doc": "brains", "grade": 2}, {"doc": "architect", "grade": 1}, {"doc": "agentic", "grade": 1}, {"doc": "plan", "grade": 1}]}
 {"id": "q050", "query": "suggest_brains", "relevant": [{"doc": "agentic", "grade": 2}, {"doc": "architect", "grade": 1}, {"doc": "orchestrator", "grade": 1}, {"doc": "brains", "grade": 1}, {"doc": "synthesize", "grade": 1}, {"doc": "learn", "grade": 1}, {"doc": "plan", "grade": 1}, {"doc": "seed", "grade": 1}, {"doc": "think", "grade": 1}]}
 {"id": "q051", "query": "find_symbol", "relevant": [{"doc": "agentic", "grade": 2}, {"doc": "architect", "grade": 1}, {"doc": "junior_dev", "grade": 1}, {"doc": "analyst", "grade": 1}, {"doc": "plan", "grade": 1}]}
-{"id": "q052", "query": "dev/junior_dev", "relevant": [{"doc": "junior_dev", "grade": 2}, {"doc": "architect", "grade": 1}, {"doc": "orchestrator", "grade": 1}, {"doc": "agentic", "grade": 1}]}
+{"id": "q052", "query": "dev/junior_dev", "relevant": [{"doc": "architect", "grade": 1}, {"doc": "orchestrator", "grade": 1}, {"doc": "agentic", "grade": 1}, {"doc": "dev", "grade": 1}]}

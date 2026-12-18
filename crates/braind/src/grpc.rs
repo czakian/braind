@@ -1088,6 +1088,7 @@ mod tests {
                     cursor: vec![1, 2, 3],
                     role: String::new(),
                     force_role: false,
+                    joined_supervised: false,
                 })),
             },
             ClientFrame {

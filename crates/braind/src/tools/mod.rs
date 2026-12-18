@@ -577,6 +577,15 @@ pub async fn dispatch_at(
     match registry().into_iter().find(|t| t.name == name) {
         Some(t) => {
             state.touch_session_at(session_id, now);
+            // A4: a fenced role holder's dispatch refuses loudly
+            // (the heartbeat above already refused in the registry).
+            // `attach` is exempt: it is the documented recovery
+            // path (re-claim or release) for a fenced session.
+            if name != "attach" && state.role_fenced(session_id) {
+                return Err(refuse(format!(
+                    "role fenced for session {session_id}: re-attach to re-claim or release the role"
+                )));
+            }
             let drain_after = is_mutating(name, &args);
             let result = (t.run)(state, session_id, args).await;
             // E3 (item 26): a successful MUTATING dispatch drains the

@@ -6,6 +6,7 @@ members = [
     "crates/brain-embed",
     "crates/brain-store",
     "crates/brain-search",
+    "crates/brain-verify",
     "crates/braind",
     "crates/brain-evals",
 ]
@@ -40,3 +41,4 @@ brain-decide = { path = "crates/brain-decide" }
 brain-embed = { path = "crates/brain-embed" }
 brain-store = { path = "crates/brain-store" }
 brain-search = { path = "crates/brain-search" }
+brain-verify = { path = "crates/brain-verify" }

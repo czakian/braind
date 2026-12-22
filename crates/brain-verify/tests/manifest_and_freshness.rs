@@ -722,6 +722,7 @@ fn recompute_receipt_digests(receipt: &mut VerificationReceipt) {
         format!("{:x}", h.finalize())
     };
     let payload = json!({
+        "replay_policy": "engine-driver@2",
         "manifest_sha256": receipt.manifest_sha256,
         "source_shas": receipt.source_shas,
         "claims": receipt.claims,
@@ -1107,4 +1108,83 @@ paranoid = false
     recompute_receipt_digests(&mut bad_union);
     let r = check_receipt_freshness_on_disk(&bad_union, combo.path()).unwrap();
     assert!(!r.fresh && !r.obligation_matches);
+}
+
+#[test]
+fn replays_tracked_nonalpha_multi_theorem_example_with_helper_import_and_binds_helper() {
+    // Copy clients/lean4/example (7 non-alphabetical theorems, Hierarchy.lean
+    // imports ProofIndex directly) into a temp repo and test BOTH omitted and
+    // explicit proof_index_helper = false bind proof_index_helper_sha256, and
+    // verify a legacy obligation_digest (without replay_policy) fails freshness.
+    let example_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../clients/lean4/example");
+    let repo = tempfile::tempdir().unwrap();
+    for file in [
+        "lean-toolchain",
+        "ProofIndex.lean",
+        "Hierarchy.lean",
+        "index.json",
+    ] {
+        fs::copy(example_src.join(file), repo.path().join(file)).unwrap();
+    }
+    write_file(
+        &repo.path().join("CompatAudit.lean"),
+        "import Lean\n",
+    );
+    for (name, extra_line) in [
+        ("omitted_helper", ""),
+        ("false_helper", "proof_index_helper = false\n"),
+    ] {
+        let manifest_path = repo.path().join(format!("{name}.toml"));
+        write_file(
+            &manifest_path,
+            &format!(
+                r#"
+schema = "brain-verify/manifest@1"
+name = "{name}"
+copy_sources = ["ProofIndex.lean", "Hierarchy.lean", "CompatAudit.lean"]
+{extra_line}
+[[lean_modules]]
+name = "ProofIndex"
+
+[[lean_modules]]
+name = "Hierarchy"
+
+[audit]
+module = "CompatAudit"
+expected_index = "index.json"
+"#
+            ),
+        );
+        let receipt = replay_manifest(&manifest_path, repo.path(), &ReplayOptions::default()).unwrap();
+        assert_eq!(receipt.verdict, "proved");
+        assert_eq!(receipt.claims.len(), 7);
+        assert!(
+            receipt.proof_index_helper_sha256.is_some(),
+            "{name} must bind embedded PROOF_INDEX_LEAN even when proof_index_helper is omitted/false"
+        );
+        assert!(check_receipt_freshness_on_disk(&receipt, repo.path()).unwrap().fresh);
+
+        // Legacy receipt (without replay_policy) MUST fail freshness even with matching receipt_sha256.
+        let mut legacy = receipt.clone();
+        use sha2::{Digest, Sha256};
+        let hex = |bytes: &[u8]| {
+            let mut h = Sha256::new();
+            h.update(bytes);
+            format!("{:x}", h.finalize())
+        };
+        let legacy_payload = json!({
+            "manifest_sha256": legacy.manifest_sha256,
+            "source_shas": legacy.source_shas,
+            "claims": legacy.claims,
+            "axioms_union": legacy.axioms_union,
+            "proof_index_helper_sha256": legacy.proof_index_helper_sha256,
+            "expected_index_sha256": legacy.expected_index_sha256,
+            "comparator_config": legacy.comparator.as_ref().map(|c| (&c.config, c.paranoid)),
+        });
+        legacy.obligation_digest = hex(&serde_json::to_vec(&legacy_payload).unwrap());
+        legacy.receipt_sha256.clear();
+        legacy.receipt_sha256 = hex(&serde_json::to_vec(&legacy).unwrap());
+        let rep = check_receipt_freshness_on_disk(&legacy, repo.path()).unwrap();
+        assert!(!rep.fresh && !rep.obligation_matches);
+    }
 }

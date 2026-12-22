@@ -1097,7 +1097,9 @@ fn normalize_claims(raw_claims: Vec<RawProofClaim>) -> Vec<ClaimRecord> {
     claims
 }
 
-fn parse_expected_index_claims(expected_bytes: &[u8]) -> Result<Vec<ClaimRecord>> {
+const REPLAY_POLICY_VERSION: &str = "engine-driver@2";
+
+fn parse_expected_index_ordered(expected_bytes: &[u8]) -> Result<Vec<RawProofClaim>> {
     let expected_val: Value = serde_json::from_slice(expected_bytes).map_err(|e| {
         VerifyError::AuditFailed(format!("expected_index is not valid JSON: {e}"))
     })?;
@@ -1109,7 +1111,22 @@ fn parse_expected_index_claims(expected_bytes: &[u8]) -> Result<Vec<ClaimRecord>
             "expected_index must contain at least one claim".into(),
         ));
     }
-    Ok(normalize_claims(raw.claims))
+    let mut seen = BTreeSet::new();
+    for claim in &raw.claims {
+        if !seen.insert(claim.theorem.as_str()) {
+            return Err(VerifyError::AuditFailed(format!(
+                "duplicate theorem {:?} in expected_index",
+                claim.theorem
+            )));
+        }
+    }
+    Ok(raw.claims)
+}
+
+fn parse_expected_index_claims(expected_bytes: &[u8]) -> Result<Vec<ClaimRecord>> {
+    Ok(normalize_claims(parse_expected_index_ordered(
+        expected_bytes,
+    )?))
 }
 
 fn audit_claims_and_compare(
@@ -1194,9 +1211,16 @@ fn validate_theorem_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Write and execute an engine-controlled audit driver importing the embedded
-/// `ProofIndex` helper and the manifest's compiled proof modules, preventing
-/// arbitrary `audit.module` stdout from forging proof claims.
+fn namespaced_proof_index_lean() -> String {
+    let body = PROOF_INDEX_LEAN
+        .strip_prefix("import Lean\n")
+        .unwrap_or(PROOF_INDEX_LEAN);
+    format!("import Lean\nnamespace __BrainVerifyProofIndex\n{body}\nend __BrainVerifyProofIndex\n")
+}
+
+/// Write and execute an engine-controlled audit driver importing a namespaced
+/// copy of the embedded `ProofIndex` helper and the manifest's compiled proof
+/// modules, preserving the exact theorem selection order of `expected_index`.
 fn run_engine_audit_driver(
     manifest: &VerifyManifest,
     work_dir: &Path,
@@ -1204,7 +1228,7 @@ fn run_engine_audit_driver(
     opts: &ReplayOptions,
     expected_bytes: &[u8],
 ) -> Result<CmdOutcome> {
-    let expected_claims = parse_expected_index_claims(expected_bytes)?;
+    let expected_claims = parse_expected_index_ordered(expected_bytes)?;
     let mut thm_literals = Vec::with_capacity(expected_claims.len());
     for claim in &expected_claims {
         validate_theorem_name(&claim.theorem)?;
@@ -1213,7 +1237,7 @@ fn run_engine_audit_driver(
 
     fs::write(
         work_dir.join("__brain_verify_proof_index.lean"),
-        PROOF_INDEX_LEAN,
+        namespaced_proof_index_lean(),
     )?;
     require_success(
         run_lean_module(
@@ -1234,7 +1258,7 @@ fn run_engine_audit_driver(
         }
     }
     driver.push_str(&format!(
-        "\nrun_cmd Lean.Elab.Command.liftTermElabM do\n  printProofIndex #[{}]\n",
+        "\nrun_cmd Lean.Elab.Command.liftTermElabM do\n  __BrainVerifyProofIndex.printProofIndex #[{}]\n",
         thm_literals.join(", ")
     ));
     fs::write(work_dir.join("__brain_verify_audit.lean"), driver)?;
@@ -1324,6 +1348,7 @@ fn compute_obligation_digest(
     comparator: Option<&ComparatorReport>,
 ) -> String {
     let payload = serde_json::json!({
+        "replay_policy": REPLAY_POLICY_VERSION,
         "manifest_sha256": manifest_sha256,
         "source_shas": source_shas,
         "claims": claims,
@@ -1384,7 +1409,7 @@ pub(crate) fn has_exact_once(haystack: &str, needle: &str) -> bool {
 /// a valid proof/typecheck rejection (`Ok(Some(combined_output))`), inconclusive
 /// infrastructure failure (`Err`), or unexpected success (`Ok(None)`).
 fn is_inconclusive_lean_diagnostic(combined: &str) -> bool {
-    const MARKERS: [&str; 12] = [
+    const MARKERS: [&str; 19] = [
         "(deterministic) timeout",
         "maxHeartbeats",
         "maximum recursion depth",
@@ -1397,6 +1422,13 @@ fn is_inconclusive_lean_diagnostic(combined: &str) -> bool {
         "bad import",
         "PANIC",
         "internal exception",
+        "no such file or directory",
+        "error code:",
+        "permission denied",
+        "unexpected token",
+        "expected token",
+        "unterminated ",
+        "unknown option",
     ];
     if MARKERS.iter().any(|m| combined.contains(m)) {
         return true;
@@ -1410,6 +1442,29 @@ fn is_inconclusive_lean_diagnostic(combined: &str) -> bool {
     false
 }
 
+fn is_affirmative_proof_rejection(combined: &str) -> bool {
+    const PROOF_MARKERS: [&str; 13] = [
+        "unsolved goals",
+        "type mismatch",
+        "Type mismatch",
+        "application type mismatch",
+        "failed to synthesize",
+        "declaration uses 'sorry'",
+        "unapproved axiom",
+        "expected a theorem, got",
+        "omega could not prove",
+        "simp made no progress",
+        "no goals to be solved",
+        "invalid alternative",
+        "is not definitionally equal",
+    ];
+    if PROOF_MARKERS.iter().any(|m| combined.contains(m)) {
+        return true;
+    }
+    let lower = combined.to_ascii_lowercase();
+    (lower.contains("tactic `") || lower.contains("tactic '")) && lower.contains("failed")
+}
+
 /// Classify whether a failed Lean invocation inside a negative-control run is
 /// a valid proof/typecheck rejection (`Ok(Some(combined_output))`), inconclusive
 /// infrastructure failure (`Err`), or unexpected success (`Ok(None)`).
@@ -1417,6 +1472,7 @@ pub(crate) fn classify_negative_lean_outcome(
     neg_name: &str,
     step: &str,
     out: &CmdOutcome,
+    expect_substring: Option<&str>,
 ) -> Result<Option<String>> {
     if out.timed_out
         || out.pipes_open
@@ -1448,13 +1504,17 @@ pub(crate) fn classify_negative_lean_outcome(
     if is_inconclusive_lean_diagnostic(&combined) {
         return Err(VerifyError::NegativeMismatch {
             name: neg_name.to_string(),
-            detail: format!("{step} reported inconclusive Lean resource/import/internal failure:\n{combined}"),
+            detail: format!("{step} reported inconclusive Lean resource/import/IO/parser failure:\n{combined}"),
         });
     }
-    if !combined.contains(": error") && !combined.contains("error:") {
+    let accepted = is_affirmative_proof_rejection(&combined)
+        || expect_substring.is_some_and(|sub| combined.contains(sub));
+    if !accepted {
         return Err(VerifyError::NegativeMismatch {
             name: neg_name.to_string(),
-            detail: format!("{step} failed without affirmative Lean error diagnostic:\n{combined}"),
+            detail: format!(
+                "{step} failed without an affirmative proof/typecheck rejection diagnostic:\n{combined}"
+            ),
         });
     }
     Ok(Some(combined))
@@ -1514,11 +1574,14 @@ pub fn replay_manifest(
         .to_string();
     let expected_lean_ver = expected_lean_version(&pinned_toolchain_file);
 
-    let proof_index_helper_sha256 = if manifest.proof_index_helper == Some(true) {
-        Some(sha256_hex(PROOF_INDEX_LEAN.as_bytes()))
-    } else {
-        None
-    };
+    // Always bind the embedded ProofIndex helper whenever either compatibility
+    // ProofIndex.lean or the engine-controlled audit driver is executed.
+    let proof_index_helper_sha256 =
+        if manifest.proof_index_helper == Some(true) || manifest.audit.is_some() {
+            Some(sha256_hex(PROOF_INDEX_LEAN.as_bytes()))
+        } else {
+            None
+        };
     let expected_index_sha256 = snapshot
         .expected_index_bytes
         .as_deref()
@@ -1764,61 +1827,54 @@ pub fn replay_manifest(
                     })?;
                     continue;
                 }
-                if let Some(output) =
-                    classify_negative_lean_outcome(&neg.name, &format!("lean {}", module.name), &out)?
-                {
+                if let Some(output) = classify_negative_lean_outcome(
+                    &neg.name,
+                    &format!("lean {}", module.name),
+                    &out,
+                    neg.expect_substring.as_deref(),
+                )? {
                     caught_output = Some(output);
                     break;
                 }
             }
 
             if caught_output.is_none() {
-                if let Some(audit) = &manifest.audit {
-                    let decl_out = run_lean_module(
-                        &audit.module,
-                        false,
+                // Only run the authoritative engine audit driver in negative
+                // controls so compatibility-only audit.module failures cannot
+                // earn negative-control credit.
+                if let (Some(audit), Some(expected)) =
+                    (&manifest.audit, snapshot.expected_index_bytes.as_deref())
+                {
+                    let drv_out = run_engine_audit_driver(
+                        &manifest,
                         &mut_work,
                         &mut_lp,
-                        opts.timeout_secs,
-                        opts.memory_mib,
+                        opts,
+                        expected,
                     )?;
                     if let Some(output) = classify_negative_lean_outcome(
                         &neg.name,
-                        &format!("lean {}", audit.module),
-                        &decl_out,
+                        "lean __brain_verify_audit",
+                        &drv_out,
+                        neg.expect_substring.as_deref(),
                     )? {
                         caught_output = Some(output);
-                    } else if let Some(expected) = snapshot.expected_index_bytes.as_deref() {
-                        let drv_out = run_engine_audit_driver(
-                            &manifest,
-                            &mut_work,
-                            &mut_lp,
-                            opts,
-                            expected,
-                        )?;
-                        if let Some(output) = classify_negative_lean_outcome(
-                            &neg.name,
-                            "lean __brain_verify_audit",
-                            &drv_out,
-                        )? {
-                            caught_output = Some(output);
-                        } else {
-                            match audit_claims_and_compare(&drv_out.stdout, audit, expected) {
-                                Ok(_) => {}
-                                Err(AuditError::Malformed(msg)) => {
-                                    return Err(VerifyError::NegativeMismatch {
-                                        name: neg.name.clone(),
-                                        detail: format!(
-                                            "inconclusive malformed audit output during mutant check: {msg}"
-                                        ),
-                                    });
-                                }
-                                Err(AuditError::SemanticMismatch(msg)) => {
-                                    caught_output = Some(format!(
-                                        "{}\n{}\n{msg}",
-                                        drv_out.stdout, drv_out.stderr
-                                    ));
-                                }
+                    } else {
+                        match audit_claims_and_compare(&drv_out.stdout, audit, expected) {
+                            Ok(_) => {}
+                            Err(AuditError::Malformed(msg)) => {
+                                return Err(VerifyError::NegativeMismatch {
+                                    name: neg.name.clone(),
+                                    detail: format!(
+                                        "inconclusive malformed audit output during mutant check: {msg}"
+                                    ),
+                                });
+                            }
+                            Err(AuditError::SemanticMismatch(msg)) => {
+                                caught_output = Some(format!(
+                                    "{}\n{}\n{msg}",
+                                    drv_out.stdout, drv_out.stderr
+                                ));
                             }
                         }
                     }
@@ -1978,8 +2034,9 @@ pub fn check_receipt_freshness_on_disk(
             }
         }
 
-        // Reconcile proof_index_helper binding.
-        let want_helper_sha = if m.proof_index_helper == Some(true) {
+        // Reconcile proof_index_helper binding whenever either compatibility
+        // ProofIndex.lean or the engine-controlled audit driver runs.
+        let want_helper_sha = if m.proof_index_helper == Some(true) || m.audit.is_some() {
             Some(sha256_hex(PROOF_INDEX_LEAN.as_bytes()))
         } else {
             None
@@ -2182,34 +2239,62 @@ mod tests {
                 pipes_open,
             }
         };
-        assert!(classify_negative_lean_outcome("m", "lean M", &mk(true, 0, false, false, false, ""))
+        assert!(classify_negative_lean_outcome("m", "lean M", &mk(true, 0, false, false, false, ""), None)
             .unwrap()
             .is_none());
-        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, false, false, false, "M.lean:3:2: error: unsolved goals"))
+        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, false, false, false, "M.lean:3:2: error: unsolved goals"), None)
             .unwrap()
             .is_some());
-        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 124, true, false, false, "")).is_err());
-        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, true, true, false, "")).is_err());
-        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, false, false, true, "error: x")).is_err());
-        // Lean 4.36 exit code 1 resource/import/missing-diagnostic failures MUST be inconclusive.
+        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, false, false, false, "M.lean:3:2: error: Type mismatch\n  Nat\nhas type\n  Type"), None)
+            .unwrap()
+            .is_some());
+        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 124, true, false, false, ""), None).is_err());
+        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, true, true, false, ""), None).is_err());
+        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, false, false, true, "error: unsolved goals"), None).is_err());
+        // Lean 4.36 exit code 1 resource/import/IO/parser/unrecognized failures MUST be inconclusive.
         assert!(classify_negative_lean_outcome(
             "m",
             "lean M",
-            &mk(false, 1, false, false, false, "M.lean:2:0: error: (deterministic) timeout at 'simp', maximum number of heartbeats (200000) has been reached")
+            &mk(false, 1, false, false, false, "M.lean:2:0: error: (deterministic) timeout at 'simp', maximum number of heartbeats (200000) has been reached"),
+            None
         )
         .is_err());
         assert!(classify_negative_lean_outcome(
             "m",
             "lean M",
-            &mk(false, 1, false, false, false, "M.lean:1:0: error: unknown module prefix 'Bogus'")
+            &mk(false, 1, false, false, false, "M.lean:1:0: error: unknown module prefix 'Bogus'"),
+            None
         )
         .is_err());
         assert!(classify_negative_lean_outcome(
             "m",
             "lean M",
-            &mk(false, 1, false, false, false, "something unexpected")
+            &mk(false, 1, false, false, false, "<stdin>:2:0: error: no such file or directory (error code: 2)"),
+            None
         )
         .is_err());
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "M.lean:1:4: error: unexpected token"),
+            None
+        )
+        .is_err());
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "M.lean:1:0: error: some unrecognized failure"),
+            None
+        )
+        .is_err());
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "M.lean:1:0: error: custom domain rejection"),
+            Some("custom domain rejection")
+        )
+        .unwrap()
+        .is_some());
     }
 
     #[test]

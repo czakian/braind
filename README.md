@@ -40,9 +40,10 @@ The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)), revised 2026-09-07:
   device-driver seam to each source; three ship (corpus, row, view).
 - **Ten user-facing skills** — `/create-brain`, `/create-skill`, `/attach`,
   `/detach`, `/learn`, `/relearn`, `/forget`, `/discover`, `/scheme`,
-  `/decide` — over **14 MCP/gRPC/CLI verbs** (`attach`, `detach`, `discover`,
+  `/decide` — over **14 MCP/gRPC wire verbs** (`attach`, `detach`, `discover`,
   `delete`, `think`, `learn`, `relearn`, `forget`, `plan`, `state`, `query`,
-  `bus`, `decide`, `verify`); skill procedures live as records in
+  `bus`, `decide`, `verify`), plus standalone local CLI subcommands
+  `braind decide` and `braind verify`; skill procedures live as records in
   `skills/braind` and improve the way every other skill does. Brain names are
   hierarchical paths (`plan/foo`, `skills/rust`) with an origin prefix reserved
   for cross-host sharing.
@@ -132,8 +133,8 @@ memory_mib = 4200
 Proof workflow: commit `verify.toml`, `lean-toolchain`, handwritten `.lean`,
 `index.json`, and negative-control mutants alongside code (never `.llbc`,
 Aeneas `.lean`, or `.olean`). Triage with `brains.verify { op: "triage", bundle }` (or standalone `braind verify triage --bundle <file.json|->`),
-replay with `brains.verify { op: "replay", repo_root, manifest: "verify.toml" }`
-(or standalone `braind verify replay verification/verify.toml`), cite
+replay with `brains.verify { op: "replay", repo_root, manifest: "verification/verify.toml" }`
+(or standalone `braind verify replay verification/verify.toml` from this repo root), cite
 the resulting `proof_evidence_refs` as `EvidenceType::Proof`
 (`<rel-manifest.toml>#<Theorem>@<hex>`, ≥ 6 hex digits) in `learn`/`relearn`,
 and re-check drift with `brains.verify { op: "freshness", repo_root, receipt }`

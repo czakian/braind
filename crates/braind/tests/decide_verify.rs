@@ -387,11 +387,27 @@ async fn proof_evidence_in_learn_accepts_valid_and_refuses_malformed() {
     assert!(err.to_string().contains("proof evidence"), "{err}");
 }
 
+fn live_replay_ready(require_rust_extract: bool) -> bool {
+    let status = brain_verify::toolchain_status(None);
+    let probe_ok = |p: &brain_verify::ToolProbe| p.present && p.error.is_none() && p.version.is_some();
+    let lean_ok = probe_ok(&status.lean)
+        && status.lean.version.as_deref().is_some_and(|v| v.contains("4.36.0"));
+    let ready = lean_ok
+        && probe_ok(&status.lake)
+        && status.aeneas_lean_backend
+        && (!require_rust_extract || (probe_ok(&status.charon) && probe_ok(&status.aeneas)));
+    if !ready && std::env::var_os("BRAIND_REQUIRE_LIVE_VERIFY").is_some() {
+        panic!(
+            "BRAIND_REQUIRE_LIVE_VERIFY is set but live replay prerequisites are unavailable (require_rust_extract={require_rust_extract}): {status:?}"
+        );
+    }
+    ready
+}
+
 #[tokio::test]
 async fn verify_replay_catalogues_proof_refs_and_freshness_detects_drift() {
-    let status = brain_verify::toolchain_status(None);
-    if !status.lean.present {
-        eprintln!("skipping live Lean replay test: lean not present on host");
+    if !live_replay_ready(true) {
+        eprintln!("skipping live Lean/Aeneas replay test: prerequisites unavailable");
         return;
     }
 
@@ -785,8 +801,8 @@ async fn verify_manifest_arg_checks_repo_relative_spelling_with_outer_at_dir() {
             .is_ok()
     );
 
-    if !brain_verify::toolchain_status(None).lean.present {
-        eprintln!("skipping live Lean outer-'@' replay equivalence check: lean not present");
+    if !live_replay_ready(false) {
+        eprintln!("skipping live Lean outer-'@' replay equivalence check: prerequisites unavailable");
         return;
     }
 
@@ -929,9 +945,8 @@ async fn verify_replay_catalogue_guards_reject_bad_manifest_and_key_upfront() {
 
 #[tokio::test]
 async fn verify_replay_partial_success_preserves_receipt_on_catalogue_error() {
-    let status = brain_verify::toolchain_status(None);
-    if !status.lean.present {
-        eprintln!("skipping live Lean partial-success test: lean not present on host");
+    if !live_replay_ready(false) {
+        eprintln!("skipping live Lean partial-success test: prerequisites unavailable");
         return;
     }
 
@@ -1018,7 +1033,10 @@ fn cli_verify_replay_rejects_bad_manifest_and_timeout_bounds() {
     let home = tempfile::tempdir().unwrap();
     let proj = tempfile::tempdir().unwrap();
 
-    for bad_manifest in ["verify.txt", "bad#name.toml"] {
+    for (bad_manifest, expect_substr) in [
+        ("verify.txt", ".toml"),
+        ("bad#name.toml", "reserved"),
+    ] {
         let out = std::process::Command::new(bin)
             .current_dir(proj.path())
             .env("BRAIND_HOME", home.path())
@@ -1026,10 +1044,18 @@ fn cli_verify_replay_rejects_bad_manifest_and_timeout_bounds() {
             .output()
             .unwrap();
         assert!(!out.status.success(), "expected failure for manifest {bad_manifest}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expect_substr),
+            "expected {expect_substr:?} in stderr for {bad_manifest}, got: {stderr}"
+        );
     }
 
     // Timeout validation matches [verify] replay_timeout_secs (default 180).
-    for bad_to in ["0", "181"] {
+    for (bad_to, expect_substr) in [
+        ("0", "must be >= 1"),
+        ("181", "exceeds [verify] replay_timeout_secs"),
+    ] {
         let out = std::process::Command::new(bin)
             .current_dir(proj.path())
             .env("BRAIND_HOME", home.path())
@@ -1045,14 +1071,18 @@ fn cli_verify_replay_rejects_bad_manifest_and_timeout_bounds() {
             .output()
             .unwrap();
         assert!(!out.status.success(), "expected failure for --timeout-secs {bad_to}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expect_substr),
+            "expected {expect_substr:?} in stderr for --timeout-secs {bad_to}, got: {stderr}"
+        );
     }
 }
 
 #[test]
 fn cli_verify_replay_relative_root_dot_root_and_timeout_max() {
-    let status = brain_verify::toolchain_status(None);
-    if !status.lean.present {
-        eprintln!("skipping live Lean CLI replay test: lean not present on host");
+    if !live_replay_ready(false) {
+        eprintln!("skipping live Lean CLI replay test: prerequisites unavailable");
         return;
     }
 

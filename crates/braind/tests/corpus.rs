@@ -172,7 +172,7 @@ async fn long_files_need_a_summary_and_seeds_are_strict() {
 async fn the_shipped_braind_seeds_import_and_answer_the_self_test() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let files = collect(&[root.join("seeds/braind")]).unwrap();
-    assert_eq!(files.len(), 9, "one procedure per user-facing skill");
+    assert_eq!(files.len(), 10, "one procedure per user-facing skill");
     let seeds: Vec<_> = files
         .iter()
         .map(|f| parse_seed(f, &root).unwrap())
@@ -894,8 +894,8 @@ mod grpc_t5j {
             (
                 "seeds/braind",
                 "skills/braind",
-                "how to use braind: the procedures behind the nine skills",
-                9usize,
+                "how to use braind: the procedures behind the ten skills",
+                10usize,
             ),
             (
                 "seeds/review",

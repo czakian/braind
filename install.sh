@@ -506,7 +506,7 @@ if [ "$SEED" = 1 ]; then
   # Evidence paths are recorded relative to where the import runs: the repo.
   (cd "$REPO_ROOT" && run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import seeds/braind \
     --brain skills/braind --create \
-    --description "how to use braind: the procedures behind the nine skills")
+    --description "how to use braind: the procedures behind the ten skills")
   (cd "$REPO_ROOT" && run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import seeds/review \
     --brain skills/review --create \
     --description "how to request and handle independent reviews by other models (codex, claude, gemini, muse)")

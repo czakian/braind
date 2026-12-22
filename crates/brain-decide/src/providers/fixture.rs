@@ -6,7 +6,7 @@ use std::sync::RwLock;
 
 use async_trait::async_trait;
 
-use crate::error::Result;
+use crate::error::{DecideError, Result};
 use crate::render::{render_blocks, RenderedPart};
 use crate::types::{
     CalibrationKind, DecisionAnswer, DecisionQuestion, DecisionRequest, DecisionResponse,
@@ -15,9 +15,9 @@ use crate::types::{
 use crate::DecisionProvider;
 
 /// Offline deterministic provider: serves pre-registered responses keyed by
-/// `input_digest` when present, falling back to a deterministic structural
-/// heuristic over the rendered blocks so unit/integration tests work out of
-/// the box without live API keys.
+/// canonical `request_digest()` (blocks + questions + render_format) and
+/// validates recorded answers against the requested batch. Falls back to a
+/// deterministic structural heuristic when no exact fixture is recorded.
 #[derive(Default)]
 pub struct FixtureProvider {
     profile_name: String,
@@ -32,12 +32,73 @@ impl FixtureProvider {
         }
     }
 
-    pub fn insert_recorded(&self, input_digest: String, answers: BTreeMap<String, DecisionAnswer>) {
+    pub fn insert_recorded(
+        &self,
+        request_digest: String,
+        answers: BTreeMap<String, DecisionAnswer>,
+    ) {
         self.recorded
             .write()
             .expect("fixture rwlock poisoned")
-            .insert(input_digest, answers);
+            .insert(request_digest, answers);
     }
+
+    pub fn record_for_request(
+        &self,
+        request: &DecisionRequest,
+        answers: BTreeMap<String, DecisionAnswer>,
+    ) -> Result<()> {
+        request.validate()?;
+        validate_recorded_answers(self.name(), request, &answers)?;
+        self.insert_recorded(request.request_digest(), answers);
+        Ok(())
+    }
+}
+
+fn validate_recorded_answers(
+    provider: &str,
+    request: &DecisionRequest,
+    answers: &BTreeMap<String, DecisionAnswer>,
+) -> Result<()> {
+    for (qid, q) in &request.questions {
+        let Some(ans) = answers.get(qid) else {
+            return Err(DecideError::ProviderWire {
+                provider: provider.into(),
+                detail: format!("recorded fixture missing answer for question {qid:?}"),
+            });
+        };
+        let ok = match (q, ans) {
+            (DecisionQuestion::Boolean { .. }, DecisionAnswer::Boolean { .. }) => true,
+            (
+                DecisionQuestion::Choice { options, .. },
+                DecisionAnswer::Choice {
+                    selected,
+                    probabilities,
+                    ..
+                },
+            ) => {
+                options.contains_key(selected)
+                    && options.len() == probabilities.len()
+                    && options.keys().all(|k| probabilities.contains_key(k))
+            }
+            (
+                DecisionQuestion::Rubric { levels, .. },
+                DecisionAnswer::Rubric {
+                    probabilities,
+                    top_level,
+                    ..
+                },
+            ) => *top_level < levels.len() && probabilities.len() == levels.len(),
+            _ => false,
+        };
+        if !ok {
+            return Err(DecideError::ProviderWire {
+                provider: provider.into(),
+                detail: format!("recorded fixture answer mismatch for question {qid:?}"),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -66,21 +127,23 @@ impl DecisionProvider for FixtureProvider {
     async fn decide(&self, request: &DecisionRequest) -> Result<DecisionResponse> {
         request.validate()?;
         let render_format = request.render_format.unwrap_or_default();
-        let digest = request.input_digest();
+        let input_digest = request.input_digest();
+        let request_digest = request.request_digest();
 
         if let Some(answers) = self
             .recorded
             .read()
             .expect("fixture rwlock poisoned")
-            .get(&digest)
+            .get(&request_digest)
             .cloned()
         {
+            validate_recorded_answers(self.name(), request, &answers)?;
             return Ok(DecisionResponse {
                 provider: self.name().to_string(),
                 model: self.model().to_string(),
                 calibration: CalibrationKind::DeterministicFixture,
                 render_format,
-                input_digest: digest,
+                input_digest,
                 answers,
                 usage: DecisionUsage {
                     input_tokens: 0,
@@ -112,7 +175,7 @@ impl DecisionProvider for FixtureProvider {
             model: self.model().to_string(),
             calibration: CalibrationKind::DeterministicFixture,
             render_format,
-            input_digest: digest,
+            input_digest,
             answers,
             usage: DecisionUsage::default(),
         })
@@ -120,9 +183,8 @@ impl DecisionProvider for FixtureProvider {
 }
 
 fn heuristic_answer(text: &str, qid: &str, q: &DecisionQuestion) -> DecisionAnswer {
-    let has_rust = text.contains("language=\"rust\"")
-        || text.contains("```rust")
-        || text.contains("fn ");
+    let has_rust =
+        text.contains("language=\"rust\"") || text.contains("```rust") || text.contains("fn ");
     let has_io_or_async = text.contains("uses_async=\"true\"")
         || text.contains("external_io=\"true\"")
         || text.contains("async fn")
@@ -162,7 +224,10 @@ fn heuristic_answer(text: &str, qid: &str, q: &DecisionQuestion) -> DecisionAnsw
                 .keys()
                 .map(|k| {
                     let kl = k.to_lowercase();
-                    let w = if has_pure_algo && has_spec && (kl.contains("both") || kl.contains("plus")) {
+                    let w = if has_pure_algo
+                        && has_spec
+                        && (kl.contains("both") || kl.contains("plus"))
+                    {
                         8.0
                     } else if (has_pure_algo && kl.contains("aeneas") && !kl.contains("plus"))
                         || (!has_rust && has_spec && kl.contains("lean4"))

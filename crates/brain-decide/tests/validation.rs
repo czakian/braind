@@ -143,6 +143,78 @@ fn input_block_validation_rejects_every_malformed_kind() {
             },
         ),
         (
+            "empty record kind",
+            InputBlock::Record {
+                reference: "braind:01ABC".into(),
+                record_kind: "  ".into(),
+                title: "T".into(),
+                confidence: None,
+                body: "B".into(),
+                evidence_refs: vec![],
+            },
+        ),
+        (
+            "record confidence out of range",
+            InputBlock::Record {
+                reference: "braind:01ABC".into(),
+                record_kind: "fact".into(),
+                title: "T".into(),
+                confidence: Some(1.2),
+                body: "B".into(),
+                evidence_refs: vec![],
+            },
+        ),
+        (
+            "record confidence NaN",
+            InputBlock::Record {
+                reference: "braind:01ABC".into(),
+                record_kind: "fact".into(),
+                title: "T".into(),
+                confidence: Some(f64::NAN),
+                body: "B".into(),
+                evidence_refs: vec![],
+            },
+        ),
+        (
+            "table blank column name",
+            InputBlock::Table {
+                name: "t".into(),
+                schema_note: None,
+                columns: vec!["a".into(), "  ".into()],
+                rows: vec![],
+            },
+        ),
+        (
+            "image wrong mime family",
+            InputBlock::Image {
+                label: None,
+                mime_type: "application/pdf".into(),
+                source: MediaSource::Uri {
+                    uri: "https://example.com/a.pdf".into(),
+                },
+            },
+        ),
+        (
+            "image unsupported uri scheme",
+            InputBlock::Image {
+                label: None,
+                mime_type: "image/png".into(),
+                source: MediaSource::Uri {
+                    uri: "file:///etc/passwd".into(),
+                },
+            },
+        ),
+        (
+            "document wrong mime family",
+            InputBlock::Document {
+                label: None,
+                mime_type: "image/png".into(),
+                source: MediaSource::Uri {
+                    uri: "https://example.com/a.png".into(),
+                },
+            },
+        ),
+        (
             "empty command_output command",
             InputBlock::CommandOutput {
                 command: "".into(),

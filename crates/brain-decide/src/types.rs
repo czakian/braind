@@ -1,6 +1,7 @@
 //! Typed input data blocks, closed-set questions, and calibrated answers.
 
 use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,6 +12,22 @@ use crate::error::{DecideError, Result};
 pub const MAX_QUESTIONS_PER_BATCH: usize = 1000;
 pub const MIN_OPTIONS: usize = 2;
 pub const MAX_OPTIONS: usize = 255;
+
+/// Allowlist of document MIME types matching `google-genai 3.12.0` `DocumentContentMimeType`.
+pub const ALLOWED_DOCUMENT_MIMES: &[&str] = &[
+    "application/pdf",
+    "text/csv",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.ms-excel",
+    "application/vnd.oasis.opendocument.spreadsheet",
+];
 
 /// How structured `InputBlock`s are serialized into text segments for the
 /// decision model. We support two deterministic formats so `brain-evals`
@@ -213,15 +230,27 @@ impl InputBlock {
             ),
             Self::Record {
                 reference,
+                record_kind,
                 title,
+                confidence,
                 body,
                 ..
             } => {
-                if reference.trim().is_empty() || title.trim().is_empty() || body.trim().is_empty()
+                if reference.trim().is_empty()
+                    || record_kind.trim().is_empty()
+                    || title.trim().is_empty()
+                    || body.trim().is_empty()
                 {
                     return Err(DecideError::InvalidRequest(format!(
-                        "blocks[{idx}] (record): reference, title, and body must be non-empty"
+                        "blocks[{idx}] (record): reference, record_kind, title, and body must be non-empty"
                     )));
+                }
+                if let Some(c) = confidence {
+                    if !c.is_finite() || !(0.0..=1.0).contains(c) {
+                        return Err(DecideError::InvalidRequest(format!(
+                            "blocks[{idx}] (record): confidence must be finite in [0.0, 1.0], got {c}"
+                        )));
+                    }
                 }
                 Ok(())
             }
@@ -246,6 +275,13 @@ impl InputBlock {
                         "blocks[{idx}] (table): name and columns must be non-empty"
                     )));
                 }
+                for (c_idx, col) in columns.iter().enumerate() {
+                    if col.trim().is_empty() {
+                        return Err(DecideError::InvalidRequest(format!(
+                            "blocks[{idx}] (table): columns[{c_idx}] must not be blank"
+                        )));
+                    }
+                }
                 for (r_idx, row) in rows.iter().enumerate() {
                     if row.len() != columns.len() {
                         return Err(DecideError::InvalidRequest(format!(
@@ -269,9 +305,19 @@ impl InputBlock {
 }
 
 fn validate_media(idx: usize, kind: &str, mime_type: &str, source: &MediaSource) -> Result<()> {
-    if mime_type.trim().is_empty() || !mime_type.contains('/') {
+    let mime = mime_type.trim();
+    if kind == "image" {
+        let valid_img = mime
+            .strip_prefix("image/")
+            .is_some_and(|sub| !sub.is_empty() && !sub.contains('/') && !sub.chars().any(char::is_whitespace));
+        if !valid_img {
+            return Err(DecideError::InvalidRequest(format!(
+                "blocks[{idx}] (image): expected image/<subtype> mime_type, got {mime_type:?}"
+            )));
+        }
+    } else if !ALLOWED_DOCUMENT_MIMES.contains(&mime) {
         return Err(DecideError::InvalidRequest(format!(
-            "blocks[{idx}] ({kind}): invalid mime_type {mime_type:?}"
+            "blocks[{idx}] (document): unsupported document mime_type {mime_type:?}"
         )));
     }
     match source {
@@ -291,9 +337,16 @@ fn validate_media(idx: usize, kind: &str, mime_type: &str, source: &MediaSource)
                 })?;
         }
         MediaSource::Uri { uri } => {
-            if uri.trim().is_empty() {
+            let trimmed = uri.trim();
+            let valid_scheme = trimmed.starts_with("https://")
+                || trimmed.starts_with("http://")
+                || trimmed.starts_with("gs://");
+            if !valid_scheme
+                || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+                || trimmed.split_once("://").is_none_or(|(_, rest)| rest.is_empty())
+            {
                 return Err(DecideError::InvalidRequest(format!(
-                    "blocks[{idx}] ({kind}): uri must not be empty"
+                    "blocks[{idx}] ({kind}): uri must be a valid https://, http://, or gs:// URL without whitespace"
                 )));
             }
         }
@@ -329,9 +382,7 @@ pub enum DecisionQuestion {
 }
 
 fn valid_identifier(id: &str) -> bool {
-    !id.is_empty()
-        && id.trim() == id
-        && !id.chars().any(|c| c.is_control())
+    !id.is_empty() && id.trim() == id && !id.chars().any(|c| c.is_control())
 }
 
 impl DecisionQuestion {
@@ -437,6 +488,19 @@ impl DecisionRequest {
     /// Deterministic SHA-256 hex digest of the canonical input blocks.
     pub fn input_digest(&self) -> String {
         let bytes = serde_json::to_vec(&self.blocks).unwrap_or_default();
+        let mut h = Sha256::new();
+        h.update(&bytes);
+        format!("{:x}", h.finalize())
+    }
+
+    /// Deterministic SHA-256 hex digest covering blocks, questions, and effective render format.
+    pub fn request_digest(&self) -> String {
+        let payload = serde_json::json!({
+            "blocks": self.blocks,
+            "questions": self.questions,
+            "render_format": self.render_format.unwrap_or_default(),
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
         let mut h = Sha256::new();
         h.update(&bytes);
         format!("{:x}", h.finalize())

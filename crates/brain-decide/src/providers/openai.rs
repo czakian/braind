@@ -2,23 +2,26 @@
 //! closed-set [`DecisionProvider`] batch contract for local models (`vLLM`,
 //! `llama.cpp`) or alternative hosted endpoints (OpenRouter, OpenAI).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::budget::{BudgetGuard, BudgetLimits};
 use crate::error::{DecideError, Result};
+use crate::providers::gemini::{read_secret_file, sanitize_error_text};
 use crate::render::{estimate_request_tokens, render_blocks, RenderedPart};
 use crate::types::{
     CalibrationKind, DecisionAnswer, DecisionQuestion, DecisionRequest, DecisionResponse,
     DecisionUsage, MediaSource, ProviderCapabilities, MAX_QUESTIONS_PER_BATCH,
 };
 use crate::DecisionProvider;
+
+pub const DEFAULT_OPENAI_MAX_OUTPUT_TOKENS: u64 = 1024;
 
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatConfig {
@@ -29,6 +32,7 @@ pub struct OpenAiCompatConfig {
     pub api_key_env: Option<String>,
     pub supports_images: bool,
     pub use_logprobs: bool,
+    pub max_output_tokens: u64,
     pub timeout: Duration,
     pub budget: BudgetLimits,
 }
@@ -40,9 +44,10 @@ impl Default for OpenAiCompatConfig {
             model: "local-decision-model".into(),
             base_url: "http://127.0.0.1:8000/v1".into(),
             api_key_file: None,
-            api_key_env: Some("OPENAI_API_KEY".into()),
+            api_key_env: None,
             supports_images: false,
             use_logprobs: false,
+            max_output_tokens: DEFAULT_OPENAI_MAX_OUTPUT_TOKENS,
             timeout: Duration::from_secs(60),
             budget: BudgetLimits::free_tier(),
         }
@@ -52,16 +57,24 @@ impl Default for OpenAiCompatConfig {
 pub struct OpenAiCompatProvider {
     cfg: OpenAiCompatConfig,
     client: reqwest::Client,
-    budget: BudgetGuard,
+    budget: Arc<BudgetGuard>,
 }
 
 impl OpenAiCompatProvider {
     pub fn new(cfg: OpenAiCompatConfig) -> Result<Self> {
+        let budget = Arc::new(BudgetGuard::new(cfg.budget));
+        Self::with_shared_budget(cfg, budget)
+    }
+
+    pub fn with_shared_budget(
+        cfg: OpenAiCompatConfig,
+        budget: Arc<BudgetGuard>,
+    ) -> Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(cfg.timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| DecideError::Config(format!("failed to build HTTP client: {e}")))?;
-        let budget = BudgetGuard::new(cfg.budget);
         Ok(Self {
             cfg,
             client,
@@ -69,20 +82,15 @@ impl OpenAiCompatProvider {
         })
     }
 
+    pub fn budget_guard(&self) -> &BudgetGuard {
+        &self.budget
+    }
+
     fn optional_api_key(&self) -> Result<Option<String>> {
         if let Some(path) = &self.cfg.api_key_file {
             let expanded = expand_tilde(path);
-            if expanded.exists() {
-                let raw = std::fs::read_to_string(&expanded).map_err(|e| {
-                    DecideError::MissingCredentials {
-                        provider: self.cfg.profile_name.clone(),
-                        detail: format!("cannot read {}: {e}", expanded.display()),
-                    }
-                })?;
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() {
-                    return Ok(Some(trimmed.to_string()));
-                }
+            if let Some(key) = read_secret_file(&self.cfg.profile_name, &expanded)? {
+                return Ok(Some(key));
             }
         }
         if let Some(env_name) = &self.cfg.api_key_env {
@@ -108,6 +116,7 @@ fn expand_tilde(path: &Path) -> PathBuf {
 
 #[derive(Debug, Deserialize)]
 struct ChatCompletionResponse {
+    #[serde(default)]
     choices: Vec<ChatChoice>,
     #[serde(default)]
     usage: Option<ChatUsage>,
@@ -179,7 +188,7 @@ fn describe_questions(questions: &BTreeMap<String, DecisionQuestion>) -> String 
                 instructions,
                 levels,
             } => {
-                let indexed: IndexMap<String, &String> = levels
+                let indexed: BTreeMap<String, &String> = levels
                     .iter()
                     .enumerate()
                     .map(|(i, s)| (i.to_string(), s))
@@ -199,12 +208,57 @@ fn describe_questions(questions: &BTreeMap<String, DecisionQuestion>) -> String 
 fn strip_code_fences(raw: &str) -> &str {
     let t = raw.trim();
     if let Some(rest) = t.strip_prefix("```") {
-        let rest = rest.strip_prefix("json").unwrap_or(rest).trim_start();
-        if let Some(inner) = rest.strip_suffix("```") {
-            return inner.trim();
+        let after_lang = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest);
+        // Only treat as a fenced block when the opening fence ends at a newline or whitespace.
+        if after_lang.starts_with(['\n', '\r']) {
+            let inner = after_lang.trim_start();
+            if let Some(stripped) = inner.strip_suffix("```") {
+                return stripped.trim();
+            }
         }
     }
     t
+}
+
+/// Overflow-safe normalization of strictly nonnegative finite weights.
+/// Scales by `max_w` before summing so e.g. `[1e308, 1e308]` yields `[0.5, 0.5]`.
+fn normalize_weights(provider: &str, qid: &str, raw: &[f64]) -> Result<Vec<f64>> {
+    if raw.is_empty() {
+        return Err(DecideError::ProviderWire {
+            provider: provider.into(),
+            detail: format!("question {qid:?}: empty weight vector"),
+        });
+    }
+    let mut max_w = 0.0f64;
+    for (i, &w) in raw.iter().enumerate() {
+        if !w.is_finite() || w < 0.0 {
+            return Err(DecideError::ProviderWire {
+                provider: provider.into(),
+                detail: format!("question {qid:?}: weight[{i}] must be finite and >= 0, got {w}"),
+            });
+        }
+        if w > max_w {
+            max_w = w;
+        }
+    }
+    if max_w == 0.0 {
+        return Err(DecideError::ProviderWire {
+            provider: provider.into(),
+            detail: format!("question {qid:?}: all weights are zero"),
+        });
+    }
+    let scaled: Vec<f64> = raw.iter().map(|&w| w / max_w).collect();
+    let sum: f64 = scaled.iter().sum();
+    if !sum.is_finite() || sum <= 0.0 {
+        return Err(DecideError::ProviderWire {
+            provider: provider.into(),
+            detail: format!("question {qid:?}: normalized weight sum invalid ({sum})"),
+        });
+    }
+    Ok(scaled.into_iter().map(|s| s / sum).collect())
 }
 
 #[async_trait]
@@ -250,8 +304,10 @@ impl DecisionProvider for OpenAiCompatProvider {
             }
         }
 
+        let api_key = self.optional_api_key()?;
         let q_prompt = describe_questions(&request.questions);
-        let est_tokens = estimate_request_tokens(&parts, q_prompt.len() + 512);
+        let max_out = self.cfg.max_output_tokens.max(1);
+        let est_tokens = estimate_request_tokens(&parts, q_prompt.len() + build_system_prompt().len() + 64, max_out);
         let reservation = self.budget.reserve(est_tokens)?;
 
         let mut user_content: Vec<Value> = Vec::new();
@@ -278,20 +334,22 @@ impl DecisionProvider for OpenAiCompatProvider {
             "text": format!("QUESTIONS TO EVALUATE:\n{q_prompt}")
         }));
 
-        let user_msg_content = if !self.cfg.supports_images && user_content.iter().all(|c| c["type"] == "text") {
-            let joined = user_content
-                .iter()
-                .filter_map(|c| c["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            Value::String(joined)
-        } else {
-            Value::Array(user_content)
-        };
+        let user_msg_content =
+            if !self.cfg.supports_images && user_content.iter().all(|c| c["type"] == "text") {
+                let joined = user_content
+                    .iter()
+                    .filter_map(|c| c["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                Value::String(joined)
+            } else {
+                Value::Array(user_content)
+            };
 
         let mut body = json!({
             "model": self.cfg.model,
             "temperature": 0.0,
+            "max_tokens": max_out,
             "response_format": { "type": "json_object" },
             "messages": [
                 { "role": "system", "content": build_system_prompt() },
@@ -304,24 +362,25 @@ impl DecisionProvider for OpenAiCompatProvider {
 
         let endpoint = format!("{}/chat/completions", self.cfg.base_url.trim_end_matches('/'));
         let mut req_builder = self.client.post(&endpoint).json(&body);
-        if let Some(key) = self.optional_api_key()? {
+        if let Some(ref key) = api_key {
             req_builder = req_builder.bearer_auth(key);
         }
 
         let started = Instant::now();
         let resp = req_builder.send().await.map_err(|e| DecideError::ProviderWire {
             provider: self.cfg.profile_name.clone(),
-            detail: e.to_string(),
+            detail: sanitize_error_text(&e.without_url().to_string(), api_key.as_deref()),
         })?;
         let latency_ms = started.elapsed().as_millis() as u64;
         let status = resp.status();
         let bytes = resp.bytes().await.map_err(|e| DecideError::ProviderWire {
             provider: self.cfg.profile_name.clone(),
-            detail: e.to_string(),
+            detail: sanitize_error_text(&e.without_url().to_string(), api_key.as_deref()),
         })?;
 
         if !status.is_success() {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let text =
+                sanitize_error_text(&String::from_utf8_lossy(&bytes), api_key.as_deref());
             if status.as_u16() == 402 || status.as_u16() == 429 {
                 return Err(DecideError::QuotaOrBilling {
                     provider: self.cfg.profile_name.clone(),
@@ -340,6 +399,16 @@ impl DecisionProvider for OpenAiCompatProvider {
                 provider: self.cfg.profile_name.clone(),
                 detail: format!("invalid chat completion JSON: {e}"),
             })?;
+
+        // Reconcile reported usage immediately before semantic validation so
+        // empty choices or malformed model JSON still account for spent tokens.
+        let reported_usage = parsed.usage.as_ref().map(|u| (u.prompt_tokens, u.completion_tokens));
+        if let Some((prompt_t, comp_t)) = reported_usage {
+            reservation.commit_actual(prompt_t.saturating_add(comp_t));
+        }
+        let (input_tokens, output_tokens) =
+            reported_usage.unwrap_or((est_tokens.saturating_sub(max_out), 0));
+
         let first = parsed
             .choices
             .first()
@@ -359,34 +428,36 @@ impl DecisionProvider for OpenAiCompatProvider {
         let logprob_scale = first.logprobs.as_ref().and_then(|lp| {
             if lp.content.is_empty() {
                 None
-            } else {
+            } else if lp.content.iter().all(|t| t.logprob.is_finite() && t.logprob <= 0.0) {
                 let mean_lp =
                     lp.content.iter().map(|t| t.logprob).sum::<f64>() / (lp.content.len() as f64);
                 Some(mean_lp.exp().clamp(0.0, 1.0))
+            } else {
+                None
             }
         });
 
         let payload: Value =
-            serde_json::from_str(strip_code_fences(content)).map_err(|e| DecideError::ProviderWire {
-                provider: self.cfg.profile_name.clone(),
-                detail: format!("model did not emit valid JSON object: {e}"),
+            serde_json::from_str(strip_code_fences(content)).map_err(|e| {
+                DecideError::ProviderWire {
+                    provider: self.cfg.profile_name.clone(),
+                    detail: format!("model did not emit valid JSON: {e}"),
+                }
             })?;
-        let ans_map = payload
-            .get("answers")
-            .and_then(Value::as_object)
-            .unwrap_or_else(|| payload.as_object().expect("checked json object"));
-
-        let input_tokens = parsed
-            .usage
-            .as_ref()
-            .map(|u| u.prompt_tokens)
-            .unwrap_or(est_tokens);
-        let output_tokens = parsed
-            .usage
-            .as_ref()
-            .map(|u| u.completion_tokens)
-            .unwrap_or(0);
-        reservation.commit_actual(input_tokens.saturating_add(output_tokens));
+        let root_obj = payload.as_object().ok_or_else(|| DecideError::ProviderWire {
+            provider: self.cfg.profile_name.clone(),
+            detail: "model output must be a JSON object".into(),
+        })?;
+        let ans_map = match root_obj.get("answers") {
+            Some(Value::Object(map)) => map,
+            Some(_) => {
+                return Err(DecideError::ProviderWire {
+                    provider: self.cfg.profile_name.clone(),
+                    detail: "model output field `answers` must be a JSON object".into(),
+                });
+            }
+            None => root_obj,
+        };
 
         let mut answers = BTreeMap::new();
         for (qid, q) in &request.questions {
@@ -394,7 +465,8 @@ impl DecisionProvider for OpenAiCompatProvider {
                 provider: self.cfg.profile_name.clone(),
                 detail: format!("model output missing answer for question {qid:?}"),
             })?;
-            let converted = decode_compat_answer(&self.cfg.profile_name, qid, q, entry, logprob_scale)?;
+            let converted =
+                decode_compat_answer(&self.cfg.profile_name, qid, q, entry, logprob_scale)?;
             answers.insert(qid.clone(), converted);
         }
 
@@ -444,8 +516,13 @@ fn decode_compat_answer(
                 .ok_or_else(|| DecideError::ProviderWire {
                     provider: provider.into(),
                     detail: format!("question {qid:?}: expected numeric probability"),
-                })?
-                .clamp(0.0, 1.0);
+                })?;
+            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                return Err(DecideError::ProviderWire {
+                    provider: provider.into(),
+                    detail: format!("question {qid:?}: probability must be finite in [0, 1], got {p}"),
+                });
+            }
             let raw_conf = p.max(1.0 - p);
             Ok(DecisionAnswer::Boolean {
                 probability: p,
@@ -461,32 +538,36 @@ fn decode_compat_answer(
                     provider: provider.into(),
                     detail: format!("question {qid:?}: expected probabilities object"),
                 })?;
+            let expected_keys: BTreeSet<&str> = options.keys().map(String::as_str).collect();
+            let got_keys: BTreeSet<&str> = raw_probs.keys().map(String::as_str).collect();
+            if expected_keys != got_keys {
+                return Err(DecideError::ProviderWire {
+                    provider: provider.into(),
+                    detail: format!(
+                        "question {qid:?}: probability keys do not match requested options"
+                    ),
+                });
+            }
+            let keys: Vec<String> = options.keys().cloned().collect();
+            let mut weights = Vec::with_capacity(keys.len());
+            for k in &keys {
+                let w = raw_probs[k].as_f64().ok_or_else(|| DecideError::ProviderWire {
+                    provider: provider.into(),
+                    detail: format!("question {qid:?}: probabilities[{k}] must be a number"),
+                })?;
+                weights.push(w);
+            }
+            let norm = normalize_weights(provider, qid, &weights)?;
             let mut probs = BTreeMap::new();
-            let mut sum = 0.0f64;
-            for k in options.keys() {
-                let v = raw_probs
-                    .get(k)
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0)
-                    .max(0.0);
-                probs.insert(k.clone(), v);
-                sum += v;
-            }
-            if sum <= 0.0 {
-                let unif = 1.0 / (options.len() as f64);
-                for v in probs.values_mut() {
-                    *v = unif;
+            let mut selected = keys[0].clone();
+            let mut p_max = -1.0f64;
+            for (k, p) in keys.into_iter().zip(norm) {
+                if p > p_max {
+                    p_max = p;
+                    selected = k.clone();
                 }
-            } else {
-                for v in probs.values_mut() {
-                    *v /= sum;
-                }
+                probs.insert(k, p);
             }
-            let (selected, p_max) = probs
-                .iter()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(k, v)| (k.clone(), *v))
-                .unwrap();
             Ok(DecisionAnswer::Choice {
                 selected,
                 probabilities: probs,
@@ -501,48 +582,54 @@ fn decode_compat_answer(
                     provider: provider.into(),
                     detail: format!("question {qid:?}: expected probabilities object"),
                 })?;
+            let expected_keys: BTreeSet<String> =
+                (0..levels.len()).map(|i| i.to_string()).collect();
+            let got_keys: BTreeSet<String> = raw_probs.keys().cloned().collect();
+            if expected_keys != got_keys {
+                return Err(DecideError::ProviderWire {
+                    provider: provider.into(),
+                    detail: format!(
+                        "question {qid:?}: rubric probability keys do not match 0..{}",
+                        levels.len()
+                    ),
+                });
+            }
+            let mut weights = Vec::with_capacity(levels.len());
+            for i in 0..levels.len() {
+                let key = i.to_string();
+                let w = raw_probs[&key]
+                    .as_f64()
+                    .ok_or_else(|| DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!("question {qid:?}: probabilities[{key}] must be a number"),
+                    })?;
+                weights.push(w);
+            }
+            // Compute ALL numeric scores and variance in strictly numeric level order
+            // (0, 1, ..., n-1) rather than BTreeMap lexicographic order!
+            let norm = normalize_weights(provider, qid, &weights)?;
             let mut probs = BTreeMap::new();
             let mut legend = BTreeMap::new();
-            let mut sum = 0.0f64;
-            for (i, desc) in levels.iter().enumerate() {
-                let key = i.to_string();
-                let v = raw_probs
-                    .get(&key)
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0)
-                    .max(0.0);
-                probs.insert(key.clone(), v);
-                legend.insert(key, desc.clone());
-                sum += v;
-            }
-            if sum <= 0.0 {
-                let unif = 1.0 / (levels.len() as f64);
-                for v in probs.values_mut() {
-                    *v = unif;
-                }
-            } else {
-                for v in probs.values_mut() {
-                    *v /= sum;
-                }
-            }
             let mut expected = 0.0f64;
             let mut top_level = 0usize;
             let mut p_max = -1.0f64;
-            for (i, (_, p)) in probs.iter().enumerate() {
-                expected += (i as f64) * (*p);
-                if *p > p_max {
-                    p_max = *p;
+            for (i, (&p, desc)) in norm.iter().zip(levels.iter()).enumerate() {
+                expected += (i as f64) * p;
+                if p > p_max {
+                    p_max = p;
                     top_level = i;
                 }
+                let key = i.to_string();
+                probs.insert(key.clone(), p);
+                legend.insert(key, desc.clone());
             }
             let denom = (levels.len().saturating_sub(1)).max(1) as f64;
-            // Spread-aware confidence: 1 - normalized standard deviation around expected_score.
-            let variance: f64 = probs
+            let variance: f64 = norm
                 .iter()
                 .enumerate()
-                .map(|(i, (_, p))| {
+                .map(|(i, &p)| {
                     let d = (i as f64) - expected;
-                    (*p) * d * d
+                    p * d * d
                 })
                 .sum();
             let max_sd = 0.5 * denom;

@@ -1,5 +1,13 @@
-//! Free-tier and spend-ceiling budget enforcement wrapping [`crate::budget_kernel`].
+//! Free-tier and spend-ceiling sliding-window budget guard wrapping
+//! [`crate::budget_kernel`].
+//!
+//! Important contract note: preflight reservations use conservative
+//! **estimated** token counts (plus explicit completion allowance on generative
+//! adapters) because tokenizers differ across upstream services. This prevents
+//! accidental runaway or burst calls, while actual upstream billing ceilings
+//! remain enforced by the provider account's spend cap.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -13,8 +21,11 @@ use crate::error::{DecideError, Result};
 pub const FREE_TIER_DEFAULT_RPM: u64 = 150;
 pub const FREE_TIER_DEFAULT_TPM: u64 = 40_000;
 pub const FREE_TIER_DEFAULT_RPD: u64 = 5_000;
-/// Default cumulative token cap per process (~$0.025 even at $0.10/1M tokens).
+/// Default cumulative token cap per shared quota scope (~$0.025 at $0.10/1M tokens).
 pub const FREE_TIER_DEFAULT_TOTAL_TOKENS: u64 = 250_000;
+
+const MINUTE_WINDOW: Duration = Duration::from_secs(60);
+const DAY_WINDOW: Duration = Duration::from_secs(86_400);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -52,16 +63,58 @@ pub struct BudgetSnapshot {
 }
 
 #[derive(Debug)]
+struct MinuteEntry {
+    id: u64,
+    at: Instant,
+    tokens: u64,
+}
+
+#[derive(Debug)]
 struct WindowState {
-    minute_started: Instant,
-    day_started: Instant,
-    rpm_used: u64,
-    tpm_used: u64,
-    rpd_used: u64,
+    next_id: u64,
+    minute_entries: VecDeque<MinuteEntry>,
+    day_entries: VecDeque<Instant>,
     total_tokens_used: u64,
 }
 
-/// Thread-safe sliding-window rate and token budget guard.
+impl WindowState {
+    fn prune(&mut self, now: Instant) {
+        while let Some(front) = self.minute_entries.front() {
+            if now.saturating_duration_since(front.at) >= MINUTE_WINDOW {
+                self.minute_entries.pop_front();
+            } else {
+                break;
+            }
+        }
+        while let Some(front) = self.day_entries.front() {
+            if now.saturating_duration_since(*front) >= DAY_WINDOW {
+                self.day_entries.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn rpm_used(&self) -> u64 {
+        self.minute_entries.len() as u64
+    }
+
+    fn tpm_used(&self) -> u64 {
+        self.minute_entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.tokens))
+    }
+
+    fn rpd_used(&self) -> u64 {
+        self.day_entries.len() as u64
+    }
+}
+
+/// Thread-safe true sliding-window rate and token budget guard.
+///
+/// Profiles sharing an upstream quota scope share one `Arc<BudgetGuard>`.
+/// Unreconciled reservations (timeouts, transport errors) keep their
+/// conservative estimated token charge rather than freeing quota blindly.
 #[derive(Debug)]
 pub struct BudgetGuard {
     limits: BudgetLimits,
@@ -76,15 +129,12 @@ impl Default for BudgetGuard {
 
 impl BudgetGuard {
     pub fn new(limits: BudgetLimits) -> Self {
-        let now = Instant::now();
         Self {
             limits,
             state: Mutex::new(WindowState {
-                minute_started: now,
-                day_started: now,
-                rpm_used: 0,
-                tpm_used: 0,
-                rpd_used: 0,
+                next_id: 1,
+                minute_entries: VecDeque::new(),
+                day_entries: VecDeque::new(),
                 total_tokens_used: 0,
             }),
         }
@@ -95,52 +145,58 @@ impl BudgetGuard {
     }
 
     pub fn snapshot(&self) -> BudgetSnapshot {
+        self.snapshot_at(Instant::now())
+    }
+
+    pub fn snapshot_at(&self, now: Instant) -> BudgetSnapshot {
         let mut st = self.state.lock().expect("budget mutex poisoned");
-        Self::roll_windows(&mut st, Instant::now());
+        st.prune(now);
         BudgetSnapshot {
-            rpm_used: st.rpm_used,
-            tpm_used: st.tpm_used,
-            rpd_used: st.rpd_used,
+            rpm_used: st.rpm_used(),
+            tpm_used: st.tpm_used(),
+            rpd_used: st.rpd_used(),
             total_tokens_used: st.total_tokens_used,
             limits: self.limits,
         }
     }
 
-    fn roll_windows(st: &mut WindowState, now: Instant) {
-        if now.duration_since(st.minute_started) >= Duration::from_secs(60) {
-            st.minute_started = now;
-            st.rpm_used = 0;
-            st.tpm_used = 0;
-        }
-        if now.duration_since(st.day_started) >= Duration::from_secs(86_400) {
-            st.day_started = now;
-            st.rpd_used = 0;
-        }
+    /// Check and reserve `est_tokens` against all four caps at `Instant::now()`.
+    pub fn reserve(&self, est_tokens: u64) -> Result<BudgetReservation<'_>> {
+        self.reserve_at(Instant::now(), est_tokens)
     }
 
-    /// Check and reserve `est_tokens` against all four caps via the verified kernel.
-    pub fn reserve(&self, est_tokens: u64) -> Result<BudgetReservation<'_>> {
+    /// Check and reserve `est_tokens` against all four caps at an explicit clock `now`.
+    pub fn reserve_at(&self, now: Instant, est_tokens: u64) -> Result<BudgetReservation<'_>> {
         let req_tokens = est_tokens.max(1);
         let mut st = self.state.lock().expect("budget mutex poisoned");
-        Self::roll_windows(&mut st, Instant::now());
+        st.prune(now);
+        let rpm_used = st.rpm_used();
+        let tpm_used = st.tpm_used();
+        let rpd_used = st.rpd_used();
         match admit_budget(
-            st.rpm_used,
+            rpm_used,
             self.limits.max_rpm,
-            st.tpm_used,
+            tpm_used,
             self.limits.max_tpm,
-            st.rpd_used,
+            rpd_used,
             self.limits.max_rpd,
             st.total_tokens_used,
             self.limits.max_total_tokens,
             req_tokens,
         ) {
-            Ok((rpm, tpm, rpd, total)) => {
-                st.rpm_used = rpm;
-                st.tpm_used = tpm;
-                st.rpd_used = rpd;
+            Ok((_rpm, _tpm, _rpd, total)) => {
+                let id = st.next_id;
+                st.next_id = st.next_id.wrapping_add(1).max(1);
+                st.minute_entries.push_back(MinuteEntry {
+                    id,
+                    at: now,
+                    tokens: req_tokens,
+                });
+                st.day_entries.push_back(now);
                 st.total_tokens_used = total;
                 Ok(BudgetReservation {
                     guard: self,
+                    entry_id: id,
                     reserved_tokens: req_tokens,
                 })
             }
@@ -151,16 +207,16 @@ impl BudgetGuard {
                         self.limits.max_tpm
                     ),
                     2 => format!(
-                        "free-tier RPM cap reached ({}/{})",
-                        st.rpm_used, self.limits.max_rpm
+                        "free-tier RPM cap reached ({rpm_used}/{})",
+                        self.limits.max_rpm
                     ),
                     3 => format!(
-                        "free-tier TPM cap exceeded ({} + {req_tokens} > {})",
-                        st.tpm_used, self.limits.max_tpm
+                        "free-tier TPM cap exceeded ({tpm_used} + {req_tokens} > {})",
+                        self.limits.max_tpm
                     ),
                     4 => format!(
-                        "free-tier RPD cap reached ({}/{})",
-                        st.rpd_used, self.limits.max_rpd
+                        "free-tier RPD cap reached ({rpd_used}/{})",
+                        self.limits.max_rpd
                     ),
                     _ => format!(
                         "cumulative token budget exceeded ({} + {req_tokens} > {})",
@@ -172,26 +228,41 @@ impl BudgetGuard {
         }
     }
 
-    fn reconcile(&self, reserved_tokens: u64, actual_tokens: u64) {
-        if actual_tokens <= reserved_tokens {
-            return;
-        }
-        let extra = actual_tokens - reserved_tokens;
+    fn reconcile_at(&self, entry_id: u64, reserved_tokens: u64, actual_tokens: u64, now: Instant) {
         let mut st = self.state.lock().expect("budget mutex poisoned");
-        st.tpm_used = st.tpm_used.saturating_add(extra);
-        st.total_tokens_used = st.total_tokens_used.saturating_add(extra);
+        st.prune(now);
+        // Always adjust cumulative total_tokens_used to reflect provider-reported actuals
+        // (never refund below 0 and never drop excess even if the minute window already expired).
+        if actual_tokens > reserved_tokens {
+            let extra = actual_tokens - reserved_tokens;
+            st.total_tokens_used = st.total_tokens_used.saturating_add(extra);
+        }
+        // Update the reservation's OWN minute entry if it is still within its 60s window
+        // (leaving unrelated windows untouched).
+        if let Some(entry) = st.minute_entries.iter_mut().find(|e| e.id == entry_id) {
+            if actual_tokens > entry.tokens {
+                entry.tokens = actual_tokens;
+            }
+        }
     }
 }
 
 pub struct BudgetReservation<'a> {
     guard: &'a BudgetGuard,
+    entry_id: u64,
     reserved_tokens: u64,
 }
 
 impl BudgetReservation<'_> {
-    /// Record actual provider-reported input+output tokens if higher than estimated.
+    /// Record provider-reported input+output tokens against this reservation's
+    /// original window entry (and always against cumulative total usage).
     pub fn commit_actual(self, actual_tokens: u64) {
-        self.guard.reconcile(self.reserved_tokens, actual_tokens);
+        self.commit_actual_at(actual_tokens, Instant::now());
+    }
+
+    pub fn commit_actual_at(self, actual_tokens: u64, now: Instant) {
+        self.guard
+            .reconcile_at(self.entry_id, self.reserved_tokens, actual_tokens, now);
     }
 }
 
@@ -201,25 +272,76 @@ mod tests {
 
     #[test]
     fn budget_kernel_enforces_every_ceiling_and_avoids_overflow() {
-        // Code 1: zero or > tpm_cap
         assert_eq!(admit_budget(0, 10, 0, 100, 0, 100, 0, 1000, 0), Err(1));
         assert_eq!(admit_budget(0, 10, 0, 100, 0, 100, 0, 1000, 101), Err(1));
-        // Code 2: RPM full
         assert_eq!(admit_budget(10, 10, 0, 100, 0, 100, 0, 1000, 10), Err(2));
-        // Code 3: TPM overflow / u64::MAX safety
         assert_eq!(admit_budget(0, 10, 95, 100, 0, 100, 0, 1000, 6), Err(3));
         assert_eq!(
             admit_budget(0, 10, u64::MAX, u64::MAX, 0, 100, 0, u64::MAX, 1),
             Err(3)
         );
-        // Code 4: RPD full
         assert_eq!(admit_budget(0, 10, 0, 100, 50, 50, 0, 1000, 10), Err(4));
-        // Code 5: Total cap exceeded
         assert_eq!(admit_budget(0, 10, 0, 100, 0, 50, 995, 1000, 6), Err(5));
-        // Exact boundary admit
         assert_eq!(
             admit_budget(9, 10, 90, 100, 49, 50, 990, 1000, 10),
             Ok((10, 100, 50, 1000))
         );
+    }
+
+    #[test]
+    fn sliding_window_prevents_boundary_burst_and_reconciles_own_entry() {
+        let guard = BudgetGuard::new(BudgetLimits {
+            max_rpm: 1,
+            max_tpm: 100,
+            max_rpd: 10,
+            max_total_tokens: 200,
+        });
+        let t0 = Instant::now();
+        // Call at t = 59.9s occupies the sliding 60s window.
+        let r1 = guard.reserve_at(t0 + Duration::from_millis(59_900), 60).unwrap();
+        // Call at t = 60.1s MUST still be blocked (true sliding window, not fixed reset!).
+        assert!(matches!(
+            guard.reserve_at(t0 + Duration::from_millis(60_100), 10),
+            Err(DecideError::BudgetExceeded(_))
+        ));
+        // Late reconciliation after t0 + 120s must NOT charge the new minute window,
+        // while still updating cumulative total_tokens_used.
+        r1.commit_actual_at(90, t0 + Duration::from_secs(125));
+        let snap = guard.snapshot_at(t0 + Duration::from_secs(125));
+        assert_eq!(snap.rpm_used, 0);
+        assert_eq!(snap.tpm_used, 0);
+        assert_eq!(snap.total_tokens_used, 90);
+        // After 60s have elapsed since the first call, a new reservation fits cleanly.
+        let r2 = guard.reserve_at(t0 + Duration::from_secs(125), 80).unwrap();
+        // Unreconciled reservation keeps its conservative charge when dropped.
+        let _unreconciled = r2;
+        let snap2 = guard.snapshot_at(t0 + Duration::from_secs(126));
+        assert_eq!(snap2.tpm_used, 80);
+        assert_eq!(snap2.total_tokens_used, 170);
+    }
+
+    #[test]
+    fn concurrent_reservations_cannot_overshoot_estimate_cap() {
+        use std::sync::Arc;
+        let guard = Arc::new(BudgetGuard::new(BudgetLimits {
+            max_rpm: 100,
+            max_tpm: 100,
+            max_rpd: 100,
+            max_total_tokens: 100,
+        }));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let g = Arc::clone(&guard);
+            handles.push(std::thread::spawn(move || g.reserve(40).is_ok()));
+        }
+        let admitted = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|&ok| ok)
+            .count();
+        assert_eq!(admitted, 2);
+        let snap = guard.snapshot();
+        assert_eq!(snap.tpm_used, 80);
+        assert_eq!(snap.total_tokens_used, 80);
     }
 }

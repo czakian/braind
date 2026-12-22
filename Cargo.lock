@@ -606,9 +606,11 @@ name = "brain-evals"
 version = "0.1.0"
 dependencies = [
  "brain-core",
+ "brain-decide",
  "brain-embed",
  "brain-search",
  "brain-store",
+ "brain-verify",
  "braind",
  "chrono",
  "csv",

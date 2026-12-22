@@ -15,8 +15,11 @@ skill, Charon, Aeneas and a replayable proof. It publishes the same global
 to verify the installation without republishing the daemon.
 
 Run `./install.sh --lean4 --verify-braind` to re-extract and check the
-[bus cursor, cross-partition search and ColBERT proofs](verification/README.md)
-against the Rust in this checkout.
+[bus cursor, cross-partition search, ColBERT, budget, triage, and freshness proofs](verification/README.md)
+against the Rust in this checkout. `verification/verify.toml` declares the closed input set
+with **14 audited claims** and **3 negative-control mutants** (committed alongside the code
+with `lean-toolchain`, handwritten `.lean`, and `index.json`; generated `.llbc`, Aeneas `.lean`,
+and `.olean` stay ephemeral).
 
 ## Status: v1 rebuild in progress
 
@@ -35,12 +38,14 @@ The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)), revised 2026-09-07:
   SQL rows (never inlined; `view` descriptors say what a table holds and how
   to ask it, and the daemon backfills the live answer). Bridges (§9) are the
   device-driver seam to each source; three ship (corpus, row, view).
-- **Nine user-facing skills** — `/create-brain`, `/create-skill`, `/attach`,
-  `/detach`, `/learn`, `/relearn`, `/forget`, `/discover`, `/scheme` — over
-  eleven wire tools; their procedures live as records in `skills/braind`
-  and improve the way every other skill does. Brain names are hierarchical
-  paths (`plan/foo`, `skills/rust`) with an origin prefix reserved for
-  cross-host sharing.
+- **Ten user-facing skills** — `/create-brain`, `/create-skill`, `/attach`,
+  `/detach`, `/learn`, `/relearn`, `/forget`, `/discover`, `/scheme`,
+  `/decide` — over **14 MCP/gRPC/CLI verbs** (`attach`, `detach`, `discover`,
+  `delete`, `think`, `learn`, `relearn`, `forget`, `plan`, `state`, `query`,
+  `bus`, `decide`, `verify`); skill procedures live as records in
+  `skills/braind` and improve the way every other skill does. Brain names are
+  hierarchical paths (`plan/foo`, `skills/rust`) with an origin prefix reserved
+  for cross-host sharing.
 
 - **One thin daemon per host, no lifecycle freight.** A single `braind`
   serves every session over MCP; partitions load once and are shared, so
@@ -75,7 +80,9 @@ The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)), revised 2026-09-07:
 | Structure-aware chunker (~300 tok, zero overlap, breadcrumbs) | ✅ |
 | Encoders: **bge-m3 dense + answerai-colbert MaxSim on candle** (CUDA or CPU), pinned revisions; one geometry only (`brain-embed`, `--features candle[,cuda]`) | ✅ |
 | Retrieval: two-stage think (dense → MaxSim → score blend), envelopes + token budgets + cursor paging, expand, focus reports | ✅ |
-| Eval harness: graded query set over the seed corpora, nDCG/recall/MRR, `--gate` floor, frozen-fixture mode (`cargo run -p brain-evals`) | ✅ |
+| Eval harness: graded query set over the seed corpora, nDCG/recall/MRR, `--gate` floor, frozen-fixture mode, decision/triage suite (`--decide-gate`, opt-in `--live-decide`) (`cargo run -p brain-evals`) | ✅ |
+| Closed-set decision models (`brain-decide`): 9 typed `InputBlock`s, `boolean`/`choice`/`rubric` answers, `StructuredXml` default (`-16.5%` tokens vs `CanonicalJson`), `gemini`/`openai_compat`/`fixture` profiles, free-tier `BudgetGuard` ([docs/DECIDE-CALIBRATION.md](docs/DECIDE-CALIBRATION.md)) | ✅ |
+| Verification triage & replay (`brain-verify`): `VERIFY_RUBRIC_V1` triage, disposable Charon→Aeneas→Lean 4.36 replay, `ProofIndex` audit, negative-control mutants, SHA-256 freshness receipts, `EvidenceType::Proof`, opt-in `verifications` collection | ✅ |
 | Seed corpora: skill playbooks + starter personas (`skills/`, `personas/`) | ✅ |
 | Claude Code plugin content: command stubs, braind-agent definition, dev-tooling hooks ([clients/claude-code/](clients/claude-code/)) | ✅ |
 | Muse client: the nine skills + aliases, serena skill, braind-agent overlay, dev hooks; `brains` + `serena` MCP auto-registered by `install.sh` ([clients/muse/](clients/muse/)) | ✅ |
@@ -96,13 +103,40 @@ into `~/.local`; set `PROTOC=` if it's not on PATH.
 `cargo test --workspace` · `cargo clippy --workspace --all-targets` ·
 candle: `cargo test -p brain-embed --features candle -- --ignored --test-threads=1`
 (downloads ~2.3GB of models) · evals: `cargo run -p brain-evals`
-(`-- --fixtures --gate 0.746 --nav-gate 1.0 --route-gate 0.916` for the
-frozen retrieval floor plus the navigation and routing suites — the
-partition store is the only retrieval path) · crates: `brain-core`
-(record model, chunker, names, pointers), `brain-embed` (encoders +
+(`-- --fixtures --gate 0.746 --nav-gate 1.0 --route-gate 0.916 --decide-gate 0.90` for the
+frozen retrieval floor plus the navigation, routing, and decision/triage suites —
+add `--live-decide` only when intentionally running the 14 probes live against
+`gemini-decision-2` under `BudgetLimits { max_total_tokens: 17_999 }`) · crates: `brain-core`
+(record model including `EvidenceType::Proof`, chunker, names, pointers), `brain-decide`
+(typed closed-set decisions, providers, `BudgetGuard`), `brain-embed` (encoders +
 the f16 codec), `brain-store` (partitions + catalog), `brain-search`
-(the think pipeline: pool, rerank, blend, typed envelopes), `braind`
-(the daemon and its CLI), `brain-evals` (eval harness).
+(the think pipeline: pool, rerank, blend, typed envelopes), `brain-verify`
+(verification triage, disposable replay, proof auditing, freshness), `braind`
+(the daemon, 14 MCP/gRPC/CLI verbs including `decide` and `verify`), `brain-evals` (eval harness).
+
+Configure decision providers and local verification in `~/.braind/config.toml`
+(unknown keys refuse loudly):
+
+```toml
+[decide]
+default = "gemini" # or "fixture" / a named profile under [decide.providers.*]
+
+[verify]
+max_concurrent_replays = 1
+replay_timeout_secs = 180
+memory_mib = 4200
+# data_dir = "/path/to/lean4" # optional override
+```
+
+Proof workflow: commit `verify.toml`, `lean-toolchain`, handwritten `.lean`,
+`index.json`, and negative-control mutants alongside code (never `.llbc`,
+Aeneas `.lean`, or `.olean`). Triage with `braind verify triage --bundle <file.json|->`,
+replay with `braind verify replay verification/verify.toml` (local-only;
+`status`/`replay`/`freshness` refuse when `[grpc] allow_remote = true`), cite
+the resulting `proof_evidence_refs` as `EvidenceType::Proof`
+(`<rel-manifest.toml>#<Theorem>@<hex>`, ≥ 6 hex digits) in `learn`/`relearn`,
+optionally pass `brain` to catalogue receipts in `verifications`, and re-check
+drift with `braind verify freshness --receipt <file.json|->`.
 
 Install (systemd user unit; refuses to replace anything it did not
 install): `./install.sh --help`. Every install run also installs the

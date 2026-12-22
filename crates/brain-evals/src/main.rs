@@ -4,6 +4,7 @@
 
 mod ablation;
 mod corpus;
+mod decide_suite;
 mod eval;
 mod metrics;
 mod suites;
@@ -30,6 +31,7 @@ struct Output {
     lifecycle: suites::LifecycleReport,
     portability: suites::PortabilityReport,
     public: suites::PublicReport,
+    decide: decide_suite::DecideReport,
 }
 
 #[derive(Serialize)]
@@ -82,11 +84,13 @@ fn print_table(results: &[QueryResult], agg: &AggMetrics) {
 
 #[tokio::main]
 async fn main() {
-    // Parse --gate / --nav-gate / --route-gate <f64> and --fixtures.
+    // Parse --gate / --nav-gate / --route-gate / --decide-gate <f64> and flags.
     let mut gate: Option<f64> = None;
     let mut nav_gate: Option<f64> = None;
     let mut route_gate: Option<f64> = None;
+    let mut decide_gate: Option<f64> = None;
     let mut fixtures = false;
+    let mut live_decide = false;
     let mut sparse = false;
     let mut ablate = false;
     let mut candle = false;
@@ -115,6 +119,10 @@ async fn main() {
             "--route-gate" => {
                 route_gate = Some(floor("--route-gate", "routed-rate floor", &mut args_iter))
             }
+            "--decide-gate" => {
+                decide_gate = Some(floor("--decide-gate", "decide+triage pass-rate floor", &mut args_iter))
+            }
+            "--live-decide" => live_decide = true,
             // Load the frozen snapshot under crates/brain-evals/fixtures instead
             // of the live corpus, so the retrieval-code gate is stable across
             // prompt edits (§1f).
@@ -844,6 +852,47 @@ async fn main() {
     }
     println!();
 
+    // M6 decision calibration (14 frozen probes or opt-in --live-decide) and
+    // verification-triage benchmark suite (7 curated braind/lean4 cases).
+    let decide = decide_suite::run(&suite_fixtures, live_decide).await;
+    println!(
+        "decide (mode={}, probes={}, triage={}):",
+        decide.mode, decide.probe_requests, decide.triage_mode
+    );
+    println!(
+        "  ab_format  xml {}/{} (conf {:.4}, {} tok)  json {}/{} (conf {:.4}, {} tok)",
+        decide.ab_format.xml_passed,
+        decide.ab_format.xml_total,
+        decide.ab_format.xml_mean_conf,
+        decide.ab_format.xml_input_tokens,
+        decide.ab_format.json_passed,
+        decide.ab_format.json_total,
+        decide.ab_format.json_mean_conf,
+        decide.ab_format.json_input_tokens,
+    );
+    for c in &decide.counterfactuals {
+        println!(
+            "  cf {:<14} {:<24} {:<7} {:<5} {}",
+            c.pair, c.qid, c.kind, c.passed, c.detail
+        );
+    }
+    for t in &decide.triage_cases {
+        println!(
+            "  triage {:<28} exp={:?} got={:?} conf={:.2} roi={:.2} {}",
+            t.id, t.expected, t.actual, t.route_confidence, t.formal_roi, t.passed
+        );
+    }
+    println!(
+        "  counterfactuals {}/{}  triage {}/{}  score {:.3} ({}/{})\n",
+        decide.counterfactual_passed,
+        decide.counterfactual_total,
+        decide.triage_passed,
+        decide.triage_total,
+        decide.score,
+        decide.total_passed,
+        decide.total_checks,
+    );
+
     // Write evals/results/latest.json.
     let out_dir = root.join("evals/results");
     std::fs::create_dir_all(&out_dir).expect("create evals/results");
@@ -857,6 +906,7 @@ async fn main() {
         lifecycle,
         portability,
         public,
+        decide,
     };
     let json = serde_json::to_string_pretty(&out).expect("serialize");
     std::fs::write(out_dir.join("latest.json"), &json).expect("write latest.json");
@@ -875,6 +925,7 @@ async fn main() {
     for (name, value, floor) in [
         ("navigated", out.navigation.navigated, nav_gate),
         ("routed", out.routing.routed, route_gate),
+        ("decide", out.decide.score, decide_gate),
     ] {
         let Some(floor) = floor else { continue };
         // NaN (an empty suite) must fail, so test the passing side.

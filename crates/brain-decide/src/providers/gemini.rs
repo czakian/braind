@@ -151,7 +151,11 @@ impl GeminiDecisionsProvider {
         Err(DecideError::MissingCredentials {
             provider: self.cfg.profile_name.clone(),
             detail: format!(
-                "no usable credentials for endpoint (key_file={key_file:?}, key_env={key_env:?})"
+                "no Gemini API key configured (checked key_file={key_file:?}, key_env={key_env:?}); \
+                 live decision/triage calls require either an API key (~/.braind/gemini_api_key with \
+                 chmod 600 or GEMINI_API_KEY) or a local decision model configured under \
+                 [decide.providers.<name>] (kind = \"openai_compat\", endpoint = \"http://127.0.0.1:.../v1/chat/completions\") \
+                 in ~/.braind/config.toml (profile = \"fixture\" is deterministic offline test data only, not real inference)"
             ),
         })
     }

@@ -18,6 +18,14 @@ target
 # checked-in M0 baselines; a dir exclusion would make re-inclusion impossible)
 evals/results/*
 
+# Local credentials and secret files — never commit
+.env
+.env.*
+gemini_api_key
+*gemini_api_key*
+*.pem
+*.key
+
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
 #  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore

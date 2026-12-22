@@ -16,9 +16,14 @@ allowed-tools: mcp__brains.think, mcp__brains.decide, mcp__brains.verify
   triage/replay, `think` to read the procedure). CLI equivalent:
   `braind decide --request <file.json|-> [--profile <name>]`.
 - **Defaults:** keep `render_format` unset (`structured_xml`, `-16.5%` tokens
-  vs `canonical_json`). Default profile is `gemini` (`gemini-decision-2`);
-  use `fixture` for deterministic offline checks or a configured
-  `openai_compat` profile.
+  vs `canonical_json`). Default profile is `gemini` (`gemini-decision-2`).
+- **Credentials / Local Model:** real decision calls require **either** an API
+  key (`~/.braind/gemini_api_key` `0600` or `GEMINI_API_KEY` for `gemini`)
+  **or** a configured local/self-hosted `openai_compat` decision model under
+  `[decide.providers.<name>]` in `~/.braind/config.toml`. `profile: "fixture"`
+  produces deterministic offline test data only (not real inference); if
+  neither a key nor a local model is configured, stop and ask the user to
+  configure one.
 - **Never:** paste API keys into requests or logs, bypass `BudgetGuard` caps,
   or retry `402`/`429` quota errors in a loop. Treat low confidence as
   uncertainty, not a forced verdict.

@@ -25,7 +25,7 @@ enough to read at session start, with depth behind pointers.
    the ledger, and return record refs — or an explicit
    nothing-durable / read-only result.
 
-## The eleven verbs
+## The fourteen verbs
 
 | Verb | What it does |
 |---|---|
@@ -39,11 +39,21 @@ enough to read at session start, with depth behind pointers.
 | `plan` | The task ledger: add, update, get, list, link items with dependencies. |
 | `state` | Exact collections: declare a schema once, then put / get / list documents by key. |
 | `query` | Read-only SQL over one brain's exact plane (items, collections, documents). |
+| `bus` | Space event log: publish, read, subscribe, ack, and delegate notifications. |
+| `decide` | Stateless closed-set `boolean` / `choice` / `rubric` decisions over typed `InputBlock`s. |
+| `verify` | Verification toolchain status, triage, disposable Charon/Aeneas/Lean replay, and freshness checks. |
 | `delete` | Retire a whole partition. Rare; needs the name echoed to confirm. |
 
-Exact syntax lives in the procedures behind the nine skills
+Live `decide` and `verify` (`op: "triage"`) calls require **either** an API key
+(`~/.braind/gemini_api_key` `0600` or `GEMINI_API_KEY` for `gemini`) **or** a
+local `openai_compat` decision model configured in `~/.braind/config.toml`.
+`profile: "fixture"` is deterministic offline test data only — if neither a key
+nor a local model is configured, ask the operator to configure one (and never
+commit keys to git or store them in records).
+
+Exact syntax lives in the procedures behind the ten skills
 (attach, detach, discover, learn, relearn, forget, create-brain,
-create-skill, scheme) in the `skills/braind` brain — fetch the
+create-skill, scheme, decide) in the `skills/braind` brain — fetch the
 procedure there instead of guessing arguments.
 
 ## Breadcrumbs: what is worth keeping

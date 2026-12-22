@@ -229,6 +229,7 @@ muse_state() {  # muse_state <name> <envkey-or-empty> <command> [args...] -> abs
   printf '%s' "$out" | python3 -c '
 import json, sys
 name, envkey, command, args = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+allow_alt_shim = args == ["connect"]
 try:
     doc = json.load(sys.stdin)
 except Exception:
@@ -241,7 +242,9 @@ for s in servers:
         print("unknown"); raise SystemExit
 for s in servers:
     if s.get("name") == name:
-        same = s.get("command") == command and (s.get("args") or []) == args
+        got_args = s.get("args") or []
+        args_ok = got_args == args or (allow_alt_shim and got_args == ["shim", "--harness", "muse"])
+        same = s.get("command") == command and args_ok
         if envkey:
             same = same and envkey in (s.get("env") or {})
         print("same" if same else "different")
@@ -402,17 +405,18 @@ braind_md_args=(--home "$HOME_DIR")
 "$REPO_ROOT/clients/braind-md/install.sh" "${braind_md_args[@]}"
 
 # --- build + install ----------------------------------------------------
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 run cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p braind --features "$FEATURES"
 if [ "$CLIENT_ONLY" = 1 ]; then
   run mkdir -p "$BIN" "$HOME_DIR"
-  run install -m755 "$REPO_ROOT/target/release/braind" "$BIN/$NAME"
+  run install -m755 "$TARGET_DIR/release/braind" "$BIN/$NAME"
   if [ "$DRY" = 0 ]; then
     git -C "$REPO_ROOT" rev-parse HEAD >"$BIN_MARKER" 2>/dev/null || date -u >"$BIN_MARKER"
     say "installed client-only binary $BIN/$NAME (no local daemon)"
   fi
 else
   run mkdir -p "$BIN" "$HOME_DIR" "$UNIT_DIR"
-  run install -m755 "$REPO_ROOT/target/release/braind" "$BIN/$NAME"
+  run install -m755 "$TARGET_DIR/release/braind" "$BIN/$NAME"
   run install -m755 "$HELPER_SRC" "$HELPER"
   if [ "$DRY" = 0 ]; then
     git -C "$REPO_ROOT" rev-parse HEAD >"$BIN_MARKER" 2>/dev/null || date -u >"$BIN_MARKER"

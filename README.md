@@ -117,11 +117,21 @@ the f16 codec), `brain-store` (partitions + catalog), `brain-search`
 (the daemon exposing 14 MCP/gRPC wire verbs including `decide` and `verify`, plus standalone local CLI subcommands `braind decide` and `braind verify`), `brain-evals` (eval harness).
 
 Configure decision providers and local verification in `~/.braind/config.toml`
-(unknown keys refuse loudly):
+(unknown keys refuse loudly). Live `decide` and `verify { op: "triage" }`
+calls require **either** an API key (for `gemini`: `~/.braind/gemini_api_key`
+with `chmod 600` or `GEMINI_API_KEY` — **never** commit keys to this repo)
+**or** a local/self-hosted `openai_compat` decision model. `profile = "fixture"`
+is deterministic offline test data only, not real inference:
 
 ```toml
 [decide]
-default = "gemini" # or "fixture" / a named profile under [decide.providers.*]
+default = "gemini" # or "local" / a named profile under [decide.providers.*]
+
+# Optional local/self-hosted OpenAI-compatible decision model (no cloud key needed):
+# [decide.providers.local]
+# kind = "openai_compat"
+# endpoint = "http://127.0.0.1:8000/v1/chat/completions"
+# model = "<local-model-name>"
 
 [verify]
 max_concurrent_replays = 1

@@ -780,10 +780,15 @@ budget = { max_rpm = 150, max_tpm = 40000, max_rpd = 5000, max_total_tokens = 25
         ..GeminiDecisionsConfig::default()
     })
     .unwrap();
-    assert!(matches!(
-        standalone.decide(&sample_request()).await.unwrap_err(),
-        DecideError::MissingCredentials { .. }
-    ));
+    let missing_err = standalone.decide(&sample_request()).await.unwrap_err();
+    match missing_err {
+        DecideError::MissingCredentials { detail, .. } => {
+            assert!(detail.contains("gemini_api_key") && detail.contains("GEMINI_API_KEY"), "{detail}");
+            assert!(detail.contains("openai_compat"), "{detail}");
+            assert!(detail.contains("fixture") && detail.contains("not real inference"), "{detail}");
+        }
+        other => panic!("expected MissingCredentials, got {other:?}"),
+    }
 
     // 3. Matching shared budgets share ONE guard across profiles; local OpenAI sends no Authorization header.
     let auth_app = Router::new().route(

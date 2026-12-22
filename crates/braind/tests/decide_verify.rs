@@ -406,8 +406,8 @@ fn live_replay_ready(require_rust_extract: bool) -> bool {
 
 #[tokio::test]
 async fn verify_replay_catalogues_proof_refs_and_freshness_detects_drift() {
-    if !live_replay_ready(true) {
-        eprintln!("skipping live Lean/Aeneas replay test: prerequisites unavailable");
+    if !live_replay_ready(false) {
+        eprintln!("skipping live Lean replay test: prerequisites unavailable");
         return;
     }
 

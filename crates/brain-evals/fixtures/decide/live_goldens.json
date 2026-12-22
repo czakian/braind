@@ -1,0 +1,384 @@
+{
+  "262ca536ce2f30be31914ada39044299b22cf59d85e10eef8c77767e9d443add": {
+    "introduces_boundary_risk": {
+      "type": "boolean",
+      "probability": 0.013170660257819516,
+      "answer": false,
+      "confidence": 0.9868293397421803
+    },
+    "risk_level": {
+      "type": "rubric",
+      "expected_score": 0.091844635140073,
+      "normalized_score": 0.0459223175700365,
+      "top_level": 0,
+      "probabilities": {
+        "0": 0.9164278696859408,
+        "1": 0.07529962548804527,
+        "2": 0.008272504826013867
+      },
+      "legend": {
+        "0": "safe_guarded",
+        "1": "minor_risk",
+        "2": "high_underflow_risk"
+      },
+      "confidence": 0.8316620333530008
+    }
+  },
+  "29b7f29345619aeac1468da5cc142a6adbed201c23f51e35828fafcdfb544cb0": {
+    "is_extractable": {
+      "type": "boolean",
+      "probability": 0.8893420379431716,
+      "answer": true,
+      "confidence": 0.8893420379431716
+    },
+    "route": {
+      "type": "choice",
+      "selected": "aeneas_lean4",
+      "probabilities": {
+        "aeneas_lean4": 0.9810622545841524,
+        "bounded_kani": 0.011157391363604106,
+        "tests_only": 0.007780354052243614
+      },
+      "confidence": 0.9810622545841524
+    },
+    "spec_clarity": {
+      "type": "rubric",
+      "expected_score": 1.566602028788927,
+      "normalized_score": 0.7833010143944635,
+      "top_level": 2,
+      "probabilities": {
+        "0": 0.04015802792732089,
+        "1": 0.3530819153564313,
+        "2": 0.6067600567162479
+      },
+      "legend": {
+        "0": "ambiguous",
+        "1": "partial",
+        "2": "formal_complete"
+      },
+      "confidence": 0.4740628448145251
+    }
+  },
+  "30d1f9ede8f9c4fdd8f487aa478b1eab147a4b1ba5c142e9ff70a7f3164d7ee0": {
+    "is_pure_extractable": {
+      "type": "boolean",
+      "probability": 0.5609207599771341,
+      "answer": true,
+      "confidence": 0.5609207599771341
+    },
+    "isolability": {
+      "type": "rubric",
+      "expected_score": 2.835402255587532,
+      "normalized_score": 0.945134085195844,
+      "top_level": 3,
+      "probabilities": {
+        "0": 0.006171340113904849,
+        "1": 0.012633336162501408,
+        "2": 0.12081705174575112,
+        "3": 0.8603782719778427
+      },
+      "legend": {
+        "0": "entangled_io",
+        "1": "mixed_needs_shim",
+        "2": "mostly_pure",
+        "3": "pure_isolated"
+      },
+      "confidence": 0.8111782361212665
+    },
+    "route": {
+      "type": "choice",
+      "selected": "aeneas_lean4",
+      "probabilities": {
+        "aeneas_lean4": 0.7872162270085987,
+        "aeneas_plus_lean4": 0.1395045366897563,
+        "bounded_kani": 0.03253644876963439,
+        "pure_lean4": 0.024598242256723933,
+        "tests_only": 0.016144545275286568
+      },
+      "confidence": 0.7872162270085987
+    }
+  },
+  "39038beee4a2eb2304bec0539b21c031c797d7401b9e5174170978b91f5df489": {
+    "failure_mode": {
+      "type": "choice",
+      "selected": "choice_ok",
+      "probabilities": {
+        "choice_ok": 0.6896090210403784,
+        "envelope_violation": 0.29140852064914746,
+        "missing_evidence": 0.018982458310474203
+      },
+      "confidence": 0.6896090210403784
+    },
+    "spec_holds": {
+      "type": "boolean",
+      "probability": 0.977693399273156,
+      "answer": true,
+      "confidence": 0.977693399273156
+    }
+  },
+  "3a0f9fcaa1af6a33972711d2e6dec4cb5ace65ee34f21b84ecd32e88b72916f6": {
+    "evidence_status": {
+      "type": "choice",
+      "selected": "failed",
+      "probabilities": {
+        "failed": 0.9910346432759066,
+        "passed": 0.008965356724093435
+      },
+      "confidence": 0.9910346432759066
+    },
+    "verification_passed": {
+      "type": "boolean",
+      "probability": 0.0065097979838991136,
+      "answer": false,
+      "confidence": 0.9934902020161008
+    }
+  },
+  "4bf4cad82a2f157375178c545612fba13fd7b7402c15d13a690d8a916f808d0a": {
+    "is_extractable": {
+      "type": "boolean",
+      "probability": 0.881826155378936,
+      "answer": true,
+      "confidence": 0.881826155378936
+    },
+    "route": {
+      "type": "choice",
+      "selected": "aeneas_lean4",
+      "probabilities": {
+        "aeneas_lean4": 0.9816494835650346,
+        "bounded_kani": 0.010130275804105826,
+        "tests_only": 0.008220240630859662
+      },
+      "confidence": 0.9816494835650346
+    },
+    "spec_clarity": {
+      "type": "rubric",
+      "expected_score": 1.5888887801771008,
+      "normalized_score": 0.7944443900885504,
+      "top_level": 2,
+      "probabilities": {
+        "0": 0.03333254546739688,
+        "1": 0.3444461288881054,
+        "2": 0.6222213256444977
+      },
+      "legend": {
+        "0": "ambiguous",
+        "1": "partial",
+        "2": "formal_complete"
+      },
+      "confidence": 0.4883956636289384
+    }
+  },
+  "7ba7058343d91fe1e2840837dd9cfebe9487e6d1ac01ced308decaa8f6052c59": {
+    "image_color": {
+      "type": "choice",
+      "selected": "green",
+      "probabilities": {
+        "green": 0.994907358360719,
+        "red": 0.005092641639281065
+      },
+      "confidence": 0.994907358360719
+    },
+    "image_is_green": {
+      "type": "boolean",
+      "probability": 0.9899095611299285,
+      "answer": true,
+      "confidence": 0.9899095611299285
+    },
+    "pdf_approved": {
+      "type": "boolean",
+      "probability": 0.996830807758648,
+      "answer": true,
+      "confidence": 0.996830807758648
+    },
+    "pdf_verdict": {
+      "type": "choice",
+      "selected": "approved",
+      "probabilities": {
+        "approved": 0.9954466017865838,
+        "rejected": 0.004553398213416125
+      },
+      "confidence": 0.9954466017865838
+    }
+  },
+  "91374a7b60b6cdff1c9a58dc070d30b4695f1311814cbb0d5fb2151ef27134ee": {
+    "evidence_status": {
+      "type": "choice",
+      "selected": "passed",
+      "probabilities": {
+        "failed": 0.008395050334207028,
+        "passed": 0.9916049496657928
+      },
+      "confidence": 0.9916049496657928
+    },
+    "verification_passed": {
+      "type": "boolean",
+      "probability": 0.9877548250911232,
+      "answer": true,
+      "confidence": 0.9877548250911232
+    }
+  },
+  "ab082fd2c32975dd02e93d71c3a23ddce1ea970cdfc0794ae5b2637d93497382": {
+    "is_pure_extractable": {
+      "type": "boolean",
+      "probability": 0.004316475648358448,
+      "answer": false,
+      "confidence": 0.9956835243516416
+    },
+    "isolability": {
+      "type": "rubric",
+      "expected_score": 0.2752125359857545,
+      "normalized_score": 0.0917375119952515,
+      "top_level": 0,
+      "probabilities": {
+        "0": 0.7470724973992562,
+        "1": 0.23385679830159095,
+        "2": 0.015856375213295314,
+        "3": 0.003214329085857626
+      },
+      "legend": {
+        "0": "entangled_io",
+        "1": "mixed_needs_shim",
+        "2": "mostly_pure",
+        "3": "pure_isolated"
+      },
+      "confidence": 0.725861711234053
+    },
+    "route": {
+      "type": "choice",
+      "selected": "tests_only",
+      "probabilities": {
+        "aeneas_lean4": 0.006239995867195976,
+        "aeneas_plus_lean4": 0.007855902535548045,
+        "bounded_kani": 0.0059004318348493505,
+        "pure_lean4": 0.007751919011145209,
+        "tests_only": 0.9722517507512616
+      },
+      "confidence": 0.9722517507512616
+    }
+  },
+  "ac0cb2756c67b6dcf7093a34d5aa8bef5977f4a15c8f458e12d24e347c4786e5": {
+    "severity": {
+      "type": "rubric",
+      "expected_score": 0.03106665066133242,
+      "normalized_score": 0.01553332533066621,
+      "top_level": 0,
+      "probabilities": {
+        "0": 0.972086721877816,
+        "1": 0.024759905583035865,
+        "2": 0.003153372539148278
+      },
+      "legend": {
+        "0": "nominal",
+        "1": "degraded",
+        "2": "critical_breach"
+      },
+      "confidence": 0.9396010427978042
+    },
+    "sla_met": {
+      "type": "boolean",
+      "probability": 0.9968883136926758,
+      "answer": true,
+      "confidence": 0.9968883136926758
+    }
+  },
+  "c86a86f6bc8158da5d5ce7ab2541f41bccb6bc216561d89a05a6f5e6b8d22c31": {
+    "introduces_boundary_risk": {
+      "type": "boolean",
+      "probability": 0.98462750320684,
+      "answer": true,
+      "confidence": 0.98462750320684
+    },
+    "risk_level": {
+      "type": "rubric",
+      "expected_score": 1.8970507777090373,
+      "normalized_score": 0.9485253888545186,
+      "top_level": 2,
+      "probabilities": {
+        "0": 0.009332943080063385,
+        "1": 0.08428333613083597,
+        "2": 0.9063837207891008
+      },
+      "legend": {
+        "0": "safe_guarded",
+        "1": "minor_risk",
+        "2": "high_underflow_risk"
+      },
+      "confidence": 0.813377001695146
+    }
+  },
+  "d43fdd4a25d3dad02ad99be70ea00f4d218bf4cc40b66ae7653adecf2d71bf8f": {
+    "image_color": {
+      "type": "choice",
+      "selected": "red",
+      "probabilities": {
+        "green": 0.006436710541367689,
+        "red": 0.9935632894586324
+      },
+      "confidence": 0.9935632894586324
+    },
+    "image_is_green": {
+      "type": "boolean",
+      "probability": 0.004813567873276433,
+      "answer": false,
+      "confidence": 0.9951864321267234
+    },
+    "pdf_approved": {
+      "type": "boolean",
+      "probability": 0.0033854682336352713,
+      "answer": false,
+      "confidence": 0.9966145317663648
+    },
+    "pdf_verdict": {
+      "type": "choice",
+      "selected": "rejected",
+      "probabilities": {
+        "approved": 0.0032107606460594525,
+        "rejected": 0.9967892393539404
+      },
+      "confidence": 0.9967892393539404
+    }
+  },
+  "e5d541eedfdb4a47bfaf1f966cf5104b7fc9ffb2e5a36b47c53072d0667e474e": {
+    "failure_mode": {
+      "type": "choice",
+      "selected": "envelope_violation",
+      "probabilities": {
+        "choice_ok": 0.04815520974424528,
+        "envelope_violation": 0.9368428280077976,
+        "missing_evidence": 0.01500196224795692
+      },
+      "confidence": 0.9368428280077976
+    },
+    "spec_holds": {
+      "type": "boolean",
+      "probability": 0.009085936036229246,
+      "answer": false,
+      "confidence": 0.9909140639637708
+    }
+  },
+  "e94ffd1a207495f70a5ee6673063ec0b19ec58117b008d8d1bf40ab088a4b510": {
+    "severity": {
+      "type": "rubric",
+      "expected_score": 1.7690373731491174,
+      "normalized_score": 0.8845186865745587,
+      "top_level": 2,
+      "probabilities": {
+        "0": 0.011898716847394023,
+        "1": 0.20716519315609444,
+        "2": 0.7809360899965114
+      },
+      "legend": {
+        "0": "nominal",
+        "1": "degraded",
+        "2": "critical_breach"
+      },
+      "confidence": 0.639265898503497
+    },
+    "sla_met": {
+      "type": "boolean",
+      "probability": 0.0014207171553758504,
+      "answer": false,
+      "confidence": 0.9985792828446242
+    }
+  }
+}

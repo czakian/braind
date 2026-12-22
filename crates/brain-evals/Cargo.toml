@@ -29,9 +29,11 @@ candle-perf = ["brain-embed/candle"]
 
 [dependencies]
 brain-core = { workspace = true }
+brain-decide = { workspace = true }
 brain-embed = { workspace = true }
 brain-search = { workspace = true }
 brain-store = { workspace = true }
+brain-verify = { workspace = true }
 braind = { path = "../braind" }
 chrono = { workspace = true }
 csv = "1"

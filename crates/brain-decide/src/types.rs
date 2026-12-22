@@ -12,6 +12,10 @@ use crate::error::{DecideError, Result};
 pub const MAX_QUESTIONS_PER_BATCH: usize = 1000;
 pub const MIN_OPTIONS: usize = 2;
 pub const MAX_OPTIONS: usize = 255;
+/// OpenAI `DecisionInputJSON` limits (`openai_decisions_create_ref.md`).
+pub const MAX_INPUT_JSON_DEPTH: usize = 32;
+pub const MAX_INPUT_JSON_VALUES: usize = 10_000;
+pub const MAX_INPUT_JSON_BYTES: usize = 262_144;
 
 /// Allowlist of document MIME types matching `google-genai 3.12.0` `DocumentContentMimeType`.
 pub const ALLOWED_DOCUMENT_MIMES: &[&str] = &[
@@ -178,6 +182,13 @@ pub enum InputBlock {
         columns: Vec<String>,
         rows: Vec<Vec<Value>>,
     },
+    /// Native structured JSON object or array of JSON objects (`input_json` on
+    /// OpenAI Decisions API; rendered as JSON evidence on other providers).
+    Json {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        data: Value,
+    },
     Image {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
@@ -293,6 +304,22 @@ impl InputBlock {
                 }
                 Ok(())
             }
+            Self::Json { label, data } => {
+                if let Some(lbl) = label {
+                    if lbl.trim().is_empty() {
+                        return Err(DecideError::InvalidRequest(format!(
+                            "blocks[{idx}] (json): label must not be blank when provided"
+                        )));
+                    }
+                }
+                validate_json_block_data(data).map_err(|e| match e {
+                    DecideError::InvalidRequest(msg) => {
+                        DecideError::InvalidRequest(format!("blocks[{idx}] (json): {msg}"))
+                    }
+                    other => other,
+                })?;
+                Ok(())
+            }
             Self::Image {
                 mime_type, source, ..
             } => validate_media(idx, "image", mime_type, source),
@@ -302,6 +329,72 @@ impl InputBlock {
             _ => Ok(()),
         }
     }
+}
+
+/// Validate an `input_json` payload against the OpenAI Decisions
+/// `DecisionInputJSON` contract: root must be a JSON object or an array of JSON
+/// objects, container nesting <= 32, total JSON values <= 10,000, compact UTF-8
+/// byte length <= 256 KiB. Returns the compact byte length.
+pub fn validate_json_block_data(data: &Value) -> Result<usize> {
+    match data {
+        Value::Object(_) => {}
+        Value::Array(items) => {
+            if let Some((i, _)) = items.iter().enumerate().find(|(_, v)| !v.is_object()) {
+                return Err(DecideError::InvalidRequest(format!(
+                    "input_json array element[{i}] must be a JSON object"
+                )));
+            }
+        }
+        _ => {
+            return Err(DecideError::InvalidRequest(
+                "input_json data must be a JSON object or an array of JSON objects".into(),
+            ));
+        }
+    }
+    let mut total_values = 0usize;
+    let mut stack: Vec<(&Value, usize)> = vec![(data, 0)];
+    while let Some((val, parent_depth)) = stack.pop() {
+        total_values += 1;
+        if total_values > MAX_INPUT_JSON_VALUES {
+            return Err(DecideError::InvalidRequest(format!(
+                "input_json exceeds {MAX_INPUT_JSON_VALUES} total values"
+            )));
+        }
+        match val {
+            Value::Object(map) => {
+                let d = parent_depth + 1;
+                if d > MAX_INPUT_JSON_DEPTH {
+                    return Err(DecideError::InvalidRequest(format!(
+                        "input_json exceeds maximum container nesting depth {MAX_INPUT_JSON_DEPTH}"
+                    )));
+                }
+                for v in map.values() {
+                    stack.push((v, d));
+                }
+            }
+            Value::Array(items) => {
+                let d = parent_depth + 1;
+                if d > MAX_INPUT_JSON_DEPTH {
+                    return Err(DecideError::InvalidRequest(format!(
+                        "input_json exceeds maximum container nesting depth {MAX_INPUT_JSON_DEPTH}"
+                    )));
+                }
+                for v in items {
+                    stack.push((v, d));
+                }
+            }
+            _ => {}
+        }
+    }
+    let compact_bytes = serde_json::to_vec(data)
+        .map_err(|e| DecideError::InvalidRequest(format!("invalid input_json serialization: {e}")))?
+        .len();
+    if compact_bytes > MAX_INPUT_JSON_BYTES {
+        return Err(DecideError::InvalidRequest(format!(
+            "input_json compact UTF-8 size ({compact_bytes} bytes) exceeds {MAX_INPUT_JSON_BYTES} bytes"
+        )));
+    }
+    Ok(compact_bytes)
 }
 
 fn validate_media(idx: usize, kind: &str, mime_type: &str, source: &MediaSource) -> Result<()> {

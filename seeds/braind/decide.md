@@ -2,29 +2,26 @@
 title: Procedure — decide
 kind: skill
 topics: ["braind/decide"]
-evidence: [{"type": "command", "ref": "braind:decide {blocks, questions, profile?, render_format?}", "expect": "calibrated boolean, choice, and rubric answers with zero output tokens on native decision models"}]
+evidence: [{"type": "command", "ref": "braind:decide {blocks, questions, profile?, profiles?, render_format?}", "expect": "calibrated boolean, choice, and rubric answers with zero output tokens on native decision models"}]
 ---
 
-Evaluate closed-set questions (`boolean`, `choice`, `rubric`) over shared
-typed context blocks in one stateless call (zero attached brains). For
-verification routing, prefer `verify {op: "triage"}`.
+Closed-set `boolean`/`choice`/`rubric` evaluation over shared `blocks`
+(stateless, zero brains). For verification routing use `verify {op: "triage"}`.
 
-1. Pass `blocks`: `prose`, `code`, `diff`, `spec`, `record`, `command_output`,
-   `table`, `image`, or `document` (see `decide` schema for fields).
-2. Pass `questions` map (`qid -> spec`, `deny_unknown_fields`): `type` +
-   `instructions`, plus optional `true_description`/`false_description`
-   (`boolean`), `options` map of 2–255 (`choice`), or `levels` array of 2–255
-   strings (`rubric`). Response `answers[qid]` returns `answer`/`probability`
-   (`boolean`), `selected`/`probabilities` (`choice`), or
-   `expected_score`/`normalized_score`/`top_level`/`probabilities`/`legend`
-   (`rubric`), each with `confidence`.
-3. Keep `render_format` default (`structured_xml`, -16.5% input tokens vs
-   `canonical_json` on M2 A/B, tied 3/3 accuracy).
-4. Select `profile` (`gemini`, `openai`, local `openai_compat`, or offline
-   `fixture`) — or `profiles: ["gemini", "openai"]` to compare both models
-   side-by-side (all providers preflight before any call). Live calls need an
-   API key (`gemini_api_key`/`GEMINI_API_KEY`, `openai_api_key`/`OPENAI_API_KEY`,
-   `0600`) or local model; `fixture` is test data only.
-5. Stay inside `BudgetGuard` Free-Tier defaults (150 RPM, 40k TPM, 5k RPD,
-   250k total tokens per scope). Unreconciled errors keep reservations; never
-   blindly retry `402`/`429`.
+1. `blocks` (10 kinds): `prose`, `code`, `diff`, `spec`, `record`,
+   `command_output`, `table`, `json` (object/array of objects; depth<=32,
+   <=10k values, <=256 KiB), `image`, `document` (rejected by OpenAI).
+2. `questions` (`qid -> spec`, `deny_unknown_fields`): `type` + `instructions`
+   plus optional `true_description`/`false_description` (`boolean`), `options`
+   (`choice`), or `levels` (`rubric`). Caps: 1-1000 questions and 2-255
+   options/levels on Gemini/`openai_compat`/`fixture`; **OpenAI `gpt-6-luna`**:
+   1-400 questions, 2-10 `rubric` levels, no `document`.
+3. Modes: `profile` (`gemini`, `openai`, local `openai_compat`, or `fixture`)
+   returns `answers[qid]`. `profiles: ["gemini", "openai"]` returns
+   `results[profile].answers[qid]`, `comparisons[qid]`, `summary`; prepares
+   and reserves budget across all profiles before sending any request.
+4. Keep `render_format` default (`structured_xml`, -16.5% tokens). Live calls
+   need `gemini_api_key`/`GEMINI_API_KEY`, `openai_api_key`/`OPENAI_API_KEY`
+   (`0600`), or local `openai_compat`; `fixture` is offline test data only.
+5. `BudgetGuard` Free Tier: 150 RPM, 40k TPM, 5k RPD, 250k tokens/scope.
+   Unreconciled errors keep reservations; never retry `402`/`429`.

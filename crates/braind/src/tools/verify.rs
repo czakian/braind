@@ -281,6 +281,23 @@ fn default_triage_key(bundle_digest: &str) -> String {
     format!("triage-{}", &bundle_digest[..len])
 }
 
+fn default_triage_compare_key(bundle_digest: &str, profile_order: &[String]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    for p in profile_order {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p.as_bytes());
+    }
+    let digest = h.finalize();
+    let mut p_sha8 = String::with_capacity(8);
+    for byte in &digest[..4] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut p_sha8, "{byte:02x}");
+    }
+    let len = bundle_digest.len().min(PROOF_SHA_PREFIX_LEN);
+    format!("triage-compare-{}-{p_sha8}", &bundle_digest[..len])
+}
+
 fn default_replay_key(manifest_path: &str, receipt_sha256: &str) -> String {
     let sha_len = receipt_sha256.len().min(PROOF_SHA_PREFIX_LEN);
     let sha_prefix = &receipt_sha256[..sha_len];
@@ -464,7 +481,9 @@ pub async fn verify(state: &AppState, _session_id: &str, args: Value) -> Result<
                 if let Some((name, brain)) = target {
                     let key = a
                         .key
-                        .unwrap_or_else(|| default_triage_key(&multi.bundle_digest));
+                        .unwrap_or_else(|| {
+                            default_triage_compare_key(&multi.bundle_digest, &multi.profile_order)
+                        });
                     let action_str = serde_json::to_value(multi.consensus_action)
                         .ok()
                         .and_then(|v| v.as_str().map(str::to_string))

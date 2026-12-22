@@ -23,6 +23,167 @@ pub enum RenderedPart {
     },
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpenAiRenderedPart {
+    Text(String),
+    Json(Value),
+    Image {
+        mime_type: String,
+        source: MediaSource,
+    },
+    Document {
+        mime_type: String,
+        source: MediaSource,
+    },
+}
+
+/// Render `blocks` for OpenAI Decisions API (`/v1/decisions`), preserving
+/// structured JSON natively as `input_json` parts (`InputBlock::Json` under
+/// both formats, and structured blocks as `input_json` objects / arrays of
+/// objects under `RenderFormat::CanonicalJson`).
+pub fn render_blocks_openai(blocks: &[InputBlock], format: RenderFormat) -> Vec<OpenAiRenderedPart> {
+    let mut parts: Vec<OpenAiRenderedPart> = Vec::new();
+    let mut text_buf = String::new();
+    let mut json_buf: Vec<Value> = Vec::new();
+
+    let flush_pending = |text_buf: &mut String,
+                         json_buf: &mut Vec<Value>,
+                         out: &mut Vec<OpenAiRenderedPart>| {
+        if !text_buf.is_empty() {
+            out.push(OpenAiRenderedPart::Text(std::mem::take(text_buf)));
+        }
+        if !json_buf.is_empty() {
+            let val = if json_buf.len() == 1 {
+                json_buf.pop().expect("len 1")
+            } else {
+                Value::Array(std::mem::take(json_buf))
+            };
+            out.push(OpenAiRenderedPart::Json(val));
+        }
+    };
+
+    for (idx, block) in blocks.iter().enumerate() {
+        let num = idx + 1;
+        match block {
+            InputBlock::Image {
+                label,
+                mime_type,
+                source,
+            } => {
+                if let Some(lbl) = label {
+                    match format {
+                        RenderFormat::StructuredXml => {
+                            let cap = render_caption(num, "image", lbl, format);
+                            push_segment(&mut text_buf, &cap);
+                        }
+                        RenderFormat::CanonicalJson => {
+                            json_buf.push(serde_json::json!({
+                                "block_index": num,
+                                "media_caption": { "kind": "image", "label": lbl },
+                            }));
+                        }
+                    }
+                }
+                flush_pending(&mut text_buf, &mut json_buf, &mut parts);
+                parts.push(OpenAiRenderedPart::Image {
+                    mime_type: mime_type.clone(),
+                    source: source.clone(),
+                });
+            }
+            InputBlock::Document {
+                label,
+                mime_type,
+                source,
+            } => {
+                if let Some(lbl) = label {
+                    match format {
+                        RenderFormat::StructuredXml => {
+                            let cap = render_caption(num, "document", lbl, format);
+                            push_segment(&mut text_buf, &cap);
+                        }
+                        RenderFormat::CanonicalJson => {
+                            json_buf.push(serde_json::json!({
+                                "block_index": num,
+                                "media_caption": { "kind": "document", "label": lbl },
+                            }));
+                        }
+                    }
+                }
+                flush_pending(&mut text_buf, &mut json_buf, &mut parts);
+                parts.push(OpenAiRenderedPart::Document {
+                    mime_type: mime_type.clone(),
+                    source: source.clone(),
+                });
+            }
+            InputBlock::Json { label, data } => {
+                if let Some(lbl) = label {
+                    match format {
+                        RenderFormat::StructuredXml => {
+                            let cap = render_caption(num, "json", lbl, format);
+                            push_segment(&mut text_buf, &cap);
+                        }
+                        RenderFormat::CanonicalJson => {
+                            json_buf.push(serde_json::json!({
+                                "block_index": num,
+                                "media_caption": { "kind": "json", "label": lbl },
+                            }));
+                        }
+                    }
+                }
+                flush_pending(&mut text_buf, &mut json_buf, &mut parts);
+                parts.push(OpenAiRenderedPart::Json(data.clone()));
+            }
+            other => match format {
+                RenderFormat::StructuredXml => {
+                    let seg = render_block_xml(num, other);
+                    push_segment(&mut text_buf, &seg);
+                }
+                RenderFormat::CanonicalJson => {
+                    json_buf.push(serde_json::json!({
+                        "block_index": num,
+                        "datum": other,
+                    }));
+                }
+            },
+        }
+    }
+    flush_pending(&mut text_buf, &mut json_buf, &mut parts);
+    parts
+}
+
+/// Conservative preflight token estimate for OpenAI rendered parts, counting
+/// compact UTF-8 bytes of native `input_json` payloads.
+pub fn estimate_openai_request_tokens(
+    parts: &[OpenAiRenderedPart],
+    question_bytes: usize,
+    max_output_tokens: u64,
+) -> u64 {
+    let mut text_bytes = question_bytes as u64;
+    let mut media_tokens: u64 = 0;
+    for part in parts {
+        match part {
+            OpenAiRenderedPart::Text(t) => {
+                text_bytes = text_bytes.saturating_add(t.len() as u64);
+            }
+            OpenAiRenderedPart::Json(v) => {
+                let len = serde_json::to_vec(v).map(|b| b.len() as u64).unwrap_or(0);
+                text_bytes = text_bytes.saturating_add(len);
+            }
+            OpenAiRenderedPart::Image { .. } => {
+                media_tokens = media_tokens.saturating_add(ESTIMATED_IMAGE_TOKENS);
+            }
+            OpenAiRenderedPart::Document { .. } => {
+                media_tokens = media_tokens.saturating_add(ESTIMATED_DOCUMENT_TOKENS);
+            }
+        }
+    }
+    text_bytes
+        .div_ceil(2)
+        .saturating_add(media_tokens)
+        .saturating_add(max_output_tokens)
+        .saturating_add(64)
+}
+
 /// Render `blocks` under `format`. Adjacent text blocks are joined with
 /// double newlines so providers see a clean text segment between multimodal
 /// parts while keeping exact block ordering and format-consistent captions.
@@ -334,6 +495,15 @@ fn render_block_xml(num: usize, block: &InputBlock) -> String {
                 "<evidence_block {attrs}>\n{}\n</evidence_block>",
                 lines.join("\n")
             )
+        }
+        InputBlock::Json { label, data } => {
+            let mut attrs = format!("index=\"{num}\" kind=\"json\"");
+            if let Some(lbl) = label {
+                attrs.push_str(&format!(" label=\"{}\"", xml_attr(lbl)));
+            }
+            let body = xml_text(&serde_json::to_string(data).unwrap_or_default());
+            let fence = safe_fence(&body);
+            format!("<evidence_block {attrs}>\n{fence}json\n{body}\n{fence}\n</evidence_block>")
         }
         InputBlock::Image { .. } | InputBlock::Document { .. } => String::new(),
     }

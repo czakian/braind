@@ -8,7 +8,7 @@
 //! remain enforced by the provider account's spend cap.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -70,10 +70,16 @@ struct MinuteEntry {
 }
 
 #[derive(Debug)]
+struct DayEntry {
+    id: u64,
+    at: Instant,
+}
+
+#[derive(Debug)]
 struct WindowState {
     next_id: u64,
     minute_entries: VecDeque<MinuteEntry>,
-    day_entries: VecDeque<Instant>,
+    day_entries: VecDeque<DayEntry>,
     total_tokens_used: u64,
 }
 
@@ -87,7 +93,7 @@ impl WindowState {
             }
         }
         while let Some(front) = self.day_entries.front() {
-            if now.saturating_duration_since(*front) >= DAY_WINDOW {
+            if now.saturating_duration_since(front.at) >= DAY_WINDOW {
                 self.day_entries.pop_front();
             } else {
                 break;
@@ -167,6 +173,27 @@ impl BudgetGuard {
 
     /// Check and reserve `est_tokens` against all four caps at an explicit clock `now`.
     pub fn reserve_at(&self, now: Instant, est_tokens: u64) -> Result<BudgetReservation<'_>> {
+        let (entry_id, reserved_tokens) = self.admit_entry_at(now, est_tokens)?;
+        Ok(BudgetReservation {
+            guard: self,
+            entry_id,
+            reserved_tokens,
+        })
+    }
+
+    /// Check and reserve `est_tokens`, returning an `'static` owned handle used
+    /// by multi-provider `prepare()` so un-dispatched reservations can be rolled
+    /// back cleanly if another provider fails pre-dispatch preparation.
+    pub fn reserve_owned(self: &Arc<Self>, est_tokens: u64) -> Result<OwnedBudgetReservation> {
+        let (entry_id, reserved_tokens) = self.admit_entry_at(Instant::now(), est_tokens)?;
+        Ok(OwnedBudgetReservation {
+            guard: Arc::clone(self),
+            entry_id,
+            reserved_tokens,
+        })
+    }
+
+    fn admit_entry_at(&self, now: Instant, est_tokens: u64) -> Result<(u64, u64)> {
         let req_tokens = est_tokens.max(1);
         let mut st = self.state.lock().expect("budget mutex poisoned");
         st.prune(now);
@@ -192,13 +219,9 @@ impl BudgetGuard {
                     at: now,
                     tokens: req_tokens,
                 });
-                st.day_entries.push_back(now);
+                st.day_entries.push_back(DayEntry { id, at: now });
                 st.total_tokens_used = total;
-                Ok(BudgetReservation {
-                    guard: self,
-                    entry_id: id,
-                    reserved_tokens: req_tokens,
-                })
+                Ok((id, req_tokens))
             }
             Err(code) => {
                 let reason = match code {
@@ -225,6 +248,22 @@ impl BudgetGuard {
                 };
                 Err(DecideError::BudgetExceeded(reason))
             }
+        }
+    }
+
+    fn rollback_entry(&self, entry_id: u64, reserved_tokens: u64) {
+        let mut st = self.state.lock().expect("budget mutex poisoned");
+        let mut removed = false;
+        if let Some(pos) = st.minute_entries.iter().position(|e| e.id == entry_id) {
+            st.minute_entries.remove(pos);
+            removed = true;
+        }
+        if let Some(pos) = st.day_entries.iter().position(|e| e.id == entry_id) {
+            st.day_entries.remove(pos);
+            removed = true;
+        }
+        if removed {
+            st.total_tokens_used = st.total_tokens_used.saturating_sub(reserved_tokens);
         }
     }
 
@@ -263,6 +302,30 @@ impl BudgetReservation<'_> {
     pub fn commit_actual_at(self, actual_tokens: u64, now: Instant) {
         self.guard
             .reconcile_at(self.entry_id, self.reserved_tokens, actual_tokens, now);
+    }
+}
+
+/// Owned reservation handle with explicit pre-send rollback only. Deliberately
+/// does NOT implement `Drop`, so once a network request starts, timeouts,
+/// cancellations, or HTTP errors keep the conservative estimate charged.
+pub struct OwnedBudgetReservation {
+    guard: Arc<BudgetGuard>,
+    entry_id: u64,
+    reserved_tokens: u64,
+}
+
+impl OwnedBudgetReservation {
+    pub fn commit_actual(self, actual_tokens: u64) {
+        self.guard.reconcile_at(
+            self.entry_id,
+            self.reserved_tokens,
+            actual_tokens,
+            Instant::now(),
+        );
+    }
+
+    pub(crate) fn rollback_before_send(self) {
+        self.guard.rollback_entry(self.entry_id, self.reserved_tokens);
     }
 }
 

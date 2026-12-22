@@ -211,6 +211,26 @@ pub(crate) fn read_secret_file(provider: &str, path: &Path) -> Result<Option<Str
     Ok(Some(trimmed.to_string()))
 }
 
+pub(crate) fn validate_http_endpoint(provider: &str, endpoint: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(endpoint).map_err(|e| {
+        DecideError::Config(format!("provider {provider:?}: invalid endpoint URL: {e}"))
+    })?;
+    match url.scheme() {
+        "http" | "https" if url.host_str().is_some_and(|h| !h.is_empty()) => Ok(url),
+        _ => Err(DecideError::Config(format!(
+            "provider {provider:?}: endpoint must be an http:// or https:// URL with a host"
+        ))),
+    }
+}
+
+pub(crate) fn validate_header_value(provider: &str, header_name: &str, value: &str) -> Result<()> {
+    reqwest::header::HeaderValue::from_str(value).map(|_| ()).map_err(|_| {
+        DecideError::Config(format!(
+            "provider {provider:?}: {header_name} credential contains invalid HTTP header bytes"
+        ))
+    })
+}
+
 pub(crate) fn sanitize_error_text(raw: &str, secret: Option<&str>) -> String {
     let mut out = raw.to_string();
     if let Some(s) = secret {
@@ -377,50 +397,57 @@ fn require_unit_prob(provider: &str, qid: &str, field: &str, v: f64) -> Result<f
     Ok(v)
 }
 
-#[async_trait]
-impl DecisionProvider for GeminiDecisionsProvider {
-    fn name(&self) -> &str {
-        &self.cfg.profile_name
-    }
+struct PreparedGemini {
+    api_key: String,
+    render_format: crate::types::RenderFormat,
+    parts: Vec<RenderedPart>,
+    wire_questions: BTreeMap<String, Value>,
+    est_tokens: u64,
+}
 
-    fn model(&self) -> &str {
-        &self.cfg.model
-    }
-
-    fn capabilities(&self) -> ProviderCapabilities {
-        ProviderCapabilities {
-            max_questions: MAX_QUESTIONS_PER_BATCH,
-            supports_images: true,
-            supports_documents: true,
-            zero_output_tokens: true,
-        }
-    }
-
-    fn preflight(&self, request: &DecisionRequest) -> Result<()> {
+impl GeminiDecisionsProvider {
+    fn prepare_local(&self, request: &DecisionRequest) -> Result<PreparedGemini> {
         request.validate()?;
-        let _key = self.resolve_api_key()?;
-        Ok(())
-    }
-
-    async fn decide(&self, request: &DecisionRequest) -> Result<DecisionResponse> {
-        request.validate()?;
+        validate_http_endpoint(&self.cfg.profile_name, &self.cfg.endpoint)?;
         let api_key = self.resolve_api_key()?;
+        validate_header_value(&self.cfg.profile_name, "x-goog-api-key", &api_key)?;
         let render_format = request.render_format.unwrap_or_default();
         let parts = render_blocks(&request.blocks, render_format);
-
         let mut wire_questions = BTreeMap::new();
         for (qid, q) in &request.questions {
-            wire_questions.insert(qid.as_str(), question_to_wire(q));
+            wire_questions.insert(qid.clone(), question_to_wire(q));
         }
-        // Include full serialized questions map (including question IDs & criteria).
         let q_bytes = serde_json::to_vec(&wire_questions).unwrap_or_default().len();
         let est_tokens = estimate_request_tokens(&parts, q_bytes, 0);
-        let reservation = self.budget.reserve(est_tokens)?;
+        Ok(PreparedGemini {
+            api_key,
+            render_format,
+            parts,
+            wire_questions,
+            est_tokens,
+        })
+    }
 
+    async fn execute_prepared(
+        &self,
+        request: &DecisionRequest,
+        prep: PreparedGemini,
+        reservation: crate::budget::OwnedBudgetReservation,
+    ) -> Result<DecisionResponse> {
+        let PreparedGemini {
+            api_key,
+            render_format,
+            parts,
+            wire_questions,
+            est_tokens,
+        } = prep;
         let wire_req = WireRequest {
             model: &self.cfg.model,
             input: parts.iter().map(part_to_wire).collect(),
-            questions: wire_questions,
+            questions: wire_questions
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone()))
+                .collect(),
         };
 
         let started = Instant::now();
@@ -590,6 +617,49 @@ impl DecisionProvider for GeminiDecisionsProvider {
                 latency_ms,
             },
         })
+    }
+}
+
+#[async_trait]
+impl DecisionProvider for GeminiDecisionsProvider {
+    fn name(&self) -> &str {
+        &self.cfg.profile_name
+    }
+
+    fn model(&self) -> &str {
+        &self.cfg.model
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            max_questions: MAX_QUESTIONS_PER_BATCH,
+            supports_images: true,
+            supports_documents: true,
+            zero_output_tokens: true,
+        }
+    }
+
+    fn preflight(&self, request: &DecisionRequest) -> Result<()> {
+        let _ = self.prepare_local(request)?;
+        Ok(())
+    }
+
+    fn prepare(self: Arc<Self>, request: &DecisionRequest) -> Result<crate::PreparedDecision> {
+        let prep = self.prepare_local(request)?;
+        let reservation = self.budget.reserve_owned(prep.est_tokens)?;
+        let req = request.clone();
+        Ok(crate::PreparedDecision::new(Some(reservation), move |res| {
+            Box::pin(async move {
+                self.execute_prepared(&req, prep, res.expect("gemini prepared reservation"))
+                    .await
+            })
+        }))
+    }
+
+    async fn decide(&self, request: &DecisionRequest) -> Result<DecisionResponse> {
+        let prep = self.prepare_local(request)?;
+        let reservation = self.budget.reserve_owned(prep.est_tokens)?;
+        self.execute_prepared(request, prep, reservation).await
     }
 }
 

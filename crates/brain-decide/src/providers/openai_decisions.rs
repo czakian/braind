@@ -13,14 +13,16 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::budget::{BudgetGuard, BudgetLimits};
+use crate::budget::{BudgetGuard, BudgetLimits, OwnedBudgetReservation};
 use crate::error::{DecideError, Result};
 use crate::providers::fixture::validate_answers_for_request;
-use crate::providers::gemini::{read_secret_file, sanitize_error_text};
-use crate::render::{estimate_request_tokens, render_blocks, RenderedPart};
+use crate::providers::gemini::{
+    read_secret_file, sanitize_error_text, validate_header_value, validate_http_endpoint,
+};
+use crate::render::{estimate_openai_request_tokens, render_blocks_openai, OpenAiRenderedPart};
 use crate::types::{
-    CalibrationKind, DecisionAnswer, DecisionQuestion, DecisionRequest, DecisionResponse,
-    DecisionUsage, MediaSource, ProviderCapabilities,
+    validate_json_block_data, CalibrationKind, DecisionAnswer, DecisionQuestion, DecisionRequest,
+    DecisionResponse, DecisionUsage, MediaSource, ProviderCapabilities, RenderFormat,
 };
 use crate::DecisionProvider;
 
@@ -178,7 +180,10 @@ impl OpenAiDecisionsProvider {
         })
     }
 
-    fn validate_request_and_parts(&self, request: &DecisionRequest) -> Result<Vec<RenderedPart>> {
+    fn validate_request_and_parts(
+        &self,
+        request: &DecisionRequest,
+    ) -> Result<Vec<OpenAiRenderedPart>> {
         request.validate()?;
         if request.questions.len() > MAX_OPENAI_DECISIONS_QUESTIONS {
             return Err(DecideError::InvalidRequest(format!(
@@ -199,16 +204,19 @@ impl OpenAiDecisionsProvider {
             }
         }
         let render_format = request.render_format.unwrap_or_default();
-        let parts = render_blocks(&request.blocks, render_format);
+        let parts = render_blocks_openai(&request.blocks, render_format);
         for part in &parts {
             match part {
-                RenderedPart::Document { .. } => {
+                OpenAiRenderedPart::Document { .. } => {
                     return Err(DecideError::UnsupportedModality {
                         provider: self.cfg.profile_name.clone(),
                         modality: "document/pdf".into(),
                     });
                 }
-                RenderedPart::Image { source, .. } => {
+                OpenAiRenderedPart::Json(val) => {
+                    validate_json_block_data(val)?;
+                }
+                OpenAiRenderedPart::Image { source, .. } => {
                     if let MediaSource::Uri { uri } = source {
                         let u = uri.trim();
                         if !(u.starts_with("https://")
@@ -222,10 +230,28 @@ impl OpenAiDecisionsProvider {
                         }
                     }
                 }
-                RenderedPart::Text(_) => {}
+                OpenAiRenderedPart::Text(_) => {}
             }
         }
         Ok(parts)
+    }
+
+    fn prepare_local(
+        &self,
+        request: &DecisionRequest,
+    ) -> Result<(String, RenderFormat, Value, u64)> {
+        let render_format = request.render_format.unwrap_or_default();
+        let parts = self.validate_request_and_parts(request)?;
+        validate_http_endpoint(&self.cfg.profile_name, &self.cfg.endpoint)?;
+        let api_key = self.resolve_api_key()?;
+        validate_header_value(
+            &self.cfg.profile_name,
+            "Authorization",
+            &format!("Bearer {api_key}"),
+        )?;
+        let (wire_req, q_bytes) = build_wire_request(&self.cfg, &parts, &request.questions);
+        let est_tokens = estimate_openai_request_tokens(&parts, q_bytes, 0);
+        Ok((api_key, render_format, wire_req, est_tokens))
     }
 }
 
@@ -256,19 +282,25 @@ fn split_rubric_level(raw: &str) -> Value {
 
 fn build_wire_request(
     cfg: &OpenAiDecisionsConfig,
-    parts: &[RenderedPart],
+    parts: &[OpenAiRenderedPart],
     questions: &BTreeMap<String, DecisionQuestion>,
 ) -> (Value, usize) {
     let mut content: Vec<Value> = Vec::with_capacity(parts.len());
     for part in parts {
         match part {
-            RenderedPart::Text(text) => {
+            OpenAiRenderedPart::Text(text) => {
                 content.push(json!({
                     "type": "input_text",
                     "text": text,
                 }));
             }
-            RenderedPart::Image { mime_type, source } => {
+            OpenAiRenderedPart::Json(data) => {
+                content.push(json!({
+                    "type": "input_json",
+                    "data": data,
+                }));
+            }
+            OpenAiRenderedPart::Image { mime_type, source } => {
                 let image_url = match source {
                     MediaSource::Base64 { data } => {
                         format!("data:{mime_type};base64,{}", data.trim())
@@ -280,7 +312,7 @@ fn build_wire_request(
                     "image_url": image_url,
                 }));
             }
-            RenderedPart::Document { .. } => {}
+            OpenAiRenderedPart::Document { .. } => {}
         }
     }
 
@@ -395,49 +427,54 @@ struct WireUsage {
     input_tokens_details: Option<WireUsageDetails>,
 }
 
-fn require_unit_prob(provider: &str, qid: &str, label: &str, p: f64) -> Result<f64> {
+fn require_unit_prob(
+    provider: &str,
+    qid: &str,
+    label: &str,
+    p: f64,
+    secret: &str,
+) -> Result<f64> {
     if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+        let safe_label = sanitize_error_text(label, Some(secret));
         return Err(DecideError::ProviderWire {
             provider: provider.into(),
-            detail: format!("question {qid:?}: {label} must be finite in [0, 1], got {p}"),
+            detail: format!("question {qid:?}: {safe_label} must be finite in [0, 1], got {p}"),
         });
     }
     Ok(p)
 }
 
-#[async_trait]
-impl DecisionProvider for OpenAiDecisionsProvider {
-    fn name(&self) -> &str {
-        &self.cfg.profile_name
+fn validate_response_model(
+    provider: &str,
+    raw: Option<&str>,
+    fallback: &str,
+    api_key: &str,
+) -> Result<String> {
+    let Some(m) = raw else {
+        return Ok(fallback.to_string());
+    };
+    let valid_chars = m
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'));
+    if m.is_empty() || m.len() > 64 || (!api_key.is_empty() && m.contains(api_key)) || !valid_chars
+    {
+        return Err(DecideError::ProviderWire {
+            provider: provider.into(),
+            detail: "response contained invalid model identifier".into(),
+        });
     }
+    Ok(m.to_string())
+}
 
-    fn model(&self) -> &str {
-        &self.cfg.model
-    }
-
-    fn capabilities(&self) -> ProviderCapabilities {
-        ProviderCapabilities {
-            max_questions: MAX_OPENAI_DECISIONS_QUESTIONS,
-            supports_images: true,
-            supports_documents: false,
-            zero_output_tokens: true,
-        }
-    }
-
-    fn preflight(&self, request: &DecisionRequest) -> Result<()> {
-        let _parts = self.validate_request_and_parts(request)?;
-        let _key = self.resolve_api_key()?;
-        Ok(())
-    }
-
-    async fn decide(&self, request: &DecisionRequest) -> Result<DecisionResponse> {
-        let render_format = request.render_format.unwrap_or_default();
-        let parts = self.validate_request_and_parts(request)?;
-        let api_key = self.resolve_api_key()?;
-        let (wire_req, q_bytes) = build_wire_request(&self.cfg, &parts, &request.questions);
-        let est_tokens = estimate_request_tokens(&parts, q_bytes, 0);
-        let reservation = self.budget.reserve(est_tokens)?;
-
+impl OpenAiDecisionsProvider {
+    async fn execute_prepared(
+        &self,
+        request: &DecisionRequest,
+        api_key: String,
+        render_format: RenderFormat,
+        wire_req: Value,
+        reservation: OwnedBudgetReservation,
+    ) -> Result<DecisionResponse> {
         let started = Instant::now();
         let resp = self
             .client
@@ -499,7 +536,10 @@ impl DecisionProvider for OpenAiDecisionsProvider {
         let u: WireUsage =
             serde_json::from_value(envelope.usage).map_err(|e| DecideError::ProviderWire {
                 provider: self.cfg.profile_name.clone(),
-                detail: format!("invalid usage object: {e}"),
+                detail: format!(
+                    "invalid usage object: {}",
+                    sanitize_error_text(&e.to_string(), Some(&api_key))
+                ),
             })?;
         let comp_total = u.input_tokens.saturating_add(u.output_tokens);
         if u.total_tokens < u.input_tokens {
@@ -533,10 +573,13 @@ impl DecisionProvider for OpenAiDecisionsProvider {
             })?;
             let ans_name = obj.get("name").and_then(Value::as_str);
             if ans_name != Some(qid.as_str()) {
+                let safe_name = ans_name
+                    .map(|s| sanitize_error_text(s, Some(&api_key)))
+                    .unwrap_or_else(|| "<missing>".into());
                 return Err(DecideError::ProviderWire {
                     provider: prov.into(),
                     detail: format!(
-                        "answer name mismatch at {qid:?}: expected {qid:?}, got {ans_name:?}"
+                        "answer name mismatch at {qid:?}: expected {qid:?}, got {safe_name:?}"
                     ),
                 });
             }
@@ -547,13 +590,14 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                     question: qid.clone(),
                 });
             }
+            let safe_type = sanitize_error_text(ans_type, Some(&api_key));
             let parsed = match q {
                 DecisionQuestion::Boolean { .. } => {
                     if ans_type != "predicate" {
                         return Err(DecideError::ProviderWire {
                             provider: prov.into(),
                             detail: format!(
-                                "question {qid:?}: expected answer type \"predicate\", got {ans_type:?}"
+                                "question {qid:?}: expected answer type \"predicate\", got {safe_type:?}"
                             ),
                         });
                     }
@@ -564,7 +608,7 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                             provider: prov.into(),
                             detail: format!("question {qid:?}: missing numeric probability"),
                         })?;
-                    let probability = require_unit_prob(prov, qid, "probability", prob)?;
+                    let probability = require_unit_prob(prov, qid, "probability", prob, &api_key)?;
                     let confidence = probability.max(1.0 - probability);
                     DecisionAnswer::Boolean {
                         probability,
@@ -577,7 +621,7 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                         return Err(DecideError::ProviderWire {
                             provider: prov.into(),
                             detail: format!(
-                                "question {qid:?}: expected answer type \"choice\", got {ans_type:?}"
+                                "question {qid:?}: expected answer type \"choice\", got {safe_type:?}"
                             ),
                         });
                     }
@@ -590,9 +634,10 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                         })?
                         .to_string();
                     if !options.contains_key(&selected) {
+                        let safe_sel = sanitize_error_text(&selected, Some(&api_key));
                         return Err(DecideError::ProviderWire {
                             provider: prov.into(),
-                            detail: format!("question {qid:?}: unknown selected choice {selected:?}"),
+                            detail: format!("question {qid:?}: unknown selected choice {safe_sel:?}"),
                         });
                     }
                     let conf = obj
@@ -602,7 +647,7 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                             provider: prov.into(),
                             detail: format!("question {qid:?}: missing numeric confidence"),
                         })?;
-                    let confidence = require_unit_prob(prov, qid, "confidence", conf)?;
+                    let confidence = require_unit_prob(prov, qid, "confidence", conf, &api_key)?;
                     let probs_arr = obj
                         .get("probabilities")
                         .and_then(Value::as_array)
@@ -624,12 +669,17 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                             .and_then(Value::as_str)
                             .ok_or_else(|| DecideError::ProviderWire {
                                 provider: prov.into(),
-                                detail: format!("question {qid:?}: probability entry missing string value"),
+                                detail: format!(
+                                    "question {qid:?}: probability entry missing string value"
+                                ),
                             })?;
+                        let safe_val = sanitize_error_text(val, Some(&api_key));
                         if !options.contains_key(val) || !seen.insert(val.to_string()) {
                             return Err(DecideError::ProviderWire {
                                 provider: prov.into(),
-                                detail: format!("question {qid:?}: invalid or duplicate choice probability key {val:?}"),
+                                detail: format!(
+                                    "question {qid:?}: invalid or duplicate choice probability key {safe_val:?}"
+                                ),
                             });
                         }
                         let p = e_obj
@@ -637,9 +687,11 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                             .and_then(Value::as_f64)
                             .ok_or_else(|| DecideError::ProviderWire {
                                 provider: prov.into(),
-                                detail: format!("question {qid:?}: missing probability for {val:?}"),
+                                detail: format!(
+                                    "question {qid:?}: missing probability for {safe_val:?}"
+                                ),
                             })?;
-                        let p = require_unit_prob(prov, qid, val, p)?;
+                        let p = require_unit_prob(prov, qid, val, p, &api_key)?;
                         sum += p;
                         if p > max_p {
                             max_p = p;
@@ -656,7 +708,7 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                             ),
                         });
                     }
-                    if (sum - 1.0).abs() > PROB_SUM_TOLERANCE {
+                    if (sum - 1.0).abs() > PROB_SUM_TOLERANCE || sum <= 0.0 {
                         return Err(DecideError::ProviderWire {
                             provider: prov.into(),
                             detail: format!(
@@ -664,12 +716,17 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                             ),
                         });
                     }
+                    for p in probabilities.values_mut() {
+                        *p /= sum;
+                    }
+                    let norm_max_p = max_p / sum;
                     let sel_p = probabilities[&selected];
-                    if sel_p + CHOICE_MAX_TOLERANCE < max_p {
+                    if sel_p + CHOICE_MAX_TOLERANCE < norm_max_p {
+                        let safe_sel = sanitize_error_text(&selected, Some(&api_key));
                         return Err(DecideError::ProviderWire {
                             provider: prov.into(),
                             detail: format!(
-                                "question {qid:?}: selected {selected:?} ({sel_p}) trails max probability ({max_p})"
+                                "question {qid:?}: selected {safe_sel:?} ({sel_p}) trails max probability ({norm_max_p})"
                             ),
                         });
                     }
@@ -684,7 +741,7 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                         return Err(DecideError::ProviderWire {
                             provider: prov.into(),
                             detail: format!(
-                                "question {qid:?}: expected answer type \"score\", got {ans_type:?}"
+                                "question {qid:?}: expected answer type \"score\", got {safe_type:?}"
                             ),
                         });
                     }
@@ -702,7 +759,7 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                             provider: prov.into(),
                             detail: format!("question {qid:?}: missing numeric confidence"),
                         })?;
-                    let confidence = require_unit_prob(prov, qid, "confidence", conf)?;
+                    let confidence = require_unit_prob(prov, qid, "confidence", conf, &api_key)?;
                     let probs_arr = obj
                         .get("probabilities")
                         .and_then(Value::as_array)
@@ -727,7 +784,9 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                             .and_then(Value::as_u64)
                             .ok_or_else(|| DecideError::ProviderWire {
                                 provider: prov.into(),
-                                detail: format!("question {qid:?}: score entry missing non-negative integer value"),
+                                detail: format!(
+                                    "question {qid:?}: score entry missing non-negative integer value"
+                                ),
                             })?;
                         let idx = usize::try_from(idx_u64).map_err(|_| DecideError::ProviderWire {
                             provider: prov.into(),
@@ -736,7 +795,9 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                         if idx >= levels.len() || !seen_idx.insert(idx) {
                             return Err(DecideError::ProviderWire {
                                 provider: prov.into(),
-                                detail: format!("question {qid:?}: invalid or duplicate score level index {idx}"),
+                                detail: format!(
+                                    "question {qid:?}: invalid or duplicate score level index {idx}"
+                                ),
                             });
                         }
                         let p = e_obj
@@ -744,9 +805,11 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                             .and_then(Value::as_f64)
                             .ok_or_else(|| DecideError::ProviderWire {
                                 provider: prov.into(),
-                                detail: format!("question {qid:?}: missing probability at level {idx}"),
+                                detail: format!(
+                                    "question {qid:?}: missing probability at level {idx}"
+                                ),
                             })?;
-                        let p = require_unit_prob(prov, qid, &idx.to_string(), p)?;
+                        let p = require_unit_prob(prov, qid, &idx.to_string(), p, &api_key)?;
                         sum += p;
                         expected_score += (idx as f64) * p;
                         if p > top_p {
@@ -765,7 +828,7 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                             ),
                         });
                     }
-                    if (sum - 1.0).abs() > PROB_SUM_TOLERANCE {
+                    if (sum - 1.0).abs() > PROB_SUM_TOLERANCE || sum <= 0.0 {
                         return Err(DecideError::ProviderWire {
                             provider: prov.into(),
                             detail: format!(
@@ -773,23 +836,29 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                             ),
                         });
                     }
+                    let norm_expected_score = expected_score / sum;
                     if !reported_score.is_finite()
-                        || (reported_score - expected_score).abs() > SCORE_CONSISTENCY_TOLERANCE
+                        || ((reported_score - expected_score).abs() > SCORE_CONSISTENCY_TOLERANCE
+                            && (reported_score - norm_expected_score).abs()
+                                > SCORE_CONSISTENCY_TOLERANCE)
                     {
                         return Err(DecideError::ProviderWire {
                             provider: prov.into(),
                             detail: format!(
-                                "question {qid:?}: reported score {reported_score} inconsistent with weighted average {expected_score}"
+                                "question {qid:?}: reported score {reported_score} inconsistent with weighted average {norm_expected_score}"
                             ),
                         });
+                    }
+                    for p in probabilities.values_mut() {
+                        *p /= sum;
                     }
                     for (idx, desc) in levels.iter().enumerate() {
                         legend.insert(idx.to_string(), desc.clone());
                     }
                     let denom = (levels.len() - 1) as f64;
-                    let normalized_score = (expected_score / denom).clamp(0.0, 1.0);
+                    let normalized_score = (norm_expected_score / denom).clamp(0.0, 1.0);
                     DecisionAnswer::Rubric {
-                        expected_score,
+                        expected_score: norm_expected_score,
                         normalized_score,
                         top_level,
                         probabilities,
@@ -801,10 +870,16 @@ impl DecisionProvider for OpenAiDecisionsProvider {
             answers.insert(qid.clone(), parsed);
         }
 
+        let model = validate_response_model(
+            prov,
+            envelope.model.as_deref(),
+            &self.cfg.model,
+            &api_key,
+        )?;
         validate_answers_for_request(prov, request, &answers)?;
         Ok(DecisionResponse {
             provider: self.cfg.profile_name.clone(),
-            model: envelope.model.unwrap_or_else(|| self.cfg.model.clone()),
+            model,
             calibration: CalibrationKind::NativeDecisionApi,
             render_format,
             input_digest: request.input_digest(),
@@ -815,5 +890,55 @@ impl DecisionProvider for OpenAiDecisionsProvider {
                 latency_ms,
             },
         })
+    }
+}
+
+#[async_trait]
+impl DecisionProvider for OpenAiDecisionsProvider {
+    fn name(&self) -> &str {
+        &self.cfg.profile_name
+    }
+
+    fn model(&self) -> &str {
+        &self.cfg.model
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            max_questions: MAX_OPENAI_DECISIONS_QUESTIONS,
+            supports_images: true,
+            supports_documents: false,
+            zero_output_tokens: true,
+        }
+    }
+
+    fn preflight(&self, request: &DecisionRequest) -> Result<()> {
+        let _ = self.prepare_local(request)?;
+        Ok(())
+    }
+
+    fn prepare(self: Arc<Self>, request: &DecisionRequest) -> Result<crate::PreparedDecision> {
+        let (api_key, render_format, wire_req, est_tokens) = self.prepare_local(request)?;
+        let reservation = self.budget.reserve_owned(est_tokens)?;
+        let req = request.clone();
+        Ok(crate::PreparedDecision::new(Some(reservation), move |res| {
+            Box::pin(async move {
+                self.execute_prepared(
+                    &req,
+                    api_key,
+                    render_format,
+                    wire_req,
+                    res.expect("openai_decisions prepared reservation"),
+                )
+                .await
+            })
+        }))
+    }
+
+    async fn decide(&self, request: &DecisionRequest) -> Result<DecisionResponse> {
+        let (api_key, render_format, wire_req, est_tokens) = self.prepare_local(request)?;
+        let reservation = self.budget.reserve_owned(est_tokens)?;
+        self.execute_prepared(request, api_key, render_format, wire_req, reservation)
+            .await
     }
 }

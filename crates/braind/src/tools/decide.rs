@@ -25,9 +25,9 @@ struct DecideArgs {
     /// Multiple decision provider profiles evaluated concurrently on the same input/questions (e.g. `["gemini", "openai"]`; exclusive with `profile`).
     #[serde(default)]
     profiles: Option<Vec<String>>,
-    /// Typed input blocks forming the shared context evaluated once across all questions.
+    /// Typed input blocks forming the shared context evaluated once across all questions (10 kinds incl. `json`; OpenAI `gpt-6-luna` rejects `document`).
     blocks: Vec<brain_decide::InputBlock>,
-    /// Closed-set questions keyed by caller-chosen IDs (1..=1000).
+    /// Closed-set questions keyed by caller-chosen IDs (1..=1000; OpenAI `gpt-6-luna` allows 1..=400 and 2..=10 rubric levels).
     questions: BTreeMap<String, brain_decide::DecisionQuestion>,
     /// Optional serialization format override for structured blocks.
     #[serde(default)]

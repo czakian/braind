@@ -219,6 +219,9 @@ fn eval_cases_offline_validation_and_budget_fit() {
                 InputBlock::Table { .. } => {
                     seen_kinds.insert("Table");
                 }
+                InputBlock::Json { .. } => {
+                    seen_kinds.insert("Json");
+                }
                 InputBlock::Image { source, .. } => {
                     seen_kinds.insert("Image");
                     if let MediaSource::Base64 { data } = source {

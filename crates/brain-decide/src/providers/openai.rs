@@ -11,9 +11,11 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::budget::{BudgetGuard, BudgetLimits};
+use crate::budget::{BudgetGuard, BudgetLimits, OwnedBudgetReservation};
 use crate::error::{DecideError, Result};
-use crate::providers::gemini::{read_secret_file, sanitize_error_text};
+use crate::providers::gemini::{
+    read_secret_file, sanitize_error_text, validate_header_value, validate_http_endpoint,
+};
 use crate::render::{estimate_request_tokens, render_blocks, RenderedPart};
 use crate::types::{
     CalibrationKind, DecisionAnswer, DecisionQuestion, DecisionRequest, DecisionResponse,
@@ -60,6 +62,16 @@ pub struct OpenAiCompatProvider {
     budget: Arc<BudgetGuard>,
 }
 
+struct PreparedCompat {
+    endpoint: String,
+    api_key: Option<String>,
+    render_format: crate::types::RenderFormat,
+    parts: Vec<RenderedPart>,
+    q_prompt: String,
+    max_out: u64,
+    est_tokens: u64,
+}
+
 impl OpenAiCompatProvider {
     pub fn new(cfg: OpenAiCompatConfig) -> Result<Self> {
         let budget = Arc::new(BudgetGuard::new(cfg.budget));
@@ -95,6 +107,7 @@ impl OpenAiCompatProvider {
     }
 
     fn optional_api_key(&self) -> Result<Option<String>> {
+        let configured = self.cfg.api_key_file.is_some() || self.cfg.api_key_env.is_some();
         if let Some(path) = &self.cfg.api_key_file {
             let expanded = expand_tilde(path);
             if let Some(key) = read_secret_file(&self.cfg.profile_name, &expanded)? {
@@ -109,7 +122,306 @@ impl OpenAiCompatProvider {
                 }
             }
         }
+        if configured {
+            return Err(DecideError::MissingCredentials {
+                provider: self.cfg.profile_name.clone(),
+                detail: format!(
+                    "explicitly configured credential source missing or empty (key_file={:?}, key_env={:?})",
+                    self.cfg.api_key_file, self.cfg.api_key_env
+                ),
+            });
+        }
         Ok(None)
+    }
+
+    fn prepare_local(&self, request: &DecisionRequest) -> Result<PreparedCompat> {
+        request.validate()?;
+        let endpoint = format!("{}/chat/completions", self.cfg.base_url.trim_end_matches('/'));
+        validate_http_endpoint(&self.cfg.profile_name, &endpoint)?;
+        let render_format = request.render_format.unwrap_or_default();
+        let parts = render_blocks(&request.blocks, render_format);
+        for part in &parts {
+            match part {
+                RenderedPart::Document { .. } => {
+                    return Err(DecideError::UnsupportedModality {
+                        provider: self.cfg.profile_name.clone(),
+                        modality: "document/pdf".into(),
+                    });
+                }
+                RenderedPart::Image { .. } if !self.cfg.supports_images => {
+                    return Err(DecideError::UnsupportedModality {
+                        provider: self.cfg.profile_name.clone(),
+                        modality: "image (enable supports_images = true on vision endpoints)"
+                            .into(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let api_key = self.optional_api_key()?;
+        if let Some(ref key) = api_key {
+            validate_header_value(
+                &self.cfg.profile_name,
+                "Authorization",
+                &format!("Bearer {key}"),
+            )?;
+        }
+        let q_prompt = describe_questions(&request.questions);
+        let max_out = self.cfg.max_output_tokens.max(1);
+        let est_tokens = estimate_request_tokens(
+            &parts,
+            q_prompt.len() + build_system_prompt().len() + 64,
+            max_out,
+        );
+        Ok(PreparedCompat {
+            endpoint,
+            api_key,
+            render_format,
+            parts,
+            q_prompt,
+            max_out,
+            est_tokens,
+        })
+    }
+
+    async fn execute_prepared(
+        &self,
+        request: &DecisionRequest,
+        prep: PreparedCompat,
+        reservation: OwnedBudgetReservation,
+    ) -> Result<DecisionResponse> {
+        let PreparedCompat {
+            endpoint,
+            api_key,
+            render_format,
+            parts,
+            q_prompt,
+            max_out,
+            est_tokens,
+        } = prep;
+        let mut user_content: Vec<Value> = Vec::new();
+        for part in &parts {
+            match part {
+                RenderedPart::Text(t) => user_content.push(json!({"type": "text", "text": t})),
+                RenderedPart::Image { mime_type, source } => {
+                    let url = match source {
+                        MediaSource::Base64 { data } => {
+                            format!("data:{mime_type};base64,{}", data.trim())
+                        }
+                        MediaSource::Uri { uri } => uri.trim().to_string(),
+                    };
+                    user_content.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": url }
+                    }));
+                }
+                RenderedPart::Document { .. } => {}
+            }
+        }
+        user_content.push(json!({
+            "type": "text",
+            "text": format!("QUESTIONS TO EVALUATE:\n{q_prompt}")
+        }));
+
+        let user_msg_content =
+            if !self.cfg.supports_images && user_content.iter().all(|c| c["type"] == "text") {
+                let joined = user_content
+                    .iter()
+                    .filter_map(|c| c["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                Value::String(joined)
+            } else {
+                Value::Array(user_content)
+            };
+
+        let mut body = json!({
+            "model": self.cfg.model,
+            "temperature": 0.0,
+            "max_tokens": max_out,
+            "response_format": { "type": "json_object" },
+            "messages": [
+                { "role": "system", "content": build_system_prompt() },
+                { "role": "user", "content": user_msg_content }
+            ]
+        });
+        if self.cfg.use_logprobs {
+            body["logprobs"] = json!(true);
+        }
+
+        let mut req_builder = self.client.post(&endpoint).json(&body);
+        if let Some(ref key) = api_key {
+            req_builder = req_builder.bearer_auth(key);
+        }
+
+        let started = Instant::now();
+        let resp = req_builder.send().await.map_err(|e| DecideError::ProviderWire {
+            provider: self.cfg.profile_name.clone(),
+            detail: sanitize_error_text(&e.without_url().to_string(), api_key.as_deref()),
+        })?;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(|e| DecideError::ProviderWire {
+            provider: self.cfg.profile_name.clone(),
+            detail: sanitize_error_text(&e.without_url().to_string(), api_key.as_deref()),
+        })?;
+
+        if !status.is_success() {
+            let text =
+                sanitize_error_text(&String::from_utf8_lossy(&bytes), api_key.as_deref());
+            if status.as_u16() == 402 || status.as_u16() == 429 {
+                return Err(DecideError::QuotaOrBilling {
+                    provider: self.cfg.profile_name.clone(),
+                    status: status.as_u16(),
+                    message: text,
+                });
+            }
+            return Err(DecideError::ProviderWire {
+                provider: self.cfg.profile_name.clone(),
+                detail: format!("HTTP {}: {}", status.as_u16(), text),
+            });
+        }
+
+        let envelope: ChatEnvelope =
+            serde_json::from_slice(&bytes).map_err(|e| DecideError::ProviderWire {
+                provider: self.cfg.profile_name.clone(),
+                detail: format!(
+                    "invalid chat completion JSON: {}",
+                    sanitize_error_text(&e.to_string(), api_key.as_deref())
+                ),
+            })?;
+
+        // Reconcile reported usage independently BEFORE decoding typed choices.
+        // Distinguish absent usage from malformed usage (charge valid sibling
+        // counts conservatively, then surface a sanitized ProviderWire error).
+        let (input_tokens, output_tokens) = match &envelope.usage {
+            None | Some(Value::Null) => (est_tokens.saturating_sub(max_out), 0),
+            Some(usage_val) => {
+                let Some(obj) = usage_val.as_object() else {
+                    return Err(DecideError::ProviderWire {
+                        provider: self.cfg.profile_name.clone(),
+                        detail: "malformed usage payload: expected JSON object".into(),
+                    });
+                };
+                match serde_json::from_value::<ChatUsage>(usage_val.clone()) {
+                    Ok(u) => {
+                        reservation
+                            .commit_actual(u.prompt_tokens.saturating_add(u.completion_tokens));
+                        (u.prompt_tokens, u.completion_tokens)
+                    }
+                    Err(e) => {
+                        let p_tok = obj.get("prompt_tokens").and_then(Value::as_u64);
+                        let c_tok = obj.get("completion_tokens").and_then(Value::as_u64);
+                        if p_tok.is_some() || c_tok.is_some() {
+                            reservation.commit_actual(
+                                p_tok.unwrap_or(0).saturating_add(c_tok.unwrap_or(0)),
+                            );
+                        }
+                        return Err(DecideError::ProviderWire {
+                            provider: self.cfg.profile_name.clone(),
+                            detail: format!(
+                                "malformed usage payload: {}",
+                                sanitize_error_text(&e.to_string(), api_key.as_deref())
+                            ),
+                        });
+                    }
+                }
+            }
+        };
+
+        let choices_val = envelope.choices.ok_or_else(|| DecideError::ProviderWire {
+            provider: self.cfg.profile_name.clone(),
+            detail: "chat completion omitted `choices`".into(),
+        })?;
+        let choices: Vec<ChatChoice> =
+            serde_json::from_value(choices_val).map_err(|e| DecideError::ProviderWire {
+                provider: self.cfg.profile_name.clone(),
+                detail: format!(
+                    "invalid choices payload: {}",
+                    sanitize_error_text(&e.to_string(), api_key.as_deref())
+                ),
+            })?;
+
+        let first = choices.first().ok_or_else(|| DecideError::ProviderWire {
+            provider: self.cfg.profile_name.clone(),
+            detail: "chat completion returned zero choices".into(),
+        })?;
+        let content = first
+            .message
+            .content
+            .as_deref()
+            .ok_or_else(|| DecideError::ProviderWire {
+                provider: self.cfg.profile_name.clone(),
+                detail: "chat completion returned empty message content".into(),
+            })?;
+
+        let logprob_scale = first.logprobs.as_ref().and_then(|lp| {
+            if lp.content.is_empty() {
+                None
+            } else if lp.content.iter().all(|t| t.logprob.is_finite() && t.logprob <= 0.0) {
+                let mean_lp =
+                    lp.content.iter().map(|t| t.logprob).sum::<f64>() / (lp.content.len() as f64);
+                Some(mean_lp.exp().clamp(0.0, 1.0))
+            } else {
+                None
+            }
+        });
+
+        let payload: Value =
+            serde_json::from_str(strip_code_fences(content)).map_err(|e| {
+                DecideError::ProviderWire {
+                    provider: self.cfg.profile_name.clone(),
+                    detail: format!(
+                        "model did not emit valid JSON: {}",
+                        sanitize_error_text(&e.to_string(), api_key.as_deref())
+                    ),
+                }
+            })?;
+        let root_obj = payload.as_object().ok_or_else(|| DecideError::ProviderWire {
+            provider: self.cfg.profile_name.clone(),
+            detail: "model output must be a JSON object".into(),
+        })?;
+        let ans_map = match root_obj.get("answers") {
+            Some(Value::Object(map)) => map,
+            Some(_) => {
+                return Err(DecideError::ProviderWire {
+                    provider: self.cfg.profile_name.clone(),
+                    detail: "model output field `answers` must be a JSON object".into(),
+                });
+            }
+            None => root_obj,
+        };
+
+        let mut answers = BTreeMap::new();
+        for (qid, q) in &request.questions {
+            let entry = ans_map.get(qid).ok_or_else(|| DecideError::ProviderWire {
+                provider: self.cfg.profile_name.clone(),
+                detail: format!("model output missing answer for question {qid:?}"),
+            })?;
+            let converted =
+                decode_compat_answer(&self.cfg.profile_name, qid, q, entry, logprob_scale)?;
+            answers.insert(qid.clone(), converted);
+        }
+
+        let calibration = if logprob_scale.is_some() {
+            CalibrationKind::OpenAiLogprobs
+        } else {
+            CalibrationKind::OpenAiStructuredJson
+        };
+
+        Ok(DecisionResponse {
+            provider: self.cfg.profile_name.clone(),
+            model: self.cfg.model.clone(),
+            calibration,
+            render_format,
+            input_digest: request.input_digest(),
+            answers,
+            usage: DecisionUsage {
+                input_tokens,
+                output_tokens,
+                latency_ms,
+            },
+        })
     }
 }
 
@@ -289,285 +601,26 @@ impl DecisionProvider for OpenAiCompatProvider {
     }
 
     fn preflight(&self, request: &DecisionRequest) -> Result<()> {
-        request.validate()?;
-        let render_format = request.render_format.unwrap_or_default();
-        let parts = render_blocks(&request.blocks, render_format);
-        for part in &parts {
-            match part {
-                RenderedPart::Document { .. } => {
-                    return Err(DecideError::UnsupportedModality {
-                        provider: self.cfg.profile_name.clone(),
-                        modality: "document/pdf".into(),
-                    });
-                }
-                RenderedPart::Image { .. } if !self.cfg.supports_images => {
-                    return Err(DecideError::UnsupportedModality {
-                        provider: self.cfg.profile_name.clone(),
-                        modality: "image (enable supports_images = true on vision endpoints)"
-                            .into(),
-                    });
-                }
-                _ => {}
-            }
-        }
-        let _key = self.optional_api_key()?;
+        let _ = self.prepare_local(request)?;
         Ok(())
     }
 
+    fn prepare(self: Arc<Self>, request: &DecisionRequest) -> Result<crate::PreparedDecision> {
+        let prep = self.prepare_local(request)?;
+        let reservation = self.budget.reserve_owned(prep.est_tokens)?;
+        let req = request.clone();
+        Ok(crate::PreparedDecision::new(Some(reservation), move |res| {
+            Box::pin(async move {
+                self.execute_prepared(&req, prep, res.expect("openai_compat prepared reservation"))
+                    .await
+            })
+        }))
+    }
+
     async fn decide(&self, request: &DecisionRequest) -> Result<DecisionResponse> {
-        request.validate()?;
-        let render_format = request.render_format.unwrap_or_default();
-        let parts = render_blocks(&request.blocks, render_format);
-
-        for part in &parts {
-            match part {
-                RenderedPart::Document { .. } => {
-                    return Err(DecideError::UnsupportedModality {
-                        provider: self.cfg.profile_name.clone(),
-                        modality: "document/pdf".into(),
-                    });
-                }
-                RenderedPart::Image { .. } if !self.cfg.supports_images => {
-                    return Err(DecideError::UnsupportedModality {
-                        provider: self.cfg.profile_name.clone(),
-                        modality: "image (enable supports_images = true on vision endpoints)"
-                            .into(),
-                    });
-                }
-                _ => {}
-            }
-        }
-
-        let api_key = self.optional_api_key()?;
-        let q_prompt = describe_questions(&request.questions);
-        let max_out = self.cfg.max_output_tokens.max(1);
-        let est_tokens = estimate_request_tokens(&parts, q_prompt.len() + build_system_prompt().len() + 64, max_out);
-        let reservation = self.budget.reserve(est_tokens)?;
-
-        let mut user_content: Vec<Value> = Vec::new();
-        for part in &parts {
-            match part {
-                RenderedPart::Text(t) => user_content.push(json!({"type": "text", "text": t})),
-                RenderedPart::Image { mime_type, source } => {
-                    let url = match source {
-                        MediaSource::Base64 { data } => {
-                            format!("data:{mime_type};base64,{}", data.trim())
-                        }
-                        MediaSource::Uri { uri } => uri.trim().to_string(),
-                    };
-                    user_content.push(json!({
-                        "type": "image_url",
-                        "image_url": { "url": url }
-                    }));
-                }
-                RenderedPart::Document { .. } => {}
-            }
-        }
-        user_content.push(json!({
-            "type": "text",
-            "text": format!("QUESTIONS TO EVALUATE:\n{q_prompt}")
-        }));
-
-        let user_msg_content =
-            if !self.cfg.supports_images && user_content.iter().all(|c| c["type"] == "text") {
-                let joined = user_content
-                    .iter()
-                    .filter_map(|c| c["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                Value::String(joined)
-            } else {
-                Value::Array(user_content)
-            };
-
-        let mut body = json!({
-            "model": self.cfg.model,
-            "temperature": 0.0,
-            "max_tokens": max_out,
-            "response_format": { "type": "json_object" },
-            "messages": [
-                { "role": "system", "content": build_system_prompt() },
-                { "role": "user", "content": user_msg_content }
-            ]
-        });
-        if self.cfg.use_logprobs {
-            body["logprobs"] = json!(true);
-        }
-
-        let endpoint = format!("{}/chat/completions", self.cfg.base_url.trim_end_matches('/'));
-        let mut req_builder = self.client.post(&endpoint).json(&body);
-        if let Some(ref key) = api_key {
-            req_builder = req_builder.bearer_auth(key);
-        }
-
-        let started = Instant::now();
-        let resp = req_builder.send().await.map_err(|e| DecideError::ProviderWire {
-            provider: self.cfg.profile_name.clone(),
-            detail: sanitize_error_text(&e.without_url().to_string(), api_key.as_deref()),
-        })?;
-        let latency_ms = started.elapsed().as_millis() as u64;
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| DecideError::ProviderWire {
-            provider: self.cfg.profile_name.clone(),
-            detail: sanitize_error_text(&e.without_url().to_string(), api_key.as_deref()),
-        })?;
-
-        if !status.is_success() {
-            let text =
-                sanitize_error_text(&String::from_utf8_lossy(&bytes), api_key.as_deref());
-            if status.as_u16() == 402 || status.as_u16() == 429 {
-                return Err(DecideError::QuotaOrBilling {
-                    provider: self.cfg.profile_name.clone(),
-                    status: status.as_u16(),
-                    message: text,
-                });
-            }
-            return Err(DecideError::ProviderWire {
-                provider: self.cfg.profile_name.clone(),
-                detail: format!("HTTP {}: {}", status.as_u16(), text),
-            });
-        }
-
-        let envelope: ChatEnvelope =
-            serde_json::from_slice(&bytes).map_err(|e| DecideError::ProviderWire {
-                provider: self.cfg.profile_name.clone(),
-                detail: format!(
-                    "invalid chat completion JSON: {}",
-                    sanitize_error_text(&e.to_string(), api_key.as_deref())
-                ),
-            })?;
-
-        // Reconcile reported usage independently BEFORE decoding typed choices.
-        // Distinguish absent usage from malformed usage (charge valid sibling
-        // counts conservatively, then surface a sanitized ProviderWire error).
-        let (input_tokens, output_tokens) = match &envelope.usage {
-            None | Some(Value::Null) => (est_tokens.saturating_sub(max_out), 0),
-            Some(usage_val) => {
-                let Some(obj) = usage_val.as_object() else {
-                    return Err(DecideError::ProviderWire {
-                        provider: self.cfg.profile_name.clone(),
-                        detail: "malformed usage payload: expected JSON object".into(),
-                    });
-                };
-                match serde_json::from_value::<ChatUsage>(usage_val.clone()) {
-                    Ok(u) => {
-                        reservation
-                            .commit_actual(u.prompt_tokens.saturating_add(u.completion_tokens));
-                        (u.prompt_tokens, u.completion_tokens)
-                    }
-                    Err(e) => {
-                        let p_tok = obj.get("prompt_tokens").and_then(Value::as_u64);
-                        let c_tok = obj.get("completion_tokens").and_then(Value::as_u64);
-                        if p_tok.is_some() || c_tok.is_some() {
-                            reservation.commit_actual(
-                                p_tok.unwrap_or(0).saturating_add(c_tok.unwrap_or(0)),
-                            );
-                        }
-                        return Err(DecideError::ProviderWire {
-                            provider: self.cfg.profile_name.clone(),
-                            detail: format!(
-                                "malformed usage payload: {}",
-                                sanitize_error_text(&e.to_string(), api_key.as_deref())
-                            ),
-                        });
-                    }
-                }
-            }
-        };
-
-        let choices_val = envelope.choices.ok_or_else(|| DecideError::ProviderWire {
-            provider: self.cfg.profile_name.clone(),
-            detail: "chat completion omitted `choices`".into(),
-        })?;
-        let choices: Vec<ChatChoice> =
-            serde_json::from_value(choices_val).map_err(|e| DecideError::ProviderWire {
-                provider: self.cfg.profile_name.clone(),
-                detail: format!(
-                    "invalid choices payload: {}",
-                    sanitize_error_text(&e.to_string(), api_key.as_deref())
-                ),
-            })?;
-
-        let first = choices.first().ok_or_else(|| DecideError::ProviderWire {
-            provider: self.cfg.profile_name.clone(),
-            detail: "chat completion returned zero choices".into(),
-        })?;
-        let content = first
-            .message
-            .content
-            .as_deref()
-            .ok_or_else(|| DecideError::ProviderWire {
-                provider: self.cfg.profile_name.clone(),
-                detail: "chat completion returned empty message content".into(),
-            })?;
-
-        let logprob_scale = first.logprobs.as_ref().and_then(|lp| {
-            if lp.content.is_empty() {
-                None
-            } else if lp.content.iter().all(|t| t.logprob.is_finite() && t.logprob <= 0.0) {
-                let mean_lp =
-                    lp.content.iter().map(|t| t.logprob).sum::<f64>() / (lp.content.len() as f64);
-                Some(mean_lp.exp().clamp(0.0, 1.0))
-            } else {
-                None
-            }
-        });
-
-        let payload: Value =
-            serde_json::from_str(strip_code_fences(content)).map_err(|e| {
-                DecideError::ProviderWire {
-                    provider: self.cfg.profile_name.clone(),
-                    detail: format!(
-                        "model did not emit valid JSON: {}",
-                        sanitize_error_text(&e.to_string(), api_key.as_deref())
-                    ),
-                }
-            })?;
-        let root_obj = payload.as_object().ok_or_else(|| DecideError::ProviderWire {
-            provider: self.cfg.profile_name.clone(),
-            detail: "model output must be a JSON object".into(),
-        })?;
-        let ans_map = match root_obj.get("answers") {
-            Some(Value::Object(map)) => map,
-            Some(_) => {
-                return Err(DecideError::ProviderWire {
-                    provider: self.cfg.profile_name.clone(),
-                    detail: "model output field `answers` must be a JSON object".into(),
-                });
-            }
-            None => root_obj,
-        };
-
-        let mut answers = BTreeMap::new();
-        for (qid, q) in &request.questions {
-            let entry = ans_map.get(qid).ok_or_else(|| DecideError::ProviderWire {
-                provider: self.cfg.profile_name.clone(),
-                detail: format!("model output missing answer for question {qid:?}"),
-            })?;
-            let converted =
-                decode_compat_answer(&self.cfg.profile_name, qid, q, entry, logprob_scale)?;
-            answers.insert(qid.clone(), converted);
-        }
-
-        let calibration = if logprob_scale.is_some() {
-            CalibrationKind::OpenAiLogprobs
-        } else {
-            CalibrationKind::OpenAiStructuredJson
-        };
-
-        Ok(DecisionResponse {
-            provider: self.cfg.profile_name.clone(),
-            model: self.cfg.model.clone(),
-            calibration,
-            render_format,
-            input_digest: request.input_digest(),
-            answers,
-            usage: DecisionUsage {
-                input_tokens,
-                output_tokens,
-                latency_ms,
-            },
-        })
+        let prep = self.prepare_local(request)?;
+        let reservation = self.budget.reserve_owned(prep.est_tokens)?;
+        self.execute_prepared(request, prep, reservation).await
     }
 }
 

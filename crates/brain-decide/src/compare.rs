@@ -9,6 +9,7 @@ use tokio::task::JoinSet;
 
 use crate::consensus_kernel::{adjudicate_boolean_pair, PairVerdict};
 use crate::error::{DecideError, Result};
+use crate::providers::fixture::validate_answers_for_request;
 use crate::types::{DecisionAnswer, DecisionRequest, DecisionResponse, RenderFormat};
 use crate::DecisionProvider;
 
@@ -90,8 +91,24 @@ pub struct MultiDecisionResponse {
     pub summary: ComparisonSummary,
 }
 
-fn to_bps(prob: f64) -> u16 {
-    (prob.clamp(0.0, 1.0) * 10_000.0).round() as u16
+/// Quantize a probability in `[0.0, 1.0]` to integer basis points `0..=10_000`
+/// while strictly preserving the `p >= 0.5` boolean decision threshold:
+/// - `p < 0.5` maps to `0..=4_999` (never rounding `0.49999` up to `5_000`),
+/// - `p >= 0.5` maps to `5_000..=10_000`.
+///
+/// Spread policy: `pair_verdict` evaluates
+/// `adjudicate_boolean_pair(prob_to_bps(p_a), prob_to_bps(p_b), DEFAULT_PAIR_MAX_SPREAD_BPS)`
+/// on these threshold-preserving basis points, guaranteeing
+/// `(p >= 0.5) <==> (prob_to_bps(p) >= 5_000)` so `AgreedTrue` / `AgreedFalse`
+/// can never contradict `answer` or `unanimous`.
+pub fn prob_to_bps(prob: f64) -> u16 {
+    let clamped = prob.clamp(0.0, 1.0);
+    let rounded = (clamped * 10_000.0).round() as u16;
+    if clamped < 0.5 {
+        rounded.min(4_999)
+    } else {
+        rounded.clamp(5_000, 10_000)
+    }
 }
 
 fn spread_f64(vals: impl Iterator<Item = f64>) -> f64 {
@@ -137,9 +154,15 @@ pub fn validate_profile_list(profiles: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Run `preflight` across every provider before dispatching any request, then
-/// execute all selected providers concurrently against the exact same request
-/// and assemble side-by-side comparison metrics.
+/// Prepare every provider locally (validating requests, endpoints, headers,
+/// credentials, and coordinated budget reservations across shared scopes)
+/// before dispatching any request. If any provider fails preparation, earlier
+/// `PreparedDecision`s drop automatically and roll back their reservations with
+/// zero HTTP requests sent.
+///
+/// Every completed response is validated against its scheduled profile name,
+/// originating render format, input digest, and `validate_answers_for_request`
+/// before comparison aggregation.
 pub async fn decide_many(
     providers: Vec<Arc<dyn DecisionProvider>>,
     request: &DecisionRequest,
@@ -153,27 +176,51 @@ pub async fn decide_many(
     let profile_order: Vec<String> = providers.iter().map(|p| p.name().to_string()).collect();
     validate_profile_list(&profile_order)?;
 
-    // Fail fast across ALL providers BEFORE spending any tokens or hitting any API.
-    for provider in &providers {
-        provider.preflight(request)?;
+    let mut prepared = Vec::with_capacity(providers.len());
+    for provider in providers {
+        let name = provider.name().to_string();
+        let prep = provider.prepare(request)?;
+        prepared.push((name, prep));
     }
 
     let mut set: JoinSet<(String, Result<DecisionResponse>)> = JoinSet::new();
-    for provider in providers {
-        let name = provider.name().to_string();
-        let req_clone = request.clone();
+    for (name, prep) in prepared {
         set.spawn(async move {
-            let res = provider.decide(&req_clone).await;
+            let res = prep.execute().await;
             (name, res)
         });
     }
 
+    let render_format = request.render_format.unwrap_or_default();
+    let input_digest = request.input_digest();
     let mut results: BTreeMap<String, DecisionResponse> = BTreeMap::new();
     let mut first_err: Option<DecideError> = None;
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok((_name, Ok(resp))) => {
-                results.insert(resp.provider.clone(), resp);
+            Ok((scheduled_name, Ok(resp))) => {
+                let valid = validate_completed_response(
+                    &scheduled_name,
+                    request,
+                    render_format,
+                    &input_digest,
+                    &resp,
+                );
+                match valid {
+                    Ok(()) => {
+                        if results.insert(scheduled_name.clone(), resp).is_some() && first_err.is_none()
+                        {
+                            first_err = Some(DecideError::ProviderWire {
+                                provider: scheduled_name,
+                                detail: "duplicate provider result received".into(),
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
             }
             Ok((_name, Err(e))) => {
                 if first_err.is_none() {
@@ -193,39 +240,70 @@ pub async fn decide_many(
     if let Some(err) = first_err {
         return Err(err);
     }
+    if results.len() != profile_order.len() {
+        return Err(DecideError::ProviderWire {
+            provider: "multi".into(),
+            detail: format!(
+                "expected {} provider results, got {}",
+                profile_order.len(),
+                results.len()
+            ),
+        });
+    }
 
-    let render_format = request.render_format.unwrap_or_default();
-    let input_digest = request.input_digest();
     let mut comparisons = BTreeMap::new();
     let mut unanimous_count = 0usize;
 
     for qid in request.questions.keys() {
-        let first_ans = &results[&profile_order[0]].answers[qid];
+        let first_name = &profile_order[0];
+        let first_ans = lookup_answer(&results, first_name, qid)?;
         let cmp = match first_ans {
             DecisionAnswer::Boolean { .. } => {
                 let mut answers = BTreeMap::new();
                 let mut probabilities = BTreeMap::new();
                 let mut min_confidence = 1.0f64;
                 for name in &profile_order {
-                    if let DecisionAnswer::Boolean {
-                        answer,
-                        probability,
-                        confidence,
-                    } = &results[name].answers[qid]
-                    {
-                        answers.insert(name.clone(), *answer);
-                        probabilities.insert(name.clone(), *probability);
-                        if *confidence < min_confidence {
-                            min_confidence = *confidence;
+                    match lookup_answer(&results, name, qid)? {
+                        DecisionAnswer::Boolean {
+                            answer,
+                            probability,
+                            confidence,
+                        } => {
+                            answers.insert(name.clone(), *answer);
+                            probabilities.insert(name.clone(), *probability);
+                            if *confidence < min_confidence {
+                                min_confidence = *confidence;
+                            }
+                        }
+                        _ => {
+                            return Err(DecideError::ProviderWire {
+                                provider: name.clone(),
+                                detail: format!(
+                                    "question {qid:?}: expected boolean answer matching other providers"
+                                ),
+                            });
                         }
                     }
                 }
-                let first_val = answers[&profile_order[0]];
+                let first_val = *answers.get(first_name).ok_or_else(|| DecideError::ProviderWire {
+                    provider: first_name.clone(),
+                    detail: format!("question {qid:?}: missing first boolean answer"),
+                })?;
                 let unanimous = answers.values().all(|&v| v == first_val);
                 let max_spread = spread_f64(probabilities.values().copied());
                 let pair_verdict = if profile_order.len() == 2 {
-                    let p0 = to_bps(probabilities[&profile_order[0]]);
-                    let p1 = to_bps(probabilities[&profile_order[1]]);
+                    let p0 = prob_to_bps(*probabilities.get(&profile_order[0]).ok_or_else(|| {
+                        DecideError::ProviderWire {
+                            provider: profile_order[0].clone(),
+                            detail: format!("question {qid:?}: missing boolean probability"),
+                        }
+                    })?);
+                    let p1 = prob_to_bps(*probabilities.get(&profile_order[1]).ok_or_else(|| {
+                        DecideError::ProviderWire {
+                            provider: profile_order[1].clone(),
+                            detail: format!("question {qid:?}: missing boolean probability"),
+                        }
+                    })?);
                     adjudicate_boolean_pair(p0, p1, DEFAULT_PAIR_MAX_SPREAD_BPS)
                         .ok()
                         .map(PairVerdictWire::from)
@@ -248,32 +326,44 @@ pub async fn decide_many(
                 let mut selected = BTreeMap::new();
                 let mut min_confidence = 1.0f64;
                 let mut option_keys: BTreeSet<String> = BTreeSet::new();
+                let mut per_provider_probs: Vec<&BTreeMap<String, f64>> =
+                    Vec::with_capacity(profile_order.len());
                 for name in &profile_order {
-                    if let DecisionAnswer::Choice {
-                        selected: sel,
-                        probabilities,
-                        confidence,
-                    } = &results[name].answers[qid]
-                    {
-                        selected.insert(name.clone(), sel.clone());
-                        option_keys.extend(probabilities.keys().cloned());
-                        if *confidence < min_confidence {
-                            min_confidence = *confidence;
+                    match lookup_answer(&results, name, qid)? {
+                        DecisionAnswer::Choice {
+                            selected: sel,
+                            probabilities,
+                            confidence,
+                        } => {
+                            selected.insert(name.clone(), sel.clone());
+                            option_keys.extend(probabilities.keys().cloned());
+                            per_provider_probs.push(probabilities);
+                            if *confidence < min_confidence {
+                                min_confidence = *confidence;
+                            }
+                        }
+                        _ => {
+                            return Err(DecideError::ProviderWire {
+                                provider: name.clone(),
+                                detail: format!(
+                                    "question {qid:?}: expected choice answer matching other providers"
+                                ),
+                            });
                         }
                     }
                 }
-                let first_sel = &selected[&profile_order[0]];
+                let first_sel = selected.get(first_name).ok_or_else(|| DecideError::ProviderWire {
+                    provider: first_name.clone(),
+                    detail: format!("question {qid:?}: missing first choice answer"),
+                })?;
                 let unanimous = selected.values().all(|v| v == first_sel);
                 let mut max_spread = 0.0f64;
                 for opt in option_keys {
-                    let s = spread_f64(profile_order.iter().filter_map(|name| {
-                        match &results[name].answers[qid] {
-                            DecisionAnswer::Choice { probabilities, .. } => {
-                                probabilities.get(&opt).copied()
-                            }
-                            _ => None,
-                        }
-                    }));
+                    let s = spread_f64(
+                        per_provider_probs
+                            .iter()
+                            .filter_map(|probs| probs.get(&opt).copied()),
+                    );
                     if s > max_spread {
                         max_spread = s;
                     }
@@ -293,21 +383,33 @@ pub async fn decide_many(
                 let mut normalized_scores = BTreeMap::new();
                 let mut min_confidence = 1.0f64;
                 for name in &profile_order {
-                    if let DecisionAnswer::Rubric {
-                        top_level,
-                        normalized_score,
-                        confidence,
-                        ..
-                    } = &results[name].answers[qid]
-                    {
-                        top_levels.insert(name.clone(), *top_level);
-                        normalized_scores.insert(name.clone(), *normalized_score);
-                        if *confidence < min_confidence {
-                            min_confidence = *confidence;
+                    match lookup_answer(&results, name, qid)? {
+                        DecisionAnswer::Rubric {
+                            top_level,
+                            normalized_score,
+                            confidence,
+                            ..
+                        } => {
+                            top_levels.insert(name.clone(), *top_level);
+                            normalized_scores.insert(name.clone(), *normalized_score);
+                            if *confidence < min_confidence {
+                                min_confidence = *confidence;
+                            }
+                        }
+                        _ => {
+                            return Err(DecideError::ProviderWire {
+                                provider: name.clone(),
+                                detail: format!(
+                                    "question {qid:?}: expected rubric answer matching other providers"
+                                ),
+                            });
                         }
                     }
                 }
-                let first_lvl = top_levels[&profile_order[0]];
+                let first_lvl = *top_levels.get(first_name).ok_or_else(|| DecideError::ProviderWire {
+                    provider: first_name.clone(),
+                    detail: format!("question {qid:?}: missing first rubric answer"),
+                })?;
                 let unanimous = top_levels.values().all(|&v| v == first_lvl);
                 let max_spread = spread_f64(normalized_scores.values().copied());
                 if unanimous {
@@ -350,4 +452,55 @@ pub async fn decide_many(
             total_output_tokens,
         },
     })
+}
+
+fn validate_completed_response(
+    scheduled_name: &str,
+    request: &DecisionRequest,
+    expected_render_format: RenderFormat,
+    expected_input_digest: &str,
+    resp: &DecisionResponse,
+) -> Result<()> {
+    if resp.provider != scheduled_name {
+        return Err(DecideError::ProviderWire {
+            provider: scheduled_name.to_string(),
+            detail: format!(
+                "response provider identity mismatch: expected {scheduled_name:?}, got {:?}",
+                resp.provider
+            ),
+        });
+    }
+    if resp.render_format != expected_render_format {
+        return Err(DecideError::ProviderWire {
+            provider: scheduled_name.to_string(),
+            detail: format!(
+                "response render_format mismatch: expected {expected_render_format:?}, got {:?}",
+                resp.render_format
+            ),
+        });
+    }
+    if resp.input_digest != expected_input_digest {
+        return Err(DecideError::ProviderWire {
+            provider: scheduled_name.to_string(),
+            detail: "response input_digest does not match originating request".into(),
+        });
+    }
+    validate_answers_for_request(scheduled_name, request, &resp.answers)
+}
+
+fn lookup_answer<'a>(
+    results: &'a BTreeMap<String, DecisionResponse>,
+    name: &str,
+    qid: &str,
+) -> Result<&'a DecisionAnswer> {
+    let resp = results.get(name).ok_or_else(|| DecideError::ProviderWire {
+        provider: name.to_string(),
+        detail: "missing validated provider result".into(),
+    })?;
+    resp.answers
+        .get(qid)
+        .ok_or_else(|| DecideError::ProviderWire {
+            provider: name.to_string(),
+            detail: format!("missing answer for question {qid:?}"),
+        })
 }

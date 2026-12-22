@@ -9,7 +9,7 @@ description: "Run calibrated closed-set boolean, choice, and rubric decisions ov
 
 - **For:** closed-set classification, routing, gating, and rubric scoring over
   shared typed `InputBlock`s (`prose`, `code`, `diff`, `spec`, `record`,
-  `command_output`, `table`, `image`, `document`). Stateless; works with zero
+  `command_output`, `table`, `json`, `image`, `document`). Stateless; works with zero
   attached brains. For verification routing, prefer `verify` (`op: "triage"`).
 - **Tools:** the `brains` MCP server — `call_mcp_tool` with
   `ServerName: brains` and `ToolName: decide` (or `ToolName: verify` for
@@ -18,9 +18,11 @@ description: "Run calibrated closed-set boolean, choice, and rubric decisions ov
 - **Defaults:** keep `render_format` unset (`structured_xml`, `-16.5%` tokens
   vs `canonical_json`). Default profile is `gemini` (`gemini-decision-2`).
   Pass `profile: "gemini"` or `profile: "openai"` (`gpt-6-luna` on
-  `/v1/decisions`) for a single model, or `profiles: ["gemini", "openai"]`
-  (`--profiles gemini,openai` on CLI) to evaluate the same inputs on both
-  models side-by-side (`preflight` runs across every model before any call).
+  `/v1/decisions`; 1–400 questions, 2–10 rubric levels, no `document`) for a
+  single model (`answers[qid]`), or `profiles: ["gemini", "openai"]`
+  (`--profiles gemini,openai` on CLI) to evaluate both side-by-side
+  (`results[profile].answers[qid]`; prepares and reserves budget across every
+  model before any call).
 - **Credentials / Local Model:** live calls require **either** an API key
   (`~/.braind/gemini_api_key` `0600` / `GEMINI_API_KEY` for `gemini`;
   `~/.braind/openai_api_key` `0600` / `OPENAI_API_KEY` for `openai`) **or** a

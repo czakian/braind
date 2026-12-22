@@ -1188,36 +1188,79 @@ async fn decide_and_verify_triage_support_multi_profile_comparison_and_preflight
     .to_string();
     assert!(err.contains("not both"), "{err}");
 
-    // 2. Comparing fixture + openai without an OpenAI key fails in preflight with actionable guidance.
+    // 2. Hermetic zero-spend preflight check: configured OpenAI Decisions profile
+    //    with an explicitly missing temp key file + local mock endpoint refuses
+    //    unconditionally without touching live OpenAI or hitting the mock server.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let mock_app = axum::Router::new().route(
+        "/v1/decisions",
+        axum::routing::post(move || {
+            let h = Arc::clone(&hits_srv);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let home_missing = tempfile::tempdir().unwrap();
+    let missing_key_path = home_missing.path().join("definitely_missing_openai_key");
+    let embedder_m = Arc::new(HashEmbedder::new(64));
+    let mut cfg_missing = Config::default();
+    cfg_missing.origin.user = Some("tester".into());
+    cfg_missing.origin.host = Some("testhost".into());
+    cfg_missing.decide.default = "fixture".into();
+    cfg_missing.decide.providers.insert(
+        "openai_missing".into(),
+        brain_decide::ProviderProfileConfig {
+            kind: brain_decide::ProviderKind::OpenaiDecisions,
+            endpoint: Some(format!("http://{mock_addr}/v1/decisions")),
+            api_key_file: Some(missing_key_path),
+            api_key_env: None,
+            ..brain_decide::ProviderProfileConfig::default()
+        },
+    );
+    let state_missing =
+        AppState::open(BraindHome::new(home_missing.path()), cfg_missing, embedder_m.clone(), embedder_m)
+            .unwrap();
     let mut oai_req = sample_decide_args();
     oai_req.as_object_mut().unwrap().remove("profile");
-    oai_req["profiles"] = json!(["fixture", "openai"]);
-    let err = dispatch(&state, "s1", "decide", oai_req)
+    oai_req["profiles"] = json!(["fixture", "openai_missing"]);
+    let err = dispatch(&state_missing, "s1", "decide", oai_req)
         .await
         .unwrap_err()
         .to_string();
-    if std::env::var_os("OPENAI_API_KEY").is_none()
-        && !std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-            .join(".braind/openai_api_key")
-            .exists()
-    {
-        assert!(err.contains("openai_api_key") || err.contains("OPENAI_API_KEY"), "{err}");
-    }
+    assert!(
+        err.contains("definitely_missing_openai_key") || err.contains("openai_api_key"),
+        "{err}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "mock OpenAI endpoint must receive zero hits");
+    server.abort();
 
-    // 3. Multi-profile decide and verify triage compare cleanly with two configured fixture profiles.
+    // 3. Multi-profile decide and verify triage compare cleanly with configured fixture profiles,
+    //    and default catalogue keys keep single-model and distinct comparison receipts separate.
     let home = tempfile::tempdir().unwrap();
     let embedder = Arc::new(HashEmbedder::new(64));
     let mut cfg = Config::default();
     cfg.origin.user = Some("tester".into());
     cfg.origin.host = Some("testhost".into());
     cfg.decide.default = "fixture".into();
-    cfg.decide.providers.insert(
-        "fixture_b".into(),
-        brain_decide::ProviderProfileConfig {
-            kind: brain_decide::ProviderKind::Fixture,
-            ..brain_decide::ProviderProfileConfig::default()
-        },
-    );
+    for extra in ["fixture_b", "fixture_c"] {
+        cfg.decide.providers.insert(
+            extra.into(),
+            brain_decide::ProviderProfileConfig {
+                kind: brain_decide::ProviderKind::Fixture,
+                ..brain_decide::ProviderProfileConfig::default()
+            },
+        );
+    }
     let state2 = AppState::open(BraindHome::new(home.path()), cfg, embedder.clone(), embedder).unwrap();
     dispatch(
         &state2,
@@ -1271,4 +1314,75 @@ async fn decide_and_verify_triage_support_multi_profile_comparison_and_preflight
     .unwrap_err()
     .to_string();
     assert!(ferr.contains("triage receipt"), "{ferr}");
+
+    // Default catalogue keys must NOT collide between single-model triage and comparisons.
+    let def_single = dispatch(
+        &state2,
+        "s1",
+        "verify",
+        json!({
+            "op": "triage",
+            "profile": "fixture",
+            "bundle": sample_bundle(),
+            "brain": "cmp"
+        }),
+    )
+    .await
+    .unwrap();
+    let def_cmp_ab = dispatch(
+        &state2,
+        "s1",
+        "verify",
+        json!({
+            "op": "triage",
+            "profiles": ["fixture", "fixture_b"],
+            "bundle": sample_bundle(),
+            "brain": "cmp"
+        }),
+    )
+    .await
+    .unwrap();
+    let def_cmp_ac = dispatch(
+        &state2,
+        "s1",
+        "verify",
+        json!({
+            "op": "triage",
+            "profiles": ["fixture", "fixture_c"],
+            "bundle": sample_bundle(),
+            "brain": "cmp"
+        }),
+    )
+    .await
+    .unwrap();
+
+    let ref_single = def_single["catalogued_ref"].as_str().unwrap();
+    let ref_ab = def_cmp_ab["catalogued_ref"].as_str().unwrap();
+    let ref_ac = def_cmp_ac["catalogued_ref"].as_str().unwrap();
+    assert_ne!(ref_single, ref_ab);
+    assert_ne!(ref_single, ref_ac);
+    assert_ne!(ref_ab, ref_ac);
+    assert!(ref_single.contains(":verifications:triage-"), "{ref_single}");
+    assert!(ref_ab.contains(":verifications:triage-compare-"), "{ref_ab}");
+    assert!(ref_ac.contains(":verifications:triage-compare-"), "{ref_ac}");
+
+    let rows = dispatch(
+        &state2,
+        "s1",
+        "state",
+        json!({ "op": "list", "brain": "cmp", "collection": "verifications" }),
+    )
+    .await
+    .unwrap();
+    let docs = rows["documents"].as_array().unwrap();
+    let kinds: std::collections::BTreeMap<&str, &str> = docs
+        .iter()
+        .map(|d| (d["key"].as_str().unwrap(), d["body"]["kind"].as_str().unwrap()))
+        .collect();
+    let key_single = ref_single.rsplit(':').next().unwrap();
+    let key_ab = ref_ab.rsplit(':').next().unwrap();
+    let key_ac = ref_ac.rsplit(':').next().unwrap();
+    assert_eq!(kinds.get(key_single), Some(&"triage"));
+    assert_eq!(kinds.get(key_ab), Some(&"triage_compare"));
+    assert_eq!(kinds.get(key_ac), Some(&"triage_compare"));
 }

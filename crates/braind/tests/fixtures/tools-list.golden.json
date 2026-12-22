@@ -1611,7 +1611,7 @@
       "additionalProperties": false,
       "properties": {
         "blocks": {
-          "description": "Typed input blocks forming the shared context evaluated once across all questions.",
+          "description": "Typed input blocks forming the shared context evaluated once across all questions (10 kinds incl. `json`; OpenAI `gpt-6-luna` rejects `document`).",
           "items": {
             "description": "Well-formed, typed input blocks accepted by `brains.decide` and composed\ninside `VerificationBundle` for `brains.verify`.",
             "oneOf": [
@@ -1937,6 +1937,28 @@
               },
               {
                 "additionalProperties": false,
+                "description": "Native structured JSON object or array of JSON objects (`input_json` on\nOpenAI Decisions API; rendered as JSON evidence on other providers).",
+                "properties": {
+                  "data": true,
+                  "kind": {
+                    "const": "json",
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "data"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "properties": {
                   "kind": {
                     "const": "image",
@@ -2169,7 +2191,7 @@
               }
             ]
           },
-          "description": "Closed-set questions keyed by caller-chosen IDs (1..=1000).",
+          "description": "Closed-set questions keyed by caller-chosen IDs (1..=1000; OpenAI `gpt-6-luna` allows 1..=400 and 2..=10 rubric levels).",
           "type": "object"
         },
         "render_format": {
@@ -2544,6 +2566,28 @@
                       "name",
                       "columns",
                       "rows"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "description": "Native structured JSON object or array of JSON objects (`input_json` on\nOpenAI Decisions API; rendered as JSON evidence on other providers).",
+                    "properties": {
+                      "data": true,
+                      "kind": {
+                        "const": "json",
+                        "type": "string"
+                      },
+                      "label": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "data"
                     ],
                     "type": "object"
                   },

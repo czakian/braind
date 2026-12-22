@@ -532,3 +532,682 @@ async fn decide_many_compares_gemini_and_openai_agreement_and_divergence() {
     );
     assert_eq!(brain_decide::adjudicate_boolean_pair(10_001, 5000, 2500), Err(1));
 }
+
+#[tokio::test]
+async fn openai_decisions_sanitizes_echoed_secret_in_responses_and_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "mock-echo-secret-98765";
+    let key_file = write_key_file(&dir, "openai_api_key", secret);
+
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "bad_name",
+            json!({
+                "model": "gpt-6-luna",
+                "answers": [
+                    { "type": "predicate", "name": format!("bad-{secret}"), "probability": 0.9 },
+                    { "type": "score", "name": "roi", "score": 1.0, "probabilities": [{ "value": 0, "probability": 0.0 }, { "value": 1, "probability": 1.0 }, { "value": 2, "probability": 0.0 }], "confidence": 1.0 },
+                    { "type": "choice", "name": "route", "choice": "aeneas_lean4", "probabilities": [{ "value": "aeneas_lean4", "probability": 1.0 }, { "value": "tests_only", "probability": 0.0 }], "confidence": 1.0 }
+                ],
+                "usage": { "input_tokens": 10, "output_tokens": 0, "total_tokens": 10 }
+            }),
+        ),
+        (
+            "bad_type",
+            json!({
+                "model": "gpt-6-luna",
+                "answers": [
+                    { "type": format!("weird-{secret}"), "name": "is_pure", "probability": 0.9 },
+                    { "type": "score", "name": "roi", "score": 1.0, "probabilities": [{ "value": 0, "probability": 0.0 }, { "value": 1, "probability": 1.0 }, { "value": 2, "probability": 0.0 }], "confidence": 1.0 },
+                    { "type": "choice", "name": "route", "choice": "aeneas_lean4", "probabilities": [{ "value": "aeneas_lean4", "probability": 1.0 }, { "value": "tests_only", "probability": 0.0 }], "confidence": 1.0 }
+                ],
+                "usage": { "input_tokens": 10, "output_tokens": 0, "total_tokens": 10 }
+            }),
+        ),
+        (
+            "bad_choice",
+            json!({
+                "model": "gpt-6-luna",
+                "answers": [
+                    { "type": "predicate", "name": "is_pure", "probability": 0.9 },
+                    { "type": "score", "name": "roi", "score": 1.0, "probabilities": [{ "value": 0, "probability": 0.0 }, { "value": 1, "probability": 1.0 }, { "value": 2, "probability": 0.0 }], "confidence": 1.0 },
+                    { "type": "choice", "name": "route", "choice": secret, "probabilities": [{ "value": "aeneas_lean4", "probability": 1.0 }, { "value": "tests_only", "probability": 0.0 }], "confidence": 1.0 }
+                ],
+                "usage": { "input_tokens": 10, "output_tokens": 0, "total_tokens": 10 }
+            }),
+        ),
+        (
+            "bad_prob_key",
+            json!({
+                "model": "gpt-6-luna",
+                "answers": [
+                    { "type": "predicate", "name": "is_pure", "probability": 0.9 },
+                    { "type": "score", "name": "roi", "score": 1.0, "probabilities": [{ "value": 0, "probability": 0.0 }, { "value": 1, "probability": 1.0 }, { "value": 2, "probability": 0.0 }], "confidence": 1.0 },
+                    { "type": "choice", "name": "route", "choice": "aeneas_lean4", "probabilities": [{ "value": secret, "probability": 0.5 }, { "value": "aeneas_lean4", "probability": 0.5 }], "confidence": 0.5 }
+                ],
+                "usage": { "input_tokens": 10, "output_tokens": 0, "total_tokens": 10 }
+            }),
+        ),
+        (
+            "echoed_model",
+            {
+                let mut ok = openai_ok_envelope();
+                ok["model"] = json!(secret);
+                ok
+            },
+        ),
+    ];
+
+    for (label, payload) in cases {
+        let p_clone = payload.clone();
+        let app = Router::new().route(
+            "/v1/decisions",
+            post(move || {
+                let v = p_clone.clone();
+                async move { Json(v) }
+            }),
+        );
+        let addr = spawn_router(app).await;
+        let provider = OpenAiDecisionsProvider::new(OpenAiDecisionsConfig {
+            endpoint: format!("http://{addr}/v1/decisions"),
+            api_key_file: Some(key_file.clone()),
+            ..OpenAiDecisionsConfig::default()
+        })
+        .unwrap();
+        let err = provider.decide(&sample_request()).await.unwrap_err().to_string();
+        assert!(!err.contains(secret), "case {label} leaked secret in error: {err}");
+    }
+}
+
+#[tokio::test]
+async fn decide_many_prepare_rolls_back_shared_budget_and_blocks_bad_endpoint_or_compat_key() {
+    use brain_decide::{OpenAiCompatConfig, OpenAiCompatProvider};
+    let dir = tempfile::tempdir().unwrap();
+    let gem_key = write_key_file(&dir, "gemini_api_key", "mock-gem-key");
+    let oai_key = write_key_file(&dir, "openai_api_key", "mock-oai-key");
+    let gem_hits = Arc::new(AtomicUsize::new(0));
+    let gem_hits_srv = Arc::clone(&gem_hits);
+    let gem_app = Router::new().route(
+        "/v1beta/decisions",
+        post(move |State(h): State<Arc<AtomicUsize>>| async move {
+            h.fetch_add(1, Ordering::SeqCst);
+            Json(gemini_ok_envelope(0.9, 0.9))
+        }),
+    );
+    let gem_addr = spawn_router(gem_app.with_state(gem_hits_srv)).await;
+
+    let oai_hits = Arc::new(AtomicUsize::new(0));
+    let oai_hits_srv = Arc::clone(&oai_hits);
+    let oai_app = Router::new().route(
+        "/v1/decisions",
+        post(move |State(h): State<Arc<AtomicUsize>>| async move {
+            h.fetch_add(1, Ordering::SeqCst);
+            Json(openai_ok_envelope())
+        }),
+    );
+    let oai_addr = spawn_router(oai_app.with_state(oai_hits_srv)).await;
+
+    let mk_gem = || {
+        Arc::new(
+            GeminiDecisionsProvider::new(GeminiDecisionsConfig {
+                profile_name: "gemini".into(),
+                endpoint: format!("http://{gem_addr}/v1beta/decisions"),
+                api_key_file: Some(gem_key.clone()),
+                ..GeminiDecisionsConfig::default()
+            })
+            .unwrap(),
+        )
+    };
+
+    // 1. Invalid endpoint on second provider -> 0 hits & 0 tokens on Gemini.
+    let gem1 = mk_gem();
+    let bad_ep = Arc::new(
+        OpenAiDecisionsProvider::new(OpenAiDecisionsConfig {
+            profile_name: "openai".into(),
+            endpoint: "not-a-valid-url".into(),
+            api_key_file: Some(oai_key.clone()),
+            ..OpenAiDecisionsConfig::default()
+        })
+        .unwrap(),
+    );
+    let err = decide_many(vec![gem1.clone(), bad_ep], &sample_request())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DecideError::Config(_)), "{err:?}");
+    assert_eq!(gem_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(gem1.budget_guard().snapshot().rpm_used, 0);
+    assert_eq!(gem1.budget_guard().snapshot().rpd_used, 0);
+    assert_eq!(gem1.budget_guard().snapshot().total_tokens_used, 0);
+
+    // 2. Explicitly configured missing key file on OpenAiCompat -> MissingCredentials & 0 hits.
+    let gem2 = mk_gem();
+    let compat_missing = Arc::new(
+        OpenAiCompatProvider::new(OpenAiCompatConfig {
+            profile_name: "local_auth".into(),
+            base_url: format!("http://{oai_addr}/v1"),
+            api_key_file: Some(dir.path().join("missing_compat_key")),
+            api_key_env: None,
+            ..OpenAiCompatConfig::default()
+        })
+        .unwrap(),
+    );
+    let err = decide_many(vec![gem2.clone(), compat_missing], &sample_request())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DecideError::MissingCredentials { .. }), "{err:?}");
+    assert_eq!(gem_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(gem2.budget_guard().snapshot().total_tokens_used, 0);
+
+    // 3. Exhausted budget on second provider -> 0 hits & Gemini reservation rolled back.
+    let gem3 = mk_gem();
+    let tiny_oai = Arc::new(
+        OpenAiDecisionsProvider::new(OpenAiDecisionsConfig {
+            profile_name: "openai".into(),
+            endpoint: format!("http://{oai_addr}/v1/decisions"),
+            api_key_file: Some(oai_key.clone()),
+            budget: BudgetLimits {
+                max_rpm: 1,
+                max_tpm: 10,
+                max_rpd: 1,
+                max_total_tokens: 10,
+            },
+            ..OpenAiDecisionsConfig::default()
+        })
+        .unwrap(),
+    );
+    let err = decide_many(vec![gem3.clone(), tiny_oai], &sample_request())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DecideError::BudgetExceeded(_)), "{err:?}");
+    assert_eq!(gem_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(gem3.budget_guard().snapshot().rpm_used, 0);
+    assert_eq!(gem3.budget_guard().snapshot().rpd_used, 0);
+    assert_eq!(gem3.budget_guard().snapshot().total_tokens_used, 0);
+
+    // 4. Shared BudgetGuard fitting 1 call (max_rpm: 1) rejects 2nd provider and rolls back 1st.
+    let shared_limits = BudgetLimits {
+        max_rpm: 1,
+        max_tpm: 50_000,
+        max_rpd: 10,
+        max_total_tokens: 50_000,
+    };
+    let shared = Arc::new(brain_decide::BudgetGuard::new(shared_limits));
+    let g_shared = Arc::new(
+        GeminiDecisionsProvider::with_shared_budget(
+            GeminiDecisionsConfig {
+                profile_name: "gemini".into(),
+                endpoint: format!("http://{gem_addr}/v1beta/decisions"),
+                api_key_file: Some(gem_key),
+                budget: shared_limits,
+                ..GeminiDecisionsConfig::default()
+            },
+            Arc::clone(&shared),
+        )
+        .unwrap(),
+    );
+    let o_shared = Arc::new(
+        OpenAiDecisionsProvider::with_shared_budget(
+            OpenAiDecisionsConfig {
+                profile_name: "openai".into(),
+                endpoint: format!("http://{oai_addr}/v1/decisions"),
+                api_key_file: Some(oai_key),
+                budget: shared_limits,
+                ..OpenAiDecisionsConfig::default()
+            },
+            Arc::clone(&shared),
+        )
+        .unwrap(),
+    );
+    let err = decide_many(vec![g_shared, o_shared], &sample_request())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DecideError::BudgetExceeded(_)), "{err:?}");
+    let snap = shared.snapshot();
+    assert_eq!(snap.rpm_used, 0);
+    assert_eq!(snap.tpm_used, 0);
+    assert_eq!(snap.rpd_used, 0);
+    assert_eq!(snap.total_tokens_used, 0);
+    assert_eq!(gem_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(oai_hits.load(Ordering::SeqCst), 0);
+
+    // 5. Genuinely unauthenticated local OpenAiCompat (neither file nor env set) still passes preflight.
+    let compat_open = OpenAiCompatProvider::new(OpenAiCompatConfig {
+        profile_name: "local_open".into(),
+        base_url: format!("http://{oai_addr}/v1"),
+        api_key_file: None,
+        api_key_env: None,
+        ..OpenAiCompatConfig::default()
+    })
+    .unwrap();
+    compat_open.preflight(&sample_request()).unwrap();
+}
+
+#[tokio::test]
+async fn decide_many_rejects_malformed_responses_and_preserves_boolean_threshold() {
+    use async_trait::async_trait;
+    use brain_decide::{prob_to_bps, DecisionResponse, DecisionUsage, RenderFormat};
+
+    struct StubProvider {
+        name: &'static str,
+        resp: DecisionResponse,
+    }
+    #[async_trait]
+    impl DecisionProvider for StubProvider {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn model(&self) -> &str {
+            "stub"
+        }
+        fn capabilities(&self) -> brain_decide::ProviderCapabilities {
+            brain_decide::ProviderCapabilities {
+                max_questions: 100,
+                supports_images: false,
+                supports_documents: false,
+                zero_output_tokens: true,
+            }
+        }
+        async fn decide(&self, _req: &DecisionRequest) -> brain_decide::Result<DecisionResponse> {
+            Ok(self.resp.clone())
+        }
+    }
+
+    let req = DecisionRequest {
+        blocks: sample_request().blocks,
+        questions: [(
+            "q".into(),
+            DecisionQuestion::Boolean {
+                instructions: "ok?".into(),
+                true_description: None,
+                false_description: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        render_format: None,
+    };
+
+    let make_bool_resp = |name: &str, p: f64| DecisionResponse {
+        provider: name.into(),
+        model: "stub".into(),
+        calibration: CalibrationKind::DeterministicFixture,
+        render_format: RenderFormat::StructuredXml,
+        input_digest: req.input_digest(),
+        answers: [(
+            "q".into(),
+            DecisionAnswer::Boolean {
+                probability: p,
+                answer: p >= 0.5,
+                confidence: p.max(1.0 - p),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        usage: DecisionUsage::default(),
+    };
+
+    // Threshold-preserving bps checks (Codex finding 4).
+    assert_eq!(prob_to_bps(0.49999), 4_999);
+    assert_eq!(prob_to_bps(0.50000), 5_000);
+
+    for (pa, pb, exp_unanimous, exp_verdict) in [
+        (0.49999, 0.49999, true, PairVerdictWire::AgreedFalse),
+        (0.49999, 0.50000, false, PairVerdictWire::Divergent),
+        (0.50000, 0.50000, true, PairVerdictWire::AgreedTrue),
+        (0.50000, 0.75000, true, PairVerdictWire::AgreedTrue),
+        (0.50000, 0.75010, true, PairVerdictWire::Divergent),
+    ] {
+        let a: Arc<dyn DecisionProvider> = Arc::new(StubProvider {
+            name: "a",
+            resp: make_bool_resp("a", pa),
+        });
+        let b: Arc<dyn DecisionProvider> = Arc::new(StubProvider {
+            name: "b",
+            resp: make_bool_resp("b", pb),
+        });
+        let multi = decide_many(vec![a, b], &req).await.unwrap();
+        match &multi.comparisons["q"] {
+            QuestionComparison::Boolean {
+                unanimous,
+                pair_verdict,
+                ..
+            } => {
+                assert_eq!(*unanimous, exp_unanimous, "({pa}, {pb})");
+                assert_eq!(*pair_verdict, Some(exp_verdict), "({pa}, {pb})");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // Malformed responses across 2 and 3 providers return ProviderWire without panicking (finding 3).
+    let good = |n: &'static str| -> Arc<dyn DecisionProvider> {
+        Arc::new(StubProvider {
+            name: n,
+            resp: make_bool_resp(n, 0.8),
+        })
+    };
+    let mut wrong_id = make_bool_resp("b", 0.8);
+    wrong_id.provider = "a".into();
+    assert!(matches!(
+        decide_many(
+            vec![good("a"), Arc::new(StubProvider { name: "b", resp: wrong_id })],
+            &req
+        )
+        .await
+        .unwrap_err(),
+        DecideError::ProviderWire { .. }
+    ));
+
+    let mut wrong_digest = make_bool_resp("b", 0.8);
+    wrong_digest.input_digest = "deadbeef".into();
+    assert!(matches!(
+        decide_many(
+            vec![good("a"), Arc::new(StubProvider { name: "b", resp: wrong_digest })],
+            &req
+        )
+        .await
+        .unwrap_err(),
+        DecideError::ProviderWire { .. }
+    ));
+
+    let mut wrong_fmt = make_bool_resp("b", 0.8);
+    wrong_fmt.render_format = RenderFormat::CanonicalJson;
+    assert!(matches!(
+        decide_many(
+            vec![good("a"), Arc::new(StubProvider { name: "b", resp: wrong_fmt })],
+            &req
+        )
+        .await
+        .unwrap_err(),
+        DecideError::ProviderWire { .. }
+    ));
+
+    let mut missing_q = make_bool_resp("c", 0.8);
+    missing_q.answers.clear();
+    assert!(matches!(
+        decide_many(
+            vec![
+                good("a"),
+                good("b"),
+                Arc::new(StubProvider { name: "c", resp: missing_q }),
+            ],
+            &req
+        )
+        .await
+        .unwrap_err(),
+        DecideError::ProviderWire { .. }
+    ));
+
+    let mut wrong_variant = make_bool_resp("c", 0.8);
+    wrong_variant.answers.insert(
+        "q".into(),
+        DecisionAnswer::Choice {
+            selected: "x".into(),
+            probabilities: [("x".into(), 0.5), ("y".into(), 0.5)].into_iter().collect(),
+            confidence: 0.5,
+        },
+    );
+    assert!(matches!(
+        decide_many(
+            vec![
+                good("a"),
+                good("b"),
+                Arc::new(StubProvider { name: "c", resp: wrong_variant }),
+            ],
+            &req
+        )
+        .await
+        .unwrap_err(),
+        DecideError::ProviderWire { .. }
+    ));
+
+    let mut nan_prob = make_bool_resp("b", 0.8);
+    nan_prob.answers.insert(
+        "q".into(),
+        DecisionAnswer::Boolean {
+            probability: f64::NAN,
+            answer: false,
+            confidence: 0.5,
+        },
+    );
+    assert!(matches!(
+        decide_many(
+            vec![good("a"), Arc::new(StubProvider { name: "b", resp: nan_prob })],
+            &req
+        )
+        .await
+        .unwrap_err(),
+        DecideError::ProviderWire { .. }
+    ));
+}
+
+#[tokio::test]
+async fn openai_decisions_emits_native_input_json_enforces_bounds_and_normalizes_probs() {
+    use brain_decide::RenderFormat;
+    let dir = tempfile::tempdir().unwrap();
+    let key_file = write_key_file(&dir, "openai_api_key", "mock-json-key");
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let cap_clone = Arc::clone(&captured);
+
+    let rounded_env = json!({
+        "model": "gpt-6-luna",
+        "answers": [
+            {
+                "type": "choice",
+                "name": "pick",
+                "choice": "a",
+                "probabilities": [
+                    { "value": "a", "probability": 0.333 },
+                    { "value": "b", "probability": 0.333 },
+                    { "value": "c", "probability": 0.333 }
+                ],
+                "confidence": 0.34
+            },
+            {
+                "type": "score",
+                "name": "roi",
+                "score": 1.0,
+                "probabilities": [
+                    { "value": 0, "label": "Low", "probability": 0.333 },
+                    { "value": 1, "label": "Mid", "probability": 0.333 },
+                    { "value": 2, "label": "High", "probability": 0.333 }
+                ],
+                "confidence": 0.34
+            }
+        ],
+        "usage": { "input_tokens": 120, "output_tokens": 0, "total_tokens": 120 }
+    });
+    let env_clone = rounded_env.clone();
+    let app = Router::new().route(
+        "/v1/decisions",
+        post(move |Json(body): Json<Value>| {
+            let cap = Arc::clone(&cap_clone);
+            let env = env_clone.clone();
+            async move {
+                cap.lock().await.push(body);
+                Json(env)
+            }
+        }),
+    );
+    let addr = spawn_router(app).await;
+    let provider = OpenAiDecisionsProvider::new(OpenAiDecisionsConfig {
+        endpoint: format!("http://{addr}/v1/decisions"),
+        api_key_file: Some(key_file.clone()),
+        ..OpenAiDecisionsConfig::default()
+    })
+    .unwrap();
+
+    // Mixed input_text + input_json + input_image in one user message.
+    let mixed_req = DecisionRequest {
+        blocks: vec![
+            InputBlock::Prose {
+                role: None,
+                title: None,
+                text: "Evaluate the evidence.".into(),
+            },
+            InputBlock::Json {
+                label: Some("order".into()),
+                data: json!({ "charges": [49, 49] }),
+            },
+            InputBlock::Image {
+                label: None,
+                mime_type: "image/png".into(),
+                source: MediaSource::Base64 {
+                    data: "iVBORw0KGgo=".into(),
+                },
+            },
+        ],
+        questions: [
+            (
+                "pick".into(),
+                DecisionQuestion::Choice {
+                    instructions: "Pick one.".into(),
+                    options: [
+                        ("a".into(), "A".into()),
+                        ("b".into(), "B".into()),
+                        ("c".into(), "C".into()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+            ),
+            (
+                "roi".into(),
+                DecisionQuestion::Rubric {
+                    instructions: "Rate ROI.".into(),
+                    levels: vec!["Low".into(), "Mid".into(), "High".into()],
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        render_format: Some(RenderFormat::StructuredXml),
+    };
+    let resp = provider.decide(&mixed_req).await.unwrap();
+    match &resp.answers["pick"] {
+        DecisionAnswer::Choice { probabilities, .. } => {
+            let sum: f64 = probabilities.values().sum();
+            assert!((sum - 1.0).abs() < 1e-9, "choice sum not normalized: {sum}");
+        }
+        other => panic!("expected Choice, got {other:?}"),
+    }
+    match &resp.answers["roi"] {
+        DecisionAnswer::Rubric {
+            probabilities,
+            expected_score,
+            ..
+        } => {
+            let sum: f64 = probabilities.values().sum();
+            assert!((sum - 1.0).abs() < 1e-9, "rubric sum not normalized: {sum}");
+            assert!((*expected_score - 1.0).abs() < 1e-9, "expected_score={expected_score}");
+        }
+        other => panic!("expected Rubric, got {other:?}"),
+    }
+
+    // Also confirm CanonicalJson emits native input_json array of objects.
+    let canon_req = DecisionRequest {
+        blocks: vec![
+            InputBlock::Prose {
+                role: None,
+                title: None,
+                text: "First".into(),
+            },
+            InputBlock::Prose {
+                role: None,
+                title: None,
+                text: "Second".into(),
+            },
+        ],
+        questions: mixed_req.questions.clone(),
+        render_format: Some(RenderFormat::CanonicalJson),
+    };
+    provider.decide(&canon_req).await.unwrap();
+
+    let sent = captured.lock().await;
+    let parts0 = sent[0]["input"][0]["content"].as_array().unwrap();
+    assert!(parts0.iter().any(|p| p["type"] == "input_text"));
+    assert!(parts0
+        .iter()
+        .any(|p| p["type"] == "input_json" && p["data"]["charges"] == json!([49, 49])));
+    assert!(parts0.iter().any(|p| p["type"] == "input_image"));
+    let parts1 = sent[1]["input"][0]["content"].as_array().unwrap();
+    assert_eq!(parts1[0]["type"], "input_json");
+    assert!(parts1[0]["data"].is_array());
+
+    // Bounds checks: depth > 32 and size > 256 KiB rejected in preflight.
+    let mut deep = json!({});
+    for _ in 0..33 {
+        deep = json!({ "nested": deep });
+    }
+    let deep_req = DecisionRequest {
+        blocks: vec![InputBlock::Json {
+            label: None,
+            data: deep,
+        }],
+        questions: mixed_req.questions.clone(),
+        render_format: None,
+    };
+    assert!(matches!(
+        provider.preflight(&deep_req),
+        Err(DecideError::InvalidRequest(ref m)) if m.contains("32")
+    ));
+
+    let big_req = DecisionRequest {
+        blocks: vec![InputBlock::Json {
+            label: None,
+            data: json!({ "blob": "x".repeat(262_200) }),
+        }],
+        questions: mixed_req.questions.clone(),
+        render_format: None,
+    };
+    assert!(matches!(
+        provider.preflight(&big_req),
+        Err(DecideError::InvalidRequest(ref m)) if m.contains("262144")
+    ));
+
+    // Invalid sum (0.80) still fails ProviderWire.
+    let bad_sum_app = Router::new().route(
+        "/v1/decisions",
+        post(|| async {
+            Json(json!({
+                "model": "gpt-6-luna",
+                "answers": [
+                    {
+                        "type": "choice",
+                        "name": "pick",
+                        "choice": "a",
+                        "probabilities": [
+                            { "value": "a", "probability": 0.4 },
+                            { "value": "b", "probability": 0.2 },
+                            { "value": "c", "probability": 0.2 }
+                        ],
+                        "confidence": 0.4
+                    },
+                    {
+                        "type": "score",
+                        "name": "roi",
+                        "score": 1.0,
+                        "probabilities": [
+                            { "value": 0, "probability": 0.0 },
+                            { "value": 1, "probability": 1.0 },
+                            { "value": 2, "probability": 0.0 }
+                        ],
+                        "confidence": 1.0
+                    }
+                ],
+                "usage": { "input_tokens": 10, "output_tokens": 0, "total_tokens": 10 }
+            }))
+        }),
+    );
+    let bad_addr = spawn_router(bad_sum_app).await;
+    let p_bad = OpenAiDecisionsProvider::new(OpenAiDecisionsConfig {
+        endpoint: format!("http://{bad_addr}/v1/decisions"),
+        api_key_file: Some(key_file),
+        ..OpenAiDecisionsConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        p_bad.decide(&mixed_req).await.unwrap_err(),
+        DecideError::ProviderWire { .. }
+    ));
+}

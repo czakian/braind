@@ -3,7 +3,7 @@
 //! Evaluates batches of typed closed-set questions (`Boolean` / `Choice` / `Rubric`)
 //! over a shared sequence of structured or multimodal [`types::InputBlock`]s,
 //! returning calibrated probability distributions and confidence scores under
-//! a verified free-tier [`budget::BudgetGuard`].
+//! an Aeneas-extractable free-tier [`budget::BudgetGuard`].
 
 pub mod budget;
 pub mod budget_kernel;

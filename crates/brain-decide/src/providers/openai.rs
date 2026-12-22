@@ -70,6 +70,14 @@ impl OpenAiCompatProvider {
         cfg: OpenAiCompatConfig,
         budget: Arc<BudgetGuard>,
     ) -> Result<Self> {
+        if budget.limits() != cfg.budget {
+            return Err(DecideError::Config(format!(
+                "provider {:?} budget limits ({:?}) do not match shared guard limits ({:?})",
+                cfg.profile_name,
+                cfg.budget,
+                budget.limits()
+            )));
+        }
         let client = reqwest::Client::builder()
             .timeout(cfg.timeout)
             .redirect(reqwest::redirect::Policy::none())
@@ -115,11 +123,11 @@ fn expand_tilde(path: &Path) -> PathBuf {
 }
 
 #[derive(Debug, Deserialize)]
-struct ChatCompletionResponse {
+struct ChatEnvelope {
     #[serde(default)]
-    choices: Vec<ChatChoice>,
+    choices: Option<Value>,
     #[serde(default)]
-    usage: Option<ChatUsage>,
+    usage: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -394,28 +402,47 @@ impl DecisionProvider for OpenAiCompatProvider {
             });
         }
 
-        let parsed: ChatCompletionResponse =
+        let envelope: ChatEnvelope =
             serde_json::from_slice(&bytes).map_err(|e| DecideError::ProviderWire {
                 provider: self.cfg.profile_name.clone(),
-                detail: format!("invalid chat completion JSON: {e}"),
+                detail: format!(
+                    "invalid chat completion JSON: {}",
+                    sanitize_error_text(&e.to_string(), api_key.as_deref())
+                ),
             })?;
 
-        // Reconcile reported usage immediately before semantic validation so
-        // empty choices or malformed model JSON still account for spent tokens.
-        let reported_usage = parsed.usage.as_ref().map(|u| (u.prompt_tokens, u.completion_tokens));
+        // Reconcile reported usage independently BEFORE decoding typed choices
+        // so malformed choice fields never drop billed tokens.
+        let parsed_usage: Option<ChatUsage> = envelope
+            .usage
+            .as_ref()
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let reported_usage = parsed_usage
+            .as_ref()
+            .map(|u| (u.prompt_tokens, u.completion_tokens));
         if let Some((prompt_t, comp_t)) = reported_usage {
             reservation.commit_actual(prompt_t.saturating_add(comp_t));
         }
         let (input_tokens, output_tokens) =
             reported_usage.unwrap_or((est_tokens.saturating_sub(max_out), 0));
 
-        let first = parsed
-            .choices
-            .first()
-            .ok_or_else(|| DecideError::ProviderWire {
+        let choices_val = envelope.choices.ok_or_else(|| DecideError::ProviderWire {
+            provider: self.cfg.profile_name.clone(),
+            detail: "chat completion omitted `choices`".into(),
+        })?;
+        let choices: Vec<ChatChoice> =
+            serde_json::from_value(choices_val).map_err(|e| DecideError::ProviderWire {
                 provider: self.cfg.profile_name.clone(),
-                detail: "chat completion returned zero choices".into(),
+                detail: format!(
+                    "invalid choices payload: {}",
+                    sanitize_error_text(&e.to_string(), api_key.as_deref())
+                ),
             })?;
+
+        let first = choices.first().ok_or_else(|| DecideError::ProviderWire {
+            provider: self.cfg.profile_name.clone(),
+            detail: "chat completion returned zero choices".into(),
+        })?;
         let content = first
             .message
             .content
@@ -441,7 +468,10 @@ impl DecisionProvider for OpenAiCompatProvider {
             serde_json::from_str(strip_code_fences(content)).map_err(|e| {
                 DecideError::ProviderWire {
                     provider: self.cfg.profile_name.clone(),
-                    detail: format!("model did not emit valid JSON: {e}"),
+                    detail: format!(
+                        "model did not emit valid JSON: {}",
+                        sanitize_error_text(&e.to_string(), api_key.as_deref())
+                    ),
                 }
             })?;
         let root_obj = payload.as_object().ok_or_else(|| DecideError::ProviderWire {

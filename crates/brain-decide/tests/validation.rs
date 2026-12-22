@@ -205,6 +205,56 @@ fn input_block_validation_rejects_every_malformed_kind() {
             },
         ),
         (
+            "image empty authority uri",
+            InputBlock::Image {
+                label: None,
+                mime_type: "image/png".into(),
+                source: MediaSource::Uri {
+                    uri: "https:///path.png".into(),
+                },
+            },
+        ),
+        (
+            "image gs empty object",
+            InputBlock::Image {
+                label: None,
+                mime_type: "image/png".into(),
+                source: MediaSource::Uri {
+                    uri: "gs:///object.png".into(),
+                },
+            },
+        ),
+        (
+            "image invalid port",
+            InputBlock::Image {
+                label: None,
+                mime_type: "image/png".into(),
+                source: MediaSource::Uri {
+                    uri: "https://example.com:99999/a.png".into(),
+                },
+            },
+        ),
+        (
+            "image untrimmed mime",
+            InputBlock::Image {
+                label: None,
+                mime_type: " image/png ".into(),
+                source: MediaSource::Uri {
+                    uri: "https://example.com/a.png".into(),
+                },
+            },
+        ),
+        (
+            "image invalid mime subtype chars",
+            InputBlock::Image {
+                label: None,
+                mime_type: "image/png;x=1".into(),
+                source: MediaSource::Uri {
+                    uri: "https://example.com/a.png".into(),
+                },
+            },
+        ),
+        (
             "document wrong mime family",
             InputBlock::Document {
                 label: None,

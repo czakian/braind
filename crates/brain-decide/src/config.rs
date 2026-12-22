@@ -11,8 +11,8 @@ use crate::budget::{BudgetGuard, BudgetLimits};
 use crate::error::{DecideError, Result};
 use crate::providers::fixture::FixtureProvider;
 use crate::providers::gemini::{
-    GeminiDecisionsConfig, GeminiDecisionsProvider, DEFAULT_GEMINI_DECISIONS_ENDPOINT,
-    DEFAULT_GEMINI_DECISION_MODEL,
+    resolve_gemini_sources, GeminiDecisionsConfig, GeminiDecisionsProvider,
+    DEFAULT_GEMINI_DECISIONS_ENDPOINT, DEFAULT_GEMINI_DECISION_MODEL,
 };
 use crate::providers::openai::{
     OpenAiCompatConfig, OpenAiCompatProvider, DEFAULT_OPENAI_MAX_OUTPUT_TOKENS,
@@ -166,6 +166,26 @@ impl DecisionRegistry {
     }
 }
 
+fn shared_guard_for_scope(
+    shared_guards: &mut BTreeMap<String, Arc<BudgetGuard>>,
+    scope: String,
+    profile_name: &str,
+    budget: BudgetLimits,
+) -> Result<Arc<BudgetGuard>> {
+    if let Some(existing) = shared_guards.get(&scope) {
+        if existing.limits() != budget {
+            return Err(DecideError::Config(format!(
+                "profile {profile_name:?} shares quota scope {scope:?} with conflicting budget limits ({budget:?} vs {:?})",
+                existing.limits()
+            )));
+        }
+        return Ok(Arc::clone(existing));
+    }
+    let guard = Arc::new(BudgetGuard::new(budget));
+    shared_guards.insert(scope, Arc::clone(&guard));
+    Ok(guard)
+}
+
 fn build_provider(
     name: &str,
     p: &ProviderProfileConfig,
@@ -179,28 +199,10 @@ fn build_provider(
                 .endpoint
                 .clone()
                 .unwrap_or_else(|| DEFAULT_GEMINI_DECISIONS_ENDPOINT.into());
-            let is_default_host = endpoint.starts_with("https://generativelanguage.googleapis.com/");
-            let explicit_creds = p.api_key_file.is_some() || p.api_key_env.is_some();
-            // Only inject the default Gemini key file/env when targeting the default Google endpoint
-            // and the caller did NOT specify an explicit credential source.
-            let (api_key_file, api_key_env) = if explicit_creds {
-                (p.api_key_file.clone(), p.api_key_env.clone())
-            } else if is_default_host {
-                let default_file = default_home
-                    .map(|h| h.join("gemini_api_key"))
-                    .or_else(|| {
-                        std::env::var_os("HOME")
-                            .map(|h| PathBuf::from(h).join(".braind/gemini_api_key"))
-                    });
-                (default_file, Some("GEMINI_API_KEY".into()))
-            } else {
-                (None, None)
-            };
+            let (api_key_file, api_key_env) =
+                resolve_gemini_sources(&endpoint, &p.api_key_file, &p.api_key_env, default_home);
             let scope = quota_scope_key(p.kind, &endpoint, &api_key_file, &api_key_env);
-            let guard = shared_guards
-                .entry(scope)
-                .or_insert_with(|| Arc::new(BudgetGuard::new(p.budget)))
-                .clone();
+            let guard = shared_guard_for_scope(shared_guards, scope, name, p.budget)?;
             let cfg = GeminiDecisionsConfig {
                 profile_name: name.into(),
                 model: p
@@ -235,10 +237,7 @@ fn build_provider(
                     (None, None)
                 };
             let scope = quota_scope_key(p.kind, &base_url, &api_key_file, &api_key_env);
-            let guard = shared_guards
-                .entry(scope)
-                .or_insert_with(|| Arc::new(BudgetGuard::new(p.budget)))
-                .clone();
+            let guard = shared_guard_for_scope(shared_guards, scope, name, p.budget)?;
             let cfg = OpenAiCompatConfig {
                 profile_name: name.into(),
                 model: p

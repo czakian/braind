@@ -41,16 +41,42 @@ pub struct GeminiDecisionsConfig {
     pub budget: BudgetLimits,
 }
 
+pub(crate) fn is_default_gemini_endpoint(endpoint: &str) -> bool {
+    endpoint.starts_with("https://generativelanguage.googleapis.com/")
+}
+
+pub(crate) fn default_gemini_key_file(home: Option<&Path>) -> Option<PathBuf> {
+    home.map(|h| h.join("gemini_api_key")).or_else(|| {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".braind/gemini_api_key"))
+    })
+}
+
+/// Centralized credential resolution shared by standalone constructors and
+/// `DecisionRegistry`. Implicit defaults apply ONLY to the official Google
+/// endpoint when neither `api_key_file` nor `api_key_env` is explicitly set.
+pub(crate) fn resolve_gemini_sources(
+    endpoint: &str,
+    api_key_file: &Option<PathBuf>,
+    api_key_env: &Option<String>,
+    default_home: Option<&Path>,
+) -> (Option<PathBuf>, Option<String>) {
+    if api_key_file.is_some() || api_key_env.is_some() {
+        (api_key_file.clone(), api_key_env.clone())
+    } else if is_default_gemini_endpoint(endpoint) {
+        (default_gemini_key_file(default_home), Some("GEMINI_API_KEY".into()))
+    } else {
+        (None, None)
+    }
+}
+
 impl Default for GeminiDecisionsConfig {
     fn default() -> Self {
-        let default_key_file =
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".braind/gemini_api_key"));
         Self {
             profile_name: "gemini".into(),
             model: DEFAULT_GEMINI_DECISION_MODEL.into(),
             endpoint: DEFAULT_GEMINI_DECISIONS_ENDPOINT.into(),
-            api_key_file: default_key_file,
-            api_key_env: Some("GEMINI_API_KEY".into()),
+            api_key_file: None,
+            api_key_env: None,
             timeout: Duration::from_secs(30),
             budget: BudgetLimits::free_tier(),
         }
@@ -73,6 +99,14 @@ impl GeminiDecisionsProvider {
         cfg: GeminiDecisionsConfig,
         budget: Arc<BudgetGuard>,
     ) -> Result<Self> {
+        if budget.limits() != cfg.budget {
+            return Err(DecideError::Config(format!(
+                "provider {:?} budget limits ({:?}) do not match shared guard limits ({:?})",
+                cfg.profile_name,
+                cfg.budget,
+                budget.limits()
+            )));
+        }
         let client = reqwest::Client::builder()
             .timeout(cfg.timeout)
             .redirect(reqwest::redirect::Policy::none())
@@ -94,13 +128,19 @@ impl GeminiDecisionsProvider {
     }
 
     fn resolve_api_key(&self) -> Result<String> {
-        if let Some(path) = &self.cfg.api_key_file {
+        let (key_file, key_env) = resolve_gemini_sources(
+            &self.cfg.endpoint,
+            &self.cfg.api_key_file,
+            &self.cfg.api_key_env,
+            None,
+        );
+        if let Some(path) = &key_file {
             let expanded = expand_tilde(path);
             if let Some(key) = read_secret_file(&self.cfg.profile_name, &expanded)? {
                 return Ok(key);
             }
         }
-        if let Some(env_name) = &self.cfg.api_key_env {
+        if let Some(env_name) = &key_env {
             if let Ok(val) = std::env::var(env_name) {
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
@@ -111,8 +151,7 @@ impl GeminiDecisionsProvider {
         Err(DecideError::MissingCredentials {
             provider: self.cfg.profile_name.clone(),
             detail: format!(
-                "set a 0600 key file at {:?} or env var {:?}",
-                self.cfg.api_key_file, self.cfg.api_key_env
+                "no usable credentials for endpoint (key_file={key_file:?}, key_env={key_env:?})"
             ),
         })
     }
@@ -193,13 +232,13 @@ fn expand_tilde(path: &Path) -> PathBuf {
 }
 
 #[derive(Debug, Deserialize)]
-struct WireResponse {
+struct WireEnvelope {
     #[serde(default)]
-    answers: Option<BTreeMap<String, WireAnswer>>,
+    answers: Option<Value>,
     #[serde(default)]
     prompt_feedback: Option<WirePromptFeedback>,
     #[serde(default)]
-    usage: Option<WireUsage>,
+    usage: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -411,23 +450,27 @@ impl DecisionProvider for GeminiDecisionsProvider {
             });
         }
 
-        let wire_resp: WireResponse =
+        let envelope: WireEnvelope =
             serde_json::from_slice(&body_bytes).map_err(|e| DecideError::ProviderWire {
                 provider: self.cfg.profile_name.clone(),
-                detail: format!("invalid response JSON: {e}"),
+                detail: format!(
+                    "invalid response JSON: {}",
+                    sanitize_error_text(&e.to_string(), Some(&api_key))
+                ),
             })?;
 
-        // Reconcile provider-reported usage immediately after envelope decode so
-        // blocked or semantically malformed responses never drop billed usage.
-        let reported_input = wire_resp.usage.as_ref().and_then(|u| {
+        // Reconcile provider-reported usage independently BEFORE decoding typed
+        // answers so malformed answer fields never drop billed usage.
+        let parsed_usage: Option<WireUsage> = envelope
+            .usage
+            .as_ref()
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let reported_input = parsed_usage.as_ref().and_then(|u| {
             u.total_input_tokens
                 .or(u.total_tokens)
                 .or(u.initial_input_tokens)
         });
-        let reported_output = wire_resp
-            .usage
-            .as_ref()
-            .and_then(|u| u.total_output_tokens);
+        let reported_output = parsed_usage.as_ref().and_then(|u| u.total_output_tokens);
         if reported_input.is_some() || reported_output.is_some() {
             let actual = reported_input
                 .unwrap_or(0)
@@ -437,8 +480,9 @@ impl DecisionProvider for GeminiDecisionsProvider {
         let input_tokens = reported_input.unwrap_or(est_tokens);
         let output_tokens = reported_output.unwrap_or(0);
 
-        if let Some(fb) = &wire_resp.prompt_feedback {
+        if let Some(fb) = &envelope.prompt_feedback {
             if let Some(reason) = &fb.block_reason {
+                let safe_reason = sanitize_error_text(reason, Some(&api_key));
                 let msg = sanitize_error_text(
                     fb.block_reason_message
                         .as_deref()
@@ -447,15 +491,23 @@ impl DecisionProvider for GeminiDecisionsProvider {
                 );
                 return Err(DecideError::Blocked {
                     provider: self.cfg.profile_name.clone(),
-                    reason: format!("{reason}: {msg}"),
+                    reason: format!("{safe_reason}: {msg}"),
                 });
             }
         }
 
-        let raw_answers = wire_resp.answers.ok_or_else(|| DecideError::ProviderWire {
+        let answers_val = envelope.answers.ok_or_else(|| DecideError::ProviderWire {
             provider: self.cfg.profile_name.clone(),
             detail: "response omitted `answers` without a prompt_feedback block_reason".into(),
         })?;
+        let raw_answers: BTreeMap<String, WireAnswer> = serde_json::from_value(answers_val)
+            .map_err(|e| DecideError::ProviderWire {
+                provider: self.cfg.profile_name.clone(),
+                detail: format!(
+                    "invalid answers payload: {}",
+                    sanitize_error_text(&e.to_string(), Some(&api_key))
+                ),
+            })?;
 
         let mut answers = BTreeMap::new();
         for (qid, q) in &request.questions {
@@ -463,7 +515,8 @@ impl DecisionProvider for GeminiDecisionsProvider {
                 provider: self.cfg.profile_name.clone(),
                 detail: format!("response missing answer for question {qid:?}"),
             })?;
-            let converted = decode_gemini_answer(&self.cfg.profile_name, qid, q, ans)?;
+            let converted =
+                decode_gemini_answer(&self.cfg.profile_name, qid, q, ans, Some(&api_key))?;
             answers.insert(qid.clone(), converted);
         }
 
@@ -488,6 +541,7 @@ fn decode_gemini_answer(
     qid: &str,
     q: &DecisionQuestion,
     ans: &WireAnswer,
+    secret: Option<&str>,
 ) -> Result<DecisionAnswer> {
     match (q, ans) {
         (DecisionQuestion::Boolean { .. }, WireAnswer::Noul { noul, confidence }) => {
@@ -511,7 +565,8 @@ fn decode_gemini_answer(
                 return Err(DecideError::ProviderWire {
                     provider: provider.into(),
                     detail: format!(
-                        "question {qid:?}: returned choice {choice:?} not in requested options"
+                        "question {qid:?}: returned choice {} not in requested options",
+                        sanitize_error_text(choice, secret)
                     ),
                 });
             }
@@ -525,29 +580,43 @@ fn decode_gemini_answer(
                     ),
                 });
             }
-            let mut probs = BTreeMap::new();
             let mut sum = 0.0f64;
-            let mut max_p = -1.0f64;
+            let mut raw = Vec::with_capacity(options.len());
             for k in options.keys() {
-                let p = require_unit_prob(provider, qid, &format!("probabilities[{k}]"), probabilities[k])?;
+                let p = require_unit_prob(
+                    provider,
+                    qid,
+                    &format!("probabilities[{k}]"),
+                    probabilities[k],
+                )?;
                 sum += p;
-                if p > max_p {
-                    max_p = p;
-                }
-                probs.insert(k.clone(), p);
+                raw.push((k.clone(), p));
             }
-            if (sum - 1.0).abs() > PROB_SUM_TOLERANCE {
+            if (sum - 1.0).abs() > PROB_SUM_TOLERANCE || sum <= 0.0 {
                 return Err(DecideError::ProviderWire {
                     provider: provider.into(),
-                    detail: format!("question {qid:?}: choice probabilities sum to {sum}, expected ~1.0"),
+                    detail: format!(
+                        "question {qid:?}: choice probabilities sum to {sum}, expected ~1.0"
+                    ),
                 });
+            }
+            // Normalize accepted rounded distribution so public output sums to 1.0.
+            let mut probs = BTreeMap::new();
+            let mut max_p = -1.0f64;
+            for (k, p) in raw {
+                let np = p / sum;
+                if np > max_p {
+                    max_p = np;
+                }
+                probs.insert(k, np);
             }
             let chosen_p = probs[choice];
             if chosen_p + CHOICE_MAX_TOLERANCE < max_p {
                 return Err(DecideError::ProviderWire {
                     provider: provider.into(),
                     detail: format!(
-                        "question {qid:?}: returned choice {choice:?} (p={chosen_p}) is below max probability {max_p}"
+                        "question {qid:?}: returned choice {} (p={chosen_p}) is below max probability {max_p}",
+                        sanitize_error_text(choice, secret)
                     ),
                 });
             }
@@ -579,13 +648,9 @@ fn decode_gemini_answer(
                     ),
                 });
             }
-            let mut probs = BTreeMap::new();
-            let mut leg = BTreeMap::new();
             let mut sum = 0.0f64;
-            let mut expected = 0.0f64;
-            let mut top_level = 0usize;
-            let mut best_p = -1.0f64;
-            for (idx, desc) in levels.iter().enumerate() {
+            let mut raw = Vec::with_capacity(levels.len());
+            for idx in 0..levels.len() {
                 let key = idx.to_string();
                 let p = require_unit_prob(
                     provider,
@@ -594,22 +659,55 @@ fn decode_gemini_answer(
                     probabilities[&key],
                 )?;
                 sum += p;
-                expected += (idx as f64) * p;
-                if p > best_p {
-                    best_p = p;
-                    top_level = idx;
-                }
-                probs.insert(key.clone(), p);
-                leg.insert(
-                    key.clone(),
-                    legend.get(&key).cloned().unwrap_or_else(|| desc.clone()),
-                );
+                raw.push(p);
             }
-            if (sum - 1.0).abs() > PROB_SUM_TOLERANCE {
+            if (sum - 1.0).abs() > PROB_SUM_TOLERANCE || sum <= 0.0 {
                 return Err(DecideError::ProviderWire {
                     provider: provider.into(),
-                    detail: format!("question {qid:?}: rubric probabilities sum to {sum}, expected ~1.0"),
+                    detail: format!(
+                        "question {qid:?}: rubric probabilities sum to {sum}, expected ~1.0"
+                    ),
                 });
+            }
+            // Validate supplied legend entries agree with request levels; always emit
+            // canonical legend derived from the requested rubric.
+            for (k, v) in legend {
+                let Ok(idx) = k.parse::<usize>() else {
+                    return Err(DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!("question {qid:?}: invalid legend key"),
+                    });
+                };
+                if idx >= levels.len() {
+                    return Err(DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!("question {qid:?}: legend key {idx} out of range"),
+                    });
+                }
+                if !v.is_empty() && v != &levels[idx] {
+                    return Err(DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!(
+                            "question {qid:?}: legend[{idx}] contradicts requested rubric level"
+                        ),
+                    });
+                }
+            }
+            let mut probs = BTreeMap::new();
+            let mut leg = BTreeMap::new();
+            let mut expected = 0.0f64;
+            let mut top_level = 0usize;
+            let mut best_p = -1.0f64;
+            for (idx, (p, desc)) in raw.into_iter().zip(levels.iter()).enumerate() {
+                let np = p / sum;
+                expected += (idx as f64) * np;
+                if np > best_p {
+                    best_p = np;
+                    top_level = idx;
+                }
+                let key = idx.to_string();
+                probs.insert(key.clone(), np);
+                leg.insert(key, desc.clone());
             }
             let max_idx = (levels.len().saturating_sub(1)) as f64;
             if !score.is_finite() || *score < 0.0 || *score > max_idx {
@@ -631,8 +729,8 @@ fn decode_gemini_answer(
             let c = require_unit_prob(provider, qid, "confidence", *confidence)?;
             let denom = max_idx.max(1.0);
             Ok(DecisionAnswer::Rubric {
-                expected_score: *score,
-                normalized_score: *score / denom,
+                expected_score: expected,
+                normalized_score: (expected / denom).clamp(0.0, 1.0),
                 top_level,
                 probabilities: probs,
                 legend: leg,

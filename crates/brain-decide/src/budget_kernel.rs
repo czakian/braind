@@ -1,5 +1,5 @@
 //! Pure deterministic quota admission kernel for free-tier and token-budget
-//! enforcement. Extracted directly via Charon and Aeneas into Lean 4.
+//! enforcement. Designed for Charon and Aeneas extraction into Lean 4.
 //!
 //! Rejection reason codes returned in `Err(u8)`:
 //! - `1`: `req_tokens == 0` or `req_tokens > tpm_cap`

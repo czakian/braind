@@ -476,7 +476,7 @@ async fn openai_compat_handles_logprobs_numeric_rubric_11_levels_overflow_and_ma
     }
 
     // 2. Non-object JSON & empty weights & bad answers envelope return ProviderWire (no panic!),
-    //    AND usage is reconciled even when JSON fails validation!
+    //    AND usage > full reservation is reconciled EXACTLY even on malformed JSON/choices!
     for bad_content in [
         "[]",
         "null",
@@ -495,7 +495,7 @@ async fn openai_compat_handles_logprobs_numeric_rubric_11_levels_overflow_and_ma
                 async move {
                     Json(json!({
                         "choices": [{ "message": { "content": c } }],
-                        "usage": { "prompt_tokens": 500, "completion_tokens": 50 }
+                        "usage": { "prompt_tokens": 9000, "completion_tokens": 500 }
                     }))
                 }
             }),
@@ -508,8 +508,30 @@ async fn openai_compat_handles_logprobs_numeric_rubric_11_levels_overflow_and_ma
         .unwrap();
         let err = p.decide(&sample_request()).await.unwrap_err();
         assert!(matches!(err, DecideError::ProviderWire { .. }), "{bad_content}: {err}");
-        assert!(p.budget_guard().snapshot().total_tokens_used >= 550);
+        assert_eq!(p.budget_guard().snapshot().total_tokens_used, 9500);
     }
+
+    // 2b. Missing `message` inside `choices[0]` MUST still reconcile reported usage > reservation!
+    let app_bad_choice = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Json(json!({
+                "choices": [{ "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 8800, "completion_tokens": 700 }
+            }))
+        }),
+    );
+    let addr_bc = spawn_router(app_bad_choice).await;
+    let p_bc = OpenAiCompatProvider::new(OpenAiCompatConfig {
+        base_url: format!("http://{addr_bc}/v1"),
+        ..OpenAiCompatConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        p_bc.decide(&sample_request()).await.unwrap_err(),
+        DecideError::ProviderWire { .. }
+    ));
+    assert_eq!(p_bc.budget_guard().snapshot().total_tokens_used, 9500);
 
     // 3. Document modality fails closed.
     let mut doc_req = sample_request();
@@ -567,7 +589,7 @@ fn render_escapes_xml_tags_and_matches_json_format_for_captions() {
 }
 
 #[tokio::test]
-async fn fixture_provider_keys_by_request_digest_and_rejects_mismatched_batch() {
+async fn fixture_provider_replays_exact_recording_and_rejects_contradictions() {
     let fp = FixtureProvider::new("fixture");
     let r1 = sample_request();
     let mut r2 = sample_request();
@@ -575,35 +597,270 @@ async fn fixture_provider_keys_by_request_digest_and_rejects_mismatched_batch() 
     assert_eq!(r1.input_digest(), r2.input_digest());
     assert_ne!(r1.request_digest(), r2.request_digest());
 
-    let recorded = fp.decide(&r1).await.unwrap();
-    fp.record_for_request(&r1, recorded.answers.clone()).unwrap();
-    // Reusing the same evidence with a different question batch MUST NOT hit r1's fixture!
+    // Record a distinguishable valid answer (different from heuristic!).
+    let mut recorded = BTreeMap::new();
+    recorded.insert(
+        "is_pure".into(),
+        DecisionAnswer::Boolean {
+            probability: 0.13,
+            answer: false,
+            confidence: 0.87,
+        },
+    );
+    let mut probs = BTreeMap::new();
+    probs.insert("aeneas_lean4".into(), 0.25);
+    probs.insert("tests_only".into(), 0.75);
+    recorded.insert(
+        "route".into(),
+        DecisionAnswer::Choice {
+            selected: "tests_only".into(),
+            probabilities: probs,
+            confidence: 0.75,
+        },
+    );
+    let mut rprobs = BTreeMap::new();
+    rprobs.insert("0".into(), 0.8);
+    rprobs.insert("1".into(), 0.2);
+    rprobs.insert("2".into(), 0.0);
+    let mut legend = BTreeMap::new();
+    legend.insert("0".into(), "Low ROI".into());
+    legend.insert("1".into(), "Moderate ROI".into());
+    legend.insert("2".into(), "High ROI".into());
+    recorded.insert(
+        "roi".into(),
+        DecisionAnswer::Rubric {
+            expected_score: 0.2,
+            normalized_score: 0.1,
+            top_level: 0,
+            probabilities: rprobs,
+            legend,
+            confidence: 0.8,
+        },
+    );
+    fp.record_for_request(&r1, recorded.clone()).unwrap();
+    let replayed = fp.decide(&r1).await.unwrap();
+    assert_eq!(replayed.answers, recorded);
+
+    // Reusing identical evidence with a different question batch MUST NOT hit r1's fixture.
     let r2_ans = fp.decide(&r2).await.unwrap();
     assert!(!r2_ans.answers.contains_key("roi"));
+
+    // Contradictory boolean answer MUST be rejected.
+    let mut bad_bool = recorded.clone();
+    bad_bool.insert(
+        "is_pure".into(),
+        DecisionAnswer::Boolean {
+            probability: 0.1,
+            answer: true,
+            confidence: 0.9,
+        },
+    );
+    assert!(fp.record_for_request(&r1, bad_bool).is_err());
+
+    // Extra question ID MUST be rejected.
+    let mut extra_q = recorded.clone();
+    extra_q.insert(
+        "extra".into(),
+        DecisionAnswer::Boolean {
+            probability: 0.9,
+            answer: true,
+            confidence: 0.9,
+        },
+    );
+    assert!(fp.record_for_request(&r1, extra_q).is_err());
+
+    // Bad choice mass MUST be rejected.
+    let mut bad_choice = recorded.clone();
+    let mut bad_p = BTreeMap::new();
+    bad_p.insert("aeneas_lean4".into(), 0.1);
+    bad_p.insert("tests_only".into(), 0.1);
+    bad_choice.insert(
+        "route".into(),
+        DecisionAnswer::Choice {
+            selected: "tests_only".into(),
+            probabilities: bad_p,
+            confidence: 0.1,
+        },
+    );
+    assert!(fp.record_for_request(&r1, bad_choice).is_err());
 }
 
 #[tokio::test]
-async fn config_registry_loads_named_profiles_and_does_not_leak_default_creds() {
-    let toml_src = r#"
-default = "fixture"
-
-[providers.local_llm]
-kind = "openai_compat"
-model = "llama-decide"
-endpoint = "http://127.0.0.1:8080/v1"
-use_logprobs = true
-
-[providers.gemini_alt]
+async fn config_registry_rejects_conflicting_shared_budgets_and_enforces_credential_isolation() {
+    // 1. Conflicting limits in the same quota scope MUST fail in BOTH profile orders!
+    for toml_src in [
+        r#"
+default = "a"
+[providers.a]
 kind = "gemini_decisions"
-model = "gemini-decision-2"
-api_key_env = "CUSTOM_ONLY_ENV"
-"#;
-    let cfg: DecideConfig = toml::from_str(toml_src).unwrap();
+budget = { max_rpm = 150, max_tpm = 40000, max_rpd = 5000, max_total_tokens = 250000 }
+[providers.b]
+kind = "gemini_decisions"
+budget = { max_rpm = 1, max_tpm = 40000, max_rpd = 5000, max_total_tokens = 250000 }
+"#,
+        r#"
+default = "a"
+[providers.a]
+kind = "gemini_decisions"
+budget = { max_rpm = 1, max_tpm = 40000, max_rpd = 5000, max_total_tokens = 250000 }
+[providers.b]
+kind = "gemini_decisions"
+budget = { max_rpm = 150, max_tpm = 40000, max_rpd = 5000, max_total_tokens = 250000 }
+"#,
+    ] {
+        let cfg: DecideConfig = toml::from_str(toml_src).unwrap();
+        assert!(
+            matches!(DecisionRegistry::from_config(&cfg, None), Err(DecideError::Config(_))),
+            "conflicting shared budget must be refused"
+        );
+    }
+
+    // 2. Direct GeminiDecisionsConfig with custom endpoint does NOT inherit implicit credentials.
+    let custom_app = Router::new().route(
+        "/v1beta/decisions",
+        post(|| async { Json(json!({})) }),
+    );
+    let custom_addr = spawn_router(custom_app).await;
+    let standalone = GeminiDecisionsProvider::new(GeminiDecisionsConfig {
+        endpoint: format!("http://{custom_addr}/v1beta/decisions"),
+        ..GeminiDecisionsConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        standalone.decide(&sample_request()).await.unwrap_err(),
+        DecideError::MissingCredentials { .. }
+    ));
+
+    // 3. Matching shared budgets share ONE guard across profiles; local OpenAI sends no Authorization header.
+    let auth_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|headers: axum::http::HeaderMap| async move {
+            assert!(
+                headers.get("authorization").is_none(),
+                "local endpoint must not receive implicit auth header"
+            );
+            Json(json!({
+                "choices": [{
+                    "message": {
+                        "content": serde_json::to_string(&json!({
+                            "answers": {
+                                "is_pure": { "probability": 0.9 },
+                                "route": { "probabilities": { "aeneas_lean4": 0.9, "tests_only": 0.1 } },
+                                "roi": { "probabilities": { "0": 0.0, "1": 0.2, "2": 0.8 } }
+                            }
+                        })).unwrap()
+                    }
+                }],
+                "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+            }))
+        }),
+    );
+    let local_addr = spawn_router(auth_app).await;
+    let toml_shared = format!(
+        r#"
+default = "p1"
+[providers.p1]
+kind = "openai_compat"
+model = "m1"
+endpoint = "http://{local_addr}/v1"
+budget = {{ max_rpm = 1, max_tpm = 40000, max_rpd = 10, max_total_tokens = 40000 }}
+[providers.p2]
+kind = "openai_compat"
+model = "m2"
+endpoint = "http://{local_addr}/v1"
+budget = {{ max_rpm = 1, max_tpm = 40000, max_rpd = 10, max_total_tokens = 40000 }}
+"#
+    );
+    let cfg: DecideConfig = toml::from_str(&toml_shared).unwrap();
     let reg = DecisionRegistry::from_config(&cfg, None).unwrap();
-    assert_eq!(reg.default_profile(), "fixture");
-    assert!(reg.get(Some("gemini")).is_ok());
-    assert!(reg.get(Some("local_llm")).is_ok());
-    assert!(reg.get(Some("gemini_alt")).is_ok());
-    let resp = reg.get(None).unwrap().decide(&sample_request()).await.unwrap();
-    assert_eq!(resp.calibration, CalibrationKind::DeterministicFixture);
+    reg.get(Some("p1")).unwrap().decide(&sample_request()).await.unwrap();
+    assert!(matches!(
+        reg.get(Some("p2")).unwrap().decide(&sample_request()).await.unwrap_err(),
+        DecideError::BudgetExceeded(_)
+    ));
+}
+
+#[tokio::test]
+async fn gemini_normalizes_rounded_probs_reconciles_malformed_answer_and_redacts_block_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = write_secret_file(&dir, "k", "SUPER_SECRET_BLOCK", 0o600);
+
+    // 1. Rounded distribution summing to 0.99 is normalized to sum 1.0 in output!
+    let app_round = Router::new().route(
+        "/v1beta/decisions",
+        post(|| async {
+            Json(json!({
+                "answers": {
+                    "is_pure": { "type": "noul", "noul": 0.9, "confidence": 0.9 },
+                    "route": { "type": "choice", "choice": "aeneas_lean4", "probabilities": { "aeneas_lean4": 0.60, "tests_only": 0.39 }, "confidence": 0.60 },
+                    "roi": { "type": "score", "score": 1.98, "probabilities": { "0": 0.0, "1": 0.0, "2": 0.99 }, "legend": {}, "confidence": 0.99 }
+                },
+                "usage": { "total_input_tokens": 120, "total_output_tokens": 0 }
+            }))
+        }),
+    );
+    let addr_r = spawn_router(app_round).await;
+    let p_r = GeminiDecisionsProvider::new(GeminiDecisionsConfig {
+        endpoint: format!("http://{addr_r}/v1beta/decisions"),
+        api_key_file: Some(key_path.clone()),
+        api_key_env: None,
+        ..GeminiDecisionsConfig::default()
+    })
+    .unwrap();
+    let resp = p_r.decide(&sample_request()).await.unwrap();
+    match &resp.answers["route"] {
+        DecisionAnswer::Choice { probabilities, .. } => {
+            let sum: f64 = probabilities.values().sum();
+            assert!((sum - 1.0).abs() < 1e-9, "sum={sum}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 2. Malformed typed answer missing `probabilities` MUST still reconcile usage=9999!
+    let app_mal = Router::new().route(
+        "/v1beta/decisions",
+        post(|| async {
+            Json(json!({
+                "answers": {
+                    "is_pure": { "type": "noul", "noul": 0.9, "confidence": 0.9 },
+                    "route": { "type": "choice", "choice": "SUPER_SECRET_BLOCK" }
+                },
+                "usage": { "total_input_tokens": 9999, "total_output_tokens": 0 }
+            }))
+        }),
+    );
+    let addr_m = spawn_router(app_mal).await;
+    let p_m = GeminiDecisionsProvider::new(GeminiDecisionsConfig {
+        endpoint: format!("http://{addr_m}/v1beta/decisions"),
+        api_key_file: Some(key_path.clone()),
+        api_key_env: None,
+        ..GeminiDecisionsConfig::default()
+    })
+    .unwrap();
+    let err_m = p_m.decide(&sample_request()).await.unwrap_err();
+    assert!(matches!(err_m, DecideError::ProviderWire { .. }), "{err_m}");
+    assert!(!err_m.to_string().contains("SUPER_SECRET_BLOCK"));
+    assert_eq!(p_m.budget_guard().snapshot().total_tokens_used, 9999);
+
+    // 3. block_reason and unknown choice value MUST be redacted!
+    let app_br = Router::new().route(
+        "/v1beta/decisions",
+        post(|| async {
+            Json(json!({
+                "prompt_feedback": { "block_reason": "safety_SUPER_SECRET_BLOCK", "block_reason_message": "bad" }
+            }))
+        }),
+    );
+    let addr_b = spawn_router(app_br).await;
+    let p_b = GeminiDecisionsProvider::new(GeminiDecisionsConfig {
+        endpoint: format!("http://{addr_b}/v1beta/decisions"),
+        api_key_file: Some(key_path),
+        api_key_env: None,
+        ..GeminiDecisionsConfig::default()
+    })
+    .unwrap();
+    let err_b = p_b.decide(&sample_request()).await.unwrap_err();
+    assert!(matches!(err_b, DecideError::Blocked { .. }), "{err_b}");
+    assert!(!err_b.to_string().contains("SUPER_SECRET_BLOCK"));
+    assert!(!format!("{err_b:?}").contains("SUPER_SECRET_BLOCK"));
 }

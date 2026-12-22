@@ -1,7 +1,7 @@
 //! Deterministic offline fixture provider for unit tests, CI, and frozen
 //! `brain-evals` runs. Never performs network I/O.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::RwLock;
 
 use async_trait::async_trait;
@@ -55,11 +55,31 @@ impl FixtureProvider {
     }
 }
 
+fn validate_unit_f64(provider: &str, qid: &str, field: &str, v: f64) -> Result<()> {
+    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+        return Err(DecideError::ProviderWire {
+            provider: provider.into(),
+            detail: format!("recorded fixture {qid:?}: {field} must be finite in [0, 1], got {v}"),
+        });
+    }
+    Ok(())
+}
+
 fn validate_recorded_answers(
     provider: &str,
     request: &DecisionRequest,
     answers: &BTreeMap<String, DecisionAnswer>,
 ) -> Result<()> {
+    if answers.len() != request.questions.len() {
+        return Err(DecideError::ProviderWire {
+            provider: provider.into(),
+            detail: format!(
+                "recorded fixture has {} answers, expected {}",
+                answers.len(),
+                request.questions.len()
+            ),
+        });
+    }
     for (qid, q) in &request.questions {
         let Some(ans) = answers.get(qid) else {
             return Err(DecideError::ProviderWire {
@@ -67,35 +87,146 @@ fn validate_recorded_answers(
                 detail: format!("recorded fixture missing answer for question {qid:?}"),
             });
         };
-        let ok = match (q, ans) {
-            (DecisionQuestion::Boolean { .. }, DecisionAnswer::Boolean { .. }) => true,
+        match (q, ans) {
+            (
+                DecisionQuestion::Boolean { .. },
+                DecisionAnswer::Boolean {
+                    probability,
+                    answer,
+                    confidence,
+                },
+            ) => {
+                validate_unit_f64(provider, qid, "probability", *probability)?;
+                validate_unit_f64(provider, qid, "confidence", *confidence)?;
+                if *answer != (*probability >= 0.5) {
+                    return Err(DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!(
+                            "recorded fixture {qid:?}: answer={answer} contradicts probability={probability}"
+                        ),
+                    });
+                }
+            }
             (
                 DecisionQuestion::Choice { options, .. },
                 DecisionAnswer::Choice {
                     selected,
                     probabilities,
-                    ..
+                    confidence,
                 },
             ) => {
-                options.contains_key(selected)
-                    && options.len() == probabilities.len()
-                    && options.keys().all(|k| probabilities.contains_key(k))
+                if !options.contains_key(selected) {
+                    return Err(DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!("recorded fixture {qid:?}: selected option not in request"),
+                    });
+                }
+                let want: BTreeSet<&str> = options.keys().map(String::as_str).collect();
+                let got: BTreeSet<&str> = probabilities.keys().map(String::as_str).collect();
+                if want != got {
+                    return Err(DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!("recorded fixture {qid:?}: choice probability keys mismatch"),
+                    });
+                }
+                let mut sum = 0.0f64;
+                let mut max_p = -1.0f64;
+                for (&k, &p) in want.iter().map(|k| (k, &probabilities[*k])) {
+                    validate_unit_f64(provider, qid, &format!("probabilities[{k}]"), p)?;
+                    sum += p;
+                    if p > max_p {
+                        max_p = p;
+                    }
+                }
+                if (sum - 1.0).abs() > 0.02 {
+                    return Err(DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!("recorded fixture {qid:?}: choice probabilities sum to {sum}"),
+                    });
+                }
+                if probabilities[selected] + 1e-3 < max_p {
+                    return Err(DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!("recorded fixture {qid:?}: selected option is not maximal"),
+                    });
+                }
+                validate_unit_f64(provider, qid, "confidence", *confidence)?;
             }
             (
                 DecisionQuestion::Rubric { levels, .. },
                 DecisionAnswer::Rubric {
-                    probabilities,
+                    expected_score,
+                    normalized_score,
                     top_level,
+                    probabilities,
+                    confidence,
                     ..
                 },
-            ) => *top_level < levels.len() && probabilities.len() == levels.len(),
-            _ => false,
-        };
-        if !ok {
-            return Err(DecideError::ProviderWire {
-                provider: provider.into(),
-                detail: format!("recorded fixture answer mismatch for question {qid:?}"),
-            });
+            ) => {
+                let want: BTreeSet<String> = (0..levels.len()).map(|i| i.to_string()).collect();
+                let got: BTreeSet<String> = probabilities.keys().cloned().collect();
+                if want != got {
+                    return Err(DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!("recorded fixture {qid:?}: rubric probability keys mismatch"),
+                    });
+                }
+                let mut sum = 0.0f64;
+                let mut exp = 0.0f64;
+                let mut best_idx = 0usize;
+                let mut best_p = -1.0f64;
+                for i in 0..levels.len() {
+                    let key = i.to_string();
+                    let p = probabilities[&key];
+                    validate_unit_f64(provider, qid, &format!("probabilities[{key}]"), p)?;
+                    sum += p;
+                    exp += (i as f64) * p;
+                    if p > best_p {
+                        best_p = p;
+                        best_idx = i;
+                    }
+                }
+                if (sum - 1.0).abs() > 0.02 {
+                    return Err(DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!("recorded fixture {qid:?}: rubric probabilities sum to {sum}"),
+                    });
+                }
+                if *top_level >= levels.len() || probabilities[&top_level.to_string()] + 1e-3 < best_p {
+                    return Err(DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!(
+                            "recorded fixture {qid:?}: top_level={top_level} inconsistent with max level {best_idx}"
+                        ),
+                    });
+                }
+                let max_idx = (levels.len().saturating_sub(1)).max(1) as f64;
+                if !expected_score.is_finite() || (*expected_score - exp).abs() > 0.02 {
+                    return Err(DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!(
+                            "recorded fixture {qid:?}: expected_score={expected_score} inconsistent with {exp}"
+                        ),
+                    });
+                }
+                if !normalized_score.is_finite()
+                    || (*normalized_score - (expected_score / max_idx)).abs() > 0.02
+                {
+                    return Err(DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!(
+                            "recorded fixture {qid:?}: normalized_score={normalized_score} inconsistent"
+                        ),
+                    });
+                }
+                validate_unit_f64(provider, qid, "confidence", *confidence)?;
+            }
+            _ => {
+                return Err(DecideError::ProviderWire {
+                    provider: provider.into(),
+                    detail: format!("recorded fixture answer type mismatch for question {qid:?}"),
+                });
+            }
         }
     }
     Ok(())

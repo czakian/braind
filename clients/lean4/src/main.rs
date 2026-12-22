@@ -69,6 +69,58 @@ fn registered(config: &Path, expected: &Path) -> Result<bool> {
     Ok(true)
 }
 
+fn check_payload(path: &Path, expected: &[u8], marker: &Path, replace: bool) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        bail!("refusing to replace directory {}", path.display());
+    }
+    if meta.file_type().is_symlink() {
+        ensure!(replace, "unmanaged symlinked skill payload {}", path.display());
+        return Ok(());
+    }
+    let current = fs::read(path)?;
+    if current == expected {
+        return Ok(());
+    }
+    if let Ok(managed) = fs::read(marker) {
+        if current == managed {
+            return Ok(());
+        }
+    }
+    ensure!(
+        replace,
+        "unmanaged or edited lean4 skill payload at {}; pass --replace or --no-skills",
+        path.display()
+    );
+    Ok(())
+}
+
+fn write_payload(path: &Path, expected: &[u8], marker: &Path, replace: bool) -> Result<()> {
+    check_payload(path, expected, marker, replace)?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            fs::remove_file(path)?;
+        } else {
+            let current = fs::read(path)?;
+            let managed = fs::read(marker).ok();
+            if current != expected && managed.as_deref() != Some(current.as_slice()) {
+                let bak = PathBuf::from(format!("{}.bak-braind", path.display()));
+                if fs::symlink_metadata(&bak).is_err() {
+                    fs::copy(path, &bak)?;
+                }
+            }
+        }
+    }
+    fs::write(path, expected)?;
+    fs::write(marker, expected)?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut mode: Option<String> = None;
@@ -100,8 +152,14 @@ fn main() -> Result<()> {
         return verify::verify(&data);
     }
     let skill = home.join(".agents/skills/lean4");
+    let payload = data.join("skill/SKILL.md");
+    let payload_marker = data.join("skill/.SKILL.md.braind-managed");
+    let expected_skill = include_str!("../SKILL.md").as_bytes();
     let mut links = Vec::new();
     if !no_skills {
+        if mode == "--install" {
+            check_payload(&payload, expected_skill, &payload_marker, replace)?;
+        }
         links.push((skill.clone(), data.join("skill")));
     }
     for (client, config, dir) in CLIENTS {
@@ -139,8 +197,7 @@ fn main() -> Result<()> {
         }
         setup::install(&home, &data, tmp.path())?;
         if !no_skills {
-            fs::create_dir_all(data.join("skill"))?;
-            fs::write(data.join("skill/SKILL.md"), include_str!("../SKILL.md"))?;
+            write_payload(&payload, expected_skill, &payload_marker, replace)?;
             for (path, target) in links {
                 fs::create_dir_all(path.parent().unwrap())?;
                 match fs::symlink_metadata(&path) {
@@ -244,6 +301,43 @@ mod tests {
             r#"{"mcpServers":{"lean4":{"command":"/beam","args":[]}}}"#,
         )?;
         assert!(registered(&path, cmd)?);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_skill_payload_preserves_edits_and_refuses_symlinks_without_replace() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let payload = dir.path().join("skill/SKILL.md");
+        let marker = dir.path().join("skill/.SKILL.md.braind-managed");
+        let bak = dir.path().join("skill/SKILL.md.bak-braind");
+
+        // Fresh install writes payload and managed baseline.
+        write_payload(&payload, b"v1", &marker, false)?;
+        assert_eq!(fs::read(&payload)?, b"v1");
+        assert_eq!(fs::read(&marker)?, b"v1");
+
+        // Managed update succeeds without --replace.
+        write_payload(&payload, b"v2", &marker, false)?;
+        assert_eq!(fs::read(&payload)?, b"v2");
+
+        // Local edit refuses without --replace, preserves edit, then backs up once on --replace.
+        fs::write(&payload, b"local-edit")?;
+        assert!(check_payload(&payload, b"v3", &marker, false).is_err());
+        assert_eq!(fs::read(&payload)?, b"local-edit");
+        write_payload(&payload, b"v3", &marker, true)?;
+        assert_eq!(fs::read(&payload)?, b"v3");
+        assert_eq!(fs::read(&bak)?, b"local-edit");
+
+        // Symlinked payload refuses without --replace and never writes through target on --replace.
+        let target = dir.path().join("outside.md");
+        fs::write(&target, b"keep-me")?;
+        fs::remove_file(&payload)?;
+        symlink(&target, &payload)?;
+        assert!(check_payload(&payload, b"v4", &marker, false).is_err());
+        write_payload(&payload, b"v4", &marker, true)?;
+        assert!(!fs::symlink_metadata(&payload)?.file_type().is_symlink());
+        assert_eq!(fs::read(&payload)?, b"v4");
+        assert_eq!(fs::read(&target)?, b"keep-me");
         Ok(())
     }
 }

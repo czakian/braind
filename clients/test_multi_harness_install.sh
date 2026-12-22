@@ -3,6 +3,7 @@
 # Lean 4 opt-out propagation, client-file conflict preservation, and
 # --client-only transport checks in install.sh. Never touches real HOME.
 set -uo pipefail
+unset BRAIND_HOME AGY_CONFIG_DIR AGY_SKILLS_DIR CODEX_HOME XDG_CONFIG_HOME BRAIND_GRPC_URL
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$ROOT/.." && pwd)"
@@ -269,6 +270,88 @@ has "--dry-run: agy brains" "would run: agy mcp add --env BRAIND_HOME=$BHD brain
 has "--dry-run: muse lean4" "would run: muse mcp add lean4 --user" "$HD.out"
 [ ! -e "$HD/.agents/AGENTS.md" ] && ok "--dry-run: AGENTS not written" || bad "--dry-run: AGENTS not written"
 [ ! -e "$LD" ] && ok "--dry-run: no stub invoked" || bad "--dry-run: no stub invoked"
+
+# 9. Redirected AGY_SKILLS_DIR preserves edited skill and backs up on --replace.
+HAG="$SCRATCH/hag"; SAG="$SCRATCH/sag"; LAG="$SCRATCH/lag.log"; ALT_AGY="$SCRATCH/alt-agy-skills"
+make_home_with_harnesses "$HAG" 1; make_stubs "$SAG" "$LAG"
+mkdir -p "$ALT_AGY/decide"
+echo "custom alt agy" >"$ALT_AGY/decide/SKILL.md"
+rc="$(FAKE_SYSTEMD_HOME="$HAG" FAKE_DAEMON_UP=0 AGY_SKILLS_DIR="$ALT_AGY" PATH="$SAG:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HAG" \
+  "$INSTALL" --home "$HAG/.braind" --prefix "$HAG/prefix" --port 28999 --no-start --no-seed --no-lean4 >"$HAG.out" 2>&1; echo $?)"
+check_ne "redirected AGY_SKILLS_DIR edit: refused without --replace" "$rc" 0
+check "redirected AGY_SKILLS_DIR edit: preserved" "$(cat "$ALT_AGY/decide/SKILL.md")" "custom alt agy"
+rc="$(FAKE_SYSTEMD_HOME="$HAG" FAKE_DAEMON_UP=0 AGY_SKILLS_DIR="$ALT_AGY" PATH="$SAG:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HAG" \
+  "$INSTALL" --home "$HAG/.braind" --prefix "$HAG/prefix" --port 28999 --no-start --no-seed --no-lean4 --replace >"$HAG.rep.out" 2>&1; echo $?)"
+check "redirected AGY_SKILLS_DIR --replace: exit 0" "$rc" 0
+check "redirected AGY_SKILLS_DIR --replace: backup saved" "$(cat "$ALT_AGY/decide/SKILL.md.bak-braind")" "custom alt agy"
+
+# 10. Redirected CODEX_HOME and XDG_CONFIG_HOME are used in MCP preflight.
+HOV="$SCRATCH/hov"; SOV="$SCRATCH/sov"; LOV="$SCRATCH/lov.log"
+ALT_CODEX="$SCRATCH/alt-codex"; ALT_XDG="$SCRATCH/alt-xdg"
+make_home_with_harnesses "$HOV" 1; make_stubs "$SOV" "$LOV"
+mkdir -p "$ALT_CODEX" "$ALT_XDG/muse"
+echo '[mcp_servers.brains]' >"$ALT_CODEX/config.toml"
+echo 'command = "/wrong/braind"' >>"$ALT_CODEX/config.toml"
+rc="$(CODEX_HOME="$ALT_CODEX" PATH="$SOV:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HOV" \
+  "$INSTALL" --home "$HOV/.braind" --prefix "$HOV/prefix" --port 28999 >"$HOV.codex.out" 2>&1; echo $?)"
+check_ne "redirected CODEX_HOME conflict: refused" "$rc" 0
+[ ! -e "$HOV/.agents/AGENTS.md" ] && ok "redirected CODEX_HOME conflict: AGENTS untouched" || bad "redirected CODEX_HOME conflict: AGENTS untouched"
+echo '{"mcpServers":{"brains":{"env":{"BRAIND_HOME":"/wrong"}}}}' >"$ALT_XDG/muse/settings.json"
+MUSE_RED="{\"servers\":[{\"name\":\"brains\",\"command\":\"$HOV/prefix/bin/braind\",\"args\":[\"connect\"],\"env\":{\"BRAIND_HOME\":\"[REDACTED]\"}}]}"
+rc="$(XDG_CONFIG_HOME="$ALT_XDG" MUSE_LIST_JSON="$MUSE_RED" PATH="$SOV:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HOV" \
+  "$INSTALL" --home "$HOV/.braind" --prefix "$HOV/prefix" --port 28999 >"$HOV.xdg.out" 2>&1; echo $?)"
+check_ne "redirected XDG_CONFIG_HOME muse mismatch: refused" "$rc" 0
+[ ! -e "$HOV/.agents/AGENTS.md" ] && ok "redirected XDG_CONFIG_HOME muse mismatch: AGENTS untouched" || bad "redirected XDG_CONFIG_HOME muse mismatch: AGENTS untouched"
+
+# 11. Shared Lean 4 skill payload edit refused before AGENTS/cargo without --replace.
+HLP="$SCRATCH/hlp"; SLP="$SCRATCH/slp"; LLP="$SCRATCH/llp.log"
+make_home_with_harnesses "$HLP" 0; make_stubs "$SLP" "$LLP"
+mkdir -p "$HLP/.local/share/braind/lean4/skill"
+echo "local lean4 edit" >"$HLP/.local/share/braind/lean4/skill/SKILL.md"
+rc="$(FAKE_SYSTEMD_HOME="$HLP" FAKE_DAEMON_UP=0 PATH="$SLP:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HLP" \
+  "$INSTALL" --home "$HLP/.braind" --prefix "$HLP/prefix" --port 28999 --no-start --no-seed >"$HLP.out" 2>&1; echo $?)"
+check_ne "edited lean4 skill payload: refused without --replace" "$rc" 0
+check "edited lean4 skill payload: preserved" "$(cat "$HLP/.local/share/braind/lean4/skill/SKILL.md")" "local lean4 edit"
+[ ! -e "$HLP/.agents/AGENTS.md" ] && ok "edited lean4 skill payload: AGENTS untouched" || bad "edited lean4 skill payload: AGENTS untouched"
+
+# 12. Real user session with NO pre-created harness dirs still registers all 4 CLIs.
+HF="$SCRATCH/hf"; SF="$SCRATCH/sf"; LF="$SCRATCH/lf.log"
+mkdir -p "$HF"; make_stubs "$SF" "$LF"
+rc="$(FAKE_SYSTEMD_HOME="$HF" FAKE_DAEMON_UP=0 PATH="$SF:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HF" \
+  "$INSTALL" --home "$HF/.braind" --prefix "$HF/prefix" --port 28999 --no-start --no-seed --no-skills --dry-run >"$HF.out" 2>&1; echo $?)"
+check "fresh no-dirs real session: exit 0" "$rc" 0
+has "fresh no-dirs: plans claude brains" "would run: claude mcp add -s user brains" "$HF.out"
+has "fresh no-dirs: plans codex lean4" "would run: codex mcp add lean4" "$HF.out"
+has "fresh no-dirs: plans agy brains" "would run: agy mcp add --env BRAIND_HOME=$HF/.braind brains" "$HF.out"
+has "fresh no-dirs: plans muse brains" "would run: muse mcp add brains --user" "$HF.out"
+
+# 13. --client-only --remote validates existing config.toml [grpc] remote.
+HCM="$SCRATCH/hcm"; SCM="$SCRATCH/scm"; LCM="$SCRATCH/lcm.log"
+make_home_with_harnesses "$HCM" 1; make_stubs "$SCM" "$LCM"
+mkdir -p "$HCM/.braind"
+printf '[daemon]\nport = 27246\n' >"$HCM/.braind/config.toml"
+rc="$(PATH="$SCM:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HCM" \
+  "$INSTALL" --client-only --remote http://10.0.0.5:27247 --home "$HCM/.braind" --prefix "$HCM/prefix" >"$HCM.local.out" 2>&1; echo $?)"
+check_ne "client-only rejects existing local config: exit nonzero" "$rc" 0
+[ ! -e "$HCM/.agents/AGENTS.md" ] && ok "client-only local config: AGENTS untouched" || bad "client-only local config: AGENTS untouched"
+printf '[grpc]\nremote = "http://10.0.0.9:27247"\n' >"$HCM/.braind/config.toml"
+rc="$(PATH="$SCM:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HCM" \
+  "$INSTALL" --client-only --remote http://10.0.0.5:27247 --home "$HCM/.braind" --prefix "$HCM/prefix" >"$HCM.diff.out" 2>&1; echo $?)"
+check_ne "client-only rejects mismatched remote config: exit nonzero" "$rc" 0
+printf '[grpc]\nremote = "http://10.0.0.5:27247"\n' >"$HCM/.braind/config.toml"
+rc="$(PATH="$SCM:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HCM" \
+  "$INSTALL" --client-only --remote http://10.0.0.5:27247 --home "$HCM/.braind" --prefix "$HCM/prefix" >"$HCM.ok.out" 2>&1; echo $?)"
+check "client-only accepts matching remote config: exit 0" "$rc" 0
+
+# 14. Default local seeding pins --transport http even when BRAIND_GRPC_URL is set.
+HSD="$SCRATCH/hsd"; SSD="$SCRATCH/ssd"; LSD="$SCRATCH/lsd.log"; BSD="$SCRATCH/bsd.log"
+make_home_with_harnesses "$HSD" 1; make_stubs "$SSD" "$LSD"
+rc="$(FAKE_SYSTEMD_HOME="$HSD" FAKE_DAEMON_UP=1 BRAIND_GRPC_URL=http://10.0.0.9:27247 BRAIN_BIN_LOG="$BSD" PATH="$SSD:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HSD" \
+  "$INSTALL" --home "$HSD/.braind" --prefix "$HSD/prefix" --port 28999 --no-start --no-lean4 --no-skills --seed >"$HSD.out" 2>&1; echo $?)"
+check "seed pins http: exit 0" "$rc" 0
+has "seed pins http: seeds/braind uses --transport http" "corpus import seeds/braind --transport http" "$BSD"
+has "seed pins http: seeds/review uses --transport http" "corpus import seeds/review --transport http" "$BSD"
+has "seed pins http: personas uses --transport http" "corpus import personas --transport http" "$BSD"
 
 echo "pass=$PASS fail=$FAIL"
 [ "$FAIL" = 0 ]

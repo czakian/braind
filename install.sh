@@ -156,6 +156,35 @@ PY
       REMOTE_URL="$CFG_REMOTE"
     fi
     [ -n "$REMOTE_URL" ] || { echo "install: --client-only requires --remote http://<host>:27247 (or [grpc] remote in $HOME_DIR/config.toml)" >&2; exit 2; }
+  elif [ -f "$HOME_DIR/config.toml" ]; then
+    CFG_REMOTE="$(python3 - "$HOME_DIR/config.toml" 2>&1 <<'PY'
+import sys, tomllib
+try:
+    with open(sys.argv[1], "rb") as f:
+        doc = tomllib.load(f)
+    grpc = doc.get("grpc", {})
+    if grpc is None:
+        grpc = {}
+    if not isinstance(grpc, dict):
+        sys.exit("[grpc] must be a table")
+    r = grpc.get("remote", "")
+    if r is None:
+        r = ""
+    if not isinstance(r, str):
+        sys.exit("[grpc] remote must be a string")
+except Exception as e:
+    sys.exit(f"not readable as TOML ({e})")
+print(r)
+PY
+)" || { echo "install: cannot read [grpc] remote from $HOME_DIR/config.toml: $CFG_REMOTE" >&2; exit 2; }
+    if [ "$CFG_REMOTE" != "$REMOTE_URL" ]; then
+      if [ -z "$CFG_REMOTE" ]; then
+        echo "install: $HOME_DIR/config.toml has no [grpc] remote (looks like a local daemon config), not --remote $REMOTE_URL — update [grpc] remote in $HOME_DIR/config.toml or pick another --home" >&2
+      else
+        echo "install: $HOME_DIR/config.toml sets [grpc] remote = \"$CFG_REMOTE\", not \"$REMOTE_URL\" — edit the config, drop --remote, or pick another --home" >&2
+      fi
+      exit 2
+    fi
   fi
 elif [ -f "$HOME_DIR/config.toml" ]; then
   # Read it as the daemon does (TOML, `[daemon] port`); a config that
@@ -223,6 +252,12 @@ LEAN4_RUN="$LEAN4"
 SKILLS_RUN="$CLIENT_SKILLS"
 [ "$SKILLS_RUN" = auto ] && { [ "$CLIENT_ONLY" = 0 ] && [ "$NAME" = braind ] && [ "$REAL_USER_SESSION" = 1 ] && SKILLS_RUN=1 || SKILLS_RUN=0; }
 LEAN_BEAM_BIN="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean-beam-mcp"
+AGY_CONFIG_DIR_EFF="${AGY_CONFIG_DIR:-$HOME/.gemini/config}"
+AGY_SKILLS_DIR_EFF="${AGY_SKILLS_DIR:-$AGY_CONFIG_DIR_EFF/skills}"
+CODEX_HOME_EFF="${CODEX_HOME:-$HOME/.codex}"
+MUSE_CONFIG_DIR_EFF="${XDG_CONFIG_HOME:-$HOME/.config}/muse"
+MUSE_SETTINGS_EFF="$MUSE_CONFIG_DIR_EFF/settings.json"
+MUSE_SKILLS_DIR_EFF="$MUSE_CONFIG_DIR_EFF/skills"
 
 # The AGENTS/reviewer serialized section: flock the ~/.agents directory
 # descriptor itself (read-only, so acquiring it never truncates a file
@@ -282,7 +317,7 @@ for s in servers:
         print("unknown"); raise SystemExit
 
 def read_muse_settings_env(server_name, key):
-    cfg = os.path.join(os.environ.get("HOME", ""), ".config", "muse", "settings.json")
+    cfg = os.environ.get("MUSE_SETTINGS_EFF") or os.path.join(os.environ.get("HOME", ""), ".config", "muse", "settings.json")
     if not os.path.exists(cfg):
         return ("missing", None)
     try:
@@ -368,8 +403,8 @@ register_muse() {  # register_muse <name> <env-or-empty> <command> [args...]
 harness_config_path() {
   case "$1" in
     claude) printf '%s\n' "$HOME/.claude.json" ;;
-    codex) printf '%s\n' "$HOME/.codex/config.toml" ;;
-    agy) printf '%s\n' "$HOME/.gemini/config/mcp_config.json" ;;
+    codex) printf '%s\n' "$CODEX_HOME_EFF/config.toml" ;;
+    agy) printf '%s\n' "$AGY_CONFIG_DIR_EFF/mcp_config.json" ;;
     *) return 1 ;;
   esac
 }
@@ -487,30 +522,35 @@ register_harness() { # <harness> <name> <brains|lean4> <cmd> <home-or-empty> [ar
 
 CLIENT_DIGESTS="$HOME/.local/share/braind/client-digests.json"
 client_file_pairs() {
-  # Emits tab-separated "<src>\t<dst>" pairs for managed client files.
+  # Emits tab-separated "<src>\t<dst>\t<stop_root>" lines for managed client files.
   local src_agent="$REPO_ROOT/clients/claude-code/agents/braind-agent.md"
-  [ -f "$src_agent" ] && printf '%s\t%s\n' "$src_agent" "$HOME/.claude/agents/braind-agent.md"
+  [ -f "$src_agent" ] && printf '%s\t%s\t%s\n' "$src_agent" "$HOME/.claude/agents/braind-agent.md" "$HOME"
   if [ -d "$REPO_ROOT/clients/agy/skills" ]; then
-    local d s f rel
+    local d s f rel agy_stop="$HOME"
+    case "$AGY_SKILLS_DIR_EFF" in "$HOME"/*) ;; *) agy_stop="$AGY_SKILLS_DIR_EFF" ;; esac
     for d in "$REPO_ROOT/clients/agy/skills"/*/; do
       [ -f "$d/SKILL.md" ] || continue
       s="$(basename "$d")"
       while IFS= read -r f; do
         rel="${f#"$d"}"
-        printf '%s\t%s\n' "$f" "$HOME/.gemini/config/skills/$s/$rel"
+        printf '%s\t%s\t%s\n' "$f" "$AGY_SKILLS_DIR_EFF/$s/$rel" "$agy_stop"
       done < <(find "$d" -type f | sort)
     done
   fi
   if [ -d "$REPO_ROOT/clients/muse/skills" ] && command -v muse >/dev/null 2>&1; then
-    local d s f rel
+    local d s f rel muse_stop="$HOME"
+    case "$MUSE_SKILLS_DIR_EFF" in "$HOME"/*) ;; *) muse_stop="$MUSE_SKILLS_DIR_EFF" ;; esac
     for d in "$REPO_ROOT/clients/muse/skills"/*/; do
       [ -f "$d/SKILL.md" ] || continue
       s="$(basename "$d")"
       while IFS= read -r f; do
         rel="${f#"$d"}"
-        printf '%s\t%s\n' "$f" "$HOME/.config/muse/skills/$s/$rel"
+        printf '%s\t%s\t%s\n' "$f" "$MUSE_SKILLS_DIR_EFF/$s/$rel" "$muse_stop"
       done < <(find "$d" -type f | sort)
     done
+  fi
+  if [ "$LEAN4_WILL_INSTALL" = 1 ] && [ -f "$REPO_ROOT/clients/lean4/SKILL.md" ]; then
+    printf '%s\t%s\t%s\n' "$REPO_ROOT/clients/lean4/SKILL.md" "$HOME/.local/share/braind/lean4/skill/SKILL.md" "$HOME"
   fi
 }
 
@@ -522,11 +562,10 @@ check_client_file_conflicts() { # <replace:0|1> <backup:0|1> -> nonzero on confl
   fi
   client_file_pairs | python3 -c '
 import hashlib, json, os, shutil, sys
-digests_path, replace_s, backup_s, repo_root, check_codex_s = sys.argv[1:6]
+digests_path, replace_s, backup_s, repo_root, check_codex_s, codex_home = sys.argv[1:7]
 replace = replace_s == "1"
 do_backup = backup_s == "1"
 check_codex = check_codex_s == "1"
-home_root = os.path.realpath(os.environ.get("HOME", ""))
 def sha(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -560,8 +599,8 @@ for raw in sys.stdin:
     raw = raw.rstrip("\n")
     if not raw:
         continue
-    src, dst = raw.split("\t", 1)
-    anc = ancestor_problem(dst, home_root)
+    src, dst, stop_root = raw.split("\t", 2)
+    anc = ancestor_problem(dst, stop_root)
     if anc:
         conflicts.append(anc)
         continue
@@ -587,7 +626,6 @@ for raw in sys.stdin:
         if not os.path.lexists(bak):
             shutil.copy2(dst, bak)
 if check_codex:
-    codex_home = os.environ.get("CODEX_HOME") or os.path.join(os.environ.get("HOME", ""), ".codex")
     codex_manifest = {}
     manifest_path = os.path.join(codex_home, ".braind-codex-manifest.json")
     if os.path.isfile(manifest_path):
@@ -642,7 +680,7 @@ if conflicts:
     if len(conflicts) > 10:
         print(f"  ... and {len(conflicts) - 10} more", file=sys.stderr)
     raise SystemExit(1)
-' "$CLIENT_DIGESTS" "$replace_flag" "$backup_flag" "$REPO_ROOT" "$check_codex"
+' "$CLIENT_DIGESTS" "$replace_flag" "$backup_flag" "$REPO_ROOT" "$check_codex" "$CODEX_HOME_EFF"
 }
 
 record_client_digests() {
@@ -667,7 +705,7 @@ for raw in sys.stdin:
     raw = raw.rstrip("\n")
     if not raw:
         continue
-    _src, dst = raw.split("\t", 1)
+    _src, dst, _stop = raw.split("\t", 2)
     if os.path.isfile(dst) and not os.path.islink(dst):
         digests[dst] = sha(dst)
 parent = os.path.dirname(digests_path)
@@ -701,9 +739,18 @@ detect_mcp_harnesses() { # prints comma-separated subset of claude,codex,agy
   for h in claude codex agy; do
     case ",$list," in (*",$h,"*) continue ;; esac
     case "$h" in
-      claude) [ -f "$HOME/.claude.json" ] && list="${list:+$list,}claude" ;;
-      codex) [ -f "$HOME/.codex/config.toml" ] && list="${list:+$list,}codex" ;;
-      agy) [ -f "$HOME/.gemini/config/mcp_config.json" ] && list="${list:+$list,}agy" ;;
+      claude)
+        if [ -f "$HOME/.claude.json" ] || { [ "$REAL_USER_SESSION" = 1 ] && command -v claude >/dev/null 2>&1; }; then
+          list="${list:+$list,}claude"
+        fi ;;
+      codex)
+        if [ -f "$CODEX_HOME_EFF/config.toml" ] || { [ "$REAL_USER_SESSION" = 1 ] && command -v codex >/dev/null 2>&1; }; then
+          list="${list:+$list,}codex"
+        fi ;;
+      agy)
+        if [ -f "$AGY_CONFIG_DIR_EFF/mcp_config.json" ] || { [ "$REAL_USER_SESSION" = 1 ] && command -v agy >/dev/null 2>&1; }; then
+          list="${list:+$list,}agy"
+        fi ;;
     esac
   done
   printf '%s\n' "$list"
@@ -790,7 +837,7 @@ fi
 if [ "$MCP_REGISTER" = 1 ] && [ "$DRY" = 0 ] && command -v muse >/dev/null && [ "$REPLACE" = 0 ]; then
   # Anything but a proven absent/same stops the run here: `different` is
   # a known conflict, `unknown` (query or parse failure) might hide one.
-  case "$(muse_state "$MUSE_BRAINS_NAME" BRAIND_HOME "$HOME_DIR" "${MUSE_BRAINS_CMD[@]}")" in
+  case "$(MUSE_SETTINGS_EFF="$MUSE_SETTINGS_EFF" muse_state "$MUSE_BRAINS_NAME" BRAIND_HOME "$HOME_DIR" "${MUSE_BRAINS_CMD[@]}")" in
     absent|same) ;;
     different) die "muse: an MCP server named $MUSE_BRAINS_NAME already exists with a different command or BRAIND_HOME. Rerun with --replace to replace it." ;;
     *) die "muse: cannot determine whether an MCP server named $MUSE_BRAINS_NAME is already registered (the muse query failed or its output did not parse); nothing has been changed yet. Fix the muse CLI, or rerun with --replace to replace any such entry." ;;
@@ -1017,14 +1064,16 @@ fi
 
 if [ "$SEED_RUN" = 1 ]; then
   # Evidence paths are recorded relative to where the import runs: the repo.
-  (cd "$REPO_ROOT" && run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import seeds/braind \
-    --brain skills/braind --create \
+  # Pin to HTTP so an inherited BRAIND_GRPC_URL or [grpc] remote never redirects
+  # installer-owned local seeding to another daemon.
+  (cd "$REPO_ROOT" && run env -u BRAIND_GRPC_URL BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import seeds/braind \
+    --transport http --brain skills/braind --create \
     --description "how to use braind: the procedures behind the ten skills")
-  (cd "$REPO_ROOT" && run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import seeds/review \
-    --brain skills/review --create \
+  (cd "$REPO_ROOT" && run env -u BRAIND_GRPC_URL BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import seeds/review \
+    --transport http --brain skills/review --create \
     --description "how to request and handle independent reviews by other models (codex, claude, gemini, muse)")
-  (cd "$REPO_ROOT" && run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import personas \
-    --brain personas --create \
+  (cd "$REPO_ROOT" && run env -u BRAIND_GRPC_URL BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import personas \
+    --transport http --brain personas --create \
     --description "agent roles: mandate, constraints and focus for each persona")
 fi
 
@@ -1063,7 +1112,7 @@ fi
 REGISTERED_HARNESSES=""
 if [ "$MCP_REGISTER" = 1 ]; then
   if command -v muse >/dev/null; then
-    register_muse "$MUSE_BRAINS_NAME" "BRAIND_HOME=$HOME_DIR" "${MUSE_BRAINS_CMD[@]}"
+    MUSE_SETTINGS_EFF="$MUSE_SETTINGS_EFF" register_muse "$MUSE_BRAINS_NAME" "BRAIND_HOME=$HOME_DIR" "${MUSE_BRAINS_CMD[@]}"
     if [ "$LEAN4_WILL_REGISTER" = 1 ] && { [ -x "$LEAN_BEAM_BIN" ] || [ "$DRY" = 1 ]; }; then
       register_muse lean4 "" "$LEAN_BEAM_BIN"
     fi
@@ -1099,7 +1148,11 @@ if [ "$SKILLS_RUN" = 1 ]; then
     check_client_file_conflicts 1 1 || exit 1
   fi
   if [ -x "$REPO_ROOT/clients/agy/install.sh" ]; then
-    if [ "$DRY" = 1 ]; then "$REPO_ROOT/clients/agy/install.sh" --dry-run; else "$REPO_ROOT/clients/agy/install.sh"; fi
+    if [ "$DRY" = 1 ]; then
+      AGY_CONFIG_DIR="$AGY_CONFIG_DIR_EFF" AGY_SKILLS_DIR="$AGY_SKILLS_DIR_EFF" "$REPO_ROOT/clients/agy/install.sh" --dry-run
+    else
+      AGY_CONFIG_DIR="$AGY_CONFIG_DIR_EFF" AGY_SKILLS_DIR="$AGY_SKILLS_DIR_EFF" "$REPO_ROOT/clients/agy/install.sh"
+    fi
   fi
   if command -v codex >/dev/null; then
     if [ "$DRY" = 1 ] || curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then

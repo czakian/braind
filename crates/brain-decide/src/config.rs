@@ -126,8 +126,31 @@ impl DecisionRegistry {
 
         if !providers.contains_key("gemini") {
             let default_profile = ProviderProfileConfig::default();
+            let endpoint = default_profile
+                .endpoint
+                .clone()
+                .unwrap_or_else(|| DEFAULT_GEMINI_DECISIONS_ENDPOINT.into());
+            let (api_key_file, api_key_env) = resolve_gemini_sources(
+                &endpoint,
+                &default_profile.api_key_file,
+                &default_profile.api_key_env,
+                default_home,
+            );
+            let scope = quota_scope_key(
+                default_profile.kind,
+                &endpoint,
+                &api_key_file,
+                &api_key_env,
+            );
+            // If an explicit profile already registered this default Gemini quota scope
+            // (e.g. `default = "careful"` with restrictive limits), inherit its limits for
+            // the implicit fallback `"gemini"` profile instead of falsely conflicting.
+            let mut effective_profile = default_profile;
+            if let Some(existing) = shared_guards.get(&scope) {
+                effective_profile.budget = existing.limits();
+            }
             let provider =
-                build_provider("gemini", &default_profile, default_home, &mut shared_guards)?;
+                build_provider("gemini", &effective_profile, default_home, &mut shared_guards)?;
             providers.insert("gemini".into(), provider);
         }
 

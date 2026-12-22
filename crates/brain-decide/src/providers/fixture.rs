@@ -138,10 +138,12 @@ fn validate_recorded_answers(
                         max_p = p;
                     }
                 }
-                if (sum - 1.0).abs() > 0.02 {
+                if (sum - 1.0).abs() > 1e-4 {
                     return Err(DecideError::ProviderWire {
                         provider: provider.into(),
-                        detail: format!("recorded fixture {qid:?}: choice probabilities sum to {sum}"),
+                        detail: format!(
+                            "recorded fixture {qid:?}: choice probabilities must be normalized (sum={sum})"
+                        ),
                     });
                 }
                 if probabilities[selected] + 1e-3 < max_p {
@@ -159,8 +161,8 @@ fn validate_recorded_answers(
                     normalized_score,
                     top_level,
                     probabilities,
+                    legend,
                     confidence,
-                    ..
                 },
             ) => {
                 let want: BTreeSet<String> = (0..levels.len()).map(|i| i.to_string()).collect();
@@ -169,6 +171,17 @@ fn validate_recorded_answers(
                     return Err(DecideError::ProviderWire {
                         provider: provider.into(),
                         detail: format!("recorded fixture {qid:?}: rubric probability keys mismatch"),
+                    });
+                }
+                let want_legend: BTreeMap<String, String> = levels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, desc)| (i.to_string(), desc.clone()))
+                    .collect();
+                if legend != &want_legend {
+                    return Err(DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!("recorded fixture {qid:?}: rubric legend does not match request levels"),
                     });
                 }
                 let mut sum = 0.0f64;
@@ -186,10 +199,12 @@ fn validate_recorded_answers(
                         best_idx = i;
                     }
                 }
-                if (sum - 1.0).abs() > 0.02 {
+                if (sum - 1.0).abs() > 1e-4 {
                     return Err(DecideError::ProviderWire {
                         provider: provider.into(),
-                        detail: format!("recorded fixture {qid:?}: rubric probabilities sum to {sum}"),
+                        detail: format!(
+                            "recorded fixture {qid:?}: rubric probabilities must be normalized (sum={sum})"
+                        ),
                     });
                 }
                 if *top_level >= levels.len() || probabilities[&top_level.to_string()] + 1e-3 < best_p {
@@ -200,8 +215,26 @@ fn validate_recorded_answers(
                         ),
                     });
                 }
-                let max_idx = (levels.len().saturating_sub(1)).max(1) as f64;
-                if !expected_score.is_finite() || (*expected_score - exp).abs() > 0.02 {
+                let max_idx_f = (levels.len().saturating_sub(1)) as f64;
+                if !expected_score.is_finite() || *expected_score < 0.0 || *expected_score > max_idx_f
+                {
+                    return Err(DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!(
+                            "recorded fixture {qid:?}: expected_score={expected_score} outside [0, {max_idx_f}]"
+                        ),
+                    });
+                }
+                if !normalized_score.is_finite() || !(0.0..=1.0).contains(normalized_score) {
+                    return Err(DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!(
+                            "recorded fixture {qid:?}: normalized_score={normalized_score} outside [0, 1]"
+                        ),
+                    });
+                }
+                let max_idx = max_idx_f.max(1.0);
+                if (*expected_score - exp).abs() > 1e-3 {
                     return Err(DecideError::ProviderWire {
                         provider: provider.into(),
                         detail: format!(
@@ -209,9 +242,7 @@ fn validate_recorded_answers(
                         ),
                     });
                 }
-                if !normalized_score.is_finite()
-                    || (*normalized_score - (expected_score / max_idx)).abs() > 0.02
-                {
+                if (*normalized_score - (expected_score / max_idx)).abs() > 1e-3 {
                     return Err(DecideError::ProviderWire {
                         provider: provider.into(),
                         detail: format!(

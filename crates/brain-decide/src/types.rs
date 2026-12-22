@@ -357,7 +357,10 @@ fn is_rfc6838_token(s: &str) -> bool {
 }
 
 fn validate_media_uri(idx: usize, kind: &str, uri: &str) -> Result<()> {
-    if uri.is_empty() || uri != uri.trim() || uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if uri.is_empty()
+        || uri != uri.trim()
+        || uri.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return Err(DecideError::InvalidRequest(format!(
             "blocks[{idx}] ({kind}): uri must not be empty or contain whitespace/control chars"
         )));
@@ -367,73 +370,42 @@ fn validate_media_uri(idx: usize, kind: &str, uri: &str) -> Result<()> {
             "blocks[{idx}] ({kind}): uri must use https://, http://, or gs://"
         )));
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    match scheme {
+    if rest.is_empty() || rest.starts_with(['/', '?', '#']) {
+        return Err(DecideError::InvalidRequest(format!(
+            "blocks[{idx}] ({kind}): {scheme}:// uri requires a non-empty authority"
+        )));
+    }
+    let parsed = reqwest::Url::parse(uri).map_err(|e| {
+        DecideError::InvalidRequest(format!("blocks[{idx}] ({kind}): invalid uri: {e}"))
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(DecideError::InvalidRequest(format!(
+            "blocks[{idx}] ({kind}): uri must not embed userinfo credentials"
+        )));
+    }
+    match parsed.scheme() {
         "http" | "https" => {
-            if authority.is_empty() {
+            if parsed.host_str().is_none_or(str::is_empty) {
                 return Err(DecideError::InvalidRequest(format!(
-                    "blocks[{idx}] ({kind}): {scheme}:// uri requires a non-empty host"
+                    "blocks[{idx}] ({kind}): {}:// uri requires a non-empty host",
+                    parsed.scheme()
                 )));
-            }
-            let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
-                let Some((ip6, tail)) = after_open.split_once(']') else {
-                    return Err(DecideError::InvalidRequest(format!(
-                        "blocks[{idx}] ({kind}): malformed IPv6 authority in uri"
-                    )));
-                };
-                if ip6.is_empty() {
-                    return Err(DecideError::InvalidRequest(format!(
-                        "blocks[{idx}] ({kind}): empty IPv6 host in uri"
-                    )));
-                }
-                if tail.is_empty() {
-                    (ip6, None)
-                } else if let Some(p) = tail.strip_prefix(':') {
-                    (ip6, Some(p))
-                } else {
-                    return Err(DecideError::InvalidRequest(format!(
-                        "blocks[{idx}] ({kind}): invalid authority suffix in uri"
-                    )));
-                }
-            } else if let Some((h, p)) = authority.rsplit_once(':') {
-                (h, Some(p))
-            } else {
-                (authority, None)
-            };
-            if host.is_empty() {
-                return Err(DecideError::InvalidRequest(format!(
-                    "blocks[{idx}] ({kind}): uri host must not be empty"
-                )));
-            }
-            if let Some(port) = port_opt {
-                if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
-                    return Err(DecideError::InvalidRequest(format!(
-                        "blocks[{idx}] ({kind}): invalid port {port:?} in uri"
-                    )));
-                }
-                let parsed: u16 = port.parse().map_err(|_| {
-                    DecideError::InvalidRequest(format!(
-                        "blocks[{idx}] ({kind}): port {port:?} out of range 1..=65535"
-                    ))
-                })?;
-                if parsed == 0 {
-                    return Err(DecideError::InvalidRequest(format!(
-                        "blocks[{idx}] ({kind}): port 0 is invalid"
-                    )));
-                }
             }
         }
         "gs" => {
-            let path = rest.strip_prefix(authority).unwrap_or("");
-            if authority.is_empty() || path.trim_start_matches('/').is_empty() {
+            if parsed.host_str().is_none_or(str::is_empty)
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+                || parsed.path().trim_matches('/').is_empty()
+            {
                 return Err(DecideError::InvalidRequest(format!(
-                    "blocks[{idx}] ({kind}): gs:// uri requires bucket and object path"
+                    "blocks[{idx}] ({kind}): gs:// uri requires bucket and object path with no query/fragment"
                 )));
             }
         }
-        _ => {
+        other => {
             return Err(DecideError::InvalidRequest(format!(
-                "blocks[{idx}] ({kind}): unsupported uri scheme {scheme:?} (expected https, http, or gs)"
+                "blocks[{idx}] ({kind}): unsupported uri scheme {other:?} (expected https, http, or gs)"
             )));
         }
     }

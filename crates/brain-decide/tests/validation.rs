@@ -235,6 +235,46 @@ fn input_block_validation_rejects_every_malformed_kind() {
             },
         ),
         (
+            "image invalid bracketed host",
+            InputBlock::Image {
+                label: None,
+                mime_type: "image/png".into(),
+                source: MediaSource::Uri {
+                    uri: "https://[::1]:bad/a.png".into(),
+                },
+            },
+        ),
+        (
+            "image extra colon authority",
+            InputBlock::Image {
+                label: None,
+                mime_type: "image/png".into(),
+                source: MediaSource::Uri {
+                    uri: "https://host:1:2/a.png".into(),
+                },
+            },
+        ),
+        (
+            "image gs query only",
+            InputBlock::Image {
+                label: None,
+                mime_type: "image/png".into(),
+                source: MediaSource::Uri {
+                    uri: "gs://bucket?query".into(),
+                },
+            },
+        ),
+        (
+            "image gs fragment only",
+            InputBlock::Image {
+                label: None,
+                mime_type: "image/png".into(),
+                source: MediaSource::Uri {
+                    uri: "gs://bucket#frag".into(),
+                },
+            },
+        ),
+        (
             "image untrimmed mime",
             InputBlock::Image {
                 label: None,

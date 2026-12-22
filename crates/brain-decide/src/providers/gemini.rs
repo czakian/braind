@@ -236,7 +236,7 @@ struct WireEnvelope {
     #[serde(default)]
     answers: Option<Value>,
     #[serde(default)]
-    prompt_feedback: Option<WirePromptFeedback>,
+    prompt_feedback: Option<Value>,
     #[serde(default)]
     usage: Option<Value>,
 }
@@ -459,41 +459,85 @@ impl DecisionProvider for GeminiDecisionsProvider {
                 ),
             })?;
 
-        // Reconcile provider-reported usage independently BEFORE decoding typed
-        // answers so malformed answer fields never drop billed usage.
-        let parsed_usage: Option<WireUsage> = envelope
-            .usage
-            .as_ref()
-            .and_then(|v| serde_json::from_value(v.clone()).ok());
-        let reported_input = parsed_usage.as_ref().and_then(|u| {
-            u.total_input_tokens
-                .or(u.total_tokens)
-                .or(u.initial_input_tokens)
-        });
-        let reported_output = parsed_usage.as_ref().and_then(|u| u.total_output_tokens);
-        if reported_input.is_some() || reported_output.is_some() {
-            let actual = reported_input
-                .unwrap_or(0)
-                .saturating_add(reported_output.unwrap_or(0));
-            reservation.commit_actual(actual);
-        }
-        let input_tokens = reported_input.unwrap_or(est_tokens);
-        let output_tokens = reported_output.unwrap_or(0);
+        // Reconcile provider-reported usage independently BEFORE decoding
+        // prompt_feedback or typed answers. Distinguish absent usage (None)
+        // from present malformed usage (extract valid counts, then error!).
+        let mut malformed_usage_err: Option<DecideError> = None;
+        let (input_tokens, output_tokens) = match &envelope.usage {
+            None => (est_tokens, 0),
+            Some(Value::Null) => (est_tokens, 0),
+            Some(usage_val) => match serde_json::from_value::<WireUsage>(usage_val.clone()) {
+                Ok(u) => {
+                    let rep_in = u
+                        .total_input_tokens
+                        .or(u.total_tokens)
+                        .or(u.initial_input_tokens);
+                    let rep_out = u.total_output_tokens;
+                    if rep_in.is_some() || rep_out.is_some() {
+                        reservation.commit_actual(
+                            rep_in.unwrap_or(0).saturating_add(rep_out.unwrap_or(0)),
+                        );
+                    }
+                    (rep_in.unwrap_or(est_tokens), rep_out.unwrap_or(0))
+                }
+                Err(e) => {
+                    if let Some(obj) = usage_val.as_object() {
+                        let partial_in = obj
+                            .get("total_input_tokens")
+                            .or_else(|| obj.get("total_tokens"))
+                            .or_else(|| obj.get("initial_input_tokens"))
+                            .and_then(Value::as_u64);
+                        let partial_out = obj.get("total_output_tokens").and_then(Value::as_u64);
+                        if partial_in.is_some() || partial_out.is_some() {
+                            reservation.commit_actual(
+                                partial_in
+                                    .unwrap_or(0)
+                                    .saturating_add(partial_out.unwrap_or(0)),
+                            );
+                        }
+                    }
+                    malformed_usage_err = Some(DecideError::ProviderWire {
+                        provider: self.cfg.profile_name.clone(),
+                        detail: format!(
+                            "malformed usage payload: {}",
+                            sanitize_error_text(&e.to_string(), Some(&api_key))
+                        ),
+                    });
+                    (est_tokens, 0)
+                }
+            },
+        };
 
-        if let Some(fb) = &envelope.prompt_feedback {
-            if let Some(reason) = &fb.block_reason {
-                let safe_reason = sanitize_error_text(reason, Some(&api_key));
-                let msg = sanitize_error_text(
-                    fb.block_reason_message
-                        .as_deref()
-                        .unwrap_or("blocked by provider content filter"),
-                    Some(&api_key),
-                );
-                return Err(DecideError::Blocked {
-                    provider: self.cfg.profile_name.clone(),
-                    reason: format!("{safe_reason}: {msg}"),
-                });
+        if let Some(fb_val) = &envelope.prompt_feedback {
+            if !fb_val.is_null() {
+                let fb: WirePromptFeedback =
+                    serde_json::from_value(fb_val.clone()).map_err(|e| {
+                        DecideError::ProviderWire {
+                            provider: self.cfg.profile_name.clone(),
+                            detail: format!(
+                                "malformed prompt_feedback: {}",
+                                sanitize_error_text(&e.to_string(), Some(&api_key))
+                            ),
+                        }
+                    })?;
+                if let Some(reason) = &fb.block_reason {
+                    let safe_reason = sanitize_error_text(reason, Some(&api_key));
+                    let msg = sanitize_error_text(
+                        fb.block_reason_message
+                            .as_deref()
+                            .unwrap_or("blocked by provider content filter"),
+                        Some(&api_key),
+                    );
+                    return Err(DecideError::Blocked {
+                        provider: self.cfg.profile_name.clone(),
+                        reason: format!("{safe_reason}: {msg}"),
+                    });
+                }
             }
+        }
+
+        if let Some(err) = malformed_usage_err {
+            return Err(err);
         }
 
         let answers_val = envelope.answers.ok_or_else(|| DecideError::ProviderWire {

@@ -411,20 +411,36 @@ impl DecisionProvider for OpenAiCompatProvider {
                 ),
             })?;
 
-        // Reconcile reported usage independently BEFORE decoding typed choices
-        // so malformed choice fields never drop billed tokens.
-        let parsed_usage: Option<ChatUsage> = envelope
-            .usage
-            .as_ref()
-            .and_then(|v| serde_json::from_value(v.clone()).ok());
-        let reported_usage = parsed_usage
-            .as_ref()
-            .map(|u| (u.prompt_tokens, u.completion_tokens));
-        if let Some((prompt_t, comp_t)) = reported_usage {
-            reservation.commit_actual(prompt_t.saturating_add(comp_t));
-        }
-        let (input_tokens, output_tokens) =
-            reported_usage.unwrap_or((est_tokens.saturating_sub(max_out), 0));
+        // Reconcile reported usage independently BEFORE decoding typed choices.
+        // Distinguish absent usage from malformed usage (charge valid sibling
+        // counts conservatively, then surface a sanitized ProviderWire error).
+        let (input_tokens, output_tokens) = match &envelope.usage {
+            None | Some(Value::Null) => (est_tokens.saturating_sub(max_out), 0),
+            Some(usage_val) => match serde_json::from_value::<ChatUsage>(usage_val.clone()) {
+                Ok(u) => {
+                    reservation.commit_actual(u.prompt_tokens.saturating_add(u.completion_tokens));
+                    (u.prompt_tokens, u.completion_tokens)
+                }
+                Err(e) => {
+                    if let Some(obj) = usage_val.as_object() {
+                        let p_tok = obj.get("prompt_tokens").and_then(Value::as_u64);
+                        let c_tok = obj.get("completion_tokens").and_then(Value::as_u64);
+                        if p_tok.is_some() || c_tok.is_some() {
+                            reservation.commit_actual(
+                                p_tok.unwrap_or(0).saturating_add(c_tok.unwrap_or(0)),
+                            );
+                        }
+                    }
+                    return Err(DecideError::ProviderWire {
+                        provider: self.cfg.profile_name.clone(),
+                        detail: format!(
+                            "malformed usage payload: {}",
+                            sanitize_error_text(&e.to_string(), api_key.as_deref())
+                        ),
+                    });
+                }
+            },
+        };
 
         let choices_val = envelope.choices.ok_or_else(|| DecideError::ProviderWire {
             provider: self.cfg.profile_name.clone(),

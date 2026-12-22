@@ -278,6 +278,63 @@ fn eval_cases_offline_validation_and_budget_fit() {
     validate_pdf(&generate_verdict_pdf("VERDICT: REJECTED"), "VERDICT: REJECTED");
 }
 
+#[test]
+fn committed_live_goldens_match_probe_suite_and_replay_strictly() {
+    let suite = build_probe_suite();
+    let all = suite.all_requests();
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../brain-evals/fixtures/decide/live_goldens.json");
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    let goldens: BTreeMap<String, BTreeMap<String, DecisionAnswer>> =
+        serde_json::from_str(&raw).expect("parse live_goldens.json");
+
+    let expected_digests: BTreeSet<String> = all.iter().map(|(_, r)| r.request_digest()).collect();
+    let actual_digests: BTreeSet<String> = goldens.keys().cloned().collect();
+    assert_eq!(
+        actual_digests, expected_digests,
+        "live_goldens.json digest set drifted from build_probe_suite()"
+    );
+
+    let fp = brain_decide::FixtureProvider::new("fixture");
+    for (label, req) in &all {
+        let answers = goldens[&req.request_digest()].clone();
+        fp.record_for_request(req, answers.clone())
+            .unwrap_or_else(|e| panic!("{label} golden failed strict validation: {e}"));
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (label, req) in &all {
+        let expected = &goldens[&req.request_digest()];
+        let replayed = rt
+            .block_on(brain_decide::DecisionProvider::decide(&fp, req))
+            .unwrap_or_else(|e| panic!("{label} golden replay failed: {e}"));
+        assert_eq!(&replayed.answers, expected, "{label} replay mismatch");
+    }
+}
+
+#[test]
+fn budget_guard_blocks_follow_up_after_upward_reconciliation_at_17999() {
+    // Preflight estimates alone cannot guarantee upstream billing ceilings; this
+    // verifies that upward reconciliation against reported actuals blocks the
+    // next dispatch once the inclusive 17,999-token ceiling would be exceeded.
+    let guard = BudgetGuard::new(BudgetLimits {
+        max_rpm: 30,
+        max_tpm: 25_000,
+        max_rpd: 20,
+        max_total_tokens: 17_999,
+    });
+    let r1 = guard.reserve(10_000).unwrap();
+    r1.commit_actual(17_500);
+    assert_eq!(guard.snapshot().total_tokens_used, 17_500);
+    assert!(matches!(
+        guard.reserve(500),
+        Err(brain_decide::DecideError::BudgetExceeded(_))
+    ));
+}
+
 #[tokio::test]
 #[ignore = "live HTTP calibration against gemini-decision-2 using ~/.braind/gemini_api_key"]
 async fn live_gemini_decision_2_calibration() {
@@ -286,7 +343,7 @@ async fn live_gemini_decision_2_calibration() {
         max_rpm: 30,
         max_tpm: 25_000,
         max_rpd: 20,
-        max_total_tokens: 20_000,
+        max_total_tokens: 17_999,
     };
     let budget = Arc::new(BudgetGuard::new(limits));
     let provider = GeminiDecisionsProvider::with_shared_budget(
@@ -324,6 +381,10 @@ async fn live_gemini_decision_2_calibration() {
             resp.usage.output_tokens
         );
         total_input_tokens += resp.usage.input_tokens;
+        assert!(
+            total_input_tokens < 18_000,
+            "cumulative actual input tokens {total_input_tokens} reached cap 18,000 after {label}"
+        );
         total_output_tokens += resp.usage.output_tokens;
         total_latency_ms += resp.usage.latency_ms;
         println!(
@@ -334,11 +395,6 @@ async fn live_gemini_decision_2_calibration() {
         responses.insert(label.clone(), resp);
     }
 
-    assert!(
-        total_input_tokens < 18_000,
-        "cumulative actual input tokens {total_input_tokens} reached cap 18,000"
-    );
-
     let snap = budget.snapshot();
     println!(
         "\nTOTALS: requests=14 input_tokens={total_input_tokens} output_tokens={total_output_tokens} latency_ms={total_latency_ms} est_cost_usd=${:.6} budget_reserved_or_actual={}/{}",
@@ -347,15 +403,13 @@ async fn live_gemini_decision_2_calibration() {
         snap.limits.max_total_tokens,
     );
 
-    // Always write frozen goldens before directional assertions so paid/live measurements are preserved.
+    // Stage output separately first; promote to tracked live_goldens.json ONLY
+    // after all directional assertions pass.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let out_path = manifest_dir.join("../brain-evals/fixtures/decide/live_goldens.json");
-    if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent).expect("create fixtures/decide dir");
-    }
+    let staging_path = std::env::temp_dir().join("braind-live-goldens-staging.json");
     let json_text = serde_json::to_string_pretty(&goldens).expect("serialize live_goldens.json");
-    std::fs::write(&out_path, format!("{json_text}\n")).expect("write live_goldens.json");
-    println!("Wrote {} frozen entries to {}", goldens.len(), out_path.display());
+    std::fs::write(&staging_path, format!("{json_text}\n")).expect("write staging goldens");
 
     // Report A/B comparison.
     let xml_resp = &responses[&format!("{}:xml", suite.ab_pair.id)];
@@ -524,7 +578,14 @@ async fn live_gemini_decision_2_calibration() {
 
     assert!(
         failures.is_empty(),
-        "counterfactual calibration assertions failed:\n{}",
+        "counterfactual calibration assertions failed (staging retained at {}):\n{}",
+        staging_path.display(),
         failures.join("\n")
     );
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).expect("create fixtures/decide dir");
+    }
+    std::fs::write(&out_path, format!("{json_text}\n")).expect("promote live_goldens.json");
+    let _ = std::fs::remove_file(&staging_path);
+    println!("Promoted {} frozen entries to {}", goldens.len(), out_path.display());
 }

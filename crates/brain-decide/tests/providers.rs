@@ -683,6 +683,60 @@ async fn fixture_provider_replays_exact_recording_and_rejects_contradictions() {
         },
     );
     assert!(fp.record_for_request(&r1, bad_choice).is_err());
+
+    // Negative expected_score/normalized_score MUST be rejected even within 0.02 of 0.0!
+    let mut neg_score = recorded.clone();
+    let mut np = BTreeMap::new();
+    np.insert("0".into(), 1.0);
+    np.insert("1".into(), 0.0);
+    np.insert("2".into(), 0.0);
+    let mut leg = BTreeMap::new();
+    leg.insert("0".into(), "Low ROI".into());
+    leg.insert("1".into(), "Moderate ROI".into());
+    leg.insert("2".into(), "High ROI".into());
+    neg_score.insert(
+        "roi".into(),
+        DecisionAnswer::Rubric {
+            expected_score: -0.01,
+            normalized_score: -0.01,
+            top_level: 0,
+            probabilities: np.clone(),
+            legend: leg.clone(),
+            confidence: 1.0,
+        },
+    );
+    assert!(fp.record_for_request(&r1, neg_score).is_err());
+
+    // Contradictory legend MUST be rejected!
+    let mut bad_leg = recorded;
+    leg.insert("0".into(), "Wrong label".into());
+    bad_leg.insert(
+        "roi".into(),
+        DecisionAnswer::Rubric {
+            expected_score: 0.0,
+            normalized_score: 0.0,
+            top_level: 0,
+            probabilities: np,
+            legend: leg,
+            confidence: 1.0,
+        },
+    );
+    assert!(fp.record_for_request(&r1, bad_leg).is_err());
+}
+
+#[tokio::test]
+async fn config_registry_allows_single_explicit_restrictive_gemini_profile() {
+    let toml_src = r#"
+default = "careful"
+[providers.careful]
+kind = "gemini_decisions"
+budget = { max_rpm = 1, max_tpm = 40000, max_rpd = 5000, max_total_tokens = 250000 }
+"#;
+    let cfg: DecideConfig = toml::from_str(toml_src).unwrap();
+    let reg = DecisionRegistry::from_config(&cfg, None).unwrap();
+    assert_eq!(reg.default_profile(), "careful");
+    assert!(reg.get(Some("careful")).is_ok());
+    assert!(reg.get(Some("gemini")).is_ok());
 }
 
 #[tokio::test]
@@ -854,7 +908,7 @@ async fn gemini_normalizes_rounded_probs_reconciles_malformed_answer_and_redacts
     let addr_b = spawn_router(app_br).await;
     let p_b = GeminiDecisionsProvider::new(GeminiDecisionsConfig {
         endpoint: format!("http://{addr_b}/v1beta/decisions"),
-        api_key_file: Some(key_path),
+        api_key_file: Some(key_path.clone()),
         api_key_env: None,
         ..GeminiDecisionsConfig::default()
     })
@@ -863,4 +917,107 @@ async fn gemini_normalizes_rounded_probs_reconciles_malformed_answer_and_redacts
     assert!(matches!(err_b, DecideError::Blocked { .. }), "{err_b}");
     assert!(!err_b.to_string().contains("SUPER_SECRET_BLOCK"));
     assert!(!format!("{err_b:?}").contains("SUPER_SECRET_BLOCK"));
+
+    // 4. Complete valid distribution with sentinel unknown choice reaches membership check & redacts.
+    let app_unk = Router::new().route(
+        "/v1beta/decisions",
+        post(|| async {
+            Json(json!({
+                "answers": {
+                    "is_pure": { "type": "noul", "noul": 0.9, "confidence": 0.9 },
+                    "route": {
+                        "type": "choice",
+                        "choice": "unknown_SUPER_SECRET_BLOCK",
+                        "probabilities": { "aeneas_lean4": 0.9, "tests_only": 0.1 },
+                        "confidence": 0.9
+                    },
+                    "roi": { "type": "score", "score": 2.0, "probabilities": { "0": 0.0, "1": 0.0, "2": 1.0 }, "legend": {}, "confidence": 1.0 }
+                }
+            }))
+        }),
+    );
+    let addr_u = spawn_router(app_unk).await;
+    let p_u = GeminiDecisionsProvider::new(GeminiDecisionsConfig {
+        endpoint: format!("http://{addr_u}/v1beta/decisions"),
+        api_key_file: Some(key_path.clone()),
+        api_key_env: None,
+        ..GeminiDecisionsConfig::default()
+    })
+    .unwrap();
+    let err_u = p_u.decide(&sample_request()).await.unwrap_err();
+    assert!(
+        matches!(err_u, DecideError::ProviderWire { ref detail, .. } if detail.contains("not in requested options")),
+        "{err_u}"
+    );
+    assert!(!err_u.to_string().contains("SUPER_SECRET_BLOCK"));
+    assert!(!format!("{err_u:?}").contains("SUPER_SECRET_BLOCK"));
+
+    // 5. Malformed sibling usage field & malformed prompt_feedback MUST reconcile valid usage counts and error.
+    let app_mu = Router::new().route(
+        "/v1beta/decisions",
+        post(|| async {
+            Json(json!({
+                "answers": {
+                    "is_pure": { "type": "noul", "noul": 0.9, "confidence": 0.9 },
+                    "route": { "type": "choice", "choice": "aeneas_lean4", "probabilities": { "aeneas_lean4": 0.9, "tests_only": 0.1 }, "confidence": 0.9 },
+                    "roi": { "type": "score", "score": 2.0, "probabilities": { "0": 0.0, "1": 0.0, "2": 1.0 }, "legend": {}, "confidence": 1.0 }
+                },
+                "usage": { "total_input_tokens": 9999, "total_output_tokens": "bad" }
+            }))
+        }),
+    );
+    let addr_mu = spawn_router(app_mu).await;
+    let p_mu = GeminiDecisionsProvider::new(GeminiDecisionsConfig {
+        endpoint: format!("http://{addr_mu}/v1beta/decisions"),
+        api_key_file: Some(key_path.clone()),
+        api_key_env: None,
+        ..GeminiDecisionsConfig::default()
+    })
+    .unwrap();
+    let err_mu = p_mu.decide(&sample_request()).await.unwrap_err();
+    assert!(matches!(err_mu, DecideError::ProviderWire { .. }), "{err_mu}");
+    assert_eq!(p_mu.budget_guard().snapshot().total_tokens_used, 9999);
+
+    let app_mf = Router::new().route(
+        "/v1beta/decisions",
+        post(|| async {
+            Json(json!({
+                "prompt_feedback": { "block_reason": 12345 },
+                "usage": { "total_input_tokens": 9999, "total_output_tokens": 0 }
+            }))
+        }),
+    );
+    let addr_mf = spawn_router(app_mf).await;
+    let p_mf = GeminiDecisionsProvider::new(GeminiDecisionsConfig {
+        endpoint: format!("http://{addr_mf}/v1beta/decisions"),
+        api_key_file: Some(key_path),
+        api_key_env: None,
+        ..GeminiDecisionsConfig::default()
+    })
+    .unwrap();
+    let err_mf = p_mf.decide(&sample_request()).await.unwrap_err();
+    assert!(matches!(err_mf, DecideError::ProviderWire { .. }), "{err_mf}");
+    assert_eq!(p_mf.budget_guard().snapshot().total_tokens_used, 9999);
+
+    // 6. OpenAI malformed sibling usage field charges valid prompt_tokens and errors.
+    let app_omu = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Json(json!({
+                "choices": [{
+                    "message": { "content": "{}" }
+                }],
+                "usage": { "prompt_tokens": 9500, "completion_tokens": "bad" }
+            }))
+        }),
+    );
+    let addr_omu = spawn_router(app_omu).await;
+    let p_omu = OpenAiCompatProvider::new(OpenAiCompatConfig {
+        base_url: format!("http://{addr_omu}/v1"),
+        ..OpenAiCompatConfig::default()
+    })
+    .unwrap();
+    let err_omu = p_omu.decide(&sample_request()).await.unwrap_err();
+    assert!(matches!(err_omu, DecideError::ProviderWire { .. }), "{err_omu}");
+    assert_eq!(p_omu.budget_guard().snapshot().total_tokens_used, 9500);
 }

@@ -1,5 +1,8 @@
-//! Deterministic calibration and counterfactual probe suite exercising every
-//! [`InputBlock`] variant and every [`DecisionQuestion`] output type.
+//! Deterministic calibration and compound/minimal mutation probe suite exercising
+//! every [`InputBlock`] variant and every [`DecisionQuestion`] output type.
+//! Note: `cf2_diff` and `cf3_spec` isolate minimal single-change diffs, whereas
+//! `cf1_code`, `cf4_record_cmd`, `cf5_table`, and `cf6_multimodal` are compound
+//! mutations (and do not establish independent per-modality isolation or ECE).
 //!
 //! Includes dependency-free pure-Rust generators for minimal valid RGB PNG
 //! images and 1-page PDF documents so multimodal probes require zero external

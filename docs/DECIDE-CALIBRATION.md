@@ -75,10 +75,19 @@ Identical multi-block engineering context (`Prose` + `Code` + `Spec`) and
 differs by only `+0.0025` (`0.7840` vs `0.7815`), and `StructuredXml` saves
 `87` input tokens (`-16.5%` relative to `CanonicalJson`).
 
-## Counterfactual Mutation Pairs (6/6 Pairs, 15/15 Assertions Passed)
+## Counterfactual & Compound Mutation Pairs (6/6 Pairs, 15/15 Assertions Passed)
 
 Thresholds: Boolean/Choice flip margin `>= 0.30`; Rubric shift `>= 0.50` in
 the expected direction.
+
+> **Isolation & calibration scope:** `cf2_diff` and `cf3_spec` isolate minimal
+> single-change diffs (`cf3_spec` flips only `Spec.quantifier`), whereas
+> `cf1_code` (source + traits), `cf4_record_cmd` (`exit_code` + `summary` +
+> `output_excerpt`), `cf5_table` (`p99_ms` + `err_pct`), and `cf6_multimodal`
+> (correlated PNG color + PDF verdict in one request) are **compound**
+> mutations. Independent per-modality isolation and statistical probability
+> calibration (e.g. Brier score / ECE across labeled benchmarks) were not
+> evaluated in this probe run.
 
 | Pair | `InputBlock` Kinds | Question (Type) | Baseline | Mutated | Delta | Pass |
 | --- | --- | --- | --- | --- | ---: | :---: |
@@ -98,24 +107,28 @@ the expected direction.
 | `cf6_multimodal` | `Image` + `Document` | `pdf_approved` (`Boolean`) | `0.9968` (`true`, c=`0.997`) | `0.0034` (`false`, c=`0.997`) | `+0.9934` | Yes |
 | `cf6_multimodal` | `Image` + `Document` | `pdf_verdict` (`Choice`, 2 opts) | `approved` (p=`0.9954`, c=`0.995`) | `rejected` (p=`0.9968`, c=`0.997`) | `d_base=+0.9922`, `d_mut=+0.9922` | Yes |
 
-### Calibration Observations
+### Observed Results & Hypotheses
 
 1. **All 9 `InputBlock` variants** (`Prose`, `Code`, `Diff`, `Spec`, `Record`,
    `CommandOutput`, `Table`, `Image`, `Document`) and **all 3 output types**
-   (`Boolean`, `Choice`, `Rubric`) produced sharp, properly calibrated
-   distributions with `output_tokens == 0`.
+   (`Boolean`, `Choice`, `Rubric`) returned schema-valid classifications and
+   directional shifts with `output_tokens == 0`. Statistical probability
+   calibration (ECE/Brier) was not evaluated.
 2. **Quantifier sensitivity (`cf3_spec`):** Flipping only `Spec.quantifier`
    from `Choice` to `Envelope` flipped `spec_holds` by `+0.9686` (`0.9777` ->
    `0.0091`) and `failure_mode` from `choice_ok` to `envelope_violation`
    (`d_base=+0.6415`, `d_mut=+0.6454`).
-3. **Loop-bound caution (`cf1_code`):** The branch-free `admit` function in
-   `ab_format:xml` scored `is_extractable = 0.8893`, whereas `work`'s
-   `while i < n` loop in `cf1_code:pure` scored `is_pure_extractable = 0.5609`
-   (still `true`, with `+0.5566` flip delta vs `async_io`'s `0.0043`). That
-   reflects reasonable uncertainty on Aeneas loop handling compared to straight-line
-   integer arithmetic; `route` still selected `aeneas_lean4` at `p = 0.7872`
-   and `isolability` scored `2.8354 / 3.0`.
-4. **Multimodal grounding (`cf6_multimodal`):** Pure-Rust 16×16 RGB PNGs and
-   1-page Helvetica PDFs with neutral labels (`status_swatch`, `verdict_page`)
-   flipped both image color and PDF verdict questions by `> 0.985` without any
-   label leakage.
+3. **Loop-bound observation (`cf1_code`, hypothesis):** The branch-free `admit`
+   function in `ab_format:xml` scored `is_extractable = 0.8893`, whereas
+   `work`'s `while i < n` loop in `cf1_code:pure` scored
+   `is_pure_extractable = 0.5609` (still `true`, delta `+0.5566` vs `async_io`'s
+   `0.0043`). A plausible hypothesis is greater model uncertainty on Aeneas
+   loop translation compared to straight-line integer arithmetic; this was not
+   tested as an isolated single-field change. `route` still selected
+   `aeneas_lean4` at `p = 0.7872` and `isolability` scored `2.8354 / 3.0`.
+4. **Multimodal compound shift (`cf6_multimodal`):** Pure-Rust 16×16 RGB PNGs
+   and 1-page Helvetica PDFs with neutral labels (`status_swatch`,
+   `verdict_page`) flipped both image color and PDF verdict questions by
+   `> 0.985` when switched together (`green+approved` vs `red+rejected`). Crossed
+   combinations (`green+rejected`, `red+approved`) remain for future isolated
+   probes.

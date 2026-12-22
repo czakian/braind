@@ -1,0 +1,67 @@
+schema = "brain-verify/manifest@1"
+name = "braind-kernels"
+toolchain_file = "verification/lean-toolchain"
+work_subdir = "verification"
+proof_index_helper = true
+
+copy_sources = [
+  "crates/brain-decide/src/budget_kernel.rs",
+  "crates/brain-embed/src/maxsim.rs",
+  "crates/brain-search/src/think/page.rs",
+  "crates/brain-store/src/bus/advance.rs",
+  "crates/brain-verify/src/freshness_kernel.rs",
+  "crates/brain-verify/src/triage_kernel.rs",
+  "verification/kernels.rs",
+  "verification/Controls.lean",
+  "verification/Partitions.lean",
+  "verification/MaxSim.lean",
+  "verification/DecideVerify.lean",
+  "verification/Audit.lean",
+]
+
+[rust_extract]
+entry = "kernels.rs"
+edition = "2021"
+
+[[lean_modules]]
+name = "Kernels"
+emit_olean = true
+
+[[lean_modules]]
+name = "Controls"
+emit_olean = true
+
+[[lean_modules]]
+name = "Partitions"
+emit_olean = true
+
+[[lean_modules]]
+name = "MaxSim"
+emit_olean = true
+
+[[lean_modules]]
+name = "DecideVerify"
+emit_olean = true
+
+[audit]
+module = "Audit"
+expected_index = "verification/index.json"
+allowed_axioms = ["propext", "Classical.choice", "Quot.sound"]
+
+[[negatives]]
+name = "budget-off-by-one-tpm-boundary"
+file = "crates/brain-decide/src/budget_kernel.rs"
+find = "if tpm_used > tpm_cap || req_tokens > tpm_cap - tpm_used {"
+replace = "if tpm_used > tpm_cap || req_tokens >= tpm_cap - tpm_used {"
+
+[[negatives]]
+name = "triage-off-by-one-roi-downgrade"
+file = "crates/brain-verify/src/triage_kernel.rs"
+find = "if roi_bp < min_formal_roi_bp {"
+replace = "if roi_bp <= min_formal_roi_bp {"
+
+[[negatives]]
+name = "freshness-inverted-inputs-guard"
+file = "crates/brain-verify/src/freshness_kernel.rs"
+find = "if all_inputs_match {"
+replace = "if !all_inputs_match {"

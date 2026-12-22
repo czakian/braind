@@ -49,4 +49,24 @@
    "statement":
    "ColBERT.blend 1 1 0 0 1 = ColBERT.blend 1 9 0 0 9 ∧ ColBERT.blend 1 5 4 0 1 < ColBERT.blend 1 5 4 0 9",
    "directSelectedDependencies": [],
+   "axioms": ["propext", "Classical.choice", "Quot.sound"]},
+  {"theorem": "Decide.budgetAdmit",
+   "statement":
+   "∀ (rpmUsed rpmCap tpmUsed tpmCap rpdUsed rpdCap totalUsed totalCap reqTokens : Aeneas.Std.U64),\n  Aeneas.Std.WP.spec\n    (kernels.budget.admit_budget rpmUsed rpmCap tpmUsed tpmCap rpdUsed rpdCap totalUsed totalCap reqTokens)\n    (Decide.budgetSpec ↑rpmUsed ↑rpmCap ↑tpmUsed ↑tpmCap ↑rpdUsed ↑rpdCap ↑totalUsed ↑totalCap ↑reqTokens)",
+   "directSelectedDependencies": [],
+   "axioms": ["propext", "Classical.choice", "Quot.sound"]},
+  {"theorem": "Verify.triageClassify",
+   "statement":
+   "∀ (missing : Bool) (routeConf minConf pTests pKani pLean pAeneas pBoth roi minRoi : Aeneas.Std.U16),\n  Aeneas.Std.WP.spec\n    (kernels.triage.classify_triage missing routeConf minConf pTests pKani pLean pAeneas pBoth roi minRoi) fun act =>\n    act = Verify.expectedTriage missing ↑routeConf ↑minConf ↑pTests ↑pKani ↑pLean ↑pAeneas ↑pBoth ↑roi ↑minRoi",
+   "directSelectedDependencies": [],
+   "axioms": ["propext", "Classical.choice", "Quot.sound"]},
+  {"theorem": "Verify.lowConfidenceFailsClosed",
+   "statement":
+   "∀ (missing : Bool) (routeConf minConf pTests pKani pLean pAeneas pBoth roi minRoi : Aeneas.Std.U16),\n  Aeneas.Std.WP.spec\n    (kernels.triage.classify_triage missing routeConf minConf pTests pKani pLean pAeneas pBoth roi minRoi) fun act =>\n    (missing = false ∧ ↑routeConf < ↑minConf → act = kernels.triage.TriageAction.EscalateLowConfidence) ∧\n      (missing = false ∧ ↑minConf ≤ ↑routeConf ∧ ↑roi < ↑minRoi →\n        act ≠ kernels.triage.TriageAction.PureLean4 ∧\n          act ≠ kernels.triage.TriageAction.AeneasLean4 ∧ act ≠ kernels.triage.TriageAction.AeneasPlusLean4)",
+   "directSelectedDependencies": ["Verify.triageClassify"],
+   "axioms": ["propext", "Classical.choice", "Quot.sound"]},
+  {"theorem": "Verify.freshnessAdmit",
+   "statement":
+   "∀ (inputs : Aeneas.Std.U32) (proved stdAxioms negOk obOk inOk : Bool),\n  Aeneas.Std.WP.spec (kernels.freshness.check_receipt_freshness inputs proved stdAxioms negOk obOk inOk)\n    (Verify.freshnessSpec (↑inputs) proved stdAxioms negOk obOk inOk)",
+   "directSelectedDependencies": [],
    "axioms": ["propext", "Classical.choice", "Quot.sound"]}]}

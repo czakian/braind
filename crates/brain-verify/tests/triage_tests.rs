@@ -28,22 +28,44 @@ fn sample_bundle() -> VerificationBundle {
     }
 }
 
-fn make_rubric_answer(normalized: f64) -> DecisionAnswer {
-    let expected = normalized * 3.0;
-    let top_level = expected.round().clamp(0.0, 3.0) as usize;
+fn make_rubric_answer(qid: &str, normalized: f64) -> DecisionAnswer {
+    let questions = brain_verify::verify_rubric_v1_questions();
+    let levels = match &questions[qid] {
+        DecisionQuestion::Rubric { levels, .. } => levels,
+        other => panic!("expected rubric for {qid}, got {other:?}"),
+    };
+    let expected = (normalized * 3.0).clamp(0.0, 3.0);
+    let lo = expected.floor() as usize;
+    let hi = (lo + 1).min(3);
+    let frac = if hi == lo { 0.0 } else { expected - (lo as f64) };
     let mut probs = BTreeMap::new();
     let mut legend = BTreeMap::new();
-    for i in 0..4 {
-        probs.insert(i.to_string(), if i == top_level { 1.0 } else { 0.0 });
-        legend.insert(i.to_string(), format!("level-{i}"));
+    let mut top_level = 0usize;
+    let mut best_p = -1.0f64;
+    for (i, desc) in levels.iter().enumerate() {
+        let p = if hi == lo {
+            if i == lo { 1.0 } else { 0.0 }
+        } else if i == lo {
+            1.0 - frac
+        } else if i == hi {
+            frac
+        } else {
+            0.0
+        };
+        if p > best_p {
+            best_p = p;
+            top_level = i;
+        }
+        probs.insert(i.to_string(), p);
+        legend.insert(i.to_string(), desc.clone());
     }
     DecisionAnswer::Rubric {
         expected_score: expected,
-        normalized_score: normalized,
+        normalized_score: expected / 3.0,
         top_level,
         probabilities: probs,
         legend,
-        confidence: 0.9,
+        confidence: best_p,
     }
 }
 
@@ -82,10 +104,19 @@ fn make_answers(
             confidence: route_conf,
         },
     );
-    answers.insert(Q_CORE_ISOLABILITY.to_string(), make_rubric_answer(0.9));
-    answers.insert(Q_BLAST_RADIUS.to_string(), make_rubric_answer(0.8));
-    answers.insert(Q_SPEC_CLARITY.to_string(), make_rubric_answer(0.85));
-    answers.insert(Q_FORMAL_ROI.to_string(), make_rubric_answer(roi));
+    answers.insert(
+        Q_CORE_ISOLABILITY.to_string(),
+        make_rubric_answer(Q_CORE_ISOLABILITY, 0.9),
+    );
+    answers.insert(
+        Q_BLAST_RADIUS.to_string(),
+        make_rubric_answer(Q_BLAST_RADIUS, 0.8),
+    );
+    answers.insert(
+        Q_SPEC_CLARITY.to_string(),
+        make_rubric_answer(Q_SPEC_CLARITY, 0.85),
+    );
+    answers.insert(Q_FORMAL_ROI.to_string(), make_rubric_answer(Q_FORMAL_ROI, roi));
     answers
 }
 
@@ -469,7 +500,7 @@ async fn triage_rejects_malformed_provider_answers() {
     assert!(matches!(err, VerifyError::ProviderWire(_)));
 
     // Missing route option probability
-    ans.insert(Q_FORMAL_ROI.to_string(), make_rubric_answer(0.8));
+    ans.insert(Q_FORMAL_ROI.to_string(), make_rubric_answer(Q_FORMAL_ROI, 0.8));
     if let Some(DecisionAnswer::Choice { probabilities, .. }) = ans.get_mut(Q_ROUTE) {
         probabilities.remove(ROUTE_PURE_LEAN4);
     }

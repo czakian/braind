@@ -3,7 +3,7 @@
 //! Kept free of external crate imports and derives so Charon and Aeneas can
 //! extract it directly into Lean 4.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TriageAction {
     EscalateMissingEvidence = 0,

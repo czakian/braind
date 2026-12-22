@@ -108,6 +108,7 @@ pub struct VerificationReceipt {
     pub obligation_digest: String,
     pub claims: Vec<ClaimRecord>,
     pub axioms_union: Vec<String>,
+    pub negatives_declared: usize,
     pub negatives_checked: usize,
     pub negatives_passed: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -520,6 +521,17 @@ fn copy_declared_inputs(
         }
         fs::copy(&src, &dest)?;
     }
+    // Always materialize the pinned toolchain file so elan resolves it inside
+    // scratch even when copy_sources omits toolchain_file.
+    let (tc_src, tc_norm) =
+        resolve_contained_file(repo_root, &manifest.toolchain_file, "toolchain_file")?;
+    let tc_dest = build_root.join(&tc_norm);
+    if !tc_dest.exists() {
+        if let Some(parent) = tc_dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&tc_src, &tc_dest)?;
+    }
     fs::create_dir_all(work_dir)?;
     if manifest.proof_index_helper == Some(true) {
         fs::write(work_dir.join("ProofIndex.lean"), PROOF_INDEX_LEAN)?;
@@ -744,6 +756,7 @@ pub fn replay_manifest(
         None
     };
 
+    let negatives_declared = manifest.negatives.len();
     let mut negatives_checked = 0usize;
     let mut negatives_passed = 0usize;
     if opts.run_negatives {
@@ -925,6 +938,7 @@ pub fn replay_manifest(
         obligation_digest,
         claims,
         axioms_union,
+        negatives_declared,
         negatives_checked,
         negatives_passed,
         comparator: comparator_report,
@@ -945,11 +959,15 @@ pub fn check_receipt_freshness_on_disk(
     let mut missing_files = Vec::new();
 
     let _ = validate_rel_path(Path::new(&receipt.manifest_path), "receipt.manifest_path")?;
+    let mut disk_manifest: Option<VerifyManifest> = None;
     let manifest_matches =
         match resolve_contained_manifest(Path::new(&receipt.manifest_path), repo_root) {
             Ok((abs, _)) => match fs::read(abs) {
                 Ok(bytes) => {
                     if sha256_hex(&bytes) == receipt.manifest_sha256 {
+                        if let Ok(text) = std::str::from_utf8(&bytes) {
+                            disk_manifest = VerifyManifest::parse_and_validate(text, repo_root).ok();
+                        }
                         true
                     } else {
                         drifted_files.push(receipt.manifest_path.clone());
@@ -998,20 +1016,34 @@ pub fn check_receipt_freshness_on_disk(
         receipt.comparator.as_ref(),
     );
     let expected_receipt_sha = compute_receipt_sha256(receipt);
+    let manifest_parsed_if_matched = !manifest_matches || disk_manifest.is_some();
     let obligation_matches = receipt.schema == PROOF_RECEIPT_SCHEMA
+        && manifest_parsed_if_matched
         && receipt.obligation_digest == expected_obligation
         && receipt.receipt_sha256 == expected_receipt_sha;
 
     let verdict_proved = receipt.verdict == "proved";
-    let standard_axioms_only = receipt
-        .axioms_union
-        .iter()
-        .all(|ax| STANDARD_AXIOMS.contains(&ax.as_str()))
+    let manifest_allowed: Option<BTreeSet<&str>> = disk_manifest
+        .as_ref()
+        .and_then(|m| m.audit.as_ref())
+        .map(|a| a.allowed_axioms.iter().map(String::as_str).collect());
+    let axiom_ok = |ax: &str| {
+        STANDARD_AXIOMS.contains(&ax)
+            && manifest_allowed
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(ax))
+    };
+    let standard_axioms_only = receipt.axioms_union.iter().all(|ax| axiom_ok(ax))
         && receipt
             .claims
             .iter()
-            .all(|c| c.axioms.iter().all(|ax| STANDARD_AXIOMS.contains(&ax.as_str())));
-    let negatives_passed = receipt.negatives_passed == receipt.negatives_checked;
+            .all(|c| c.axioms.iter().all(|ax| axiom_ok(ax)));
+    let negatives_match_disk = disk_manifest
+        .as_ref()
+        .is_none_or(|m| receipt.negatives_declared == m.negatives.len());
+    let negatives_passed = negatives_match_disk
+        && receipt.negatives_checked == receipt.negatives_declared
+        && receipt.negatives_passed == receipt.negatives_declared;
     let all_inputs_match = manifest_matches && drifted_files.is_empty() && missing_files.is_empty();
     let input_count = u32::try_from(receipt.source_shas.len()).unwrap_or(u32::MAX);
 

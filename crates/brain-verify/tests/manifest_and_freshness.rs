@@ -345,9 +345,26 @@ replace = "x.val < y.val"
         receipt.axioms_union,
         vec!["Classical.choice", "Quot.sound", "propext"]
     );
+    assert_eq!(receipt.negatives_declared, 2);
     assert_eq!(receipt.negatives_checked, 2);
     assert_eq!(receipt.negatives_passed, 2);
     assert_eq!(receipt.receipt_sha256.len(), 64);
+
+    // Skipping declared negatives must not yield a fresh receipt.
+    let skipped = replay_manifest(
+        &repo.path().join("verify.toml"),
+        repo.path(),
+        &ReplayOptions {
+            run_negatives: false,
+            ..ReplayOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(skipped.negatives_declared, 2);
+    assert_eq!(skipped.negatives_checked, 0);
+    assert_eq!(skipped.negatives_passed, 0);
+    let skipped_report = check_receipt_freshness_on_disk(&skipped, repo.path()).unwrap();
+    assert!(!skipped_report.fresh && !skipped_report.negatives_passed);
 
     // Fresh right after replay.
     let report = check_receipt_freshness_on_disk(&receipt, repo.path()).unwrap();
@@ -365,6 +382,12 @@ replace = "x.val < y.val"
 
     let mut bad = receipt.clone();
     bad.negatives_passed = 1;
+    assert!(!check_receipt_freshness_on_disk(&bad, repo.path()).unwrap().fresh);
+
+    let mut bad = receipt.clone();
+    bad.negatives_declared = 0;
+    bad.negatives_checked = 0;
+    bad.negatives_passed = 0;
     assert!(!check_receipt_freshness_on_disk(&bad, repo.path()).unwrap().fresh);
 
     let mut bad = receipt.clone();

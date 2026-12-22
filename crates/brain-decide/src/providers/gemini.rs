@@ -460,52 +460,55 @@ impl DecisionProvider for GeminiDecisionsProvider {
             })?;
 
         // Reconcile provider-reported usage independently BEFORE decoding
-        // prompt_feedback or typed answers. Distinguish absent usage (None)
-        // from present malformed usage (extract valid counts, then error!).
+        // prompt_feedback or typed answers. Distinguish absent usage (None/Null)
+        // from present malformed usage (require JSON object, extract each numeric
+        // field independently without double-counting total_tokens + output).
         let mut malformed_usage_err: Option<DecideError> = None;
         let (input_tokens, output_tokens) = match &envelope.usage {
-            None => (est_tokens, 0),
-            Some(Value::Null) => (est_tokens, 0),
-            Some(usage_val) => match serde_json::from_value::<WireUsage>(usage_val.clone()) {
-                Ok(u) => {
-                    let rep_in = u
-                        .total_input_tokens
-                        .or(u.total_tokens)
-                        .or(u.initial_input_tokens);
-                    let rep_out = u.total_output_tokens;
-                    if rep_in.is_some() || rep_out.is_some() {
-                        reservation.commit_actual(
-                            rep_in.unwrap_or(0).saturating_add(rep_out.unwrap_or(0)),
-                        );
+            None | Some(Value::Null) => (est_tokens, 0),
+            Some(usage_val) => {
+                if let Some(obj) = usage_val.as_object() {
+                    let parsed_ok = serde_json::from_value::<WireUsage>(usage_val.clone());
+                    let u_in = obj
+                        .get("total_input_tokens")
+                        .and_then(Value::as_u64)
+                        .or_else(|| obj.get("initial_input_tokens").and_then(Value::as_u64));
+                    let u_out = obj.get("total_output_tokens").and_then(Value::as_u64);
+                    let u_tot = obj.get("total_tokens").and_then(Value::as_u64);
+                    if u_in.is_some() || u_out.is_some() || u_tot.is_some() {
+                        let comp = u_in.unwrap_or(0).saturating_add(u_out.unwrap_or(0));
+                        let actual = comp.max(u_tot.unwrap_or(0));
+                        reservation.commit_actual(actual);
                     }
-                    (rep_in.unwrap_or(est_tokens), rep_out.unwrap_or(0))
-                }
-                Err(e) => {
-                    if let Some(obj) = usage_val.as_object() {
-                        let partial_in = obj
-                            .get("total_input_tokens")
-                            .or_else(|| obj.get("total_tokens"))
-                            .or_else(|| obj.get("initial_input_tokens"))
-                            .and_then(Value::as_u64);
-                        let partial_out = obj.get("total_output_tokens").and_then(Value::as_u64);
-                        if partial_in.is_some() || partial_out.is_some() {
-                            reservation.commit_actual(
-                                partial_in
-                                    .unwrap_or(0)
-                                    .saturating_add(partial_out.unwrap_or(0)),
-                            );
+                    match parsed_ok {
+                        Ok(u) => {
+                            let rep_out = u.total_output_tokens.unwrap_or(0);
+                            let rep_in = u
+                                .total_input_tokens
+                                .or(u.initial_input_tokens)
+                                .or_else(|| u.total_tokens.map(|t| t.saturating_sub(rep_out)))
+                                .unwrap_or(est_tokens);
+                            (rep_in, rep_out)
+                        }
+                        Err(e) => {
+                            malformed_usage_err = Some(DecideError::ProviderWire {
+                                provider: self.cfg.profile_name.clone(),
+                                detail: format!(
+                                    "malformed usage payload: {}",
+                                    sanitize_error_text(&e.to_string(), Some(&api_key))
+                                ),
+                            });
+                            (est_tokens, 0)
                         }
                     }
+                } else {
                     malformed_usage_err = Some(DecideError::ProviderWire {
                         provider: self.cfg.profile_name.clone(),
-                        detail: format!(
-                            "malformed usage payload: {}",
-                            sanitize_error_text(&e.to_string(), Some(&api_key))
-                        ),
+                        detail: "malformed usage payload: expected JSON object".into(),
                     });
                     (est_tokens, 0)
                 }
-            },
+            }
         };
 
         if let Some(fb_val) = &envelope.prompt_feedback {

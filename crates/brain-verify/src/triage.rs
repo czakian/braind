@@ -89,6 +89,20 @@ impl From<TriageActionWire> for TriageAction {
     }
 }
 
+impl std::fmt::Debug for TriageAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::EscalateMissingEvidence => "EscalateMissingEvidence",
+            Self::EscalateLowConfidence => "EscalateLowConfidence",
+            Self::TestsOnly => "TestsOnly",
+            Self::BoundedKani => "BoundedKani",
+            Self::PureLean4 => "PureLean4",
+            Self::AeneasLean4 => "AeneasLean4",
+            Self::AeneasPlusLean4 => "AeneasPlusLean4",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VerificationBundle {

@@ -17,6 +17,8 @@ use brain_decide::{
 };
 use serde_json::{json, Value};
 
+const CALIBRATION_MAX_TOTAL_TOKENS: u64 = 17_999;
+
 fn wire_question_bytes(req: &DecisionRequest) -> usize {
     let mut map = BTreeMap::new();
     for (qid, q) in &req.questions {
@@ -267,8 +269,8 @@ fn eval_cases_offline_validation_and_budget_fit() {
     assert_eq!(seen_qtypes.len(), 3, "expected all 3 DecisionQuestion types, got {seen_qtypes:?}");
     println!("TOTAL preflight estimated tokens = {total_est_tokens}");
     assert!(
-        total_est_tokens <= 20_000,
-        "preflight estimated tokens {total_est_tokens} exceed BudgetLimits.max_total_tokens (20_000)"
+        total_est_tokens <= CALIBRATION_MAX_TOTAL_TOKENS,
+        "preflight estimated tokens {total_est_tokens} exceed BudgetLimits.max_total_tokens ({CALIBRATION_MAX_TOTAL_TOKENS})"
     );
 
     // Direct smoke checks on media generators.
@@ -324,7 +326,7 @@ fn budget_guard_blocks_follow_up_after_upward_reconciliation_at_17999() {
         max_rpm: 30,
         max_tpm: 25_000,
         max_rpd: 20,
-        max_total_tokens: 17_999,
+        max_total_tokens: CALIBRATION_MAX_TOTAL_TOKENS,
     });
     let r1 = guard.reserve(10_000).unwrap();
     r1.commit_actual(17_500);
@@ -343,7 +345,7 @@ async fn live_gemini_decision_2_calibration() {
         max_rpm: 30,
         max_tpm: 25_000,
         max_rpd: 20,
-        max_total_tokens: 17_999,
+        max_total_tokens: CALIBRATION_MAX_TOTAL_TOKENS,
     };
     let budget = Arc::new(BudgetGuard::new(limits));
     let provider = GeminiDecisionsProvider::with_shared_budget(
@@ -403,13 +405,17 @@ async fn live_gemini_decision_2_calibration() {
         snap.limits.max_total_tokens,
     );
 
-    // Stage output separately first; promote to tracked live_goldens.json ONLY
-    // after all directional assertions pass.
+    // Stage to a unique tempfile in the destination directory; retain its unique
+    // path on assertion failure and atomically persist on success.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let out_path = manifest_dir.join("../brain-evals/fixtures/decide/live_goldens.json");
-    let staging_path = std::env::temp_dir().join("braind-live-goldens-staging.json");
+    let parent = out_path.parent().expect("fixtures/decide parent");
+    std::fs::create_dir_all(parent).expect("create fixtures/decide dir");
     let json_text = serde_json::to_string_pretty(&goldens).expect("serialize live_goldens.json");
-    std::fs::write(&staging_path, format!("{json_text}\n")).expect("write staging goldens");
+    let mut staging = tempfile::NamedTempFile::new_in(parent).expect("create unique staging file");
+    std::io::Write::write_all(&mut staging, format!("{json_text}\n").as_bytes())
+        .expect("write staging goldens");
+    staging.as_file().sync_all().expect("sync staging goldens");
 
     // Report A/B comparison.
     let xml_resp = &responses[&format!("{}:xml", suite.ab_pair.id)];
@@ -576,16 +582,14 @@ async fn live_gemini_decision_2_calibration() {
         }
     }
 
-    assert!(
-        failures.is_empty(),
-        "counterfactual calibration assertions failed (staging retained at {}):\n{}",
-        staging_path.display(),
-        failures.join("\n")
-    );
-    if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent).expect("create fixtures/decide dir");
+    if !failures.is_empty() {
+        let (_, retained_path) = staging.keep().expect("retain staging file");
+        panic!(
+            "counterfactual calibration assertions failed (staging retained at {}):\n{}",
+            retained_path.display(),
+            failures.join("\n")
+        );
     }
-    std::fs::write(&out_path, format!("{json_text}\n")).expect("promote live_goldens.json");
-    let _ = std::fs::remove_file(&staging_path);
+    staging.persist(&out_path).expect("atomically promote live_goldens.json");
     println!("Promoted {} frozen entries to {}", goldens.len(), out_path.display());
 }

@@ -1020,4 +1020,117 @@ async fn gemini_normalizes_rounded_probs_reconciles_malformed_answer_and_redacts
     let err_omu = p_omu.decide(&sample_request()).await.unwrap_err();
     assert!(matches!(err_omu, DecideError::ProviderWire { .. }), "{err_omu}");
     assert_eq!(p_omu.budget_guard().snapshot().total_tokens_used, 9500);
+
+    // 7. Invalid primary Gemini input count still falls back to aggregate total_tokens=9999;
+    //    aggregate-only total_tokens=500 with output=100 reports input=400/output=100 (no double count).
+    let app_gf = Router::new().route(
+        "/v1beta/decisions",
+        post(|| async {
+            Json(json!({
+                "answers": {
+                    "is_pure": { "type": "noul", "noul": 0.9, "confidence": 0.9 },
+                    "route": { "type": "choice", "choice": "aeneas_lean4", "probabilities": { "aeneas_lean4": 0.9, "tests_only": 0.1 }, "confidence": 0.9 },
+                    "roi": { "type": "score", "score": 2.0, "probabilities": { "0": 0.0, "1": 0.0, "2": 1.0 }, "legend": {}, "confidence": 1.0 }
+                },
+                "usage": { "total_input_tokens": "bad", "total_tokens": 9999, "total_output_tokens": 0 }
+            }))
+        }),
+    );
+    let addr_gf = spawn_router(app_gf).await;
+    let dir_u = tempfile::tempdir().unwrap();
+    let kp_u = write_secret_file(&dir_u, "k", "SECRET_U", 0o600);
+    let p_gf = GeminiDecisionsProvider::new(GeminiDecisionsConfig {
+        endpoint: format!("http://{addr_gf}/v1beta/decisions"),
+        api_key_file: Some(kp_u.clone()),
+        api_key_env: None,
+        ..GeminiDecisionsConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        p_gf.decide(&sample_request()).await.unwrap_err(),
+        DecideError::ProviderWire { .. }
+    ));
+    assert_eq!(p_gf.budget_guard().snapshot().total_tokens_used, 9999);
+
+    let app_agg = Router::new().route(
+        "/v1beta/decisions",
+        post(|| async {
+            Json(json!({
+                "answers": {
+                    "is_pure": { "type": "noul", "noul": 0.9, "confidence": 0.9 },
+                    "route": { "type": "choice", "choice": "aeneas_lean4", "probabilities": { "aeneas_lean4": 0.9, "tests_only": 0.1 }, "confidence": 0.9 },
+                    "roi": { "type": "score", "score": 2.0, "probabilities": { "0": 0.0, "1": 0.0, "2": 1.0 }, "legend": {}, "confidence": 1.0 }
+                },
+                "usage": { "total_tokens": 500, "total_output_tokens": 100 }
+            }))
+        }),
+    );
+    let addr_agg = spawn_router(app_agg).await;
+    let p_agg = GeminiDecisionsProvider::new(GeminiDecisionsConfig {
+        endpoint: format!("http://{addr_agg}/v1beta/decisions"),
+        api_key_file: Some(kp_u.clone()),
+        api_key_env: None,
+        ..GeminiDecisionsConfig::default()
+    })
+    .unwrap();
+    let r_agg = p_agg.decide(&sample_request()).await.unwrap();
+    assert_eq!(r_agg.usage.input_tokens, 400);
+    assert_eq!(r_agg.usage.output_tokens, 100);
+
+    // 8. Usage JSON arrays MUST be rejected on both Gemini and OpenAI.
+    let app_garr = Router::new().route(
+        "/v1beta/decisions",
+        post(|| async {
+            Json(json!({
+                "answers": {
+                    "is_pure": { "type": "noul", "noul": 0.9, "confidence": 0.9 },
+                    "route": { "type": "choice", "choice": "aeneas_lean4", "probabilities": { "aeneas_lean4": 0.9, "tests_only": 0.1 }, "confidence": 0.9 },
+                    "roi": { "type": "score", "score": 2.0, "probabilities": { "0": 0.0, "1": 0.0, "2": 1.0 }, "legend": {}, "confidence": 1.0 }
+                },
+                "usage": [9000, 500]
+            }))
+        }),
+    );
+    let addr_ga = spawn_router(app_garr).await;
+    let p_ga = GeminiDecisionsProvider::new(GeminiDecisionsConfig {
+        endpoint: format!("http://{addr_ga}/v1beta/decisions"),
+        api_key_file: Some(kp_u),
+        api_key_env: None,
+        ..GeminiDecisionsConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        p_ga.decide(&sample_request()).await.unwrap_err(),
+        DecideError::ProviderWire { ref detail, .. } if detail.contains("JSON object")
+    ));
+
+    let app_oarr = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Json(json!({
+                "choices": [{
+                    "message": {
+                        "content": serde_json::to_string(&json!({
+                            "answers": {
+                                "is_pure": { "probability": 0.9 },
+                                "route": { "probabilities": { "aeneas_lean4": 0.9, "tests_only": 0.1 } },
+                                "roi": { "probabilities": { "0": 0.0, "1": 0.2, "2": 0.8 } }
+                            }
+                        })).unwrap()
+                    }
+                }],
+                "usage": [9000, 500]
+            }))
+        }),
+    );
+    let addr_oa = spawn_router(app_oarr).await;
+    let p_oa = OpenAiCompatProvider::new(OpenAiCompatConfig {
+        base_url: format!("http://{addr_oa}/v1"),
+        ..OpenAiCompatConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        p_oa.decide(&sample_request()).await.unwrap_err(),
+        DecideError::ProviderWire { ref detail, .. } if detail.contains("JSON object")
+    ));
 }

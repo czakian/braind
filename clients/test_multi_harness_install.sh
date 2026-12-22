@@ -353,5 +353,43 @@ has "seed pins http: seeds/braind uses --transport http" "corpus import seeds/br
 has "seed pins http: seeds/review uses --transport http" "corpus import seeds/review --transport http" "$BSD"
 has "seed pins http: personas uses --transport http" "corpus import personas --transport http" "$BSD"
 
+# 15. Stale BRAIND_GRPC_URL in existing MCP registration env is rejected (direct, redacted Muse, non-Muse).
+for gkind in claude_grpc muse_grpc muse_redacted_grpc agy_lean4_null_args muse_lean4_null_args; do
+  HG="$SCRATCH/hg_$gkind"; SG="$SCRATCH/sg_$gkind"; LG="$SCRATCH/lg_$gkind.log"
+  make_home_with_harnesses "$HG" 1; make_stubs "$SG" "$LG"
+  BHG="$HG/.braind"; PG="$HG/prefix"; BEAMG="$HG/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean-beam-mcp"
+  MJSON='{"servers":[]}'
+  case "$gkind" in
+    claude_grpc)
+      echo "{\"mcpServers\":{\"brains\":{\"command\":\"$PG/bin/braind\",\"args\":[\"shim\",\"--harness\",\"claude\"],\"env\":{\"BRAIND_HOME\":\"$BHG\",\"BRAIND_GRPC_URL\":\"http://old.example:27247\"}}}}" >"$HG/.claude.json" ;;
+    muse_grpc)
+      MJSON="{\"servers\":[{\"name\":\"brains\",\"command\":\"$PG/bin/braind\",\"args\":[\"connect\"],\"env\":{\"BRAIND_HOME\":\"$BHG\",\"BRAIND_GRPC_URL\":\"http://old.example:27247\"}}]}" ;;
+    muse_redacted_grpc)
+      mkdir -p "$HG/.config/muse"
+      echo "{\"mcpServers\":{\"brains\":{\"env\":{\"BRAIND_HOME\":\"$BHG\",\"BRAIND_GRPC_URL\":\"http://old.example:27247\"}}}}" >"$HG/.config/muse/settings.json"
+      MJSON="{\"servers\":[{\"name\":\"brains\",\"command\":\"$PG/bin/braind\",\"args\":[\"connect\"],\"env\":{\"BRAIND_HOME\":\"[REDACTED]\"}}]}" ;;
+    agy_lean4_null_args)
+      echo "{\"mcpServers\":{\"lean4\":{\"command\":\"$BEAMG\",\"args\":null}}}" >"$HG/.gemini/config/mcp_config.json" ;;
+    muse_lean4_null_args)
+      MJSON="{\"servers\":[{\"name\":\"lean4\",\"command\":\"$BEAMG\",\"args\":null,\"env\":{}}]}" ;;
+  esac
+  rc="$(MUSE_LIST_JSON="$MJSON" PATH="$SG:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HG" \
+    "$INSTALL" --home "$BHG" --prefix "$PG" --port 28999 >"$HG.out" 2>&1; echo $?)"
+  check_ne "stale/null ($gkind): refused" "$rc" 0
+  [ ! -e "$HG/.agents/AGENTS.md" ] && ok "stale/null ($gkind): AGENTS untouched" || bad "stale/null ($gkind): AGENTS untouched"
+done
+
+# 16. Standalone-to-integrated Lean skill payload upgrade succeeds using .SKILL.md.braind-managed (no client-digests.json).
+HLU="$SCRATCH/hlu"; SLU="$SCRATCH/slu"; LLU="$SCRATCH/llu.log"
+make_home_with_harnesses "$HLU" 0; make_stubs "$SLU" "$LLU"
+mkdir -p "$HLU/.local/share/braind/lean4/skill"
+printf 'pristine-v1-lean4-skill\n' >"$HLU/.local/share/braind/lean4/skill/SKILL.md"
+printf 'pristine-v1-lean4-skill\n' >"$HLU/.local/share/braind/lean4/skill/.SKILL.md.braind-managed"
+rc="$(FAKE_SYSTEMD_HOME="$HLU" FAKE_DAEMON_UP=0 PATH="$SLU:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HLU" \
+  "$INSTALL" --home "$HLU/.braind" --prefix "$HLU/prefix" --port 28999 --no-start --no-seed >"$HLU.out" 2>&1; echo $?)"
+# cargo stub fails in clients/lean4 because dummy target isn't real lean4, OR preflight passes and reaches AGENTS.md!
+[ -e "$HLU/.agents/AGENTS.md" ] && ok "standalone lean4 payload upgrade: passes preflight" || bad "standalone lean4 payload upgrade: passes preflight"
+lacks "standalone lean4 payload upgrade: not flagged unmanaged" "unmanaged or locally edited" "$HLU.out"
+
 echo "pass=$PASS fail=$FAIL"
 [ "$FAIL" = 0 ]

@@ -335,24 +335,27 @@ def read_muse_settings_env(server_name, key):
     if not isinstance(ms[server_name], dict):
         return ("invalid", None)
     env = ms[server_name].get("env")
+    if isinstance(env, dict) and "BRAIND_GRPC_URL" in env:
+        return ("bad_grpc", None)
     if not isinstance(env, dict) or key not in env or not isinstance(env[key], str):
         return ("missing", None)
     return ("ok", env[key])
 
 for s in servers:
     if s.get("name") == name:
-        got_args = s.get("args")
-        if got_args is None:
+        if "args" in s:
+            got_args = s["args"]
+            if not isinstance(got_args, list) or not all(isinstance(x, str) for x in got_args):
+                print("different"); raise SystemExit
+        else:
             got_args = []
-        if not isinstance(got_args, list) or not all(isinstance(x, str) for x in got_args):
-            print("different"); raise SystemExit
         args_ok = got_args == args or (allow_alt_shim and got_args == ["shim", "--harness", "muse"])
         disabled = s.get("disabled") is True or s.get("enabled") is False
         has_url = s.get("url") is not None or s.get("serverUrl") is not None
         env = s.get("env")
         same = (not disabled) and (not has_url) and s.get("command") == command and args_ok
         if same and envkey:
-            if not isinstance(env, dict) or envkey not in env:
+            if not isinstance(env, dict) or envkey not in env or "BRAIND_GRPC_URL" in env:
                 same = False
             elif expected_home:
                 val = env.get(envkey)
@@ -445,11 +448,12 @@ if row.get("url") is not None or row.get("serverUrl") is not None:
     print("different"); raise SystemExit
 if row.get("command") != expected_cmd:
     print("different"); raise SystemExit
-args = row.get("args")
-if args is None:
+if "args" in row:
+    args = row["args"]
+    if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
+        print("different"); raise SystemExit
+else:
     args = []
-if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
-    print("different"); raise SystemExit
 if kind == "brains":
     if client_only == "1":
         ok_args = args == ["shim", "--harness", harness]
@@ -458,8 +462,13 @@ if kind == "brains":
     env = row.get("env")
     ok_env = (
         isinstance(env, dict)
+        and "BRAIND_GRPC_URL" not in env
         and isinstance(env.get("BRAIND_HOME"), str)
         and os.path.realpath(env["BRAIND_HOME"]) == os.path.realpath(expected_home)
+        and not any(
+            isinstance(row.get(k), list) and "BRAIND_GRPC_URL" in row[k]
+            for k in ("env_vars", "envVars")
+        )
     )
     print("same" if ok_args and ok_env else "different")
 elif kind == "lean4":
@@ -595,6 +604,8 @@ if os.path.isfile(digests_path) and not os.path.islink(digests_path):
     except Exception:
         pass
 conflicts = []
+lean_payload = os.path.join(os.environ.get("HOME", ""), ".local", "share", "braind", "lean4", "skill", "SKILL.md")
+lean_marker = os.path.join(os.path.dirname(lean_payload), ".SKILL.md.braind-managed")
 for raw in sys.stdin:
     raw = raw.rstrip("\n")
     if not raw:
@@ -604,6 +615,10 @@ for raw in sys.stdin:
     if anc:
         conflicts.append(anc)
         continue
+    is_lean_payload = dst == lean_payload
+    if is_lean_payload and os.path.lexists(lean_marker) and (os.path.islink(lean_marker) or not os.path.isfile(lean_marker)):
+        conflicts.append(f"{lean_marker} (invalid payload marker)")
+        continue
     if not os.path.lexists(dst):
         continue
     if os.path.isdir(dst) and not os.path.islink(dst):
@@ -612,11 +627,22 @@ for raw in sys.stdin:
     if os.path.islink(dst) or not os.path.isfile(dst):
         if not replace:
             conflicts.append(f"{dst} (non-regular file or symlink)")
-        elif do_backup and os.path.islink(dst):
+        elif do_backup and os.path.islink(dst) and not is_lean_payload:
             os.unlink(dst)
         continue
     cur_sha = sha(dst)
     src_sha = sha(src)
+    if is_lean_payload:
+        marker_ok = (
+            os.path.isfile(lean_marker)
+            and not os.path.islink(lean_marker)
+            and sha(lean_marker) == cur_sha
+        )
+        if cur_sha == src_sha or marker_ok:
+            continue
+        if not replace:
+            conflicts.append(f"{dst} (unmanaged or locally edited)")
+        continue
     if cur_sha == src_sha or digests.get(dst) == cur_sha:
         continue
     if not replace:

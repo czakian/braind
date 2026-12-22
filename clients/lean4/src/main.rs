@@ -329,6 +329,7 @@ mod tests {
         for row in [
             r#"{"command":"/beam","disabled":true}"#,
             r#"{"command":"/beam","args":["other"]}"#,
+            r#"{"command":"/beam","args":null}"#,
             r#"{"command":"/beam","env":{"X":"override"}}"#,
         ] {
             fs::write(&path, format!(r#"{{"mcpServers":{{"lean4":{row}}}}}"#))?;

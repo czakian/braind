@@ -7,6 +7,7 @@
 # any fixture path is touched.
 #   clients/agents/test_install.sh
 set -uo pipefail
+unset BRAIND_HOME CODEX_HOME AGY_CONFIG_DIR AGY_SKILLS_DIR XDG_CONFIG_HOME BRAIND_GRPC_URL
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL="$ROOT/install.sh"
@@ -422,7 +423,8 @@ mkrootstub() { # mkrootstub <name> <muse-body> -> $RSTUB, cargo log at $SCRATCH/
   RSTUB="$SCRATCH/rootstub-$1"; mkdir -p -- "$RSTUB" || exit 1
   { printf '#!/bin/sh\necho cargo >>"%s"\n' "$SCRATCH/$1.cargolog"; } >"$RSTUB/cargo"
   printf '#!/bin/sh\n%s\n' "$2" >"$RSTUB/muse"
-  chmod +x "$RSTUB/cargo" "$RSTUB/muse" || exit 1
+  for cli in claude codex agy; do printf '#!/bin/sh\nexit 0\n' >"$RSTUB/$cli"; done
+  chmod +x "$RSTUB/cargo" "$RSTUB/muse" "$RSTUB/claude" "$RSTUB/codex" "$RSTUB/agy" || exit 1
 }
 run_root() { # run_root <home> <stubdir> [args...]
   local home="$1" stub="$2"; shift 2
@@ -587,10 +589,11 @@ mk_checkout() { # mk_checkout <name> <tag> -> $CKOUT minimal root-installable co
 mk_root_cargo_stub() { # mk_root_cargo_stub <name> <checkout> <pause:0|1>
   RSTUB="$SCRATCH/rootstub-$1"; mkdir -p -- "$RSTUB" || exit 1
   printf '#!/bin/sh\n%s\n' 'echo "{\"servers\":[]}"' >"$RSTUB/muse" || exit 1
+  for cli in claude codex agy; do printf '#!/bin/sh\nexit 0\n' >"$RSTUB/$cli"; done
   { printf '#!/bin/sh\nmkdir -p "%s/target/release" || exit 1\nprintf "dummy-daemon\\n" >"%s/target/release/braind" || exit 1\nchmod +x "%s/target/release/braind" || exit 1\n' "$2" "$2" "$2"
     if [ "$3" = 1 ]; then printf ': >"%s/cargo-paused"\ni=0; while [ ! -e "%s/cargo-release" ] && [ "$i" -lt 400 ]; do i=$((i+1)); sleep 0.05; done\n' "$RSTUB" "$RSTUB"; fi
   } >"$RSTUB/cargo" || exit 1
-  chmod +x "$RSTUB/muse" "$RSTUB/cargo" || exit 1
+  chmod +x "$RSTUB/muse" "$RSTUB/cargo" "$RSTUB/claude" "$RSTUB/codex" "$RSTUB/agy" || exit 1
 }
 mkhome root-overlap; ROHOME="$NEWHOME"
 mk_checkout a A; CKA="$CKOUT"; mk_checkout b B; CKB="$CKOUT"

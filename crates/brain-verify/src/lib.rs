@@ -22,10 +22,11 @@ pub use manifest::{
     RustExtractSpec, VerifyManifest, MANIFEST_SCHEMA, PROOF_RECEIPT_SCHEMA, STANDARD_AXIOMS,
 };
 pub use triage::{
-    build_triage_request, triage, verify_rubric_v1_questions, SubjectKind, TriageActionWire,
-    TriageReceipt, TriageScores, VerificationBundle, DEFAULT_MIN_CONFIDENCE, DEFAULT_MIN_FORMAL_ROI,
-    Q_BLAST_RADIUS, Q_CORE_ISOLABILITY, Q_FORMAL_ROI, Q_MISSING_EVIDENCE, Q_ROUTE, Q_SPEC_CLARITY,
+    build_triage_request, triage, triage_many, verify_rubric_v1_questions, MultiTriageReceipt,
+    SubjectKind, TriageActionWire, TriagePairConsensusWire, TriageReceipt, TriageScores,
+    VerificationBundle, DEFAULT_MIN_CONFIDENCE, DEFAULT_MIN_FORMAL_ROI, Q_BLAST_RADIUS,
+    Q_CORE_ISOLABILITY, Q_FORMAL_ROI, Q_MISSING_EVIDENCE, Q_ROUTE, Q_SPEC_CLARITY,
     ROUTE_AENEAS_LEAN4, ROUTE_AENEAS_PLUS_LEAN4, ROUTE_BOUNDED_KANI, ROUTE_PURE_LEAN4,
-    ROUTE_TESTS_ONLY, TRIAGE_RECEIPT_SCHEMA, VERIFY_RUBRIC_V1,
+    ROUTE_TESTS_ONLY, TRIAGE_COMPARE_SCHEMA, TRIAGE_RECEIPT_SCHEMA, VERIFY_RUBRIC_V1,
 };
-pub use triage_kernel::{classify_triage, TriageAction};
+pub use triage_kernel::{adjudicate_triage_pair, classify_triage, TriageAction, TriagePairConsensus};

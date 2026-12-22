@@ -18,13 +18,18 @@ description: "Run calibrated closed-set boolean, choice, and rubric decisions ov
   `braind decide --request <file.json|-> [--profile <name>]`.
 - **Defaults:** keep `render_format` unset (`structured_xml`, `-16.5%` tokens
   vs `canonical_json`). Default profile is `gemini` (`gemini-decision-2`).
-- **Credentials / Local Model:** real decision calls require **either** an API
-  key (`~/.braind/gemini_api_key` `0600` or `GEMINI_API_KEY` for `gemini`)
-  **or** a configured local/self-hosted `openai_compat` decision model under
+  Pass `profile: "gemini"` or `profile: "openai"` (`gpt-6-luna` on
+  `/v1/decisions`) for a single model, or `profiles: ["gemini", "openai"]`
+  (`--profiles gemini,openai` on CLI) to evaluate the same inputs on both
+  models side-by-side (`preflight` runs across every model before any call).
+- **Credentials / Local Model:** live calls require **either** an API key
+  (`~/.braind/gemini_api_key` `0600` / `GEMINI_API_KEY` for `gemini`;
+  `~/.braind/openai_api_key` `0600` / `OPENAI_API_KEY` for `openai`) **or** a
+  configured local/self-hosted `openai_compat` decision model under
   `[decide.providers.<name>]` in `~/.braind/config.toml`. `profile: "fixture"`
-  produces deterministic offline test data only (not real inference); if
-  neither a key nor a local model is configured, stop and ask the user to
-  configure one.
+  produces deterministic offline test data only (not real inference); if a
+  requested model has no key or local endpoint configured, stop and ask the
+  user to configure one.
 - **Never:** paste API keys into requests or logs, bypass `BudgetGuard` caps,
   or retry `402`/`429` quota errors in a loop. Treat low confidence as
   uncertainty, not a forced verdict.

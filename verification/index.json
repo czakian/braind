@@ -55,6 +55,11 @@
    "∀ (rpmUsed rpmCap tpmUsed tpmCap rpdUsed rpdCap totalUsed totalCap reqTokens : Aeneas.Std.U64),\n  Aeneas.Std.WP.spec\n    (kernels.budget.admit_budget rpmUsed rpmCap tpmUsed tpmCap rpdUsed rpdCap totalUsed totalCap reqTokens)\n    (Decide.budgetSpec ↑rpmUsed ↑rpmCap ↑tpmUsed ↑tpmCap ↑rpdUsed ↑rpdCap ↑totalUsed ↑totalCap ↑reqTokens)",
    "directSelectedDependencies": [],
    "axioms": ["propext", "Classical.choice", "Quot.sound"]},
+  {"theorem": "Decide.booleanPairConsensus",
+   "statement":
+   "∀ (pA pB maxSpread : Aeneas.Std.U16),\n  Aeneas.Std.WP.spec (kernels.consensus.adjudicate_boolean_pair pA pB maxSpread)\n    (Decide.pairBoolSpec ↑pA ↑pB ↑maxSpread)",
+   "directSelectedDependencies": [],
+   "axioms": ["propext", "Classical.choice", "Quot.sound"]},
   {"theorem": "Verify.triageClassify",
    "statement":
    "∀ (missing : Bool) (routeConf minConf pTests pKani pLean pAeneas pBoth roi minRoi : Aeneas.Std.U16),\n  Aeneas.Std.WP.spec\n    (kernels.triage.classify_triage missing routeConf minConf pTests pKani pLean pAeneas pBoth roi minRoi) fun act =>\n    act = Verify.expectedTriage missing ↑routeConf ↑minConf ↑pTests ↑pKani ↑pLean ↑pAeneas ↑pBoth ↑roi ↑minRoi",
@@ -68,5 +73,10 @@
   {"theorem": "Verify.freshnessAdmit",
    "statement":
    "∀ (inputs : Aeneas.Std.U32) (proved stdAxioms negOk obOk inOk : Bool),\n  Aeneas.Std.WP.spec (kernels.freshness.check_receipt_freshness inputs proved stdAxioms negOk obOk inOk)\n    (Verify.freshnessSpec (↑inputs) proved stdAxioms negOk obOk inOk)",
+   "directSelectedDependencies": [],
+   "axioms": ["propext", "Classical.choice", "Quot.sound"]},
+  {"theorem": "Verify.triagePairFailClosed",
+   "statement":
+   "∀ (a b : kernels.triage.TriageAction),\n  Aeneas.Std.WP.spec (kernels.triage.adjudicate_triage_pair a b) fun res =>\n    (a = kernels.triage.TriageAction.EscalateMissingEvidence ∨ b = kernels.triage.TriageAction.EscalateMissingEvidence →\n        res = kernels.triage.TriagePairConsensus.Escalated kernels.triage.TriageAction.EscalateMissingEvidence) ∧\n      ((a ≠ kernels.triage.TriageAction.EscalateMissingEvidence ∧\n              b ≠ kernels.triage.TriageAction.EscalateMissingEvidence) ∧\n            (a = kernels.triage.TriageAction.EscalateLowConfidence ∨\n              b = kernels.triage.TriageAction.EscalateLowConfidence) →\n          res = kernels.triage.TriagePairConsensus.Escalated kernels.triage.TriageAction.EscalateLowConfidence) ∧\n        (a ≠ kernels.triage.TriageAction.EscalateMissingEvidence ∧\n            b ≠ kernels.triage.TriageAction.EscalateMissingEvidence ∧\n              a ≠ kernels.triage.TriageAction.EscalateLowConfidence ∧\n                b ≠ kernels.triage.TriageAction.EscalateLowConfidence →\n          (a = b → res = kernels.triage.TriagePairConsensus.Agreed a) ∧\n            (a ≠ b →\n              match res with\n              | kernels.triage.TriagePairConsensus.DisagreedConservative chosen =>\n                (chosen = a ∨ chosen = b) ∧ Verify.actionRank chosen = max (Verify.actionRank a) (Verify.actionRank b)\n              | x => False))",
    "directSelectedDependencies": [],
    "axioms": ["propext", "Classical.choice", "Quot.sound"]}]}

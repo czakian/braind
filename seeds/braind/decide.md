@@ -20,10 +20,11 @@ verification routing, prefer `verify {op: "triage"}`.
    (`rubric`), each with `confidence`.
 3. Keep `render_format` default (`structured_xml`, -16.5% input tokens vs
    `canonical_json` on M2 A/B, tied 3/3 accuracy).
-4. Pick `profile` from `[decide]` in `~/.braind/config.toml`. Real inference
-   needs an API key (`~/.braind/gemini_api_key` `0600` or `GEMINI_API_KEY` for
-   `gemini`) or a local `openai_compat` model endpoint; `fixture` is offline
-   test data only (ask the user to configure one if missing).
+4. Select `profile` (`gemini`, `openai`, local `openai_compat`, or offline
+   `fixture`) — or `profiles: ["gemini", "openai"]` to compare both models
+   side-by-side (all providers preflight before any call). Live calls need an
+   API key (`gemini_api_key`/`GEMINI_API_KEY`, `openai_api_key`/`OPENAI_API_KEY`,
+   `0600`) or local model; `fixture` is test data only.
 5. Stay inside `BudgetGuard` Free-Tier defaults (150 RPM, 40k TPM, 5k RPD,
    250k total tokens per scope). Unreconciled errors keep reservations; never
    blindly retry `402`/`429`.

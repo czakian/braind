@@ -288,6 +288,32 @@ impl DecisionProvider for OpenAiCompatProvider {
         }
     }
 
+    fn preflight(&self, request: &DecisionRequest) -> Result<()> {
+        request.validate()?;
+        let render_format = request.render_format.unwrap_or_default();
+        let parts = render_blocks(&request.blocks, render_format);
+        for part in &parts {
+            match part {
+                RenderedPart::Document { .. } => {
+                    return Err(DecideError::UnsupportedModality {
+                        provider: self.cfg.profile_name.clone(),
+                        modality: "document/pdf".into(),
+                    });
+                }
+                RenderedPart::Image { .. } if !self.cfg.supports_images => {
+                    return Err(DecideError::UnsupportedModality {
+                        provider: self.cfg.profile_name.clone(),
+                        modality: "image (enable supports_images = true on vision endpoints)"
+                            .into(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let _key = self.optional_api_key()?;
+        Ok(())
+    }
+
     async fn decide(&self, request: &DecisionRequest) -> Result<DecisionResponse> {
         request.validate()?;
         let render_format = request.render_format.unwrap_or_default();

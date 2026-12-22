@@ -1,19 +1,24 @@
 //! Pinned `VERIFY_RUBRIC_V1` closed-set triage battery and `DecisionProvider` driver.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use brain_decide::{
-    CalibrationKind, DecisionAnswer, DecisionProvider, DecisionQuestion, DecisionRequest,
-    DecisionUsage, InputBlock, ProseRole,
+    decide_many, validate_profile_list, CalibrationKind, DecisionAnswer, DecisionProvider,
+    DecisionQuestion, DecisionRequest, DecisionResponse, DecisionUsage, InputBlock, ProseRole,
+    QuestionComparison,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, VerifyError};
-use crate::triage_kernel::{classify_triage, TriageAction};
+use crate::triage_kernel::{
+    adjudicate_triage_pair, classify_triage, TriageAction, TriagePairConsensus,
+};
 
 pub const TRIAGE_RECEIPT_SCHEMA: &str = "brain-verify/triage-receipt@1";
+pub const TRIAGE_COMPARE_SCHEMA: &str = "brain-verify/triage-compare@1";
 pub const VERIFY_RUBRIC_V1: &str = "verify-rubric@1";
 pub const DEFAULT_MIN_CONFIDENCE: f64 = 0.60;
 pub const DEFAULT_MIN_FORMAL_ROI: f64 = 0.35;
@@ -143,6 +148,52 @@ pub struct TriageReceipt {
     pub calibration: CalibrationKind,
     pub answers: BTreeMap<String, DecisionAnswer>,
     pub usage: DecisionUsage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "action", rename_all = "snake_case")]
+pub enum TriagePairConsensusWire {
+    Agreed(TriageActionWire),
+    Escalated(TriageActionWire),
+    DisagreedConservative(TriageActionWire),
+}
+
+impl std::fmt::Debug for TriagePairConsensus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Agreed(a) => f.debug_tuple("Agreed").field(a).finish(),
+            Self::Escalated(a) => f.debug_tuple("Escalated").field(a).finish(),
+            Self::DisagreedConservative(a) => {
+                f.debug_tuple("DisagreedConservative").field(a).finish()
+            }
+        }
+    }
+}
+
+impl From<TriagePairConsensus> for TriagePairConsensusWire {
+    fn from(v: TriagePairConsensus) -> Self {
+        match v {
+            TriagePairConsensus::Agreed(a) => Self::Agreed(a.into()),
+            TriagePairConsensus::Escalated(a) => Self::Escalated(a.into()),
+            TriagePairConsensus::DisagreedConservative(a) => Self::DisagreedConservative(a.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MultiTriageReceipt {
+    pub schema: String,
+    pub rubric_version: String,
+    pub bundle_digest: String,
+    pub profile_order: Vec<String>,
+    pub consensus_action: TriageActionWire,
+    pub unanimous_action: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_consensus: Option<TriagePairConsensusWire>,
+    pub receipts: BTreeMap<String, TriageReceipt>,
+    pub comparisons: BTreeMap<String, QuestionComparison>,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
 }
 
 fn validate_unit_threshold(value: f64, name: &str) -> Result<f64> {
@@ -356,17 +407,13 @@ fn extract_route_prob(probs: &BTreeMap<String, f64>, key: &str) -> Result<u16> {
     to_bp(val, &format!("route.probabilities.{key}"))
 }
 
-/// Evaluate a [`VerificationBundle`] against `provider` using the pinned
-/// `VERIFY_RUBRIC_V1` question battery and route via [`classify_triage`].
-pub async fn triage(
-    provider: &dyn DecisionProvider,
-    bundle: &VerificationBundle,
+fn receipt_from_response(
+    bundle_digest: String,
+    min_conf: f64,
+    min_roi: f64,
+    request: &DecisionRequest,
+    response: DecisionResponse,
 ) -> Result<TriageReceipt> {
-    let (min_conf, min_roi) = validate_bundle(bundle)?;
-    let bundle_digest = compute_bundle_digest(bundle, min_conf, min_roi);
-    let request = build_triage_request(bundle)?;
-    let response = provider.decide(&request).await?;
-
     let expected_input_digest = request.input_digest();
     if response.input_digest != expected_input_digest {
         return Err(VerifyError::ProviderWire(format!(
@@ -374,7 +421,7 @@ pub async fn triage(
             response.input_digest
         )));
     }
-    brain_decide::validate_answers_for_request(&response.provider, &request, &response.answers)
+    brain_decide::validate_answers_for_request(&response.provider, request, &response.answers)
         .map_err(|e| VerifyError::ProviderWire(e.to_string()))?;
 
     let (missing_evidence, missing_evidence_prob) = match response.answers.get(Q_MISSING_EVIDENCE) {
@@ -464,5 +511,82 @@ pub async fn triage(
         calibration: response.calibration,
         answers: response.answers,
         usage: response.usage,
+    })
+}
+
+/// Evaluate a [`VerificationBundle`] against `provider` using the pinned
+/// `VERIFY_RUBRIC_V1` question battery and route via [`classify_triage`].
+pub async fn triage(
+    provider: &dyn DecisionProvider,
+    bundle: &VerificationBundle,
+) -> Result<TriageReceipt> {
+    let (min_conf, min_roi) = validate_bundle(bundle)?;
+    let bundle_digest = compute_bundle_digest(bundle, min_conf, min_roi);
+    let request = build_triage_request(bundle)?;
+    let response = provider.decide(&request).await?;
+    receipt_from_response(bundle_digest, min_conf, min_roi, &request, response)
+}
+
+/// Evaluate a [`VerificationBundle`] across multiple decision-model profiles
+/// (e.g. `gemini` + `openai`), preflighting every provider before any call and
+/// combining actions fail-closed via [`adjudicate_triage_pair`].
+pub async fn triage_many(
+    providers: Vec<Arc<dyn DecisionProvider>>,
+    bundle: &VerificationBundle,
+) -> Result<MultiTriageReceipt> {
+    let profile_order: Vec<String> = providers.iter().map(|p| p.name().to_string()).collect();
+    validate_profile_list(&profile_order)?;
+    let (min_conf, min_roi) = validate_bundle(bundle)?;
+    let bundle_digest = compute_bundle_digest(bundle, min_conf, min_roi);
+    let request = build_triage_request(bundle)?;
+
+    let multi = decide_many(providers, &request).await?;
+    let mut receipts = BTreeMap::new();
+    for name in &multi.profile_order {
+        let resp = multi.results[name].clone();
+        let rec = receipt_from_response(bundle_digest.clone(), min_conf, min_roi, &request, resp)?;
+        receipts.insert(name.clone(), rec);
+    }
+
+    let first_action: TriageAction = receipts[&multi.profile_order[0]].action.into();
+    let unanimous_action = receipts
+        .values()
+        .all(|r| TriageAction::from(r.action) == first_action);
+
+    let (consensus_action, pair_consensus) = if multi.profile_order.len() == 2 {
+        let a: TriageAction = receipts[&multi.profile_order[0]].action.into();
+        let b: TriageAction = receipts[&multi.profile_order[1]].action.into();
+        let pc = adjudicate_triage_pair(a, b);
+        let chosen = match pc {
+            TriagePairConsensus::Agreed(x)
+            | TriagePairConsensus::Escalated(x)
+            | TriagePairConsensus::DisagreedConservative(x) => x,
+        };
+        (chosen.into(), Some(pc.into()))
+    } else {
+        let mut acc = first_action;
+        for name in &multi.profile_order[1..] {
+            let next: TriageAction = receipts[name].action.into();
+            acc = match adjudicate_triage_pair(acc, next) {
+                TriagePairConsensus::Agreed(x)
+                | TriagePairConsensus::Escalated(x)
+                | TriagePairConsensus::DisagreedConservative(x) => x,
+            };
+        }
+        (acc.into(), None)
+    };
+
+    Ok(MultiTriageReceipt {
+        schema: TRIAGE_COMPARE_SCHEMA.to_string(),
+        rubric_version: VERIFY_RUBRIC_V1.to_string(),
+        bundle_digest,
+        profile_order: multi.profile_order,
+        consensus_action,
+        unanimous_action,
+        pair_consensus,
+        receipts,
+        comparisons: multi.comparisons,
+        total_input_tokens: multi.summary.total_input_tokens,
+        total_output_tokens: multi.summary.total_output_tokens,
     })
 }

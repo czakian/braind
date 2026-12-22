@@ -22,6 +22,8 @@ pub enum DecideError {
     },
     #[error("provider {provider} blocked input: {reason}")]
     Blocked { provider: String, reason: String },
+    #[error("provider {provider} refused question {question:?}")]
+    ModelRefusal { provider: String, question: String },
     #[error("provider {provider} HTTP/wire error: {detail}")]
     ProviderWire { provider: String, detail: String },
     #[error("configuration error: {0}")]

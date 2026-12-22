@@ -625,6 +625,30 @@ fn probe_tool(binary: &Path, args: &[&str], cwd: Option<&Path>) -> ToolProbe {
     }
 }
 
+/// Resolve a standard toolchain binary (`lean`, `lake`, `charon`, `aeneas`):
+/// prefer `PATH` when present, otherwise check `$HOME/.elan/bin`, `$HOME/.local/bin`,
+/// and `$HOME/.cargo/bin` so minimal `systemd --user` environments still work.
+fn resolve_toolchain_bin(name: &str) -> PathBuf {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        for rel in [".elan/bin", ".local/bin", ".cargo/bin"] {
+            let cand = home.join(rel).join(name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
 /// Inspect local `lean`, `lake`, `charon`, `aeneas`, and backend availability
 /// without failing when any tool is absent.
 pub fn toolchain_status(data_dir: Option<&Path>) -> ToolchainStatus {
@@ -632,14 +656,16 @@ pub fn toolchain_status(data_dir: Option<&Path>) -> ToolchainStatus {
     let effective_dir = data_dir.or(default_dir.as_deref());
     let charon_bin = resolve_tool_binary_for_probe(effective_dir, "charon", "charon");
     let aeneas_bin = resolve_tool_binary_for_probe(effective_dir, "aeneas", "aeneas");
+    let lean_bin = resolve_toolchain_bin("lean");
+    let lake_bin = resolve_toolchain_bin("lake");
     let backend_exists = effective_dir
         .is_some_and(|d| d.join(DEFAULT_AENEAS_PIN).join("backends/lean").is_dir());
 
     ToolchainStatus {
         pin: DEFAULT_AENEAS_PIN.to_string(),
         data_dir: effective_dir.map(|d| d.display().to_string()),
-        lean: probe_tool(Path::new("lean"), &["--version"], None),
-        lake: probe_tool(Path::new("lake"), &["--version"], None),
+        lean: probe_tool(&lean_bin, &["--version"], None),
+        lake: probe_tool(&lake_bin, &["--version"], None),
         charon: probe_tool(&charon_bin, &["version"], None),
         aeneas: probe_tool(&aeneas_bin, &["-version"], None),
         aeneas_lean_backend: backend_exists,
@@ -960,10 +986,11 @@ pub fn lean_path(data_dir: &Path, work_dir: &Path) -> Result<String> {
         "printenv".to_string(),
         "LEAN_PATH".to_string(),
     ];
+    let lake_bin = resolve_toolchain_bin("lake");
     let out = require_success(
         run_bounded_command(
             LEAN_PATH_TIMEOUT_SECS,
-            Path::new("lake"),
+            &lake_bin,
             &args,
             &backend,
             &[],
@@ -1068,9 +1095,10 @@ fn run_lean_module(
     }
     args.push(format!("{module_name}.lean"));
     let tmp_str = work_dir.display().to_string();
+    let lean_bin = resolve_toolchain_bin("lean");
     run_bounded_command(
         timeout_secs,
-        Path::new("lean"),
+        &lean_bin,
         &args,
         work_dir,
         &[("TMPDIR", &tmp_str), ("LEAN_PATH", lean_path_val)],
@@ -1596,7 +1624,8 @@ pub fn replay_manifest(
 
     // Probe Lean inside the materialized scratch work_dir so elan resolution
     // matches the exact toolchain used for replay.
-    let lean_probe = probe_tool(Path::new("lean"), &["--version"], Some(&work_dir));
+    let lean_bin = resolve_toolchain_bin("lean");
+    let lean_probe = probe_tool(&lean_bin, &["--version"], Some(&work_dir));
     if !lean_probe.present || lean_probe.version.is_none() {
         return Err(VerifyError::Toolchain(format!(
             "lean --version failed inside scratch work_dir: {:?}",
@@ -1669,7 +1698,8 @@ pub fn replay_manifest(
         let scratch_cfg = build.path().join(comp_norm);
         let comp_cwd = scratch_cfg.parent().unwrap_or(build.path());
         // Verify effective Lean version inside the comparator working directory as well.
-        let comp_lean_probe = probe_tool(Path::new("lean"), &["--version"], Some(comp_cwd));
+        let comp_lean_bin = resolve_toolchain_bin("lean");
+        let comp_lean_probe = probe_tool(&comp_lean_bin, &["--version"], Some(comp_cwd));
         if !comp_lean_probe.present || comp_lean_probe.version.is_none() {
             return Err(VerifyError::Toolchain(format!(
                 "lean --version failed inside comparator directory: {:?}",
@@ -1696,9 +1726,10 @@ pub fn replay_manifest(
         }
         args.push(format!("--config={}", scratch_cfg.display()));
         let tmp_str = comp_cwd.display().to_string();
+        let lake_bin = resolve_toolchain_bin("lake");
         let out = run_bounded_command(
             opts.timeout_secs,
-            Path::new("lake"),
+            &lake_bin,
             &args,
             comp_cwd,
             &[("TMPDIR", &tmp_str), ("LEAN_PATH", &lp)],

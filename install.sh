@@ -473,6 +473,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Environment="BRAIND_HOME=$HOME_DIR"
+Environment="PATH=$HOME/.local/bin:$HOME/.elan/bin:$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStart="$BIN/$NAME" serve
 # Restart on ANY exit, including a SIGTERM from earlyoom or a clean exit
 # (on-failure treats SIGTERM as clean and leaves the daemon down). An

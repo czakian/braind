@@ -19,9 +19,12 @@ pub(super) fn tools() -> Vec<Tool> {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DecideArgs {
-    /// Decision provider profile name (default: `[decide] default`).
+    /// Single decision provider profile name (default: `[decide] default`; exclusive with `profiles`).
     #[serde(default)]
     profile: Option<String>,
+    /// Multiple decision provider profiles evaluated concurrently on the same input/questions (e.g. `["gemini", "openai"]`; exclusive with `profile`).
+    #[serde(default)]
+    profiles: Option<Vec<String>>,
     /// Typed input blocks forming the shared context evaluated once across all questions.
     blocks: Vec<brain_decide::InputBlock>,
     /// Closed-set questions keyed by caller-chosen IDs (1..=1000).
@@ -33,11 +36,24 @@ struct DecideArgs {
 
 pub async fn decide(state: &AppState, _session_id: &str, args: Value) -> Result<Value> {
     let a: DecideArgs = parse_args(args)?;
+    if a.profile.is_some() && a.profiles.is_some() {
+        return Err(refuse(
+            "decide accepts either 'profile' or 'profiles', not both",
+        ));
+    }
     let req = brain_decide::DecisionRequest {
         blocks: a.blocks,
         questions: a.questions,
         render_format: a.render_format,
     };
+    if let Some(profiles) = a.profiles {
+        let multi = state
+            .decide
+            .decide_many(&profiles, &req)
+            .await
+            .map_err(|e| refuse(e.to_string()))?;
+        return serde_json::to_value(&multi).map_err(|e| refuse(e.to_string()));
+    }
     let provider = state
         .decide
         .get(a.profile.as_deref())

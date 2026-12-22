@@ -56,10 +56,10 @@ USAGE:
                  | --revert <op> | --abandon <op> | ops-init [--ops-brain <brain>]
                                       install/uninstall/revert codex skills + agent (stage 1),
                                       SessionStart (stage 2) and Stop (stage 3) hooks in $CODEX_HOME
-  braind decide --request <file.json|-> [--profile <name>]
+  braind decide --request <file.json|-> [--profile <name> | --profiles <p1,p2,...>]
                                       run a closed-set decision request (stateless, JSON stdout)
   braind verify status                inspect pinned Lean 4 / Lake / Charon / Aeneas toolchain
-  braind verify triage --bundle <file.json|-> [--profile <name>]
+  braind verify triage --bundle <file.json|-> [--profile <name> | --profiles <p1,p2,...>]
                                       classify a VerificationBundle via VERIFY_RUBRIC_V1
   braind verify replay <manifest.toml> [--repo-root <dir>] [--no-negatives] [--timeout-secs <n>]
                                       replay a verify.toml manifest in disposable scratch
@@ -895,6 +895,10 @@ async fn decide_cli(home: PathBuf, mut args: Args) {
         .value("--request")
         .unwrap_or_else(|| die(format!("decide needs --request <file.json|->\n\n{USAGE}")));
     let profile = args.value("--profile");
+    let profiles_csv = args.value("--profiles");
+    if profile.is_some() && profiles_csv.is_some() {
+        die("decide accepts either --profile or --profiles, not both");
+    }
     let extra = args.positional();
     if !extra.is_empty() {
         die(format!("unexpected arguments {extra:?}"));
@@ -905,6 +909,15 @@ async fn decide_cli(home: PathBuf, mut args: Args) {
     let config = load_config(&home);
     let registry = brain_decide::DecisionRegistry::from_config(&config.decide, Some(&home))
         .unwrap_or_else(|e| die(format!("[decide] {e}")));
+    if let Some(csv) = profiles_csv {
+        let profiles: Vec<String> = csv.split(',').map(|s| s.trim().to_string()).collect();
+        let multi = registry
+            .decide_many(&profiles, &req)
+            .await
+            .unwrap_or_else(|e| die(e.to_string()));
+        print_json(&multi);
+        return;
+    }
     let provider = registry
         .get(profile.as_deref())
         .unwrap_or_else(|e| die(e.to_string()));
@@ -940,6 +953,10 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
                 .value("--bundle")
                 .unwrap_or_else(|| die("verify triage needs --bundle <file.json|->"));
             let profile = args.value("--profile");
+            let profiles_csv = args.value("--profiles");
+            if profile.is_some() && profiles_csv.is_some() {
+                die("verify triage accepts either --profile or --profiles, not both");
+            }
             let extra = args.positional();
             if !extra.is_empty() {
                 die(format!("unexpected arguments {extra:?}"));
@@ -949,6 +966,23 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
                 .unwrap_or_else(|e| die(format!("invalid VerificationBundle: {e}")));
             let registry = brain_decide::DecisionRegistry::from_config(&config.decide, Some(&home))
                 .unwrap_or_else(|e| die(format!("[decide] {e}")));
+            if let Some(csv) = profiles_csv {
+                let profiles: Vec<String> = csv.split(',').map(|s| s.trim().to_string()).collect();
+                brain_decide::validate_profile_list(&profiles).unwrap_or_else(|e| die(e.to_string()));
+                let mut selected = Vec::with_capacity(profiles.len());
+                for p in &profiles {
+                    selected.push(
+                        registry
+                            .get(Some(p.as_str()))
+                            .unwrap_or_else(|e| die(e.to_string())),
+                    );
+                }
+                let multi = brain_verify::triage_many(selected, &bundle)
+                    .await
+                    .unwrap_or_else(|e| die(e.to_string()));
+                print_json(&multi);
+                return;
+            }
             let provider = registry
                 .get(profile.as_deref())
                 .unwrap_or_else(|e| die(e.to_string()));

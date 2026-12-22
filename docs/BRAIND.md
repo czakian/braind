@@ -44,8 +44,12 @@ enough to read at session start, with depth behind pointers.
 | `verify` | Verification toolchain status, triage, disposable Charon/Aeneas/Lean replay, and freshness checks. |
 | `delete` | Retire a whole partition. Rare; needs the name echoed to confirm. |
 
-Live `decide` and `verify` (`op: "triage"`) calls require **either** an API key
-(`~/.braind/gemini_api_key` `0600` or `GEMINI_API_KEY` for `gemini`) **or** a
+Live `decide` and `verify` (`op: "triage"`) calls accept either a single
+`profile` (`"gemini"`, `"openai"`, or a local `openai_compat` profile) or
+`profiles: ["gemini", "openai"]` to compare both models side-by-side (all
+selected providers preflight before any call). Live calls require **either** an
+API key (`~/.braind/gemini_api_key` `0600` / `GEMINI_API_KEY` for `gemini`;
+`~/.braind/openai_api_key` `0600` / `OPENAI_API_KEY` for `openai`) **or** a
 local `openai_compat` decision model configured in `~/.braind/config.toml`.
 `profile: "fixture"` is deterministic offline test data only — if neither a key
 nor a local model is configured, ask the operator to configure one (and never

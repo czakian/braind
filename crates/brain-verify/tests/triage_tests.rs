@@ -605,3 +605,167 @@ async fn triage_rejects_malformed_provider_answers() {
         VerifyError::ProviderWire(_)
     ));
 }
+
+#[tokio::test]
+async fn triage_many_compares_models_fail_closed_and_preflights_all() {
+    use brain_verify::{
+        adjudicate_triage_pair, triage_many, TriageAction, TriageActionWire,
+        TriagePairConsensus, TriagePairConsensusWire, TRIAGE_COMPARE_SCHEMA,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // 1. Pure pairwise adjudication kernel invariants.
+    assert_eq!(
+        adjudicate_triage_pair(TriageAction::AeneasLean4, TriageAction::AeneasLean4),
+        TriagePairConsensus::Agreed(TriageAction::AeneasLean4)
+    );
+    assert_eq!(
+        adjudicate_triage_pair(TriageAction::TestsOnly, TriageAction::AeneasLean4),
+        TriagePairConsensus::DisagreedConservative(TriageAction::AeneasLean4)
+    );
+    assert_eq!(
+        adjudicate_triage_pair(TriageAction::AeneasLean4, TriageAction::EscalateLowConfidence),
+        TriagePairConsensus::Escalated(TriageAction::EscalateLowConfidence)
+    );
+    assert_eq!(
+        adjudicate_triage_pair(
+            TriageAction::EscalateLowConfidence,
+            TriageAction::EscalateMissingEvidence
+        ),
+        TriagePairConsensus::Escalated(TriageAction::EscalateMissingEvidence)
+    );
+
+    struct FixedTriageProvider {
+        name: &'static str,
+        answers: BTreeMap<String, DecisionAnswer>,
+        hits: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl DecisionProvider for FixedTriageProvider {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn model(&self) -> &str {
+            "mock"
+        }
+        fn capabilities(&self) -> brain_decide::ProviderCapabilities {
+            brain_decide::ProviderCapabilities {
+                max_questions: 100,
+                supports_images: false,
+                supports_documents: false,
+                zero_output_tokens: true,
+            }
+        }
+        async fn decide(
+            &self,
+            request: &brain_decide::DecisionRequest,
+        ) -> brain_decide::Result<brain_decide::DecisionResponse> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            Ok(brain_decide::DecisionResponse {
+                provider: self.name.into(),
+                model: "mock".into(),
+                calibration: brain_decide::CalibrationKind::NativeDecisionApi,
+                render_format: request.render_format.unwrap_or_default(),
+                input_digest: request.input_digest(),
+                answers: self.answers.clone(),
+                usage: brain_decide::DecisionUsage {
+                    input_tokens: 100,
+                    output_tokens: 0,
+                    latency_ms: 5,
+                },
+            })
+        }
+    }
+
+    struct FailPreflightProvider;
+    #[async_trait::async_trait]
+    impl DecisionProvider for FailPreflightProvider {
+        fn name(&self) -> &str {
+            "unconfigured"
+        }
+        fn model(&self) -> &str {
+            "none"
+        }
+        fn capabilities(&self) -> brain_decide::ProviderCapabilities {
+            brain_decide::ProviderCapabilities {
+                max_questions: 100,
+                supports_images: false,
+                supports_documents: false,
+                zero_output_tokens: true,
+            }
+        }
+        fn preflight(&self, _request: &brain_decide::DecisionRequest) -> brain_decide::Result<()> {
+            Err(brain_decide::DecideError::MissingCredentials {
+                provider: "unconfigured".into(),
+                detail: "no key".into(),
+            })
+        }
+        async fn decide(
+            &self,
+            _request: &brain_decide::DecisionRequest,
+        ) -> brain_decide::Result<brain_decide::DecisionResponse> {
+            panic!("must never execute after preflight failure")
+        }
+    }
+
+    let bundle = sample_bundle();
+    let ans_tests = make_answers(
+        false,
+        0.80,
+        [
+            (ROUTE_TESTS_ONLY, 0.80),
+            (ROUTE_BOUNDED_KANI, 0.05),
+            (ROUTE_PURE_LEAN4, 0.05),
+            (ROUTE_AENEAS_LEAN4, 0.05),
+            (ROUTE_AENEAS_PLUS_LEAN4, 0.05),
+        ],
+        0.8,
+    );
+    let ans_aeneas = make_answers(
+        false,
+        0.75,
+        [
+            (ROUTE_TESTS_ONLY, 0.05),
+            (ROUTE_BOUNDED_KANI, 0.05),
+            (ROUTE_PURE_LEAN4, 0.10),
+            (ROUTE_AENEAS_LEAN4, 0.75),
+            (ROUTE_AENEAS_PLUS_LEAN4, 0.05),
+        ],
+        0.8,
+    );
+
+    // Zero calls when second provider fails preflight.
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let pa: Arc<dyn DecisionProvider> = Arc::new(FixedTriageProvider {
+        name: "gemini",
+        answers: ans_tests.clone(),
+        hits: Arc::clone(&hits_a),
+    });
+    let pb_bad: Arc<dyn DecisionProvider> = Arc::new(FailPreflightProvider);
+    assert!(triage_many(vec![pa, pb_bad], &bundle).await.is_err());
+    assert_eq!(hits_a.load(Ordering::SeqCst), 0);
+
+    // Disagreement picks stronger verification route conservatively.
+    let pa2: Arc<dyn DecisionProvider> = Arc::new(FixedTriageProvider {
+        name: "gemini",
+        answers: ans_tests,
+        hits: Arc::new(AtomicUsize::new(0)),
+    });
+    let pb2: Arc<dyn DecisionProvider> = Arc::new(FixedTriageProvider {
+        name: "openai",
+        answers: ans_aeneas,
+        hits: Arc::new(AtomicUsize::new(0)),
+    });
+    let multi = triage_many(vec![pa2, pb2], &bundle).await.unwrap();
+    assert_eq!(multi.schema, TRIAGE_COMPARE_SCHEMA);
+    assert!(!multi.unanimous_action);
+    assert_eq!(multi.consensus_action, TriageActionWire::AeneasLean4);
+    assert_eq!(
+        multi.pair_consensus,
+        Some(TriagePairConsensusWire::DisagreedConservative(
+            TriageActionWire::AeneasLean4
+        ))
+    );
+    assert_eq!(multi.total_input_tokens, 200);
+}

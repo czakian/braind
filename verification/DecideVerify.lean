@@ -121,6 +121,132 @@ theorem budgetAdmit
 
 #print axioms budgetAdmit
 
+/-- Independent mathematical specification of pairwise boolean-probability
+    consensus over basis points (`0..=10_000`). -/
+def pairBoolSpec (a b maxSpread : Nat) :
+    core.result.Result consensus.PairVerdict U8 → Prop
+  | .Err code => (10000 < a ∨ 10000 < b ∨ 10000 < maxSpread) ∧ code.val = 1
+  | .Ok verdict =>
+    a ≤ 10000 ∧ b ≤ 10000 ∧ maxSpread ≤ 10000 ∧
+    let spread := if a ≥ b then a - b else b - a
+    verdict =
+      if spread ≤ maxSpread then
+        if 5000 ≤ a ∧ 5000 ≤ b then .AgreedTrue
+        else if a < 5000 ∧ b < 5000 then .AgreedFalse
+        else .Divergent
+      else .Divergent
+
+theorem booleanPairConsensus (pA pB maxSpread : U16) :
+    consensus.adjudicate_boolean_pair pA pB maxSpread
+      ⦃ pairBoolSpec pA.val pB.val maxSpread.val ⦄ := by
+  unfold consensus.adjudicate_boolean_pair
+  split
+  · rename_i hA
+    change 10000 < pA.val at hA
+    simp only [WP.spec_ok, pairBoolSpec]
+    exact ⟨Or.inl hA, rfl⟩
+  · rename_i hAOk
+    change ¬10000 < pA.val at hAOk
+    split
+    · rename_i hB
+      change 10000 < pB.val at hB
+      simp only [WP.spec_ok, pairBoolSpec]
+      exact ⟨Or.inr (Or.inl hB), rfl⟩
+    · rename_i hBOk
+      change ¬10000 < pB.val at hBOk
+      split
+      · rename_i hS
+        change 10000 < maxSpread.val at hS
+        simp only [WP.spec_ok, pairBoolSpec]
+        exact ⟨Or.inr (Or.inr hS), rfl⟩
+      · rename_i hSOk
+        change ¬10000 < maxSpread.val at hSOk
+        split
+        · rename_i hGe
+          change pB.val ≤ pA.val at hGe
+          step as ⟨spread, hSpread⟩
+          split
+          · rename_i hSpOk
+            change spread.val ≤ maxSpread.val at hSpOk
+            have hSpLe : pA.val - pB.val ≤ maxSpread.val := by omega
+            split
+            · rename_i hA5
+              change 5000 ≤ pA.val at hA5
+              split
+              · rename_i hB5
+                change 5000 ≤ pB.val at hB5
+                simp only [WP.spec_ok, pairBoolSpec, ite_pos hGe, ite_pos hSpLe]
+                exact ⟨by omega, by omega, by omega, by simp [hA5, hB5]⟩
+              · rename_i hBNot5
+                change ¬5000 ≤ pB.val at hBNot5
+                simp only [WP.spec_ok, pairBoolSpec, ite_pos hGe, ite_pos hSpLe]
+                exact ⟨by omega, by omega, by omega, by
+                  have hlt : ¬(5000 ≤ pA.val ∧ 5000 ≤ pB.val) := fun h => hBNot5 h.2
+                  have hlt2 : ¬(pA.val < 5000 ∧ pB.val < 5000) := by omega
+                  simp [hlt, hlt2]⟩
+            · rename_i hANot5
+              change ¬5000 ≤ pA.val at hANot5
+              split
+              · rename_i hBLt5
+                change pB.val < 5000 at hBLt5
+                simp only [WP.spec_ok, pairBoolSpec, ite_pos hGe, ite_pos hSpLe]
+                exact ⟨by omega, by omega, by omega, by
+                  have h1 : ¬(5000 ≤ pA.val ∧ 5000 ≤ pB.val) := fun h => hANot5 h.1
+                  have h2 : pA.val < 5000 ∧ pB.val < 5000 := by omega
+                  simp [h1, h2]⟩
+              · rename_i hBNotLt5
+                change ¬pB.val < 5000 at hBNotLt5
+                simp only [WP.spec_ok, pairBoolSpec, ite_pos hGe, ite_pos hSpLe]
+                exact ⟨by omega, by omega, by omega, by omega⟩
+          · rename_i hSpBad
+            change ¬spread.val ≤ maxSpread.val at hSpBad
+            have hSpGt : ¬(pA.val - pB.val ≤ maxSpread.val) := by omega
+            simp only [WP.spec_ok, pairBoolSpec, ite_pos hGe, ite_neg hSpGt]
+            exact ⟨by omega, by omega, by omega, trivial⟩
+        · rename_i hLt
+          change ¬pB.val ≤ pA.val at hLt
+          step as ⟨spread, hSpread⟩
+          split
+          · rename_i hSpOk
+            change spread.val ≤ maxSpread.val at hSpOk
+            have hSpLe : pB.val - pA.val ≤ maxSpread.val := by omega
+            split
+            · rename_i hA5
+              change 5000 ≤ pA.val at hA5
+              split
+              · rename_i hB5
+                change 5000 ≤ pB.val at hB5
+                simp only [WP.spec_ok, pairBoolSpec, ite_neg hLt, ite_pos hSpLe]
+                exact ⟨by omega, by omega, by omega, by simp [hA5, hB5]⟩
+              · rename_i hBNot5
+                change ¬5000 ≤ pB.val at hBNot5
+                simp only [WP.spec_ok, pairBoolSpec, ite_neg hLt, ite_pos hSpLe]
+                exact ⟨by omega, by omega, by omega, by omega⟩
+            · rename_i hANot5
+              change ¬5000 ≤ pA.val at hANot5
+              split
+              · rename_i hBLt5
+                change pB.val < 5000 at hBLt5
+                simp only [WP.spec_ok, pairBoolSpec, ite_neg hLt, ite_pos hSpLe]
+                exact ⟨by omega, by omega, by omega, by
+                  have h1 : ¬(5000 ≤ pA.val ∧ 5000 ≤ pB.val) := fun h => hANot5 h.1
+                  have h2 : pA.val < 5000 ∧ pB.val < 5000 := by omega
+                  simp [h1, h2]⟩
+              · rename_i hBNotLt5
+                change ¬pB.val < 5000 at hBNotLt5
+                simp only [WP.spec_ok, pairBoolSpec, ite_neg hLt, ite_pos hSpLe]
+                exact ⟨by omega, by omega, by omega, by
+                  have h1 : ¬(5000 ≤ pA.val ∧ 5000 ≤ pB.val) := fun h => hANot5 h.1
+                  have h2 : ¬(pA.val < 5000 ∧ pB.val < 5000) := fun h => hBNotLt5 h.2
+                  simp [h1, h2]⟩
+          · rename_i hSpBad
+            change ¬spread.val ≤ maxSpread.val at hSpBad
+            have hSpGt : ¬(pB.val - pA.val ≤ maxSpread.val) := by omega
+            simp only [WP.spec_ok, pairBoolSpec, ite_neg hLt, ite_neg hSpGt]
+            exact ⟨by omega, by omega, by omega, trivial⟩
+
+#print axioms booleanPairConsensus
+
 end Decide
 
 namespace Verify
@@ -316,5 +442,41 @@ theorem freshnessAdmit (inputs : U32) (proved stdAxioms negOk obOk inOk : Bool) 
               exact ⟨hPos, trivial⟩
 
 #print axioms freshnessAdmit
+
+/-- Numeric strength order used to prove fail-closed pairwise triage adjudication. -/
+def actionRank : triage.TriageAction → Nat
+  | .TestsOnly => 0
+  | .BoundedKani => 1
+  | .PureLean4 => 2
+  | .AeneasLean4 => 3
+  | .AeneasPlusLean4 => 4
+  | .EscalateLowConfidence => 5
+  | .EscalateMissingEvidence => 6
+
+/-- Fail-closed pairwise adjudication never drops an escalation from either
+    model, agrees when both match, and selects the stronger route on
+    non-escalating disagreement. -/
+theorem triagePairFailClosed (a b : triage.TriageAction) :
+    triage.adjudicate_triage_pair a b
+      ⦃ fun res =>
+          (a = .EscalateMissingEvidence ∨ b = .EscalateMissingEvidence →
+            res = .Escalated .EscalateMissingEvidence) ∧
+          ((a ≠ .EscalateMissingEvidence ∧ b ≠ .EscalateMissingEvidence) ∧
+            (a = .EscalateLowConfidence ∨ b = .EscalateLowConfidence) →
+            res = .Escalated .EscalateLowConfidence) ∧
+          (a ≠ .EscalateMissingEvidence ∧ b ≠ .EscalateMissingEvidence ∧
+            a ≠ .EscalateLowConfidence ∧ b ≠ .EscalateLowConfidence →
+            (a = b → res = .Agreed a) ∧
+            (a ≠ b →
+              match res with
+              | .DisagreedConservative chosen =>
+                (chosen = a ∨ chosen = b) ∧
+                actionRank chosen = max (actionRank a) (actionRank b)
+              | _ => False)) ⦄ := by
+  cases a <;> cases b <;>
+    simp [triage.adjudicate_triage_pair, triage.TriageAction.Insts.CoreCmpPartialEqTriageAction.eq,
+      triage.TriageAction.read_discriminant, triage.route_strength, actionRank, WP.spec_ok]
+
+#print axioms triagePairFailClosed
 
 end Verify

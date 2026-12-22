@@ -2065,9 +2065,20 @@
         },
         "profile": {
           "default": null,
-          "description": "Decision provider profile name (default: `[decide] default`).",
+          "description": "Single decision provider profile name (default: `[decide] default`; exclusive with `profiles`).",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "profiles": {
+          "default": null,
+          "description": "Multiple decision provider profiles evaluated concurrently on the same input/questions (e.g. `[\"gemini\", \"openai\"]`; exclusive with `profile`).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
             "null"
           ]
         },
@@ -2749,9 +2760,20 @@
         },
         "profile": {
           "default": null,
-          "description": "triage: decision provider profile (default: `[decide] default`).",
+          "description": "triage: single decision provider profile (default: `[decide] default`; exclusive with `profiles`).",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "profiles": {
+          "default": null,
+          "description": "triage: multiple decision provider profiles evaluated concurrently (e.g. `[\"gemini\", \"openai\"]`; exclusive with `profile`).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
             "null"
           ]
         },

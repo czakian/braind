@@ -396,6 +396,12 @@ impl DecisionProvider for GeminiDecisionsProvider {
         }
     }
 
+    fn preflight(&self, request: &DecisionRequest) -> Result<()> {
+        request.validate()?;
+        let _key = self.resolve_api_key()?;
+        Ok(())
+    }
+
     async fn decide(&self, request: &DecisionRequest) -> Result<DecisionResponse> {
         request.validate()?;
         let api_key = self.resolve_api_key()?;

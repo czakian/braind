@@ -102,9 +102,12 @@ struct VerifyArgs {
     /// triage: verification bundle to classify.
     #[serde(default)]
     bundle: Option<VerificationBundle>,
-    /// triage: decision provider profile (default: `[decide] default`).
+    /// triage: single decision provider profile (default: `[decide] default`; exclusive with `profiles`).
     #[serde(default)]
     profile: Option<String>,
+    /// triage: multiple decision provider profiles evaluated concurrently (e.g. `["gemini", "openai"]`; exclusive with `profile`).
+    #[serde(default)]
+    profiles: Option<Vec<String>>,
     /// replay / freshness: repository root directory (local-only).
     #[serde(default)]
     repo_root: Option<String>,
@@ -393,7 +396,10 @@ async fn load_catalogued_receipt(
                 "no document {VERIFICATIONS_COLLECTION}:{key} in {name}"
             ))
         })?;
-    if doc.body.get("kind").and_then(Value::as_str) == Some("triage") {
+    if matches!(
+        doc.body.get("kind").and_then(Value::as_str),
+        Some("triage" | "triage_compare")
+    ) {
         return Err(refuse(format!(
             "{VERIFICATIONS_COLLECTION}:{key} in {name} is a triage receipt, not a proof receipt"
         )));
@@ -427,6 +433,11 @@ pub async fn verify(state: &AppState, _session_id: &str, args: Value) -> Result<
             serde_json::to_value(&status).map_err(|e| refuse(e.to_string()))
         }
         VerifyOp::Triage => {
+            if a.profile.is_some() && a.profiles.is_some() {
+                return Err(refuse(
+                    "verify triage accepts either 'profile' or 'profiles', not both",
+                ));
+            }
             let bundle = a
                 .bundle
                 .ok_or_else(|| refuse("verify triage requires bundle"))?;
@@ -434,6 +445,53 @@ pub async fn verify(state: &AppState, _session_id: &str, args: Value) -> Result<
                 Some(b) => Some(validate_catalogue_target(state, b, a.key.as_deref()).await?),
                 None => None,
             };
+            if let Some(profiles) = a.profiles {
+                brain_decide::validate_profile_list(&profiles)
+                    .map_err(|e| refuse(e.to_string()))?;
+                let mut selected = Vec::with_capacity(profiles.len());
+                for p in &profiles {
+                    selected.push(
+                        state
+                            .decide
+                            .get(Some(p.as_str()))
+                            .map_err(|e| refuse(e.to_string()))?,
+                    );
+                }
+                let multi = brain_verify::triage_many(selected, &bundle)
+                    .await
+                    .map_err(|e| refuse(e.to_string()))?;
+                let mut out = serde_json::to_value(&multi).map_err(|e| refuse(e.to_string()))?;
+                if let Some((name, brain)) = target {
+                    let key = a
+                        .key
+                        .unwrap_or_else(|| default_triage_key(&multi.bundle_digest));
+                    let action_str = serde_json::to_value(multi.consensus_action)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_default();
+                    let receipt_json =
+                        serde_json::to_string(&multi).map_err(|e| refuse(e.to_string()))?;
+                    let body = json!({
+                        "kind": "triage_compare",
+                        "subject_or_manifest": bundle.question,
+                        "verdict_or_action": action_str,
+                        "obligation_or_request_digest": multi.bundle_digest,
+                        "receipt_json": receipt_json,
+                    });
+                    match catalogue_receipt(state, &name, &brain, key, body).await {
+                        Ok((catalogued_ref, projection)) => {
+                            out["catalogued"] = json!(true);
+                            out["catalogued_ref"] = json!(catalogued_ref);
+                            out["projection"] = json!(projection);
+                        }
+                        Err(e) => {
+                            out["catalogued"] = json!(false);
+                            out["catalogue_error"] = json!(e.to_string());
+                        }
+                    }
+                }
+                return Ok(out);
+            }
             let provider = state
                 .decide
                 .get(a.profile.as_deref())

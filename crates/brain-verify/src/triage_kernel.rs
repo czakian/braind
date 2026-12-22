@@ -78,3 +78,52 @@ pub fn classify_triage(
 
     best_action
 }
+
+/// Pairwise consensus outcome when comparing two decision models on the same
+/// `VerificationBundle`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TriagePairConsensus {
+    Agreed(TriageAction),
+    Escalated(TriageAction),
+    DisagreedConservative(TriageAction),
+}
+
+fn route_strength(action: TriageAction) -> u8 {
+    match action {
+        TriageAction::TestsOnly => 0,
+        TriageAction::BoundedKani => 1,
+        TriageAction::PureLean4 => 2,
+        TriageAction::AeneasLean4 => 3,
+        TriageAction::AeneasPlusLean4 => 4,
+        TriageAction::EscalateLowConfidence => 5,
+        TriageAction::EscalateMissingEvidence => 6,
+    }
+}
+
+/// Fail-closed pairwise adjudication over two triage actions:
+/// 1. Any `EscalateMissingEvidence` dominates -> `Escalated(EscalateMissingEvidence)`.
+/// 2. Any `EscalateLowConfidence` dominates -> `Escalated(EscalateLowConfidence)`.
+/// 3. Equal non-escalating routes -> `Agreed(a)`.
+/// 4. Divergent non-escalating routes -> `DisagreedConservative(stronger)`.
+pub fn adjudicate_triage_pair(a: TriageAction, b: TriageAction) -> TriagePairConsensus {
+    if a == TriageAction::EscalateMissingEvidence {
+        return TriagePairConsensus::Escalated(TriageAction::EscalateMissingEvidence);
+    }
+    if b == TriageAction::EscalateMissingEvidence {
+        return TriagePairConsensus::Escalated(TriageAction::EscalateMissingEvidence);
+    }
+    if a == TriageAction::EscalateLowConfidence {
+        return TriagePairConsensus::Escalated(TriageAction::EscalateLowConfidence);
+    }
+    if b == TriageAction::EscalateLowConfidence {
+        return TriagePairConsensus::Escalated(TriageAction::EscalateLowConfidence);
+    }
+    if a == b {
+        return TriagePairConsensus::Agreed(a);
+    }
+    if route_strength(a) >= route_strength(b) {
+        TriagePairConsensus::DisagreedConservative(a)
+    } else {
+        TriagePairConsensus::DisagreedConservative(b)
+    }
+}

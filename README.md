@@ -15,9 +15,9 @@ skill, Charon, Aeneas and a replayable proof. It publishes the same global
 to verify the installation without republishing the daemon.
 
 Run `./install.sh --lean4 --verify-braind` to re-extract and check the
-[bus cursor, cross-partition search, ColBERT, budget, triage, and freshness proofs](verification/README.md)
+[bus cursor, cross-partition search, ColBERT, budget, consensus, triage, and freshness proofs](verification/README.md)
 against the Rust in this checkout. `verification/verify.toml` declares the closed input set
-with **14 audited claims** and **3 negative-control mutants** (committed alongside the code
+with **16 audited claims** and **4 negative-control mutants** (committed alongside the code
 with `lean-toolchain`, handwritten `.lean`, and `index.json`; generated `.llbc`, Aeneas `.lean`,
 and `.olean` stay ephemeral).
 
@@ -117,15 +117,26 @@ the f16 codec), `brain-store` (partitions + catalog), `brain-search`
 (the daemon exposing 14 MCP/gRPC wire verbs including `decide` and `verify`, plus standalone local CLI subcommands `braind decide` and `braind verify`), `brain-evals` (eval harness).
 
 Configure decision providers and local verification in `~/.braind/config.toml`
-(unknown keys refuse loudly). Live `decide` and `verify { op: "triage" }`
-calls require **either** an API key (for `gemini`: `~/.braind/gemini_api_key`
-with `chmod 600` or `GEMINI_API_KEY` — **never** commit keys to this repo)
-**or** a local/self-hosted `openai_compat` decision model. `profile = "fixture"`
-is deterministic offline test data only, not real inference:
+(unknown keys refuse loudly). Pass `profile` (`"gemini"` or `"openai"`) for a
+single model, or `profiles: ["gemini", "openai"]` (`--profiles gemini,openai`
+on CLI) to submit the same inputs to both models side-by-side (`preflight` runs
+across every model before any API call). Live `decide` and `verify { op: "triage" }`
+calls require **either** an API key (`~/.braind/gemini_api_key` `chmod 600` /
+`GEMINI_API_KEY` for `gemini` / `gemini-decision-2`; `~/.braind/openai_api_key`
+`chmod 600` / `OPENAI_API_KEY` for `openai` / `gpt-6-luna` on `/v1/decisions` —
+**never** commit keys to this repo) **or** a local/self-hosted `openai_compat`
+decision model. `profile = "fixture"` is deterministic offline test data only,
+not real inference:
 
 ```toml
 [decide]
-default = "gemini" # or "local" / a named profile under [decide.providers.*]
+default = "gemini" # or "openai" / "local" / a named profile under [decide.providers.*]
+
+# Optional OpenAI Decisions override (defaults to gpt-6-luna at https://api.openai.com/v1/decisions):
+# [decide.providers.openai]
+# kind = "openai_decisions"
+# model = "gpt-6-luna"
+# prompt_cache_key = "braind-v1"
 
 # Optional local/self-hosted OpenAI-compatible decision model (no cloud key needed):
 # [decide.providers.local]

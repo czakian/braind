@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::budget::{BudgetGuard, BudgetLimits};
 use crate::error::{DecideError, Result};
+use crate::compare::{decide_many, validate_profile_list, MultiDecisionResponse};
 use crate::providers::fixture::FixtureProvider;
 use crate::providers::gemini::{
     resolve_gemini_sources, GeminiDecisionsConfig, GeminiDecisionsProvider,
@@ -17,13 +18,18 @@ use crate::providers::gemini::{
 use crate::providers::openai::{
     OpenAiCompatConfig, OpenAiCompatProvider, DEFAULT_OPENAI_MAX_OUTPUT_TOKENS,
 };
-use crate::DecisionProvider;
+use crate::providers::openai_decisions::{
+    resolve_openai_decisions_sources, OpenAiDecisionsConfig, OpenAiDecisionsProvider,
+    DEFAULT_OPENAI_DECISIONS_ENDPOINT, DEFAULT_OPENAI_DECISION_MODEL,
+};
+use crate::{DecisionProvider, DecisionRequest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     #[default]
     GeminiDecisions,
+    OpenaiDecisions,
     OpenaiCompat,
     Fixture,
 }
@@ -36,6 +42,7 @@ pub struct ProviderProfileConfig {
     pub endpoint: Option<String>,
     pub api_key_file: Option<PathBuf>,
     pub api_key_env: Option<String>,
+    pub prompt_cache_key: Option<String>,
     pub supports_images: Option<bool>,
     pub use_logprobs: Option<bool>,
     pub max_output_tokens: Option<u64>,
@@ -51,6 +58,7 @@ impl Default for ProviderProfileConfig {
             endpoint: None,
             api_key_file: None,
             api_key_env: None,
+            prompt_cache_key: None,
             supports_images: None,
             use_logprobs: None,
             max_output_tokens: None,
@@ -66,8 +74,8 @@ impl Default for ProviderProfileConfig {
 pub struct DecideConfig {
     /// Default provider profile name (`"gemini"` when omitted).
     pub default: String,
-    /// Named provider profiles. When omitted, `"gemini"` (`gemini-decision-2`)
-    /// and `"fixture"` are registered automatically.
+    /// Named provider profiles. When omitted, `"gemini"` (`gemini-decision-2`),
+    /// `"openai"` (`gpt-6-luna`), and `"fixture"` are registered automatically.
     pub providers: BTreeMap<String, ProviderProfileConfig>,
 }
 
@@ -154,6 +162,32 @@ impl DecisionRegistry {
             providers.insert("gemini".into(), provider);
         }
 
+        if !providers.contains_key("openai") {
+            let mut default_profile = ProviderProfileConfig {
+                kind: ProviderKind::OpenaiDecisions,
+                ..ProviderProfileConfig::default()
+            };
+            let endpoint = DEFAULT_OPENAI_DECISIONS_ENDPOINT.to_string();
+            let (api_key_file, api_key_env) = resolve_openai_decisions_sources(
+                &endpoint,
+                &default_profile.api_key_file,
+                &default_profile.api_key_env,
+                default_home,
+            );
+            let scope = quota_scope_key(
+                default_profile.kind,
+                &endpoint,
+                &api_key_file,
+                &api_key_env,
+            );
+            if let Some(existing) = shared_guards.get(&scope) {
+                default_profile.budget = existing.limits();
+            }
+            let provider =
+                build_provider("openai", &default_profile, default_home, &mut shared_guards)?;
+            providers.insert("openai".into(), provider);
+        }
+
         if !providers.contains_key("fixture") {
             providers.insert("fixture".into(), Arc::new(FixtureProvider::new("fixture")));
         }
@@ -186,6 +220,21 @@ impl DecisionRegistry {
             .get(name)
             .cloned()
             .ok_or_else(|| DecideError::UnknownProvider(name.to_string()))
+    }
+
+    /// Resolve every named profile, preflight all of them before any network
+    /// call or budget spend, and execute them concurrently against `request`.
+    pub async fn decide_many(
+        &self,
+        profiles: &[String],
+        request: &DecisionRequest,
+    ) -> Result<MultiDecisionResponse> {
+        validate_profile_list(profiles)?;
+        let mut selected = Vec::with_capacity(profiles.len());
+        for name in profiles {
+            selected.push(self.get(Some(name.as_str()))?);
+        }
+        decide_many(selected, request).await
     }
 }
 
@@ -239,6 +288,36 @@ fn build_provider(
                 budget: p.budget,
             };
             Ok(Arc::new(GeminiDecisionsProvider::with_shared_budget(
+                cfg, guard,
+            )?))
+        }
+        ProviderKind::OpenaiDecisions => {
+            let endpoint = p
+                .endpoint
+                .clone()
+                .unwrap_or_else(|| DEFAULT_OPENAI_DECISIONS_ENDPOINT.into());
+            let (api_key_file, api_key_env) = resolve_openai_decisions_sources(
+                &endpoint,
+                &p.api_key_file,
+                &p.api_key_env,
+                default_home,
+            );
+            let scope = quota_scope_key(p.kind, &endpoint, &api_key_file, &api_key_env);
+            let guard = shared_guard_for_scope(shared_guards, scope, name, p.budget)?;
+            let cfg = OpenAiDecisionsConfig {
+                profile_name: name.into(),
+                model: p
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_OPENAI_DECISION_MODEL.into()),
+                endpoint,
+                api_key_file,
+                api_key_env,
+                prompt_cache_key: p.prompt_cache_key.clone(),
+                timeout,
+                budget: p.budget,
+            };
+            Ok(Arc::new(OpenAiDecisionsProvider::with_shared_budget(
                 cfg, guard,
             )?))
         }

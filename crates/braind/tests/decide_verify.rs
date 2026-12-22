@@ -1158,3 +1158,117 @@ fn cli_verify_replay_relative_root_dot_root_and_timeout_max() {
         .unwrap();
     assert!(out_max.status.success(), "{}", String::from_utf8_lossy(&out_max.stderr));
 }
+
+#[tokio::test]
+async fn decide_and_verify_triage_support_multi_profile_comparison_and_preflight() {
+    let (_home, state) = open_state(false);
+
+    // 1. Mutually exclusive profile and profiles refused on both decide and verify triage.
+    let mut decide_both = sample_decide_args();
+    decide_both["profiles"] = json!(["fixture"]);
+    let err = dispatch(&state, "s1", "decide", decide_both)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not both"), "{err}");
+
+    let err = dispatch(
+        &state,
+        "s1",
+        "verify",
+        json!({
+            "op": "triage",
+            "profile": "fixture",
+            "profiles": ["fixture"],
+            "bundle": sample_bundle()
+        }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("not both"), "{err}");
+
+    // 2. Comparing fixture + openai without an OpenAI key fails in preflight with actionable guidance.
+    let mut oai_req = sample_decide_args();
+    oai_req.as_object_mut().unwrap().remove("profile");
+    oai_req["profiles"] = json!(["fixture", "openai"]);
+    let err = dispatch(&state, "s1", "decide", oai_req)
+        .await
+        .unwrap_err()
+        .to_string();
+    if std::env::var_os("OPENAI_API_KEY").is_none()
+        && !std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            .join(".braind/openai_api_key")
+            .exists()
+    {
+        assert!(err.contains("openai_api_key") || err.contains("OPENAI_API_KEY"), "{err}");
+    }
+
+    // 3. Multi-profile decide and verify triage compare cleanly with two configured fixture profiles.
+    let home = tempfile::tempdir().unwrap();
+    let embedder = Arc::new(HashEmbedder::new(64));
+    let mut cfg = Config::default();
+    cfg.origin.user = Some("tester".into());
+    cfg.origin.host = Some("testhost".into());
+    cfg.decide.default = "fixture".into();
+    cfg.decide.providers.insert(
+        "fixture_b".into(),
+        brain_decide::ProviderProfileConfig {
+            kind: brain_decide::ProviderKind::Fixture,
+            ..brain_decide::ProviderProfileConfig::default()
+        },
+    );
+    let state2 = AppState::open(BraindHome::new(home.path()), cfg, embedder.clone(), embedder).unwrap();
+    dispatch(
+        &state2,
+        "s1",
+        "attach",
+        json!({ "brains": ["cmp"], "create": true, "write": "cmp" }),
+    )
+    .await
+    .unwrap();
+
+    let mut cmp_req = sample_decide_args();
+    cmp_req.as_object_mut().unwrap().remove("profile");
+    cmp_req["profiles"] = json!(["fixture", "fixture_b"]);
+    let multi = dispatch(&state2, "s1", "decide", cmp_req).await.unwrap();
+    assert_eq!(multi["profile_order"], json!(["fixture", "fixture_b"]));
+    assert_eq!(multi["summary"]["profiles_compared"], 2);
+    assert_eq!(multi["summary"]["unanimous_count"], multi["summary"]["questions_total"]);
+
+    let tri_cmp = dispatch(
+        &state2,
+        "s1",
+        "verify",
+        json!({
+            "op": "triage",
+            "profiles": ["fixture", "fixture_b"],
+            "bundle": sample_bundle(),
+            "brain": "cmp",
+            "key": "cmp-triage-1"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tri_cmp["schema"], "brain-verify/triage-compare@1");
+    assert_eq!(tri_cmp["catalogued"], true);
+    assert_eq!(tri_cmp["catalogued_ref"], "cmp:verifications:cmp-triage-1");
+    assert_eq!(tri_cmp["unanimous_action"], true);
+
+    // freshness must reject catalogued triage_compare receipts just like triage receipts.
+    let ferr = dispatch(
+        &state2,
+        "s1",
+        "verify",
+        json!({
+            "op": "freshness",
+            "repo_root": home.path().display().to_string(),
+            "brain": "cmp",
+            "key": "cmp-triage-1"
+        }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(ferr.contains("triage receipt"), "{ferr}");
+}

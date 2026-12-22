@@ -5,6 +5,8 @@
 mod ack;
 #[path = "../crates/brain-decide/src/budget_kernel.rs"]
 mod budget;
+#[path = "../crates/brain-decide/src/consensus_kernel.rs"]
+mod consensus;
 #[path = "../crates/brain-verify/src/freshness_kernel.rs"]
 mod freshness;
 #[path = "../crates/brain-embed/src/maxsim.rs"]

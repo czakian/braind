@@ -14,6 +14,7 @@ pub(super) fn verify(data: &Path) -> Result<()> {
     // Copy only source inputs. No stale .olean or .llbc can satisfy this check.
     for file in [
         "crates/brain-decide/src/budget_kernel.rs",
+        "crates/brain-decide/src/consensus_kernel.rs",
         "crates/brain-embed/src/maxsim.rs",
         "crates/brain-search/src/think/page.rs",
         "crates/brain-store/src/bus/advance.rs",

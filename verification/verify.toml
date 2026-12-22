@@ -6,6 +6,7 @@ proof_index_helper = true
 
 copy_sources = [
   "crates/brain-decide/src/budget_kernel.rs",
+  "crates/brain-decide/src/consensus_kernel.rs",
   "crates/brain-embed/src/maxsim.rs",
   "crates/brain-search/src/think/page.rs",
   "crates/brain-store/src/bus/advance.rs",
@@ -68,3 +69,10 @@ file = "crates/brain-verify/src/freshness_kernel.rs"
 find = "if all_inputs_match {"
 replace = "if !all_inputs_match {"
 expect_substring = "Type mismatch"
+
+[[negatives]]
+name = "consensus-downgrade-on-disagree"
+file = "crates/brain-verify/src/triage_kernel.rs"
+find = "if route_strength(a) >= route_strength(b) {"
+replace = "if route_strength(a) <= route_strength(b) {"
+expect_substring = "unsolved goals"

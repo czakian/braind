@@ -18,10 +18,10 @@ fn replay_repo_verification_manifest_end_to_end() {
     assert_eq!(receipt.schema, PROOF_RECEIPT_SCHEMA);
     assert_eq!(receipt.manifest_path, "verification/verify.toml");
     assert_eq!(receipt.verdict, "proved");
-    assert_eq!(receipt.claims.len(), 14);
-    assert_eq!(receipt.negatives_declared, 3);
-    assert_eq!(receipt.negatives_checked, 3);
-    assert_eq!(receipt.negatives_passed, 3);
+    assert_eq!(receipt.claims.len(), 16);
+    assert_eq!(receipt.negatives_declared, 4);
+    assert_eq!(receipt.negatives_checked, 4);
+    assert_eq!(receipt.negatives_passed, 4);
 
     for ax in &receipt.axioms_union {
         assert!(
@@ -37,8 +37,10 @@ fn replay_repo_verification_manifest_end_to_end() {
         .collect();
     for expected_thm in [
         "Decide.budgetAdmit",
+        "Decide.booleanPairConsensus",
         "Verify.triageClassify",
         "Verify.lowConfidenceFailsClosed",
+        "Verify.triagePairFailClosed",
         "Verify.freshnessAdmit",
     ] {
         assert!(
